@@ -607,7 +607,7 @@ mod tests {
     use object_store::{ObjectStoreExt, PutPayload};
 
     use super::*;
-    use crate::iceberg::{DataFile, IndexFile, LiveFile, ManifestRef};
+    use crate::iceberg::{DataFile, IndexFile, LiveFile, ManifestRef, ReadAt};
 
     fn file(store: &Store, name: &str, rows: u64) -> DataFile {
         DataFile {
@@ -856,7 +856,7 @@ mod tests {
             async move {
                 for lists in [true, false] {
                     for was in &were {
-                        let read = iceberg::read_snapshot_at(&store, Shape::Otel, was.version, lists).await.unwrap().unwrap_or_else(|| panic!("version {} is not read", was.version));
+                        let read = iceberg::read_snapshot_at(&store, Shape::Otel, was.version, lists).await.unwrap().read().unwrap_or_else(|| panic!("version {} is not read", was.version));
                         assert_eq!((read.version, read.snapshot_id, read.rows, read.listed), (was.version, was.snapshot_id, was.rows, lists));
                         assert_eq!(sorted(&read.files), sorted(&was.files), "version {}", was.version);
                     }
@@ -865,8 +865,8 @@ mod tests {
         };
         all(were.clone()).await;
         for lists in [true, false] {
-            assert!(iceberg::read_snapshot_at(&store, Shape::Otel, 6, lists).await.unwrap().is_none());
-            assert!(iceberg::read_snapshot_at(&store, Shape::Otel, 0, lists).await.unwrap().is_none());
+            assert!(matches!(iceberg::read_snapshot_at(&store, Shape::Otel, 6, lists).await.unwrap(), ReadAt::Gone));
+            assert!(matches!(iceberg::read_snapshot_at(&store, Shape::Otel, 0, lists).await.unwrap(), ReadAt::Gone));
         }
         assert!(iceberg::read_snapshot_at(&store, Shape::Events, 3, true).await.is_err());
 
@@ -888,7 +888,7 @@ mod tests {
                 Some(bytes) => std::fs::write(&list, bytes).unwrap(),
                 None => std::fs::remove_file(&list).unwrap(),
             }
-            let read = iceberg::read_snapshot_at(&store, Shape::Otel, 3, true).await.unwrap().unwrap();
+            let read = iceberg::read_snapshot_at(&store, Shape::Otel, 3, true).await.unwrap().read().unwrap();
             assert_eq!((read.version, read.rows, read.listed, sorted(&read.files)), (3, 30, false, sorted(&were[2].files)));
         }
         std::fs::write(&list, stored).unwrap();
@@ -903,10 +903,102 @@ mod tests {
         assert_eq!((report.versions_retired, iceberg::versions(&store).await.unwrap()), (5, vec![6]));
         for lists in [true, false] {
             for version in 1..=5 {
-                assert!(iceberg::read_snapshot_at(&store, Shape::Otel, version, lists).await.unwrap().is_none(), "version {version}");
+                assert!(matches!(iceberg::read_snapshot_at(&store, Shape::Otel, version, lists).await.unwrap(), ReadAt::Gone), "version {version}");
             }
-            let read = iceberg::read_snapshot_at(&store, Shape::Otel, 6, lists).await.unwrap().unwrap();
+            let read = iceberg::read_snapshot_at(&store, Shape::Otel, 6, lists).await.unwrap().read().unwrap();
             assert_eq!((read.version, read.rows, sorted(&read.files)), (6, 35, sorted(&were[4].files)));
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_version_that_is_leaving_the_store_is_read_as_its_own_files_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("siglake-upkeep-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let newest = || async { iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap() };
+        let sorted = |files: &[LiveFile]| -> Vec<LiveFile> {
+            let mut files = files.to_vec();
+            files.sort_by(|a, b| a.path.cmp(&b.path));
+            files
+        };
+        // Versions 2 and 3 add a file each, 4 puts one merged file in the
+        // place of both, 5 adds another: version 3 holds two files that no
+        // later version has, in manifests that no later version has.
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        for name in ["a", "b", "c", "merged"] {
+            put(&store, &format!("data/{name}.parquet")).await;
+            put(&store, &format!("index/{name}.puffin")).await;
+        }
+        table.append(&[file(&store, "a", 10)], None).await.unwrap();
+        table.append(&[file(&store, "b", 20)], None).await.unwrap();
+        let third = newest().await;
+        let groups = table.list_files().await.unwrap();
+        let replaced: Vec<(ManifestRef, Vec<LiveFile>)> = table.manifests().to_vec().into_iter().zip(groups).map(|(m, files)| (m, files.as_ref().clone())).collect();
+        table.replace(&replaced, &[file(&store, "merged", 30)]).await.unwrap();
+        table.append(&[file(&store, "c", 5)], None).await.unwrap();
+        let fifth = newest().await;
+        assert_eq!((third.version, third.files.len(), fifth.version, fifth.files.len()), (3, 2, 5, 2));
+
+        // What version 3 names and version 4 does not, as the look that
+        // retires it finds them: its two files with their indexes, and its
+        // manifests with the list of them.
+        let (this, next) = (iceberg::version_refs(&store, Shape::Otel, 3, true).await.unwrap().unwrap(), iceberg::version_refs(&store, Shape::Otel, 4, true).await.unwrap().unwrap());
+        let alone = |metadata: bool| -> Vec<String> { this.objects.iter().filter(|(path, (kind, _))| !next.objects.contains_key(*path) && (*kind == RefKind::Metadata) == metadata).map(|(path, _)| path.clone()).collect() };
+        let (files, manifests) = (alone(false), alone(true));
+        assert!(files.len() == 4 && manifests.len() >= 2, "{files:?} {manifests:?}");
+        let (metadata, list) = iceberg::version_objects(&store, 3);
+        // Read by its number, from its list and from its manifests.
+        let read = |lists: bool| {
+            let store = store.clone();
+            async move { iceberg::read_snapshot_at(&store, Shape::Otel, 3, lists).await }
+        };
+        // The version as it was, and never another's files or fewer.
+        let is_third = |read: ReadAt, listed: bool| {
+            let read = read.read().expect("the version");
+            assert_eq!((read.version, read.snapshot_id, read.rows, read.listed, sorted(&read.files)), (3, third.snapshot_id, 30, listed, sorted(&third.files)));
+        };
+
+        // It leaves the store as `retire` takes it out. First what it
+        // alone names. With its files gone it is still read, by its list
+        // and by its manifests, as the files it held: whoever reads one of
+        // them is told by the store that it is gone.
+        for path in &files {
+            std::fs::remove_file(dir.join(path)).unwrap();
+        }
+        is_third(read(true).await.unwrap(), true);
+        is_third(read(false).await.unwrap(), false);
+        // With its manifests gone as well, its list still says its files.
+        // Its metadata names manifests that are not there: read from them
+        // it fails, in words that say what is missing, and is neither a
+        // version of fewer files nor no version.
+        for path in &manifests {
+            std::fs::remove_file(dir.join(path)).unwrap();
+        }
+        is_third(read(true).await.unwrap(), true);
+        let failed = format!("{:#}", read(false).await.unwrap_err());
+        assert!(failed.contains("is missing"), "{failed}");
+        // Then its metadata. The list is the last of it: by the list it is
+        // the files it held, and without lists it is gone.
+        std::fs::remove_file(dir.join(&metadata)).unwrap();
+        is_third(read(true).await.unwrap(), true);
+        assert!(matches!(read(false).await.unwrap(), ReadAt::Gone));
+        // A list in the place of its own that is another version's, or
+        // none, is not taken for it: the version is gone.
+        let stored = std::fs::read(dir.join(&list)).unwrap();
+        for other in [std::fs::read(dir.join("metadata/v5.files.json.zst")).unwrap(), b"not a file list".to_vec()] {
+            std::fs::write(dir.join(&list), other).unwrap();
+            assert!(matches!(read(true).await.unwrap(), ReadAt::Gone));
+        }
+        std::fs::write(dir.join(&list), stored).unwrap();
+        // And then its list.
+        std::fs::remove_file(dir.join(&list)).unwrap();
+        for lists in [true, false] {
+            assert!(matches!(read(lists).await.unwrap(), ReadAt::Gone));
+        }
+        // The versions after it are as they were throughout.
+        for lists in [true, false] {
+            let read = iceberg::read_snapshot_at(&store, Shape::Otel, 5, lists).await.unwrap().read().unwrap();
+            assert_eq!((read.version, read.rows, sorted(&read.files)), (5, 35, sorted(&fifth.files)));
         }
         std::fs::remove_dir_all(dir).ok();
     }
@@ -924,17 +1016,24 @@ mod tests {
         // Another program, which has met none of the table's versions: it
         // reads an earlier one from that version's list.
         let other = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap().in_catalog(catalog.clone(), name.clone());
-        let read = iceberg::read_snapshot_at(&other, Shape::Otel, 2, true).await.unwrap().unwrap();
+        let read = iceberg::read_snapshot_at(&other, Shape::Otel, 2, true).await.unwrap().read().unwrap();
         assert_eq!((read.version, read.rows, read.listed, &read.files), (2, 10, true, &second.files));
         // The metadata of a version it has not met it cannot name: told to
-        // read without lists, or of a version whose list is gone, it finds
-        // no version. The program that wrote the versions has met them.
-        assert!(iceberg::read_snapshot_at(&other, Shape::Otel, 2, false).await.unwrap().is_none());
-        let wrote = iceberg::read_snapshot_at(&store, Shape::Otel, 2, false).await.unwrap().unwrap();
+        // read without lists, or of a version whose list is gone, it reads
+        // no version, and says that it could not name one, which is not
+        // that the store has none: the store has this one. The program
+        // that wrote the versions has met them.
+        assert!(matches!(iceberg::read_snapshot_at(&other, Shape::Otel, 2, false).await.unwrap(), ReadAt::Unnamed));
+        let wrote = iceberg::read_snapshot_at(&store, Shape::Otel, 2, false).await.unwrap().read().unwrap();
         assert_eq!((wrote.version, wrote.rows, wrote.listed, &wrote.files), (2, 10, false, &second.files));
         std::fs::remove_file(dir.join("metadata/v2.files.json.zst")).unwrap();
-        assert!(iceberg::read_snapshot_at(&other, Shape::Otel, 2, true).await.unwrap().is_none());
-        assert!(iceberg::read_snapshot_at(&other, Shape::Otel, 9, true).await.unwrap().is_none());
+        assert!(matches!(iceberg::read_snapshot_at(&other, Shape::Otel, 2, true).await.unwrap(), ReadAt::Unnamed));
+        // Nor can it tell a version that never was from one it cannot name.
+        assert!(matches!(iceberg::read_snapshot_at(&other, Shape::Otel, 9, true).await.unwrap(), ReadAt::Unnamed));
+        // A version the program has met, whose metadata the store no longer
+        // has, is gone, and said to be.
+        std::fs::remove_file(dir.join(store.pointer.as_ref().unwrap().file(2).unwrap())).unwrap();
+        assert!(matches!(iceberg::read_snapshot_at(&store, Shape::Otel, 2, true).await.unwrap(), ReadAt::Gone));
         assert!(catalog.forget(&name).await.unwrap());
         std::fs::remove_dir_all(&dir).ok();
     }

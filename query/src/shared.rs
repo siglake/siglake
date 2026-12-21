@@ -24,11 +24,15 @@
 //! table that is being written hold different versions most of the time. So
 //! a part is planned at the version it is told, whichever its reader holds:
 //! the reader reads that version's list of files beside the one it answers
-//! from, keeps a few such lists for a short while, and refuses the part
-//! where the store no longer has the version
-//! ([`crate::provider::LogsTable`]). A version's files are ranked, and its
-//! list digested for the terms, once for the version ([`Ranked`]), by the
-//! first part planned at it.
+//! from, once for all the parts that want it, and keeps a few such lists,
+//! each until no part has been planned at it for a minute; with them the
+//! version it left when it last followed the table, which other readers
+//! still ask at. It refuses the part where the store no longer has the
+//! version ([`crate::provider::LogsTable`]). A version's files are ranked,
+//! and its list digested for the terms, once for the version ([`Ranked`]),
+//! by the first part planned at it. A question that is not a part is
+//! planned as it was before any of this, from the version its reader
+//! holds, and nothing kept for parts is touched by it.
 //!
 //! What this leaves to the asking, which is not built. Nothing here makes a
 //! caller hold the parts' terms to one another before it puts them together
@@ -206,6 +210,14 @@ pub(crate) struct Ranked {
 }
 
 impl Ranked {
+    /// The bytes the ranking asks of the allocator, for a test that
+    /// measures what a kept version holds: the table of ranks as its
+    /// capacity is, and the names in it.
+    #[cfg(test)]
+    pub(crate) fn asks_of_the_allocator(&self) -> usize {
+        self.ranks.capacity() * (std::mem::size_of::<(Path, usize)>() + 1) + self.ranks.keys().map(|name| AsRef::<str>::as_ref(name).len()).sum::<usize>()
+    }
+
     /// Of `files`, every file of the version, in whatever order.
     pub(crate) fn of<'a>(files: impl Iterator<Item = Listed<'a>>) -> Ranked {
         let mut listed: Vec<Listed<'_>> = files.collect();
@@ -953,7 +965,8 @@ mod tests {
     use siglake::sink::{SinkSpec, Store};
 
     use super::*;
-    use crate::short::tests::{put_as, records};
+    use crate::provider::LogsTable;
+    use crate::short::tests::{made_as, put_as, put_with, records};
     use crate::{Engine, Options};
 
     /// The instant the tests' questions are asked at, where they do not say.
@@ -1570,7 +1583,7 @@ mod tests {
         let table = name_of(&readers[0]).await;
         let mut questions = scans();
         questions.extend(["select count(*) from logs", "select service_name, count(*) from logs group by service_name", "select count(*) from logs where word_terms(body, 'answered')", "select date_trunc('minute', timestamp) as minute, count(*) from logs group by 1"].map(String::from));
-        // What the reader of each version answers, whole: no two versions answer alike where rows are counted.
+        // What the reader of each version answers, whole.
         let mut whole = Vec::new();
         for reader in &readers {
             let mut answers = Vec::new();
@@ -1579,7 +1592,18 @@ mod tests {
             }
             whole.push(answers);
         }
-        assert!(whole[0] != whole[1] && whole[1] != whole[2] && whole[0] != whole[2]);
+        // Each question by itself tells the three versions apart by its rows, so that the parts'
+        // answer to it below says which version they were planned at: but for the one whose rows
+        // are all in files the earliest version and the one after it both have.
+        let mut alike = Vec::new();
+        for (at, sql) in questions.iter().enumerate() {
+            for (one, other) in [(0, 1), (1, 2), (0, 2)] {
+                if whole[one][at] == whole[other][at] {
+                    alike.push((sql.as_str(), one, other));
+                }
+            }
+        }
+        assert_eq!(alike, [("select body from logs where body like '%00012%'", 0, 1)]);
         for (asked, reader) in readers.iter().enumerate() {
             let logs = reader.tables()[0].1.clone();
             for (told, version) in versions.iter().enumerate() {
@@ -1705,11 +1729,16 @@ mod tests {
         assert_eq!(said["properties"]["siglake.index.positions"], "true");
         said["properties"].as_object_mut().unwrap().remove("siglake.index.positions");
         std::fs::write(&at, serde_json::to_vec(&said).unwrap()).unwrap();
+        let mut read = Vec::new();
         for sql in ["select body from logs", "select count(*) from logs", "select count(*) from logs where word_phrase(body, 'call 000012')"] {
+            let before = late.reads.snapshot().0;
             let refused = in_parts_at(late, sql, 2, &name, versions[0]).await.unwrap_err().to_string();
             assert!(refused.contains(REFUSED) && refused.contains("indexes say other things"), "{sql}: {refused}");
+            read.push(late.reads.snapshot().0 - before);
         }
-        assert!(late.tables()[0].1.told_versions().is_empty());
+        // The version was read once, for the first of them: it is kept, and given to no part.
+        assert_eq!(late.tables()[0].1.told_versions(), [versions[0]]);
+        assert!(read[0] >= 1 && read[1..] == [0, 0], "{read:?}");
         // The version between the two says what the reader's own does, and is planned at.
         assert_eq!(in_parts_at(late, "select count(*) from logs", 2, &name, versions[1]).await.unwrap().0, [AT_THREE[1].to_string()]);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1740,6 +1769,154 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A store for the tests of versions read for parts of questions: the
+    /// reads of the objects whose names end as a test says are held until
+    /// it lets them go, and counted, and fail where it says.
+    #[derive(Debug)]
+    struct Holding {
+        inner: Arc<dyn object_store::ObjectStore>,
+        held: Mutex<Vec<(String, Arc<tokio::sync::Semaphore>)>>,
+        asked: Mutex<Vec<String>>,
+        fails: Mutex<Vec<(String, Fails)>>,
+    }
+
+    /// How a read fails: the store says it is away; or the read ends with
+    /// nothing said, as one does whose task has come to its end.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Fails {
+        Away,
+        Ends,
+    }
+
+    impl Holding {
+        /// `logs` read through a store of this kind, which has read its
+        /// table's newest version, and that store.
+        async fn of(logs: &LogsTable) -> (LogsTable, Arc<Holding>) {
+            let mut holding = None;
+            let through = logs.through(|inner| {
+                let store = Arc::new(Holding { inner, held: Mutex::default(), asked: Mutex::default(), fails: Mutex::default() });
+                holding = Some(store.clone());
+                store
+            });
+            through.load().await.unwrap();
+            (through, holding.expect("a store"))
+        }
+
+        /// Holds every read of an object whose name ends with `end`, from
+        /// now until it is let go.
+        fn hold(&self, end: &str) {
+            self.held.lock().unwrap().push((end.to_string(), Arc::new(tokio::sync::Semaphore::new(0))));
+        }
+
+        fn let_go(&self, end: &str) {
+            self.held.lock().unwrap().retain(|(held, gate)| {
+                if held == end {
+                    gate.close();
+                }
+                held != end
+            });
+        }
+
+        /// Reads of objects whose names end with `end` fail so from now
+        /// on, or with `None` no longer.
+        fn fail(&self, end: &str, how: Option<Fails>) {
+            let mut fails = self.fails.lock().unwrap();
+            fails.retain(|(of, _)| of != end);
+            fails.extend(how.map(|how| (end.to_string(), how)));
+        }
+
+        /// How many reads were asked of objects whose names end with `end`.
+        fn asked(&self, end: &str) -> usize {
+            self.asked.lock().unwrap().iter().filter(|name| name.ends_with(end)).count()
+        }
+    }
+
+    impl fmt::Display for Holding {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "holding({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for Holding {
+        async fn put_opts(&self, location: &Path, payload: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(&self, location: &Path, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(&self, location: &Path, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            let name = location.to_string();
+            self.asked.lock().unwrap().push(name.clone());
+            let gate = self.held.lock().unwrap().iter().find(|(end, _)| name.ends_with(end)).map(|(_, gate)| gate.clone());
+            if let Some(gate) = gate {
+                // Let go of by being closed.
+                let _ = gate.acquire().await;
+            }
+            let fails = self.fails.lock().unwrap().iter().find(|(end, _)| name.ends_with(end)).map(|(_, how)| *how);
+            match fails {
+                Some(Fails::Away) => Err(object_store::Error::Generic { store: "test", source: "the store is away".into() }),
+                Some(Fails::Ends) => panic!("a read that ends with nothing said"),
+                None => self.inner.get_opts(location, options).await,
+            }
+        }
+
+        fn delete_stream(&self, locations: futures::stream::BoxStream<'static, object_store::Result<Path>>) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(&self, from: &Path, to: &Path, options: object_store::CopyOptions) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// The end of the name of the list of files of version `version`.
+    fn list_of(version: u64) -> String {
+        format!("/v{version}.files.json.zst")
+    }
+
+    /// Waits until `met` holds, for what is nobody's to wait for: a read
+    /// that goes on by itself.
+    async fn until(what: &str, met: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !met() {
+            assert!(started.elapsed() < Duration::from_secs(30), "waited for {what}");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Three parts planned at once by `logs`, whose store holds the object
+    /// named `list` back until each of the three has been planned as far
+    /// as it goes without it: what each came to, a failure in its words.
+    /// While they wait the store was asked for `list` once.
+    async fn three_at_once(logs: &LogsTable, store: &Holding, list: &str, shares: &[Arc<Share>]) -> Vec<std::result::Result<(), String>> {
+        store.hold(list);
+        let asked = store.asked(list);
+        let (first, second, third) = (logs.part_of(&shares[0]), logs.part_of(&shares[1]), logs.part_of(&shares[2]));
+        tokio::pin!(first, second, third);
+        assert!(futures::poll!(&mut first).is_pending() && futures::poll!(&mut second).is_pending() && futures::poll!(&mut third).is_pending());
+        until("the version's list to be asked for", || store.asked(list) > asked).await;
+        // Whatever else was begun for these parts has had its turn by now.
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(futures::poll!(&mut first).is_pending() && futures::poll!(&mut second).is_pending() && futures::poll!(&mut third).is_pending());
+        assert_eq!(store.asked(list) - asked, 1, "three parts at one version asked for its list more than once");
+        store.let_go(list);
+        let (first, second, third) = tokio::join!(first, second, third);
+        [first, second, third].into_iter().map(|part| part.map(|_| ()).map_err(|err| err.to_string())).collect()
+    }
+
     #[tokio::test]
     async fn parts_told_one_version_at_once_read_its_list_of_files_once() {
         let dir = std::env::temp_dir().join(format!("siglake-shared-once-{}", std::process::id()));
@@ -1754,24 +1931,160 @@ mod tests {
         middle.tables()[0].1.part_of(&share(0)).await.unwrap();
         let alone = requests(middle) - before;
         assert!(alone >= 1);
-        // Three at once, by another: no more than that. And those that follow read nothing.
-        let (logs, before) = (late.tables()[0].1.clone(), requests(late));
-        let (shares, at_once) = ([share(0), share(1), share(2)], requests(late));
-        let (first, second, third) = tokio::join!(logs.part_of(&shares[0]), logs.part_of(&shares[1]), logs.part_of(&shares[2]));
-        assert!(first.is_ok() && second.is_ok() && third.is_ok());
-        assert_eq!((requests(late) - at_once, at_once - before), (alone, 0));
+        // Three at once, by another, whose store holds the list back until each of the three has
+        // come to wait for it: no more than that, by one read.
+        let (logs, store) = Holding::of(&late.tables()[0].1).await;
+        let (list, at_once) = (list_of(versions[0]), requests(late));
+        let came = three_at_once(&logs, &store, &list, &[share(0), share(1), share(2)]).await;
+        assert!(came.iter().all(|part| part.is_ok()), "{came:?}");
+        assert_eq!((store.asked(&list), requests(late) - at_once), (1, alone));
+        // And those that follow read nothing.
         let before = requests(late);
         logs.part_of(&share(1)).await.unwrap();
-        assert_eq!(requests(late) - before, 0);
+        assert_eq!((store.asked(&list), requests(late) - before), (1, 0));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A minute and a second pass on the clock the kept versions are aged
-    /// by, without the test waiting for them.
-    async fn a_minute_passes() {
+    #[tokio::test]
+    async fn a_part_does_not_wait_for_the_read_of_a_version_it_was_not_told() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-others-{}", std::process::id()));
+        let (readers, _table, _store) = at_three_versions(&dir).await;
+        let versions: Vec<u64> = readers.iter().map(held).collect();
+        let name = name_of(&readers[0]).await;
+        let share = |version: u64| Share::new(0, 1, when(), BTreeMap::from([(name.clone(), version)])).unwrap();
+        let (logs, store) = Holding::of(&readers[2].tables()[0].1).await;
+        // A part told the earliest version waits for that version's list, which the store holds back.
+        let (list, slow) = (list_of(versions[0]), share(versions[0]));
+        store.hold(&list);
+        let waiting = logs.part_of(&slow);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        until("the version's list to be asked for", || store.asked(&list) == 1).await;
+        // Meanwhile a part told the version after it is planned, of that version, and one at the
+        // version the reader holds: neither waits for a list that is not its own.
+        for version in [versions[1], versions[2]] {
+            let other = share(version);
+            let planned = tokio::time::timeout(Duration::from_secs(20), logs.part_of(&other)).await;
+            assert!(planned.expect("a part waited for the read of a version it was not told").is_ok());
+            assert_eq!(other.versions(), BTreeMap::from([(name.clone(), version)]));
+        }
+        assert_eq!(logs.told_versions(), [versions[1]]);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        store.let_go(&list);
+        waiting.await.unwrap();
+        assert_eq!((slow.versions(), logs.told_versions()), (BTreeMap::from([(name.clone(), versions[0])]), vec![versions[0], versions[1]]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_read_of_a_version_goes_on_when_the_part_that_began_it_is_let_go_of() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-let-go-{}", std::process::id()));
+        let (readers, _table, _store) = at_three_versions(&dir).await;
+        let versions: Vec<u64> = readers.iter().map(held).collect();
+        let (name, late) = (name_of(&readers[0]).await, &readers[2]);
+        let share = |part: usize| Share::new(part, 2, when(), BTreeMap::from([(name.clone(), versions[0])])).unwrap();
+        let (logs, store) = Holding::of(&late.tables()[0].1).await;
+        let list = list_of(versions[0]);
+        store.hold(&list);
+        {
+            let begun = share(0);
+            let part = logs.part_of(&begun);
+            tokio::pin!(part);
+            assert!(futures::poll!(&mut part).is_pending());
+            until("the version's list to be asked for", || store.asked(&list) == 1).await;
+        }
+        // The part is let go of while the store still holds the list: no part waits for it now.
+        // The store answers, and what was read is kept for the part that comes next.
+        assert!(logs.told_versions().is_empty());
+        store.let_go(&list);
+        until("the version to be kept", || logs.told_versions() == [versions[0]]).await;
+        let before = late.reads.snapshot().0;
+        logs.part_of(&share(1)).await.unwrap();
+        assert_eq!((store.asked(&list), late.reads.snapshot().0 - before), (1, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_the_read_of_a_version_comes_to_is_the_answer_of_every_part_that_waited_for_it() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-waited-{}", std::process::id()));
+        let (readers, _table, _store) = at_three_versions(&dir).await;
+        let versions: Vec<u64> = readers.iter().map(held).collect();
+        let name = name_of(&readers[0]).await;
+        let three = |version: u64| -> Vec<Arc<Share>> { (0..3).map(|part| Share::new(part, 3, when(), BTreeMap::from([(name.clone(), version)])).unwrap()).collect() };
+        let (logs, store) = Holding::of(&readers[2].tables()[0].1).await;
+        // The store is away for the version's list. Each of the three parts that waited for the
+        // one read is told so, in the store's words: a failure, and no refusal. Nothing is kept.
+        let list = list_of(versions[0]);
+        store.fail(&list, Some(Fails::Away));
+        let came = three_at_once(&logs, &store, &list, &three(versions[0])).await;
+        for part in &came {
+            let said = part.as_ref().unwrap_err();
+            assert!(said.contains("the store is away") && said.contains(&format!("version {}", versions[0])) && !said.contains(REFUSED), "{said}");
+        }
+        assert!(logs.told_versions().is_empty());
+        // The part that comes after it reads again, and with the store back it is planned.
+        store.fail(&list, None);
+        logs.part_of(&three(versions[0])[0]).await.unwrap();
+        assert_eq!((store.asked(&list), logs.told_versions()), (2, vec![versions[0]]));
+        // A version the store has not: each of the three is refused, of one look.
+        let never = versions[2] + 5;
+        let came = three_at_once(&logs, &store, &list_of(never), &three(never)).await;
+        for part in &came {
+            let said = part.as_ref().unwrap_err();
+            assert!(said.contains(REFUSED) && said.contains(&format!("the store has no version {never}")), "{said}");
+        }
+        assert_eq!(store.asked(&list_of(never)), 1);
+        // A read that ends with nothing said: the part that waited is told that, which is a
+        // failure, and the next reads again.
+        let (list, shares) = (list_of(versions[1]), three(versions[1]));
+        store.fail(&list, Some(Fails::Ends));
+        let said = logs.part_of(&shares[0]).await.unwrap_err().to_string();
+        assert!(said.contains("ended before it said what it found") && !said.contains(REFUSED), "{said}");
+        store.fail(&list, None);
+        logs.part_of(&shares[1]).await.unwrap();
+        assert_eq!((store.asked(&list), logs.told_versions()), (2, vec![versions[0], versions[1]]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_version_is_not_kept_beside_itself_when_the_reader_comes_to_hold_it_while_it_is_read() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-itself-{}", std::process::id()));
+        let (readers, mut table, store) = at_three_versions(&dir).await;
+        let versions: Vec<u64> = readers.iter().map(held).collect();
+        let name = name_of(&readers[0]).await;
+        let (logs, holding) = Holding::of(&readers[2].tables()[0].1).await;
+        // The table takes a commit, and a part is told the new version before the reader has
+        // followed the table to it: the version's list is asked for, and the store holds it back.
+        put_as(&store, &mut table, "f", &records(2_300, 100, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 97, ..ParquetOptions::default() }).await;
+        let (newest, share) = (table.version(), |version: u64| Share::new(0, 2, when(), BTreeMap::from([(name.clone(), version)])).unwrap());
+        let (list, told) = (list_of(newest), share(newest));
+        holding.hold(&list);
+        let part = logs.part_of(&told);
+        tokio::pin!(part);
+        assert!(futures::poll!(&mut part).is_pending());
+        until("the version's list to be asked for", || holding.asked(&list) == 1).await;
+        // The reader follows the table meanwhile, and answers from that version now.
+        assert_eq!(logs.follow().await.unwrap(), Some((versions[2], newest)));
+        // The store lets the list go. The part is planned, of the version it was told; and that
+        // version, which the reader holds, is not among those it keeps beside the one it holds.
+        // The one it left is.
+        holding.let_go(&list);
+        part.await.unwrap();
+        assert_eq!((told.versions(), logs.told_versions()), (BTreeMap::from([(name.clone(), newest)]), vec![versions[2]]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// So many seconds pass on the clock the kept versions are aged by,
+    /// without the test waiting for them.
+    async fn seconds_pass(seconds: u64) {
         tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::advance(Duration::from_secs(seconds)).await;
         tokio::time::resume();
+    }
+
+    /// A minute and a second pass on that clock.
+    async fn a_minute_passes() {
+        seconds_pass(61).await;
     }
 
     #[tokio::test]
@@ -1782,32 +2095,321 @@ mod tests {
         let late = &readers[2];
         let (name, logs) = (name_of(&readers[0]).await, late.tables()[0].1.clone());
         let how = ParquetOptions { row_group_rows: 97, ..ParquetOptions::default() };
-        let footers = || logs.footers.read.load(Relaxed);
-        // Parts at the version between read the footer of the file the reader's own version lacks.
-        let sql = "select body from logs";
-        let before = footers();
-        assert_eq!(in_parts_at(late, sql, 2, &name, versions[1]).await.unwrap().0.len(), AT_THREE[1]);
-        assert!(footers() > before);
+        // The footers read of the table's files, and the index files opened.
+        let read = || (logs.footers.read.load(Relaxed), logs.indexes.work.opened.load(Relaxed));
+        // Parts at the version between read the footer of the file the reader's own version lacks,
+        // and open its index.
+        let (rows, counted) = ("select body from logs", "select count(*) from logs where word_terms(body, 'answered')");
+        let before = read();
+        assert_eq!(in_parts_at(late, rows, 2, &name, versions[1]).await.unwrap().0.len(), AT_THREE[1]);
+        let answered = in_parts_at(late, counted, 2, &name, versions[1]).await.unwrap().0;
+        assert!(read().0 > before.0 && read().1 >= before.1 + 5, "{before:?} {:?}", read());
         // The table takes a commit and the reader follows it: what it holds of files its new version
-        // does not name is let go, but not what the version kept for parts names. The same parts
-        // read no footer again.
+        // does not name is let go, but not what a version kept for parts names. The same parts
+        // read no footer again and open no index again. With that version the reader keeps the
+        // one it left.
         put_as(&store, &mut table, "f", &records(2_300, 100, "prompt"), Shape::Otel, true, &how).await;
         assert_eq!(logs.follow().await.unwrap().map(|(from, _)| from), Some(versions[2]));
-        let before = footers();
-        assert_eq!(in_parts_at(late, sql, 2, &name, versions[1]).await.unwrap().0.len(), AT_THREE[1]);
-        assert_eq!(footers(), before);
-        assert_eq!(logs.told_versions(), [versions[1]]);
-        // A minute after the last part was planned at it the version is let go, when the reader next
-        // looks at its tables, and what it alone named goes at the next version followed.
+        let before = read();
+        assert_eq!(in_parts_at(late, rows, 2, &name, versions[1]).await.unwrap().0.len(), AT_THREE[1]);
+        assert_eq!(in_parts_at(late, counted, 2, &name, versions[1]).await.unwrap().0, answered);
+        assert_eq!(read(), before);
+        assert_eq!(logs.told_versions(), [versions[1], versions[2]]);
+        // A minute after the last part was planned at them the versions are let go, when the reader
+        // next looks at its tables, and what one of them alone named goes at the next version
+        // followed: the footer and the index of the one file no later version has.
         a_minute_passes().await;
-        assert_eq!(logs.told_versions(), [versions[1]]);
+        assert_eq!(logs.told_versions(), [versions[1], versions[2]]);
         logs.let_go_of_told();
         assert!(logs.told_versions().is_empty());
         put_as(&store, &mut table, "g", &records(2_400, 100, "prompt"), Shape::Otel, true, &how).await;
         assert!(logs.follow().await.unwrap().is_some());
-        let before = footers();
-        assert_eq!(in_parts_at(late, sql, 2, &name, versions[1]).await.unwrap().0.len(), AT_THREE[1]);
-        assert_eq!(footers(), before + 1);
+        let before = read();
+        assert_eq!(in_parts_at(late, rows, 2, &name, versions[1]).await.unwrap().0.len(), AT_THREE[1]);
+        assert_eq!(in_parts_at(late, counted, 2, &name, versions[1]).await.unwrap().0, answered);
+        assert_eq!(read(), (before.0 + 1, before.1 + 1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reader_that_follows_its_table_keeps_the_term_packs_of_the_versions_kept_for_parts() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-follows-packs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Sixteen files, each one row group: a pack is gathered from indexes of one.
+        let set = "time-buckets,group-counts,seg3,positions,fields,minutes";
+        let (location, store, mut table) = made_as(&dir, "logs", TableOptions { positions: true, fields: true, minutes: true, index: Some(set.parse().unwrap()), ..TableOptions::default() }).await;
+        for file in 0..16 {
+            put_with(&store, &mut table, &format!("f{file:02}"), &records(file * 150, 150, "prompt"), Shape::Otel, true, &ParquetOptions::default(), set).await;
+        }
+        // A reader of the table as it is before it has a pack.
+        let engine = Engine::with_catalog(&[("logs".to_string(), location.clone())], &of_streams(4), None).unwrap();
+        engine.run("select count(*) from logs").await.unwrap();
+        let (name, logs, unpacked) = (name_of(&engine).await, engine.tables()[0].1.clone(), held(&engine));
+        // The table is given a pack, which is a version of it.
+        let gather = |remove: bool| siglake::pack::PackArgs {
+            table: location.parse().unwrap(),
+            region: "us-west-2".into(),
+            shape: Shape::Otel,
+            partition: Default::default(),
+            min_rows: 0,
+            min_files: siglake::pack::FILES_LEAST,
+            fetches: 8,
+            tally_terms: siglake::pack::TALLY_TERMS,
+            tally_bytes: siglake::pack::TALLY_BYTES,
+            remove,
+        };
+        let packed = siglake::pack::pack_table(store.clone(), &gather(false)).await.unwrap();
+        assert!(packed["pack"].is_string() && packed["files"] == 16, "{packed}");
+        let with_pack = siglake::iceberg::versions(&store).await.unwrap().into_iter().max().unwrap();
+        assert!(with_pack > unpacked);
+        // One part of one, told that version by a reader that holds the one before it, asks all
+        // sixteen files: the pack's tally, or the pack, which are read from the store.
+        let read = || logs.packs.work.directories.load(Relaxed) + logs.packs.work.tallies.load(Relaxed);
+        let sql = "select count(*) from logs where service_name = 'svc-1'";
+        let before = read();
+        let counted = in_parts_at(&engine, sql, 1, &name, with_pack).await.unwrap().0;
+        assert!(read() > before, "the part asked neither the pack nor its tally");
+        // The table's pack is taken out of it again, which is one more version, naming none; and
+        // the reader follows the table to that. What it read of the pack it keeps, for the version
+        // kept for parts that names it: the same part reads nothing of the pack again.
+        let removed = siglake::pack::pack_table(store.clone(), &gather(true)).await.unwrap();
+        assert_eq!(removed["removed"], true, "{removed}");
+        let newest = logs.follow().await.unwrap().map(|(_, to)| to).unwrap();
+        assert!(newest > with_pack);
+        assert_eq!(logs.told_versions(), [unpacked, with_pack]);
+        let before = read();
+        assert_eq!(in_parts_at(&engine, sql, 1, &name, with_pack).await.unwrap().0, counted);
+        assert_eq!(read(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_kept_version_is_refused_once_the_reader_holds_a_version_whose_indexes_say_other_things() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-disagrees-{}", std::process::id()));
+        let (readers, mut table, store) = at_three_versions(&dir).await;
+        let versions: Vec<u64> = readers.iter().map(held).collect();
+        let late = &readers[2];
+        let (name, logs) = (name_of(&readers[0]).await, late.tables()[0].1.clone());
+        // A version is kept that says of its indexes what the reader's own does: parts are
+        // planned at it.
+        let questions = ["select body from logs", "select count(*) from logs", "select count(*) from logs where word_phrase(body, 'call 000012')"];
+        for sql in questions {
+            in_parts_at(late, sql, 2, &name, versions[1]).await.unwrap_or_else(|err| panic!("{sql}: {err}"));
+        }
+        assert_eq!(logs.told_versions(), [versions[1]]);
+        // The table takes a commit whose version says its indexes do not list where words stand
+        // (it has no list of files, and its metadata does not say so), and the reader follows the
+        // table to it.
+        put_as(&store, &mut table, "f", &records(2_300, 100, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 97, ..ParquetOptions::default() }).await;
+        let (newest, metadata) = (table.version(), dir.join("logs/metadata"));
+        std::fs::remove_file(metadata.join(format!("v{newest}.files.json.zst"))).unwrap();
+        let at = metadata.join(format!("v{newest}.metadata.json"));
+        let mut said: serde_json::Value = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
+        assert_eq!(said["properties"]["siglake.index.positions"], "true");
+        said["properties"].as_object_mut().unwrap().remove("siglake.index.positions");
+        std::fs::write(&at, serde_json::to_vec(&said).unwrap()).unwrap();
+        assert_eq!(logs.follow().await.unwrap(), Some((versions[2], newest)));
+        // The versions kept are as they were read, while the reader held a version they agreed
+        // with: the one kept for parts, and the one the reader left. Neither is given to a part
+        // now, whose plan's rules go by the version held; and no request is made to say so.
+        assert_eq!(logs.told_versions(), [versions[1], versions[2]]);
+        let before = late.reads.snapshot().0;
+        for told in [versions[1], versions[2]] {
+            for sql in questions {
+                let refused = in_parts_at(late, sql, 2, &name, told).await.unwrap_err().to_string();
+                assert!(refused.contains(REFUSED) && refused.contains("indexes say other things") && refused.contains(&format!("at version {told} ")), "{sql}: {refused}");
+            }
+        }
+        assert_eq!(late.reads.snapshot().0, before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reader_keeps_the_version_it_leaves_where_parts_are_planned_of_its_table() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-left-{}", std::process::id()));
+        let (readers, mut table, store) = at_three_versions(&dir).await;
+        let versions: Vec<u64> = readers.iter().map(held).collect();
+        let (middle, late) = (&readers[1], &readers[2]);
+        let name = name_of(&readers[0]).await;
+        let (asked_parts, asked_none) = (late.tables()[0].1.clone(), middle.tables()[0].1.clone());
+        let share = |version: u64| Share::new(0, 2, when(), BTreeMap::from([(name.clone(), version)])).unwrap();
+        // One reader has planned a part of the table, at the version it holds, which keeps
+        // nothing. The other has answered questions and planned no part.
+        asked_parts.part_of(&share(versions[2])).await.unwrap();
+        middle.run("select count(*) from logs where word_terms(body, 'answered')").await.unwrap();
+        assert!(asked_parts.told_versions().is_empty() && asked_none.told_versions().is_empty());
+        // The table takes a commit, and both follow it.
+        put_as(&store, &mut table, "f", &records(2_300, 100, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 97, ..ParquetOptions::default() }).await;
+        let newest = table.version();
+        assert_eq!(asked_parts.follow().await.unwrap(), Some((versions[2], newest)));
+        assert_eq!(asked_none.follow().await.unwrap(), Some((versions[1], newest)));
+        // The first keeps the version it left, and the second keeps nothing.
+        assert_eq!((asked_parts.told_versions(), asked_none.told_versions()), (vec![versions[2]], vec![]));
+        // A part told the version left, as a reader asks that has not followed the table yet, is
+        // planned with no request, of that version's rows.
+        let before = late.reads.snapshot().0;
+        asked_parts.part_of(&share(versions[2])).await.unwrap();
+        assert_eq!(late.reads.snapshot().0, before);
+        assert_eq!(in_parts_at(late, "select count(*) from logs", 2, &name, versions[2]).await.unwrap().0, [AT_THREE[2].to_string()]);
+        // It is kept as any version a part was planned at. A minute on, a question that is no
+        // part lets go of nothing, and a part planned at the version the reader holds does.
+        a_minute_passes().await;
+        late.run("select count(*) from logs").await.unwrap();
+        assert_eq!(asked_parts.told_versions(), [versions[2]]);
+        asked_parts.part_of(&share(newest)).await.unwrap();
+        assert!(asked_parts.told_versions().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_part_planned_at_another_version_changes_nothing_of_the_readers_own_questions() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-own-{}", std::process::id()));
+        let (readers, _table, store) = at_three_versions(&dir).await;
+        let versions: Vec<u64> = readers.iter().map(held).collect();
+        let name = name_of(&readers[0]).await;
+        // What the table says the directories of a version's index files come to, together: more
+        // at the latest version, which has four files, than at the earliest, which has three.
+        let mut tails = Vec::new();
+        for version in [versions[0], versions[2]] {
+            let read = siglake::iceberg::read_snapshot_at(&store, Shape::Otel, version, true).await.unwrap().read().unwrap();
+            tails.push(read.files.iter().map(|file| file.index.as_ref().unwrap().tail).sum::<u64>());
+        }
+        assert!(tails[0] > 0 && tails[0] < tails[1], "{tails:?}");
+        // Readers of the latest version: as a reader is set unless told, and set to open index
+        // files by their first levels once the directories come to more than a number between
+        // the two, which the latest version's do and the earliest's do not.
+        let sql = "select count(*) from logs where word_terms(body, 'answered')";
+        for (options, by_first) in [(of_streams(4), false), (Options { index_first_past_bytes: (tails[0] + tails[1]) / 2, ..of_streams(4) }, true)] {
+            let (plain, told) = (opened(&dir, options.clone()).await, opened(&dir, options).await);
+            let logs = told.tables()[0].1.clone();
+            assert_eq!(logs.indexes.tails_told(), (4, by_first));
+            // One of them plans a part at the earliest version, which has a file the latest has
+            // not and lacks two that it has. How its index files are opened is as it was, and
+            // what the table says of its own version's index files is all there, with the one
+            // file's more.
+            logs.part_of(&Share::new(0, 2, when(), BTreeMap::from([(name.clone(), versions[0])])).unwrap()).await.unwrap();
+            assert_eq!((logs.told_versions(), logs.indexes.tails_told()), (vec![versions[0]], (5, by_first)));
+            // Then both answer a question of their own that opens the index of every file of
+            // their version: the same answer, for the same requests and the same bytes.
+            let mut took = Vec::new();
+            for reader in [&plain, &told] {
+                let before = reader.reads.snapshot();
+                let answer = given(reader, planned(reader, sql, None).await.1).await;
+                let after = reader.reads.snapshot();
+                took.push((answer, after.0 - before.0, after.1 - before.1));
+            }
+            assert!(took[0].1 >= 4 && took[0] == took[1], "{took:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn parts_at_a_kept_version_open_its_index_files_as_its_own_reader_does() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-tails-{}", std::process::id()));
+        let (readers, mut table, store) = at_three_versions(&dir).await;
+        let versions: Vec<u64> = readers.iter().map(held).collect();
+        let name = name_of(&readers[0]).await;
+        let share = |version: u64| Share::new(0, 1, when(), BTreeMap::from([(name.clone(), version)])).unwrap();
+        // What one part of one at the version between asks of the store, the version's list
+        // apart: the requests and the bytes, with the answer. It opens the index of each of the
+        // version's five files.
+        let sql = "select count(*) from logs where word_terms(body, 'answered')";
+        async fn asks(reader: &Engine, sql: &str, table: &str, version: u64) -> (Vec<String>, u64, u64) {
+            let before = reader.reads.snapshot();
+            let (answer, _) = in_parts_at(reader, sql, 1, table, version).await.unwrap();
+            let after = reader.reads.snapshot();
+            (answer, after.0 - before.0, after.1 - before.1)
+        }
+        // By the version's own reader, which was told where the directories of its index files
+        // lie when it read the version.
+        let own = asks(&readers[1], sql, &name, versions[1]).await;
+        assert!(own.1 >= 5, "{own:?}");
+        // By a reader of the latest version, which lacks one of those files: the same, once it
+        // has the version's list.
+        let late = &readers[2];
+        late.tables()[0].1.part_of(&share(versions[1])).await.unwrap();
+        assert_eq!(asks(late, sql, &name, versions[1]).await, own);
+        // And by another, which read the version's list, then followed its table to a later
+        // version, and only then opens the version's index files.
+        let followed = opened(&dir, of_streams(4)).await;
+        let logs = followed.tables()[0].1.clone();
+        logs.part_of(&share(versions[1])).await.unwrap();
+        put_as(&store, &mut table, "f", &records(2_300, 100, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 97, ..ParquetOptions::default() }).await;
+        assert_eq!(logs.follow().await.unwrap().map(|(from, _)| from), Some(versions[2]));
+        assert_eq!(asks(&followed, sql, &name, versions[1]).await, own);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_is_kept_for_a_version_is_forgotten_when_the_version_is_let_go() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-forgets-{}", std::process::id()));
+        let (readers, mut table, store) = at_three_versions(&dir).await;
+        let late = &readers[2];
+        let (name, logs) = (name_of(&readers[0]).await, late.tables()[0].1.clone());
+        let (earliest, middle) = (held(&readers[0]), held(&readers[1]));
+        // The table gathers its manifests into one, whose files its list names apart; takes a
+        // file beside that; and gathers again. Three versions: the first two name one gathered
+        // manifest, the third another. The reader holds the version before them all, which names
+        // none, and follows its table no further.
+        let sources = table.manifests().to_vec();
+        let first = table.regather(&sources, 10, &|_| false).await.unwrap().unwrap().version;
+        put_as(&store, &mut table, "f", &records(2_300, 100, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 97, ..ParquetOptions::default() }).await;
+        let second = table.version();
+        let sources = table.manifests().to_vec();
+        let third = table.regather(&sources, 10, &|_| false).await.unwrap().unwrap().version;
+        let mut named = Vec::new();
+        for version in [first, second, third] {
+            named.push(siglake::iceberg::read_snapshot_at(&store, Shape::Otel, version, true).await.unwrap().read().unwrap().gathered);
+        }
+        assert!(named[0].len() == 1 && named[1] == named[0] && named[2].len() == 1 && named[2] != named[0], "{named:?}");
+        // What this process keeps of the table's gathered manifests: nothing to begin with (the
+        // table's writer, which is this process too, has read them).
+        let kept = || siglake::iceberg::gathered_kept(&store).0;
+        siglake::iceberg::forget_gathered_at(named.iter().flatten().map(String::as_str), |_| false);
+        assert_eq!(kept(), 0);
+        let part_at = |version: u64| {
+            let (logs, share) = (logs.clone(), Share::new(0, 2, when(), BTreeMap::from([(name.clone(), version)])).unwrap());
+            async move { logs.part_of(&share).await.map(|_| ()) }
+        };
+        let held_tails = logs.indexes.tails_told().0;
+        // A part told the first: its gathered manifest's files are kept by the process. Its
+        // files are the reader's own version's.
+        part_at(first).await.unwrap();
+        assert_eq!((kept(), logs.indexes.tails_told().0), (1, held_tails));
+        // Half a minute on, a part told the second, which names the same manifest, and has a
+        // file more: the indexes are told where that file's directory lies.
+        seconds_pass(30).await;
+        part_at(second).await.unwrap();
+        assert_eq!((kept(), logs.told_versions(), logs.indexes.tails_told().0), (1, vec![first, second], held_tails + 1));
+        // Half a minute more and the first is let go, by its age. The manifest it named is still
+        // named by the second, which is kept: it stays.
+        seconds_pass(31).await;
+        logs.let_go_of_told();
+        assert_eq!((kept(), logs.told_versions(), logs.indexes.tails_told().0), (1, vec![second], held_tails + 1));
+        // A part told the third: both manifests are kept now.
+        part_at(third).await.unwrap();
+        assert_eq!((kept(), logs.told_versions()), (2, vec![second, third]));
+        // A minute on both versions are let go, and nothing is kept for them: not the manifests,
+        // which the version the reader holds does not name, and not what the table said of the
+        // index of the file it does not have.
+        a_minute_passes().await;
+        logs.let_go_of_told();
+        assert_eq!((kept(), logs.told_versions(), logs.indexes.tails_told().0), (0, vec![], held_tails));
+        // The same of a version let go to make room: four are kept at the most. Parts told the
+        // third, then the two versions before the reader's own, then the first: four versions are
+        // kept, and both manifests. A part told the second, which names the first's manifest: the
+        // third, planned at longest ago, is let go, and when the table is next looked at what the
+        // process kept of its manifest is forgotten.
+        part_at(third).await.unwrap();
+        for at in [earliest, middle, first] {
+            seconds_pass(1).await;
+            part_at(at).await.unwrap();
+        }
+        assert_eq!((kept(), logs.told_versions()), (2, vec![earliest, middle, first, third]));
+        seconds_pass(1).await;
+        part_at(second).await.unwrap();
+        logs.let_go_of_told();
+        assert_eq!((kept(), logs.told_versions()), (1, vec![earliest, middle, first, second]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
