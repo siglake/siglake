@@ -244,6 +244,63 @@
   that was measured (8.2 for 7.9, and 6.2 for 5.9) at the same
   instructions, and rows a thousand apart a tenth fewer.
 
+- **A phrase passes eight rows of a word at once on the way to the row it asks
+  for: of five questions that ask for a phrase, four take a twentieth less
+  time and one a sixth less. A row can cost more than it did where eight rows
+  are asked for and are not there, or are found and few of them are read: by 7
+  to 52 per cent in the two lists made for it; in the phrases measured eight
+  were asked for and not found once in 379 askings and once in 34.** A phrase
+  is looked for at the rows of its rarest word: each of its other words is
+  asked whether it has the row and which of its rows that is, the rows asked
+  for one after another in the order of the file. A word whose rows are kept
+  as the differences between them was read on a row at a time from the row
+  last asked for. Where the word is one the walk takes eight rows at a time
+  (most of its rows a byte apart), eight of its rows or more are left, the row
+  asked for is eight rows or more past the last one read and the next eight
+  bytes are eight differences of a byte each, those eight are now added up at
+  once: if the eighth row is before the row asked for all eight are passed,
+  and if it is not they are read up to that row and eight are not asked for
+  again on the way. What a word says of a row is the same, and a list that is
+  wrong is refused at the same asking with the same words. The numbers the
+  reading keeps (its place, how many rows it has read and the last of them)
+  are held apart while it reads and put back once, where they were written at
+  every row: that by itself gained nothing that could be told from where a
+  build lays the loop.
+
+  On a machine of sixteen processors, each asked again of a reader that keeps
+  what it has read: of a billion rows of logs in 98 files, in eight builds of
+  the reader each way that differ only in where the index's code lies, the
+  count of the rows that hold a phrase of four words and a word took 80.4 to
+  84.3 ms and takes 76.7 to 78.0, the phrase's own loop 2,363 to 2,543 million
+  cycles of a processor and 2,205 to 2,254 million after; and in two of those
+  builds each way the count of the rows that hold that phrase took 76.2 to
+  77.3 ms and takes 72.9 to 73.5, the count of those that hold it or a word
+  80.5 to 81.8 and 76.8 to 77.9, the count of its rows by the minute 72.2 to
+  73.7 and 68.1 to 69.2, and the count of the rows that hold a phrase of eight
+  words 31.3 to 31.6 ms and 26.3 to 26.5. Asked of lists made for it, in
+  cycles for each row of the word: rows next to one another asked for at every
+  eighth row of the file cost 3.0 to 3.2 and cost 2.2, at every sixty-fourth
+  2.7 and 0.9, at every thousandth 2.7 and 0.8; rows two apart by chance asked
+  for at every sixteenth row 5.3 and 4.3, at every thousandth 2.9 and 1.0. It
+  can cost more in two cases, and two lists show them. Where eight are found
+  and few of them are read: rows eight apart asked for at every sixteenth row
+  of the file, where the row asked for is among the eight, cost 4.5 and cost
+  4.9. Where eight are asked for and are not there: a word just under the line
+  whose rows a byte apart come seven at a time between rows two hundred apart,
+  where eight are asked for at nearly every row and hardly ever found, cost
+  13.6 and 14.6 asked for at every eighth row, 4.2 and 5.4 at every
+  sixty-fourth and 2.9 and 4.4 at every 4,096th. Where eight are found and
+  none can be passed it need not: the rows next to one another asked for at
+  every eighth row, above, have the row asked for as the eighth. In the
+  phrases measured both cases are rare. The phrase of four words asked 59.8
+  million times for a row that had to be read on to, through 190.9 million
+  rows, 68.6 per cent of them passed eight at once: eight were asked for and
+  not found 157,567 times, once in 379 askings, and found with the row asked
+  for among them 4,876 times. The phrase of eight words asked 8.3 million
+  times through 121.4 million rows, 93.0 per cent of them passed eight at
+  once: eight were asked for and not found 245,373 times, once in 34 askings,
+  and found with the row among them 111 times.
+
 - **The latest few rows the indexes chose are looked for by 32 streams, and
   not by 128.** Under a sort that keeps a few rows by the table's time
   (`order by timestamp desc limit 20`) a scan's row groups are dealt latest

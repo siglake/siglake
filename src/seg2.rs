@@ -1678,7 +1678,7 @@ impl TermRows<'_> {
     /// Where rows stand among the term's rows, for rows asked in ascending
     /// order.
     pub fn ranks(&self) -> RowRanks<'_> {
-        RowRanks { of: self, at: 0, before: 0, last: 0, asked: 0 }
+        RowRanks { of: self, at: 0, before: 0, last: 0, asked: 0, eights: !self.bitmap && mostly_a_byte_apart(&self.raw, self.rows) }
     }
 
     /// How many of the term's rows are in `set`: a bit per row of the file,
@@ -1795,6 +1795,10 @@ pub struct RowRanks<'a> {
     last: u32,
     /// The row last asked for.
     asked: u32,
+    /// Of differences: whether eight rows are passed at once where they can
+    /// be, which is where the term is walked eight rows at a time
+    /// (`mostly_a_byte_apart`).
+    eights: bool,
 }
 
 impl RowRanks<'_> {
@@ -1828,27 +1832,76 @@ impl RowRanks<'_> {
             let bit = within % 64;
             return Ok((word >> bit & 1 == 1).then(|| self.before + (word & ((1u64 << bit) - 1)).count_ones()));
         }
-        loop {
-            if self.before > 0 && self.last >= within {
-                return Ok((self.last == within).then(|| self.before - 1));
-            }
-            if self.before == of.rows {
-                return Ok(None);
-            }
-            let (mut delta, mut shift) = (0u32, 0);
-            loop {
-                let Some(&byte) = raw.get(self.at) else { bail!("index: postings end early") };
-                self.at += 1;
-                delta |= u32::from(byte & 0x7f) << shift;
-                if byte < 0x80 {
-                    break;
-                }
-                shift += 7;
-                ensure!(shift <= 28, "index: a posting is too long");
-            }
-            self.last = self.last.checked_add(delta).filter(|&r| r < of.n_rows).context("index: a posting is outside its row group")?;
-            self.before += 1;
+        // The walk's place, the rows it has read and the last of them are held here while it
+        // walks, and written back once, however it ends. As fields behind `self` they were
+        // written at every row: three stores a row, in the loop a phrase spends most in.
+        let (mut at, mut before, mut last) = (self.at, self.before, self.last);
+        let found = rank_among(of, self.eights, within, &mut at, &mut before, &mut last);
+        (self.at, self.before, self.last) = (at, before, last);
+        found
+    }
+}
+
+/// [`RowRanks::rank`] over rows held as differences: reads on from byte `at`
+/// of them, where `before` rows have been read and `last` is the last of
+/// them, until a row is `within` or past it or no row is left. A row is read
+/// as [`for_each_row`] reads one. With `eights`, eight rows that
+/// all come before `within` are passed at once.
+#[inline(always)]
+fn rank_among(of: &TermRows<'_>, eights: bool, within: u32, at: &mut usize, before: &mut u32, last: &mut u32) -> Result<Option<u32>> {
+    // Set in a byte that is not the last of its difference.
+    const CONTINUES: u64 = 0x8080_8080_8080_8080;
+    let raw: &[u8] = &of.raw;
+    loop {
+        if *before > 0 && *last >= within {
+            return Ok((*last == within).then(|| *before - 1));
         }
+        if *before == of.rows {
+            return Ok(None);
+        }
+        // Eight rows at once, where eight of the term's rows may come before the row asked:
+        // the next eight bytes are eight whole differences and the eighth row is before the row
+        // asked, so all eight are, and each is within the row group as that row is. The eight
+        // bytes are a slice of the postings or are not looked at.
+        if eights && of.rows - *before >= 8 && within - *last >= 8 {
+            if let Some(eight) = raw.get(*at..).and_then(<[u8]>::first_chunk::<8>) {
+                if u64::from_le_bytes(*eight) & CONTINUES == 0 {
+                    let eighth = u64::from(*last) + eight.iter().map(|byte| u64::from(*byte)).sum::<u64>();
+                    if eighth < u64::from(within) {
+                        #[cfg(test)]
+                        EIGHTS_PASSED.with(|passed| passed.set(passed.get() + 1));
+                        // Less than the row asked, which a `u32` counts.
+                        (*at, *before, *last) = (*at + 8, *before + 8, eighth as u32);
+                        continue;
+                    }
+                    // The row asked, or the first row past it, is among these eight, each a
+                    // byte: they are read up to it, and eight are not asked for again on the
+                    // way.
+                    for byte in eight {
+                        *at += 1;
+                        *last = last.checked_add(u32::from(*byte)).filter(|&r| r < of.n_rows).context("index: a posting is outside its row group")?;
+                        *before += 1;
+                        if *last >= within {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        let (mut delta, mut shift) = (0u32, 0);
+        loop {
+            let Some(&byte) = raw.get(*at) else { bail!("index: postings end early") };
+            *at += 1;
+            delta |= u32::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                break;
+            }
+            shift += 7;
+            ensure!(shift <= 28, "index: a posting is too long");
+        }
+        *last = last.checked_add(delta).filter(|&r| r < of.n_rows).context("index: a posting is outside its row group")?;
+        *before += 1;
     }
 }
 
@@ -1897,10 +1950,15 @@ thread_local! {
     /// a word of its set ([`Adding`]): once for a row added by itself, once
     /// for eight rows put in together.
     static WORDS_WRITTEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// For the tests alone: how many times a rank on this thread passed
+    /// eight rows at once ([`RowRanks::rank`]).
+    static EIGHTS_PASSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether a term's rows are walked eight at a time ([`for_each_row`]): where
 /// its postings have fewer bytes past one a row than an eighth of its rows.
+/// The same test says whether a rank of its rows asks for eight to pass at
+/// once ([`RowRanks::rank`]).
 /// A row 128 rows or more after the one before it takes two bytes or more,
 /// so a term has no more such rows than it has such bytes: here fewer than
 /// one row in eight. Asking for eight rows costs every row that is not one
@@ -3109,6 +3167,263 @@ mod tests {
         // A good share end well, a good many sets are refused, and eight rows went into a set
         // together many times: as many as the postings said they must, term by term (`adds_alike`).
         assert!(well > 150_000 && refused > 30_000 && together > 300_000, "{well} ended well, {refused} were refused for a set too short, eight rows were put in together {together} times");
+    }
+
+    /// [`RowRanks::rank`] as it was for rows held as differences: its place,
+    /// the rows it has read and the last of them read and written where they
+    /// are kept at every row, and a row read at each turn. What `rank` is
+    /// held to.
+    fn rank_a_row_at_a_turn(ranks: &mut RowRanks<'_>, row: u32) -> Result<Option<u32>> {
+        ensure!(row >= ranks.asked, "index: rows asked of a term out of order");
+        ranks.asked = row;
+        let of = ranks.of;
+        let Some(within) = row.checked_sub(of.first_row).filter(|within| *within < of.n_rows) else { return Ok(None) };
+        let raw: &[u8] = &of.raw;
+        assert!(!of.bitmap, "the rank of a bit a row is as it was");
+        loop {
+            if ranks.before > 0 && ranks.last >= within {
+                return Ok((ranks.last == within).then(|| ranks.before - 1));
+            }
+            if ranks.before == of.rows {
+                return Ok(None);
+            }
+            let (mut delta, mut shift) = (0u32, 0);
+            loop {
+                let Some(&byte) = raw.get(ranks.at) else { bail!("index: postings end early") };
+                ranks.at += 1;
+                delta |= u32::from(byte & 0x7f) << shift;
+                if byte < 0x80 {
+                    break;
+                }
+                shift += 7;
+                ensure!(shift <= 28, "index: a posting is too long");
+            }
+            ranks.last = ranks.last.checked_add(delta).filter(|&r| r < of.n_rows).context("index: a posting is outside its row group")?;
+            ranks.before += 1;
+        }
+    }
+
+    /// How many times the asking of a term for `asks` must pass eight rows
+    /// at once, told from where each difference begins and from the rows the
+    /// walk of a row at a turn gave (`given`, as rows of the file): before a
+    /// row asked that is eight rows or more past the last row read, with
+    /// eight rows or more left, eight differences of a byte each are passed
+    /// if the eighth row is before the row asked, and read up to the row
+    /// asked if it is not; any other row is read by itself. None in a term
+    /// that is not walked by eights. A row the walk did not give is one the
+    /// asking ends at, in an error.
+    fn eights_to_pass(postings: &[u8], rows: u32, first_row: u32, n_rows: u32, given: &[u32], asks: &[u32]) -> u64 {
+        if !mostly_a_byte_apart(postings, rows) {
+            return 0;
+        }
+        let begins: Vec<usize> = std::iter::once(0).chain(postings.iter().enumerate().filter(|(_, byte)| **byte < 0x80).map(|(at, _)| at + 1)).collect();
+        // The row group's row of the term's row `read`, counted from 1; row 0 where none is read.
+        let last = |read: usize| if read == 0 { 0 } else { given[read - 1] - first_row };
+        let (mut read, mut passed, mut asked) = (0usize, 0u64, 0u32);
+        for row in asks {
+            if *row < asked {
+                break;
+            }
+            asked = *row;
+            let Some(within) = row.checked_sub(first_row).filter(|within| *within < n_rows) else { continue };
+            while !(read > 0 && last(read) >= within || read == rows as usize) {
+                if read == given.len() {
+                    return passed;
+                }
+                let eight_whole = begins.get(read + 8) == Some(&(begins[read] + 8));
+                if rows as usize - read >= 8 && within - last(read) >= 8 && eight_whole {
+                    if given.len() - read >= 8 && last(read + 8) < within {
+                        (read, passed) = (read + 8, passed + 1);
+                        continue;
+                    }
+                    // Read up to the row asked, or to the row the walk ended before.
+                    read += 1;
+                    while last(read) < within {
+                        if read == given.len() {
+                            return passed;
+                        }
+                        read += 1;
+                    }
+                    continue;
+                }
+                read += 1;
+            }
+        }
+        passed
+    }
+
+    /// How many times eight rows were passed at once in the asking of a term
+    /// for `asks`, the asking held to the walk of a row at a turn on the way
+    /// ([`ranks_alike`]).
+    fn eights_passed(postings: &[u8], rows: u32, first_row: u32, n_rows: u32, asks: &[u32]) -> u64 {
+        times(&EIGHTS_PASSED, || ranks_alike(postings, rows, first_row, n_rows, asks)).1
+    }
+
+    /// One term's rows asked for the same rows both ways, in the order given:
+    /// what each says of each row, which must be the same, and after each
+    /// asking the place each walk has come to, the rows it has read and the
+    /// last of them, which must be the same too, an asking that ends in an
+    /// error among them. Nothing is asked after an error, as a phrase asks
+    /// nothing. And eight rows are passed at once as many times
+    /// as the postings and the rows asked say they must be
+    /// ([`eights_to_pass`]). Says what was said of each row asked, and
+    /// the error if an asking ended in one.
+    fn ranks_alike(postings: &[u8], rows: u32, first_row: u32, n_rows: u32, asks: &[u32]) -> (Vec<Option<u32>>, Option<String>) {
+        let term = TermRows { rows, first_row, n_rows, bitmap: false, raw: Cow::Borrowed(postings) };
+        let (mut old, mut new, mut said, mut end) = (term.ranks(), term.ranks(), Vec::new(), None);
+        let passed_before = EIGHTS_PASSED.with(|passed| passed.get());
+        for (asked, row) in asks.iter().enumerate() {
+            let was = rank_a_row_at_a_turn(&mut old, *row).map_err(|err| format!("{err:#}"));
+            let is = new.rank(*row).map_err(|err| format!("{err:#}"));
+            assert!(
+                was == is && (old.at, old.before, old.last, old.asked) == (new.at, new.before, new.last, new.asked),
+                "{rows} rows from row {first_row} in a row group of {n_rows}, postings {postings:?}, asked {:?}: a row at a turn {was:?} at byte {} with {} rows read to row {}, now {is:?} at byte {} with {} rows read to row {}",
+                &asks[..=asked],
+                old.at,
+                old.before,
+                old.last,
+                new.at,
+                new.before,
+                new.last
+            );
+            match is {
+                Ok(rank) => said.push(rank),
+                Err(error) => {
+                    end = Some(error);
+                    break;
+                }
+            }
+        }
+        let mut given = Vec::new();
+        let _ = for_each_row_one_by_one(postings, rows, first_row, n_rows, |row| given.push(row));
+        let (passed, to_pass) = (EIGHTS_PASSED.with(|passed| passed.get()) - passed_before, eights_to_pass(postings, rows, first_row, n_rows, &given, asks));
+        assert_eq!(passed, to_pass, "{rows} rows from row {first_row} in a row group of {n_rows}, postings {postings:?}, asked {asks:?}: eight rows passed at once");
+        (said, end)
+    }
+
+    #[test]
+    fn a_rank_among_rows_held_as_differences_is_what_it_was() {
+        // Forty rows 3 apart, from the row group's row 3 on: every row of the row group asked, the
+        // term's or not, then rows 2 apart, 7, 8, 9 and more, and one row only; from a row group
+        // that begins where a word of a set does and from two that do not; rows before the row
+        // group and after it are no term's. What is said is held to the rows themselves as well.
+        let postings = [3u8; 40];
+        for first_row in [0u32, 5, 64] {
+            for step in [1usize, 2, 7, 8, 9, 25, 40, 119, 120, 121, 500] {
+                let asks: Vec<u32> = (0..first_row + 130).step_by(step).collect();
+                let (said, end) = ranks_alike(&postings, 40, first_row, 121, &asks);
+                let wanted: Vec<Option<u32>> = asks.iter().map(|row| row.checked_sub(first_row).filter(|within| *within > 0 && *within % 3 == 0 && *within <= 120).map(|within| within / 3 - 1)).collect();
+                assert_eq!((said, end), (wanted, None), "from row {first_row}, every {step} rows");
+            }
+        }
+        // A row asked twice is said twice; a row asked after a later one is refused.
+        assert_eq!(ranks_alike(&postings, 40, 0, 121, &[30, 30, 31, 31, 120, 120, 121, 500]), (vec![Some(9), Some(9), None, None, Some(39), Some(39), None, None], None));
+        assert_eq!(ranks_alike(&postings, 40, 0, 121, &[30, 29]), (vec![Some(9)], Some("index: rows asked of a term out of order".to_string())));
+        // A term said to have fewer rows than its postings hold has no more than it is said to.
+        assert_eq!(ranks_alike(&[1; 20], 12, 0, 30, &[12, 13, 20]), (vec![Some(11), None, None], None));
+        assert_eq!(ranks_alike(&[1; 100], 92, 0, 110, &[92, 100]), (vec![Some(91), None], None));
+        assert_eq!(ranks_alike(&[1; 100], 92, 0, 110, &[100]), (vec![None], None));
+        // Postings that say one row several times: the rank is of the first of them.
+        assert_eq!(ranks_alike(&[5, 0, 0, 1, 0, 2], 6, 10, 9, &[14, 15, 16, 17, 18]), (vec![None, Some(0), Some(3), None, Some(5)], None));
+        assert_eq!(ranks_alike(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 9], 10, 0, 20, &[3, 10]), (vec![None, Some(9)], None));
+        // Postings that are wrong are refused at the asking that reads the wrong byte, and not
+        // before: a row past the row group, a difference that says more than a row's number can,
+        // one of a byte too many, and postings that end inside a difference; each by itself and
+        // after rows a byte apart, few and many. Asked for the last good row, for the row after
+        // it from before it and at once, for a row far past, and for every row.
+        for (wrong, error) in [
+            (vec![0x7fu8], "index: a posting is outside its row group"),
+            (vec![0xff, 0xff, 0xff, 0xff, 0x0f], "index: a posting is outside its row group"),
+            (vec![0x80, 0x80, 0x80, 0x80, 0x80, 0x00], "index: a posting is too long"),
+            (vec![0x81], "index: postings end early"),
+        ] {
+            for run in [0u32, 1, 7, 8, 9, 15, 16, 17, 23, 40, 47] {
+                let postings = [vec![1u8; run as usize], wrong.clone()].concat();
+                for asks in [vec![run], vec![0, run + 1], vec![run + 1], vec![run + 99], (0..=run + 1).collect()] {
+                    let (said, end) = ranks_alike(&postings, run + 1, 0, run + 100, &asks);
+                    // Rows 1 to `run` are the term's good rows: what is past them, or is asked of
+                    // a term that has none, reads the wrong difference.
+                    let good = asks.iter().take_while(|row| run > 0 && **row <= run).count();
+                    let wanted: Vec<Option<u32>> = asks[..good].iter().map(|row| row.checked_sub(1)).collect();
+                    assert_eq!((said, end.as_deref()), (wanted, (good < asks.len()).then_some(error)), "{asks:?} asked of {postings:?}");
+                }
+            }
+        }
+        // Rows so far into a row group that eight more of them cannot be counted in a `u32`.
+        let mut postings = Vec::new();
+        difference(&mut postings, u32::MAX - 300, 5);
+        postings.extend([0x7f; 39]);
+        assert_eq!(ranks_alike(&postings, 40, 0, u32::MAX, &[u32::MAX - 1]), (Vec::new(), Some("index: a posting is outside its row group".to_string())));
+        assert_eq!(ranks_alike(&postings, 40, 0, u32::MAX, &[u32::MAX - 300, u32::MAX - 100]), (vec![Some(0), None], None));
+        // What no rank can tell: that eight rows ARE passed at once, where they can be and nowhere
+        // else. Of a hundred rows a byte apart, asked for the last: twelve eights, and the four
+        // rows left read one by one. Asked for row 60: seven eights, and four rows. For row 9: one
+        // eight and a row. For row 8, or row 56: the eight it is the last of are read up to it and
+        // not passed. Asked for every row, or every fourth: none, no row asked being eight rows
+        // past the last read. For every twentieth: two before each.
+        let ones = [1u8; 100];
+        assert_eq!(ranks_alike(&ones, 100, 0, 101, &[100]), (vec![Some(99)], None));
+        for (asks, passed) in [(vec![100u32], 12), (vec![60], 7), (vec![9], 1), (vec![8], 0), (vec![56], 6), ((1..=100).collect(), 0), ((1..=100).step_by(4).collect(), 0), (vec![20, 40, 60, 80, 100], 10)] {
+            assert_eq!(eights_passed(&ones, 100, 0, 101, &asks), passed, "asked {asks:?}");
+        }
+        // Eight are not passed where fewer rows than eight are left, though the bytes are there.
+        assert_eq!(eights_passed(&[1; 100], 92, 0, 110, &[100]), 11);
+        // A longer difference among them is read by itself, and eight are passed on either side.
+        let mut postings = vec![1u8; 16];
+        postings.extend([0x80, 0x01]);
+        postings.extend([1u8; 15]);
+        assert_eq!(ranks_alike(&postings, 32, 0, 200, &[159]), (vec![Some(31)], None));
+        assert_eq!(eights_passed(&postings, 32, 0, 200, &[159]), 3);
+        // Rows that are one row: eight of them are passed where the row asked is eight rows on,
+        // and not where it is nearer, though all eight come before it.
+        assert_eq!(eights_passed(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 9], 10, 0, 20, &[3, 10]), 0);
+        assert_eq!(eights_passed(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 9], 10, 0, 20, &[10]), 1);
+        // A term walked a row at a turn passes none.
+        let mut sparse = vec![1u8; 14];
+        sparse.extend([0x80, 0x01, 0x80, 0x01]);
+        assert!(!mostly_a_byte_apart(&sparse, 16));
+        assert_eq!(ranks_alike(&sparse, 16, 0, 300, &[14, 142, 270]), (vec![Some(13), Some(14), Some(15)], None));
+        assert_eq!(eights_passed(&sparse, 16, 0, 300, &[270]), 0);
+    }
+
+    #[test]
+    fn a_rank_among_rows_held_as_differences_is_what_it_was_of_any_postings() {
+        // Two million terms by chance, their rows next to one another, up to 3 apart, up to 9, or
+        // up to 127, each asked for rows by chance in ascending order, from before its row group
+        // to past it: every row or so, rows a few apart, rows far apart, the term's own rows, or
+        // a mix. Slow where `RUST_BACKTRACE` is set, as the walk's test by chance is: every error
+        // made keeps where it was made.
+        let mut next = by_chance(0x853c_49e6_748f_ea9b);
+        let (mut postings, mut asks, mut given) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut well, mut found, mut passed) = (0u32, 0u64, 0u64);
+        for _ in 0..2_000_000 {
+            let apart = [1, 3, 9, 127][(next() % 4) as usize];
+            let (rows, first_row, n_rows) = postings_by_chance(&mut next, apart, &mut postings);
+            given.clear();
+            let _ = for_each_row_one_by_one(&postings, rows, first_row, n_rows, |row| given.push(row));
+            asks.clear();
+            let (kind, mut row) = (next() % 5, first_row.saturating_sub((next() % 3) as u32));
+            let reach = (u64::from(first_row) + u64::from(n_rows) + 2).min(u64::from(u32::MAX));
+            for _ in 0..next() % 120 {
+                let on = match kind {
+                    0 => next() % 2,
+                    1 => next() % 12,
+                    2 => next() % 600,
+                    3 => u64::from(given.get((next() % 97) as usize).copied().unwrap_or(row).saturating_sub(row)),
+                    _ => [0, 1, next() % 40, next() % 2_000][(next() % 4) as usize],
+                };
+                if u64::from(row) + on > reach {
+                    break;
+                }
+                row += on as u32;
+                asks.push(row);
+            }
+            let ((said, end), eights) = times(&EIGHTS_PASSED, || ranks_alike(&postings, rows, first_row, n_rows, &asks));
+            passed += eights;
+            well += u32::from(end.is_none());
+            found += said.iter().flatten().count() as u64;
+        }
+        assert!(well > 1_500_000 && found > 20_000_000 && passed > 400_000, "{well} ended well, {found} rows asked were the term's, eight rows were passed at once {passed} times");
     }
 
     #[test]
