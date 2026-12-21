@@ -423,7 +423,14 @@ pub fn memory_bytes() -> u64 {
 /// machine's memory.
 pub fn memory_and_whence() -> (u64, bool) {
     let machine = std::fs::read_to_string("/proc/meminfo").ok().and_then(|info| machine_bytes(&info)).unwrap_or(0);
-    let group = group_limit();
+    whence(machine, group_limit())
+}
+
+/// What a process may use on a machine of `machine` bytes of memory (zero
+/// where it could not be read) whose control groups hold it to `group`
+/// (none where they hold it to nothing), and whether that is the groups'
+/// limit and not the machine's memory.
+fn whence(machine: u64, group: Option<u64>) -> (u64, bool) {
     (lesser(machine, group), group.is_some_and(|limit| machine == 0 || limit < machine))
 }
 
@@ -607,6 +614,21 @@ mod tests {
         let (bytes, of_a_group) = memory_and_whence();
         assert_eq!(bytes, memory_bytes());
         assert!(!of_a_group || group_limit() == Some(bytes));
+    }
+
+    #[test]
+    fn the_memory_is_a_groups_only_where_a_group_has_less_than_the_machine() {
+        // No group that holds the process to anything: the machine's.
+        assert_eq!(whence(64 << 30, None), (64 << 30, false));
+        // A group under the machine: the group's limit, and said to be.
+        assert_eq!(whence(64 << 30, Some(8 << 30)), (8 << 30, true));
+        // A group over the machine, or at it, holds the process to nothing
+        // the machine does not.
+        assert_eq!(whence(64 << 30, Some(128 << 30)), (64 << 30, false));
+        assert_eq!(whence(64 << 30, Some(64 << 30)), (64 << 30, false));
+        // The machine's memory not read: a group's limit is all there is.
+        assert_eq!(whence(0, Some(8 << 30)), (8 << 30, true));
+        assert_eq!(whence(0, None), (0, false));
     }
 
     #[test]

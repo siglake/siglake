@@ -68,13 +68,17 @@
   8 GiB, 1,024 at 16, 2,048 at 24. A merge there reads again from the
   store the files that were not kept, where it read nothing back before;
   what that costs is measured under "An ingest server in a small
-  container" in docs/running.md. A server that is told `--merge-keep-mb`
-  goes by what it is told, and one that may use 32 GiB or more keeps what
-  it kept. The memory its requests may hold before one waits
-  (`--max-segments`) is likewise held to an eighth of what the process
-  may use where it was not told, and never to less than one segment an
-  ingest thread: that changes nothing for a server with 2 GiB or more a
-  thread. A server says both at its start.
+  container" in docs/running.md. The default follows the memory and
+  not the workers: a server of few workers in 16 GiB keeps 1,024 MiB
+  too, and its merges read back from the store where they did not. A
+  server that is told `--merge-keep-mb` goes by what it is told, and
+  `--merge-keep-mb 4096` gives back what was kept; one that may use
+  32 GiB or more keeps what it kept. The memory its requests may hold
+  before one waits (`--max-segments`) is likewise held to an eighth of
+  what the process may use where it was not told, and never to less than
+  one segment an ingest thread: on its defaults (as many ingest threads
+  as workers, segments of 32 MiB) that changes nothing for a server with
+  2 GiB or more a thread. A server says both at its start.
 
 ### New
 
@@ -685,13 +689,15 @@
 ### Fixed
 
 - **An ingest server with 2 GiB of memory a worker is no longer killed by
-  the load at full rate that killed 1.0.1's.** The files a server keeps for its merges are held
-  a second time by the merge that takes them, and 4,096 MiB were kept
-  whatever the memory. With the hard corpus's log records sent without
-  pause (822.8 bytes of OTLP a record), a server of 1.0.1 with eight
-  workers in a container of 16 GiB was killed for memory 116 s into the
-  load, and one with four workers in 8 GiB 47 s in; this release's
-  program before the change, 60 s and 116 s in and 34 s and 37 s in.
+  the load at full rate that killed 1.0.1's.** What a server keeps for
+  its merges costs several times its size in memory (a MiB of
+  `--merge-keep-mb` was 2.5 to 6 MiB resident in what was measured), and
+  4,096 MiB were kept whatever the memory. With the hard corpus's log
+  records sent without pause (822.8 bytes of OTLP a record), a server of
+  1.0.1 with eight workers in a container of 16 GiB was killed for
+  memory 116 s into the load, and one with four workers in 8 GiB 47 s
+  in; this release's program before the change, 60 s and 116 s in and
+  34 s and 37 s in.
   What is kept now follows the memory below 32 GiB (see "Moving from
   1.0.1"), and the same shapes hold the whole billion: 2,739,888 records
   a second (2,149.9 MiB/s) with 13.1 GiB resident at the most in 16 GiB,

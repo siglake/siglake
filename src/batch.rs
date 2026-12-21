@@ -1731,8 +1731,6 @@ impl Sources {
         number
     }
 
-    /// Forget the templates met: the strings they were numbered among are
-    /// the finished batch's.
     /// Take the room set aside for a batch's numbers.
     #[cold]
     #[inline(never)]
@@ -1742,6 +1740,8 @@ impl Sources {
         self.value_numbers.reserve(entries);
     }
 
+    /// Forget the templates met: the strings they were numbered among are
+    /// the finished batch's.
     fn forget(&mut self) {
         (self.stamp, self.sought, self.found) = (0, 0, 0);
         self.by_hash.clear();
@@ -2183,6 +2183,22 @@ mod tests {
             maps.push_template(&template);
         }
         assert_eq!(numbers(&maps), held);
+        // Rows put entry by entry take it at the batch's first row as well.
+        assert_eq!(maps.finish(&entries).len(), 1000);
+        assert_eq!(numbers(&maps), (0, 0));
+        let row = |maps: &mut MapCol| {
+            maps.keys().push(b"pod");
+            maps.values().push(b"one");
+            maps.end_row();
+        };
+        row(&mut maps);
+        assert!(numbers(&maps).0 >= 1125 && numbers(&maps).1 >= 1125, "{:?}", numbers(&maps));
+        let held = numbers(&maps);
+        for _ in 1..1000 {
+            row(&mut maps);
+        }
+        assert_eq!(numbers(&maps), held);
+        assert_eq!(maps.finish(&entries).len(), 1000);
         // And a map without them, whose template's strings are copied.
         let mut maps = MapCol::new();
         for _ in 0..1000 {

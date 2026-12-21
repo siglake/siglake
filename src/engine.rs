@@ -29,7 +29,7 @@ pub const MERGE_KEEP_MIB: u64 = 4096;
 /// so many bytes: [`MERGE_KEEP_MIB`] from 32 GiB up, and below that a
 /// sixteenth of the memory, or a quarter of what there is beyond 16 GiB
 /// where that is more, so that it falls to the sixteenth without a step.
-/// What is kept is held again, and more, by the merge that takes it: a
+/// A MiB kept is several resident ([`EngineArgs::merge_keep_mb`]): a
 /// server of four workers in 8 GiB that kept an eighth was killed for
 /// memory at its first merge of merged files, and held with a sixteenth.
 /// Memory that could not be read (zero) leaves the default as it is.
@@ -291,8 +291,10 @@ pub struct EngineArgs {
     /// them together. The default is 4096 where the process may use 32 GiB
     /// or more (its container's limit, or the machine's memory), and less
     /// below that: a sixteenth of what it may use, or a quarter of what it
-    /// has beyond 16 GiB where that is more. A merge that takes what is
-    /// kept holds about two and a half times as much while it runs.
+    /// has beyond 16 GiB where that is more. Files that wait for their
+    /// commit are kept up to as much again, counted apart, and what a
+    /// merge needs beside the files it took is in neither count: a MiB of
+    /// this was between 2.5 and 6 MiB resident under a load at full rate.
     #[arg(long, default_value_t = merge_keep_for(crate::metrics::memory_bytes()))]
     pub merge_keep_mb: u64,
     /// MiB of the write-ahead log that may be behind rows written to the
@@ -676,6 +678,13 @@ impl Engine {
     /// the table, as the table records them ([`crate::wal::record`]).
     pub fn logged(&self) -> Option<&str> {
         self.committer.logged()
+    }
+
+    /// Whether files are merged behind ingest here (`--merge`, with a store
+    /// and a catalog): only then is any file kept for its merge, whatever
+    /// `--merge-keep-mb` says.
+    pub fn merges(&self) -> bool {
+        self.merge_rt.is_some()
     }
 
     /// Flush every worker, finish every upload, make the final commit.

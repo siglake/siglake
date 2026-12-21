@@ -92,14 +92,21 @@ fn requests_budget_mib(threads: usize, workers: usize, segment_mb: usize, told: 
 }
 
 /// What a server says at its start of the memory it may use and of the two
-/// things it holds by a default that follows it.
-fn memory_line(may_use: u64, of_a_group: bool, merge_keep_mb: u64, requests_mib: usize) -> String {
+/// things it holds by a default that follows it. `merge_keep_mb` is `None`
+/// for a server that merges nothing, which keeps no file whatever the flag
+/// says.
+fn memory_line(may_use: u64, of_a_group: bool, merge_keep_mb: Option<u64>, requests_mib: usize) -> String {
     let may = match (may_use, of_a_group) {
         (0, _) => "what the process may use could not be read".to_string(),
         (bytes, true) => format!("the process may use {} MiB (its control group's limit)", bytes >> 20),
         (bytes, false) => format!("the process may use {} MiB (the machine's)", bytes >> 20),
     };
-    format!("memory: {may}; {merge_keep_mb} MiB of committed files are kept for the merges (--merge-keep-mb), and requests wait when {requests_mib} MiB of them are held (--max-segments)")
+    let kept = match merge_keep_mb {
+        None => "no files are kept for merges, since this server merges none".to_string(),
+        Some(0) => "no files are kept for the merges (--merge-keep-mb)".to_string(),
+        Some(mib) => format!("up to {mib} MiB of committed files are kept for the merges (--merge-keep-mb)"),
+    };
+    format!("memory: {may}; {kept}, and requests wait when {requests_mib} MiB of them are held (--max-segments)")
 }
 
 fn default_threads() -> usize {
@@ -140,8 +147,11 @@ pub struct ServeArgs {
     /// Memory for requests held as they arrived (in segments that are open,
     /// queued or being decoded) before requests wait, as this many segments
     /// of the full size. Zero picks twice the thread count and one for each
-    /// worker. It is counted by the MiB, so that the small segments of many
-    /// tables take what they hold and not a full segment's share each.
+    /// worker, or an eighth of the memory the process may use where that is
+    /// less (its container's limit, or the machine's memory), and never
+    /// fewer than one for each thread. It is counted by the MiB, so that
+    /// the small segments of many tables take what they hold and not a full
+    /// segment's share each.
     #[arg(long, default_value_t = 0)]
     pub max_segments: usize,
     /// Directory for the write-ahead log: a request is acknowledged once it
@@ -2908,7 +2918,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
     // A permit a MiB of what the segments hold.
     let budget = requests_budget_mib(threads, args.engine.workers, args.segment_mb, args.max_segments, may_use);
     let permits = Arc::new(Semaphore::new(budget));
-    eprintln!("{}", memory_line(may_use, of_a_group, args.engine.merge_keep_mb, budget));
+    eprintln!("{}", memory_line(may_use, of_a_group, engine.merges().then_some(args.engine.merge_keep_mb), budget));
 
     // Replay what an earlier run acknowledged but did not commit, before
     // taking new traffic.
@@ -3140,8 +3150,10 @@ mod tests {
         Request::get(format!("http://{addr}/")).header("host", addr.to_string()).body(Empty::new()).unwrap()
     }
 
-    /// A server bounds the stored bytes a merged file has sources of as
-    /// `--merge-max-file-gib` says: 128 GiB unless told, and none at 0.
+    /// The memory a server's requests may hold before one waits is what it
+    /// was where an eighth of the memory is as much, an eighth of the
+    /// memory where it is less, never under a segment a thread, and what
+    /// it is told.
     #[test]
     fn the_requests_held_follow_the_memory_only_where_it_is_small() {
         // Sixteen threads and workers, segments of 32 MiB: 1,536 MiB on a
@@ -3160,13 +3172,22 @@ mod tests {
         assert_eq!(requests_budget_mib(16, 16, 32, 100, 8 << 30), 3200);
         assert_eq!(requests_budget_mib(16, 16, 32, 4, 8 << 30), 512);
         assert_eq!(
-            memory_line(8 << 30, true, 1024, 1024),
-            "memory: the process may use 8192 MiB (its control group's limit); 1024 MiB of committed files are kept for the merges (--merge-keep-mb), and requests wait when 1024 MiB of them are held (--max-segments)"
+            memory_line(8 << 30, true, Some(1024), 1024),
+            "memory: the process may use 8192 MiB (its control group's limit); up to 1024 MiB of committed files are kept for the merges (--merge-keep-mb), and requests wait when 1024 MiB of them are held (--max-segments)"
         );
-        assert!(memory_line(61 << 30, false, 4096, 1536).starts_with("memory: the process may use 62464 MiB (the machine's); 4096 MiB"));
-        assert!(memory_line(0, false, 4096, 1536).starts_with("memory: what the process may use could not be read; 4096 MiB"));
+        assert!(memory_line(61 << 30, false, Some(4096), 1536).starts_with("memory: the process may use 62464 MiB (the machine's); up to 4096 MiB"));
+        assert!(memory_line(0, false, Some(4096), 1536).starts_with("memory: what the process may use could not be read; up to 4096 MiB"));
+        // A server that merges nothing keeps no file whatever the flag
+        // says, and one told to keep none says so.
+        assert_eq!(
+            memory_line(8 << 30, true, None, 384),
+            "memory: the process may use 8192 MiB (its control group's limit); no files are kept for merges, since this server merges none, and requests wait when 384 MiB of them are held (--max-segments)"
+        );
+        assert!(memory_line(8 << 30, true, Some(0), 384).contains("; no files are kept for the merges (--merge-keep-mb), and requests wait"));
     }
 
+    /// A server bounds the stored bytes a merged file has sources of as
+    /// `--merge-max-file-gib` says: 128 GiB unless told, and none at 0.
     #[test]
     fn a_server_bounds_a_merged_files_bytes_as_its_flag_says() {
         use clap::Parser;
