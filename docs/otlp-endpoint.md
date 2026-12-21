@@ -41,7 +41,12 @@ Over HTTP: the export request of the endpoint's kind, as protobuf
 (`content-type: application/x-protobuf`) or as JSON
 (`content-type: application/json`), as it is or compressed, with
 `content-encoding: gzip` or `zstd`. Over gRPC: one message, as it is or
-compressed with `grpc-encoding: gzip` or `zstd`.
+compressed with `grpc-encoding: gzip` or `zstd`, in a request whose
+content type begins `application/grpc`, as every gRPC client's does. A
+request at a gRPC address that does not say so is refused before
+anything else of it is looked at (415, as plain HTTP): the address
+alone does not say that a sender speaks gRPC, and a web page can have a
+browser post plain bytes to any address.
 
 A sender that can compress should. A request its sender compressed goes
 into the write-ahead log as it arrived; one sent plain is compressed for
@@ -319,7 +324,7 @@ again, once from the server the sender was given.
 | 403 | `PERMISSION_DENIED` | its token may not send to the request's workspace | no |
 | 404 | `NOT_FOUND` | no table of that name; a server of one table asked for a named one; any other path | no |
 | 413 | `RESOURCE_EXHAUSTED` | longer than it may be, as it arrives or decompressed, or of more rows than a request may hold | no |
-| 415 | `UNIMPLEMENTED` | neither `application/x-protobuf` nor `application/json`, or an encoding that is not gzip or zstd | no |
+| 415 | `UNIMPLEMENTED` | neither `application/x-protobuf` nor `application/json`, or an encoding that is not gzip or zstd; at a gRPC address, a content type that does not begin `application/grpc`, which is answered as plain HTTP with no gRPC status | no |
 | 429 | `UNAVAILABLE` | the server is well and has had no room for the request for as long as one may wait (`--max-wait-secs`), over HTTP with `Retry-After: 1`; or the request's workspace has sent what it may (`--limits`), over HTTP with `Retry-After` the seconds until it has something left | yes |
 | 503 | `UNAVAILABLE` | the server has as many tables open as it may (`--max-tables`), cannot open the table now (the catalog is away), or is stopping; over HTTP with `Retry-After: 1`. Or the same request, sent before, is still on its way into the log | yes |
 

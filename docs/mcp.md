@@ -218,16 +218,17 @@ authorization server is not served by this.
 
 A request that names an `Origin`, as a browser does for a page, is
 refused (403) unless the reader was told of that origin
-(`--allow https://app.example.com`, which may be given more than once;
-`--mcp-origin` is the same, and is kept from before `--allow` was, and
-is the flag the refusal's words name). A request that names none is
+(`--allow https://app.example.com`, which may be given more than once
+and is the one list for every address of the reader). The refusal's
+words say the origin and name the flag. A request that names none is
 answered: an agent's client names none. So it is with tokens and
 without: at this address alone a reader with tokens refuses an origin
-it was not told of. The `Origin` is held before anything else of a request, whatever
-its method: a `GET` from a page the reader was not told of is 403, not
-405. Where a request bears the header more than once, each is held, and
-one that is there and empty is refused as any the reader was not told
-of. A page of an origin the reader was told of is answered with the
+it was not told of. The `Origin` is held before anything else of a
+request, whatever its method: a `GET` from a page the reader was not
+told of is 403, not 405. Where a request bears the header more than
+once, each is held, and one that is there and empty is refused as any
+the reader was not told of. A page of an origin the reader was told of
+is answered with the
 headers that let it read the answer, and what its browser asks ahead of
 the request (`OPTIONS` with `Access-Control-Request-Method`) is answered
 204 though the address takes nothing but `POST`; no other page is sent
@@ -235,10 +236,11 @@ any such header ([sql-endpoint.md](sql-endpoint.md#asked-from-a-web-page)
 has each). At this address it is the `Origin` that is held to the list
 and not the request's `Host`: a name made to lead to the reader's
 address has that name as its host too. The name is held before a
-request comes here, by a reader without tokens, as at every address:
-on loopback always, and elsewhere once a name is listed
+request comes here, as at every address: by a reader without tokens on
+loopback always and elsewhere once a name is listed, and by a reader
+with tokens once a name is listed
 ([running.md](running.md#what-a-web-page-is-refused)). What `--allow`
-or `--mcp-origin` is given as an origin must be one as a browser writes
+is given as an origin must be one as a browser writes
 it: a scheme, `://`, a host, a port where the scheme has not its
 own, and nothing after. One of `http` or `https` written with the port
 that is its scheme's own (`https://app.example.com:443`) is taken as the

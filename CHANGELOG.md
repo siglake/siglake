@@ -4,22 +4,27 @@
 
 ### Moving from 1.0.1
 
-- **A reader without tokens refuses what a web page sends it, and on
-  loopback a name it was not told of.** Two things change for a reader
-  that ran on 1.0.1 without tokens, and nothing for one with tokens:
+- **A reader without tokens refuses a request that bears an `Origin` it
+  was not told of, and on loopback one under a name it was not told
+  of.** Three things change for a reader that ran on 1.0.1 without
+  tokens, and nothing for one with tokens:
   - What stands in front of such a reader on the same machine and hands
     on the name it was itself asked under (a proxy that keeps the outer
     `Host`, the reader on `127.0.0.1`), and a name of your own that
-    leads to `127.0.0.1`, is refused (403) until the name is listed
+    leads to its loopback address (`host.docker.internal` from a
+    container among them), is refused (403) until the name is listed
     where the reader is started: `--allow logs.example.com`. A reader
     that listens on loopback only, which is the default, answers under
-    `localhost`, a name under `.localhost` and an address in figures,
-    and under no other name it was not told of.
+    `localhost` and under an address in figures, and under no other
+    name it was not told of. A name under `.localhost` is such another:
+    `--allow .localhost` lists them all.
   - A dashboard that asks the reader straight from a browser, and one
     whose backend hands the browser's `Origin` on, is refused (403)
     until its origin is listed: `--allow https://grafana.example.com`. A
     request that bears an `Origin` the reader was not told of is refused
     at every address.
+  - A request with more than one `Host` is refused where the name is
+    held.
 
   The `siglake` client, a collector, an agent and `curl` bear no
   `Origin` and are refused for none. A reader that listens wider than
@@ -28,6 +33,10 @@
   was refused and names the flag, and
   `siglake_query_requests_refused` counts them by `why` ("What a web
   page is refused" in docs/running.md).
+- **A request at a gRPC address must say that it is gRPC**: its content
+  type begins `application/grpc`, as every gRPC client's does. One sent
+  by hand without it (`curl`) is refused with 415 until it says so. Why
+  is under Fixed.
 - **A server holds its `--wal-dir`**, by a lock on the directory and on a
   file `held` that it makes there. A server of 1.0.1 or 1.0.0 on the same
   directory takes no hold and is not stopped by one: do not run the two
@@ -83,26 +92,45 @@
 ### New
 
 - **`--allow` on a reader lists the origins whose pages may ask it and
-  the names it may be asked under** (or `SIGLAKE_ALLOW`). A reader
-  without tokens answered whoever reached its address, a page open in a
-  browser on the same machine or network among them: the browser makes
-  the page's requests from where it runs, and a page can point a name of
-  its own at an address inside the network. Such a reader now holds
-  every request, before anything else of it is looked at, to its
-  `Origin` (one that is not listed is refused) and, where it listens on
-  loopback only or once a name is listed, to the name it asks under. A
-  page of a listed origin is answered with `Access-Control-Allow-Origin`
-  naming it, and what a browser asks ahead of its request is answered;
-  no reply names every origin or allows credentials. A reader with
-  tokens refuses nothing for either, since a page has no token, and
-  told of no origin it answers as before, byte for byte. **What is
-  still open:** a reader without tokens that listens wider than
-  loopback, with no name listed, can be read by GET by a page in a
-  browser inside that network, under a name the page points at it: what
-  the reader says of itself and the names of its tables, and no rows. It
-  says so when it starts; listing the names it is asked under closes it,
-  and so do tokens. `--mcp-origin` is kept and means `--allow` with an
-  origin.
+  the names it may be asked under** (or `SIGLAKE_ALLOW`, which the flag
+  takes the place of whole). A reader without tokens answered whoever
+  reached its address, a page open in a browser on the same machine or
+  network among them: the browser makes the page's requests from where
+  it runs, and a page can point a name of its own at an address inside
+  the network. Such a reader now holds every request, before anything
+  else of it is looked at, to its `Origin` (one that is not listed is
+  refused) and, where it listens on loopback only or once a name is
+  listed, to the name it asks under. A page of a listed origin is
+  answered with `Access-Control-Allow-Origin` naming it, and what a
+  browser asks ahead of its request is answered; no reply names every
+  origin or allows credentials. What is written without a scheme is a
+  name, whatever was meant, and the reader says when it starts what it
+  took as origins and what as names. A reader with tokens refuses no
+  request for its origin, since a page has no token, and told of
+  nothing it answers as it would without the flag, byte for byte. Told
+  of a name it holds every request to its name as a reader without
+  tokens does, `/readyz`, `/api/v1/version` and `/metrics` among them,
+  which ask for no token. **What is still open:**
+  - A reader without tokens that listens wider than loopback, with no
+    name listed, can be read by GET by a page in a browser inside that
+    network, under a name the page points at it: what the reader says of
+    itself and the names of its tables, and no rows. It says so when it
+    starts. Listing the names it is asked under closes it. Tokens close
+    it but for the three addresses that ask for none, which listing the
+    names closes there too.
+  - What a page has a browser fetch by GET without reading it (an
+    image, a frame, a `fetch` told `no-cors`) bears no `Origin`, and is
+    answered under a name the reader knows: the page reads nothing, and
+    the work of the answer is done. `Sec-Fetch-Site` is not looked at.
+  - A reader on loopback behind a proxy that rewrites `Host` to the
+    reader's own address cannot see the name the proxy was asked under:
+    hold the name at the proxy.
+  - A server is not held so in this release. Without tokens, a page
+    under a name pointed at a server posts rows to it and reads its
+    `/stats` and `/metrics`; a page of another site cannot post (it
+    could through a gRPC address, which is mended: see Fixed). Run a
+    server with tokens, or keep its port from networks that browsers
+    are on.
 - **A reader answers the Model Context Protocol itself, over HTTP at
   `POST /mcp`.** A host that reaches a server by an address is given the
   reader's and a header with a token, and installs nothing. The tools,
@@ -118,10 +146,12 @@
   revisions that begin with `initialize` are answered, with nothing kept
   between requests and nothing streamed; a call is ended by closing its
   connection. A request that names an `Origin` the reader was not told of
-  is refused, whatever its method, with tokens and without. As many answers may be held for their
-  askers as the reader answers questions at once, each its rows two to
-  three times over, and one that is not taken is let go of. It is on
-  unless the reader is started with `--no-mcp`; `--allow`,
+  (`--allow` lists one, for every address) is refused, whatever its
+  method, with tokens and without, and is told which origin it was. As
+  many answers may be held for their askers as the reader answers
+  questions at once, each its rows two to three times over, and one
+  that is not taken is let go of. It is on unless the reader is started
+  with `--no-mcp`; `--allow`,
   `--mcp-max-rows` and `--mcp-max-bytes` say the rest, and `/metrics`
   counts the requests under names that are the reader's own. There is no
   OAuth. The reader's program is 0.6 MiB larger for it (0.4%). It has
@@ -719,6 +749,25 @@
   load's first request, and "at the most" is the kernel's high-water
   mark for the process.
 
+- **A server takes a request at a gRPC address only where it says that
+  it is gRPC.** In 1.0.0 and 1.0.1 a page of any site, open in a browser
+  that could reach a server without tokens, could post rows to it
+  through a gRPC address
+  (`/opentelemetry.proto.collector.logs.v1.LogsService/Export` and the
+  two for traces and metrics). The server took a POST there by its
+  address alone, over HTTP/1.1 as over HTTP/2 and whatever its content
+  type, and a browser sends a page's POST of plain bytes to another
+  site without asking ahead. The page read nothing back; rows that were
+  well formed were taken, into the server's own table or the default
+  workspace's. Now a request there is taken only where its content type
+  begins `application/grpc`, which every gRPC client sends, and which a
+  browser does not send for a page without asking ahead, an asking the
+  server answers 404. Any other is refused with 415, as plain HTTP,
+  before its token, its body or what its workspace may send is looked
+  at, and is counted as refused. A server with tokens was not open so:
+  a page has no token. The addresses of OTLP over HTTP were not either:
+  they take protobuf and JSON alone, neither of which a browser sends
+  to another site unasked.
 - **An upload in parts that will not be ended is given up in the store.** A
   store keeps the parts of an upload that is neither ended nor given up, in
   no listing and charged for, until a rule of the bucket clears them. Three

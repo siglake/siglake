@@ -911,20 +911,27 @@ only if that origin was listed where the reader was started
 (`--allow https://app.example.com`). Every other is refused with 403
 and the kind `request`, at every path and by every method, before the
 body is read, and the words say which origin it was. A request that
-bears none is not held to this: no client but a browser sends one. Such
-a reader also holds a request to the name it asks under (`Host`), on
-loopback always and elsewhere once a name is listed:
+bears none is not held to this. A client that is no browser sends none
+of its own; one that hands on the `Origin` its browser sent it, as a
+dashboard's backend may, is held to that origin as the page would be.
+Nor does a browser send one with what a page has it fetch by GET
+without reading it (an image, a frame): under a name the reader knows
+that is answered, unread. Such a reader also holds a request to the
+name it asks under (`Host`), on loopback always and elsewhere once a
+name is listed:
 [running.md](running.md#what-a-web-page-is-refused) has the whole of it,
 what changes for a reader that ran before, and what stays open.
 
-**A reader with tokens** refuses no origin. A page needs the token as
-any asker does, and sends it in `Authorization` by its own script.
+**A reader with tokens** refuses no origin but at `/mcp`. A page needs
+the token as any asker does, and sends it in `Authorization` by its own
+script. Once a name is listed such a reader holds a request to the name
+it asks under as well, at the paths that ask for no token among them.
 
 To a page of a listed origin, with tokens or without, every reply says:
 
 | | |
 |---|---|
-| `Access-Control-Allow-Origin` | the page's origin, as the browser sent it. Never `*` |
+| `Access-Control-Allow-Origin` | the page's origin, byte for byte as the browser sent it, which is a listed one in whatever case it came. Never `*` |
 | `Access-Control-Expose-Headers` | `Retry-After, WWW-Authenticate, Allow, Mcp-Session-Id`: what the page may read of a reply's headers, besides the ones a browser lets every page read (`Content-Type` among them). The reader gives no `Mcp-Session-Id` today |
 | `Vary` | `Origin`. Every reply of a reader told of any origin says it, whoever asked |
 
@@ -938,7 +945,7 @@ sends it without one:
 |---|---|
 | `Access-Control-Allow-Origin` | the page's origin |
 | `Access-Control-Allow-Methods` | `GET, POST` |
-| `Access-Control-Allow-Headers` | the headers the browser asked to send (`Access-Control-Request-Headers`), where that is one line of header names of at most 1,024 bytes, and absent otherwise |
+| `Access-Control-Allow-Headers` | the headers the browser asked to send (`Access-Control-Request-Headers`), said back as they came where that is one line of at most 1,024 bytes that holds nothing but the characters of header names, commas and spaces, and absent otherwise |
 | `Access-Control-Max-Age` | `600` |
 | `Vary` | `Origin, Access-Control-Request-Method, Access-Control-Request-Headers` |
 

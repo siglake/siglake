@@ -168,6 +168,11 @@ siglake query --listen 0.0.0.0:7280
 - With `--new-tables` a server makes the table a request names when it is
   not there. That is off by default: nothing then bounds how many tables
   senders can make.
+- A reader that listens beyond its own machine (`--listen 0.0.0.0:7280`)
+  and is told of no name holds no request to the name it asks under:
+  [what a web page is refused](#what-a-web-page-is-refused) says what a
+  page in a browser inside that network can then read of it, and how
+  `--allow` or tokens close it.
 
 A server has up to 16 named tables open at once (`--max-tables`); one that no
 request has named for five minutes is closed and opened again by the next
@@ -270,7 +275,10 @@ siglake query --table logs=s3://my-bucket/tables/logs --listen 0.0.0.0:7280
 The server takes the table's kind of telemetry alone (`--shape`, logs by
 default), does every merge itself, and keeps the table by the names in its
 own directory. A compactor can still be put beside it (`siglake compact
---table s3://...` and `--compactor` on the server).
+--table s3://...` and `--compactor` on the server). A reader that listens
+so, beyond its own machine and told of no name, holds no request to the
+name it asks under
+([what a web page is refused](#what-a-web-page-is-refused)).
 
 ## Sending
 
@@ -329,7 +337,7 @@ once: see "Requests sent again".
 | 401, 403 | with tokens: no token, or one that may not send to the workspace |
 | 404 | no table of that name (create it, or start the server with `--new-tables`) |
 | 413 | a body over 10 MiB as it arrives (`--max-body-mb`) or 256 MiB decompressed (`--max-decompressed-mb`); a gRPC message over 20 MiB (`--max-grpc-message-mb`); more than 1,048,576 rows in one request (`--max-request-rows`) |
-| 415 | neither protobuf nor JSON, or a content encoding that is not gzip, zstd or none |
+| 415 | neither protobuf nor JSON, or a content encoding that is not gzip, zstd or none; at a gRPC address, a content type that does not begin `application/grpc` |
 | 429 | send again: the server is well and has had no room for the request for four seconds (`--max-wait-secs`), or the request's workspace has sent what it may (`--limits`) |
 | 503 | send again: the server has as many tables open as it may, cannot open the table now, is stopping, or is still taking the same request |
 
@@ -424,8 +432,10 @@ A call costs what it asks of the reader and the making of its answer
 ## Tokens
 
 Without a file of tokens every request is taken and every question answered,
-as on a network of its own; but for what a web page sends a reader, which
-is refused ([below](#what-a-web-page-is-refused)). With one (`--tokens <file>`, or `SIGLAKE_TOKENS`)
+as on a network of its own; but that a reader refuses a request that bears
+an `Origin` it was not told of, or asks under a name it does not know
+where it holds names ([below](#what-a-web-page-is-refused)). With one
+(`--tokens <file>`, or `SIGLAKE_TOKENS`)
 a server takes a request only with a token that may send to its workspace,
 and a reader answers a question only with one that may ask of every
 workspace whose tables the question names (`Authorization: Bearer <token>`):
@@ -480,41 +490,57 @@ ask of some workspace.
 A reader without tokens answers whoever reaches its address, and a page
 open in a browser on the same machine or inside the same network reaches
 it: the browser makes the page's requests from where it runs. Such a
-reader refuses what a page sends it, by the two things of a request that
-show a page. The reply is 403 with `"kind": "request"`, and its words
-say which origin or name was refused and name the flag that lists one.
+reader holds every request to the two things of it that show a page, and
+refuses what fails either. The reply is 403 with `"kind": "request"`,
+and its words say which origin or name was refused and name the flag
+that lists one. Not everything a page can have a browser send is
+refused so: [what stays open](#what-stays-open-and-what-closes-it) is
+below.
 
-- **Its `Origin`.** A browser sends one with every request a page makes
-  of another site, and with every request that is neither GET nor HEAD,
-  whatever it asks. A request that bears an origin the reader was not
-  told of is refused, at every address and by every method, before
-  anything else of it is read. A client that is no browser bears none:
-  the `siglake` client, a collector, an agent, `curl` and a dashboard's
-  backend are refused for none.
+- **Its `Origin`.** A browser sends one with what a page's script asks
+  of another site so as to read the reply (`fetch`, `XMLHttpRequest`),
+  and with every request that is neither GET nor HEAD, whatever it
+  asks. A request that bears an origin the reader was not told of is
+  refused, at every address and by every method, before anything else of
+  it is read. A client that is no browser bears none of its own: the
+  `siglake` client, a collector, an agent and `curl` are refused for
+  none, and a dashboard's backend only where it hands on the `Origin`
+  its browser sent it.
 - **The name it asks under** (`Host`, and `:authority` in HTTP/2). A
   page can point a name of its own at an address inside the network and
   ask under it. The browser then takes the reader for the page's own
   site: it sends no origin with a GET, and lets the page read the reply.
-  A request under `localhost`, under a name beneath `.localhost`, under
-  an address in figures (`127.0.0.1:7280`, `[::1]:7280`, `10.0.0.5`),
-  under a listed name, or under no name at all is answered. Under any
-  other name it is refused **where the reader listens on loopback
-  only**, which is the default and is told from the address the reader
-  is bound to (127.0.0.0/8, `::1`), and **where it listens wider, once
-  any name is listed**. Where the name is held, a request with more than
-  one `Host` is refused.
+  A request under `localhost`, under an address in figures
+  (`127.0.0.1:7280`, `[::1]:7280`, `10.0.0.5`), under a listed name, or
+  under no name at all is answered. Under any other name it is refused
+  **where the reader listens on loopback only**, which is the default
+  and is told from the address the reader is bound to (127.0.0.0/8,
+  `::1`), and **where it listens wider, once any name is listed**. Where
+  the name is held, a request with more than one `Host` is refused.
+  Only `localhost` itself is known without listing. A name under it
+  (`x.localhost`) is a name like any other: not every browser answers
+  such a name itself, and one that asks a name server about it can be
+  pointed anywhere. `--allow .localhost` lists every name under it.
 
 `--allow` lists what is allowed, an origin or a name, and may be given
 more than once; without it, what the environment's `SIGLAKE_ALLOW`
-lists, with commas between.
+lists, with commas between. Given the flag at all, a reader leaves the
+environment's list out whole: the two are not put together.
 
 ```bash
-# A dashboard's pages may ask this reader from the browser, and read what they are answered.
+# A dashboard's pages may ask this reader from the browser, and read
+# what they are answered.
 siglake query --allow https://grafana.example.com
 # Behind a proxy on the same machine that keeps the name it was asked under.
 siglake query --allow logs.example.com
-# In a cluster: the Service's names, and nothing else that is a name.
-siglake query --listen 0.0.0.0:7280 --allow siglake-query --allow .svc.cluster.local
+# In a cluster, the Service `siglake-query` of the namespace
+# `observability`: each form of its name, and the balancer's.
+siglake query --listen 0.0.0.0:7280 \
+    --allow siglake-query \
+    --allow siglake-query.observability \
+    --allow siglake-query.observability.svc \
+    --allow siglake-query.observability.svc.cluster.local \
+    --allow logs.example.com
 ```
 
 An origin is written as a browser names the page: a scheme, a host, and
@@ -522,22 +548,47 @@ a port where the scheme has not its own, with no path. `null`, which a
 browser sends for a page that has no origin of its own, cannot be
 listed. A name is written alone, without a port, in any case; with a dot
 before it, it is every name under it and not the name itself. What is
-neither is refused when the reader starts, with why. `--mcp-origin` is
-kept, and means `--allow` with an origin.
+neither is refused when the reader starts, with why.
 
-**What changes for a reader that ran without tokens before 1.0.2**, and
-nothing besides:
+**What has no scheme is a name, whatever was meant.**
+`--allow grafana.example.com` lists a name the reader may be asked
+under, and not the dashboard's origin, which is
+`https://grafana.example.com`; and as any listed name does, it has a
+reader that listens wider refuse every request under a name that is not
+listed. A reader says when it starts what it took as origins and what
+as names, a line for each.
+
+**In a cluster** a Service is asked under four forms of its name,
+by how near the asker is: `siglake-query` from its own namespace,
+`siglake-query.<namespace>`, `siglake-query.<namespace>.svc`, and the
+full `siglake-query.<namespace>.svc.cluster.local` (or whatever the
+cluster's domain is); and under the name of the balancer or the Ingress
+before it, where that hands its own name on. Once any name is listed a
+request under a form that is not listed is refused, so list each that is
+used (`.svc.cluster.local` lists the full form of every Service and no
+shorter one). An address in figures is always answered: the kubelet's
+probes and a Prometheus that scrapes pods by their addresses need no
+listing. The manifests in `deploy/k8s` list nothing, since the names
+their reader is asked under are not theirs to know.
+
+**What changes for a reader that ran without tokens before 1.0.2:**
 
 - What stands in front of the reader on the same machine and hands on
   the name it was itself asked under (a proxy that keeps the outer
   `Host`, the reader on `127.0.0.1`), and a name of your own that leads
-  to `127.0.0.1`, is refused until the name is listed.
+  to the reader's loopback address (one in the machine's own file of
+  names, `host.docker.internal` from a container, a name under
+  `.localhost`), is refused until the name is listed.
 - A dashboard that asks the reader straight from the browser, and one
   whose backend hands the browser's `Origin` on, is refused until its
   origin is listed.
+- A request that bears more than one `Host` is refused where the name is
+  held: on loopback, and wider once a name is listed.
 
-**What stays open, and what closes it.** A reader that listens wider
-than loopback is asked under names nobody wrote down for it (a
+### What stays open, and what closes it
+
+**A reader without tokens that listens wider than loopback, with no
+name listed.** It is asked under names nobody wrote down for it (a
 Service's in a cluster, a container's in Compose), so until a name is
 listed it holds no request to its name. A page open in a browser inside
 that network can then read by GET, under a name it has pointed at the
@@ -551,10 +602,32 @@ says this in a line when it starts. A reader in a container listens so
 inside it, however its port is published: one published on the
 machine's `127.0.0.1` alone is reached by a browser on that machine, and
 holds no name until one is listed. Listing the names the reader is
-asked under closes it (the kubelet and Prometheus ask under the pod's
-address, which needs no listing; where a reader is only ever asked
-under addresses, `--allow localhost` names nothing new and has every
-other name refused), and so do tokens.
+asked under closes it (where a reader is only ever asked under
+addresses, `--allow localhost` names nothing new and has every other
+name refused). Tokens close what asks for a token: the rows, the names
+of the tables and what the reader says of itself at length. `/readyz`,
+`/api/v1/version` and `/metrics` but for its lines that name tables ask
+for none, and a page reads them so on a reader with tokens too, until
+names are listed there.
+
+**What a page has a browser fetch without reading it.** A browser sends
+no `Origin` with a GET that a page does not read: an image, a script, a
+frame, a navigation, a `fetch` told `no-cors`. Under a name the reader
+knows, its address in figures among them, such a request is answered.
+The page reads nothing of the reply, and the work of the answer is done
+all the same: `/held`, `/heap` and `/api/v1/tables` each cost a walk of
+what the reader holds or an asking of the catalog. No question is asked
+so, since a question is a POST. `Sec-Fetch-Site`, by which a browser
+says what kind of request it makes, is not looked at: that is not
+built. Tokens close it for every address that asks for one.
+
+**A reader on loopback behind something that rewrites `Host`.** A
+reverse proxy that sends the reader the reader's own address as `Host`,
+as nginx and Apache do unless told to hand the name on, hides from the
+reader the name the proxy itself was asked under. A page under a name it
+has pointed at the proxy then reads by GET through it; the reader sees
+its own address, and says nothing of this when it starts. Hold the name
+at the proxy: have it answer only under the names that are yours.
 
 **A page of a listed origin** is answered, and told that it may read
 its answer: every reply to it bears `Access-Control-Allow-Origin` with
@@ -570,22 +643,37 @@ each header). No reply names every origin (`*`), and none says
 script, in `Authorization`, and nothing the browser keeps for the
 reader's address is asked for.
 
-**A reader with tokens** refuses nothing for an origin or for a name: a
-page has no token unless it was given one, and with one it is an asker
-like any other. Told of no origin, such a reader answers as it did
-before 1.0.2, byte for byte. Told of one, that origin's pages are told
-that they may read, as above, and what their browser asks ahead, which
-it sends without the token, is answered before the token is asked for.
-A name listed there is held to nothing, and the reader says so when it
-starts. `/mcp` alone refuses an origin it was not told of with tokens
+**A reader with tokens** refuses no request for its origin: a page has
+no token unless it was given one, and with one it is an asker like any
+other. Told of nothing, such a reader answers as it would without
+`--allow`, byte for byte. Told of an origin, that origin's pages are
+told that they may read, as above, and what their browser asks ahead,
+which it sends without the token, is answered before the token is asked
+for. Told of a name, it holds every request to the name it asks under
+as a reader without tokens does once names are listed: at every
+address, `/readyz`, `/api/v1/version` and `/metrics` among them, and
+before a token is looked at. Told of no name it holds none, on loopback
+either. `/mcp` alone refuses an origin it was not told of with tokens
 as without ([mcp.md](mcp.md#over-http-from-the-reader-itself)).
 
 `siglake_query_requests_refused{why="origin"}` and `{why="name"}` count
-what a reader without tokens refused so, at every address but `/mcp`,
-which refuses an origin itself, in its own words (they name
-`--mcp-origin`, and not the origin), and counts it
+what a reader without tokens refused so, at every address; but an
+origin refused at `/mcp` is counted there, with tokens as without
 (`siglake_query_mcp_refused{why="origin"}`). A reader with tokens has
-neither line.
+the line for names once a name is listed, and until then neither line.
+
+**A server holds no request to its origin or to its name** in this
+release, with tokens or without: what is above is the reader's. A
+server without tokens takes what a page can have a browser send it. A
+page under a name it has pointed at the server's address is to the
+browser the server's own site: it posts rows as any sender does, and
+reads `/stats`, `/metrics` and `/heap`. A page of another site reads
+nothing and cannot post rows: a browser asks ahead of a POST of JSON,
+of protobuf or of gRPC to another site, the server answers that asking
+404, and the browser sends nothing; and what a page may post unasked,
+plain bytes with no content type, plain text or a form, is taken at no
+address (415). Run a server with tokens, with which a page has nothing
+it may send, or keep its port from networks that browsers are on.
 
 ## What a workspace may send
 
@@ -999,8 +1087,7 @@ For `siglake query`:
 | `--max-rows` | 100,000 | The most rows of an answer sent whole; a longer one is cut and says so. An answer sent as its rows are read (lines of JSON, an Arrow stream, CSV, a Parquet file) is not cut. |
 | `--max-question-bytes` | 1 MiB | The longest question (413). |
 | `--no-mcp` | off | Do not answer the Model Context Protocol at `/mcp`: the address is then none of the reader's (404). Unasked, answering it costs its code in the program, ten lines in a scrape and a line at the start; asked, a call that reads rows is a question, and its answer is held whole until it is sent. |
-| `--allow` | `SIGLAKE_ALLOW`, or none | An origin whose pages may ask the reader and read what they are answered (`https://app.example.com`), or a name the reader may be asked under (`reader.internal`, or `.internal` for every name under it); may be given more than once. A reader without tokens refuses (403) a request that bears an `Origin` not listed, and, where it listens on loopback only or once any name is listed, one under a name that is neither `localhost`, beneath `.localhost`, an address in figures nor listed. A reader with tokens refuses nothing for either ([what a web page is refused](#what-a-web-page-is-refused)). |
-| `--mcp-origin` | none | The same as `--allow` with an origin, and kept from before that flag was; may be given more than once. At `/mcp` a request that names an origin given by neither flag is refused (403), whatever its method and with tokens or without, and one that names none, as an agent's client does, is answered. One of `http` or `https` written with its scheme's own port (`:80`, `:443`) is taken without it, as a browser sends it. What is no origin (one with a path, or without a scheme or a host, or with a port that is no number) is refused when the reader starts. |
+| `--allow` | `SIGLAKE_ALLOW`, or none | An origin whose pages may ask the reader and read what they are answered (`https://app.example.com`, with its scheme), or a name the reader may be asked under (`reader.internal`, or `.internal` for every name under it); may be given more than once, and where it is given the environment's list is left out whole. What has no scheme is a name, whatever was meant. A reader without tokens refuses (403) a request that bears an `Origin` not listed, and, where it listens on loopback only or once any name is listed, one under a name that is neither `localhost`, an address in figures nor listed. A reader with tokens refuses no origin but at `/mcp`, and holds a request to its name once a name is listed ([what a web page is refused](#what-a-web-page-is-refused)). |
 | `--mcp-max-rows` | 10,000 | The most rows a call at `/mcp` may ask for; it is answered 100 unless it says. |
 | `--mcp-max-bytes` | 1 MiB | The most bytes of rows a call at `/mcp` may ask for; it is answered 32,768 unless it says. The reader holds an answer whole until it is sent: its rows 2.0 times over, and up to 3.0 where they are full of what JSON escapes; more while it is made ([mcp.md](mcp.md#what-a-call-may-take)). |
 | `--limits` | `SIGLAKE_LIMITS`, or none | The file of limits a server is given ([what a workspace may ask at once](#what-a-workspace-may-ask-at-once)): of it a reader takes `questions_at_once`. |
@@ -1482,8 +1569,10 @@ does not take a reader out for one asker's question.
   looks at the table, which come a commit interval apart, and after a
   merge has ended it looks once more. Whoever stops a server to read the
   table it leaves waits for that, not for the last commit.
-- **What a reader without tokens refused for showing a web page**:
-  `siglake_query_requests_refused` by why, `origin` or `name`
+- **What a reader refused for its origin or for the name it asked
+  under**: `siglake_query_requests_refused` by why, `origin` or `name`,
+  on a reader without tokens, and `name` alone on one with tokens that
+  was told of a name
   ([what a web page is refused](#what-a-web-page-is-refused)). A count
   that rises is a page that tried, or a dashboard, a proxy or a name of
   your own that is to be listed (`--allow`): the reply's words say

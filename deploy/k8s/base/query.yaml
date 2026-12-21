@@ -54,6 +54,7 @@ spec:
             - query
             - --table=logs=$(SIGLAKE_TABLE)
             - --region=$(AWS_REGION)
+            # Wide, and told of no name (--allow): why, and what a web page can then read, is in docs/running.md, "What a web page is refused".
             - --listen=0.0.0.0:7280
           envFrom:
             - configMapRef: {name: siglake}
