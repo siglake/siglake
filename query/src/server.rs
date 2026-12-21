@@ -3255,6 +3255,43 @@ mod tests {
         questions.shutdown_timeout(Duration::from_secs(2));
     }
 
+    /// And that is an end at which the reader lets go of what it holds
+    /// past its allowance ([`crate::settle`]), as the end of a question
+    /// answered is: here the footers held before a question that reads
+    /// none, asked over the wire, whose asker goes before any reply.
+    #[test]
+    fn a_question_whose_asker_has_gone_is_an_end_that_settles() {
+        use crate::settle::tests as settle;
+        use std::io::Write;
+        let questions = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let engine = Arc::new(questions.block_on(async {
+            let engine = settle::reader("ends-asker-gone-served", settle::a_byte()).await;
+            settle::holding(&engine).await;
+            engine
+        }));
+        let (before, begun) = (settle::done(&engine), settle::begun(&engine));
+        let (bound, at) = tokio::sync::oneshot::channel();
+        questions.spawn(serve_and_say(Endpoint::new(engine.clone(), None, true, Limits::default()), "127.0.0.1:0".parse().unwrap(), Some(bound)));
+        let at = at.blocking_recv().unwrap();
+        let mut asker = std::net::TcpStream::connect(at).unwrap();
+        asker.write_all(post("application/json", r#"{"query": "select sum(value % 7) as n from generate_series(1, 1000000000000)"}"#).replace("connection: close\r\n", "").as_bytes()).unwrap();
+        // Taken up by the reader, not only by the server: a question whose asker goes before that has no end, having had no beginning.
+        let began = Instant::now();
+        while !under_way(at, 1) || settle::begun(&engine) == begun {
+            assert!(began.elapsed() < settle::LONG, "the question was not taken up");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!((settle::done(&engine), settle::held(&engine)), (before, settle::FILES as usize), "under way");
+        drop(asker);
+        let gone = Instant::now();
+        while settle::done(&engine) == before {
+            assert!(gone.elapsed() < settle::LONG, "nothing was let go of after the asker went: the server counts none under way, {}", under_way(at, 0));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!((settle::done(&engine) - before, settle::held(&engine)), (1, 0));
+        questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
     #[test]
     fn a_question_let_go_of_is_refused_memory_before_its_tasks_have_ended() {
         use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};

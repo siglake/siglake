@@ -53,15 +53,103 @@ pub(crate) struct Settling {
     /// [`IDLE`], [`UNDER_WAY`] or [`OWED`]: one settling at a time, and
     /// none left out.
     asked: AtomicU8,
-    /// For tests: a settling waits this long before it begins, or this
-    /// long with [`Settling::one`] held once it is done; and how many
-    /// have been done, and how many were under way at once at the most.
+    /// For tests: where a settling waits while a test holds it there
+    /// ([`Latch`]), before it begins and with [`Settling::one`] held once
+    /// it has taken out what goes; where it has counted what is held and
+    /// taken nothing out yet; where what was taken out is freed, by
+    /// a settling or by the beginning of a question that lets go itself;
+    /// how long a settling waits before it begins where the thread that
+    /// would let it go on is the one it is done on; how many questions
+    /// have come to their beginning, how many settlings have been done,
+    /// and how many were under way at once at the most.
     #[cfg(test)]
-    pub(crate) slow: Mutex<(Option<std::time::Duration>, Option<std::time::Duration>)>,
+    pub(crate) before: Arc<Latch>,
+    #[cfg(test)]
+    pub(crate) within: Arc<Latch>,
+    #[cfg(test)]
+    pub(crate) counted: Arc<Latch>,
+    #[cfg(test)]
+    pub(crate) freeing: Arc<Latch>,
+    #[cfg(test)]
+    pub(crate) slow: Mutex<Option<std::time::Duration>>,
+    #[cfg(test)]
+    pub(crate) begun: AtomicUsize,
     #[cfg(test)]
     pub(crate) done: AtomicUsize,
     #[cfg(test)]
     at_once: (AtomicUsize, AtomicUsize),
+}
+
+/// For tests: a place in the code where whoever comes to it waits for as
+/// long as a test holds it closed. The test is told how many have come,
+/// so it need not go by the clock to know that one is there. A test that
+/// fails with a latch closed is to end all the same, and its runtime does
+/// not end while a thread of its own waits: the latch opens when the test
+/// lets go of its hold on it ([`Closed`]), as it does when it fails, and
+/// whoever waits there goes on after [`Latch::LONGEST`] whatever the test
+/// does.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Latch {
+    /// Whether it is closed, and how many have come to it.
+    state: Mutex<(bool, usize)>,
+    opened: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl Latch {
+    /// Twice what a test waits for anything: the test has failed by then.
+    const LONGEST: std::time::Duration = std::time::Duration::from_secs(120);
+
+    fn state(&self) -> MutexGuard<'_, (bool, usize)> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Closed from now, until it is opened or what is returned is let go
+    /// of.
+    pub(crate) fn closed(self: &Arc<Self>) -> Closed {
+        self.state().0 = true;
+        Closed(self.clone())
+    }
+
+    pub(crate) fn open(&self) {
+        self.state().0 = false;
+        self.opened.notify_all();
+    }
+
+    /// How many have come to it, waiting there still or gone on.
+    pub(crate) fn came(&self) -> usize {
+        self.state().1
+    }
+
+    fn pass(&self) {
+        let mut state = self.state();
+        state.1 += 1;
+        drop(self.opened.wait_timeout_while(state, Self::LONGEST, |state| state.0));
+    }
+}
+
+/// For tests: a test's hold on a latch it closed.
+#[cfg(test)]
+pub(crate) struct Closed(Arc<Latch>);
+
+#[cfg(test)]
+impl Drop for Closed {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
+/// For tests: taken out of the caches with the rest, it comes to
+/// [`Settling::freeing`] where the rest is freed.
+#[cfg(test)]
+struct Freeing(Arc<Latch>);
+
+#[cfg(test)]
+impl Drop for Freeing {
+    fn drop(&mut self) {
+        self.0.pass();
+    }
 }
 
 impl Settling {
@@ -74,7 +162,17 @@ impl Settling {
             under_way: AtomicUsize::new(0),
             asked: AtomicU8::new(IDLE),
             #[cfg(test)]
+            before: Default::default(),
+            #[cfg(test)]
+            within: Default::default(),
+            #[cfg(test)]
+            counted: Default::default(),
+            #[cfg(test)]
+            freeing: Default::default(),
+            #[cfg(test)]
             slow: Default::default(),
+            #[cfg(test)]
+            begun: Default::default(),
             #[cfg(test)]
             done: Default::default(),
             #[cfg(test)]
@@ -103,6 +201,8 @@ impl Settling {
     /// here, by the question and within its time, after a settling that is
     /// under way.
     pub(crate) fn begin(self: &Arc<Self>) -> Ended {
+        #[cfg(test)]
+        self.begun.fetch_add(1, SeqCst);
         if self.keeps_nothing() {
             let one = self.one();
             self.under_way.fetch_add(1, SeqCst);
@@ -120,6 +220,8 @@ impl Settling {
     /// between questions. What is returned is freed where it is dropped.
     fn let_go(&self) -> Parted {
         let mut gone = Parted::default();
+        #[cfg(test)]
+        gone.add(Parted::of(Freeing(self.freeing.clone())));
         for (_, table) in &self.registry.all() {
             if !self.keep_data {
                 gone.add(table.packs.forget());
@@ -143,7 +245,9 @@ impl Settling {
     /// 2. the directories' lists of terms, without which a term is found in
     ///    its block, a round before its rows, and footers as a scan reads
     ///    them, which are then held packed and made again when asked for,
-    ///    with no request: both by when they were asked for;
+    ///    with no request: both by when they were asked for. A footer not
+    ///    yet packed when it is counted has nothing to be held in, and
+    ///    goes altogether;
     /// 3. what is left of the directories, a fortieth of what they were, and
     ///    of the footers, a ninth: without it a file's data is read a round
     ///    later.
@@ -188,9 +292,19 @@ impl Settling {
                 if goes > 0 {
                     bytes -= goes as u64;
                     gone[*table][what].insert(path.clone());
+                    // With no packed form when it was counted, it goes
+                    // altogether: a footer is packed on a thread of its
+                    // own, and a packed form that lands before the footer
+                    // is taken out was not counted, and would be kept past
+                    // the allowance.
+                    if what == 2 && size == lists {
+                        gone[*table][4].insert(path.clone());
+                    }
                 }
             }
         }
+        #[cfg(test)]
+        self.counted.pass();
         for ((_, table), [runs, lists, whole, indexes, footers]) in tables.iter().zip(&gone) {
             parted.add(table.indexes.retain(|path| !indexes.contains(path)));
             parted.add(table.indexes.hold_less(|path| runs.contains(path), |path| lists.contains(path)));
@@ -231,34 +345,33 @@ impl Settling {
     /// One settling: what the reader does not keep is taken out of the
     /// caches with [`Settling::one`] held, and freed after it.
     fn settle(&self) {
-        #[cfg(test)]
-        let slow = *self.slow.lock().expect("a test's wait");
-        #[cfg(test)]
-        if let Some(first) = slow.0 {
-            std::thread::sleep(first);
-        }
-        let one = self.one();
+        // Counted from before the lock: a second one under way beside
+        // this would wait for it there, and is to be seen.
         #[cfg(test)]
         {
             let at_once = self.at_once.0.fetch_add(1, SeqCst) + 1;
             self.at_once.1.fetch_max(at_once, SeqCst);
+            let slow = *self.slow.lock().expect("a test's wait");
+            if let Some(slow) = slow {
+                std::thread::sleep(slow);
+            }
+            self.before.pass();
         }
+        let one = self.one();
         // In a reader that keeps nothing, a question under way let go of
         // everything as it began, and what is held now it has read since,
         // or a question beside it has: it finds that again while it runs,
         // as it would have before, and the last of them to end settles.
         let gone = if self.keeps_nothing() && self.under_way.load(SeqCst) > 0 { Parted::default() } else { self.let_go() };
         #[cfg(test)]
-        {
-            if let Some(held) = slow.1 {
-                std::thread::sleep(held);
-            }
-            self.at_once.0.fetch_sub(1, SeqCst);
-        }
+        self.within.pass();
         drop(one);
         drop(gone);
         #[cfg(test)]
-        self.done.fetch_add(1, SeqCst);
+        {
+            self.at_once.0.fetch_sub(1, SeqCst);
+            self.done.fetch_add(1, SeqCst);
+        }
     }
 
     /// Whether no settling is under way or asked for.
@@ -267,7 +380,8 @@ impl Settling {
         self.asked.load(SeqCst) == IDLE
     }
 
-    /// The most settlings that were under way at once.
+    /// The most settlings that were under way at once, each from before
+    /// it waited for [`Settling::one`] until it had freed what it took.
     #[cfg(test)]
     pub(crate) fn most_at_once(&self) -> usize {
         self.at_once.1.load(SeqCst)
@@ -325,8 +439,9 @@ impl Drop for Run {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use siglake::batch::Shape;
@@ -335,21 +450,37 @@ mod tests {
     use crate::short::tests::{made, put_as, records};
     use crate::{Engine, Options, Unanswered, Within};
 
+    use super::Latch;
+
     /// Reads every file's rows, and so its footer.
-    const ALL: &str = "select max(length(body)) from logs";
+    pub(crate) const ALL: &str = "select max(length(body)) from logs";
     /// Reads nothing of any file.
     const COUNT: &str = "select count(*) from logs";
-    const FILES: u64 = 4;
+    pub(crate) const FILES: u64 = 4;
+    /// Longer than anything here takes on a machine that does it at all:
+    /// what waits this long has failed, and no test goes by it otherwise.
+    pub(crate) const LONG: Duration = Duration::from_secs(60);
 
     /// A reader of a table of four files of a hundred rows, new under a
     /// directory named for `what`, that has read the table's version.
-    async fn reader(what: &str, options: Options) -> Engine {
+    ///
+    /// Two things a reader does beside its questions are left out of it,
+    /// because these tests count what an end leaves and neither waits for
+    /// an end. It asks for no footer ahead: one asked for so is read by a
+    /// task that is not its question's to wait for or to end, and which a
+    /// machine with much else to do may give its turn when the question
+    /// has ended and a settling has been done; the footer is then held
+    /// until the next end, or read once more than a test counts. And it
+    /// keeps footers whole, none packed: a footer is packed on a thread of
+    /// its own, and a packed form that lands while a settling takes footers
+    /// out is not in what the settling counted, and stays.
+    pub(crate) async fn reader(what: &str, options: Options) -> Engine {
         let dir = crate::kept::tests::scratch(what);
         let (location, store, mut table) = made(&dir, "logs").await;
         for file in 0..FILES as usize {
             put_as(&store, &mut table, &format!("f{file}"), &records(file * 100, 100, "prompt"), Shape::Otel, false, &ParquetOptions { row_group_rows: 1000, ..ParquetOptions::default() }).await;
         }
-        let engine = Engine::with_catalog(&[("logs".to_string(), location)], &options, None).unwrap();
+        let engine = Engine::with_catalog(&[("logs".to_string(), location)], &Options { footers_ahead: false, whole_footers: true, ..options }, None).unwrap();
         engine.run(COUNT).await.unwrap();
         settled(&engine).await;
         engine
@@ -357,7 +488,7 @@ mod tests {
 
     /// A reader that keeps a byte of the files' metadata between
     /// questions: whatever a question read of it is past the allowance.
-    fn a_byte() -> Options {
+    pub(crate) fn a_byte() -> Options {
         Options { metadata_cache_bytes: 1, ..Options::default() }
     }
 
@@ -367,7 +498,7 @@ mod tests {
     }
 
     /// The footers held, and those read from the store so far.
-    fn held(engine: &Engine) -> usize {
+    pub(crate) fn held(engine: &Engine) -> usize {
         engine.tables().iter().map(|(_, table)| table.footers.asked().len()).sum()
     }
 
@@ -375,26 +506,57 @@ mod tests {
         engine.tables().iter().map(|(_, table)| table.footers.read.load(Relaxed)).sum()
     }
 
-    fn done(engine: &Engine) -> usize {
+    pub(crate) fn done(engine: &Engine) -> usize {
         engine.settling.done.load(SeqCst)
     }
 
+    /// The questions that have come to their beginning so far.
+    pub(crate) fn begun(engine: &Engine) -> usize {
+        engine.settling.begun.load(SeqCst)
+    }
+
     /// Until no settling is under way or asked for.
-    async fn settled(engine: &Engine) {
+    pub(crate) async fn settled(engine: &Engine) {
         let waited = std::time::Instant::now();
         while !engine.settling.idle() {
-            assert!(waited.elapsed() < Duration::from_secs(30), "a settling did not end");
+            assert!(waited.elapsed() < LONG, "a settling did not end");
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
 
-    /// Until a settling holds the lock it takes things out under.
-    async fn settling(engine: &Engine) {
+    /// The tasks there are on this runtime.
+    fn tasks() -> usize {
+        tokio::runtime::Handle::current().metrics().num_alive_tasks()
+    }
+
+    /// Until there are no more tasks on this runtime than `before`: those
+    /// of a question let go of end after it, each at the end of its turn
+    /// on a thread.
+    async fn ended(before: usize) {
         let waited = std::time::Instant::now();
-        while engine.settling.at_once.0.load(SeqCst) == 0 {
-            assert!(waited.elapsed() < Duration::from_secs(30), "no settling began");
+        while tasks() > before {
+            assert!(waited.elapsed() < LONG, "the tasks of a question let go of did not end");
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+    }
+
+    /// Until more have come to `latch` than the `before` that had.
+    async fn came(latch: &Latch, before: usize) {
+        let waited = std::time::Instant::now();
+        while latch.came() <= before {
+            assert!(waited.elapsed() < LONG, "nothing came to where a test held it");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Every footer held, past the allowance of a reader that keeps a
+    /// byte, as a question leaves them whose end did not settle: so that
+    /// an end which reads nothing itself is seen to let go of something.
+    pub(crate) async fn holding(engine: &Engine) {
+        engine.settling.asked.store(super::UNDER_WAY, SeqCst);
+        engine.run(ALL).await.unwrap();
+        engine.settling.asked.store(super::IDLE, SeqCst);
+        assert_eq!(held(engine), FILES as usize);
     }
 
     /// What a question took past the allowance is let go of when the
@@ -422,10 +584,12 @@ mod tests {
     }
 
     /// When it is out of time: its beginning takes longer than it may take
-    /// in all.
+    /// in all, so it has read nothing itself, and what is let go of was
+    /// held before it.
     #[tokio::test]
     async fn a_question_out_of_time_is_an_end_that_settles() {
         let engine = reader("ends-late", a_byte()).await;
+        holding(&engine).await;
         let before = done(&engine);
         *engine.slow_to_begin.lock().unwrap() = Some(Duration::from_millis(50));
         let late = engine.run_within(ALL, Within { time: Some(Duration::from_millis(10)), ..Within::default() }).await;
@@ -434,16 +598,18 @@ mod tests {
     }
 
     /// When whoever asked lets go of it part way, as a client that goes
-    /// away does.
+    /// away does: with every footer held before it, whatever it had come
+    /// to read itself.
     #[tokio::test]
     async fn a_question_let_go_of_by_its_asker_is_an_end_that_settles() {
         let engine = reader("ends-let-go", a_byte()).await;
+        holding(&engine).await;
         let before = done(&engine);
         {
             let asking = engine.run(ALL);
             tokio::pin!(asking);
             assert!(futures::poll!(asking.as_mut()).is_pending());
-            assert_eq!(done(&engine), before, "under way");
+            assert_eq!((done(&engine), held(&engine)), (before, FILES as usize), "under way");
         }
         assert_eq!((done(&engine) - before, held(&engine)), (1, 0));
     }
@@ -473,6 +639,28 @@ mod tests {
         assert_eq!((done(&engine) - before, held(&engine)), (1, 0));
     }
 
+    /// And on a runtime of several threads, as the server's is, where
+    /// the settling is done on a thread that answers nobody: rows let go
+    /// of half read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rows_let_go_of_half_read_are_an_end_that_settles_on_a_runtime_of_several_threads() {
+        let engine = reader("ends-half-read-threads", a_byte()).await;
+        let _closed = engine.settling.before.closed();
+        let (before, there) = (done(&engine), tasks());
+        let mut rows = engine.rows_within("select body from logs", Within::default()).await.unwrap_or_else(|why| panic!("{why}"));
+        assert!(rows.next().await.is_some_and(|rows| rows.is_ok()));
+        assert!(held(&engine) > 0 && engine.settling.idle(), "under way");
+        drop(rows);
+        // Asked for by the end and not done by it: it waits where this holds it, on a thread of its own.
+        assert!(!engine.settling.idle() && done(&engine) == before && held(&engine) > 0);
+        // A task that read for the question and is in its turn on a thread may ask for a footer yet: what the settling leaves is
+        // counted when they have ended.
+        ended(there).await;
+        engine.settling.before.open();
+        settled(&engine).await;
+        assert_eq!((done(&engine) - before, held(&engine)), (1, 0));
+    }
+
     /// A settling that was asked for and is never run, as one given to a
     /// runtime that is shutting down is not, leaves none under way: the
     /// next question to end asks for one again.
@@ -487,23 +675,46 @@ mod tests {
         assert_eq!((done(&engine) - before, held(&engine)), (1, 0));
     }
 
-    /// By default a question lets go of nothing as it begins and waits for
-    /// no settling: one that begins while a settling is under way, and
-    /// holds its lock for two seconds, has begun and is answered long
-    /// before the settling has ended.
+    /// `sql` asked on a thread of its own, and its answer's `stats`: so
+    /// that a question which waits where it is not to is seen to, by the
+    /// test that goes on beside it.
+    fn asking(engine: &Arc<Engine>, sql: &'static str) -> tokio::task::JoinHandle<serde_json::Value> {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.run(sql).await.unwrap().stats })
+    }
+
+    /// By default a question lets go of nothing as it begins: what the
+    /// one before it took past the allowance is held still when it has
+    /// been answered, the settling that one's end asked for not having
+    /// begun, and it read none of it again.
     #[tokio::test(flavor = "multi_thread")]
-    async fn by_default_a_question_neither_settles_as_it_begins_nor_waits_for_a_settling() {
-        let engine = reader("waits-for-none", a_byte()).await;
-        *engine.settling.slow.lock().unwrap() = (None, Some(Duration::from_secs(2)));
+    async fn by_default_a_question_lets_go_of_nothing_as_it_begins() {
+        let engine = reader("begins-with-all", a_byte()).await;
+        let _closed = engine.settling.before.closed();
         let before = done(&engine);
         engine.run(ALL).await.unwrap();
-        settling(&engine).await;
-        let asked = std::time::Instant::now();
-        let stats = engine.run(ALL).await.unwrap().stats;
-        let waited = asked.elapsed();
-        assert!(!engine.settling.idle() && done(&engine) == before, "the settling was to be under way still");
-        assert!(stats["begin_ms"].as_f64().unwrap() < 1000.0 && waited < Duration::from_secs(1), "waited {waited:?}: {stats}");
-        *engine.settling.slow.lock().unwrap() = (None, None);
+        engine.run(ALL).await.unwrap();
+        assert_eq!((done(&engine), read(&engine), held(&engine)), (before, FILES, FILES as usize), "a question let go of what was held as it began");
+        engine.settling.before.open();
+        settled(&engine).await;
+        assert_eq!((done(&engine) - before, held(&engine)), (2, 0));
+    }
+
+    /// And it waits for no settling: one that begins while a settling is
+    /// under way and holds its lock is answered with the settling there
+    /// still, for as long as this holds it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn by_default_a_question_neither_settles_as_it_begins_nor_waits_for_a_settling() {
+        let engine = Arc::new(reader("waits-for-none", a_byte()).await);
+        let _closed = engine.settling.within.closed();
+        let (before, there) = (done(&engine), engine.settling.within.came());
+        engine.run(ALL).await.unwrap();
+        came(&engine.settling.within, there).await;
+        let answered = tokio::time::timeout(LONG, asking(&engine, ALL)).await;
+        let under_way = !engine.settling.idle() && done(&engine) == before;
+        engine.settling.within.open();
+        answered.expect("a question waited for a settling").unwrap();
+        assert!(under_way, "the settling was to be under way still");
         settled(&engine).await;
         // One settling at a time, and one more for the question that ended meanwhile.
         assert_eq!((done(&engine) - before, engine.settling.most_at_once(), held(&engine)), (2, 1, 0));
@@ -515,16 +726,75 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_question_that_ends_while_a_settling_is_under_way_has_one_done_after_it() {
         let engine = reader("owed", a_byte()).await;
-        *engine.settling.slow.lock().unwrap() = (None, Some(Duration::from_secs(1)));
-        let before = done(&engine);
+        let _closed = engine.settling.within.closed();
+        let (before, there) = (done(&engine), engine.settling.within.came());
         engine.run(ALL).await.unwrap();
-        settling(&engine).await;
+        came(&engine.settling.within, there).await;
         for _ in 0..3 {
             engine.run(ALL).await.unwrap();
         }
         assert!(held(&engine) > 0 && done(&engine) == before, "the settling was to be under way still");
+        engine.settling.within.open();
         settled(&engine).await;
         assert_eq!((done(&engine) - before, engine.settling.most_at_once(), held(&engine)), (2, 1, 0));
+    }
+
+    /// A footer with no packed form when a settling counts what is held
+    /// goes altogether. Its packed form is made on a thread of its own,
+    /// and one that lands when the settling has counted and before it
+    /// takes the footer out was not counted: kept, it would be held past
+    /// the allowance until the next question ended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_packed_form_that_lands_while_a_settling_takes_footers_out_is_not_kept() {
+        let engine = reader("packed-meanwhile", a_byte()).await;
+        let _closed = engine.settling.counted.closed();
+        let (before, there) = (done(&engine), engine.settling.counted.came());
+        engine.run(ALL).await.unwrap();
+        came(&engine.settling.counted, there).await;
+        let tables = engine.tables();
+        let footers = &tables[0].1.footers;
+        let counted = footers.asked();
+        assert!(counted.len() == FILES as usize && counted.iter().all(|(_, _, whole, packed)| *whole > 0 && *packed == 0), "{counted:?}");
+        footers.pack_lands(&counted[0].1);
+        engine.settling.counted.open();
+        settled(&engine).await;
+        assert_eq!((done(&engine) - before, held(&engine)), (1, 0));
+    }
+
+    /// What a settling took out of the caches is freed when it has let go
+    /// of its lock: while it frees, the lock is there to be had.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_settling_took_out_is_freed_after_its_lock_is_let_go_of() {
+        let engine = reader("freed-after", a_byte()).await;
+        let _closed = engine.settling.freeing.closed();
+        let there = engine.settling.freeing.came();
+        engine.run(ALL).await.unwrap();
+        came(&engine.settling.freeing, there).await;
+        let (free, held) = (engine.settling.one.try_lock().is_ok(), held(&engine));
+        engine.settling.freeing.open();
+        assert!(free, "freed with the settling's lock held");
+        assert_eq!(held, 0, "freed, and held still");
+        settled(&engine).await;
+    }
+
+    /// And so is what the beginning of a question took out in a reader
+    /// that keeps nothing, which the next question to begin waits for the
+    /// same lock of.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_beginning_took_out_is_freed_after_its_lock_is_let_go_of_in_a_reader_that_keeps_nothing() {
+        let engine = Arc::new(reader("freed-after-begun", nothing()).await);
+        let _closed = engine.settling.freeing.closed();
+        let (there, before) = (engine.settling.freeing.came(), done(&engine));
+        let answer = asking(&engine, ALL);
+        came(&engine.settling.freeing, there).await;
+        // The question's own beginning, no settling: none has been asked for since.
+        let free = engine.settling.one.try_lock().is_ok();
+        let beginning = engine.settling.idle() && done(&engine) == before;
+        engine.settling.freeing.open();
+        assert!(free, "freed with the lock held that the next question to begin waits for");
+        assert!(beginning, "it was a settling that freed");
+        answer.await.unwrap();
+        settled(&engine).await;
     }
 
     /// A reader that keeps nothing lets go of everything as a question
@@ -534,29 +804,44 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_reader_that_keeps_nothing_lets_go_of_everything_as_a_question_begins() {
         let engine = reader("keeps-nothing", nothing()).await;
-        *engine.settling.slow.lock().unwrap() = (Some(Duration::from_millis(500)), None);
+        let _closed = engine.settling.before.closed();
+        let before = done(&engine);
         engine.run(ALL).await.unwrap();
-        assert_eq!((read(&engine), held(&engine)), (FILES, FILES as usize), "the settling was not to have begun");
+        assert_eq!((read(&engine), held(&engine), done(&engine)), (FILES, FILES as usize, before), "the settling was not to have begun");
         engine.run(ALL).await.unwrap();
-        assert_eq!(read(&engine), 2 * FILES, "a question found what the one before it held");
+        assert_eq!((read(&engine), done(&engine)), (2 * FILES, before), "a question found what the one before it held");
+        engine.settling.before.open();
         settled(&engine).await;
         assert_eq!(held(&engine), 0);
     }
 
     /// And it waits for a settling that is under way, within its time, and
-    /// says so: `begin_ms` holds the wait, and the question's time holds
+    /// says so: it is not answered while this holds the settling with its
+    /// lock, `begin_ms` holds that wait, and the question's time holds
     /// `begin_ms`.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_reader_that_keeps_nothing_waits_as_a_question_begins_for_a_settling_under_way() {
-        let engine = reader("keeps-nothing-waits", nothing()).await;
-        *engine.settling.slow.lock().unwrap() = (None, Some(Duration::from_millis(500)));
+        let engine = Arc::new(reader("keeps-nothing-waits", nothing()).await);
+        let _closed = engine.settling.within.closed();
+        let there = engine.settling.within.came();
         engine.run(ALL).await.unwrap();
-        settling(&engine).await;
-        let stats = engine.run(ALL).await.unwrap().stats;
+        came(&engine.settling.within, there).await;
+        let before = begun(&engine);
+        let answer = asking(&engine, ALL);
+        // Its clock runs from before it comes to its beginning: held there for this long at the least.
+        let waited = std::time::Instant::now();
+        while begun(&engine) == before {
+            assert!(waited.elapsed() < LONG, "the question did not begin");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let answered = answer.is_finished();
+        engine.settling.within.open();
+        assert!(!answered, "a question began while a settling held its lock");
+        let stats = answer.await.unwrap();
         let (begin, elapsed) = (stats["begin_ms"].as_f64().unwrap(), stats["elapsed_ms"].as_f64().unwrap());
-        assert!(begin >= 300.0 && elapsed >= begin, "{stats}");
+        assert!(begin >= 50.0 && elapsed >= begin, "{stats}");
         assert_eq!(read(&engine), 2 * FILES);
-        *engine.settling.slow.lock().unwrap() = (None, None);
         settled(&engine).await;
     }
 
@@ -600,7 +885,7 @@ mod tests {
     #[tokio::test]
     async fn on_a_runtime_of_one_thread_a_settling_is_done_where_the_question_ends() {
         let engine = reader("one-thread", a_byte()).await;
-        *engine.settling.slow.lock().unwrap() = (Some(Duration::from_millis(100)), None);
+        *engine.settling.slow.lock().unwrap() = Some(Duration::from_millis(100));
         let before = done(&engine);
         engine.run(ALL).await.unwrap();
         assert_eq!((done(&engine) - before, held(&engine)), (1, 0));
@@ -612,7 +897,7 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let (engine, rows, before) = runtime.block_on(async {
             let engine = reader("no-runtime", a_byte()).await;
-            *engine.settling.slow.lock().unwrap() = (Some(Duration::from_millis(100)), None);
+            *engine.settling.slow.lock().unwrap() = Some(Duration::from_millis(100));
             let before = done(&engine);
             let mut rows = engine.rows_within("select body from logs", Within::default()).await.unwrap_or_else(|why| panic!("{why}"));
             assert!(rows.next().await.is_some_and(|rows| rows.is_ok()));

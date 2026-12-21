@@ -245,6 +245,15 @@ impl Footers {
         Parted::of(gone)
     }
 
+    /// For tests: the packed form of the footer held at `location` lands
+    /// now, as its packing lands it ([`Footers::get`]).
+    #[cfg(test)]
+    pub(crate) fn pack_lands(&self, location: &Path) {
+        let mut held = self.held.lock().expect("footer cache");
+        let footer = held.get_mut(location).expect("a footer held");
+        footer.packed = Some(pack(&footer.whole.get().expect("a footer read").0).expect("a footer packed"));
+    }
+
     /// Of the footers `let_go` names keep what is packed alone: a scan that
     /// asks for one again has it made from that. What a scan reads of them
     /// is taken out of the cache here and freed by the caller, where what
