@@ -3474,6 +3474,13 @@ impl Drop for Asked {
 /// Requests a [`Forward`] keeps under way beyond what was asked of it.
 const AHEAD: usize = 2;
 
+#[cfg(test)]
+thread_local! {
+    /// What the walks of this thread ask of the store, for as long as a
+    /// test keeps it: the object and its bytes, in the order asked.
+    static ASKED_HERE: std::cell::RefCell<Option<Vec<(String, Range<u64>)>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// One section of a row group of an index in the store, read forward.
 ///
 /// A merge walks a row group's terms in order, and what it wants of each of
@@ -3506,6 +3513,12 @@ impl Forward {
     /// Ask the store for what follows, as far as `to`.
     fn ask(&mut self, of: &InStore, to: u64) {
         let range = self.next..to;
+        #[cfg(test)]
+        ASKED_HERE.with_borrow_mut(|asked| {
+            if let Some(asked) = asked {
+                asked.push((of.key.to_string(), range.clone()));
+            }
+        });
         let (store, key, asked) = (of.store.clone(), of.key.clone(), range.clone());
         let fetch = of.runtime.spawn(async move {
             let bytes = store.store.get_range(&key, asked.clone()).await.with_context(|| format!("fetch bytes {} to {} of {key}", asked.start, asked.end))?;
@@ -3808,6 +3821,9 @@ impl<'a> Gathered<'a> {
     /// group of a merge's sources at the most, which come to 4 GiB at more
     /// than 8.4 million row groups. Its positions are numbers here, and
     /// what writes the index refuses more of them than it holds.
+    ///
+    /// Part of each loop that calls it, as [`Segment::append_rows`] is.
+    #[inline(always)]
     fn finish(&mut self, term: &[u8], builder: &mut Seg3Builder, carried_bytes: u64) -> Result<Positions<'_>> {
         if self.pieces.iter().all(|piece| matches!(piece, Piece::Raw(_))) {
             return Ok(Positions::Raw(&self.raw));
@@ -3917,6 +3933,14 @@ impl<'a> Segment<'a> {
 
     /// Add the rows of the term it is at to `postings` as differences, the
     /// first from `last`: ordinals in the merged file. Returns how many.
+    ///
+    /// It is made part of each loop that takes the terms, the walk's and
+    /// the heap's, and not called from them. With this,
+    /// [`Segment::positions`] and [`Gathered::finish`] called, once each
+    /// for a term, the index's part of a merge of two files of log records
+    /// took 1 % longer: the walk had them within it while it was the one
+    /// loop there was.
+    #[inline(always)]
     fn append_rows(&mut self, postings: &mut Vec<u8>, last: &mut u32) -> Result<u32> {
         let entry = self.entry.as_ref().context("index: no term to read")?;
         let (group, base) = (self.group, self.base);
@@ -3938,7 +3962,9 @@ impl<'a> Segment<'a> {
         Ok(rows.rows)
     }
 
-    /// Add the positions of the term it is at to `into`.
+    /// Add the positions of the term it is at to `into`. Part of each loop
+    /// that calls it, as [`Segment::append_rows`] is.
+    #[inline(always)]
     fn positions(&mut self, into: &mut Gathered<'a>) -> Result<()> {
         let entry = self.entry.as_ref().context("index: no term to read")?;
         let block = &self.group.blocks[self.block];
@@ -4125,11 +4151,9 @@ fn with_positions(heads: &[Head<'_>]) -> Result<bool> {
     Ok(positions)
 }
 
-/// Walk the terms of every one of `heads` in order and add each to
-/// `builder` with its rows in all of them, the sources' rows one after
-/// another.
-fn merge_terms<'a>(heads: &'a [Head<'a>], builder: &mut Seg3Builder, carried_bytes: u64) -> Result<()> {
-    let positions = with_positions(heads)?;
+/// The row groups of every one of `heads`, each at its first term, in the
+/// order of their rows, and whether any of them is read from the store.
+fn segments_of<'a>(heads: &'a [Head<'a>]) -> Result<(Vec<Segment<'a>>, bool)> {
     let mut segments: Vec<Segment<'a>> = Vec::new();
     let mut base = 0u32;
     for head in heads {
@@ -4154,7 +4178,301 @@ fn merge_terms<'a>(heads: &'a [Head<'a>], builder: &mut Seg3Builder, carried_byt
     for segment in &mut segments {
         segment.advance()?;
     }
+    Ok((segments, in_store))
+}
 
+/// The term a row group is at, as far as a number tells it: its first
+/// sixteen bytes as a number in the order of the bytes, and its length.
+/// Of two terms the lesser has the lesser number, and where the numbers
+/// are alike and one of the terms is of sixteen bytes or fewer, the lesser
+/// length: the shorter is then the beginning of the other. Only terms
+/// longer than sixteen bytes that begin alike are read to be told apart.
+/// A row group past its last term has the greatest of both.
+fn number_of(segment: &Segment<'_>) -> (u128, u32) {
+    match segment.term() {
+        Some(term) => {
+            let first = match term.first_chunk::<16>() {
+                Some(first) => *first,
+                None => {
+                    let mut first = [0u8; 16];
+                    first[..term.len()].copy_from_slice(term);
+                    first
+                }
+            };
+            (u128::from_be_bytes(first), term.len().min(u32::MAX as usize - 1) as u32)
+        }
+        None => (u128::MAX, u32::MAX),
+    }
+}
+
+/// The row groups of a merge by the term each is at: a heap of their
+/// places in the walk, one that is at the least term at its top.
+///
+/// A row group at the least term has above it in the heap only row groups
+/// at that term. So those at the least term hang together from the top,
+/// and are found from there without a look at any other but the first
+/// below each. They then step to their next terms and are put back, from
+/// the lowest of them up. A term that few row groups hold costs by the
+/// heap's depth, where a walk of every row group for every term costs by
+/// their number: a merge of many small files has mostly such terms. And
+/// the heap tells most terms apart by a number kept for each row group
+/// ([`number_of`]), where the walk reads two terms for each look.
+///
+/// A term that every row group holds costs the heap more than the walk:
+/// each of them is found, numbered again and put back. So where three in
+/// four or more of the row groups held a term and the one before it, the
+/// next is looked for in every row group as the walk does, and the heap is
+/// left out of order until a term comes that fewer hold; it is then put in
+/// order whole.
+struct ByTerm {
+    /// The row groups' places in the walk, which are in the order of
+    /// their rows: a heap by [`ByTerm::before`].
+    heap: Vec<usize>,
+    /// The term each row group is at, by its place, as [`number_of`]
+    /// tells it.
+    numbers: Vec<(u128, u32)>,
+    /// Where in the heap the row groups at the least term are, from the
+    /// top down.
+    at: Vec<usize>,
+    /// Their places, in the order of their rows.
+    those: Vec<usize>,
+    /// A bit for the place of each of them, while some of the row groups
+    /// are put in that order.
+    marked: Vec<u64>,
+    /// The row groups that were not past their last term when the term
+    /// was looked for.
+    live: usize,
+    /// How many terms on end three in four or more of those have held.
+    close: u32,
+    /// The next term is looked for in every row group: the heap is out of
+    /// order.
+    walking: bool,
+}
+
+impl ByTerm {
+    fn of(segments: &[Segment<'_>]) -> ByTerm {
+        let all = segments.len();
+        let mut by_term = ByTerm { heap: (0..all).collect(), numbers: vec![(0, 0); all], at: (0..all).collect(), those: (0..all).collect(), marked: vec![0; all.div_ceil(64)], live: all, close: 0, walking: false };
+        by_term.put_back(segments);
+        by_term
+    }
+
+    /// Whether the row group at place `a` is at a term before the one the
+    /// row group at `b` is at. One that is past its last term is at none,
+    /// and comes after all that are at one.
+    #[inline]
+    fn before(&self, segments: &[Segment<'_>], a: usize, b: usize) -> bool {
+        let ((first, length), (other, others)) = (self.numbers[a], self.numbers[b]);
+        if first != other {
+            return first < other;
+        }
+        if length <= 16 || others <= 16 {
+            return length < others;
+        }
+        match (segments[a].term(), segments[b].term()) {
+            (Some(a), Some(b)) => a < b,
+            (a, b) => a.is_some() && b.is_none(),
+        }
+    }
+
+    /// Whether the row groups at places `a` and `b` are at the same term.
+    #[inline]
+    fn same(&self, segments: &[Segment<'_>], a: usize, b: usize) -> bool {
+        self.numbers[a] == self.numbers[b] && (self.numbers[a].1 <= 16 || segments[a].term() == segments[b].term())
+    }
+
+    /// The least term any row group is at, into `term`, and the places of
+    /// the row groups that are at it into `those`, in the order of their
+    /// rows. False once every row group is past its last term.
+    fn least(&mut self, segments: &[Segment<'_>], term: &mut Vec<u8>) -> bool {
+        if self.walking {
+            return self.least_walked(segments, term);
+        }
+        let Some(&top) = self.heap.first() else { return false };
+        let Some(least) = segments[top].term() else { return false };
+        term.clear();
+        term.extend_from_slice(least);
+        self.at.clear();
+        self.at.push(0);
+        let mut next = 0;
+        while let Some(&at) = self.at.get(next) {
+            next += 1;
+            for below in [2 * at + 1, 2 * at + 2] {
+                if self.heap.get(below).is_some_and(|&place| self.same(segments, place, top)) {
+                    self.at.push(below);
+                }
+            }
+        }
+        self.those.clear();
+        if self.at.len() == 1 {
+            // One row group alone, as most terms of many small files are.
+            self.those.push(top);
+        } else {
+            // The heap has them in no order of their places; a bit for
+            // each does.
+            let (mut low, mut high) = (usize::MAX, 0usize);
+            for &at in &self.at {
+                let place = self.heap[at];
+                self.marked[place / 64] |= 1 << (place % 64);
+                (low, high) = (low.min(place / 64), high.max(place / 64));
+            }
+            for word in low..=high {
+                let mut bits = std::mem::take(&mut self.marked[word]);
+                while bits != 0 {
+                    self.those.push(word * 64 + bits.trailing_zeros() as usize);
+                    bits &= bits - 1;
+                }
+            }
+        }
+        true
+    }
+
+    /// The same by one look at every row group: the least term any of
+    /// them is at so far, and the places of those at it as they come,
+    /// begun again at each lesser term.
+    fn least_walked(&mut self, segments: &[Segment<'_>], term: &mut Vec<u8>) -> bool {
+        let mut least: Option<&[u8]> = None;
+        self.live = 0;
+        self.those.clear();
+        for (place, segment) in segments.iter().enumerate() {
+            let Some(at) = segment.term() else { continue };
+            self.live += 1;
+            match least.map(|least| at.cmp(least)) {
+                Some(std::cmp::Ordering::Greater) => {}
+                Some(std::cmp::Ordering::Equal) => self.those.push(place),
+                _ => {
+                    least = Some(at);
+                    self.those.clear();
+                    self.those.push(place);
+                }
+            }
+        }
+        let Some(least) = least else { return false };
+        term.clear();
+        term.extend_from_slice(least);
+        true
+    }
+
+    /// The row groups [`ByTerm::least`] found have stepped on. Whether as
+    /// many hold the next term is not known: that so many held this one
+    /// and the one before it is what there is to go by.
+    fn settle(&mut self, segments: &[Segment<'_>]) {
+        let close = self.those.len() * 4 >= self.live * 3;
+        self.close = if close { self.close.saturating_add(1) } else { 0 };
+        if self.close >= 2 {
+            self.walking = true;
+            return;
+        }
+        if self.walking {
+            // Any row group may have stepped on since the heap was in
+            // order: all of them are numbered and put back.
+            self.walking = false;
+            self.those.clear();
+            self.those.extend(0..segments.len());
+            self.at.clear();
+            self.at.extend(0..segments.len());
+            self.live = segments.len();
+        }
+        self.put_back(segments);
+    }
+
+    /// Number again the row groups of `those`, which have stepped on,
+    /// and put the heap in order from each place of `at` down: from the
+    /// lowest of them up, so that what hangs from a row group is in order
+    /// before it is let down into it.
+    fn put_back(&mut self, segments: &[Segment<'_>]) {
+        for &place in &self.those {
+            self.numbers[place] = number_of(&segments[place]);
+            self.live -= usize::from(self.numbers[place].1 == u32::MAX);
+        }
+        for found in (0..self.at.len()).rev() {
+            let (mut at, moved) = (self.at[found], self.heap[self.at[found]]);
+            loop {
+                let mut below = 2 * at + 1;
+                if below >= self.heap.len() {
+                    break;
+                }
+                if below + 1 < self.heap.len() && self.before(segments, self.heap[below + 1], self.heap[below]) {
+                    below += 1;
+                }
+                if !self.before(segments, self.heap[below], moved) {
+                    break;
+                }
+                self.heap[at] = self.heap[below];
+                at = below;
+            }
+            self.heap[at] = moved;
+        }
+    }
+}
+
+/// A merge of fewer row groups than this walks every one of them for every
+/// term, as every merge did before the heap: with two row groups the walk
+/// is three looks at each for a term, which the heap's keeping does not
+/// come under. Measured on a worker's files of log records of two kinds,
+/// the index's part of a merge alone: for two files the heap took about 2
+/// to 3 % longer than the walk, for four within 1 % of it, and from eight
+/// up less: a few per cent for eight, a sixth to a quarter for 32.
+const HEAP_FROM: usize = 8;
+
+/// Whether a merge of so many row groups walks them for every term.
+fn walked(row_groups: usize) -> bool {
+    row_groups < HEAP_FROM
+}
+
+/// Take the terms of every one of `heads` in order and add each to
+/// `builder` with its rows in all of them, the sources' rows one after
+/// another: from a heap of the row groups ([`ByTerm`]), or where they are
+/// few by a walk of each for every term ([`walked`]). Both make the same
+/// index and ask the same of the store in the same order.
+fn merge_terms<'a>(heads: &'a [Head<'a>], builder: &mut Seg3Builder, carried_bytes: u64) -> Result<()> {
+    let positions = with_positions(heads)?;
+    let (segments, in_store) = segments_of(heads)?;
+    match walked(segments.len()) {
+        true => terms_by_walk(segments, in_store, positions, builder, carried_bytes),
+        false => terms_by_heap(segments, in_store, positions, builder, carried_bytes),
+    }
+}
+
+/// Each term in order with its rows in every one of `segments` that has
+/// it: the next term is the least any row group is at, from a heap.
+fn terms_by_heap<'a>(mut segments: Vec<Segment<'a>>, in_store: bool, positions: bool, builder: &mut Seg3Builder, carried_bytes: u64) -> Result<()> {
+    let mut by_term = ByTerm::of(&segments);
+    let mut gathered = Gathered::default();
+    let (mut term, mut postings): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+    while by_term.least(&segments, &mut term) {
+        // Its rows in each source that has it. Sources are in row order, so
+        // one source's rows follow the last one's.
+        postings.clear();
+        gathered.clear();
+        if in_store {
+            // What is long is asked of every source that has the term
+            // before any of it is waited for.
+            for &place in &by_term.those {
+                segments[place].want(positions);
+            }
+        }
+        let (mut count, mut last) = (0u32, 0u32);
+        for &place in &by_term.those {
+            let segment = &mut segments[place];
+            count += segment.append_rows(&mut postings, &mut last)?;
+            if positions {
+                segment.positions(&mut gathered)?;
+            }
+            segment.advance()?;
+        }
+        by_term.settle(&segments);
+        let held = if positions { Some(gathered.finish(&term, builder, carried_bytes)?) } else { None };
+        builder.term(&term, count, &postings, held)?;
+    }
+    Ok(())
+}
+
+/// The same by a walk: the least term found by a look at every row group,
+/// and every row group looked at twice more, for what is asked of the
+/// store and for what is gathered. As every merge was made before the
+/// heap, and what the heap makes is held to in the tests.
+fn terms_by_walk<'a>(mut segments: Vec<Segment<'a>>, in_store: bool, positions: bool, builder: &mut Seg3Builder, carried_bytes: u64) -> Result<()> {
     let mut gathered = Gathered::default();
     let (mut term, mut postings): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
     loop {
@@ -9376,5 +9694,212 @@ pub(crate) mod tests {
         let merged: Vec<u64> = seen.list_files().await.unwrap().iter().flat_map(|files| files.iter().map(|f| f.rows)).collect();
         assert_eq!(merged, [8000, 8000]);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The index of `heads` as the heap makes it and as the walk of every
+    /// row group makes it, however many row groups there are: the same
+    /// bytes and as many terms of both, or the same refusal.
+    fn by_heap_and_by_walk(heads: &[Head<'_>], carried_bytes: u64) -> Result<(Vec<u8>, u64), String> {
+        let made = |walked: bool| -> Result<(Vec<u8>, u64)> {
+            let positions = with_positions(heads)?;
+            let mut builder = Seg3Builder::new(total_rows(heads)?, positions)?;
+            let (segments, in_store) = segments_of(heads)?;
+            match walked {
+                true => terms_by_walk(segments, in_store, positions, &mut builder, carried_bytes)?,
+                false => terms_by_heap(segments, in_store, positions, &mut builder, carried_bytes)?,
+            }
+            builder.finish()
+        };
+        match (made(false), made(true)) {
+            (Ok(heap), Ok(walk)) => {
+                assert!(heap == walk, "the heap made {} bytes of {} terms and the walk {} of {}", heap.0.len(), heap.1, walk.0.len(), walk.1);
+                Ok(heap)
+            }
+            (Err(heap), Err(walk)) => {
+                assert_eq!(format!("{heap:#}"), format!("{walk:#}"));
+                Err(format!("{heap:#}"))
+            }
+            (heap, walk) => panic!("the heap: {:?}; the walk: {:?}", heap.map(|made| made.1).map_err(|err| format!("{err:#}")), walk.map(|made| made.1).map_err(|err| format!("{err:#}"))),
+        }
+    }
+
+    /// Made-up rows of source `source` of a merge: a word that every row
+    /// of every source holds, words of some rows of every source, a word
+    /// of this source alone and one of each row alone, a word of every
+    /// third row of some sources, and in one row of eleven a word many
+    /// times over, whose positions a row group then stores on their own.
+    /// And words longer than sixteen letters that begin alike, of one
+    /// length and of several, with the word of sixteen letters they begin
+    /// with and the one of fifteen, each in some sources and some hundreds
+    /// of rows and not in others: a heap tells terms apart by their first
+    /// sixteen bytes and their length where those say it. And a word of
+    /// one source in three, never the first, that comes in the terms'
+    /// order right after two that every hundred rows hold: where most row
+    /// groups hold term after term a heap looks at every row group, and
+    /// the least term is then one that the first of them is not at.
+    fn rows_of_words(source: usize, rows: usize) -> Vec<String> {
+        const TAILS: [&str; 7] = ["a", "b", "ab", "ba", "zzz", "", "l"];
+        (0..rows)
+            .map(|row| {
+                let mixed = (source * 7919 + row * 104_729) % 1_000_003;
+                let mut body = format!("every w{:02} w{:02} only{source:03} r{source:03}x{row:05}", (row + source) % 40, mixed % 23);
+                if row % 5 == source % 5 {
+                    body.push_str(&format!(" longlonglonglong{} longlonglonglonglong{}", TAILS[source % 7], TAILS[(source * 3 + row / 100) % 7]));
+                    if source % 2 == 0 {
+                        body.push_str(" longlonglonglon");
+                    }
+                }
+                if row % 3 == 0 {
+                    body.push_str(&format!(" third{}", source % 5));
+                }
+                if source % 3 == 1 && row % 7 == 0 {
+                    body.push_str(" first");
+                }
+                if mixed % 11 == 0 {
+                    body.push_str(&" again".repeat(90));
+                }
+                body
+            })
+            .collect()
+    }
+
+    /// An index file of those rows in row groups of `group_rows`: of the
+    /// older layout (`kind` 2), of words without their positions (3), or
+    /// with them (4).
+    fn index_of_rows(bodies: Vec<String>, kind: u8, group_rows: usize) -> (Vec<u8>, u64) {
+        let rows = bodies.len() as u64;
+        let body = StringArray::from(bodies);
+        let (blob, of) = match kind {
+            2 => (index::seg2_index(&body, group_rows).unwrap(), SEG2_BLOB_TYPE),
+            3 => (index::seg3_index(&body, group_rows, 1 << 9).unwrap(), SEG3_BLOB_TYPE),
+            _ => (index::seg4_index(&body, group_rows, 1 << 9).unwrap(), SEG4_BLOB_TYPE),
+        };
+        (index::puffin_file(of, 10, &blob, None, &[]).unwrap(), rows)
+    }
+
+    /// The end of an index file as a merge has it of one in the store,
+    /// whatever its layout: made here, where [`open_index`] reads an index
+    /// of the older layout whole.
+    fn end_in_store(store: &Store, name: &str, file: &[u8]) -> IndexAt {
+        let (meta, blob) = index::puffin_blob(file).unwrap();
+        let trailer = Trailer::parse(blob).unwrap();
+        let directory = Bytes::copy_from_slice(&blob[trailer.dir_offset as usize..(trailer.dir_offset + trailer.dir_len) as usize]);
+        let blob_at = meta["offset"].as_u64().unwrap();
+        IndexAt::Store(Remote { key: store.key(name), meta, blob_at, trailer, directory, keys: None, keys_of: None })
+    }
+
+    /// The next term of a merge's index comes from a heap of the row
+    /// groups, and the index is the one the walk of every row group for
+    /// every term made, byte for byte: of one source and of many, of
+    /// sources of one row group and of several, with positions and
+    /// without, of the older layout, of sources with no terms among the
+    /// others and alone, of sources that share no term, whatever length of
+    /// positions is carried over as stored, and from the store, where the
+    /// same bytes are asked of it in the same order: what is long of a
+    /// term is asked of every row group that has it before any of it is
+    /// waited for. What the walk refused, the heap refuses in its words.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_merge_takes_each_term_from_a_heap_and_makes_the_index_a_walk_of_every_row_group_made() {
+        // Fewer than eight row groups are walked for every term, as they
+        // always were; eight or more are taken from the heap.
+        assert_eq!((HEAP_FROM, walked(0), walked(7), walked(8), walked(usize::MAX)), (8, true, true, false, false));
+        let none = |rows: usize| vec![String::new(); rows];
+        let apart = |source: usize| (0..40).map(|row| format!("apart{source}x{row} apart{source}")).collect::<Vec<String>>();
+        // Seventy sources of three row groups each are 210 row groups, and
+        // the places of those at a term are kept as bits, 64 to a word.
+        let many = |kind: u8| (0..70).map(|source| index_of_rows(rows_of_words(source, 300 - source), kind, 100)).collect::<Vec<_>>();
+        // Row groups of 5,000 rows: a word of every row, or of every
+        // third, then has its rows stored on their own too.
+        let long = |kind: u8| (0..3).map(|source| index_of_rows(rows_of_words(source, 6000), kind, 5000)).collect::<Vec<_>>();
+        let cases: Vec<(&str, Vec<(Vec<u8>, u64)>)> = vec![
+            ("one source of one row group", vec![index_of_rows(rows_of_words(0, 300), 4, 1 << 20)]),
+            ("one source of three row groups", vec![index_of_rows(rows_of_words(0, 300), 4, 100)]),
+            ("two sources", vec![index_of_rows(rows_of_words(0, 300), 4, 1 << 20), index_of_rows(rows_of_words(1, 200), 4, 1 << 20)]),
+            ("seventy sources of three row groups", many(4)),
+            ("seventy sources without positions", many(3)),
+            ("three sources of the older layout", (0..3).map(|source| index_of_rows(rows_of_words(source, 300), 2, 100)).collect()),
+            ("three sources of long row groups", long(4)),
+            ("three sources of long row groups without positions", long(3)),
+            ("sources with no terms among others", vec![index_of_rows(none(50), 4, 20), index_of_rows(rows_of_words(1, 150), 4, 100), index_of_rows(none(1), 4, 20), index_of_rows(rows_of_words(3, 90), 4, 100), index_of_rows(none(70), 4, 20)]),
+            ("sources with no terms alone", vec![index_of_rows(none(50), 4, 20), index_of_rows(none(3), 4, 20)]),
+            ("sources that share no term", (0..9).map(|source| index_of_rows(apart(source), 4, 15)).collect()),
+        ];
+        let mut wholes: Vec<(Vec<u8>, u64)> = Vec::new();
+        for (name, files) in &cases {
+            let heads: Vec<Head<'_>> = files.iter().map(|(file, rows)| Head::of_file(file, *rows).unwrap()).collect();
+            let whole = by_heap_and_by_walk(&heads, CARRIED_POSITIONS_BYTES).unwrap_or_else(|err| panic!("{name}: {err}"));
+            for carried_bytes in [0, u64::MAX] {
+                let made = by_heap_and_by_walk(&heads, carried_bytes).unwrap_or_else(|err| panic!("{name}: {err}"));
+                assert_eq!(made.1, whole.1, "{name}, carrying positions of {carried_bytes} bytes or more");
+            }
+            // The product's own road, which walks where the row groups
+            // are few and takes the heap's otherwise, makes the same.
+            assert!(merge_heads(&heads, CARRIED_POSITIONS_BYTES).unwrap() == whole, "{name}");
+            wholes.push(whole);
+        }
+        // Seventy sources hold a word of each of their rows at the least,
+        // and rows without words make an index of no term.
+        assert!(wholes[3].1 > 18_000 && wholes[9].1 == 0, "{} terms of seventy sources, {} of rows without words", wholes[3].1, wholes[9].1);
+        // Sources with their positions and without make no index, by
+        // either way.
+        let mixed = [index_of_rows(rows_of_words(0, 50), 4, 100), index_of_rows(rows_of_words(1, 50), 3, 100)];
+        let heads: Vec<Head<'_>> = mixed.iter().map(|(file, rows)| Head::of_file(file, *rows).unwrap()).collect();
+        assert_eq!(by_heap_and_by_walk(&heads, CARRIED_POSITIONS_BYTES), Err("indexes with and without positions cannot be merged".to_string()));
+
+        // From the store, in steps of a few bytes and of some thousands.
+        let dir = std::env::temp_dir().join(format!("siglake-merge-heap-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut from_store: Vec<(&str, Vec<(IndexFile, u64)>, (Vec<u8>, u64))> = Vec::new();
+        for case in [3, 4, 6, 7, 8] {
+            let (name, files) = &cases[case];
+            let (mut listed, mut in_store) = (Vec::new(), 0);
+            for (i, (file, rows)) in files.iter().enumerate() {
+                let key = format!("index/c{case}s{i}.puffin");
+                store.store.put(&store.key(&key), file.clone().into()).await.unwrap();
+                let file = IndexFile { path: store.url_for(&key), size: file.len() as u64, tail: crate::index::index_tail(file) };
+                // An index with no terms may be read whole; the others are not.
+                in_store += usize::from(matches!(open_index(&store, &file, 0).await.unwrap(), IndexAt::Store(_)));
+                listed.push((file, *rows));
+            }
+            assert!(in_store >= 2 && (case == 8 || in_store == files.len()), "{name}: {in_store} of {} in the store", files.len());
+            from_store.push((*name, listed, wholes[case].clone()));
+        }
+        // The older layout is merged whole: its end in the store is
+        // refused, by the heap as by the walk.
+        let (old, old_rows) = &cases[5].1[0];
+        let mut old_end = end_in_store(&store, "index/old.puffin", old);
+        let (of_store, runtime) = (store.clone(), tokio::runtime::Handle::current());
+        let old_rows = *old_rows;
+        tokio::task::spawn_blocking(move || {
+            for (name, listed, whole) in &from_store {
+                for step in [(1, 300), (4 << 10, 16 << 10)] {
+                    let by = |walked: bool| {
+                        // A merge lets the end of a file go as it reads the directory in it, so each has its own.
+                        let mut ends: Vec<(IndexAt, u64)> = listed.iter().map(|(file, rows)| (runtime.block_on(open_index(&of_store, file, 0)).unwrap(), *rows)).collect();
+                        ASKED_HERE.set(Some(Vec::new()));
+                        let heads = ends.iter_mut().map(|(end, rows)| Head::of(end, *rows, &of_store, &runtime, step)).collect::<Result<Vec<_>>>().unwrap();
+                        let positions = with_positions(&heads).unwrap();
+                        let mut builder = Seg3Builder::new(total_rows(&heads).unwrap(), positions).unwrap();
+                        let (segments, in_store) = segments_of(&heads).unwrap();
+                        assert!(in_store, "{name}");
+                        match walked {
+                            true => terms_by_walk(segments, in_store, positions, &mut builder, CARRIED_POSITIONS_BYTES).unwrap(),
+                            false => terms_by_heap(segments, in_store, positions, &mut builder, CARRIED_POSITIONS_BYTES).unwrap(),
+                        }
+                        (builder.finish().unwrap(), ASKED_HERE.take().unwrap())
+                    };
+                    let ((heap, heap_asked), (walk, walk_asked)) = (by(false), by(true));
+                    assert!(heap == walk && heap == *whole, "{name} from the store in steps of {step:?}");
+                    assert!(!heap_asked.is_empty() && heap_asked == walk_asked, "{name} in steps of {step:?}: the heap asked the store {} times and the walk {}, and not the same of it in the same order", heap_asked.len(), walk_asked.len());
+                }
+            }
+            let heads = vec![Head::of(&mut old_end, old_rows, &of_store, &runtime, (1, 300)).unwrap()];
+            let refused = by_heap_and_by_walk(&heads, CARRIED_POSITIONS_BYTES).unwrap_err();
+            assert!(refused.starts_with("an index of version ") && refused.ends_with(" is merged whole"), "{refused}");
+        })
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
