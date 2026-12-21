@@ -767,6 +767,52 @@
 
 ### Fixed
 
+- **A table whose manifest list the store gives short is refused, and
+  no longer loses its files.** A manifest list is an Avro container, and
+  one that ends exactly where its header ends is a whole container of no
+  manifests. In 1.0.0 and 1.0.1 a writer that opened a table over such a
+  list took it for a table of no files. A compactor started on the table
+  took it, which is a commit. The commit kept the snapshot and its
+  manifest list as they were; but the file list the compactor wrote of
+  the new version named no file, and upkeep went by a version's file
+  list: it deleted every data file once the version before had been
+  kept its time (`--upkeep-keep-secs`, 32 minutes unless told
+  otherwise). In a run of 1.0.1's programs a table of 600 rows in six
+  files had none of the six left; the compactor said nothing of it, and
+  a reader started afterwards refused the table. A reader refused such
+  a list already and deleted nothing.
+
+  Now a writer that opens the table refuses it when the manifests of
+  the list do not count the rows its snapshot says the table holds:
+  `the manifest list of version 7 of file:///var/lib/siglake/logs lists
+  0 rows and its snapshot says 600`. A server or a compactor started on
+  the table ends with those words. One that is running already goes on
+  trying to read the version, a line a minute, and commits nothing to
+  that table until the list reads whole. Upkeep goes by a version's
+  file list only where the list counts the rows it says itself and the
+  snapshot says, and reads the version's manifests where there is none
+  or it does not. So upkeep refuses a short manifest list only there,
+  in the same words; beside a file list it believes, it does not read
+  the manifest list. Its pass over a table ends at a version it
+  refuses: it retires no version from there on, and does not look for
+  files no version names, until the table is mended. Nothing is deleted
+  in any of this. A table an older compactor had taken lost its files
+  to a later upkeep even with its manifest list whole again, by the
+  file list that names none; it keeps them now.
+
+  A manifest cut the same way was read as a manifest of no files where
+  a writer or upkeep read its files; it is refused there now by the
+  length its list records (`the manifest … is 6002 bytes and its
+  manifest list says 6649`). In the same run it cost 1.0.1 no rows: a
+  compactor and a server go by a version's file list where it has one.
+  Not held yet: a gathered manifest is read from the list of its files
+  beside it and, where that list is gone or cannot be read, from the
+  manifest itself with no look at its length, and upkeep takes what it
+  lists. That takes two damaged objects and not one.
+
+  Each takes an object that ends at that one byte, which is damage in a
+  store and not a write that was cut short: a list or a manifest cut
+  anywhere else was and is refused as it is read.
 - **An ingest server with 2 GiB of memory a worker is no longer killed by
   the load at full rate that killed 1.0.1's.** What a server keeps for
   its merges costs several times its size in memory (a MiB of

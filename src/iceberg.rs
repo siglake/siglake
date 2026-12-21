@@ -341,6 +341,20 @@ pub struct ManifestRef {
     pub days: Option<(i32, i32)>,
 }
 
+impl ManifestRef {
+    /// Refuse the bytes read of this manifest when they are not as many as
+    /// its list says. A manifest the store gives short, ending where its
+    /// header ends, is a whole container of no files. Not held to it yet: a
+    /// gathered manifest whose list of files beside it is gone or cannot be
+    /// read, which [`gathered_files`] reads with no look at its length.
+    fn whole(&self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() as i64 != self.length {
+            bail!("the manifest {} is {} bytes and its manifest list says {}", self.path, bytes.len(), self.length);
+        }
+        Ok(())
+    }
+}
+
 /// A manifest file adding `files` in snapshot `snapshot_id`. Sequence numbers
 /// are left to be inherited from the manifest list, so the same manifest
 /// serves every retry of a commit.
@@ -1385,6 +1399,21 @@ impl TableState {
             .unwrap_or(0)
     }
 
+    /// Refuse a manifest list that does not count the rows this version's
+    /// snapshot says the table holds. A list the store gives short, ending
+    /// where its header ends, is a whole container of no manifests. A
+    /// writer that went on from it would keep the snapshot and its list in
+    /// the version it commits, and write of that version a file list that
+    /// names none of the table's files; upkeep, which goes by a version's
+    /// file list, would then take the files out of the store.
+    fn lists_its_rows(&self, manifests: &[ManifestRef], url: &str) -> Result<()> {
+        let (listed, says) = (manifests.iter().map(|m| m.added_rows + m.existing_rows).sum::<i64>(), self.total("total-records"));
+        if u64::try_from(listed).ok() != Some(says) {
+            bail!("the manifest list of version {} of {url} lists {listed} rows and its snapshot says {says}", self.version);
+        }
+        Ok(())
+    }
+
     fn has_snapshot(&self, id: i64) -> bool {
         self.doc
             .get("snapshots")
@@ -2359,6 +2388,7 @@ impl Table {
             }
         };
         (state.manifests, state.aggregates) = tokio::try_join!(manifests, aggregates)?;
+        state.lists_its_rows(&state.manifests, &store.url)?;
         Ok(state)
     }
 
@@ -2385,15 +2415,15 @@ impl Table {
             // task must be `Send` whatever lifetimes these would carry.
             let mut fetches: Vec<BoxFuture<'static, Result<Arc<Vec<LiveFile>>>>> = Vec::with_capacity(missing.len());
             for manifest in &missing {
-                let (store, path) = (store.clone(), manifest.path.clone());
+                let (store, manifest) = (store.clone(), manifest.clone());
                 fetches.push(
                     async move {
                         // A gathered manifest from the list beside it, a
                         // fraction of its size, and once for this process
                         // however many handles ask.
-                        match is_gathered(&path) {
-                            true => gathered_files(&store, &path, shape).await?.with_context(|| format!("manifest {path} is missing")),
-                            false => manifest_files(&store, &path, shape).await.map(Arc::new),
+                        match is_gathered(&manifest.path) {
+                            true => gathered_files(&store, &manifest.path, shape).await?.with_context(|| format!("manifest {} is missing", manifest.path)),
+                            false => manifest_files(&store, &manifest, shape).await.map(Arc::new),
                         }
                     }
                     .boxed(),
@@ -2572,7 +2602,7 @@ impl Table {
 
     /// The data files one manifest of the table lists.
     pub async fn manifest_files(&self, manifest: &ManifestRef) -> Result<Vec<LiveFile>> {
-        manifest_files(&self.store, &manifest.path, self.options.shape).await
+        manifest_files(&self.store, manifest, self.options.shape).await
     }
 
     /// Put `added` in the place of every file of the `replaced` manifests, in
@@ -2702,6 +2732,7 @@ impl Table {
         let fetched: Vec<Bytes> = stream::iter(fetches).buffered(64).try_collect().await?;
         let mut entries: Vec<(Kept<'_>, LiveFile)> = Vec::new();
         for (source, bytes) in sources.iter().zip(&fetched) {
+            source.whole(bytes)?;
             let (indexed, listed) = manifest_entries(&read_container(bytes)?, shape)?;
             for entry in listed {
                 // An entry that added its file left its numbers to the list.
@@ -3221,10 +3252,12 @@ impl Table {
     }
 }
 
-/// The data files the manifest at `path` lists.
-async fn manifest_files(store: &Store, path: &str, shape: Shape) -> Result<Vec<LiveFile>> {
+/// The data files `manifest` lists.
+async fn manifest_files(store: &Store, manifest: &ManifestRef, shape: Shape) -> Result<Vec<LiveFile>> {
+    let path = &manifest.path;
     let relative = path.strip_prefix(store.url.trim_end_matches('/')).map(|r| r.trim_start_matches('/')).with_context(|| format!("{path} is outside the table location"))?;
     let bytes = get(store, &store.key(relative)).await?.with_context(|| format!("manifest {path} is missing"))?;
+    manifest.whole(&bytes)?;
     decode_manifest(&bytes, shape)
 }
 
@@ -3418,11 +3451,17 @@ pub async fn version_refs(store: &Store, shape: Shape, version: u64, objects: bo
         }
     }
 
-    // The version's file list says it all in one object, when it is there
-    // and is this version's.
+    // The version's file list says it all in one object, when it is there,
+    // is this version's and lists the rows its snapshot says the table
+    // holds. A list written from a manifest list the store gave short names
+    // no file, and upkeep would take a file it does not name out of the
+    // store: the manifests are read in its place, as where there is none.
+    // Beside a file list that is believed the manifest list is not read:
+    // one that is short is refused below, where the manifests are read.
     if let Some(bytes) = get(store, &file_list_key(store, version)).await? {
         if let Ok(list) = FileList::decode(&bytes) {
-            if readable(list.format) && list.version == version && list.snapshot_id == refs.snapshot_id {
+            let listed = list.manifests.iter().map(|m| m.apart.map_or_else(|| m.files.iter().map(|f| f.rows).sum::<u64>(), |(_, rows)| rows)).sum::<u64>();
+            if readable(list.format) && list.version == version && list.snapshot_id == refs.snapshot_id && listed == list.rows && listed == state.total("total-records") {
                 for manifest in list.manifests {
                     if let Some(path) = inside(&manifest.path) {
                         if let Some(part) = part_name(&path) {
@@ -3453,6 +3492,7 @@ pub async fn version_refs(store: &Store, shape: Shape, version: u64, objects: bo
         return Ok(Some(refs));
     };
     let manifests = decode_manifest_list(&bytes)?;
+    state.lists_its_rows(&manifests, &store.url)?;
     let mut fetches: Vec<BoxFuture<'static, Result<Option<Vec<LiveFile>>>>> = Vec::with_capacity(manifests.len());
     for manifest in &manifests {
         let Some(path) = inside(&manifest.path) else { continue };
@@ -3462,11 +3502,11 @@ pub async fn version_refs(store: &Store, shape: Shape, version: u64, objects: bo
             refs.gathered.push(path);
             continue;
         }
-        let store = store.clone();
+        let (store, manifest) = (store.clone(), manifest.clone());
         fetches.push(
             async move {
                 match get(&store, &store.key(&path)).await? {
-                    Some(bytes) => decode_manifest(&bytes, shape).map(Some),
+                    Some(bytes) => manifest.whole(&bytes).and_then(|()| decode_manifest(&bytes, shape)).map(Some),
                     None => Ok(None),
                 }
             }
@@ -5121,6 +5161,128 @@ mod tests {
         let snapshot = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
         assert_eq!((snapshot.version, snapshot.rows, snapshot.files.len()), (5, 280, 9));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A manifest list, and a manifest, that the store gives shorter than
+    /// they were written, ending where the Avro header ends: each is then
+    /// a whole container, of no manifests or of no files. Whoever takes a
+    /// version from the list, or the files of a manifest that is not a
+    /// gathered one from the manifest, refuses it in words that name the
+    /// table and both counts: a writer that opens the table, upkeep working
+    /// out what a version names, a handle that lists or gathers its
+    /// manifests. So is a list refused that counts more rows than its
+    /// snapshot says, and a manifest longer than its list says.
+    ///
+    /// A compactor of 1.0.1 went on from such a list. Its commit kept the
+    /// snapshot and the list; the file list it wrote of the new version
+    /// named no file, upkeep went by that, and deleted every data file of
+    /// the table. Upkeep goes by a version's file list only where the list
+    /// counts the rows it says itself and the snapshot says, and reads the
+    /// manifests otherwise. Beside a file list it believes it does not
+    /// read the manifest list, and a short one does not keep it from its
+    /// work.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_manifest_list_or_a_manifest_the_store_gives_short_is_refused() {
+        fn refused<T>(what: Result<T>, says: &str) {
+            match what {
+                Ok(_) => panic!("it was read, and is to be refused: {says}"),
+                Err(err) => assert!(format!("{err:#}").contains(says), "{err:#}, and is to say: {says}"),
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let options = TableOptions::default();
+        let mut table = Table::open_or_create(store.clone(), options).await.unwrap();
+        let data = |n: u64| DataFile { path: store.url_for(&format!("data/f{n}.parquet")), ..file(n) };
+        table.append(&[data(1), data(2)], None).await.unwrap();
+        table.append(&[data(3)], None).await.unwrap();
+        let version = table.version();
+        // What upkeep takes the version to name: how many data files, and
+        // how many manifests with their lengths. A manifest's length is in
+        // the manifest list and not in the file list, so the second count
+        // is two where the manifests were read and none where the file
+        // list was believed.
+        let names = || async {
+            let refs = version_refs(&store, Shape::Otel, version, true).await?.unwrap();
+            let sized = |of: RefKind| refs.objects.values().filter(|(kind, size)| *kind == of && *size > 0).count();
+            Ok::<_, anyhow::Error>((sized(RefKind::Data), sized(RefKind::Metadata)))
+        };
+        assert_eq!(names().await.unwrap(), (3, 0));
+
+        // The version's file list as a writer of 1.0.1 left it that had
+        // read the manifest list short (no file, and the rows the snapshot
+        // says); one that says more rows than its files hold; and one that
+        // agrees with itself and not with the snapshot. Upkeep goes by none
+        // of the three: it reads the manifests.
+        let listing = dir.join(format!("metadata/v{version}.files.json.zst"));
+        let sound = std::fs::read(&listing).unwrap();
+        let list_with = |change: fn(&mut FileList)| {
+            let mut list = FileList::decode(&sound).unwrap();
+            change(&mut list);
+            list.encode().unwrap()
+        };
+        let unsound = [
+            list_with(|list| list.manifests.clear()),
+            list_with(|list| list.rows += 10),
+            list_with(|list| {
+                list.manifests.clear();
+                list.rows = 0;
+            }),
+        ];
+        for list in &unsound {
+            std::fs::write(&listing, list).unwrap();
+            assert_eq!(names().await.unwrap(), (3, 2));
+        }
+        std::fs::write(&listing, &unsound[0]).unwrap();
+        // Where a container's header ends: after the first of its sync markers, which is also its last sixteen bytes.
+        let header = |stored: &[u8]| stored.windows(16).position(|at| at == &stored[stored.len() - 16..]).unwrap() + 16;
+
+        // The first commit's manifest: cut to its header, and a byte longer
+        // than its list says.
+        let manifest = table.manifests().iter().find(|manifest| manifest.added_files == 2).unwrap().clone();
+        let path = std::path::PathBuf::from(manifest.path.strip_prefix("file://").unwrap());
+        let stored = std::fs::read(&path).unwrap();
+        for damaged in [stored[..header(&stored)].to_vec(), [&stored[..], &[0u8][..]].concat()] {
+            std::fs::write(&path, &damaged).unwrap();
+            let says = format!("the manifest {} is {} bytes and its manifest list says {}", manifest.path, damaged.len(), stored.len());
+            let mut opened = Table::open_or_create(store.clone(), options).await.unwrap();
+            refused(table.manifest_files(&manifest).await, &says);
+            refused(opened.list_files().await, &says);
+            refused(opened.regather(std::slice::from_ref(&manifest), 8, &|_: &LiveFile| false).await, &says);
+            refused(names().await, &says);
+        }
+        std::fs::write(&path, &stored).unwrap();
+        let mut opened = Table::open_or_create(store.clone(), options).await.unwrap();
+        assert_eq!(opened.list_files().await.unwrap().iter().map(|files| files.len()).sum::<usize>(), 3);
+
+        // The version's manifest list, which its snapshot names: cut to its
+        // header, and counting five rows more than the snapshot says. A
+        // writer that opens the table refuses it, and so does upkeep where
+        // it reads the manifests; beside a file list it believes, upkeep
+        // names the version's files and reads no manifest list.
+        let its_list = std::path::PathBuf::from(table.state.current_snapshot().unwrap()["manifest-list"].as_str().unwrap().strip_prefix("file://").unwrap());
+        let stored = std::fs::read(&its_list).unwrap();
+        let relisted = |change: fn(&mut ManifestRef)| {
+            let mut refs = decode_manifest_list(&stored).unwrap();
+            change(&mut refs[0]);
+            encode_manifest_list(1, None, 1, &refs)
+        };
+        for (damaged, lists) in [(stored[..header(&stored)].to_vec(), 0), (relisted(|manifest| manifest.added_rows += 5), 65)] {
+            std::fs::write(&its_list, &damaged).unwrap();
+            let says = format!("the manifest list of version {version} of {} lists {lists} rows and its snapshot says 60", store.url);
+            refused(Table::open(store.clone(), options).await, &says);
+            refused(names().await, &says);
+            std::fs::write(&listing, &sound).unwrap();
+            assert_eq!(names().await.unwrap(), (3, 0));
+            std::fs::write(&listing, &unsound[0]).unwrap();
+        }
+        // A list that counts a manifest's rows as rows that were there
+        // before, as one does after a merge, counts them all the same.
+        std::fs::write(&its_list, relisted(|manifest| (manifest.existing_rows, manifest.added_rows) = (manifest.added_rows, 0))).unwrap();
+        assert_eq!(Table::open(store.clone(), options).await.unwrap().unwrap().total_rows(), 60);
+        std::fs::write(&its_list, &stored).unwrap();
+        assert_eq!(Table::open(store.clone(), options).await.unwrap().unwrap().total_rows(), 60);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test(flavor = "current_thread")]
