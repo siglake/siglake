@@ -419,6 +419,27 @@ pub fn memory_bytes() -> u64 {
     lesser(machine, group_limit())
 }
 
+/// [`memory_bytes`], and whether it is a control group's limit and not the
+/// machine's memory.
+pub fn memory_and_whence() -> (u64, bool) {
+    let machine = std::fs::read_to_string("/proc/meminfo").ok().and_then(|info| machine_bytes(&info)).unwrap_or(0);
+    let group = group_limit();
+    (lesser(machine, group), group.is_some_and(|limit| machine == 0 || limit < machine))
+}
+
+/// A default of so many MiB where the process has the memory for it: that,
+/// or an eighth of what the process may count on where an eighth is less.
+/// For the requests a server holds as they arrived, which a default
+/// written for a large machine would let take a fifth of a small
+/// container. Memory that could not be read (zero) leaves the default as
+/// it is.
+pub fn an_eighth_at_most(default_mib: u64, may_count_on: u64) -> u64 {
+    match may_count_on {
+        0 => default_mib,
+        bytes => default_mib.min((bytes >> 20) / 8),
+    }
+}
+
 /// `MemTotal` of `/proc/meminfo`, in bytes.
 fn machine_bytes(info: &str) -> Option<u64> {
     info.lines()
@@ -572,6 +593,21 @@ pub fn spawn_reporter(metrics: Arc<Metrics>, interval: Duration, log: Option<std
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_default_is_an_eighth_of_the_memory_where_that_is_less() {
+        // Sixteen threads and workers want 1,536 MiB of requests held.
+        for gib in [16u64, 32, 48, 61, 64, 512] {
+            assert_eq!(an_eighth_at_most(1536, gib << 30), 1536, "{gib} GiB");
+        }
+        assert_eq!(an_eighth_at_most(1536, 8 << 30), 1024);
+        assert_eq!(an_eighth_at_most(1536, 1 << 30), 128);
+        // Memory that could not be read changes nothing.
+        assert_eq!(an_eighth_at_most(1536, 0), 1536);
+        let (bytes, of_a_group) = memory_and_whence();
+        assert_eq!(bytes, memory_bytes());
+        assert!(!of_a_group || group_limit() == Some(bytes));
+    }
 
     #[test]
     fn memory_is_the_lesser_of_the_machine_and_its_group() {

@@ -72,6 +72,36 @@ use crate::wal::{NotListed, WalSync, WalThread, WalWriter};
 use crate::wire::{encoding_named, inflate, Encoding, InflateError};
 
 
+/// The MiB of requests held as they arrived before requests wait
+/// (`--max-segments`). Told, it is as many segments of the full size, and
+/// never fewer than the threads. Not told, it is two segments for each
+/// thread and one for each worker, and at most an eighth of the memory the
+/// process may count on, though a segment for each thread at the least:
+/// what suits a machine's memory would be a fifth of a container of 8 GiB
+/// with sixteen threads.
+fn requests_budget_mib(threads: usize, workers: usize, segment_mb: usize, told: usize, may_count_on: u64) -> usize {
+    let segment = segment_mb.max(1);
+    let budget = match told {
+        0 => {
+            let wanted = (threads * 2 + workers) * segment;
+            (crate::metrics::an_eighth_at_most(wanted as u64, may_count_on) as usize).max(threads * segment)
+        }
+        told => told.max(threads) * segment,
+    };
+    budget.min(u32::MAX as usize >> 4)
+}
+
+/// What a server says at its start of the memory it may use and of the two
+/// things it holds by a default that follows it.
+fn memory_line(may_use: u64, of_a_group: bool, merge_keep_mb: u64, requests_mib: usize) -> String {
+    let may = match (may_use, of_a_group) {
+        (0, _) => "what the process may use could not be read".to_string(),
+        (bytes, true) => format!("the process may use {} MiB (its control group's limit)", bytes >> 20),
+        (bytes, false) => format!("the process may use {} MiB (the machine's)", bytes >> 20),
+    };
+    format!("memory: {may}; {merge_keep_mb} MiB of committed files are kept for the merges (--merge-keep-mb), and requests wait when {requests_mib} MiB of them are held (--max-segments)")
+}
+
 fn default_threads() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
 }
@@ -2874,10 +2904,11 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
     let seed = crate::seen::seed(log.as_deref().unwrap_or("the server's own table"));
     let engine = Engine::start_shared(&args.engine, metrics.clone(), log, shared.as_ref(), None)?;
     let threads = args.ingest_threads.max(1);
-    let max_segments = if args.max_segments == 0 { threads * 2 + args.engine.workers } else { args.max_segments };
+    let (may_use, of_a_group) = crate::metrics::memory_and_whence();
     // A permit a MiB of what the segments hold.
-    let budget = (max_segments.max(threads) * args.segment_mb.max(1)).min(u32::MAX as usize >> 4);
+    let budget = requests_budget_mib(threads, args.engine.workers, args.segment_mb, args.max_segments, may_use);
     let permits = Arc::new(Semaphore::new(budget));
+    eprintln!("{}", memory_line(may_use, of_a_group, args.engine.merge_keep_mb, budget));
 
     // Replay what an earlier run acknowledged but did not commit, before
     // taking new traffic.
@@ -3111,6 +3142,31 @@ mod tests {
 
     /// A server bounds the stored bytes a merged file has sources of as
     /// `--merge-max-file-gib` says: 128 GiB unless told, and none at 0.
+    #[test]
+    fn the_requests_held_follow_the_memory_only_where_it_is_small() {
+        // Sixteen threads and workers, segments of 32 MiB: 1,536 MiB on a
+        // machine of 16 GiB or more, as it was whatever the memory.
+        for gib in [16u64, 32, 48, 61, 512] {
+            assert_eq!(requests_budget_mib(16, 16, 32, 0, gib << 30), 1536, "{gib} GiB");
+        }
+        assert_eq!(requests_budget_mib(16, 16, 32, 0, 0), 1536);
+        // An eighth of a container of 8 GiB, and a segment for each thread
+        // however little there is.
+        assert_eq!(requests_budget_mib(16, 16, 32, 0, 8 << 30), 1024);
+        assert_eq!(requests_budget_mib(16, 16, 32, 0, 2 << 30), 512);
+        // Four threads and workers want 384 MiB, which 8 GiB has.
+        assert_eq!(requests_budget_mib(4, 4, 32, 0, 8 << 30), 384);
+        // What an operator told is what it is.
+        assert_eq!(requests_budget_mib(16, 16, 32, 100, 8 << 30), 3200);
+        assert_eq!(requests_budget_mib(16, 16, 32, 4, 8 << 30), 512);
+        assert_eq!(
+            memory_line(8 << 30, true, 1024, 1024),
+            "memory: the process may use 8192 MiB (its control group's limit); 1024 MiB of committed files are kept for the merges (--merge-keep-mb), and requests wait when 1024 MiB of them are held (--max-segments)"
+        );
+        assert!(memory_line(61 << 30, false, 4096, 1536).starts_with("memory: the process may use 62464 MiB (the machine's); 4096 MiB"));
+        assert!(memory_line(0, false, 4096, 1536).starts_with("memory: what the process may use could not be read; 4096 MiB"));
+    }
+
     #[test]
     fn a_server_bounds_a_merged_files_bytes_as_its_flag_says() {
         use clap::Parser;

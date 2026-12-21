@@ -22,6 +22,24 @@ fn default_workers() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
 }
 
+/// What `--merge-keep-mb` is where the process has the memory for it.
+pub const MERGE_KEEP_MIB: u64 = 4096;
+
+/// What `--merge-keep-mb` is unless told, in a process that may count on
+/// so many bytes: [`MERGE_KEEP_MIB`] from 32 GiB up, and below that a
+/// sixteenth of the memory, or a quarter of what there is beyond 16 GiB
+/// where that is more, so that it falls to the sixteenth without a step.
+/// What is kept is held again, and more, by the merge that takes it: a
+/// server of four workers in 8 GiB that kept an eighth was killed for
+/// memory at its first merge of merged files, and held with a sixteenth.
+/// Memory that could not be read (zero) leaves the default as it is.
+pub fn merge_keep_for(may_count_on: u64) -> u64 {
+    match may_count_on >> 20 {
+        0 => MERGE_KEEP_MIB,
+        mib => MERGE_KEEP_MIB.min((mib / 16).max((mib / 4).saturating_sub(MERGE_KEEP_MIB))),
+    }
+}
+
 #[derive(Args, Debug, Clone)]
 pub struct EngineArgs {
     /// Worker threads that decode, sort, encode and hand off files.
@@ -270,8 +288,12 @@ pub struct EngineArgs {
     /// MiB of committed files kept in memory until their commit is merged,
     /// so that a merge reads nothing back from the store. Zero keeps none.
     /// A server that writes several tables keeps this much for all of
-    /// them together.
-    #[arg(long, default_value_t = 4096)]
+    /// them together. The default is 4096 where the process may use 32 GiB
+    /// or more (its container's limit, or the machine's memory), and less
+    /// below that: a sixteenth of what it may use, or a quarter of what it
+    /// has beyond 16 GiB where that is more. A merge that takes what is
+    /// kept holds about two and a half times as much while it runs.
+    #[arg(long, default_value_t = merge_keep_for(crate::metrics::memory_bytes()))]
     pub merge_keep_mb: u64,
     /// MiB of the write-ahead log that may be behind rows written to the
     /// store and not yet committed to their tables. A commit that cannot
@@ -706,6 +728,31 @@ async fn closed(store: Option<&Store>, committer: CommitterHandle) -> (Result<()
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering::Relaxed;
+
+    #[test]
+    fn what_is_kept_for_merges_follows_the_memory_only_under_32_gib() {
+        // From 32 GiB up, what it was whatever the memory.
+        for gib in [32u64, 48, 61, 64, 512] {
+            assert_eq!(merge_keep_for(gib << 30), 4096, "{gib} GiB");
+        }
+        assert_eq!(merge_keep_for(63_099 << 20), 4096);
+        assert_eq!(merge_keep_for(0), 4096);
+        // A sixteenth in a small container, and no step on the way up.
+        assert_eq!(merge_keep_for(8 << 30), 512);
+        assert_eq!(merge_keep_for(16 << 30), 1024);
+        assert_eq!(merge_keep_for(24 << 30), 2048);
+        assert_eq!(merge_keep_for(1 << 30), 64);
+        let by_gib: Vec<u64> = (1..=40).map(|gib| merge_keep_for(gib << 30)).collect();
+        assert!(by_gib.windows(2).all(|two| two[0] <= two[1] && two[1] - two[0] <= 256), "{by_gib:?}");
+        // The flag's own default is that of this process's memory.
+        #[derive(clap::Parser)]
+        struct Program {
+            #[command(flatten)]
+            engine: EngineArgs,
+        }
+        let told_nothing = <Program as clap::Parser>::try_parse_from(["siglake"]).unwrap().engine;
+        assert_eq!(told_nothing.merge_keep_mb, merge_keep_for(crate::metrics::memory_bytes()));
+    }
 
     /// A table that a server closes waits for its own uploads that nothing
     /// waits for any more, whether the server merges or not: once, 20 s at
