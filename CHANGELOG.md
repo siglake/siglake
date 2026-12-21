@@ -786,6 +786,39 @@
   one machine unless it says two; a kill's seconds are counted from the
   load's first request, and "at the most" is the kernel's high-water
   mark for the process.
+- **A load of rows whose words are mostly their own no longer kills an
+  ingest server.** A worker builds the index of a file's words in a table of
+  the different terms its rows hold, and rows with dozens of words each that
+  no other row has (ids, addresses, hashes, encoded bytes) filled it by the
+  row: a worker held 11.8 KiB for each such row it had in hand. With 20
+  million log records of 64 such words each sent without pause (1,197.8
+  bytes of OTLP a record), a server of 1.0.1 on its defaults, sixteen
+  workers on a machine of 61.6 GiB, was killed for memory 9 s into the load;
+  this release's program before the change 11 s in, 5 s in with nine workers
+  in 32 GiB and 7 s in with fourteen in 48, and again when it started on its
+  log, before it listened. A file is now ended where the text of its rows
+  holds `--max-file-terms` different terms (4,194,304; a file of ordinary
+  logs holds a tenth of that or less), the rows after them are written as
+  files of their own in the same commit, and the worker takes fewer rows a
+  batch while its files are cut. The same records are taken: 548,123 to
+  591,829 a second (626.1 to 676.0 MiB/s) with 31.8 to 33.4 GiB resident at
+  the most on the machine's memory, four loads; 400,296 and 401,387 a second
+  (457.3 and 458.5 MiB/s) with 17.9 and 17.7 GiB in 32 GiB; 540,359 and
+  565,061 (617.3 and 645.5 MiB/s) with 28.1 and 28.3 GiB in 48 GiB. A server
+  starts on the log of one that was killed so: 7,804,000 records replayed in
+  12 s, each in the table. The files are more and smaller, one for every
+  48,000 of these records, and their merges are slow: 974 s on one processor
+  for a merged file of 11.2 million of them, whose index is built of every
+  term. So this is a bound that keeps a server alive while its merges fall
+  behind: under 480 s of such a load without pause in 32 GiB (188.7 million
+  records in 4,052 files) a merge was planned every half minute and none
+  ended, the server holding 21.6 GiB at the most; three merges at once put
+  together 32,000 records a second where 393,000 came in, and a stop waits
+  for one under way (1,013 s, told a minute after a load). The table stays
+  in small files until the load lets up. Hippodrome's billion and the hard
+  corpus's cut no file and are taken as fast as before. The server says so
+  at the first file it cuts, and `siglake_files_cut_by_terms` counts them
+  ("Rows whose words are mostly their own" in docs/running.md).
 
 - **A reader without tokens answers no question that a web page has a
   browser send it.** In 1.0.0 and 1.0.1 a reader without tokens took a
