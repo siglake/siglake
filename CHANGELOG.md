@@ -946,7 +946,11 @@
   by this: it has always read what it lacked of a directory. In 1.0.0 and
   1.0.1. The way round there is `--min-rows` set above the rows of the
   largest such file: the pack is then gathered from the files of more rows
-  alone, and a reader asks every other file itself.
+  alone, and a reader asks every other file itself. It is a way round only
+  where at least `--min-files` files of more rows remain, 8 unless told
+  otherwise: with fewer the command gathers no pack and takes away one
+  named before. Where the files at fault are the table's largest those
+  versions have no way round.
 
 ## 1.0.1, 20 December 2026
 

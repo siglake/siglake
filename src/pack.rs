@@ -772,8 +772,9 @@ fn gathered_from(meta: &serde_json::Value, length: u64) -> bool {
 /// The trailer of an index blob of `length` bytes, from its last bytes. The
 /// directory it tells of lies within the index and ends before the trailer,
 /// or the trailer is refused: so nothing read by it is outside the index.
+/// Bytes that are no trailer are refused by the file's name as well.
 fn trailer_of(path: &str, end: &[u8], length: u64) -> Result<Trailer> {
-    let trailer = Trailer::parse(end)?;
+    let trailer = Trailer::parse(end).with_context(|| format!("the trailer of the index of {path}"))?;
     let within = trailer.dir_offset.checked_add(trailer.dir_len).is_some_and(|end| end <= length - TRAILER_LEN as u64);
     ensure!(within, "the index directory of {path} is outside the index");
     Ok(trailer)
@@ -945,9 +946,16 @@ async fn fetch_whole(store: &Store, file: &IndexFile, words: &[Box<[u8]>]) -> Re
     source_whole(relative, &bytes, words)
 }
 
+/// How much of the end of an index file of `size` bytes is read first: a
+/// megabyte, and of a file of more than 128 of them its last part in 128.
+/// Of a shorter file that is all of it.
+fn first_read(size: u64) -> u64 {
+    TAIL_BYTES.max(size / 128)
+}
+
 /// Read from the store what a pack takes of the index file `file`.
 async fn fetch_source(store: &Store, file: &IndexFile) -> Result<Option<PackSource>> {
-    fetch_source_from(store, file, TAIL_BYTES.max(file.size / 128)).await
+    fetch_source_from(store, file, first_read(file.size)).await
 }
 
 /// [`fetch_source`], with the file's last `tail` bytes read first.
@@ -985,22 +993,31 @@ async fn fetch_source_from(store: &Store, file: &IndexFile, tail: u64) -> Result
     // much into a footer would have to read for it here.
     let footer_start = (n - 12).checked_sub(footer_len).with_context(|| format!("the footer of {relative} is longer than what was read"))?;
     let footer: serde_json::Value = serde_json::from_slice(&tail[footer_start..n - 12]).with_context(|| format!("the footer of {relative}"))?;
-    let meta = footer["blobs"].get(0).context("Puffin file without a blob")?.clone();
-    let (offset, length) = (meta["offset"].as_u64().context("blob offset")?, meta["length"].as_u64().context("blob length")?);
+    let meta = footer["blobs"].get(0).with_context(|| format!("{relative} is a Puffin file without a blob"))?.clone();
+    let offset = meta["offset"].as_u64().with_context(|| format!("the footer of {relative} gives its index no offset"))?;
+    let length = meta["length"].as_u64().with_context(|| format!("the footer of {relative} gives its index no length"))?;
     let index_end = offset.checked_add(length).filter(|&end| end <= size).with_context(|| format!("the index of {relative} is outside its file"))?;
     if !gathered_from(&meta, length) {
         return Ok(None);
     }
     // Not read for, and refused by name: an index whose trailer is not in
     // what was read. Between an index and the footer lies at the most the
-    // table of its keys (`index::puffin_index_file`): the length of each
-    // bucket in two or three bytes, for buckets cut to hold about 16 KB
-    // and fewer than twice as many as that makes (`keys::BUCKET_BYTES`).
-    // That is under 6 bytes of table for each 16 KB of buckets, a part in
-    // 2,700, where what is read first is a part in 128 of the whole file
-    // and a megabyte at the least. A writer that came to make that table
-    // twenty times as long for its buckets would have to read for the
-    // trailer here, as a reader does.
+    // table of its keys (`index::puffin_index_file`): a length for each
+    // bucket, of one byte to five, and of three at the most for a bucket
+    // of less than 2 MiB. How many buckets there are is cut from what the
+    // writer expects them to hold and not from what they come to
+    // (`keys::bucket_bits_for`): four bytes a key and three and a half a
+    // row listed, in buckets of 16 KB, and of those the next power of two.
+    // A key takes two bytes at the least and a row listed one, so that
+    // the buckets can come to a part in 3.5 of what was expected, and
+    // there can be seven of them for each 16 KB they hold. That is 21
+    // bytes of table for each 16 KB of buckets at the worst, a part in
+    // 780, where what is read first is a part in 128 of the whole file
+    // and a megabyte at the least: a table of more than a megabyte lies
+    // behind buckets of 780 MB or more, in a file whose first read is 6 MB
+    // or more. A writer that came to make that table six times as long for
+    // its buckets would have to read for the trailer here, as a reader
+    // does.
     let trailer_start = index_end - TRAILER_LEN as u64;
     let trailer = trailer_start.checked_sub(tail_start).and_then(|at| tail.get(at as usize..at as usize + TRAILER_LEN)).with_context(|| format!("the end of the index of {relative} is not in what was read"))?;
     let directory_start = offset + trailer_of(relative, trailer, length)?.dir_offset;
@@ -1008,8 +1025,14 @@ async fn fetch_source_from(store: &Store, file: &IndexFile, tail: u64) -> Result
     // begins in the file, and its bytes.
     let held = if directory_start < tail_start {
         // The directory begins before what was read: the part of it that is
-        // missing is read, and put before the rest.
+        // missing is read, and put before the rest. Nothing bounds this
+        // read but the file's size: a trailer that is damaged can ask for
+        // nearly all of the index before the directory's own checksum
+        // refuses it, which is as much as is read of a file that is read
+        // whole. What comes back is as long as was asked, or the bytes
+        // after it would not lie where they are taken to.
         let head = store.store.get_range(&key, directory_start..tail_start).await.with_context(|| format!("read the index directory of {relative}"))?;
+        ensure!(head.len() as u64 == tail_start - directory_start, "{relative} gave {} bytes of the {} asked for of its index directory", head.len(), tail_start - directory_start);
         let mut joined = Vec::with_capacity(head.len() + n);
         joined.extend_from_slice(&head);
         joined.extend_from_slice(&tail);
@@ -1017,6 +1040,10 @@ async fn fetch_source_from(store: &Store, file: &IndexFile, tail: u64) -> Result
     } else {
         (tail_start, tail)
     };
+    // What is asked for here is the trailer and the directory it tells of.
+    // Both refusals below are guards and are not reached: what is held
+    // begins at the directory's first byte or before it, and it holds the
+    // index's last byte, the trailer having been taken from it.
     let read = |range: Range<u64>| -> Result<Vec<u8>> {
         let start = (offset + range.start).checked_sub(held.0).with_context(|| format!("the index of {relative} begins before what was read"))?;
         Ok(held.1.get(start as usize..(start + (range.end - range.start)) as usize).with_context(|| format!("the index of {relative} ends past what was read"))?.to_vec())
@@ -1628,11 +1655,14 @@ mod tests {
     }
 
     /// A store that keeps what is asked of it: the range of each request
-    /// for an object's bytes, `None` for a request for all of one.
+    /// for an object's bytes, `None` for a request for all of one. The
+    /// request numbered `short`, the first being 0, it answers a byte short
+    /// of what was asked.
     #[derive(Debug, Default)]
     struct Asked {
         inner: object_store::memory::InMemory,
         ranges: std::sync::Mutex<Vec<Option<Range<u64>>>>,
+        short: Option<usize>,
     }
 
     impl std::fmt::Display for Asked {
@@ -1651,12 +1681,19 @@ mod tests {
             self.inner.put_multipart_opts(location, opts).await
         }
 
-        async fn get_opts(&self, location: &object_store::path::Path, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+        async fn get_opts(&self, location: &object_store::path::Path, mut options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
             let range = match &options.range {
                 Some(object_store::GetRange::Bounded(range)) => Some(range.clone()),
                 _ => None,
             };
-            self.ranges.lock().unwrap().push(range);
+            let asked_before = {
+                let mut ranges = self.ranges.lock().unwrap();
+                ranges.push(range.clone());
+                ranges.len() - 1
+            };
+            if let (Some(range), true) = (range, self.short == Some(asked_before)) {
+                options.range = Some(object_store::GetRange::Bounded(range.start..range.end - 1));
+            }
             self.inner.get_opts(location, options).await
         }
 
@@ -1682,7 +1719,12 @@ mod tests {
     /// reads first when none is given: and the ranges asked of the store,
     /// in the order they were asked.
     async fn fetched(file: &Bytes, tail: Option<u64>) -> (Result<Option<PackSource>>, Vec<Range<u64>>) {
-        let asked = std::sync::Arc::new(Asked::default());
+        fetched_of(Asked::default(), file, tail).await
+    }
+
+    /// [`fetched`], of a store made for the case.
+    async fn fetched_of(asked: Asked, file: &Bytes, tail: Option<u64>) -> (Result<Option<PackSource>>, Vec<Range<u64>>) {
+        let asked = std::sync::Arc::new(asked);
         let store = Store { store: asked.clone(), prefix: String::new(), url: "memory:///pack-ends".to_string(), pointer: None, again: None };
         store.store.put(&store.key("index/f.puffin"), file.clone().into()).await.unwrap();
         let index = IndexFile { path: store.url_for("index/f.puffin"), size: file.len() as u64, tail: 0 };
@@ -1715,6 +1757,23 @@ mod tests {
         let other = index::puffin_blob_entry("made-up", 9, out.len() as u64, after as u64, Default::default());
         out.resize(out.len() + after, 0x5a);
         out.extend_from_slice(&index::puffin_footer(vec![of_index, other]));
+        Bytes::from(out)
+    }
+
+    /// The index of the index file `file` in a file made as one with keys
+    /// is: `before` bytes of another blob ahead of it, where the buckets of
+    /// the keys lie, `after` bytes of one more between it and the footer,
+    /// where their table lies, and a footer that lists the index first.
+    fn file_behind_buckets(file: &Bytes, before: usize, after: usize) -> Bytes {
+        let (meta, blob) = index::puffin_blob(file).unwrap();
+        let mut out = b"PFA1".to_vec();
+        let buckets = index::puffin_blob_entry("made-up", 9, out.len() as u64, before as u64, Default::default());
+        out.resize(out.len() + before, 0xa5);
+        let of_index = index::puffin_blob_entry(meta["type"].as_str().unwrap(), 9, out.len() as u64, blob.len() as u64, meta["properties"].as_object().unwrap().clone());
+        out.extend_from_slice(blob);
+        let table = index::puffin_blob_entry("made-up", 9, out.len() as u64, after as u64, Default::default());
+        out.resize(out.len() + after, 0x5a);
+        out.extend_from_slice(&index::puffin_footer(vec![of_index, buckets, table]));
         Bytes::from(out)
     }
 
@@ -1800,7 +1859,7 @@ mod tests {
         assert!(said == "the index of index/f.puffin is outside its file" && asked == 1, "{said}, {asked} asked");
         let lying = lying_by(0);
         let (said, asked) = refused(fetched(&lying, short(&lying)).await);
-        assert!(said.contains("not a segmented index") && asked == 1, "{said}, {asked} asked");
+        assert!(said == "the trailer of the index of index/f.puffin: not a segmented index of version 2, 3 or 4" && asked == 1, "{said}, {asked} asked");
         // And one whose index begins where no file reaches, so that its
         // end is past what a number holds.
         let lying = file_with(&file, 0, |_, length| (u64::MAX - 3, length));
@@ -1836,6 +1895,131 @@ mod tests {
             let other = Bytes::from(other);
             let (source, asked) = fetched(&other, Some(400)).await;
             assert!(source.unwrap().is_none() && asked.len() == 1, "{asked:?}");
+        }
+    }
+
+    /// What the command reads first of an index file: its last megabyte,
+    /// and of a file of more than 128 of them its last part in 128. Held on
+    /// both sides of that size, and in what is asked of the store for a
+    /// file of more than a megabyte: its last megabyte, and not the file.
+    #[tokio::test(flavor = "current_thread")]
+    async fn what_is_read_first_of_an_index_file_is_its_last_megabyte_or_its_last_part_in_128() {
+        const MIB: u64 = 1 << 20;
+        for (size, first) in [(0, MIB), (1, MIB), (MIB, MIB), (128 * MIB - 1, MIB), (128 * MIB, MIB), (128 * MIB + 127, MIB), (128 * MIB + 128, MIB + 1), (129 * MIB, MIB + 8192), (1 << 40, 1 << 33)] {
+            assert_eq!(first_read(size), first, "of a file of {size} bytes");
+        }
+        // An index behind buckets of more than a megabyte, its directory
+        // within the file's last megabyte: that megabyte is asked for
+        // first, then what the index stores on its own, and nothing else.
+        let file = index_of(&batch(0, 6000, "alpha"));
+        let pack = build(&[source_of("index/f.puffin", &file).unwrap().expect("an index that lists its terms")]).unwrap().bytes;
+        let keyed = file_behind_buckets(&file, (MIB + MIB / 4) as usize, 300);
+        let (len, directory) = (keyed.len() as u64, ends(&keyed).0);
+        assert!(len > MIB + MIB / 4 && directory > len - MIB, "a directory from {directory} in a file of {len} bytes");
+        let (source, asked) = fetched(&keyed, None).await;
+        assert!(asked[0] == (len - MIB..len) && asked.len() == 3, "{asked:?}");
+        assert!(build(&[source.unwrap().expect("an index that lists its terms")]).unwrap().bytes == pack, "the pack is not the pack of the index by itself");
+    }
+
+    /// An index that does not begin its file: the buckets of a file's keys
+    /// lie ahead of it and their table behind it, as our writer puts them.
+    /// Where the index lies is the footer's to say, and what is missing of
+    /// its directory, and what it stores on its own, is asked for from
+    /// there.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_index_behind_the_buckets_of_its_keys_is_gathered_from_where_the_footer_puts_it() {
+        let file = index_of(&batch(0, 6000, "alpha"));
+        let pack = build(&[source_of("index/f.puffin", &file).unwrap().expect("an index that lists its terms")]).unwrap().bytes;
+        let alone = ends(&file);
+        let keyed = file_behind_buckets(&file, 70_000, 300);
+        let (len, offset) = (keyed.len() as u64, index::puffin_blob(&keyed).unwrap().0["offset"].as_u64().unwrap());
+        let (directory, trailer) = ends(&keyed);
+        assert_eq!((offset, directory, trailer), (70_004, alone.0 + 70_000, alone.1 + 70_000));
+        let half = (directory + trailer) / 2;
+        let cases = [
+            ("the directory's first byte is the first byte read", len - directory, vec![directory..len]),
+            ("the directory begins a byte before what is read", len - directory - 1, vec![directory + 1..len, directory..directory + 1]),
+            ("half the directory is read", len - half, vec![half..len, directory..half]),
+        ];
+        for (case, tail, first) in cases {
+            let (source, asked) = fetched(&keyed, Some(tail)).await;
+            assert_eq!(asked[..asked.len().min(first.len())], first, "{case}");
+            assert!(asked.len() == first.len() + 2 && asked[first.len()..].iter().all(|range| range.start >= offset && range.end <= directory), "{case}: {asked:?}");
+            assert!(build(&[source.unwrap().expect("an index that lists its terms")]).unwrap().bytes == pack, "{case}: the pack is not the pack of the index by itself");
+        }
+    }
+
+    /// What is read of a directory that began before the first read is as
+    /// long as was asked: a store that answers a byte short is refused by
+    /// the file's name, and its bytes are not put before the rest.
+    #[tokio::test(flavor = "current_thread")]
+    async fn what_is_missing_of_a_directory_is_held_to_the_bytes_asked_for() {
+        let file = index_of(&batch(0, 3000, ""));
+        let (directory, trailer) = ends(&file);
+        let (len, missing) = (file.len() as u64, trailer - 2 - directory);
+        let (source, asked) = fetched_of(Asked { short: Some(1), ..Default::default() }, &file, Some(len - trailer + 2)).await;
+        let said = format!("{:#}", source.err().expect("a file refused"));
+        assert!(said == format!("index/f.puffin gave {} bytes of the {missing} asked for of its index directory", missing - 1) && asked == [trailer - 2..len, directory..trailer - 2], "{said}, asked {asked:?}");
+        // The store that answers whole is gathered from, with the same two
+        // requests first.
+        let (source, asked) = fetched_of(Asked::default(), &file, Some(len - trailer + 2)).await;
+        assert!(source.unwrap().is_some() && asked[..2] == [trailer - 2..len, directory..trailer - 2], "{asked:?}");
+    }
+
+    /// A file that is refused is refused by its name, whatever is wrong
+    /// with it: a footer that lists no blob, an index with no offset or no
+    /// length, and a trailer that lies of where its directory begins. And
+    /// an index that is stored compressed is none a pack is gathered from.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_file_that_is_refused_is_refused_by_its_name() {
+        let file = index_of(&batch(0, 3000, ""));
+        let (directory, trailer) = ends(&file);
+        let (meta, blob) = index::puffin_blob(&file).unwrap();
+        let refused = |fetched: (Result<Option<PackSource>>, Vec<Range<u64>>)| (format!("{:#}", fetched.0.err().expect("a file refused")), fetched.1.len());
+        // The index under a footer made here, of the blobs given.
+        let footered = |blobs: Vec<serde_json::Value>| {
+            let mut out = b"PFA1".to_vec();
+            out.extend_from_slice(blob);
+            out.extend_from_slice(&index::puffin_footer(blobs));
+            Bytes::from(out)
+        };
+        let without = |key: &str| {
+            let mut entry = meta.clone();
+            entry.as_object_mut().unwrap().remove(key);
+            entry
+        };
+        assert!(fetched(&footered(vec![meta.clone()]), Some(2_000)).await.0.unwrap().is_some());
+        for (made, words) in [
+            (footered(Vec::new()), "index/f.puffin is a Puffin file without a blob"),
+            (footered(vec![without("offset")]), "the footer of index/f.puffin gives its index no offset"),
+            (footered(vec![without("length")]), "the footer of index/f.puffin gives its index no length"),
+        ] {
+            let (said, asked) = refused(fetched(&made, Some(2_000)).await);
+            assert!(said == words && asked == 1, "{said}, {asked} asked");
+        }
+        // The same index said to be stored compressed: left out, and no
+        // more asked of its file.
+        let mut compressed = meta.clone();
+        compressed["compression-codec"] = serde_json::Value::from("zstd");
+        let (source, asked) = fetched(&footered(vec![compressed]), Some(2_000)).await;
+        assert!(source.unwrap().is_none() && asked.len() == 1, "{asked:?}");
+        // A trailer that says its directory begins a byte later, so that it
+        // ends a byte into the trailer, and one that says it begins where
+        // no index reaches: refused before anything is read by it. One
+        // that says it begins a byte earlier is within the index: what it
+        // tells of is read, and refused by the directory's own checksum.
+        let at = trailer as usize;
+        let begins = u64::from_le_bytes(file[at..at + 8].try_into().unwrap());
+        assert_eq!(4 + begins, directory);
+        for (told, words, requests) in [
+            (begins + 1, "the index directory of index/f.puffin is outside the index", 1),
+            (u64::MAX - 3, "the index directory of index/f.puffin is outside the index", 1),
+            (begins - 1, "the index directory of index/f.puffin: the index directory does not match its checksum", 2),
+        ] {
+            let mut lying = file.to_vec();
+            lying[at..at + 8].copy_from_slice(&told.to_le_bytes());
+            let (said, asked) = refused(fetched(&Bytes::from(lying), Some(file.len() as u64 - trailer + 2)).await);
+            assert!(said == words && asked == requests, "a directory said to begin at {told}: {said}, {asked} asked");
         }
     }
 }
