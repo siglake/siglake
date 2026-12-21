@@ -575,10 +575,10 @@ written from its documentation and has not been run.
 No OAuth, and no word of where a token is to be had. No stream of events,
 so no notifications from the server, no subscriptions to a resource and no
 progress. No tasks and no prompts. No requests from the server to its
-client (sampling, elicitation, roots). No headers for a page of another
-origin. The transport of revision `2024-11-05`, with its two addresses,
-is not served; that revision's messages are answered when they are posted
-here.
+client (sampling, elicitation, roots). No headers for a page of an origin
+the reader was not told of (`--allow`). The transport of revision
+`2024-11-05`, with its two addresses, is not served; that revision's
+messages are answered when they are posted here.
 
 ## Adding it to a host
 

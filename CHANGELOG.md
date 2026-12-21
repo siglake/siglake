@@ -779,8 +779,9 @@
   kept its time (`--upkeep-keep-secs`, 32 minutes unless told
   otherwise). In a run of 1.0.1's programs a table of 600 rows in six
   files had none of the six left; the compactor said nothing of it, and
-  a reader started afterwards refused the table. A reader refused such
-  a list already and deleted nothing.
+  a reader started afterwards refused the table. A reader that read
+  such a list refused it already (one that goes by the version's file
+  list does not read it), and a reader deletes nothing.
 
   Now a writer that opens the table refuses it when the manifests of
   the list do not count the rows its snapshot says the table holds:

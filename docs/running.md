@@ -528,6 +528,10 @@ lists, with commas between. Given the flag at all, a reader leaves the
 environment's list out whole: the two are not put together.
 
 ```bash
+# The tables are the catalog's in each of these (SIGLAKE_CATALOG);
+# without a catalog, name them as well (--table, --traces-table,
+# --metrics-table).
+#
 # A dashboard's pages may ask this reader from the browser, and read
 # what they are answered.
 siglake query --allow https://grafana.example.com
