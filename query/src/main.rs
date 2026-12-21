@@ -262,9 +262,10 @@ struct Common {
     keep_no_data: bool,
     /// Mebibytes of the files' metadata, which is index directories and
     /// Parquet footers, kept in memory between questions; past it, those
-    /// asked for longest ago are let go. Quickwit's searcher keeps 500 MB
-    /// of its splits' footers. 0: none, and with `--keep-no-data` only the
-    /// table's version and its list of files outlive a question.
+    /// asked for longest ago are let go when a question ends. Quickwit's
+    /// searcher keeps 500 MB of its splits' footers. 0: none, and with
+    /// `--keep-no-data` only the table's version and its list of files
+    /// outlive a question.
     #[arg(long, default_value_t = 500)]
     metadata_cache_mb: u64,
     /// Read of a data file's page indexes only where its pages are, and not

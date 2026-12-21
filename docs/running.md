@@ -1710,6 +1710,17 @@ To see what holds a server's or a reader's memory:
   data files, ranges of up to a MiB are kept
   (`--storage-cache-range-kib`, 1,024): a column of a row group read whole
   is megabytes, and a scan reads more of them than may be kept.
+  A question holds what it reads of the files' metadata for as long as
+  it runs, whatever the allowance: a trace asked for by its id holds the
+  footer of every file with a span of it. What is past the allowance is
+  let go of when the question ends, however it ends, those asked for
+  longest ago first, and freed on a thread that answers nobody: no
+  question that begins meanwhile does it or waits for it. A reader
+  told to keep nothing (`--keep-no-data`, `--metadata-cache-mb 0`)
+  also lets go of all it is not to keep as each question begins, so
+  that a question finds nothing of what the one before it held. That
+  is within the question's time, and `begin_ms` of its `stats` says
+  how long it took.
 - **What the questions under way work with**, which has a most for all of
   them together (`--questions-memory-mib`: half of what the reader's
   memory leaves beside the above, 2,968 MiB of 8 GiB). It counts the

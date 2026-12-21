@@ -27,6 +27,7 @@ pub mod parted;
 pub mod program;
 pub mod provider;
 pub mod server;
+mod settle;
 pub mod shared;
 pub mod short;
 pub mod soon;
@@ -681,6 +682,11 @@ impl Unanswered {
 
 /// What is known of a question when its rows begin to be read.
 struct Begun {
+    /// Dropped with this, which is when the question has ended, however
+    /// it ended: the reader then lets go of what it does not keep between
+    /// questions ([`settle::Ended`]).
+    #[allow(dead_code)]
+    ended: settle::Ended,
     /// The reader's sums before it.
     before: Value,
     /// When it began: before anything was done for it, [`Engine::begin`]
@@ -917,11 +923,9 @@ pub struct Engine {
     started: Instant,
     /// What questions have read of the tables' files, kept for later ones.
     slices: Option<Arc<Slices>>,
-    /// Whether anything read of the contents of a table's files outlives a
-    /// question.
-    keep_data: bool,
-    /// The bytes of index directories and footers that do.
-    metadata_cache_bytes: u64,
+    /// What outlives a question of what it read of the tables' files, and
+    /// the letting go of the rest when a question has ended.
+    settling: Arc<settle::Settling>,
     /// Set once [`Engine::read_tables`] has read every table.
     tables_read: std::sync::atomic::AtomicBool,
     /// The threads the store's requests run on, when they have their own.
@@ -1183,74 +1187,8 @@ impl Engine {
         if options.newest_first {
             ctx.add_optimizer_rule(Arc::new(NewestFirst::over(registry.clone())));
         }
-        Ok(Engine { lanes, scan_room, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, keep_data: options.keep_data, metadata_cache_bytes: options.metadata_cache_bytes, tables_read: Default::default(), io, held, gone: Arc::new(held::Gone::past(options.memory_full_bytes)), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] slow_to_begin: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default() })
-    }
-
-    /// Let go of what is held of index files and footers until it is within
-    /// the bytes allowed, what was asked for longest ago first, and of each
-    /// kind what costs a question least to be without:
-    ///
-    /// 1. the entries of an index directory's blocks, which are then held
-    ///    as runs: a question reads the entries it needs beside the blocks,
-    ///    in the same round, and the directory is held in a quarter less;
-    /// 2. the directories' lists of terms, without which a term is found in
-    ///    its block, a round before its rows, and footers as a scan reads
-    ///    them, which are then held packed and made again when asked for,
-    ///    with no request: both by when they were asked for;
-    /// 3. what is left of the directories, a fortieth of what they were, and
-    ///    of the footers, a ninth: without it a file's data is read a round
-    ///    later.
-    ///
-    /// What is let go of is taken out of the tables' caches here and
-    /// returned, to be freed where the caller drops it: under none of the
-    /// caches' locks ([`parted::Parted`]).
-    fn trim_metadata(&self) -> parted::Parted {
-        type Paths = std::collections::HashSet<object_store::path::Path>;
-        // (when asked for, table, whether an index, path, bytes, of them entries of blocks, of them lists)
-        // A footer's bytes are of both its forms, and in the place of the
-        // lists are those of the form a scan reads.
-        let mut held: Vec<(u64, usize, bool, object_store::path::Path, usize, usize, usize)> = Vec::new();
-        let tables = self.tables();
-        for (n, (_, table)) in tables.iter().enumerate() {
-            held.extend(table.indexes.asked().into_iter().map(|(asked, path, bytes, blocks, lists)| (asked, n, true, path, bytes, blocks, lists)));
-            held.extend(table.footers.asked().into_iter().map(|(asked, path, whole, packed)| (asked, n, false, path, whole + packed, 0, whole)));
-        }
-        let mut bytes: u64 = held.iter().map(|h| h.4 as u64).sum();
-        let mut parted = parted::Parted::default();
-        if bytes <= self.metadata_cache_bytes {
-            return parted;
-        }
-        held.sort_unstable_by_key(|h| h.0);
-        // What goes of each table: blocks' entries, lists, footers as a scan
-        // reads them, directories, footers.
-        let mut gone: Vec<[Paths; 5]> = tables.iter().map(|_| Default::default()).collect();
-        for step in 0..3 {
-            for (_, table, index, path, size, blocks, lists) in &held {
-                if bytes <= self.metadata_cache_bytes {
-                    break;
-                }
-                let (goes, what) = match (step, *index) {
-                    (0, true) => (*blocks, 0),
-                    (1, true) => (*lists, 1),
-                    (1, false) => (*lists, 2),
-                    // What the steps before left of it.
-                    (2, true) => (size - blocks - lists, 3),
-                    (2, false) => (size - lists, 4),
-                    _ => (0, 0),
-                };
-                if goes > 0 {
-                    bytes -= goes as u64;
-                    gone[*table][what].insert(path.clone());
-                }
-            }
-        }
-        for ((_, table), [runs, lists, whole, indexes, footers]) in tables.iter().zip(&gone) {
-            parted.add(table.indexes.retain(|path| !indexes.contains(path)));
-            parted.add(table.indexes.hold_less(|path| runs.contains(path), |path| lists.contains(path)));
-            parted.add(table.footers.hold_packed(|path| whole.contains(path)));
-            parted.add(table.footers.retain(|path| !footers.contains(path)));
-        }
-        parted
+        let settling = settle::Settling::of(registry.clone(), options.keep_data, options.metadata_cache_bytes);
+        Ok(Engine { lanes, scan_room, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, settling, tables_read: Default::default(), io, held, gone: Arc::new(held::Gone::past(options.memory_full_bytes)), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] slow_to_begin: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default() })
     }
 
     /// See that each table's store can be reached, [`LogsTable::reach`],
@@ -2005,9 +1943,10 @@ impl Engine {
         datafusion::dataframe::DataFrame::new(state, plan)
     }
 
-    /// What a question's figures are counted from. Nothing of the files'
-    /// contents is carried from the question before, and of their metadata
-    /// no more than is allowed.
+    /// What a question's figures are counted from. What the reader does
+    /// not keep between questions is let go of when a question ends, and by
+    /// default nothing is let go of here: a reader told to keep nothing
+    /// lets go of all of it here as well ([`settle`]).
     ///
     /// The question's clock starts before any of that: what beginning costs
     /// is waited for by the asker like the rest, so it is in the question's
@@ -2018,24 +1957,14 @@ impl Engine {
         if let Some(slow) = *self.slow_to_begin.lock().expect("a test's wait") {
             std::thread::sleep(slow);
         }
-        // What is let go of is freed once it is out of every cache.
-        let mut gone = parted::Parted::default();
+        let ended = self.settling.begin();
         for (_, table) in &self.tables() {
             table.indexes.work.take_longest();
-            if !self.keep_data {
-                gone.add(table.packs.forget());
-            }
-            if self.metadata_cache_bytes == 0 {
-                gone.add(table.indexes.retain(|_| false));
-                gone.add(table.footers.retain(|_| false));
-            }
         }
-        gone.add(self.trim_metadata());
-        drop(gone);
         self.reads.take_longest_gap();
         let whole = within.of_every_workspace();
         let before = self.totals();
-        Begun { before, started, beginning: started.elapsed(), loaded: Duration::ZERO, framed: Duration::ZERO, planned: Duration::ZERO, again: 0, scanned: Vec::new(), whole, share: Arc::default(), to_read: Vec::new(), question: None }
+        Begun { ended, before, started, beginning: started.elapsed(), loaded: Duration::ZERO, framed: Duration::ZERO, planned: Duration::ZERO, again: 0, scanned: Vec::new(), whole, share: Arc::default(), to_read: Vec::new(), question: None }
     }
 
     /// The reader's tables that `plan` scans, wherever in it and in a

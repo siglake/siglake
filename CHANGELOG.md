@@ -960,6 +960,26 @@
   otherwise: with fewer the command gathers no pack and takes away one
   named before. Where the files at fault are the table's largest those
   versions have no way round.
+- **A question does not wait for what the question before it took.** A
+  question may read more of the files' metadata than the reader keeps
+  between questions (`--metadata-cache-mb`): a trace asked for by its id
+  reads the footer of every file that holds a span of it. What was past
+  the allowance was let go of when the next question began, whoever
+  asked it and of whatever table, and the freeing was that question's
+  wait: after a trace found in 970 files, with 1.76 GB of footers to
+  let go of, the count asked next waited 200 to 340 ms and said 1.4 ms
+  of itself, and askers that began together waited together. It is now
+  let go of when the question that took it ends, however it ends
+  (answered, failed, out of time, let go of by its asker, its rows left
+  half read), on a thread that answers nobody. The caches of footers
+  and of index directories are locked while entries are taken out of
+  them and not while those are freed, so a question that begins
+  meanwhile, or a scan that asks for a footer, waits for neither. A
+  reader told to keep nothing between questions (`--keep-no-data`,
+  `--metadata-cache-mb 0`) lets go as each question begins as well, as
+  it did, so that a question finds nothing of what the one before it
+  held: that is within the question's time now, and `begin_ms` says
+  it. In 1.0.0 and 1.0.1.
 
 ## 1.0.1, 20 December 2026
 
