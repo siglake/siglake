@@ -2761,18 +2761,20 @@ one record of each, one kernel, and a disk that keeps what it says it has
 flushed.
 
 Every start counted here was made by one program: the reading of a log
-as it is described here, before eight later changes. Those are that a
+as it is described here, before nine later changes. Those are that a
 found request which is refused takes of its file's room, and that what
 is said of one file is held to a size (both below); that a table being
 closed is not taken for open by the look at the tables; that this look
 is made at every pass until the server is ready; that the first pass
 makes it too, though the start has just looked; that a server which is
 not ready says each reason that is not the one it last said, where it
-said its first only; and that it says why of each table it could not
-open, and holds what it says and keeps of one reason to a size. The
-points were not started on again after them, and by reading none of the
-eight changes a start at any of them. No start at the 3,597 points said
-damage, and a
+said its first only; that it says why of each table it could not open,
+and holds what it says and keeps of one reason to a size; and that a
+look which cannot list a directory of the log fails and says so, where
+it took such a directory for one that holds nothing. The points were
+not started on again after them, and by reading none of the nine changes
+a start at any of them, where every directory could be listed. No start
+at the 3,597 points said damage, and a
 request is a found one only behind damage that is said: so none was
 found, nothing was said of a file but its torn end, and a request that
 was not found is read back to the same bytes as before. A start looks at
@@ -3029,15 +3031,30 @@ table whose log is taken away while the server runs is forgotten by the
 next look: it keeps no server from being ready, and nothing more is
 said of it. One whose log a server told `--wal-stop-at-damage` found
 damaged is not opened for a request even so, until the server is started
-again.
+again. And a table whose reason reads otherwise at every try is said at
+every try: each half minute in the end.
+
+Taken away means that the table's directory is not there, or holds no
+file of a log. A directory of the log that cannot be listed is another
+thing: rows may be left in the log under it. Where the look cannot list the directory of the tables' logs,
+or cannot read it to its end, it fails and says which directory and
+why, the server is not ready, nothing is forgotten, and the next look
+lists again. Where it cannot list a table's own directory, or look at
+what is in it, that table has failed as one whose opening did: for no
+reason of its own, so its wait does not grow, and the other tables are
+opened. A start that finds either ends there and says which: one that
+began as if there were no log would say it is ready with rows left in
+it. What a start that ends says is its failure whole, said once, and
+neither cut nor put on one line.
 
 One reason is said and kept in 4 KiB at the most, under the words that
 say which table: a store's refusal carries whatever the store answered
 with, and of a longer one the end is cut, with a word that it was. Two
 failures that are alike in what is kept of them are one reason, whatever
 was cut of each. And a reason is said on one line: where what the store
-answered with has the end of a line, or another character that is none
-to print, the line has a space.
+answered with has a control character, the end of a line among them, or
+one of the two separators of lines and of paragraphs (U+2028, U+2029),
+the line has a space.
 
 `scripts/log_guard_check.sh` asks both of the program: a second server
 beside a first, a start after a kill, starts on a request cut short at

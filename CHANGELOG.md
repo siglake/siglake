@@ -806,6 +806,17 @@
   when its reason changes, where the line named the first only; and one
   reason is said and kept in 4 KiB at the most and on one line, whatever
   a store answered with.
+- **A directory of the log that cannot be listed is not taken for one
+  that holds nothing.** The look at the tables with rows left in the log
+  took every failure to list the directory of their logs, or a table's
+  own, for a directory without a log: a server that could not list them
+  (no permission, an error of the volume, too many open files) said it
+  was ready with rows left in the log, and a start began as if there
+  were none. The rows stayed in the log, and were late: read when a
+  request named their table, or at a later start. Only a directory that
+  is not there holds nothing now. Any other failure fails the look,
+  which says which directory and why: the server is not ready and lists
+  again a second later, and a start ends there.
 - **A server starts on a `--wal-dir` that holds the log of a table named
   `wal`.** The directory of such a table's log, `tables/<namespace>.wal`,
   was taken for a file of the server's own log, and the start ended with
