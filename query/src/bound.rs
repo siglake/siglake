@@ -52,7 +52,13 @@
 //! question, holds the rows it has until a thread next comes to it, and
 //! what it holds is counted to the question until then ([`Counted`]): a
 //! reply that waits for all its question held to be back waits for it.
-//! And a question planned twice has
+//! It is given nothing more to read meanwhile. The readings are of the
+//! reading the plan is of ([`crate::parquet_io::Reading`]), and that is
+//! let go of where the planning ends with no plan, as it is where the
+//! question's work is let go of ([`crate::Engine::made_for`],
+//! [`crate::held::Leave`]): from that moment none of them is given the
+//! scans' room or a time at the store's pace, whether or not a thread
+//! has come to end it. And a question planned twice has
 //! its times read twice: the first to read a table that had moved on
 //! from the list it was first read at is answered again at the newer
 //! version ([`crate::provider::LogsTable::settle`]).
@@ -1849,6 +1855,198 @@ mod tests {
             to_read.push(counts(&took)[2..].to_vec());
         }
         assert!(to_read[0] == to_read[1] && to_read[0].iter().all(|said| said.is_some_and(|said| said > 0)), "{to_read:?}");
+    }
+
+    /// Wait, a millisecond at a time and half a minute at the most, until
+    /// `there` says so; what `what` says is the failure's.
+    async fn until(mut there: impl FnMut() -> bool, what: impl Fn() -> String) {
+        let began = std::time::Instant::now();
+        while !there() {
+            assert!(began.elapsed() < Duration::from_secs(30), "{}", what());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// The readings of the times are of the reading of the plan they are
+    /// read to make ([`crate::parquet_io::Reading`]). Whoever began a
+    /// question's work lets go of that reading the moment it lets go of
+    /// the work ([`crate::held::Leave`]), with nothing of the question run
+    /// or ended since: the row groups whose times waited for the scans'
+    /// room are out of the line at that moment, none is given the room
+    /// when it comes back, and nothing is read of the table.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_times_read_for_a_question_whose_work_is_let_go_of_have_no_turn_at_the_scans_room() {
+        let (_dir, at) = logs("gone-room", 50, spread).await;
+        let engine = Engine::with_catalog(&[("logs".to_string(), at.clone())], &Options { scans_memory_bytes: 64 << 20, ..always() }, None).unwrap();
+        engine.run("select count(*) from logs").await.unwrap();
+        let room = engine.scan_room.clone().expect("the scans' room");
+        let reads = |engine: &Engine| engine.totals()["tables"]["logs"]["scan_reads"].as_u64().unwrap();
+        let (holders, before, free) = (Arc::strong_count(&room), reads(&engine), room.free_and_waiting().0);
+        let all = room.all().await;
+        let leave = Arc::<crate::held::Leave>::default();
+        let mut asked = Box::pin(crate::held::leaving(leave.clone(), engine.run("select timestamp_ns from logs order by timestamp_ns desc limit 5")));
+        let mut turns = 0;
+        while room.free_and_waiting().1 < 4 {
+            assert!(futures::poll!(asked.as_mut()).is_pending(), "answered with no room to read in");
+            tokio::task::yield_now().await;
+            turns += 1;
+            assert!(turns < 10_000_000, "four row groups' times were to wait for room, and {} do", room.free_and_waiting().1);
+        }
+        // The work is let go of, as the threads that take requests let go of it when an asker
+        // goes. The question is not run again here, and nothing has ended what reads for it.
+        leave.gone();
+        assert_eq!(room.free_and_waiting().1, 0);
+        // The room comes back while what read the times is there still: none of it is given any.
+        drop(all);
+        assert_eq!((room.held(), room.free_and_waiting()), (0, (free, 0)));
+        // And when it has been ended, it has read nothing.
+        drop(asked);
+        until(|| Arc::strong_count(&room) == holders, || "what read the times holds on to the room".to_string()).await;
+        assert_eq!((reads(&engine), room.held(), room.free_and_waiting()), (before, 0, (free, 0)));
+    }
+
+    /// And at a table's pace. Each row group of the times has its room
+    /// and its read waits at the pace, which stands; the question's work
+    /// is let go of. From that moment none of those reads has a turn at
+    /// the pace, with nothing of the question run or ended since, and none
+    /// is sent: the store is asked for nothing more, and the room their
+    /// row groups held is given back, once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_times_read_for_a_question_whose_work_is_let_go_of_are_not_sent_at_the_tables_pace() {
+        let (_dir, at) = logs("gone-pace", 50, spread).await;
+        let options = Options { scans_memory_bytes: 64 << 20, store_bytes_a_second: 64 << 20, store_burst_bytes: 0, ..always() };
+        let engine = Engine::with_catalog(&[("logs".to_string(), at.clone())], &options, None).unwrap();
+        engine.run("select count(*) from logs").await.unwrap();
+        let room = engine.scan_room.clone().expect("the scans' room");
+        let (holders, free) = (Arc::strong_count(&room), room.free_and_waiting().0);
+        let all = room.all().await;
+        let leave = Arc::<crate::held::Leave>::default();
+        let mut asked = Box::pin(crate::held::leaving(leave.clone(), engine.run("select timestamp_ns from logs order by timestamp_ns desc limit 5")));
+        let mut turns = 0;
+        while room.free_and_waiting().1 < 4 {
+            assert!(futures::poll!(asked.as_mut()).is_pending(), "answered with no room to read in");
+            tokio::task::yield_now().await;
+            turns += 1;
+            assert!(turns < 10_000_000, "four row groups' times were to wait for room, and {} do", room.free_and_waiting().1);
+        }
+        // What making the plan asked of the store itself is asked by now. The pace stands from
+        // here, and the four row groups are given their room: the read of each waits at the pace.
+        engine.reads.paces_stand(Duration::from_secs(3_600));
+        let sent = engine.reads.snapshot();
+        drop(all);
+        let began = std::time::Instant::now();
+        while engine.reads.scans_reads_with_a_turn() < 4 {
+            assert!(began.elapsed() < Duration::from_secs(20), "{} reads of the times wait at the pace as reads of the plan's reading, of four row groups that have their room: {} bytes of it", engine.reads.scans_reads_with_a_turn(), room.held());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(room.held() > 0 && room.free_and_waiting().1 == 0, "{} bytes held, {:?} free and waiting", room.held(), room.free_and_waiting());
+        // Let go of: the reads that wait have no turn, with nothing of the question run or ended.
+        leave.gone();
+        assert_eq!(engine.reads.scans_reads_with_a_turn(), 0);
+        // What read the times is ended: nothing more was asked of the store, and the room is back.
+        drop(asked);
+        until(|| Arc::strong_count(&room) == holders, || "what read the times holds on to the room".to_string()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(engine.reads.snapshot(), sent);
+        assert_eq!((room.held(), room.free_and_waiting()), (0, (free, 0)));
+    }
+
+    /// A question whose time is over while its plan is made is let go of
+    /// by the reader itself, and the plan's making with it: what read the
+    /// times for that plan is told to end, and until a thread has ended it
+    /// it would stand in the room's line as what a question still waits
+    /// for. The reading the plan is of is let go of as the making ends
+    /// ([`Engine::made_for`]): the moment the question is told, with
+    /// nothing run since, no row group of its waits for room. The runtime
+    /// has one thread, which is here, so nothing has been ended yet.
+    #[test]
+    fn the_times_read_for_a_question_out_of_time_have_no_turn_from_the_moment_it_is_told() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (_dir, at) = logs("time-room", 50, spread).await;
+            let engine = Engine::with_catalog(&[("logs".to_string(), at.clone())], &Options { scans_memory_bytes: 64 << 20, ..always() }, None).unwrap();
+            engine.run("select count(*) from logs").await.unwrap();
+            let room = engine.scan_room.clone().expect("the scans' room");
+            let reads = |engine: &Engine| engine.totals()["tables"]["logs"]["scan_reads"].as_u64().unwrap();
+            let sql = "select timestamp_ns from logs order by timestamp_ns desc limit 5";
+            let (holders, before, free) = (Arc::strong_count(&room), reads(&engine), room.free_and_waiting().0);
+            let all = room.all().await;
+            // Asked with four times the time until what reads its times had come to wait for the
+            // room when its time was over.
+            let mut time = Duration::from_millis(20);
+            loop {
+                let waited = room.waits.load(Relaxed);
+                let told = engine.run_within(sql, Within { time: Some(time), ..Within::default() }).await;
+                let waiting = room.free_and_waiting().1;
+                assert!(matches!(told, Err(Unanswered::Time(_))), "{:?}", told.map(|_| ()));
+                if room.waits.load(Relaxed) > waited {
+                    assert_eq!(waiting, 0, "row groups whose times a question out of time was to read wait for room");
+                    break;
+                }
+                time *= 4;
+                assert!(time < Duration::from_secs(100), "nothing that reads the times came to wait for room");
+            }
+            // The room comes back before anything has been ended: none of it is taken.
+            drop(all);
+            assert_eq!((room.held(), room.free_and_waiting()), (0, (free, 0)));
+            until(|| Arc::strong_count(&room) == holders, || "what read the times holds on to the room".to_string()).await;
+            assert_eq!((reads(&engine), room.held(), room.free_and_waiting()), (before, 0, (free, 0)));
+        });
+    }
+
+    /// One reading of the times fails. The failure ends the plan's making
+    /// when the making next runs, and the making's end lets go of the
+    /// plan's reading: from that moment, with nothing run since, no row
+    /// group of the other readings waits for room, whether or not a thread
+    /// has come to end them. What one of them held is given back when it
+    /// is ended. The room is of one row group at a time, so the others
+    /// wait while one reads; the runtime has one thread and looks at the
+    /// making after every step of a task.
+    #[test]
+    fn when_a_reading_of_the_times_fails_the_others_have_no_turn_from_the_end_of_the_plans_making() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().event_interval(1).build().unwrap();
+        runtime.block_on(async {
+            let dir = Scratch::new("fails-gone");
+            let (at, store, mut table) = made_with_fields(&dir.0, "logs").await;
+            let how = ParquetOptions { row_group_rows: 50, map_page_rows: 5, ..ParquetOptions::default() };
+            put_as(&store, &mut table, "f0", &records_at(0, 500, "prompt", spread), Shape::Otel, true, &how).await;
+            put_as(&store, &mut table, "f1", &records_at(500, 50, "prompt", |i| second(((i % 50) * 10 + 20) as i64)), Shape::Otel, true, &how).await;
+            let engine = Engine::with_catalog(&[("logs".to_string(), at.clone())], &Options { scans_memory_bytes: 1, ..always() }, None).unwrap();
+            engine.run("select count(*) from logs").await.unwrap();
+            let room = engine.scan_room.clone().expect("the scans' room");
+            let reads = |engine: &Engine| engine.totals()["tables"]["logs"]["scan_reads"].as_u64().unwrap();
+            let (holders, before, free) = (Arc::strong_count(&room), reads(&engine), room.free_and_waiting().0);
+            let all = room.all().await;
+            let question = engine.lanes.question();
+            let mine = engine.mine();
+            let frame = Engine::of_question(engine.asked("select timestamp_ns from logs order by timestamp_ns desc limit 5", None).await.unwrap(), &mine);
+            let mut planned = Box::pin(crate::parquet_io::PLANNED_FOR.scope(question.share().clone(), engine.planned_for(frame, &question, &mine)));
+            let mut turns = 0;
+            while room.free_and_waiting().1 < 4 {
+                assert!(futures::poll!(planned.as_mut()).is_pending(), "a plan made with no room to read the times in");
+                tokio::task::yield_now().await;
+                turns += 1;
+                assert!(turns < 10_000_000, "four row groups' times were to wait for room, and {} do", room.free_and_waiting().1);
+            }
+            let reading = question.share().reading();
+            std::fs::remove_file(dir.0.join("logs").join("data").join("f1.parquet")).unwrap();
+            drop(all);
+            // The making is run until it has ended, which the failure does.
+            let failed = loop {
+                if let std::task::Poll::Ready(made) = futures::poll!(planned.as_mut()) {
+                    break made.map(|_| ()).expect_err("a plan made of times that could not be read");
+                }
+                tokio::task::yield_now().await;
+            };
+            let (gone, waiting, read) = (reading.is_gone(), room.free_and_waiting().1, reads(&engine) - before);
+            assert!(format!("{failed:#}").contains("f1.parquet"), "{failed:#}");
+            // The failure came while others waited: it was the first or the second given the room.
+            assert!(read <= 1, "{read} row groups' times were read before one failed");
+            assert!(gone && waiting == 0, "the plan's reading gone: {gone}; {waiting} row groups of the readings that were ended wait for room");
+            drop(planned);
+            until(|| Arc::strong_count(&room) == holders, || format!("what read the times holds on to the room: {} hold it, of {holders}", Arc::strong_count(&room))).await;
+            assert_eq!((room.held(), room.free_and_waiting()), (0, (free, 0)));
+        });
     }
 
     fn skip(rows: usize) -> RowSelector {

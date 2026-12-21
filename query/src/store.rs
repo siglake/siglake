@@ -117,6 +117,17 @@ impl Reads {
         paces.iter().filter_map(std::sync::Weak::upgrade).map(with_a_turn).sum()
     }
 
+    /// For a test: the paces send nothing for `time` from now, as after
+    /// a read of that much of each: what comes to them waits in line.
+    #[cfg(test)]
+    pub(crate) fn paces_stand(&self, time: Duration) {
+        let at = tokio::time::Instant::now() + time;
+        for pace in self.paces.lock().expect("paces").iter().filter_map(std::sync::Weak::upgrade) {
+            let mut line = pace.line.lock().expect("pace");
+            line.at = line.at.max(at);
+        }
+    }
+
     pub fn take_listed(&self) -> Vec<Listed> {
         std::mem::take(&mut *self.listed.lock().expect("listed reads"))
     }

@@ -1772,11 +1772,15 @@ impl Engine {
     /// fails, and where it is itself let go of, as a question's is whose
     /// time is over while its plan is made.
     ///
-    /// A plan's making reads rows where a count is of rows the indexes
-    /// do not count ([`provider::LogsTable::count_by`]): by tasks of its
-    /// own, whose scans are the question's and of the plan's reading, so
-    /// their row groups wait for the scans' room and their reads at a
-    /// table's pace. The making ends those tasks when it ends, and to end
+    /// A plan's making reads rows in two places: where a count is of rows
+    /// the indexes do not count ([`provider::LogsTable::count_by`]), and
+    /// where the rows asked for are the first of an order by time, the
+    /// times of the row groups that may hold them ([`bound`]). Both by
+    /// tasks of its own, whose scans are made in the making's own task
+    /// and so are the question's and of the plan's reading: their row
+    /// groups wait for the scans' room and their reads at a table's
+    /// pace, and a row group of a reading that is gone is given no room
+    /// and ends there. The making ends those tasks when it ends, and to end
     /// a task is to tell it to end when a thread next takes it. Until one
     /// does, a row group of its would stand in the room's line, and a
     /// read of its at the pace, as those of a question that still asks;
