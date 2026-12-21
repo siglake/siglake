@@ -627,8 +627,10 @@ impl MemoryPool for Own {
 /// waits there is given back, a few arenas at a time and only when a
 /// thread gives the occasion: it gives back a page that emptied or
 /// abandons one, it ends, it collects as each does now and then while
-/// it allocates, or it asks. That is seconds in a reader at work and
-/// may be the next question in one left alone. The process is past the
+/// it allocates, or it asks. That is seconds in a reader at work, and
+/// in one left alone a second or two after a question's end, when a
+/// thread of the reader's own gives the occasion ([`crate::giving`]). The
+/// process is past the
 /// mark until it has, and what is asked the moment the reply arrives is
 /// given up by the mark for memory that no question holds.
 /// One asking at a time, and none
@@ -726,7 +728,12 @@ impl Full {
 /// was given back is had from the system anew when it is next taken. The
 /// arenas are gone through by one thread at a time, and a call that
 /// comes while another thread does so passes them over: such an asking
-/// gives back next to nothing, and the line in the log shows it.
+/// gives back next to nothing, and the line in the log shows it. A
+/// thread that answers a question and frees memory may be that other
+/// thread. The reader's own thread that gives the allocator its occasion
+/// ([`crate::giving`]) is not: the allocator is asked by one thread at a
+/// time, so this asking waits for that thread's turn to end, and then
+/// goes through the arenas itself.
 fn give_back() {
     siglake::heap::collect(siglake::heap::Give::All);
 }

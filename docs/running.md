@@ -2134,7 +2134,13 @@ for three seconds after a question ends a thread of the reader's own
 (`give-back`, which answers nobody) gives the allocator its occasion a
 hundred times a second, and asks it for no more than has come due: that
 reader holds 3.0 to 3.1 GiB two seconds after the trace, the count
-takes 2 ms, and the thread ran 0.02 to 0.16 s for it. A question asked
+takes 2 ms, and the thread ran 0.02 to 0.16 s for it. The three seconds
+are counted from the question's end, and an answer sent whole is freed
+later than that: its rows when they have been written out, its reply's
+bytes when they have been sent. Where the sending ends more than two
+seconds after the question's end, what the answer held comes due when
+the thread has gone to rest, and the next thread to give the occasion
+hands it on, as before. A question asked
 in the seconds after a heavy one can still wait for the allocator's own
 handing on, with that thread as without it: its own thread frees memory
 and may come to what is due first. Of counts asked every 10 ms for four
@@ -2156,7 +2162,16 @@ processors
 that was 0.4 s (0.2 to 0.5) where 19.2 GiB were handed back and 0.6 s
 (0.4 to 0.7) where 31.5 GiB were; a question of two seconds asked the
 moment the reply arrived was given up by the mark in 9 of 40 without it
-and in none of 40 with it. The allocator is asked (`mi_collect`,
+and in none of 40 with it. With the reader's own thread as well, in
+none of 40 again: one of those replies found the reader past its mark
+(19.6 GiB held, 18.1 GiB handed back in 0.4 s), and at the others it
+had come under the mark before the reply was made. A reply made with
+the reader under the mark asks nothing, so a question sent at once
+after it can be given up by the mark before what was freed is handed
+on: once in 80 such pairs at a mark of 9.8 GiB, near what the failing
+question left held (the reader held 9.0 GiB when the reply arrived,
+the question after it was given up a third of a second later, and its
+own reply had the allocator asked). The allocator is asked (`mi_collect`,
 forced) one at a time, on a thread of its own from those the reader
 keeps for work that blocks, and not again until a second after the last
 asking ended.
@@ -2169,7 +2184,19 @@ bounds. An asking may hand back next to nothing: the allocator lets one
 thread at a time go through the room it holds, and an asking that comes
 while another thread does so passes that room over. The line in the log
 shows it, with nearly the same figure before and after, and no other
-asking is made for a second. These figures are of a reader with one
+asking is made for a second. A thread that answers a question may be
+that other thread. The reader's own thread is not: the reader asks its
+allocator on one thread at a time, so an asking that comes in that
+thread's turn waits for the turn's end and then goes through the room
+itself. With a question that takes nothing ended at most 2.4 s before
+the failing reply, so that the thread was giving when the reply asked,
+48 replies of 80 had the allocator asked (all 40 at a mark of 2.9 GiB,
+8 of 40 at 9.8 GiB) and none of the askings handed back next to
+nothing: 1.6 to 3.0 GiB of 3.0 to 3.6 held in 19 to 79 ms at the first
+mark, 8.3 to 9.0 GiB of 9.9 to 10.6 in 0.16 to 0.34 s at the second. A
+reader without that rule did the same in 46 askings: the thread and an
+asking were not seen to meet, and the rule is there so that they
+cannot. These figures are of a reader with one
 asker: neither a reader
 that gives up many questions a second nor what an asking costs the
 questions at work at the time is measured. An asking costs also where there
@@ -2180,12 +2207,16 @@ nor is one begun again: what it freed is handed on when the allocator
 next has the occasion, and what asks for memory while the reader is past
 the mark for it is given up; that reply, a failed one, has the allocator
 asked. A reader left alone after a sort that ended well and left it with
-33.8 to 35.4 GiB held all of it 3 s after the answer, in nine rounds of
-nine. At 10 s it held under 2 GiB in seven, 7.5 GiB in one, which was
-under 2 GiB at 30 s, and 31.5 GiB in one, which held that still when the
-next question came a minute after the answer. That one was among the
-four rounds of a reader told not to look for newer versions of its
-table (`--follow-ms 0`); in the other five it looked once a second. The
+32.4 to 34.5 GiB held 0.9 to 1.9 GiB a second after the answer, in
+nine rounds of nine, and no more until the next question came a minute
+after the answer: its own thread had handed the rest on. Without that
+thread such a reader (33.8 to 35.4 GiB at the answer) held all of it
+3 s after, in nine rounds of nine; at 10 s it held under 2 GiB in
+seven, 7.5 GiB in one, and 31.5 GiB in one, which held that still when
+the next question came after the minute. That one was among the four
+rounds of a reader told not to look for newer versions of its table
+(`--follow-ms 0`); in the other five it looked once a second. With the
+thread the four are as the five. The
 question asked after the minute was answered in all nine: the reader
 was under its mark each time, as a question that ends well mostly
 leaves it, since it is given up if it asks for more past the mark.

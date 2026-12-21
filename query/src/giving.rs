@@ -6,7 +6,7 @@
 //! there was freed, all of it is handed back to the system by whichever of
 //! the program's threads next gives the allocator the occasion, which is a
 //! thread that frees a page of memory or leaves one to the others. Handing
-//! back takes time in the kernel, a tenth of a second and more for a
+//! back takes time in the kernel, about twenty milliseconds for a
 //! gigabyte. In a reader that had been left alone for a second that thread
 //! was the next question's, and its asker waited.
 //!
@@ -22,6 +22,15 @@
 //! [`siglake::heap::collect`] the one way it is asked. Another reason is
 //! another [`Why`], with what it asks for in [`Giving::ask`] and
 //! [`Shared::turn`]: the thread is there for it.
+//!
+//! The allocator lets one thread at a time go through its arenas, and one
+//! that comes while another does passes them over. A reader past the mark
+//! of its whole memory asks for all that waits before it tells a question
+//! that it failed ([`crate::held::Full`]), and an asking that came in
+//! this thread's turn would hand back next to nothing. It does not come
+//! in it: [`siglake::heap::collect`] is asked by one thread at a time, so
+//! that asking waits for this thread's turn to end, and this thread for
+//! that asking, after which nothing is due.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
@@ -55,7 +64,7 @@ pub(crate) struct Giving(Arc<Shared>);
 struct Shared {
     /// What asks the allocator, how often, and for how long after a
     /// reason: the allocator's own and the times above, but for a test.
-    give: fn(Give),
+    give: fn(Give) -> (u64, u64),
     every: Duration,
     lasts: Duration,
     /// What the times below are counted from, in milliseconds.
@@ -67,24 +76,42 @@ struct Shared {
     thread: OnceLock<std::thread::Thread>,
     parked: AtomicBool,
     closed: AtomicBool,
-    /// The reasons there have been, and the occasions given.
+    /// For the tests alone, since nothing in the reader goes by them: the
+    /// reasons there have been, the occasions given, and how often the
+    /// thread has looked whether a reason is in force.
+    #[cfg(test)]
     asked: AtomicU64,
+    #[cfg(test)]
     given: AtomicU64,
+    #[cfg(test)]
+    looks: AtomicU64,
 }
 
 impl Giving {
+    /// The allocator itself is asked, the one way it is, and nothing
+    /// stands between: what the thread asks for is what the allocator is
+    /// asked for.
     pub(crate) fn new() -> Giving {
-        Giving::every(
-            |give| {
-                siglake::heap::collect(give);
-            },
-            EVERY,
-            FOR,
-        )
+        Giving::every(siglake::heap::collect, EVERY, FOR)
     }
 
-    fn every(give: fn(Give), every: Duration, lasts: Duration) -> Giving {
-        Giving(Arc::new(Shared { give, every, lasts, began: Instant::now(), until: AtomicU64::new(0), thread: OnceLock::new(), parked: AtomicBool::new(false), closed: AtomicBool::new(false), asked: AtomicU64::new(0), given: AtomicU64::new(0) }))
+    fn every(give: fn(Give) -> (u64, u64), every: Duration, lasts: Duration) -> Giving {
+        Giving(Arc::new(Shared {
+            give,
+            every,
+            lasts,
+            began: Instant::now(),
+            until: AtomicU64::new(0),
+            thread: OnceLock::new(),
+            parked: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            #[cfg(test)]
+            asked: AtomicU64::new(0),
+            #[cfg(test)]
+            given: AtomicU64::new(0),
+            #[cfg(test)]
+            looks: AtomicU64::new(0),
+        }))
     }
 
     /// There is a reason for the allocator to give back. Two stores and,
@@ -95,6 +122,7 @@ impl Giving {
         match why {
             Why::Ended => shared.until.fetch_max(shared.now() + shared.lasts.as_millis() as u64, SeqCst),
         };
+        #[cfg(test)]
         shared.asked.fetch_add(1, SeqCst);
         let thread = shared.thread.get_or_init(|| {
             let shared = shared.clone();
@@ -133,6 +161,8 @@ impl Shared {
 
     fn run(&self) {
         while !self.closed.load(SeqCst) {
+            #[cfg(test)]
+            self.looks.fetch_add(1, SeqCst);
             if self.until.load(SeqCst) <= self.now() {
                 // No reason is in force: wait for one. One that comes
                 // between the look and the wait finds the mark and wakes
@@ -153,6 +183,7 @@ impl Shared {
     /// its arenas at a time, and does nothing where nothing has.
     fn turn(&self) {
         (self.give)(Give::Due);
+        #[cfg(test)]
         self.given.fetch_add(1, SeqCst);
     }
 }
@@ -189,20 +220,37 @@ mod tests {
     /// its turns, and the test ends it: it sets the time the reason holds
     /// until to the time it is, as the hour's passing would have, and
     /// waits for the thread to say that it rests.
+    ///
+    /// At rest the thread waits and does not turn: it has looked for a
+    /// reason no more than a few times in a twentieth of a second (a wait
+    /// may end with nothing to end it, and the thread then looks and waits
+    /// again). And when the reader has gone the thread ends: it lets go of
+    /// what it shared with the reader, which is the last thing it does.
+    ///
+    /// What is not held here: how long an occasion takes, since the
+    /// allocator is not asked (the test counts what it would have been
+    /// asked for); that the occasions come as often as they are to, only
+    /// that they come no oftener; and the two floors are floors, which a
+    /// thread kept from its processor for the twentieth of a second would
+    /// pass whatever it does at rest. What the reader's own thread asks,
+    /// how often and for how long is the test's below, and what the
+    /// allocator does when it is asked for what is due is the allocator's
+    /// own (`siglake::heap`).
     #[test]
     fn the_allocator_is_given_its_occasion_for_a_time_after_a_reason_and_is_asked_for_what_is_due() {
         static DUE: AtomicU64 = AtomicU64::new(0);
         static ALL: AtomicU64 = AtomicU64::new(0);
-        fn give(give: Give) {
+        fn give(give: Give) -> (u64, u64) {
             match give {
                 Give::Due => DUE.fetch_add(1, SeqCst),
                 Give::All => ALL.fetch_add(1, SeqCst),
             };
+            (0, 0)
         }
         const EVERY: Duration = Duration::from_millis(2);
         const HOUR: u64 = 3_600_000;
         let giving = Giving::every(give, EVERY, Duration::from_millis(HOUR));
-        let shared = &giving.0;
+        let shared = giving.0.clone();
         // No reason yet: there is no thread to give anything.
         assert!(shared.thread.get().is_none() && DUE.load(SeqCst) == 0, "given with no reason");
         for round in 1..=2 {
@@ -220,15 +268,37 @@ mod tests {
             // And no longer: the hour is over, and the thread waits for the next reason.
             shared.until.store(shared.now(), SeqCst);
             until("the thread did not rest with no reason in force", || shared.parked.load(SeqCst));
-            let after = DUE.load(SeqCst);
+            let (after, looks) = (DUE.load(SeqCst), shared.looks.load(SeqCst));
             // No oftener than it is to: each occasion comes after a wait of its own.
             let most = began.elapsed().as_millis() as u64 / EVERY.as_millis() as u64 + 1;
             assert!(after - before <= most, "{} occasions where {most} were the most there was time for", after - before);
             // A floor that a thread at rest always meets: nothing is asked to be done within this time.
             std::thread::sleep(Duration::from_millis(50));
             assert_eq!(DUE.load(SeqCst), after, "given with no reason in force");
+            let looked = shared.looks.load(SeqCst) - looks;
+            assert!(looked <= 8, "at rest the thread looked for a reason {looked} times in a twentieth of a second");
         }
         assert_eq!(ALL.load(SeqCst), 0, "asked for more than had come due");
-        assert_eq!(giving.0.given.load(SeqCst), DUE.load(SeqCst));
+        assert_eq!(shared.given.load(SeqCst), DUE.load(SeqCst));
+        // The reader gone, its thread ends, and holds nothing of the reader's then.
+        drop(giving);
+        until("the thread did not end when the reader had gone", || std::sync::Arc::strong_count(&shared) == 1);
+        assert_eq!(shared.given.load(SeqCst), DUE.load(SeqCst));
+    }
+
+    /// The reader's own thread asks the allocator itself, by the one way
+    /// it is asked ([`siglake::heap::collect`], which the asking of a
+    /// reader past its mark goes through as well, one thread at a time),
+    /// a hundred times a second for three seconds after a reason: what
+    /// the documents say of it (`docs/running.md`, what a reader holds).
+    /// And there is no thread until there is a reason.
+    #[test]
+    fn the_readers_own_thread_asks_the_allocator_itself_a_hundred_times_a_second_for_three_seconds() {
+        let giving = Giving::new();
+        let shared = &giving.0;
+        assert!(std::ptr::fn_addr_eq(shared.give, siglake::heap::collect as fn(Give) -> (u64, u64)), "the reader's thread asks something other than the allocator");
+        assert_eq!((shared.every, shared.lasts), (super::EVERY, super::FOR));
+        assert_eq!((super::EVERY, super::FOR), (Duration::from_millis(10), Duration::from_secs(3)));
+        assert!(shared.thread.get().is_none(), "a thread with no reason");
     }
 }

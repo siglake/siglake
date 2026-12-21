@@ -331,6 +331,10 @@ pub enum Give {
     All,
 }
 
+/// Held by the thread that has the allocator give back ([`collect`]), for
+/// as long as it does.
+static ONE: Mutex<()> = Mutex::new(());
+
 /// Have the allocator let go of what the calling thread holds free, and
 /// give back to the system what waits to be: all of it, or what has come
 /// due ([`Give`]). Returns what it said it held before and after. For
@@ -353,12 +357,23 @@ pub enum Give {
 /// another thread does so passes them over, and gives back nothing of
 /// theirs.
 ///
+/// So the allocator is asked here by one thread at a time ([`ONE`]): a
+/// call that comes while another is under way waits for its end, and
+/// neither passes the arenas over because of the other. A thread that
+/// frees memory goes through them as well, where something has come due,
+/// and a call that comes then passes them over as before.
+///
 /// The two figures returned do not show what was given back where the
 /// allocator gives back by telling the system that it does not need the
 /// pages and goes on counting them as committed, as it does on Linux:
 /// they are equal there. What the process holds resident shows it, and
 /// the allocator's count of what it has given back ([`given_back_bytes`]).
 pub fn collect(give: Give) -> (u64, u64) {
+    #[cfg(test)]
+    tests::came();
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    #[cfg(test)]
+    let _within = tests::within();
     let before = committed_bytes();
     unsafe {
         mi_thread_init();
@@ -382,6 +397,9 @@ pub fn counting() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     /// The tests here ask of one allocator, which is the whole program's:
@@ -392,6 +410,45 @@ mod tests {
     /// a thread that ends (it lets the thread's pages go, and may give
     /// back what waits) is not within the hold.
     static ALONE: Mutex<()> = Mutex::new(());
+
+    /// The calls of [`collect`] that have come to ask, those the
+    /// allocator is being asked by, and the most of those there were at
+    /// once.
+    static CAME: AtomicUsize = AtomicUsize::new(0);
+    static WITHIN: AtomicUsize = AtomicUsize::new(0);
+    static MOST: AtomicUsize = AtomicUsize::new(0);
+    /// Held by a test for as long as a call that asks the allocator is to
+    /// stay where it is.
+    static HOLD: Mutex<()> = Mutex::new(());
+
+    pub(super) fn came() {
+        CAME.fetch_add(1, SeqCst);
+    }
+
+    /// A call that asks the allocator, from when it may until it has.
+    pub(super) struct Within;
+
+    pub(super) fn within() -> Within {
+        MOST.fetch_max(WITHIN.fetch_add(1, SeqCst) + 1, SeqCst);
+        drop(HOLD.lock().unwrap_or_else(PoisonError::into_inner));
+        Within
+    }
+
+    impl Drop for Within {
+        fn drop(&mut self) {
+            WITHIN.fetch_sub(1, SeqCst);
+        }
+    }
+
+    /// Until `so` is, and no longer than anything here takes on a machine
+    /// that does it at all.
+    fn until(what: &str, so: impl Fn() -> bool) {
+        let waited = Instant::now();
+        while !so() {
+            assert!(waited.elapsed() < Duration::from_secs(60), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     #[test]
     fn what_is_allocated_and_not_freed_is_counted_while_counting_is_on() {
@@ -482,5 +539,74 @@ mod tests {
         std::thread::spawn(|| collect(Give::All)).join().unwrap();
         let after = given_back();
         assert!(after >= before + (128 << 20), "asked by a thread it did not know, the allocator had given back {before} bytes before and {after} after");
+    }
+
+    /// The allocator is asked by one thread at a time: one that comes to
+    /// ask while another does waits for it. A program's own thread that
+    /// gives the allocator its occasion and one that asks for all that
+    /// waits would otherwise meet in the allocator, which lets the later
+    /// of two pass its arenas over.
+    ///
+    /// The first is held where it asks until the second has come to ask.
+    /// Without the wait the second goes on to ask beside it; with it the
+    /// second is seen not to. What is not held: a second thread kept from
+    /// its processor, between coming and asking, for as long as the first
+    /// takes to leave would pass here without the wait.
+    #[test]
+    fn a_thread_that_comes_to_ask_the_allocator_waits_for_the_one_that_is_asking() {
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let hold = HOLD.lock().unwrap_or_else(PoisonError::into_inner);
+        let came = CAME.load(SeqCst);
+        let first = std::thread::spawn(|| collect(Give::Due));
+        until("the first did not come to ask the allocator", || WITHIN.load(SeqCst) == 1);
+        let second = std::thread::spawn(|| collect(Give::All));
+        until("the second did not come to ask the allocator", || CAME.load(SeqCst) >= came + 2);
+        drop(hold);
+        first.join().unwrap();
+        second.join().unwrap();
+        assert_eq!(MOST.load(SeqCst), 1, "two threads asked the allocator at once");
+    }
+
+    /// Asked for what has come due, the allocator keeps what was freed
+    /// this moment; asked for all, it gives that back. So a thread that
+    /// gives the allocator its occasion with [`Give::Due`] hands back
+    /// nothing before its time.
+    ///
+    /// What was freed comes due a second after, and a machine with much
+    /// else to do may take that long from the freeing to the asking: a
+    /// round that took half a second or more says nothing of what is due
+    /// and is made again, and where none of eight was quick enough the
+    /// test has shown only that all is given back when all is asked for.
+    #[test]
+    fn asked_for_what_is_due_the_allocator_keeps_what_was_freed_this_moment() {
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let from_system = mimalloc::MiMalloc;
+        let layout = Layout::from_size_align(1 << 20, 8).unwrap();
+        for _ in 0..8 {
+            // Nothing waits from before, whose time might be over.
+            collect(Give::All);
+            let blocks: Vec<usize> = (0..256)
+                .map(|_| unsafe {
+                    let block = from_system.alloc(layout);
+                    assert!(!block.is_null());
+                    std::ptr::write_bytes(block, 1, 1 << 20);
+                    block as usize
+                })
+                .collect();
+            let (began, before) = (Instant::now(), given_back_bytes());
+            for block in blocks {
+                unsafe { from_system.dealloc(block as *mut u8, layout) };
+            }
+            collect(Give::Due);
+            let (due, took) = (given_back_bytes() - before, began.elapsed());
+            collect(Give::All);
+            let all = given_back_bytes() - before;
+            assert!(all >= 128 << 20, "asked for all, the allocator gave back {all} bytes of 256 MiB freed");
+            if took < Duration::from_millis(500) {
+                assert!(due < 128 << 20, "asked for what had come due {took:?} after 256 MiB were freed, the allocator gave back {due} bytes");
+                return;
+            }
+        }
+        eprintln!("no round of eight was quick enough to say what the allocator keeps when it is asked for what is due");
     }
 }

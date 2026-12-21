@@ -1139,10 +1139,10 @@
   That was with one asker: what an asking costs the questions at work
   at the time, and a reader that gives up many questions a second, are
   not measured. An
-  answer is not held for it: what is asked after an answer that left
-  the reader past the mark may still be given up by it, in a reader
-  left alone for as long as until then, and that reply has the
-  allocator asked
+  answer is not held for it: what is asked in the seconds after an
+  answer that left the reader past the mark may still be given up by
+  it, and that reply has the allocator asked; a reader left alone
+  hands the memory on by a thread of its own (below)
   ([what a reader holds](docs/running.md#what-a-reader-holds)).
   A question given up for memory is counted so (`_out_of_memory`)
   when the reader knows it, also where its asker goes before the reply. In
@@ -1219,7 +1219,19 @@
   what is due first: of counts asked every 10 ms for four seconds after
   that trace about 0.3 per cent waited over 20 ms either way (22 of
   7,101 with the thread, 28 of 7,102 without), the longest about a
-  tenth of a second (111 ms with it, 77 ms without)
+  tenth of a second (111 ms with it, 77 ms without). A reader left
+  alone after a sort that left it with 32.4 to 34.5 GiB holds under
+  2 GiB a second after the answer, in nine rounds of nine, where it
+  held all of it 3 s after and, in one round, 31.5 GiB until its next
+  question a minute later. An answer sent whole is freed when it has
+  been sent: where that is more than two seconds after its question's
+  end, what it held comes due after the thread has gone to rest. The
+  reader asks its allocator on one thread at a time, so that the
+  asking a failed reply makes past the mark of the reader's whole
+  memory waits for that thread's turn and does not pass over the room
+  the thread is in: with the thread giving, 48 such askings handed
+  back 1.6 GiB or more each, as 46 did in a reader without the rule,
+  where the two were not seen to meet
   ([what a reader holds](docs/running.md#what-a-reader-holds)).
 - **A merge goes through where the terms of the file it makes take more
   than 4 GiB of dictionary.** The index of a merged file is one row group,

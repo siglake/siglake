@@ -379,6 +379,13 @@ impl Settling {
         // for it: the allocator hands it back to the system a second from
         // here, and is given the occasion by a thread that answers nobody,
         // not by the next question's ([`crate::giving`]).
+        //
+        // Not so all that an answer sent whole holds: its rows are freed
+        // when they have been written out and the bytes of its reply when
+        // they have been sent, and neither is a question's end. Where
+        // that is more than two seconds from here they come due when the
+        // thread rests, and whichever thread next gives the occasion
+        // hands them back: the next question's, in a reader left alone.
         self.giving.ask(Why::Ended);
         #[cfg(test)]
         {
@@ -587,6 +594,23 @@ pub(crate) mod tests {
         // And the allocator is to be given its occasion for what was freed, by a thread of the reader's own.
         assert_eq!(engine.settling.giving.asked() - asked, 1);
         assert_eq!(engine.settling.most_at_once(), 1);
+    }
+
+    /// The allocator's thread is asked in the settling itself, on the
+    /// line before the settling is counted done: so every end whose test
+    /// counts its settling done has asked the thread, and the answered
+    /// end above stands for them. One more is held all the same, the end
+    /// with the least in common with it: rows let go of half read, where
+    /// nothing is asked until they are let go of.
+    #[tokio::test]
+    async fn rows_let_go_of_half_read_have_the_allocator_given_its_occasion() {
+        let engine = reader("ends-half-read-gives", a_byte()).await;
+        let (before, asked) = (done(&engine), engine.settling.giving.asked());
+        let mut rows = engine.rows_within("select body from logs", Within::default()).await.unwrap_or_else(|why| panic!("{why}"));
+        assert!(rows.next().await.is_some_and(|rows| rows.is_ok()));
+        assert_eq!((done(&engine) - before, engine.settling.giving.asked() - asked), (0, 0));
+        drop(rows);
+        assert_eq!((done(&engine) - before, engine.settling.giving.asked() - asked), (1, 1));
     }
 
     /// When it fails, after it has read the footers.
