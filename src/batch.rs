@@ -1108,11 +1108,17 @@ pub(crate) fn valid_utf8(s: &[u8]) -> bool {
 pub struct StrCol {
     offsets: Vec<i32>,
     data: Vec<u8>,
+    /// Room for the next batch, as the last one took: values and bytes.
+    /// [`StrCol::finish`] notes it and the first value put afterwards takes
+    /// it ([`StrCol::room`]). Taken at `finish` it would be held by a
+    /// worker through its whole flush, a second batch's buffers beside the
+    /// batch being written, for rows it decodes only when the flush is over.
+    aside: (usize, usize),
 }
 
 impl Default for StrCol {
     fn default() -> Self {
-        StrCol { offsets: vec![0], data: Vec::new() }
+        StrCol { offsets: vec![0], data: Vec::new(), aside: (0, 0) }
     }
 }
 
@@ -1133,8 +1139,31 @@ impl StrCol {
     /// Append bytes the caller already knows are valid UTF-8.
     #[inline]
     pub fn push_valid(&mut self, s: &[u8]) {
+        if self.offsets.len() == self.offsets.capacity() {
+            self.room();
+        }
         self.data.extend_from_slice(s);
         self.offsets.push(self.data.len() as i32);
+    }
+
+    /// What a full buffer of offsets does. After `finish` it holds the one
+    /// offset it begins with and no more, so the first value of a batch
+    /// comes here and takes the room set aside for the batch; at any other
+    /// time the buffer grows as a `Vec` grows.
+    #[cold]
+    #[inline(never)]
+    fn room(&mut self) {
+        let (values, bytes) = std::mem::take(&mut self.aside);
+        self.offsets.reserve(values.max(1));
+        self.data.reserve(bytes);
+    }
+
+    /// Take the room set aside, for whoever writes the buffers themselves.
+    #[inline]
+    fn ready(&mut self) {
+        if self.aside != (0, 0) {
+            self.room();
+        }
     }
 
     /// Append bytes from the wire, replacing invalid UTF-8 sequences.
@@ -1157,12 +1186,10 @@ impl StrCol {
 
     #[inline]
     pub fn commit(&mut self) {
+        if self.offsets.len() == self.offsets.capacity() {
+            self.room();
+        }
         self.offsets.push(self.data.len() as i32);
-    }
-
-    fn reserve(&mut self, rows: usize, bytes: usize) {
-        self.offsets.reserve(rows);
-        self.data.reserve(bytes);
     }
 
     pub(crate) fn finish(&mut self) -> StringArray {
@@ -1173,11 +1200,14 @@ impl StrCol {
     pub(crate) fn finish_nullable(&mut self, nulls: Option<NullBuffer>) -> StringArray {
         let rows = self.len();
         let bytes = self.data.len();
-        let offsets = std::mem::replace(&mut self.offsets, vec![0]);
+        // One offset and room for no other: the next value put finds the
+        // buffer full ([`StrCol::room`]).
+        let offsets = std::mem::replace(&mut self.offsets, Vec::from([0]));
         let data = std::mem::take(&mut self.data);
-        // The next batch usually looks like this one; size for it up front so
-        // the buffers do not grow by doubling.
-        self.reserve(rows + rows / 8, bytes + bytes / 8);
+        // The next batch usually looks like this one: it is sized for it up
+        // front, so that the buffers do not grow by doubling, when its
+        // first value comes and not now.
+        self.aside = (rows + rows / 8, bytes + bytes / 8);
         // SAFETY: offsets start at 0 and only ever grow by the length of an
         // appended value, and every value was validated (or written as valid
         // UTF-8) when it was appended.
@@ -1318,7 +1348,7 @@ impl MapTemplate {
         MapTemplate {
             key_data: self.key_data.clone(),
             key_ends: self.key_ends.clone(),
-            val: StrCol { offsets: self.val.offsets.clone(), data: self.val.data.clone() },
+            val: StrCol { offsets: self.val.offsets.clone(), data: self.val.data.clone(), aside: (0, 0) },
             typed: self.typed.clone(),
             stamp: next_stamp(),
             kept: true,
@@ -1433,6 +1463,10 @@ struct Sources {
     last: u32,
     stamp: u64,
     next: u32,
+    /// Room for the next batch's numbers of keys and of values, as the last
+    /// batch took, which the first row put afterwards takes: see
+    /// [`StrCol::aside`].
+    aside: usize,
     /// Templates looked for among those met, and those found there.
     sought: u32,
     found: u32,
@@ -1585,6 +1619,7 @@ impl Sources {
             last: 0,
             stamp: 0,
             next: 0,
+            aside: 0,
             sought: 0,
             found: 0,
             by_hash: ahash::AHashMap::new(),
@@ -1698,6 +1733,15 @@ impl Sources {
 
     /// Forget the templates met: the strings they were numbered among are
     /// the finished batch's.
+    /// Take the room set aside for a batch's numbers.
+    #[cold]
+    #[inline(never)]
+    fn room(&mut self) {
+        let entries = std::mem::take(&mut self.aside);
+        self.key_numbers.reserve(entries);
+        self.value_numbers.reserve(entries);
+    }
+
     fn forget(&mut self) {
         (self.stamp, self.sought, self.found) = (0, 0, 0);
         self.by_hash.clear();
@@ -1770,6 +1814,9 @@ impl MapCol {
     pub fn end_row(&mut self) {
         debug_assert_eq!(self.keys.len(), self.vals.len());
         if let Some(sources) = &mut self.sources {
+            if sources.aside != 0 {
+                sources.room();
+            }
             // Entries put one by one: a source of the row's own, and each
             // string is numbered as it leaves the buffers it was put in.
             for (strings, kept, numbers) in [(&mut self.keys, &mut sources.keys, &mut sources.key_numbers), (&mut self.vals, &mut sources.values, &mut sources.value_numbers)] {
@@ -1800,6 +1847,9 @@ impl MapCol {
     #[inline]
     pub fn push_template(&mut self, t: &MapTemplate) {
         if let Some(sources) = &mut self.sources {
+            if sources.aside != 0 {
+                sources.room();
+            }
             if t.stamp != sources.stamp {
                 (sources.last, sources.stamp) = (sources.number_of(t), t.stamp);
             }
@@ -1810,6 +1860,8 @@ impl MapCol {
             self.offsets.push(sources.key_numbers.len() as i32);
             return;
         }
+        self.keys.ready();
+        self.vals.ready();
         let kbase = self.keys.data.len() as i32;
         self.keys.data.extend_from_slice(&t.key_data);
         self.keys.offsets.extend(t.key_ends.iter().map(|e| kbase + e));
@@ -1830,10 +1882,12 @@ impl MapCol {
         if let Some(sources) = &mut self.sources {
             // Each string once, and for each entry its number among them.
             fn dictionary(numbers: &mut Vec<i32>, strings: &mut Interned) -> ArrayRef {
-                let hint = numbers.len() + numbers.len() / 8;
-                let numbers = Int32Array::from(std::mem::replace(numbers, Vec::with_capacity(hint)));
+                let numbers = Int32Array::from(std::mem::take(numbers));
                 Arc::new(DictionaryArray::<arrow::datatypes::Int32Type>::new(numbers, Arc::new(strings.finish())))
             }
+            // As many numbers of keys as of values, and room for an eighth
+            // more of each when the next batch's first row comes.
+            sources.aside = sources.key_numbers.len() + sources.key_numbers.len() / 8;
             let keys = dictionary(&mut sources.key_numbers, &mut sources.keys);
             let vals = dictionary(&mut sources.value_numbers, &mut sources.values);
             sources.forget();
@@ -2077,6 +2131,68 @@ impl LogBatchBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_for_the_next_batch_is_taken_at_its_first_value_and_not_at_finish() {
+        use arrow::array::Array as _;
+        let value = |i: usize| format!("value {i} of a batch");
+        let mut col = StrCol::default();
+        for i in 0..1000 {
+            col.push_valid(value(i).as_bytes());
+        }
+        let bytes = col.data_len();
+        assert_eq!(col.finish().len(), 1000);
+        // Nothing is held for the next batch while this one is written.
+        assert_eq!((col.offsets.capacity(), col.data.capacity()), (1, 0));
+        // Its first value takes the room the last batch took and an eighth
+        // more, and no buffer grows again for a batch like the last.
+        col.push_valid(value(0).as_bytes());
+        let (offsets, data) = (col.offsets.capacity(), col.data.capacity());
+        assert!(offsets >= 1 + 1125 && data >= bytes + bytes / 8, "{offsets} offsets, {data} bytes");
+        for i in 1..1000 {
+            col.push_valid(value(i).as_bytes());
+        }
+        assert_eq!((col.offsets.capacity(), col.data.capacity()), (offsets, data));
+        // A value written in place and then committed takes it as well.
+        assert_eq!(col.finish().len(), 1000);
+        col.buf().extend_from_slice(b"in place");
+        col.commit();
+        assert!(col.offsets.capacity() >= 1 + 1125 && col.data.capacity() >= bytes + bytes / 8);
+        assert_eq!(col.finish().value(0), "in place");
+        // A column that held nothing sets nothing aside.
+        assert_eq!(col.finish().len(), 0);
+        assert_eq!(col.aside, (0, 0));
+
+        // The numbers of a map whose rows repeat whole maps, likewise.
+        let mut template = MapTemplate::default();
+        template.push_key(b"pod");
+        template.values().push(b"one");
+        let entries = Arc::new(Field::new("entries", DataType::Struct(Fields::from(vec![Field::new("key", DataType::Utf8, false), Field::new("value", DataType::Utf8, true)])), false));
+        let mut maps = MapCol::new();
+        maps.note_sources();
+        for _ in 0..1000 {
+            maps.push_template(&template);
+        }
+        assert_eq!(maps.finish(&entries).len(), 1000);
+        let numbers = |maps: &MapCol| maps.sources.as_ref().map(|sources| (sources.key_numbers.capacity(), sources.value_numbers.capacity())).unwrap();
+        assert_eq!(numbers(&maps), (0, 0));
+        maps.push_template(&template);
+        assert!(numbers(&maps).0 >= 1125 && numbers(&maps).1 >= 1125, "{:?}", numbers(&maps));
+        let held = numbers(&maps);
+        for _ in 1..1000 {
+            maps.push_template(&template);
+        }
+        assert_eq!(numbers(&maps), held);
+        // And a map without them, whose template's strings are copied.
+        let mut maps = MapCol::new();
+        for _ in 0..1000 {
+            maps.push_template(&template);
+        }
+        assert_eq!(maps.finish(&entries).len(), 1000);
+        assert_eq!((maps.keys.data.capacity(), maps.vals.data.capacity()), (0, 0));
+        maps.push_template(&template);
+        assert!(maps.keys.data.capacity() >= 3000 + 375 && maps.vals.data.capacity() >= 3000 + 375);
+    }
 
     #[test]
     fn rows_given_templates_of_the_same_entries_share_a_source() {
