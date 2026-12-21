@@ -109,19 +109,29 @@ jobs:
           done
 
   end-to-end:
-    # The programs as they are run. scripts/end_to_end.py starts a server and a reader on directories of the
-    # runner's disk and at its loopback, sends records, stops the server in each way a server is stopped, and
-    # sets every answer beside one worked out from the records as they were sent. No network and no cloud.
-    # One architecture: what it holds is not a processor's.
+    # The programs as they are run. scripts/end_to_end.py starts a server, a reader and a compactor on
+    # directories of the runner's disk and at its loopback, sends records, stops the server in each way a
+    # server is stopped, and sets every answer beside one worked out from the records as they were sent. No
+    # network and no cloud: the catalog is a Postgres of the runner's. One architecture: what it holds is
+    # not a processor's.
     runs-on: ubuntu-24.04-arm
     # The compiler's time, as above; the parts themselves take under two minutes and are ended after ten.
     timeout-minutes: 90
+    env:
+      # A database made for this run and gone with it: the part with a catalog is left out without one.
+      SIGLAKE_TEST_CATALOG: postgres://siglake:siglake-ci@127.0.0.1:5432/siglake
     steps:
       - uses: actions/checkout@v4
       - name: What the build needs
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang protobuf-compiler
       - name: The compiler rust-toolchain.toml names
         run: rustup show
+      - name: A Postgres for the part with a catalog
+        run: |
+          docker run -d --name catalog -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_USER=siglake -e POSTGRES_PASSWORD=siglake-ci -e POSTGRES_DB=siglake \
+            postgres:17
+          for _ in $(seq 60); do docker exec catalog pg_isready -U siglake -q && break; sleep 1; done
       # What the job above kept of its build on this architecture, read and not written: the same paths and
       # the same key.
       - uses: actions/cache/restore@v4

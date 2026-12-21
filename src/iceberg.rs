@@ -5976,6 +5976,67 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A commit that adds no snapshot (how long the rows are kept, the term
+    /// packs named, an expiry of old snapshots) is made on the version its
+    /// handle knows. When another writer has committed meanwhile, it is
+    /// made again on that commit: the other's rows stay, and the change is
+    /// there. A commit of rows that meets such a change keeps it likewise.
+    /// So for a table in a directory and for one kept in a catalog.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_commit_of_no_rows_that_meets_anothers_commit_loses_neither() {
+        for in_catalog in [false, true] {
+            let (dir, store, other, kept) = match in_catalog {
+                true => {
+                    let (dir, store, catalog, name) = cataloged();
+                    let other = store.clone().in_catalog(catalog.clone(), name.clone());
+                    (dir, store, other, Some((catalog, name)))
+                }
+                false => {
+                    let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
+                    let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+                    (dir, store.clone(), store, None)
+                }
+            };
+            let mut a = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+            a.append(&[file(1)], None).await.unwrap();
+            a.append(&[file(2)], None).await.unwrap();
+            let mut b = Table::open_or_create(other, TableOptions::default()).await.unwrap();
+            assert_eq!((a.version(), b.version()), (3, 3), "in a catalog: {in_catalog}");
+
+            // How long the rows are kept, said by a handle one commit behind.
+            assert_eq!(b.append(&[file(3)], None).await.unwrap().version, 4);
+            assert!(a.set_retention(Retention::For(Duration::from_secs(86_400))).await.unwrap());
+            assert_eq!(a.version(), 5, "in a catalog: {in_catalog}");
+            // Rows, committed by a handle that has not seen that.
+            let rows = b.append(&[file(4)], None).await.unwrap();
+            assert_eq!((rows.version, rows.conflicts), (6, 1), "in a catalog: {in_catalog}");
+            // The term packs, named by a handle one commit behind.
+            let packs = vec![PackRef { path: "index/pack-1.ktp".to_string(), size: 1234, tail: 0, tally: None, least: 0 }];
+            let named = a.set_term_packs(&packs).await.unwrap().expect("a commit");
+            assert_eq!((named.version, named.conflicts), (7, 1), "in a catalog: {in_catalog}");
+            // The other has met a writer by now, and looks before it commits.
+            let rows = b.append(&[file(5)], None).await.unwrap();
+            assert_eq!((rows.version, rows.conflicts), (8, 0), "in a catalog: {in_catalog}");
+            // An expiry by a handle one commit behind: of the three old
+            // snapshots it knows, and then of the four there are.
+            let expired = a.expire(i64::MAX).await.unwrap().expect("a commit");
+            assert_eq!((expired.version, expired.conflicts), (9, 1), "in a catalog: {in_catalog}");
+
+            // Every commit of rows is in the table, and every change.
+            let table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+            assert_eq!((table.version(), table.total_rows()), (9, 150), "in a catalog: {in_catalog}");
+            assert_eq!(table.retention().seconds(), Some(86_400), "in a catalog: {in_catalog}");
+            assert_eq!(table.term_packs(), packs, "in a catalog: {in_catalog}");
+            assert_eq!(table.state.doc["snapshots"].as_array().unwrap().len(), 1, "in a catalog: {in_catalog}");
+            let read = read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap();
+            assert_eq!((read.version, read.rows, read.files.len()), (9, 150, 5), "in a catalog: {in_catalog}");
+            if let Some((catalog, name)) = kept {
+                assert!(catalog.forget(&name).await.unwrap());
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn who_keeps_a_table_in_a_catalog_is_no_version_of_it() {
         let (dir, store, catalog, name) = cataloged();

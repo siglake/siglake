@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """end_to_end.py [--keep] [<part> ...]: the programs as they are run, on this machine alone.
 
-A server and a reader are started from the programs you built, on a table that is a directory under a
-temporary one, at ports the system gives. Log records are sent as OTLP/HTTP, and the table is asked
-through the reader. Every answer is set beside one worked out here, from the records as
+A server, a reader and what else a part needs are started from the programs you built, on tables that are
+directories under a temporary one, at ports the system gives. Log records are sent as OTLP/HTTP, and the
+tables are asked through the reader. Every answer is set beside one worked out here, from the records as
 they were sent, by nothing of siglake's. Nothing is asked of a network or a cloud.
 
     cargo build --release --locked && (cd query && cargo build --release --locked)
@@ -26,14 +26,20 @@ its own:
               in the table with no server running, and a server started again adds nothing and knows the
               requests the first took
     held      a second server started on the same log ends at once and says who holds it; the first goes on
+    workspace with a catalog, a Postgres database that SIGLAKE_TEST_CATALOG names (the part is left out,
+              and said to be, without it): a workspace's table is written by a server of several tables
+              beside a compactor of the workspace, read by a reader that finds it in the catalog, and
+              holds every record once after the server is killed and started again
 
 Prints a line for each thing it holds to, "ok" or "WRONG" with what it saw, and ends with status 1 if
 anything was wrong. --keep leaves the directories (the programs' own output is in them) and says where.
 """
-import hashlib, json, os, pathlib, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import hashlib, json, os, pathlib, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request, uuid
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SIGLAKE = os.environ.get("SIGLAKE_BIN", str(HERE / "target/release/siglake"))
+# The catalog the part with one is run against: a database it may write to.
+CATALOG = os.environ.get("SIGLAKE_TEST_CATALOG", "").strip()
 # How long anything is waited for before it is called wrong: it takes a second or two.
 WAIT = 30.0
 # A server that writes and commits within half a second of each, and a reader that looks for a table's new
@@ -104,7 +110,7 @@ def words(r):
     return r["body"].split()
 
 
-def questions(some):
+def questions(some, table="logs"):
     """Questions of the table, each with the answer the records `some` give: the answer's rows as lists of
     their values, in the order the question gives them."""
     count = lambda holds: [[sum(1 for r in some if holds(r))]]
@@ -136,7 +142,7 @@ def questions(some):
     for r in [r for r in some if r["n"] % 97 == 0][:4] + some[-1:]:
         out.append((f"select body, service_name, severity_number, severity_text, timestamp_ns, trace_id, log_attributes['kind'] from logs where log_attributes['id'] = '{r['id']}'",
                     [[r["body"], r["service"], r["severity"], r["severity_text"], r["at"], r["trace"], r["kind"]]]))
-    return out
+    return [(query.replace(" from logs", f" from {table}"), said) for query, said in out]
 
 
 # ------------------------------------------------------------------ the programs
@@ -160,13 +166,16 @@ def a_port():
 
 
 class Program:
-    """One of the programs, started: what it says goes to a file of its own in the part's directory."""
+    """One of the programs, started: what it says goes to a file of its own in the part's directory. With
+    `catalog`, it is told of the catalog as a program is (SIGLAKE_CATALOG)."""
 
     at = None
 
-    def __init__(self, where, name, arguments):
+    def __init__(self, where, name, arguments, catalog=False):
         self.said = where / f"{name}.said"
         environment = {key: value for key, value in os.environ.items() if not key.startswith("SIGLAKE_")}
+        if catalog:
+            environment["SIGLAKE_CATALOG"] = CATALOG
         self.process = subprocess.Popen([SIGLAKE, *arguments], stdin=subprocess.DEVNULL, stdout=open(self.said, "w"), stderr=subprocess.STDOUT, env=environment)
         running.append(self)
 
@@ -211,24 +220,41 @@ def until(holds, within=WAIT, every=0.1):
 
 
 class Server(Program):
-    """A server of one table, a directory of the part's."""
+    """A server of one table, a directory of the part's; or, with `workspace`, a server of the tables under
+    a root that a catalog keeps, sent to under that workspace's header."""
 
-    def __init__(self, where, name, pace=SOON):
-        self.at = f"127.0.0.1:{a_port()}"
-        super().__init__(where, name, ["ingest", "--listen", self.at, "--sink", f"file://{where / 'logs'}", "--wal-dir", str(where / "wal"), "--ingest-threads", "2", "--workers", "2", *pace])
+    def __init__(self, where, name, pace=SOON, workspace=None):
+        self.at, self.workspace = f"127.0.0.1:{a_port()}", workspace
+        table = ["--sink", "null", "--tables-root", f"file://{where / 'tables'}", "--compactor"] if workspace else ["--sink", f"file://{where / 'logs'}"]
+        super().__init__(where, name, ["ingest", "--listen", self.at, *table, "--wal-dir", str(where / "wal"), "--ingest-threads", "2", "--workers", "2", *pace], catalog=bool(workspace))
 
-    def send(self, bodies):
-        """Send each request: the answers that were not that of a request taken (200 and {}), which is none
-        when all were."""
-        answers = [http("POST", self.at, "/v1/logs", body, {"content-type": "application/json"}) for body in bodies]
+    def send(self, bodies, workspace=None):
+        """Send each request, under the server's workspace or the one named: the answers that were not
+        that of a request taken (200 and {}), which is none when all were."""
+        workspace = workspace or self.workspace
+        headers = {"content-type": "application/json", **({"siglake-workspace": workspace} if workspace else {})}
+        answers = [http("POST", self.at, "/v1/logs", body, headers) for body in bodies]
         return [answer for answer in answers if answer != TAKEN]
 
 
-class Reader(Program):
-    """A reader of the part's one table, as `logs`."""
+class Compactor(Program):
+    """A compactor of a workspace's tables, beside their server. It looks twice a second, and its name on a
+    table runs out four seconds after it is gone: the defaults are minutes."""
 
-    def __init__(self, where, name):
-        super().__init__(where, name, ["query", "--table", f"logs=file://{where / 'logs'}", "--listen", "127.0.0.1:0", "--follow-ms", "200"])
+    def __init__(self, where, name, workspace):
+        self.at = f"127.0.0.1:{a_port()}"
+        super().__init__(where, name, ["compact", "--namespace", workspace, "--find-secs", "1", "--name", name, "--listen", self.at, "--merge-factor", "4", "--look-secs", "0.5", "--lease-secs", "4",
+                                       "--upkeep-keep-secs", "3", "--upkeep-interval-secs", "1", "--jobs", "1", "--old-jobs", "1", "--threads", "2"], catalog=True)
+
+
+class Reader(Program):
+    """A reader of the part's one table, as `logs`; or, with `workspace`, of the tables the catalog has,
+    asked for that workspace's logs."""
+
+    def __init__(self, where, name, workspace=None):
+        self.table = f"{workspace}.logs" if workspace else "logs"
+        table = [] if workspace else ["--table", f"logs=file://{where / 'logs'}"]
+        super().__init__(where, name, ["query", *table, "--listen", "127.0.0.1:0", "--follow-ms", "200"], catalog=bool(workspace))
 
     def answers(self):
         """Wait until it says where it listens and that it is ready."""
@@ -255,7 +281,7 @@ class Reader(Program):
 
     def rows(self):
         """How many rows the table holds, or what was said in place of that."""
-        got = self.ask("select count(*) from logs")
+        got = self.ask(f"select count(*) from {self.table}")
         return got[0][0] if isinstance(got, list) and len(got) == 1 else got
 
     def holds(self, rows):
@@ -271,7 +297,7 @@ class Reader(Program):
 
     def answers_as(self, some):
         """Every question whose answer is not what the records `some` give, with both."""
-        return [{"asked": query, "answered": got, "the records say": said} for query, said in questions(some) for got in [self.ask(query)] if got != said]
+        return [{"asked": query, "answered": got, "the records say": said} for query, said in questions(some, self.table) for got in [self.ask(query)] if got != said]
 
 
 def directory(part):
@@ -411,7 +437,60 @@ def held(where):
     second.end(), server.end(), reader.end()
 
 
-PARTS = {"taken": taken, "killed": killed, "amid": amid, "told": told, "held": held}
+def workspace(where):
+    if not CATALOG:
+        print("       workspace: left out: SIGLAKE_TEST_CATALOG names no catalog", flush=True)
+        return
+    name = f"e2e_{uuid.uuid4().hex[:12]}"
+    environment = {**{key: value for key, value in os.environ.items() if not key.startswith("SIGLAKE_")}, "SIGLAKE_CATALOG": CATALOG}
+
+    def siglake(*arguments):
+        """The program run to its end with the catalog: its status and what it printed, a JSON value a line."""
+        ran = subprocess.run([SIGLAKE, *arguments], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=environment, timeout=WAIT)
+        try:
+            return ran.returncode, [json.loads(line) for line in ran.stdout.splitlines() if line.startswith("{")]
+        except ValueError:
+            return ran.returncode, ran.stdout[-300:] + ran.stderr[-300:]
+
+    try:
+        made = siglake("create-workspace", name, "--tables-root", f"file://{where / 'tables'}")
+        if not expect("workspace: a workspace is made", made[0] == 0, made):
+            return
+        status, listed = siglake("catalog", "list", name)
+        expect("workspace: the catalog lists its three tables", status == 0 and sorted(row.get("table") for row in listed) == [f"{name}.logs", f"{name}.metrics", f"{name}.traces"], [status, listed])
+        some = records(0, 1_000, base())
+        first, second = some[:600], some[600:]
+        server, compactor, reader = Server(where, "server", workspace=name), Compactor(where, "compactor", workspace=name), Reader(where, "reader", workspace=name)
+        if not expect("workspace: a server of the root's tables, a compactor of the workspace and a reader answer", server.answers() and compactor.answers() and reader.answers(),
+                      [server.says()[-600:], compactor.says()[-600:], reader.says()[-600:]]):
+            return
+        sent = server.send(requests(first))
+        expect("workspace: records sent under the workspace's header are taken, and asked by the workspace's name", sent == [] and reader.holds(len(first)), sent[:2])
+        expect("workspace: every answer is the one the records give", reader.answers_as(first) == [], reader.answers_as(first)[:3])
+        unmade = server.send(requests(first[:50]), workspace=name + "_unmade")
+        expect("workspace: a workspace that was not made is refused, 404", [status for status, _ in unmade] == [404], unmade)
+        status, at = siglake("catalog", "where", f"{name}.logs")
+        expect("workspace: the catalog says where the table's newest version is", status == 0 and at[0].get("version", 0) >= 2 and at[0].get("metadata_location", "").startswith(f"file://{where / 'tables'}"), [status, at])
+        expect("workspace: the server ends in order", server.end() == 0, server.says()[-600:])
+        # Killed with acknowledged records in its log, as in `killed`, where the tables are a catalog's.
+        waiting = Server(where, "server-waiting", NEVER, workspace=name)
+        sent = waiting.send(requests(second)) if waiting.answers() else None
+        time.sleep(1.0)
+        expect("workspace: a server that hands nothing on acknowledges more, and the table holds none of it", sent == [] and reader.rows() == len(first), [sent, reader.rows()])
+        waiting.end(signal.SIGKILL)
+        again = Server(where, "server-again", workspace=name)
+        expect("workspace: a server started again writes them from its log", again.answers() and reader.holds(len(some)), again.says()[-600:])
+        time.sleep(2.0)
+        expect("workspace: every record is in the table once: every answer is the one the records give", reader.answers_as(some) == [], reader.answers_as(some)[:3])
+        expect("workspace: the three end in order", (again.end(), compactor.end(), reader.end()) == (0, 0, 0), [again.says()[-300:], compactor.says()[-300:], reader.says()[-300:]])
+    finally:
+        for program in list(running):
+            program.end(signal.SIGKILL, within=10)
+        for table in ("logs", "traces", "metrics"):
+            siglake("catalog", "forget", f"{name}.{table}")
+
+
+PARTS = {"taken": taken, "killed": killed, "amid": amid, "told": told, "held": held, "workspace": workspace}
 
 
 def main():
