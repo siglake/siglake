@@ -1377,10 +1377,12 @@
   32 bits. A merge whose index came to more than 4 GiB of dictionary blocks,
   counted as stored with the rows their terms share, failed ("the dictionary
   of one row group takes more than four gigabytes") and was tried again from
-  its beginning: by a server for as long as its sources stood, and by a
-  compactor told to stop when it is idle (`--until-idle-secs`) until it had
-  failed five times running in the same way, when the compactor stopped and
-  said what it left owed. No row was lost and every question was answered:
+  its beginning for as long as its sources stood, by a server and by a
+  compactor alike: half a second after it first failed, twice as long after
+  each time more, half a minute at the most. A compactor told to stop when it
+  is idle (`--until-idle-secs`) could stop within one of those waits, and
+  then said nothing of the merge it left. No row was lost and every question
+  was answered:
   the files it would have put together stayed as they were, and were asked
   one by one. It takes rows with many words that no other row has. Of
   made-up rows with 16 such words each (173 bytes of dictionary a row) the
@@ -1409,9 +1411,9 @@
   file would have held more of one word failed where its index came to the
   word ("the positions of one term take more than four gigabytes"), its rows
   read and written once more for nothing, and was tried again from its
-  beginning as any merge that fails is: by a server for as long as its
-  sources stood, and five times by a compactor told to stop when it is idle;
-  and whatever was planned of those files afterwards met the same word. So a
+  beginning as any merge that failed was: for as long as its sources stood,
+  by a server and by a compactor alike, half a minute apart at the most; and
+  whatever was planned of those files afterwards met the same word. So a
   table of rows that each hold a long text stopped being merged where its
   files came to that much of one word. Whole conversations sent as one
   record each, a hundred thousand bytes of JSON at the median, came to it at
@@ -1436,16 +1438,32 @@
   is no failure and nothing waits for it: the server or the compactor
   holds that table's merges to fewer stored bytes from then on, as
   `--merge-max-file-gib` holds them (to the refused merge's bytes, by the
-  part of the word's positions that an index holds, less an eighth), and
-  the plan that follows puts the same files together in parts. It says so
-  in its log; `siglake_merges_refused_for_positions` counts the refusals,
-  and `siglake_merge_tables_bound_for_positions` and
+  part of the word's positions that an index holds, less an eighth, and
+  to 1 GiB at the least), and the plan that follows puts the same files
+  together in parts. A merge begun beside it and refused once the bound
+  is under its files' bytes is no failure either. It says so in its log;
+  `siglake_merges_refused_for_positions` counts the refusals, and
+  `siglake_merge_tables_bound_for_positions` and
   `siglake_merge_bound_for_positions_bytes` say how many tables are held
-  so and to how many bytes (`max_file_bytes_for_positions` in a
-  compactor's report). The bound is not kept across a start: it is found
-  again at one refusal, which reads no row. `siglake merge` holds nothing
-  between its runs, and one that is refused ends with the `--max-file-gib`
-  to give it. Its price, and setting it by hand, are under
+  so and to how many bytes together (a table's own is in the log's line
+  and, of a compactor, `max_file_bytes_for_positions` in its report).
+
+  No refusal lowers a bound under 1 GiB, since what a bound leaves as it
+  is is left for good: a file of half the bound or more, or a commit
+  whose files pass the bound together, is settled, settled commits are
+  gathered, and no merge takes a file of a gathered manifest again,
+  whatever bound comes after. At 1 GiB that is a file of 512 MiB or
+  more. A merge refused within 1 GiB has failed, as any merge that
+  fails in this release: it waits by itself and longer each time, and a
+  compactor told to stop when it is idle stops with it owed once it has
+  failed five times running in the same way; each try costs its files'
+  footers and their indexes' directories, and no row. The bound itself
+  is not kept across a start: it is found again at the first merge of
+  files left for it alone and not yet gathered, which is refused before
+  a row is read. `siglake merge` holds nothing between its runs, and one
+  that is refused ends with the `--max-file-gib` to give it, which is
+  reckoned from that merge and under which a later run may be refused in
+  its turn. Its price, and setting it by hand, are under
   [settings that matter](docs/running.md#settings-that-matter). Nothing of
   the format changes and no file is written differently. In 1.0.0 and
   1.0.1.

@@ -2047,13 +2047,17 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
     // Before a row is read or anything is sent: what the sources'
     // directories say one word's positions would come to in the index of
     // the file, which holds so much of one word and no more. An index of
-    // every row, or none: sources without one are not asked. On a thread
-    // of its own, as whatever reads a directory through is.
+    // every row, or none: where a source has none no index is read, of
+    // whichever source, as none is merged. On a thread of its own, as
+    // whatever reads a directory through is.
     let stored = opened.iter().fold(0u64, |bytes, s| bytes.saturating_add(s.file.size));
     let (mut opened, within) = tokio::task::spawn_blocking(move || {
-        let within = match opened.iter().map(|s| s.index.as_ref().map(|index| index.directory(s.file.rows))).collect::<Option<Result<Vec<Directory>>>>() {
-            Some(directories) => directories.and_then(|directories| refuse_past(directories.iter(), POSITIONS_MOST, count, stored)),
-            None => Ok(()),
+        let within = match opened.iter().all(|s| s.index.is_some()) {
+            true => {
+                let directories = opened.iter().filter_map(|s| s.index.as_ref().map(|index| index.directory(s.file.rows))).collect::<Result<Vec<Directory>>>();
+                directories.and_then(|directories| refuse_past(directories.iter(), POSITIONS_MOST, count, stored))
+            }
+            false => Ok(()),
         };
         (opened, within)
     })
@@ -2250,13 +2254,14 @@ fn build(sources: &[Source], shape: Shape) -> Result<Built> {
 
 /// Merge `sources`, which are in the order their rows are to have.
 fn build_as(sources: &[Source], shape: Shape, together: Together) -> Result<Built> {
-    // An index of every row, or none. What each source's says of itself
-    // is read first, and a merge whose index would hold more of one word's
+    // An index of every row, or none: where a source has none no index is
+    // read, of whichever source. What each source's says of itself is
+    // read first, and a merge whose index would hold more of one word's
     // positions than an index holds is refused before its rows are put
     // together, as one of sources in the store is before it reads a row.
-    let heads = match sources.iter().map(|s| s.index.as_deref().map(|index| Head::of_file(index, s.file.rows))).collect::<Option<Result<Vec<_>>>>() {
-        Some(heads) => Some(heads?),
-        None => None,
+    let heads = match sources.iter().all(|s| s.index.is_some()) {
+        true => Some(sources.iter().filter_map(|s| s.index.as_deref().map(|index| Head::of_file(index, s.file.rows))).collect::<Result<Vec<_>>>()?),
+        false => None,
     };
     if let Some(heads) = &heads {
         let stored = sources.iter().fold(0u64, |bytes, s| bytes.saturating_add(s.file.size));
@@ -3877,7 +3882,7 @@ fn with_bound(err: anyhow::Error) -> anyhow::Error {
     match err.downcast_ref::<PastPositions>().and_then(PastPositions::bound) {
         Some(bound) => {
             let gib = bound as f64 / (1u64 << 30) as f64;
-            err.context(format!("a merge was refused, and nothing was put in the table by it. Run this again with `--max-file-gib {gib}` ({bound} bytes): the merged files then have sources of no more stored bytes than that, and the word's positions fit"))
+            err.context(format!("a merge was refused, and nothing was put in the table by it. Run this again with `--max-file-gib {gib}` ({bound} bytes): the merged files then have sources of no more stored bytes than that. It is reckoned from this merge, by the part of the word's positions that an index holds and less an eighth, so a merge of files that carry more of the word for a stored byte is refused in its turn, with a lower figure to give"))
         }
         None => err,
     }
@@ -8242,6 +8247,13 @@ pub(crate) mod tests {
     /// A table in a directory of its own, of `commits` commits of one such
     /// file of four thousand rows each; and the stored bytes of each file.
     pub(crate) async fn table_claiming(commits: usize, claimed: u32) -> (std::path::PathBuf, Store, Table, Vec<u64>) {
+        table_claiming_in(&[""], commits, claimed).await
+    }
+
+    /// The same, with those commits once for each of `lanes`, which are
+    /// what the names of a lane's files begin with: nothing, or `late-`
+    /// for late rows. The files of one lane hold what the others' hold.
+    async fn table_claiming_in(lanes: &[&str], commits: usize, claimed: u32) -> (std::path::PathBuf, Store, Table, Vec<u64>) {
         let dir = std::env::temp_dir().join(format!("siglake-merge-positions-{}", uuid::Uuid::now_v7().simple()));
         let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
         let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
@@ -8249,24 +8261,26 @@ pub(crate) mod tests {
         let mut sizes = Vec::new();
         for commit in 0..commits {
             let source = source_claiming(commit * 10_000, 4000, claimed);
-            let name = format!("ab-00-{commit:06}");
-            let (data, index) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
-            store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
-            let sidecar = source.index.clone().unwrap();
-            store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
-            let file = DataFile {
-                path: store.url_for(&data),
-                size: source.data.len() as u64,
-                rows: source.file.rows,
-                min_ts_ns: source.file.min_ts_ns,
-                max_ts_ns: source.file.max_ts_ns,
-                sorted: true,
-                day: None,
-                stats: None,
-                index: Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: crate::index::index_tail(&sidecar) }),
-                index_blob: None,
-            };
-            table.append(&[file], None).await.unwrap();
+            for lane in lanes {
+                let name = format!("{lane}ab-00-{commit:06}");
+                let (data, index) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
+                store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
+                let sidecar = source.index.clone().unwrap();
+                store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+                let file = DataFile {
+                    path: store.url_for(&data),
+                    size: source.data.len() as u64,
+                    rows: source.file.rows,
+                    min_ts_ns: source.file.min_ts_ns,
+                    max_ts_ns: source.file.max_ts_ns,
+                    sorted: true,
+                    day: None,
+                    stats: None,
+                    index: Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: crate::index::index_tail(&sidecar) }),
+                    index_blob: None,
+                };
+                table.append(&[file], None).await.unwrap();
+            }
             sizes.push(source.data.len() as u64);
         }
         (dir, store, table, sizes)
@@ -8476,6 +8490,9 @@ pub(crate) mod tests {
         let ended = format!("{:#}", with_bound(anyhow::Error::new(wanted.clone())));
         let bound = wanted.bound().unwrap();
         assert!(ended.starts_with("a merge was refused, and nothing was put in the table by it. Run this again with `--max-file-gib ") && ended.contains(&format!("` ({bound} bytes): ")) && ended.ends_with(&wanted.to_string()), "{ended}");
+        // It does not say that the word's positions then fit: the figure
+        // is a reckoning, and a second run may be refused under it.
+        assert!(ended.contains(" bytes): the merged files then have sources of no more stored bytes than that. It is reckoned from this merge, by the part of the word's positions that an index holds and less an eighth, so a merge of files that carry more of the word for a stored byte is refused in its turn, with a lower figure to give: the positions of one term take more than four gigabytes"), "{ended}");
         let given: f64 = ended.split("`--max-file-gib ").nth(1).unwrap().split('`').next().unwrap().parse().unwrap();
         assert_eq!(Policy::bytes_of_gib(given), bound);
         assert_eq!(format!("{:#}", with_bound(anyhow::Error::new(gathered.clone()))), gathered.to_string());
@@ -8501,12 +8518,15 @@ pub(crate) mod tests {
     /// takes the same commits in parts, and the files those make, each of
     /// half the bound or more, are left as they are. A merger started anew
     /// knows nothing of the bound: it is refused once, before its work,
-    /// finds the bound again and leaves the files alone.
+    /// finds the bound again and leaves the files alone. No file here is
+    /// of a gibibyte, and the least a table is held to is a byte for these
+    /// mergers, which each is seen to have taken.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_merge_refused_for_one_words_positions_is_made_in_parts() {
-        use crate::merger::{MergeConfig, Merger};
+        use crate::merger::{LeastHere, MergeConfig, Merger};
         use std::sync::atomic::Ordering::Relaxed;
         const CLAIMED: u32 = 1_500_000_000;
+        let _least = LeastHere::of(1);
         // Six commits of one file of four thousand rows, the old files'
         // target together: their indexes say nine gigabytes of one word.
         let (dir, store, mut table, sizes) = table_claiming(6, CLAIMED).await;
@@ -8525,6 +8545,7 @@ pub(crate) mod tests {
             )
         };
         let mut merger = Merger::new(cfg(128 << 30), store.clone(), Shape::Otel, false, metrics.clone(), None);
+        assert_eq!(merger.least_for_positions, 1);
         merger.plan(&mut table).await;
         merger.drain_all(&mut table).await;
         // Refused: nothing is merged, nothing failed, nothing waits.
@@ -8565,6 +8586,7 @@ pub(crate) mod tests {
         drop(merger);
         assert_eq!(said(&metrics), (1, 0, 0, 0, 0));
         let mut merger = Merger::new(cfg(128 << 30), store.clone(), Shape::Otel, false, metrics.clone(), None);
+        assert_eq!(merger.least_for_positions, 1);
         for _ in 0..6 {
             merger.plan(&mut table).await;
             merger.drain_all(&mut table).await;
@@ -8585,6 +8607,7 @@ pub(crate) mod tests {
         // One given no bound takes the first it reckons.
         drop(merger);
         let mut merger = Merger::new(cfg(0), store.clone(), Shape::Otel, false, metrics.clone(), None);
+        assert_eq!(merger.least_for_positions, 1);
         for _ in 0..3 {
             merger.plan(&mut table).await;
             merger.drain_all(&mut table).await;
@@ -8593,6 +8616,172 @@ pub(crate) mod tests {
         assert!(merger.told[0].contains("stored bytes at the most from here on (no bound until now)"), "{:?}", merger.told);
         drop(merger);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Merges begun together and refused for one word's positions: the
+    /// refusal settled first lowers the table's bound, and the other, of a
+    /// merge planned before the bound stood where it does, is no failure
+    /// either. It is counted with the refusals, says in a line of its own
+    /// that it was planned before, and waits for nothing: the plan that
+    /// follows takes the commits of both in parts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn merges_begun_together_and_refused_for_one_words_positions_are_no_failures() {
+        use crate::merger::{LeastHere, MergeConfig, Merger, Scope};
+        use std::sync::atomic::Ordering::Relaxed;
+        const CLAIMED: u32 = 1_500_000_000;
+        let _least = LeastHere::of(1);
+        // Six commits of rows that came on time and six of late rows, of
+        // the same files: two merges of old files, begun together as a
+        // compactor told two at once begins them, of the same bytes and
+        // the same word. Whichever is settled second reckons what the
+        // first did, and lowers nothing.
+        let (dir, store, mut table, sizes) = table_claiming_in(&["", "late-"], 6, CLAIMED).await;
+        let policy = Policy { target_rows: 4000, merge_factor: 2, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 24_000, old_after_ns: -1, fold_late: false, max_file_bytes: 128 << 30 };
+        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 2, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let said = |metrics: &crate::metrics::Metrics| {
+            (
+                metrics.merges_refused_for_positions.load(Relaxed),
+                metrics.merge_failures.load(Relaxed),
+                metrics.merges_waiting_after_failure.load(Relaxed),
+                metrics.merge_tables_bound_for_positions.load(Relaxed),
+                metrics.merge_bound_for_positions_bytes.load(Relaxed),
+            )
+        };
+        let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+        assert_eq!(merger.least_for_positions, 1);
+        merger.take(Scope::All, u64::MAX);
+        merger.keeps(true);
+        merger.plan(&mut table).await;
+        assert_eq!(metrics.old_merges_in_flight.load(Relaxed), 2);
+        merger.drain_all(&mut table).await;
+        let refused = PastPositions { word: "n".to_string(), positions: 6 * u64::from(CLAIMED) + 6 * u64::from(index::SEG3_LARGE_BYTES), sources: 6, bytes: sizes.iter().sum() };
+        let bound = refused.bound().unwrap();
+        assert_eq!((merger.bound_for_positions(), said(&metrics)), (Some(bound), (2, 0, 0, 1, bound)), "{:?}", merger.told);
+        let lowers = format!("{refused}. The merged files of this table have sources of {bound} stored bytes at the most from here on ({} until now), as `--merge-max-file-gib ", 128u64 << 30);
+        let before = format!("{refused}. It was planned before the merged files of this table were held to sources of {bound} stored bytes at the most, and its commits are planned again within that");
+        assert!(matches!(merger.told.as_slice(), [first, second] if first.contains(&lowers) && second.starts_with("a merge of old files is not made (6 files of 6 commits, 24000 rows, the first ") && second.ends_with(&before)), "{:?}", merger.told);
+        assert!(merger.told.iter().all(|said| !said.contains("failed")), "{:?}", merger.told);
+        let rows = |files: Vec<Arc<Vec<LiveFile>>>| {
+            let mut rows: Vec<u64> = files.iter().flat_map(|files| files.iter().map(|f| f.rows)).collect();
+            rows.sort();
+            rows
+        };
+        assert_eq!(rows(table.list_files().await.unwrap()), [4000; 12]);
+        // Neither waits: the plan that follows begins their parts.
+        merger.plan(&mut table).await;
+        assert!(!merger.idle());
+        merger.drain_all(&mut table).await;
+        for _ in 0..6 {
+            merger.plan(&mut table).await;
+            merger.drain_all(&mut table).await;
+        }
+        assert_eq!(rows(table.list_files().await.unwrap()), [4000, 4000, 4000, 4000, 8000, 8000, 8000, 8000]);
+        assert_eq!((said(&metrics), merger.told.len()), ((2, 0, 0, 1, bound), 2), "{:?}", merger.told);
+        assert_eq!((metrics.old_merges.load(Relaxed), metrics.merges_bound_by_bytes.load(Relaxed)), (4, 4));
+        drop(merger);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The least a table is held to for one word's positions, as it is
+    /// released, in a table. These files are far under a gibibyte: the
+    /// refusal lowers the bound to that and no further, the plan that
+    /// follows takes the same commits as they were, and that merge,
+    /// refused again before its work, has failed as any other. It is
+    /// counted with the failures, said to have failed, and waits to be
+    /// tried again; the files are as they were.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_refused_within_the_least_a_table_is_held_to_has_failed() {
+        use crate::merger::{MergeConfig, Merger, POSITIONS_BOUND_LEAST};
+        use std::sync::atomic::Ordering::Relaxed;
+        const CLAIMED: u32 = 1_500_000_000;
+        let (dir, store, mut table, sizes) = table_claiming(6, CLAIMED).await;
+        let policy = Policy { target_rows: 4000, merge_factor: 2, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 24_000, old_after_ns: -1, fold_late: false, max_file_bytes: 128 << 30 };
+        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let said = |metrics: &crate::metrics::Metrics| {
+            (
+                metrics.merges_refused_for_positions.load(Relaxed),
+                metrics.merge_failures.load(Relaxed),
+                metrics.merges_waiting_after_failure.load(Relaxed),
+                metrics.merge_tables_bound_for_positions.load(Relaxed),
+                metrics.merge_bound_for_positions_bytes.load(Relaxed),
+            )
+        };
+        let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+        assert_eq!(merger.least_for_positions, POSITIONS_BOUND_LEAST);
+        merger.plan(&mut table).await;
+        merger.drain_all(&mut table).await;
+        let refused = PastPositions { word: "n".to_string(), positions: 6 * u64::from(CLAIMED) + 6 * u64::from(index::SEG3_LARGE_BYTES), sources: 6, bytes: sizes.iter().sum() };
+        let reckoned = refused.bound().unwrap();
+        assert!(reckoned < POSITIONS_BOUND_LEAST && refused.bytes < POSITIONS_BOUND_LEAST);
+        assert_eq!((merger.bound_for_positions(), said(&metrics)), (Some(POSITIONS_BOUND_LEAST), (1, 0, 0, 1, POSITIONS_BOUND_LEAST)), "{:?}", merger.told);
+        let least = format!("{refused}. The merged files of this table have sources of 1073741824 stored bytes at the most from here on (137438953472 until now), as `--merge-max-file-gib 1` would hold them, and these commits are planned again within that. That is the least a table is held to for this, where {reckoned} were reckoned: a merge refused within it has failed, as any other that fails. A file of half as much or more is left as it is, for good once its commit is gathered.");
+        assert!(matches!(merger.told.as_slice(), [said] if said.contains(&least)), "{:?}", merger.told);
+        // Planned again as it was, and refused again before its work.
+        merger.plan(&mut table).await;
+        merger.drain_all(&mut table).await;
+        assert_eq!((merger.bound_for_positions(), said(&metrics)), (Some(POSITIONS_BOUND_LEAST), (1, 1, 1, 1, POSITIONS_BOUND_LEAST)), "{:?}", merger.told);
+        assert!(matches!(merger.told.as_slice(), [_, failed] if failed.starts_with("a merge of old files failed, for the first time, and is tried again in ") && failed.ends_with(&refused.to_string())), "{:?}", merger.told);
+        let files: Vec<u64> = table.list_files().await.unwrap().iter().flat_map(|files| files.iter().map(|f| f.rows)).collect();
+        assert_eq!((files, metrics.old_merges.load(Relaxed)), (vec![4000; 6], 0));
+        drop(merger);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An index of every row, or none: where one of a merge's sources has
+    /// no index, none is read and none is made, as it was before a merge
+    /// looked at its sources' directories first. So a source whose index
+    /// does not read fails no such merge, ahead of the source without one
+    /// or behind it, at hand or in the store. Where every source has an
+    /// index, one that does not read fails the merge.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_merge_reads_no_index_where_a_source_has_none() {
+        /// The two files in the store under `name`, with these indexes.
+        async fn placed(store: &Store, name: &str, made: &[Source], indexes: [Option<Bytes>; 2]) -> Vec<Source> {
+            let mut sources = Vec::new();
+            for (i, (source, index)) in made.iter().zip(indexes).enumerate() {
+                let (data, at) = (format!("data/{name}{i}.parquet"), format!("index/{name}{i}.puffin"));
+                store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
+                let mut file = source.file.clone();
+                file.path = store.url_for(&data);
+                file.index = None;
+                if let Some(index) = &index {
+                    store.store.put(&store.key(&at), index.clone().into()).await.unwrap();
+                    file.index = Some(IndexFile { path: store.url_for(&at), size: index.len() as u64, tail: 0 });
+                }
+                sources.push(Source { file, data: source.data.clone(), index });
+            }
+            sources
+        }
+        let (store, _) = crate::sink::tests::Sent::over(u64::MAX);
+        let unread = Bytes::from_static(b"this is no index of any rows");
+        let made: Vec<Source> = (0..2).map(|i| source(&batch(i * 10_000, 3000), "time-buckets,group-counts,seg3,positions")).collect();
+        let own = |i: usize| made[i].index.clone();
+        assert!(own(0).is_some() && own(1).is_some());
+        let of = |sources: &[Source], kept: bool| -> Vec<MergeSource> { sources.iter().map(|s| MergeSource { file: s.file.clone(), kept: kept.then(|| (s.data.clone(), s.index.clone())) }).collect() };
+        for (name, indexes) in [("ahead", [Some(unread.clone()), None]), ("behind", [None, Some(unread.clone())])] {
+            let sources = placed(&store, name, &made, indexes).await;
+            // At hand.
+            let built = build(&sources, Shape::Otel).unwrap_or_else(|err| panic!("{name} at hand: {err:#}"));
+            assert_eq!((built.metadata.file_metadata().num_rows(), built.index.is_none()), (6000, true), "{name}");
+            let merged = merge_files(&store, of(&sources, true), Shape::Otel, true, 4).await.unwrap_or_else(|err| panic!("{name} at hand: {err:#}"));
+            assert_eq!((merged.file.rows, merged.file.index.is_none(), merged.from_memory), (6000, true, 2), "{name}");
+            // In the store.
+            let merged = merge_streamed(&store, of(&sources, false), Shape::Otel, true, 4, &Streaming::default()).await.unwrap_or_else(|err| panic!("{name} in the store: {err:#}"));
+            assert_eq!((merged.file.rows, merged.file.index.is_none(), merged.from_memory), (6000, true, 0), "{name}");
+        }
+        // Every source has one, and one of them does not read.
+        for (name, indexes) in [("first", [Some(unread.clone()), own(1)]), ("second", [own(0), Some(unread.clone())])] {
+            let sources = placed(&store, name, &made, indexes).await;
+            assert!(build(&sources, Shape::Otel).is_err(), "{name}");
+            assert!(merge_streamed(&store, of(&sources, false), Shape::Otel, true, 4, &Streaming::default()).await.is_err(), "{name}");
+        }
+        // And with their own, the merged file has one.
+        let sources = placed(&store, "own", &made, [own(0), own(1)]).await;
+        assert!(build(&sources, Shape::Otel).unwrap().index.is_some());
+        let merged = merge_streamed(&store, of(&sources, false), Shape::Otel, true, 4, &Streaming::default()).await.unwrap();
+        assert_eq!((merged.file.rows, merged.file.index.is_some()), (6000, true));
     }
 
     /// `siglake merge` holds nothing from one run to the next: a merge of

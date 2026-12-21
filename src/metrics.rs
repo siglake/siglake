@@ -275,11 +275,12 @@ counters! {
     /// of one word's positions than an index holds of one word, 4 GiB
     /// before compression: before a row of theirs was read, by what their
     /// sources' directories say. It is not a failure. The table's merges
-    /// are held to fewer stored bytes for it,
+    /// are held to fewer stored bytes for it, a gibibyte at the least,
     merges_refused_for_positions,
     /// in so many tables here (gauge), to so many bytes, theirs summed
-    /// (gauge): what --merge-max-file-gib would be set to for one of
-    /// them, found again after a start at one such refusal.
+    /// (gauge): of one table, what --merge-max-file-gib would be set to
+    /// for it, and of several no one table's. It is found again after a
+    /// start at the first merge of files left for it alone.
     merge_tables_bound_for_positions,
     merge_bound_for_positions_bytes,
     /// Times a worker that had nothing to do let go of what it keeps

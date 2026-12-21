@@ -1080,14 +1080,19 @@ mod tests {
     /// positions would come to owes nothing for it: it holds the table's
     /// merges to fewer bytes, makes the merge in parts and stops when idle.
     /// Its report counts the refusal and says what the table was held to.
+    /// No file here is of a gibibyte, and the least a table is held to is
+    /// a byte for the merger this compactor makes: what its report says
+    /// the table was held to is under a gibibyte, so it took that.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_compactor_holds_a_table_to_fewer_bytes_for_one_words_positions() {
         // Six files of four thousand rows whose indexes say nine gigabytes
         // of one word between them.
         const CLAIMED: u32 = 1_500_000_000;
+        let _least = crate::merger::LeastHere::of(1);
         let (dir, store, _, sizes) = crate::merge::tests::table_claiming(6, CLAIMED).await;
         let location = format!("file://{}", dir.display());
         let refused = crate::merge::PastPositions { word: "n".to_string(), positions: 6 * u64::from(CLAIMED) + 6 * u64::from(crate::index::SEG3_LARGE_BYTES), sources: 6, bytes: sizes.iter().sum() };
+        assert!(refused.bound().is_some_and(|bound| bound < crate::merger::POSITIONS_BOUND_LEAST));
         let flags = ["x", "--table", &location, "--name", "c1", "--target-rows", "4000", "--merge-factor", "2", "--min-level-rows", "100", "--old-target-rows", "24000", "--old-after-secs=-1", "--look-secs", "0.02", "--until-idle-secs", "0.3", "--upkeep=false"];
         let report = tokio::time::timeout(Duration::from_secs(300), compact(store.clone(), &Cli::parse_from(flags).args, Arc::new(Metrics::default()))).await.expect("the compactor did not stop").unwrap();
         assert_eq!((report["merges_refused_for_positions"].as_u64(), report["max_file_bytes_for_positions"].as_u64()), (Some(1), refused.bound()), "{report}");
@@ -1097,6 +1102,30 @@ mod tests {
         let args = Cli::parse_from(["x", "--table", &location, "--name", "c2", "--old-target-rows", "24000", "--look-secs", "0.02", "--until-idle-secs", "0.3", "--upkeep=false"]).args;
         let report = tokio::time::timeout(Duration::from_secs(300), compact(store.clone(), &args, Arc::new(Metrics::default()))).await.expect("the compactor did not stop").unwrap();
         assert_eq!((report["merges_refused_for_positions"].as_u64(), report["max_file_bytes_for_positions"].is_null(), report["old_merges"].as_u64()), (Some(0), true, Some(0)), "{report}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The least a table is held to for one word's positions, as a
+    /// compactor is released with it. These files are far under a
+    /// gibibyte: the refusal holds the table to that and no further, and
+    /// the same merge, planned again within it and refused before its work
+    /// each time, has failed as any other that fails. A compactor told to
+    /// stop when idle stops owing it, and its report says the refusal,
+    /// what the table was held to and the merge that is owed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compactor_owes_a_merge_refused_within_the_least_a_table_is_held_to() {
+        const CLAIMED: u32 = 1_500_000_000;
+        let (dir, store, _, _) = crate::merge::tests::table_claiming(6, CLAIMED).await;
+        let location = format!("file://{}", dir.display());
+        let flags = ["x", "--table", &location, "--name", "c1", "--target-rows", "4000", "--merge-factor", "2", "--min-level-rows", "100", "--old-target-rows", "24000", "--old-after-secs=-1", "--look-secs", "0.02", "--until-idle-secs", "0.05", "--upkeep=false"];
+        let report = tokio::time::timeout(Duration::from_secs(300), compact(store.clone(), &Cli::parse_from(flags).args, Arc::new(Metrics::default()))).await.expect("the compactor did not stop").unwrap();
+        assert_eq!((report["merges_refused_for_positions"].as_u64(), report["max_file_bytes_for_positions"].as_u64()), (Some(1), Some(crate::merger::POSITIONS_BOUND_LEAST)), "{report}");
+        let owed = report["merges_owed"].as_array().unwrap();
+        assert_eq!((owed.len(), report["ended_owing"].as_bool(), report["old_merges"].as_u64(), report["merges"].as_u64()), (1, Some(true), Some(0), Some(0)), "{report}");
+        assert!(report["merge_failures"].as_u64().unwrap() >= u64::from(crate::merger::ALIKE_PLAIN), "{report}");
+        assert!(owed[0]["alike"].as_u64().unwrap() >= u64::from(crate::merger::ALIKE_PLAIN) && owed[0]["failures"].as_u64() == report["merge_failures"].as_u64(), "{report}");
+        assert_eq!((owed[0]["what"].as_str(), owed[0]["commits"].as_u64()), (Some("a merge of old files"), Some(6)), "{report}");
+        assert!(owed[0]["way"].as_str().is_some_and(|way| way.starts_with("the positions of one term take more than four gigabytes: \"n\" would have ")), "{report}");
         std::fs::remove_dir_all(&dir).ok();
     }
 

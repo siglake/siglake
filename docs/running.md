@@ -1091,33 +1091,78 @@ together is known before a row is read or anything is sent. The refusal is no
 failure, and nothing waits for it. The server, or the compactor, holds that
 table's merges to fewer stored bytes from then on, as `--merge-max-file-gib`
 holds them: to the refused merge's bytes, by the part of the word's positions
-that an index holds, less an eighth. The plan that follows puts the same
-files together in parts, and a file of half the bound or more is left as it
-is, as under any bound: such a table is merged into files of a few GB where
-its settings say 128 GiB or 40 million rows. The program says so in its log
-each time it lowers the bound, with the word and the bound.
+that an index holds, less an eighth, and to 1 GiB at the least. The plan that
+follows puts the same files together in parts, and a file of half the bound
+or more is left as it is, as under any bound: such a table is merged into
+files of a few GB where its settings say 128 GiB or 40 million rows. The
+program says so in its log each time it lowers the bound, with the word and
+the bound. Merges begun together may be refused one after another. One whose
+refusal comes when the bound is already under its files' bytes is no failure
+either: it is counted with the refusals, its line says that it was planned
+before the table was held so, and its files are planned again within the
+bound as the others' are.
 `siglake_merges_refused_for_positions` counts the refusals,
 `siglake_merge_tables_bound_for_positions` is how many of the tables here are
 held so, and `siglake_merge_bound_for_positions_bytes` to how many bytes,
-theirs added up; a compactor's report says a table's as
-`max_file_bytes_for_positions`.
+theirs added up: on a server of several such tables that is no one table's
+bound. A table's own is in the log's line for it, and in a compactor's report
+as `max_file_bytes_for_positions`.
 
-The bound is not kept. A server or a compactor started again plans by its
-settings; the first merge that takes files left as they are for this bound
-alone is refused as before, which reads the files' footers and their indexes'
-directories and no row, and the bound is found again. To set it by hand, give
+No refusal lowers the bound under 1 GiB. A bound leaves a file of half of
+itself or more as it is, and what it leaves is left for good, as said below;
+at 1 GiB that is a file of 512 MiB stored or more, which is no small file.
+Rows that reckon less carry four times as much of one word for a stored byte
+as the conversations above: fewer than 0.29 stored bytes for a byte of the
+word's positions, where those have 1.12 and reckon 4.2 GB. A merge of files
+within 1 GiB that would still hold more than 4 GiB of one word has failed, as
+any other merge that fails. It is refused before its work each time it is
+tried, so what it costs is its files' footers and their indexes' directories
+and no row. Its line in the log says that it failed, with the word, and when
+it is tried next; `siglake_merge_failures` and
+`siglake_merges_waiting_after_failure` count it; and a compactor told to stop
+when it is idle stops with that merge owed once it has failed five times
+running. The line that lowered the bound to 1 GiB says what was reckoned. To
+have such a table merged all the same, give `--merge-max-file-gib` that
+figure or less by hand, knowing what it leaves: a bound given by hand under
+1 GiB stands as it is given, no refusal raises or lowers it, and a merge
+refused within it has failed in the same way.
+
+The bound itself is not kept: a server or a compactor started again plans by
+its settings. What the bound left is kept. A commit that a bound leaves as it
+is, one with a file of half the bound or more or one whose files pass the
+bound together, is settled, and settled commits are listed in gathered
+manifests once there are a hundred of them; no merge takes a file of a
+gathered manifest again. So what was left under the bound and has been
+gathered stays as it is whatever comes after: a start, a larger bound given
+by hand, a later release. For a table of long texts those are files of 2 GB
+and more, which is what its merges were to make. What was left for the bound
+alone and is not gathered yet is planned by the settings after a start, and
+the first merge that takes such files is refused as before, which reads their
+footers and their indexes' directories and no row: the bound is found again
+there. That merge need not come at the start. Of a table at rest, files that
+merges made are left until the files beside them hold as many rows, so a
+server or a compactor started on one plans nothing of them and meets no
+refusal until rows come. To set the bound by hand, give
 `--merge-max-file-gib` what the log said, or less: nothing else tells what a
 table needs, since it goes with how much of one word a stored byte of its
 rows carries. `siglake merge` holds nothing between its runs, and one that is
-refused ends with the `--max-file-gib` to give it.
+refused ends with the `--max-file-gib` to give it. That figure is reckoned
+from the refused merge, less an eighth: where other files carry more of the
+word for a stored byte, the next run is refused in its turn and ends with a
+lower one.
 
 It has a price. The bound is the table's, not the word's or the day's: after
 a burst of long texts that table's later merges, of whatever rows, are held
-to the same fewer bytes until the program is started again. And it holds the
-positions only as far as stored bytes and positions go together: a merge of
-rows that carry more of the word for each stored byte than the refused
-merge's did is refused in its turn, and lowers the bound again. A refused
-merge is not planned again as it was.
+to the same fewer bytes for as long as the program runs, and what they leave
+as it is under the bound is left for good once it is gathered. The planner
+holds a whole commit's files to the bound together, and the files one merge
+puts in the table share a manifest and are one commit: a commit whose files
+pass the bound together is in no merge, however small each of them is. And
+the bound holds the positions only as far as stored bytes and positions go
+together: a merge of rows that carry more of the word for each stored byte
+than the refused merge's did is refused in its turn, and lowers the bound
+again, to 1 GiB at the least. A refused merge is not planned again as it was,
+but for one refused at 1 GiB, which is and fails.
 
 For `siglake compact`: `--namespace` or `--all-namespaces` (or `--table`),
 `--take old` beside servers started with `--compactor` (the default) or `all`
@@ -1687,7 +1732,10 @@ does not take a reader out for one asker's question.
   before its work for what one word's positions would come to in its file,
   after which its table's merges are held to fewer bytes
   (`siglake_merge_tables_bound_for_positions` tables, to
-  `siglake_merge_bound_for_positions_bytes`; see "Settings that matter").
+  `siglake_merge_bound_for_positions_bytes`, which is the tables' bounds
+  added up and no one table's where there are several; see "Settings that
+  matter"). A merge refused so within 1 GiB, the least a table is held to,
+  is a failure and is counted with the failures.
   `siglake_merges_in_flight` and `siglake_old_merges_in_flight` are the
   merges under way, and `siglake_merges_waiting_after_failure` those that
   failed and wait to be made again: above nothing for long, a merge is
