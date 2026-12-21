@@ -153,9 +153,10 @@
   where it cost 2.7, in the build that was measured.
 
 - **A filter that asks for a word whose rows are kept as a list and lie
-  close together chooses them in less than half the time it took, and a
-  count behind such a filter took 28 ms and takes 20; rows that lie far
-  apart are chosen in the time they were.** A word's rows in a row group
+  next to one another chooses them in about a third of the time it took,
+  and a count behind such a filter took 28 ms and takes 20. The further
+  apart the rows lie the less is gained, and rows sixteen or more apart
+  cost the instructions they did.** A word's rows in a row group
   are put into a set of the file's rows, a bit a row and 64 rows to a word
   of the set. Each row's bit was put into its word as the row was reached,
   and where the next row is of the same word its write waits for the one
@@ -167,9 +168,9 @@
   another, and every row the walk takes by itself, as all were; the set is
   the same after, and a list that is wrong is refused with the same words,
   the rows before the wrong one in the set as they were. The walk also goes
-  on from the eighth row as it was told for the eight together, where it
-  was added up a second time as the eight were given: a count by a column
-  gains by that too.
+  on from the eighth row by the sum it holds for the eight together, and
+  no longer waits for the eight to be added up one after another as they
+  are given: a count by a column gains by that too.
 
   On a machine of sixteen processors, each asked again of a reader that
   keeps what it has read and each with the same rows: of a billion rows of
@@ -184,14 +185,14 @@
   rows of more than seventeen thousand services the count by service of the
   rows that hold a word took 158 to 161 ms and takes 154 to 156. Added from
   lists made for it, rows next to one another cost 4.3 cycles a row and
-  cost 1.5, rows eight apart 2.4 and 1.5, and rows two and four apart by
-  chance 3.8 and 3.0, and 2.1 and 2.3. Rows sixteen or more apart, of which
-  no eight are of one word, cost the 14.4 instructions a row they cost, and
-  rows the walk takes one at a time the 26 to 30: no list cost more
-  instructions than it did. Rows a hundred and two hundred apart by chance
-  cost 3 to 6 per cent more cycles in the build that was measured (8.2 for
-  7.9, and 6.2 for 5.9) at the same instructions, and rows a thousand apart
-  a tenth fewer.
+  cost 1.5, rows eight apart 2.4 and 1.5, rows two apart by chance 3.8 and
+  2.1, and rows four apart by chance 3.0 and 2.3. Rows sixteen to a hundred
+  apart, of which no eight are of one word, cost the 14.4 instructions a
+  row they cost, and rows the walk takes one at a time the 26 to 30: none
+  of these lists cost more instructions than it did. Rows a hundred and
+  two hundred apart by chance cost 3 to 6 per cent more cycles in the build
+  that was measured (8.2 for 7.9, and 6.2 for 5.9) at the same
+  instructions, and rows a thousand apart a tenth fewer.
 
 - **The latest few rows the indexes chose are looked for by 32 streams, and
   not by 128.** Under a sort that keeps a few rows by the table's time
