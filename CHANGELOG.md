@@ -14,9 +14,14 @@
   before any of it is waited for, and for the term's rows. So the index's
   part of a merge took time by its terms times its sources, and a table of
   many small files paid it most. The sources' row groups are now kept in a
-  heap by the term each is at, told apart by a term's first sixteen bytes
-  and its length where those say it, and for a term only the row groups
-  that hold it are looked at.
+  heap by the term each is at. The row groups that hold the next term hang
+  together from its top, and are found there with a look at no others but
+  those next below them, but for the stretches said below. Two terms are
+  told apart in the heap by their first sixteen bytes and their length
+  where those say it, as two words are. The attributes of one map begin
+  with sixteen bytes or more of its name, so two of them are read to be
+  told apart, as the walk read them; and so are two values of one column
+  wherever sixteen bytes do not reach to where they differ.
 
   The index's part of a merge alone, which is one thread's work, by the
   clock, before and now. Of made-up rows of 64 words each that no other
@@ -56,9 +61,13 @@
   every term, as it did: so few are walked in less time than a heap of them
   is kept, by 1.9 to 2.5 % for two files. A merge of a few old files into
   one of forty million rows is such a merge, and takes what it took, to
-  within 1 %. And where three in four of the row groups hold one term after
-  another, a heap's merge looks at every row group as well, until a term
-  comes that fewer hold.
+  within 1 %. And where three in four of the row groups that are not past
+  their last term hold one term after another, a heap's merge looks at
+  every row group for the next as well, those past their last term with
+  the others, and reads each term whole, until a term comes that fewer
+  hold. What is left of a merge once one row group alone has terms is
+  found so too: every row group is looked at for each of those terms,
+  once where the walk looked three times.
 
   Files of metric data points are the nearest to that of the tables
   measured: they hold the same series' attribute values, few terms with
