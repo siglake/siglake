@@ -17,13 +17,13 @@ use serde_json::{json, Value};
 use siglake::tokens::Tokens;
 use siglake_client::http::{Client, Fault, Handed, Takes};
 
-use super::parts::{peer, told, SECRET};
+use super::parts::{peer, places_free, told, SECRET};
 use super::tests::{lines, metric, sent, served, settled};
 use super::{handle, Endpoint, Limits};
 use crate::asking::{Asking, Asks};
 use crate::shared::tests::{gave, held_to, of_streams, opened, order_of, planned_of, reader, sorted, time, uncut, Order, GATHERED};
 use crate::shared::Peers;
-use crate::Engine;
+use crate::{Engine, Within};
 
 /// How long a reader of these tests leaves out a peer that gave no part,
 /// unless the test says: longer than a test takes.
@@ -311,6 +311,16 @@ async fn a_question_that_gains_nothing_by_parts_is_asked_of_nobody() {
         assert_eq!((sorted(rows), &stats["parts"]), (whole_of(STATES).await, &parts(of, "states", 0)), "{of} readers");
         let (rows, stats) = answered(&at_the_table, &late).await;
         assert_eq!((sorted(rows), stats.get("parts")), (whole_of(&late).await, None), "{of} readers");
+        // The same of one that says so of the table's time as it is told, and not of its nanoseconds.
+        let late_told = format!("select service_name, count(distinct trace_id) as traces from logs where timestamp >= {} group by service_name", crate::shared::tests::at(2_000));
+        let (rows, stats) = answered(&at_the_table, &late_told).await;
+        assert_eq!((sorted(rows), stats.get("parts")), (whole_of(&late_told).await, None), "{of} readers");
+        assert_eq!(whole_of(&late_told).await, whole_of(&late).await);
+        // And of one whose nanosecond is in the midst of a microsecond, which no comparison of the table's
+        // time says exactly: the microseconds its rows are in leave out the same files.
+        let late_within = format!("select service_name, count(distinct trace_id) as traces from logs where timestamp_ns > {} group by service_name", time(2_000) - 500);
+        let (rows, stats) = answered(&at_the_table, &late_within).await;
+        assert_eq!((sorted(rows), stats.get("parts")), (whole_of(&late).await, None), "{of} readers");
         let above_it = readers.asking(readers.clients(), table + 1, LONG).await;
         let asked_until_here = readers.taken().await;
         let (rows, stats) = answered(&above_it, STATES).await;
@@ -373,6 +383,11 @@ async fn a_part_that_does_not_come_as_asked_is_run_by_the_reader_that_asked() {
             settled(&asker).await;
             assert_eq!(metric(&asker, "siglake_query_questions_failed"), 0, "{of} readers, the last {what}");
         }
+        // A part cut elsewhere that gives the very columns of the reader's own cut is told by the words of
+        // its cut alone: a sort that keeps a row more. Nothing of it is taken, and its part is run here.
+        let asker = readers.asker_with(reached_as(last, |asked| asked["query"] = json!(GATHERED[2].2)), LONG).await;
+        let (rows, stats) = answered(&asker, SORTED).await;
+        assert_eq!((rows, &stats["parts"]), (whole_sorted.clone(), &parts(of, "sorted", 1)), "{of} readers, the last keeping a row more of its sort");
         // Left out for no time at all, it is asked again each time, and each time its part is run here.
         let asker = readers.asker_with(reached_as(last, mistaken()[0].1), Duration::ZERO).await;
         for _ in 0..3 {
@@ -386,6 +401,83 @@ async fn a_part_that_does_not_come_as_asked_is_run_by_the_reader_that_asked() {
         }
         readers.gone();
     }
+}
+
+/// A question asked in parts is of the lane of the whole question, as a
+/// part sent to its reader would be: classed by what the plan of the
+/// reader's own part forecasts of the whole, with a place among the long
+/// questions where it is one, and planned again for their partitions.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_asked_in_parts_is_of_the_lane_of_the_whole_question() {
+    use datafusion::physical_plan::ExecutionPlanProperties;
+    let readers = Readers::of("lane", 2).await;
+    // A reader that holds no question apart, of which what is said of answering says what the plan of its own
+    // part, one of two, hands its grouping.
+    let plain = readers.asker().await;
+    let (rows, stats) = answered(&plain, STATES).await;
+    let whole = sorted(rows);
+    assert!(stats["parts"] == parts(2, "states", 0) && stats["planned"]["grouped"] == true && stats.get("long_by").is_none(), "{stats}");
+    let own = stats["planned"]["rows"].as_u64().unwrap();
+    assert!(own > 0, "{stats}");
+    // One row of the whole table that the table's list does not answer has its whole plan made first, to see
+    // whether it does. What is said of its plan is of the reader's own part all the same, counted alone.
+    let (_, stats) = answered(&plain, "select min(body) as first, max(body) as last from logs").await;
+    assert_eq!((&stats["parts"], stats["planned"]["rows"].as_u64()), (&parts(2, "states", 0), Some(own)), "{stats}");
+    // A reader that holds a question apart as a long one when a grouping is handed more than so many rows,
+    // answers one such at a time, and plans them for one partition.
+    let held_apart = |long_rows: u64| {
+        let lanes = crate::lanes::Settings { long_rows, at_once: 1, wait: Duration::from_millis(50), partitions: 1, ..crate::lanes::Settings::default() };
+        let (dir, clients) = (readers.dir.clone(), readers.clients());
+        async move {
+            let engine = opened(&dir, crate::Options { lanes, ..of_streams(4) }).await;
+            engine.asks_parts(Arc::new(Asks::of(clients, &Peers::of(SECRET.as_bytes()).unwrap(), 0, LONG)));
+            peer(engine)
+        }
+    };
+    // What a reader knows of the whole question is what its own part forecasts: its rows, times the parts. A
+    // reader whose count is that many holds the question no longer apart than one row more would be, and a
+    // reader whose count is a row less holds it apart. The answer is the same from both; and what is said of
+    // the long one's plan is the plan made for it last, counted once.
+    let (short, long) = (held_apart(2 * own).await, held_apart(2 * own - 1).await);
+    for (asker, long_by) in [(&short, None), (&long, Some("rows"))] {
+        let (rows, stats) = answered(asker, STATES).await;
+        assert_eq!((sorted(rows), &stats["parts"], stats["long_by"].as_str(), stats["planned"]["rows"].as_u64()), (whole.clone(), &parts(2, "states", 0), long_by, Some(own)), "{stats}");
+    }
+
+    // The plan of a long question's answer is made again for a long question's partitions, as the plan of a
+    // question that is one reader's is: one, where the reader's questions have four.
+    let streams = |asker: &Arc<Endpoint>| {
+        let engine = asker.engine.clone();
+        async move {
+            let (question, mine) = (engine.lanes.question(), engine.mine());
+            let frame = crate::shared::tests::asked(&engine, STATES).await;
+            let asking = Asking { sql: STATES, bears: None, until: None };
+            // What the plan's scans are left with is counted to the question, as it is where a reader plans one.
+            let planned = engine.planned_for(frame, &question, &mine, Some(&asking));
+            let (plan, _, divided) = crate::parquet_io::PLANNED_FOR.scope(question.share().clone(), planned).await.unwrap_or_else(|why| panic!("{why}"));
+            assert!(divided.is_some(), "the question was to be asked in parts");
+            (plan.output_partitioning().partition_count(), question.is_long())
+        }
+    };
+    places_free(&long).await;
+    let ((wide, plain_long), narrow) = (streams(&plain).await, streams(&long).await);
+    assert!(wide > 1 && !plain_long && narrow == (1, true), "{wide} streams and long {plain_long} on a reader that holds no question apart, {narrow:?} on one that does");
+
+    // And where every place among the long ones is taken, the question waits for one as long as a question
+    // may and is told to come back. What it asked of its peer by then is let go of.
+    places_free(&long).await;
+    let held = long.engine.rows_within(STATES, Within::default()).await.unwrap_or_else(|why| panic!("{why}"));
+    assert_eq!(long.engine.lanes().places_taken(), 1);
+    let (status, reply) = sent(&long, Request::post("/api/v1/sql"), &json!({"query": STATES}).to_string()).await;
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!((status, reply["kind"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("long")), "{reply}");
+    drop(held);
+    places_free(&long).await;
+    let (rows, stats) = answered(&long, STATES).await;
+    assert_eq!((sorted(rows), &stats["parts"], stats["long_by"].as_str()), (whole, &parts(2, "states", 0), Some("rows")), "{stats}");
+    // Whatever was let go of on the way, the peer failed at nothing.
+    readers.none_failed().await;
+    readers.gone();
 }
 
 /// The plans of `engine` hand rows on in batches of `rows`, where a reader

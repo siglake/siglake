@@ -138,7 +138,7 @@ async fn part(endpoint: &Arc<Endpoint>, sql: &str, share: &Value) -> Came {
 /// moment after its last bytes were taken ([`settled`]). A test that asks
 /// a long one next, of a reader that waits for a place no longer than a
 /// moment, waits here first.
-async fn places_free(endpoint: &Endpoint) {
+pub(super) async fn places_free(endpoint: &Endpoint) {
     let began = Instant::now();
     while endpoint.engine.lanes().places_taken() > 0 && began.elapsed() < Duration::from_secs(10) {
         tokio::time::sleep(Duration::from_millis(2)).await;
@@ -597,34 +597,47 @@ async fn a_part_let_go_of_by_the_reader_that_asked_for_it_is_no_question_that_fa
 fn a_part_out_of_time_is_a_question_that_failed_however_late_its_reading_ends() {
     use std::io::{Read, Write};
     let test = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-    let dir = std::env::temp_dir().join(format!("siglake-parts-late-{}", std::process::id()));
-    let peer = peer(test.block_on(reader(&dir)));
-    let (at, questions) = served(peer.clone(), 2);
-    // Its columns come, and its rows do not.
-    *peer.reading_waits.lock().unwrap() = Some(("letters", 0));
-    let asks = json!({"query": GATHERED[1].1, "share": said(0, 2, when(), &BTreeMap::new()), "timeout_ms": 500}).to_string();
-    let mut asker = std::net::TcpStream::connect(at).unwrap();
-    asker.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    write!(asker, "POST /api/v1/sql HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\ncontent-type: application/json\r\n{PEER}: {SECRET}\r\ncontent-length: {}\r\n\r\n{asks}", asks.len()).unwrap();
-    let (mut reply, mut some) = (Vec::new(), [0u8; 4096]);
-    while !reply.windows(4).any(|end| end == b"\r\n\r\n") {
-        let read = asker.read(&mut some).unwrap();
-        assert!(read > 0, "the reply ended before it began: {}", String::from_utf8_lossy(&reply));
-        reply.extend_from_slice(&some[..read]);
+    // The threads are to be taken while the part still has time. On a machine too busy for that its time is
+    // over first, and the reading is ended on a thread that was still free: such a trial says that the part
+    // failed, and nothing of a reading that cannot end. It is made again, of a reader of its own.
+    for trial in 0.. {
+        let dir = std::env::temp_dir().join(format!("siglake-parts-late-{}-{trial}", std::process::id()));
+        let peer = peer(test.block_on(reader(&dir)));
+        let (at, questions) = served(peer.clone(), 2);
+        // Its columns come, and its rows do not.
+        *peer.reading_waits.lock().unwrap() = Some(("letters", 0));
+        let asks = json!({"query": GATHERED[1].1, "share": said(0, 2, when(), &BTreeMap::new()), "timeout_ms": 500}).to_string();
+        let mut asker = std::net::TcpStream::connect(at).unwrap();
+        asker.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(asker, "POST /api/v1/sql HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\ncontent-type: application/json\r\n{PEER}: {SECRET}\r\ncontent-length: {}\r\n\r\n{asks}", asks.len()).unwrap();
+        let (mut reply, mut some) = (Vec::new(), [0u8; 4096]);
+        while !reply.windows(4).any(|end| end == b"\r\n\r\n") {
+            let read = asker.read(&mut some).unwrap();
+            assert!(read > 0, "the reply ended before it began: {}", String::from_utf8_lossy(&reply));
+            reply.extend_from_slice(&some[..read]);
+        }
+        assert!(reply.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&reply));
+        // The reply has begun. From here no thread is free to end the reading: the time is said to be over,
+        // and counted so, before the reading is ended for it, and it was not yet said when both were taken.
+        let taken = every_thread_taken(&questions, 2);
+        let in_time = metric(&peer, "siglake_query_questions_out_of_time") == 0;
+        asker.read_to_end(&mut reply).unwrap();
+        let said = String::from_utf8_lossy(&reply);
+        assert!(said.contains(r#""kind":"time""#), "{said}");
+        drop(asker);
+        if in_time {
+            assert_eq!((metric(&peer, "siglake_query_questions"), metric(&peer, "siglake_query_questions_out_of_time")), (0, 1));
+        }
+        drop(taken);
+        assert_eq!(test.block_on(ended_and_failed(&peer, 1)), (1, 1));
+        *peer.reading_waits.lock().unwrap() = None;
+        questions.shutdown_timeout(Duration::from_secs(2));
+        std::fs::remove_dir_all(&dir).unwrap();
+        if in_time {
+            break;
+        }
+        assert!(trial < 9, "the threads were not taken within a part's time, ten times over");
     }
-    assert!(reply.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&reply));
-    // The reply has begun. From here no thread is free to end the reading.
-    let taken = every_thread_taken(&questions, 2);
-    asker.read_to_end(&mut reply).unwrap();
-    let said = String::from_utf8_lossy(&reply);
-    assert!(said.contains(r#""kind":"time""#), "{said}");
-    drop(asker);
-    assert_eq!((metric(&peer, "siglake_query_questions"), metric(&peer, "siglake_query_questions_out_of_time")), (0, 1));
-    drop(taken);
-    assert_eq!(test.block_on(ended_and_failed(&peer, 1)), (1, 1));
-    *peer.reading_waits.lock().unwrap() = None;
-    questions.shutdown_timeout(Duration::from_secs(2));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

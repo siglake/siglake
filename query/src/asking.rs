@@ -739,6 +739,25 @@ mod tests {
         assert!(read.schema().is_some() && read.next().is_none());
     }
 
+    /// What a part is asked with, the deployment's secret and whatever
+    /// its question came with, is not written out where the things that
+    /// hold them are.
+    #[test]
+    fn what_a_part_is_asked_with_is_not_shown_where_it_is_written_of() {
+        let secret = "what the readers of the tests were all started with";
+        let peers = Peers::of(secret.as_bytes()).unwrap();
+        let borne = peers.borne();
+        assert!(borne.is_sensitive() && borne.as_bytes() == secret.as_bytes());
+        let asks = Asks::of(Vec::new(), &peers, 0, LEFT_OUT);
+        let token = "a-token-nobody-is-to-read";
+        let came = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+        let bears = crate::Bears::of(&came);
+        assert!(bears.header().is_sensitive() && bears.header().as_bytes() == came.as_bytes());
+        let within = crate::Within { bears: Some(bears.clone()), ..crate::Within::default() };
+        let written = format!("{borne:?} {asks:?} {bears:?} {within:?}");
+        assert!(!written.contains(secret) && !written.contains(token), "{written}");
+    }
+
     #[test]
     fn a_reply_that_is_not_a_whole_part_is_told_from_one_that_is() {
         let (frames, _) = reply();
@@ -757,6 +776,10 @@ mod tests {
         let fewer = [&frames[..2], &frames[3..]].concat();
         let miscounted = read_of(&upto(&fewer)).unwrap().end().unwrap_err();
         assert!(miscounted.contains("6 rows, and 3 came"), "{miscounted}");
+        // And an end that counts none.
+        let uncounted = [upto(&frames[..3]), Form::Part.last(r#"{"truncated":false,"stats":{}}"#).to_vec()].concat();
+        let uncounted = read_of(&uncounted).unwrap().end().unwrap_err();
+        assert!(uncounted.contains("does not say how many rows the part has"), "{uncounted}");
         // What went wrong, said by the reader that answered: no failure of the reply's.
         let wrong = [&frames[..2], &[Form::Part.last(r#"{"error":"the part ran out of room","kind":"memory"}"#)][..]].concat();
         assert_eq!(read_of(&upto(&wrong)).unwrap().end(), Ok(Whole::No { kind: "memory".into(), error: "the part ran out of room".into() }));
