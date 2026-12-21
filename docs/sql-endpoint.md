@@ -112,6 +112,13 @@ questions and is never one itself.
   the first the question gave; without an `ORDER BY` that is any of them.
 - `stats`: what answering took. `elapsed_ms` is always there; the other
   keys say what was read of the store and may change between versions.
+  `elapsed_ms` is counted from the moment the reader takes the question
+  up, before it does anything for it. `begin_ms` is the part of it that
+  passed before the question's own work began (what a reader told to
+  keep nothing between questions lets go of there), `load_ms` the
+  reading of the tables' versions after that, which the first question
+  of a table does, and `plan_ms` the time from the beginning until the
+  plan was made.
   What they say of tables is of the tables the question's plan read, and
   of no other. Of a table, `files_to_read`, `row_groups_to_read`,
   `rows_to_read`, `bytes_to_read` and `bytes_to_read_at_most` are what

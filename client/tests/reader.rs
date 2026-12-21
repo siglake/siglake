@@ -126,7 +126,7 @@ fn a_reply_that_ends_short_is_a_failure_and_leaves_no_file() {
 #[test]
 fn lines_of_json_say_their_own_end() {
     run(async {
-        let lines = ["{\"columns\":[\"a\",\"b\"]}\n{\"rows\":[{\"a\":1766286889111324000,\"b\":\"x\"},{\"a\":2}]}\n", "{\"rows\":[{\"b\":\"y\"}]}\n{\"row_count\":3,\"truncated\":true,\"stats\":{\"elapsed_ms\":2.5,\"gets\":3}}\n"];
+        let lines = ["{\"columns\":[\"a\",\"b\"]}\n{\"rows\":[{\"a\":1766286889111324000,\"b\":\"x\"},{\"a\":2}]}\n", "{\"rows\":[{\"b\":\"y\"}]}\n{\"row_count\":3,\"truncated\":true,\"stats\":{\"elapsed_ms\":2.5,\"begin_ms\":0.01,\"gets\":3}}\n"];
         let fake = Fake::start(vec![reply(chunked("200 OK", "application/x-ndjson", &lines, &[]))]).await;
         let client = fake.client(None);
         let mut rows = Rows::open(&client, &asked(Some(3)), 0).await.unwrap();
@@ -138,7 +138,7 @@ fn lines_of_json_say_their_own_end() {
         assert_eq!(rows.next().await.unwrap().unwrap().len(), 1);
         assert!(rows.next().await.unwrap().is_none());
         let end = rows.end().unwrap();
-        assert_eq!((end.row_count, end.truncated, end.stats.as_deref()), (3, true, Some("{\"elapsed_ms\":2.5,\"gets\":3}")));
+        assert_eq!((end.row_count, end.truncated, end.stats.as_deref()), (3, true, Some("{\"elapsed_ms\":2.5,\"begin_ms\":0.01,\"gets\":3}")));
         assert!(fake.requests()[0].to_lowercase().contains("\r\naccept: application/x-ndjson\r\n"));
         assert!(!fake.requests()[0].to_lowercase().contains("\r\nte:"), "this form needs nothing said after it");
 

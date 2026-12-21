@@ -560,6 +560,34 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A question's time is counted from before the reader does anything
+    /// for it, and what passed before the question's own work began is
+    /// said by itself: an asker waits for that as for the rest, and a time
+    /// counted from after it said a millisecond of a question its asker
+    /// had waited a third of a second for.
+    #[tokio::test]
+    async fn a_questions_time_is_counted_from_before_it_begins_and_says_what_beginning_took() {
+        let dir = scratch("begins");
+        let told = made(None, &dir, "plain.mine", siglake::batch::Shape::Otel).await;
+        let engine = Engine::with_catalog(&[("mine".to_string(), told)], &Options::default(), None).unwrap();
+        let sql = "select count(*) from mine";
+        // The table's version is read by the first question, and by no other.
+        let first = engine.run(sql).await.unwrap().stats;
+        assert!(first["begin_ms"].as_f64().is_some_and(|begin| begin < 200.0), "{first}");
+        *engine.slow_to_begin.lock().unwrap() = Some(std::time::Duration::from_millis(200));
+        // By both roads: an answer given whole, and one given a batch at a time.
+        let whole = engine.run(sql).await.unwrap().stats;
+        let mut rows = engine.rows_within(sql, Within::default()).await.unwrap_or_else(|why| panic!("{why}"));
+        while rows.next().await.is_some() {}
+        for stats in [whole, rows.stats(&engine)] {
+            let ms = |key: &str| stats[key].as_f64().unwrap_or_else(|| panic!("no {key} in {stats}"));
+            assert!(ms("begin_ms") >= 200.0, "{stats}");
+            // The question's time and the time to its plan hold it; the reading of the tables' versions does not.
+            assert!(ms("elapsed_ms") >= ms("plan_ms") && ms("plan_ms") + 1e-6 >= ms("begin_ms") + ms("load_ms"), "{stats}");
+            assert!(ms("load_ms") < 200.0, "{stats}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_answers_stats_are_of_the_tables_its_plan_scanned_and_the_readers_own_sums_for_every_workspace() {
         use std::sync::atomic::Ordering::Relaxed;

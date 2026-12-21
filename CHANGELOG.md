@@ -566,6 +566,15 @@
   the merges the bound shaped. `--merge-max-file-gib 0` is no bound, as
   it was. Late rows written again into their days are files of one row
   group, which it does not bound.
+- **A question's time is counted from before the reader does anything for
+  it, and `begin_ms` says what passed before its own work began.**
+  `elapsed_ms` and `plan_ms` of an answer's `stats` were counted from
+  after the reader had let go of what the question before it had left
+  held, so a count whose asker waited 340 ms said 1.4 ms of itself. Both
+  now hold that wait, `begin_ms` says it by itself, and `load_ms` is
+  what it was, the reading of the tables' versions. Our own clients
+  read `elapsed_ms`, `gets` and `bytes` of the stats by name and hand
+  the rest on as it came.
 
 ### Fixed
 

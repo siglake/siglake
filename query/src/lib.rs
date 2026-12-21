@@ -682,7 +682,12 @@ impl Unanswered {
 struct Begun {
     /// The reader's sums before it.
     before: Value,
+    /// When it began: before anything was done for it, [`Engine::begin`]
+    /// included.
     started: Instant,
+    /// How long beginning took, which is before anything of the question
+    /// is read: what the reader lets go of there and what it counts.
+    beginning: Duration,
     /// Until the tables' versions were read, the question was held as
     /// DataFusion first holds it, and its plan was made.
     loaded: Duration,
@@ -934,6 +939,10 @@ pub struct Engine {
     /// taken to name no workspace.
     #[cfg(test)]
     pub(crate) words_unread: std::sync::atomic::AtomicBool,
+    /// For a test of what a question's time is counted from: beginning a
+    /// question takes this long more.
+    #[cfg(test)]
+    pub(crate) slow_to_begin: std::sync::Mutex<Option<Duration>>,
     /// For a test of the words' check by itself: a plan is taken to read
     /// of no workspace its asker may not ask of.
     #[cfg(test)]
@@ -1173,7 +1182,7 @@ impl Engine {
         if options.newest_first {
             ctx.add_optimizer_rule(Arc::new(NewestFirst::over(registry.clone())));
         }
-        Ok(Engine { lanes, scan_room, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, keep_data: options.keep_data, metadata_cache_bytes: options.metadata_cache_bytes, tables_read: Default::default(), io, held, gone: Arc::new(held::Gone::past(options.memory_full_bytes)), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default() })
+        Ok(Engine { lanes, scan_room, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, keep_data: options.keep_data, metadata_cache_bytes: options.metadata_cache_bytes, tables_read: Default::default(), io, held, gone: Arc::new(held::Gone::past(options.memory_full_bytes)), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] slow_to_begin: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default() })
     }
 
     /// Let go of what is held of index files and footers until it is within
@@ -1992,7 +2001,16 @@ impl Engine {
     /// What a question's figures are counted from. Nothing of the files'
     /// contents is carried from the question before, and of their metadata
     /// no more than is allowed.
+    ///
+    /// The question's clock starts before any of that: what beginning costs
+    /// is waited for by the asker like the rest, so it is in the question's
+    /// time and said by itself (`begin_ms`).
     fn begin(&self, within: &Within) -> Begun {
+        let started = Instant::now();
+        #[cfg(test)]
+        if let Some(slow) = *self.slow_to_begin.lock().expect("a test's wait") {
+            std::thread::sleep(slow);
+        }
         for (_, table) in &self.tables() {
             table.indexes.work.take_longest();
             if !self.keep_data {
@@ -2006,7 +2024,8 @@ impl Engine {
         self.trim_metadata();
         self.reads.take_longest_gap();
         let whole = within.of_every_workspace();
-        Begun { before: self.totals(), started: Instant::now(), loaded: Duration::ZERO, framed: Duration::ZERO, planned: Duration::ZERO, again: 0, scanned: Vec::new(), whole, share: Arc::default(), to_read: Vec::new(), question: None }
+        let before = self.totals();
+        Begun { before, started, beginning: started.elapsed(), loaded: Duration::ZERO, framed: Duration::ZERO, planned: Duration::ZERO, again: 0, scanned: Vec::new(), whole, share: Arc::default(), to_read: Vec::new(), question: None }
     }
 
     /// The reader's tables that `plan` scans, wherever in it and in a
@@ -2176,8 +2195,8 @@ impl Engine {
 
     /// What answering a question took, from what was counted when it began.
     fn stats(&self, begun: &Begun) -> Value {
-        let Begun { before, started, loaded, framed, planned, again, scanned, whole, to_read, question, .. } = begun;
-        let (loaded, framed, planned, again) = (*loaded, *framed, *planned, *again);
+        let Begun { before, started, beginning, loaded, framed, planned, again, scanned, whole, to_read, question, .. } = begun;
+        let (beginning, loaded, framed, planned, again) = (*beginning, *loaded, *framed, *planned, *again);
         let elapsed = started.elapsed();
         let after = self.totals();
 
@@ -2205,9 +2224,13 @@ impl Engine {
         };
         let mut stats = serde_json::Map::new();
         stats.insert("elapsed_ms".into(), json!(elapsed.as_secs_f64() * 1e3));
+        // Before anything of the question was read: see [`Engine::begin`].
+        // The question's time and the time to its plan are counted from
+        // before it, and so hold it.
+        stats.insert("begin_ms".into(), json!(beginning.as_secs_f64() * 1e3));
         stats.insert("plan_ms".into(), json!(planned.as_secs_f64() * 1e3));
         // Reading the tables' snapshots, which the first query does.
-        stats.insert("load_ms".into(), json!(loaded.as_secs_f64() * 1e3));
+        stats.insert("load_ms".into(), json!(loaded.saturating_sub(beginning).as_secs_f64() * 1e3));
         // From there to the query as DataFusion first holds it, before any
         // file is asked anything.
         stats.insert("logical_ms".into(), json!(framed.saturating_sub(loaded).as_secs_f64() * 1e3));
