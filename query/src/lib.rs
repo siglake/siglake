@@ -1625,6 +1625,7 @@ impl Engine {
                     "versions_followed": work.versions_followed.load(Relaxed),
                     "versions_read_for_parts": work.versions_read_for_parts.load(Relaxed),
                     "parts_refused_at_reads": work.parts_refused_at_reads.load(Relaxed),
+                    "parts_refused_at_versions_left": work.parts_refused_at_versions_left.load(Relaxed),
                     "index_files_opened": index.opened.load(Relaxed),
                     "index_files_opened_first": index.opened_first.load(Relaxed),
                     "index_first_levels_read_in_two": index.first_more.load(Relaxed),

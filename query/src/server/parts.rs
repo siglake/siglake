@@ -21,9 +21,17 @@ use siglake::tokens::Tokens;
 use super::tests::{endpoint, every_thread_taken, metric, served, settled};
 use super::{handle, Endpoint, Limits};
 use crate::forms::tests::frames_of;
-use crate::shared::tests::{asked, asked_at, at, at_three_versions, gave, given, held_to, of_streams, opened, order_of, planned, planned_of, reader, said, sorted, time, uncut, when, work, Order, GATHERED, ROWS};
+use crate::shared::tests::{an_hour_on, asked, asked_at, at, at_three_versions, gave, given, held_to, of_streams, opened, order_of, planned, planned_of, reader, said, sorted, time, uncut, work, Order, GATHERED, ROWS};
 use crate::shared::{cut_of, At, Gathering, Kind, Peers, Sent, Share, CUT, PEER, REFUSED, TERMS};
 use crate::{Engine, Within};
+
+/// The instant the tests' parts say their question was asked at, where
+/// they do not say: now, as a reader that asks says it of a question it
+/// has just taken. A reader holds a part to that
+/// ([`Sent::asked_lately`]).
+fn when() -> SystemTime {
+    SystemTime::now()
+}
 
 /// The secret the readers of the tests' deployment were all started with.
 pub(super) const SECRET: &str = "what the readers of the tests were all started with";
@@ -373,7 +381,9 @@ async fn a_part_is_not_cut_at_the_count_of_rows_an_answer_sent_whole_is_cut_at()
 async fn every_part_of_a_question_sent_has_the_now_it_was_asked_at() {
     let dir = std::env::temp_dir().join(format!("siglake-parts-now-{}", std::process::id()));
     let asking = reader(&dir).await;
-    let peer = peer(opened(&dir, of_streams(4)).await);
+    // A reader that lets a question run as long as it takes, and so holds the instant a part's
+    // question was asked to no time before its own clock's.
+    let peer = told(Endpoint::new(Arc::new(opened(&dir, of_streams(4)).await), None, true, Limits { time: None, ..Limits::default() }));
     // Asked a quarter of an hour after record 1,000's time, whenever the reader that is sent a part
     // plans it: its clock says a time years later.
     let asked = UNIX_EPOCH + Duration::from_nanos(time(1_000) as u64) + Duration::from_secs(900);
@@ -410,6 +420,42 @@ async fn a_part_asked_by_a_reader_of_another_build_is_refused_before_anything_is
     assert_eq!((metric(&peer, "siglake_query_questions"), metric(&peer, "siglake_query_questions_failed"), metric(&peer, "siglake_query_questions_refused")), (0, 0, 3));
     // Of this build, the same part is answered.
     assert!(part(&peer, GATHERED[1].1, &said(0, 2, when(), &BTreeMap::new())).await.rows() > 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_of_a_question_that_was_not_asked_lately_is_refused_before_anything_is_read_for_it() {
+    let dir = std::env::temp_dir().join(format!("siglake-parts-lately-{}", std::process::id()));
+    let peer = peer(reader(&dir).await);
+    let sql = GATHERED[1].1;
+    let (longest, apart) = (Limits::default().time.unwrap(), crate::shared::CLOCKS_APART);
+    let asked_at = |asked: SystemTime| said(0, 2, asked, &BTreeMap::new());
+    // Asked now, a while ago within what a question may run here, and a little after now, as a
+    // reader says whose clock is ahead: answered.
+    for asked in [SystemTime::now(), SystemTime::now() - longest / 2, SystemTime::now() + apart / 2] {
+        assert!(part(&peer, sql, &asked_at(asked)).await.rows() > 0);
+    }
+    // Asked longer ago than a question may run here, or further after now than two readers' clocks
+    // are apart: refused as a part is, in words that say why.
+    let before = work(&peer.engine);
+    let long_ago = refused(&peer, sql, &asked_at(SystemTime::now() - longest - apart - Duration::from_secs(1))).await;
+    assert!(long_ago.contains("s ago by this reader's clock") && long_ago.contains("may run 300 s here"), "{long_ago}");
+    let ahead = refused(&peer, sql, &asked_at(SystemTime::now() + apart + Duration::from_secs(60))).await;
+    assert!(ahead.contains("s from now by this reader's clock"), "{ahead}");
+    // Nothing of the table was asked for it. Nor was the question read at all: one that names a table
+    // there is none of, or that is no question, is refused for its instant before it is told so.
+    for sql in ["select count(*) from nowhere group by nothing", "not a question"] {
+        refused(&peer, sql, &asked_at(UNIX_EPOCH)).await;
+    }
+    assert_eq!(work(&peer.engine), before);
+    // Refused, which is counted as that and as nothing else: no question that failed.
+    settled(&peer).await;
+    assert_eq!((metric(&peer, "siglake_query_questions"), metric(&peer, "siglake_query_questions_failed"), metric(&peer, "siglake_query_questions_refused")), (3, 0, 4));
+    // A reader that lets a question run as long as it takes holds the instant to no time before
+    // now, and still to none after it.
+    let untimed = told(Endpoint::new(Arc::new(opened(&dir, of_streams(4)).await), None, true, Limits { time: None, ..Limits::default() }));
+    assert!(part(&untimed, sql, &asked_at(UNIX_EPOCH + Duration::from_secs(1))).await.rows() > 0);
+    assert!(refused(&untimed, sql, &asked_at(SystemTime::now() + apart + Duration::from_secs(60))).await.contains("s from now by this reader's clock"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -908,6 +954,11 @@ async fn the_parts_sent_of_questions_of_a_table_that_is_there_answer_as_the_whol
                 Some(earlier) => {
                     let (at, held) = (earlier.tables()[0].1.snapshot().expect("the table as it was, read").0, asking.tables()[0].1.snapshot().expect("the table, read").0);
                     (line["at"], line["held"]) = (at.into(), held.into());
+                    // Both readers as readers that answered from that version: a part is planned at
+                    // no version earlier than its reader answered from when its question was asked.
+                    for reader in [&asking, answering.engine.as_ref()] {
+                        reader.tables()[0].1.left_at(at, an_hour_on());
+                    }
                     let (table, at) = asking.tables()[0].1.asked_at_version(at).await.map_err(|err| err.to_string())?;
                     BTreeMap::from([(table, at)])
                 }

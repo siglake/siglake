@@ -33,11 +33,11 @@
 //! times or the earliest, which `newest` hands to [`LogsTable::scan_rows`].
 
 use std::collections::{BTreeMap, HashMap};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The clock the versions kept for parts of questions are aged by
 /// ([`Told`]): the runtime's, which a test moves without waiting.
@@ -248,6 +248,16 @@ const TOLD_FOR: Duration = Duration::from_secs(60);
 /// more read came to would take the place of one of theirs. A part told a
 /// version past them is refused, and the reader that asked runs it.
 pub(crate) const TOLD_READ_AT_ONCE: usize = TOLD_MOST;
+/// How far behind this reader a reader that asks it for a part may be in
+/// following their table, their clocks' difference with it: a part is
+/// planned at no version earlier than the one this reader answered from so
+/// long before the part's question was asked ([`LogsTable::not_before`]).
+/// A reader looks at its table every second unless told otherwise, and
+/// reads a version in less: a minute is for the look that failed, the list
+/// that was slow to come and the reader that looks less often.
+pub(crate) const TOLD_BEHIND: Duration = Duration::from_secs(60);
+/// The most versions a reader remembers having left ([`Told::left`]).
+const LEFT_MOST: usize = 1024;
 
 /// The versions of a table a reader keeps beside the one it answers its own
 /// questions from: those that parts of questions were told to be planned at
@@ -273,15 +283,26 @@ pub(crate) const TOLD_READ_AT_ONCE: usize = TOLD_MOST;
 /// plan that was made at a version keeps that version's list for itself:
 /// letting go here ends nothing that is under way.
 ///
-/// It is not bounded in time. Every part planned at a version keeps it for
-/// [`TOLD_FOR`] more, and a kept version is planned at without a look at
-/// the store: so a version that parts are planned at more often than that
-/// stays kept for as long as they come, also after the table's upkeep has
-/// taken it out of the store. A part planned at it then reads what this
-/// reader still holds of its files and is told by the store that the rest
-/// are gone, which fails it; it is not answered short of rows. What ends
-/// it is the readers that ask: each asks at the version it holds, and
-/// follows the table.
+/// A version earlier than the one held is planned at for a while only.
+/// Every part planned at a version keeps it for [`TOLD_FOR`] more, and a
+/// kept version is planned at without a look at the store: but a part is
+/// planned at no version earlier than the one this reader answered its own
+/// questions from [`TOLD_BEHIND`] before the part's question was asked
+/// ([`LogsTable::not_before`]), kept or not, and a server holds that
+/// instant to be no longer ago than a question may run
+/// ([`crate::shared::Sent::asked_lately`]). So the parts told a version
+/// stop being planned that long after this reader went on from it, and the
+/// version is let go [`TOLD_FOR`] after the last of them.
+///
+/// A version later than the one held is not bounded in time: it stays
+/// kept for as long as parts are planned at it more often than every
+/// [`TOLD_FOR`], which they are only while this reader and the readers
+/// that ask all stand still, and then also after the table's upkeep has
+/// taken the version out of the store. A part planned at it then reads
+/// what this reader still holds of its files and is told by the store that
+/// the rest are gone, which fails it; it is not answered short of rows.
+/// What ends it is the readers that ask: each asks at the version it
+/// holds, and follows the table.
 ///
 /// What a kept version holds in memory is its list of files and, once a
 /// part is planned at it, the ranking of them. Of 190,000 files whose
@@ -303,6 +324,14 @@ struct Told {
     /// Versions were let go since anyone forgot what was kept for them
     /// ([`LogsTable::forget`]): the gathered manifests they named.
     gone: Option<Vec<String>>,
+    /// The versions this reader answered its own questions from before the
+    /// one it holds, oldest first, each with the instant it left it for a
+    /// later one, by the clock the instant of a question is said by: what
+    /// a part's version is held to ([`LogsTable::not_before`]). The last
+    /// [`LEFT_MOST`] of them; of an instant before those, the earliest of
+    /// them is the one said, which is a later version than the true one
+    /// and so refuses more.
+    left: VecDeque<(u64, SystemTime)>,
 }
 
 /// Where the read of a version for parts of questions says what it came
@@ -366,6 +395,26 @@ impl Told {
         }
         self.versions.push((now, loaded));
         true
+    }
+
+    /// The reader leaves `version` at `now`, for a later one.
+    fn leaves(&mut self, version: u64, now: SystemTime) {
+        // In the order they were left, whatever the clock has been set to
+        // since: no earlier than the one before it.
+        let now = self.left.back().map_or(now, |(_, before)| now.max(*before));
+        if self.left.len() >= LEFT_MOST {
+            self.left.pop_front();
+        }
+        self.left.push_back((version, now));
+    }
+
+    /// The version the reader answered its own questions from at `then`,
+    /// where it has left that version since: the first it left after
+    /// `then`, which for an instant before it read the table at all is the
+    /// first it read. `None`: the one it holds.
+    fn answered_from(&self, then: SystemTime) -> Option<u64> {
+        let at = self.left.partition_point(|(_, left)| *left <= then);
+        self.left.get(at).map(|(version, _)| *version)
     }
 
     /// The versions kept now, but for `version`, which the reader is about
@@ -600,6 +649,10 @@ pub struct ScanWork {
     /// Parts refused because as many versions were being read for parts
     /// as are read at once ([`TOLD_READ_AT_ONCE`]).
     pub parts_refused_at_reads: AtomicU64,
+    /// Parts refused because they were told a version earlier than this
+    /// reader answered from when their question was asked
+    /// ([`LogsTable::not_before`]).
+    pub parts_refused_at_versions_left: AtomicU64,
     /// Looks for a newer version that found none.
     pub looks_in_vain: AtomicU64,
 }
@@ -779,6 +832,11 @@ impl LogsTable {
         }
         let (version, now) = (loaded.version, ToldAt::now());
         told.held = Some(version);
+        // When it was left: what a part told an earlier version is held to
+        // ([`LogsTable::not_before`]).
+        if let Some(left) = &left {
+            told.leaves(left.version, SystemTime::now());
+        }
         if let Some(left) = left.filter(|_| self.parts.load(Relaxed)) {
             told.keep(left, now);
         }
@@ -926,19 +984,73 @@ impl LogsTable {
     /// The version of the table a question is planned from: the one this
     /// reader answers from; or, for a part of a question that was asked at
     /// another version ([`crate::shared::Share::told`]), that one, read
-    /// beside it. A question that is not a part is planned from the version
-    /// held and touches nothing that is kept for parts.
+    /// beside it, where it is no earlier than this reader answered from
+    /// when the question was asked ([`LogsTable::not_before`]). A question
+    /// that is not a part is planned from the version held and touches
+    /// nothing that is kept for parts.
     async fn loaded_of(&self, share: Option<&crate::shared::Share>) -> Result<Arc<Loaded>> {
         let held = self.loaded().await?;
         let Some(share) = share else { return Ok(held) };
         self.parts.store(true, Relaxed);
         match share.told(&self.store.url) {
-            Some(version) if version != held.version => self.at(version, &held).await,
+            Some(version) if version != held.version => {
+                self.not_before(version, share.asked(), &held)?;
+                self.at(version, &held).await
+            }
             _ => {
                 self.let_go_of_told();
                 Ok(held)
             }
         }
+    }
+
+    /// Refuses a part told `version` where that is earlier than the
+    /// version this reader answered its own questions from
+    /// [`TOLD_BEHIND`] before the part's question was asked, at `asked`.
+    ///
+    /// A question that is no part is planned at the version its reader
+    /// holds then and at no earlier one. Rows that have left the table
+    /// since an earlier version are not its to read, though the store
+    /// keeps that version's files until the table's upkeep takes them out,
+    /// half an hour on and more. A part is held to the same, by what this
+    /// reader has itself answered from: the version it held at the instant
+    /// the part's question was asked, less what the reader that asks may
+    /// be behind this one in following the table ([`TOLD_BEHIND`]), or any
+    /// later version. Which version that was it tells from the versions it
+    /// has left and when ([`Told::left`]), with no look at the store: the
+    /// rule is of what this reader could have answered itself, and of
+    /// nothing a version's metadata or the store's clock says. For an
+    /// instant before it read the table at all, that is the first version
+    /// it read: a reader that has just started plans no part at a version
+    /// earlier than the one it started at. A version later than the one
+    /// held is refused by nothing here: it is later than any this reader
+    /// answers from. Whether the version was kept changes nothing.
+    ///
+    /// `asked` is the word of the reader that asks. A server holds it to
+    /// its own clock before a part is planned at all
+    /// ([`crate::shared::Sent::asked_lately`]): no longer ago than a
+    /// question may run. So the earliest version a part is planned at is
+    /// the one this reader answered from that long ago and [`TOLD_BEHIND`]
+    /// more; a question of its own that was asked then and is still being
+    /// answered reads as early a version, but for the [`TOLD_BEHIND`].
+    ///
+    /// Refused, and counted ([`ScanWork::parts_refused_at_versions_left`]):
+    /// the reader that asked runs the part. Readers that follow their
+    /// table more than [`TOLD_BEHIND`] apart, or not at all, so answer
+    /// each other's parts in one direction only, from the earlier version
+    /// to the later.
+    fn not_before(&self, version: u64, asked: SystemTime, held: &Loaded) -> Result<()> {
+        let then = asked.checked_sub(TOLD_BEHIND).unwrap_or(UNIX_EPOCH);
+        let from = self.told.lock().expect(TOLD).answered_from(then).unwrap_or(held.version);
+        if version >= from {
+            return Ok(());
+        }
+        self.work.parts_refused_at_versions_left.fetch_add(1, Relaxed);
+        Err(crate::shared::refused(format!(
+            "the question is asked at version {version} of a table that this reader holds at version {}: a part is planned at no version earlier than {from}, which this reader answered from {} s before the question was asked, or is the first it read",
+            held.version,
+            TOLD_BEHIND.as_secs()
+        )))
     }
 
     /// Version `version` of the table, which a part of a question is asked
@@ -1141,11 +1253,24 @@ impl LogsTable {
     /// This table through another store, for a test: one that holds a read
     /// back, or fails it. `through` is given the store this table reads its
     /// versions by. Nothing of the table is read yet, and what is read of
-    /// its files is kept apart from what this table keeps.
+    /// its files is kept apart from what this table keeps. It has left the
+    /// versions this table has, when this table did ([`Told::left`]).
     #[cfg(test)]
     pub(crate) fn through(&self, through: impl FnOnce(Arc<dyn object_store::ObjectStore>) -> Arc<dyn object_store::ObjectStore>) -> LogsTable {
         let store = Store { store: through(self.store.store.clone()), ..self.store.clone() };
-        LogsTable::new(store, self.plain.clone(), self.url.clone(), self.shape, Arc::new(Indexes::new(48 << 10)), Arc::new(Footers::new(64 << 10)), Arc::new(Packs::new()), self.options.clone())
+        let table = LogsTable::new(store, self.plain.clone(), self.url.clone(), self.shape, Arc::new(Indexes::new(48 << 10)), Arc::new(Footers::new(64 << 10)), Arc::new(Packs::new()), self.options.clone());
+        table.told.lock().expect(TOLD).left = self.told.lock().expect(TOLD).left.clone();
+        table
+    }
+
+    /// For a test of something else than which versions a part may be told
+    /// ([`LogsTable::not_before`]): this reader as one that answered from
+    /// `version` and from no other before the one it holds, and leaves it
+    /// at `at`. A part whose question was asked before `at` is then
+    /// planned at `version` and at any later one.
+    #[cfg(test)]
+    pub(crate) fn left_at(&self, version: u64, at: SystemTime) {
+        self.told.lock().expect(TOLD).left = VecDeque::from([(version, at)]);
     }
 
     /// The versions kept for parts of questions, for a test.
@@ -6381,6 +6506,37 @@ mod tests {
         let is_away = |why: NotRead| matches!(not_read(why, 7, 9, "s3://bucket/table"), DataFusionError::External(of) if of.is::<siglake::catalog::Away>());
         assert!(is_away(NotRead::failed(anyhow::Error::new(siglake::catalog::Away::said("no catalog")).context("read the version"))));
         assert!(!is_away(NotRead::Failed("the store is away".to_string(), false)) && !is_away(NotRead::Gone));
+    }
+
+    #[test]
+    fn a_reader_tells_the_version_it_answered_from_at_an_instant_by_the_versions_it_has_left() {
+        let at = |seconds: u64| UNIX_EPOCH + Duration::from_secs(1_000_000 + seconds);
+        let mut told = Told::default();
+        // It has left no version: whenever, it answered from the one it holds.
+        assert_eq!((told.answered_from(UNIX_EPOCH), told.answered_from(at(1_000))), (None, None));
+        // It left version 3 at 10 s and version 4 at 20 s, and passed 5 by.
+        told.leaves(3, at(10));
+        told.leaves(4, at(20));
+        // Before it left the first, which is also before it read the table at all: the first.
+        for then in [UNIX_EPOCH, at(0), at(9)] {
+            assert_eq!(told.answered_from(then), Some(3), "{then:?}");
+        }
+        // From the instant it left a version, the next; and from the instant it left the last, the one it holds.
+        assert_eq!((told.answered_from(at(10)), told.answered_from(at(19))), (Some(4), Some(4)));
+        assert_eq!((told.answered_from(at(20)), told.answered_from(at(1_000))), (None, None));
+        // A clock that was set back says no earlier leaving than the one before it: the versions
+        // stay in the order they were left in.
+        told.leaves(6, at(15));
+        assert_eq!(told.left.back(), Some(&(6, at(20))));
+        assert_eq!((told.answered_from(at(19)), told.answered_from(at(20))), (Some(4), None));
+        // So many are remembered and no more. Of an instant before those, the earliest of them is
+        // said: a later version than the true one.
+        let mut told = Told::default();
+        for version in 0..LEFT_MOST as u64 + 10 {
+            told.leaves(version, at(version));
+        }
+        assert_eq!((told.left.len(), told.left.front()), (LEFT_MOST, Some(&(10, at(10)))));
+        assert_eq!((told.answered_from(at(0)), told.answered_from(at(10)), told.answered_from(at(LEFT_MOST as u64 + 9))), (Some(10), Some(11), None));
     }
 
     /// What a reader keeps of a version it keeps for parts of questions,

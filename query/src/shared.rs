@@ -186,6 +186,10 @@ pub(crate) const MOST_PARTS: usize = 4096;
 /// its peer or let go of it.
 pub const PART_OVER: Duration = Duration::from_secs(1);
 
+/// How far apart the clocks of two readers of one deployment may be for
+/// one to answer the other's parts ([`Sent::asked_lately`]).
+pub(crate) const CLOCKS_APART: Duration = Duration::from_secs(5);
+
 /// A table as readers name it to one another: not where it is, which is
 /// not every asker's to know. The same on every reader of every build.
 pub(crate) fn named(location: &str) -> String {
@@ -460,6 +464,13 @@ impl Share {
             terms.push(format!("{table}@{} not read", at.version));
         }
         terms.join("; ")
+    }
+
+    /// The instant the question was asked, as the reader that asked says
+    /// it: every part's `now()`, and what the version a part is told is
+    /// held to ([`crate::provider`]).
+    pub(crate) fn asked(&self) -> SystemTime {
+        self.asked
     }
 
     /// The version the table at `location` is to be read at for this
@@ -912,12 +923,17 @@ fn build() -> &'static str {
 /// - `part` and `of`: which part, counted from 0, and of how many.
 /// - `asked_ns`: the instant the question was asked, in nanoseconds from
 ///   the first of 1970, which is every part's `now()`. No instant too far
-///   from 1970 to be a date can be said so.
+///   from 1970 to be a date can be said so. The reader that is asked holds
+///   it to its own clock: no longer ago than a question may run there, and
+///   not after now ([`Sent::asked_lately`]).
 /// - `versions`: the version each table is to be read at, by the table's
 ///   name among readers ([`named`]), with how many files the version lists
 ///   and the digest of the list as the reader that asks holds it ([`At`]).
 ///   With none said, the part is planned at the version its reader holds,
-///   and says which in its terms.
+///   and says which in its terms. A version earlier than its reader
+///   answered from when the question was asked is refused
+///   ([`crate::provider`]): a part reads no rows that had left the table
+///   before its question was asked.
 /// - `build`: the build that asks ([`build`]). Functions, the plan's rules
 ///   and DataFusion itself are a build's, so a part is answered to a
 ///   reader of the same build and to no other, and refused before anything
@@ -987,6 +1003,39 @@ impl Sent {
         match self.build == build() {
             true => Ok(()),
             false => Err(refused(format!("this reader is of the build [{}] and the question is asked by one of [{}]", build(), self.build))),
+        }
+    }
+
+    /// Refuses a part whose question was not asked lately by this reader's
+    /// clock, `now`: longer ago than a question may run here (`longest`,
+    /// where this reader holds questions to a time), or after now, give or
+    /// take [`CLOCKS_APART`].
+    ///
+    /// The instant is the word of the reader that asks, and more than the
+    /// part's `now()` is told from it: the version a part is planned at is
+    /// held to what its reader answered from at that instant
+    /// ([`crate::provider`]), so that a part reads no rows that had left
+    /// the table before its question was asked. An instant long past would
+    /// make that any version the reader remembers. A reader asks for the
+    /// parts of a question the moment it takes the question, and a question
+    /// may run for `longest`: no part of it is asked for later than that.
+    ///
+    /// Refused, and not failed: the reader that asked runs the part. Two
+    /// readers whose clocks are further apart than [`CLOCKS_APART`] answer
+    /// no part of each other's questions, and every question still.
+    pub(crate) fn asked_lately(&self, longest: Option<Duration>, now: SystemTime) -> Result<()> {
+        match (now.duration_since(self.asked), longest) {
+            (Ok(ago), Some(longest)) if ago > longest.saturating_add(CLOCKS_APART) => Err(refused(format!(
+                "the question was asked {} s ago by this reader's clock, and a question may run {} s here: no part is planned of one asked longer ago",
+                ago.as_secs(),
+                longest.as_secs_f64()
+            ))),
+            (Err(ahead), _) if ahead.duration() > CLOCKS_APART => Err(refused(format!(
+                "the question was asked {} s from now by this reader's clock: the clocks of two readers that answer each other's parts are no more than {} s apart",
+                ahead.duration().as_secs(),
+                CLOCKS_APART.as_secs()
+            ))),
+            _ => Ok(()),
         }
     }
 
@@ -1596,9 +1645,19 @@ pub(crate) mod tests {
     use crate::short::tests::{made_as, put_as, put_with, records};
     use crate::{Engine, Options};
 
-    /// The instant the tests' questions are asked at, where they do not say.
+    /// The instant the tests' questions are asked at, where they do not
+    /// say: after every row of the tests' tables, and before any reader of
+    /// a test read its table, as a question is asked before its parts are
+    /// planned.
     pub(crate) fn when() -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+        UNIX_EPOCH + Duration::from_secs(1_750_000_000)
+    }
+
+    /// An hour from now: when a reader of the tests leaves a version that
+    /// a test says it answered from ([`LogsTable::left_at`]), which is
+    /// after any instant a test says a question was asked at.
+    pub(crate) fn an_hour_on() -> SystemTime {
+        SystemTime::now() + Duration::from_secs(3_600)
     }
 
     fn part(part: usize, of: usize, names: &[&str]) -> Part {
@@ -1903,6 +1962,31 @@ pub(crate) mod tests {
         // A part asked by another build is refused, in the words every refusal of a part begins with.
         let another = with("build", json!("0.0.0 (another)")).unwrap().of_this_build().unwrap_err().to_string();
         assert!(another.contains(REFUSED) && another.contains("[0.0.0 (another)]") && another.contains(&format!("[{}]", build())), "{another}");
+    }
+
+    #[test]
+    fn a_part_is_of_a_question_asked_lately_by_its_readers_clock() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_900_000_000);
+        let (longest, apart, nanosecond) = (Duration::from_secs(300), CLOCKS_APART, Duration::from_nanos(1));
+        let lately = |asked: SystemTime, longest: Option<Duration>| Sent::of(&said(0, 2, asked, &BTreeMap::new())).unwrap().asked_lately(longest, now).map_err(|err| err.to_string());
+        // Asked now, a moment ago, and as long ago as a question may run here with what two readers'
+        // clocks may be apart.
+        for asked in [now, now - Duration::from_millis(3), now - longest, now - longest - apart] {
+            assert_eq!(lately(asked, Some(longest)), Ok(()), "{asked:?}");
+        }
+        // A nanosecond longer ago, it is refused: in words that say both times.
+        let long_ago = lately(now - longest - apart - nanosecond, Some(longest)).unwrap_err();
+        assert!(long_ago.contains(REFUSED) && long_ago.contains("asked 305 s ago by this reader's clock") && long_ago.contains("may run 300 s here"), "{long_ago}");
+        // A reader that lets a question run as long as it takes holds the instant to no time before now.
+        for asked in [now - longest - apart - nanosecond, UNIX_EPOCH, UNIX_EPOCH - Duration::from_secs(200 * 365 * 86_400)] {
+            assert_eq!(lately(asked, None), Ok(()), "{asked:?}");
+        }
+        // After now: as far as two clocks may be apart and no further, whatever a question's time.
+        for longest in [Some(longest), None] {
+            assert_eq!(lately(now + apart, longest), Ok(()));
+            let ahead = lately(now + apart + nanosecond, longest).unwrap_err();
+            assert!(ahead.contains(REFUSED) && ahead.contains("asked 5 s from now by this reader's clock") && ahead.contains("no more than 5 s apart"), "{ahead}");
+        }
     }
 
     #[test]
@@ -2325,6 +2409,13 @@ pub(crate) mod tests {
     /// a and e, 1,500 rows; with b and d as well, 2,300 rows; and without c,
     /// which a commit took out of the table, 1,800 rows. With them the
     /// table's handle and its store.
+    ///
+    /// A part is planned at no version earlier than its reader answered
+    /// from when the part's question was asked. The readers of the two
+    /// later versions are as readers that answered from the earliest and
+    /// went on from it an hour from now ([`LogsTable::left_at`]): a part
+    /// told an earlier version is theirs to plan whenever a test says its
+    /// question was asked. What holds a part to that has tests of its own.
     pub(crate) async fn at_three_versions(dir: &std::path::Path) -> ([Engine; 3], Table, Store) {
         let _ = std::fs::remove_dir_all(dir);
         let logs = format!("file://{}", dir.join("logs").display());
@@ -2348,6 +2439,10 @@ pub(crate) mod tests {
         let dropped: Vec<(ManifestRef, Vec<LiveFile>)> = vec![(table.manifests()[of_c].clone(), listed[of_c].as_ref().clone())];
         table.drop_files(&dropped).await.unwrap();
         let late = opened(dir, of_streams(4)).await;
+        let earliest = held(&early);
+        for later in [&middle, &late] {
+            later.tables()[0].1.left_at(earliest, an_hour_on());
+        }
         ([early, middle, late], table, store)
     }
 
@@ -2875,6 +2970,80 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_part_is_planned_at_no_version_earlier_than_its_reader_answered_from_when_its_question_was_asked() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-not-before-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let set = "time-buckets,group-counts,seg3,positions,fields,minutes";
+        let (_, store, mut table) = made_as(&dir, "logs", TableOptions { positions: true, fields: true, minutes: true, index: Some(set.parse().unwrap()), ..TableOptions::default() }).await;
+        let how = ParquetOptions { row_group_rows: 97, ..ParquetOptions::default() };
+        put_as(&store, &mut table, "a", &records(0, 300, "prompt"), Shape::Otel, true, &how).await;
+        // A reader that reads the table at its first version. The table takes two commits, and the
+        // reader goes on to the second of them: it leaves the first version and passes one by.
+        let follows = opened(&dir, of_streams(4)).await;
+        let logs = follows.tables()[0].1.clone();
+        let (name, first) = asked_at(&follows).await;
+        put_as(&store, &mut table, "b", &records(300, 300, "prompt"), Shape::Otel, true, &how).await;
+        let second = asked_at_newest(&dir).await;
+        put_as(&store, &mut table, "c", &records(600, 300, "prompt"), Shape::Otel, true, &how).await;
+        let before = SystemTime::now();
+        assert_eq!(logs.follow().await.unwrap(), Some((first.version, table.version())));
+        let after = SystemTime::now();
+        let third = asked_at(&follows).await.1;
+        assert!(first.version < second.version && second.version < third.version);
+        let behind = crate::provider::TOLD_BEHIND;
+        let share = |asked: SystemTime, at: At| Share::new(0, 2, asked, BTreeMap::from([(name.clone(), at)])).unwrap();
+        let (refusals, requests) = (|| logs.work.parts_refused_at_versions_left.load(Relaxed), || follows.reads.snapshot().0);
+
+        // A question asked before the reader went on, or after by less than a reader that asks may
+        // be behind: its parts are planned at the version this reader answered from then, though it
+        // has left it since, and at the version it passed by, which is later than that.
+        let while_held = before + behind - Duration::from_secs(1);
+        for at in [first, second] {
+            let told = share(while_held, at);
+            logs.part_of(&told).await.unwrap_or_else(|err| panic!("version {}: {err}", at.version));
+            assert_eq!(told.versions(), BTreeMap::from([(name.clone(), at)]));
+        }
+        assert_eq!((refusals(), logs.told_versions()), (0, vec![first.version, second.version]));
+
+        // A question asked later than that: by then this reader answered from the version it holds,
+        // and no part of the question is planned at an earlier one, though the reader keeps both.
+        // Refused, in words that say the versions; counted; and nothing is asked of the store.
+        let since = after + behind + Duration::from_secs(1);
+        let read = requests();
+        for at in [first, second] {
+            let refused = logs.part_of(&share(since, at)).await.unwrap_err().to_string();
+            assert!(refused.contains(REFUSED) && refused.contains(&format!("asked at version {} of a table that this reader holds at version {}", at.version, third.version)), "{refused}");
+            assert!(refused.contains(&format!("no version earlier than {}, which this reader answered from {} s before", third.version, behind.as_secs())), "{refused}");
+        }
+        assert_eq!((refusals(), requests(), logs.told_versions()), (2, read, vec![first.version, second.version]));
+
+        // The version it holds, and a later one that it has not followed its table to, are planned
+        // at whenever the question was asked.
+        put_as(&store, &mut table, "d", &records(900, 300, "prompt"), Shape::Otel, true, &how).await;
+        let fourth = asked_at_newest(&dir).await;
+        for asked in [when(), while_held, since, since + Duration::from_secs(86_400)] {
+            for at in [third, fourth] {
+                logs.part_of(&share(asked, at)).await.unwrap_or_else(|err| panic!("version {}: {err}", at.version));
+            }
+        }
+        assert_eq!(refusals(), 2);
+
+        // A reader that began at a later version answered from no earlier one, and plans no part at
+        // one whenever the question is said to have been asked: the first it read is the earliest.
+        let began_late = opened(&dir, of_streams(4)).await;
+        let late = began_late.tables()[0].1.clone();
+        assert_eq!(asked_at(&began_late).await.1, fourth);
+        for asked in [when(), while_held, since] {
+            for at in [first, third] {
+                let refused = late.part_of(&share(asked, at)).await.unwrap_err().to_string();
+                assert!(refused.contains(REFUSED) && refused.contains(&format!("no version earlier than {}", fourth.version)) && refused.contains("or is the first it read"), "{refused}");
+            }
+        }
+        assert_eq!((late.work.parts_refused_at_versions_left.load(Relaxed), late.told_versions()), (6, vec![]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn the_read_of_a_version_goes_on_when_the_part_that_began_it_is_let_go_of() {
         let dir = std::env::temp_dir().join(format!("siglake-shared-let-go-{}", std::process::id()));
         let (readers, _table, _store) = at_three_versions(&dir).await;
@@ -3242,6 +3411,8 @@ pub(crate) mod tests {
         for (options, by_first) in [(of_streams(4), false), (Options { index_first_past_bytes: (tails[0] + tails[1]) / 2, ..of_streams(4) }, true)] {
             let (plain, told) = (opened(&dir, options.clone()).await, opened(&dir, options).await);
             let logs = told.tables()[0].1.clone();
+            // As a reader that answered from the earliest version before this one.
+            logs.left_at(versions[0], an_hour_on());
             assert_eq!(logs.indexes.tails_told(), (4, by_first));
             // One of them plans a part at the earliest version, which has a file the latest has
             // not and lacks two that it has. How its index files are opened is as it was, and
@@ -3293,6 +3464,7 @@ pub(crate) mod tests {
         // version, and only then opens the version's index files.
         let followed = opened(&dir, of_streams(4)).await;
         let logs = followed.tables()[0].1.clone();
+        logs.left_at(versions[1], an_hour_on());
         logs.part_of(&share()).await.unwrap();
         put_as(&store, &mut table, "f", &records(2_300, 100, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 97, ..ParquetOptions::default() }).await;
         assert_eq!(logs.follow().await.unwrap().map(|(from, _)| from), Some(versions[2]));
@@ -3576,12 +3748,12 @@ pub(crate) mod tests {
     async fn the_date_and_the_time_of_day_are_of_the_instant_asked() {
         let dir = std::env::temp_dir().join(format!("siglake-shared-day-{}", std::process::id()));
         let engine = reader(&dir).await;
-        // Asked at eight in the morning of the 15th of January 2027, whenever a part is planned.
+        // Asked at 15:06:40 on the 15th of June 2025, whenever a part is planned.
         let frame = asked(&engine, "select current_date as day, current_time as at, count(*) as n from logs").await;
         for grain in GRAINS {
             for of in [1usize, 3] {
                 let (_, _, plan) = in_parts(&frame, &parts(of, grain), true).await.unwrap().expect("a place to cut");
-                assert_eq!(given(&engine, plan).await, [format!("2027-01-15 | 08:00:00 | {ROWS}")], "{of} parts at {grain:?}");
+                assert_eq!(given(&engine, plan).await, [format!("2025-06-15 | 15:06:40 | {ROWS}")], "{of} parts at {grain:?}");
             }
         }
         // That is the date and the time of day as the plan above the cut says them, which is the
@@ -3596,7 +3768,7 @@ pub(crate) mod tests {
                 let (cut, _) = part_of(&engine, sql, &share).await;
                 assert_eq!(cut.kind(), Kind::Rows);
                 let own = given(&engine, cut.below().clone()).await;
-                assert!(!own.is_empty() && own.iter().all(|row| row.starts_with("2027-01-15 | 08:00:00 | svc-")), "part {} at {grain:?}: {:?}", share.part, own.first());
+                assert!(!own.is_empty() && own.iter().all(|row| row.starts_with("2025-06-15 | 15:06:40 | svc-")), "part {} at {grain:?}: {:?}", share.part, own.first());
                 rows += own.len();
             }
             assert_eq!(rows, ROWS, "at {grain:?}");
@@ -4726,6 +4898,8 @@ pub(crate) mod tests {
         let with = opened(&dir, of_streams(4)).await;
         let ((name, unpacked), packed) = (asked_at(&without).await, asked_at(&with).await.1);
         assert!(packed.version > unpacked.version);
+        // The reader of the later version as one that answered from the earlier before it.
+        with.tables()[0].1.left_at(unpacked.version, an_hour_on());
         let mut seen = Vec::new();
         for sql in [
             "select count(*) from logs where service_name = 'svc-1'",
@@ -5181,6 +5355,9 @@ pub(crate) mod tests {
                     Some(earlier) => {
                         let (at, held) = (earlier.tables()[0].1.snapshot().expect("the table as it was, read").0, engine.tables()[0].1.snapshot().expect("the table, read").0);
                         (line["at"], line["held"]) = (at.into(), held.into());
+                        // This reader as one that answered from that version: a part is planned at
+                        // no version earlier than its reader answered from when its question was asked.
+                        engine.tables()[0].1.left_at(at, an_hour_on());
                         // The list of that version as this reader reads it: the copy's files are
                         // the same under another place, and a list's digest is of their places too.
                         let (table, at) = engine.tables()[0].1.asked_at_version(at).await.map_err(|err| err.to_string())?;
@@ -5461,6 +5638,8 @@ pub(crate) mod tests {
         line["a_part_at_the_version_held"] = cost(started, before);
         line["a_part_at_the_version_held"]["terms"] = own.terms().into();
         let (started, before) = (Instant::now(), engine.reads.snapshot());
+        // As a reader that answered from that version, where it is an earlier one.
+        logs.left_at(version.min(held), an_hour_on());
         let (named, at) = logs.asked_at_version(version).await.unwrap();
         line["the_version_read_beside"] = cost(started, before);
         for what in ["a_part_at_the_version_told", "a_second"] {

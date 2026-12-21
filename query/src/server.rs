@@ -1393,6 +1393,8 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
     #[cfg(test)]
     endpoint.ran_on.lock().expect("a test's threads").push(format!("a question on {}", std::thread::current().name().unwrap_or_default()));
     let (engine, served) = (endpoint.engine.clone(), endpoint.served.clone());
+    // The longest a question may run here: no part is of one asked longer ago.
+    let longest = endpoint.limits.time;
     // A part's question is told when the reader that asked lets go of it.
     let let_go = (form == Form::Part).then(|| Arc::new(AtomicBool::new(false)));
     question.let_go = let_go.clone();
@@ -1444,7 +1446,12 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
         let rows = crate::lanes::ASIDE
             .scope(question.stands_aside(), async {
                 match asked.part {
-                    Some(part) => engine.part_known(&asked.query, asked.within, part, Some(tells)).await,
+                    // A part of a question that was not asked lately is refused before
+                    // anything is read or planned for it.
+                    Some(part) => match part.asked_lately(longest, std::time::SystemTime::now()) {
+                        Ok(()) => engine.part_known(&asked.query, asked.within, part, Some(tells)).await,
+                        Err(not_lately) => Err(Unanswered::of(not_lately)),
+                    },
                     None => engine.rows_known(&asked.query, asked.within, Some(tells)).await,
                 }
             })
