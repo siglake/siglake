@@ -53,6 +53,20 @@ pub fn make_room() -> io::Result<u64> {
     Ok(room)
 }
 
+/// What the system says where a connection could not be taken, or a file
+/// opened, for want of something that the next try wants as well: the
+/// process has no descriptor left or the system none (`EMFILE`, `ENFILE`),
+/// or there is no memory for the socket (`ENOBUFS`, `ENOMEM`). A
+/// connection that could not be taken for one of these goes on waiting
+/// where it waited, so a try made at once fails as the last did.
+pub const NO_ROOM: [i32; 4] = [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM];
+
+/// Whether `err` is one of [`NO_ROOM`]: the system's own word for it, and
+/// nothing read from what the error says.
+pub fn no_room(err: &io::Error) -> bool {
+    err.raw_os_error().is_some_and(|code| NO_ROOM.contains(&code))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,5 +80,21 @@ mod tests {
             // SAFETY: asking for the flags of a descriptor changes nothing.
             assert_eq!(unsafe { libc::fcntl((room - 1) as libc::c_int, libc::F_GETFD) }, -1);
         }
+    }
+
+    #[test]
+    fn want_of_descriptors_or_of_memory_is_told_from_what_went_wrong_with_one_connection() {
+        for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            assert!(no_room(&io::Error::from_raw_os_error(code)), "{code}");
+        }
+        // A connection that went away before it was taken, a call cut
+        // short, nothing there yet, one a firewall refused, one that
+        // broke the protocol: the next try is of another connection.
+        for code in [libc::ECONNABORTED, libc::EINTR, libc::EAGAIN, libc::EPERM, libc::EPROTO] {
+            assert!(!no_room(&io::Error::from_raw_os_error(code)), "{code}");
+        }
+        // An error that the system gave no number.
+        assert!(!no_room(&io::Error::other("made here")));
+        assert!(!no_room(&io::Error::from(io::ErrorKind::OutOfMemory)));
     }
 }

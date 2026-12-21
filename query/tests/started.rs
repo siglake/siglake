@@ -6,6 +6,8 @@
 //! The tests beside the code hold the rule and the reader's door. These
 //! hold what only the program shows: that it tells the door what it was
 //! told, by the flag or by the environment, and that its lines are said.
+//! And one holds what only a process shows: that the program goes on when
+//! it has no descriptor left to take a connection with.
 //!
 //! Each start listens on a port the system picks (on loopback, but for
 //! the one test of what a reader that listens wider says), has for its
@@ -23,7 +25,19 @@ use std::time::{Duration, Instant};
 /// The program told to serve with `flags` after its own, in an
 /// environment that says nothing to it but what `environment` does.
 fn serving(dir: &Path, flags: &[&str], environment: &[(&str, &str)]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_siglake-query"));
+    told(Command::new(env!("CARGO_BIN_EXE_siglake-query")), dir, flags, environment)
+}
+
+/// The same in a process that may have `room` descriptors open at once
+/// and no more: a shell lowers its own limit and becomes the program.
+fn serving_with_room(room: u32, dir: &Path, flags: &[&str]) -> Command {
+    let mut shell = Command::new("sh");
+    shell.arg("-c").arg(format!("ulimit -n {room} && exec \"$0\" \"$@\"")).arg(env!("CARGO_BIN_EXE_siglake-query"));
+    told(shell, dir, flags, &[])
+}
+
+/// `command`, which is the program or becomes it, told to serve.
+fn told(mut command: Command, dir: &Path, flags: &[&str], environment: &[(&str, &str)]) -> Command {
     // Nothing of the table is read before a question names it, no newer
     // version of it is looked for, and the program is not read into
     // memory first: a start takes as long as the process does to begin.
@@ -88,8 +102,14 @@ impl Drop for Started {
 
 /// The reader started with `flags`, once it says where it listens.
 fn started(what: &str, flags: &[&str], environment: &[(&str, &str)]) -> Started {
+    started_as(what, |dir| serving(dir, flags, environment))
+}
+
+/// The reader started as `command` says for a directory, once it says
+/// where it listens.
+fn started_as(what: &str, command: impl FnOnce(&Path) -> Command) -> Started {
     let dir = directory(what);
-    let mut child = serving(&dir, flags, environment).spawn().unwrap();
+    let mut child = command(&dir).spawn().unwrap();
     let its_words = child.stderr.take().unwrap();
     let said = Arc::new(Mutex::new(Vec::new()));
     let reading = {
@@ -272,6 +292,42 @@ fn told_nothing_on_loopback_the_program_holds_a_request_to_its_name_and_has_no_s
     }
     let said = reader.ended();
     assert!(!said.iter().any(|line| line.contains("no token is asked for") || line.contains("listed (--allow)")), "{said:#?}");
+}
+
+/// A reader with no descriptor left cannot take the next connection.
+/// It says so, once and not for each connection, goes on, and takes
+/// connections again when it has descriptors: 1.0.1 ended there, and
+/// what it was answering with it.
+#[test]
+fn with_no_descriptor_left_the_program_says_that_it_cannot_take_a_connection_and_takes_them_again_when_it_can() {
+    const ROOM: u32 = 64;
+    let mut reader = started_as("room", |dir| serving_with_room(ROOM, dir, &["--listen", "127.0.0.1:0"]));
+    // Twice the connections it has room for, and nothing asked on any.
+    // The system ends each handshake itself and keeps the connection
+    // until the program takes it, so every one of them is made.
+    let held: Vec<TcpStream> = (0..2 * ROOM).map(|n| TcpStream::connect_timeout(&reader.at, Duration::from_secs(10)).unwrap_or_else(|why| panic!("connection {n}: {why}"))).collect();
+    let could_not = |reader: &Started| reader.said.lock().unwrap().iter().filter(|line| line.contains("a connection could not be taken")).count();
+    // It says that it could not take one, with why and that it goes on.
+    let began = Instant::now();
+    while could_not(&reader) == 0 {
+        let ended = reader.child.as_mut().unwrap().try_wait().unwrap();
+        assert!(ended.is_none() && began.elapsed() < Duration::from_secs(30), "the reader did not say that it could not take a connection ({ended:?}): {:#?}", reader.said.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // A second on, which is some ten tries more: it is there, and has said it once.
+    std::thread::sleep(Duration::from_secs(1));
+    let ended = reader.child.as_mut().unwrap().try_wait().unwrap();
+    assert!(ended.is_none(), "the reader ended ({ended:?}): {:#?}", reader.said.lock().unwrap());
+    assert_eq!(could_not(&reader), 1, "{:#?}", reader.said.lock().unwrap());
+    let said = reader.said.lock().unwrap().iter().find(|line| line.contains("a connection could not be taken")).cloned().unwrap();
+    assert!(said.contains("os error") && said.contains("goes on") && said.contains("tries again"), "{said}");
+    // The connections let go of, it has descriptors again: one made now
+    // is taken and what is asked on it answered.
+    drop(held);
+    let host = format!("host: {}", reader.at);
+    let reply = asked(reader.at, "GET /api/v1/version HTTP/1.1", &[host.as_str()], "");
+    assert_eq!(status(&reply), "200", "{reply}");
+    drop(reader.ended());
 }
 
 #[test]

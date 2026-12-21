@@ -107,11 +107,11 @@ use hyper_util::server::graceful::GracefulShutdown;
 use serde_json::json;
 use siglake::allowed::{Allowed, Judged};
 use siglake::tokens::{Denied, Right, Tokens};
-use tokio::net::TcpListener;
 
 use crate::forms::{Form, Written};
 use crate::{Engine, Unanswered, Within};
 
+mod listening;
 pub mod mcp;
 
 /// The seconds the buckets of `siglake_query_question_seconds` end at.
@@ -1950,42 +1950,28 @@ async fn serve_and_say(endpoint: Arc<Endpoint>, listen: SocketAddr, bound: Optio
     taking.await?
 }
 
-/// The next connection on `listener`, as the reader takes every one: with
-/// `TCP_NODELAY` set, so that a part of a reply goes when it is written.
-/// Left to the kernel, a small write made while an earlier one is not yet
-/// acknowledged is held until it is, and an asker that has nothing to
-/// send may put its acknowledgement off: some 50 ms on Linux where it
-/// was measured. The end of a reply sent in parts waited so on a
-/// connection that was asked again at once, and so did the first reply
-/// on a connection of HTTP/2.
-async fn accepted(listener: &TcpListener) -> std::io::Result<tokio::net::TcpStream> {
-    let (stream, _) = listener.accept().await?;
-    // A connection that has gone already may refuse the option, and
-    // nothing written to it arrives either way.
-    let _ = stream.set_nodelay(true);
-    Ok(stream)
-}
-
 /// Take connections on `listen` and answer what is asked on them, on the
-/// threads this is begun on, until the process is told to end.
+/// threads this is begun on, until the process is told to end. A
+/// connection is taken one way only ([`listening::Listening::accepted`]),
+/// and one that cannot be taken does not end this.
 async fn take(endpoint: Arc<Endpoint>, listen: SocketAddr, bound: Option<tokio::sync::oneshot::Sender<SocketAddr>>) -> Result<()> {
-    let listener = TcpListener::bind(listen).await?;
-    eprintln!("siglake-query listening on {}", listener.local_addr()?);
+    let mut listening = listening::Listening::on(listen).await?;
+    eprintln!("siglake-query listening on {}", listening.at()?);
     // Whether that is loopback only is told from the address itself, as
     // it was bound, and not from how it was written.
-    endpoint.allowed().listens_on(listener.local_addr()?);
+    endpoint.allowed().listens_on(listening.at()?);
     for said in endpoint.allowed().said_at_start(BY_GET, WITHOUT_A_TOKEN) {
         eprintln!("{said}");
     }
     if let Some(bound) = bound {
-        let _ = bound.send(listener.local_addr()?);
+        let _ = bound.send(listening.at()?);
     }
     let served = endpoint.served.clone();
     let open = GracefulShutdown::new();
     let mut told = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         let stream = tokio::select! {
-            stream = accepted(&listener) => stream?,
+            stream = listening.accepted() => stream,
             _ = told.recv() => break,
         };
         let (endpoint, watcher) = (endpoint.clone(), open.watcher());
@@ -2011,7 +1997,7 @@ async fn take(endpoint: Arc<Endpoint>, listen: SocketAddr, bound: Option<tokio::
     }
     // No more connections are taken; each open one is closed once the
     // answer it waits for has been sent.
-    drop(listener);
+    drop(listening);
     eprintln!("siglake-query told to end with {} questions under way", served.under_way.load(Relaxed));
     if tokio::time::timeout(LEAVE, open.shutdown()).await.is_err() {
         eprintln!("siglake-query ends with {} questions under way after {} s", served.under_way.load(Relaxed), LEAVE.as_secs());
@@ -3110,19 +3096,6 @@ mod tests {
         questions.spawn(serve_and_say(endpoint, listen.parse().unwrap(), Some(bound)));
         let at: SocketAddr = at.blocking_recv().unwrap();
         (if at.ip().is_unspecified() { SocketAddr::from(([127, 0, 0, 1], at.port())) } else { at }, questions)
-    }
-
-    /// What the reader accepts bears `TCP_NODELAY`, read back from the
-    /// socket itself. A socket does not of itself: the asker's own, which
-    /// nothing set it on, is the witness.
-    #[tokio::test]
-    async fn a_connection_the_reader_accepts_sends_what_is_written_to_it_at_once() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let asker = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-        let stream = accepted(&listener).await.unwrap();
-        assert_eq!(stream.peer_addr().unwrap(), asker.local_addr().unwrap());
-        assert!(stream.nodelay().unwrap(), "a connection the reader accepted does not bear TCP_NODELAY");
-        assert!(!asker.nodelay().unwrap(), "a socket bears TCP_NODELAY unasked here, and this test shows nothing");
     }
 
     #[test]

@@ -352,6 +352,31 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   asked every 20 s whether its peer is there, also when nothing is asked
   on it: a peer that does not answer within 20 s more has its connection
   closed, with what was under way on it.
+- **A part of a reply is sent when it is written.** The reader sets
+  `TCP_NODELAY` on every connection it takes, so that the end of a reply
+  sent in parts does not wait for the asker's kernel to acknowledge the
+  part before it: before 1.0.2 a kept connection asked again at once,
+  and the first reply on a connection of HTTP/2, waited some 50 ms for
+  that. It costs segments where a reply is many small writes, which the
+  kernel no longer puts together. Measured on one machine at the segment
+  size of a network (1,448 bytes), against a reader without the option:
+  a reply of 200 parts of one row each goes in 82 to 201 segments where
+  it went in 8 to 86, and no later; 200 parts of 100 rows each in
+  nothing to 10% more; 20,000 rows found in a table, and answers of 100
+  to 150 MB, in as many over HTTP/1.1 and 2 to 5% more over HTTP/2,
+  which sends a reply as frames of 16 KiB, each a write of its own, and
+  as soon to within 3%. At loopback's own segment size (65,483 bytes) a
+  large reply over HTTP/2 shows three to four times the segments and the
+  200 parts of one row up to 33 times, and that is loopback's. Not
+  measured: an asker on another machine, TLS, a reader with other
+  questions at work.
+- **A connection that cannot be taken** is not the reader's end. A
+  reader with no file descriptor left, which is the usual cause, says so
+  in its log, once in ten seconds at the most, goes on answering what it
+  has, and tries again every 100 ms: a new connection waits in the
+  kernel's queue meanwhile, unanswered, and is taken when one of the
+  open ones has closed. Before 1.0.2 the reader ended there, with what
+  it was answering.
 - **An asker who closes the connection** ends the question, in whichever
   form its answer is and whether or not a row of it has been sent.
 - **A question that is ended**, by its time or by its asker, gives its
