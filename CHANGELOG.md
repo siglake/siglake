@@ -81,8 +81,14 @@
   segment is passed over, the server says it is ready, and the first
   request that names the table is told to send again, as is each after
   it. A start ends likewise where the file `kind` of the log of a table
-  that nobody has made yet cannot be read, or names no kind. "The name
-  of a log" in docs/running.md says how such a server is started again.
+  that nobody has made yet cannot be read, or names no kind, and that
+  log holds a segment. A start while the catalog is away opens no
+  table, and does not end there: the server is not ready while the
+  table is unopened. And a log that 1.0.0 or 1.0.1 has run under
+  something that is no name, which its file has held since the log's
+  first start, is refused at every start now, and is given a name by
+  hand. "The name of a log" in docs/running.md says how each of these
+  is started again.
 - **An ingest server that may use less than 32 GiB keeps less for its
   merges, unless it is told.** `--merge-keep-mb` was 4,096 whatever the
   memory. Where the process may use less than 32 GiB (its control group's
@@ -1120,10 +1126,17 @@
   what was sent (three rows of logs for three spans where it was
   tried; what such rows keep of the spans was not looked into), and
   the file of the log was let go of, so that the requests were nowhere
-  as they were sent. Now the look does not open such a table, and a
-  start ends there, with an error that names the file; a table that is
-  made says what it is, as before, and only a `kind` that is not there
-  is the server's own.
+  as they were sent. The same came about by a request. One of another
+  kind than the rows in the log of a table that nobody had made, which
+  named the table before a look had opened it (as in a server that
+  started while the catalog was away), made the table for its own kind,
+  had the log read as that, and wrote its kind over what the log said.
+  Now the rows in its log say what such a table is made as, for a look
+  and for a request: a request of another kind is refused as one of the
+  wrong kind for the table, and where the `kind` cannot be read, or
+  names none, the table is not opened, with an error that names the
+  file. A table that is made says what it is, as before, and only a
+  `kind` that is not there is the kind of whoever opens the table.
 - **A server starts on a `--wal-dir` that holds the log of a table named
   `wal`.** The directory of such a table's log, `tables/<namespace>.wal`,
   was taken for a file of the server's own log, and the start ended with
@@ -1352,15 +1365,18 @@
 
 ### Not in it yet
 
-- **What a log has committed, once it was away for more than thirty
-  days.** A table keeps a log's entry for thirty days after the log's
-  last commit, and the next commit of another server's log takes it out
-  after that. A server that starts again on a log that was kept longer,
-  on a table that others wrote meanwhile, reads every segment in the
-  log, and the rows of those that were committed and not deleted yet
-  are in the table twice. No row is lost. It is so in 1.0.0 and 1.0.1,
+- **What a log has committed, once it made no commit for more than
+  thirty days.** A table keeps a log's entry for thirty days after the
+  log's last commit, and the next commit of another log takes it out
+  after that: sooner where that log's server has a clock that runs
+  ahead, and at every commit in a table whose last update stands more
+  than thirty days ahead. The next opening of a log without its entry
+  reads every segment in the log, and the rows of those that were
+  committed and still in it are in the table twice. That is a server
+  that was away so long with its log kept, or the log of a quiet table
+  in a server that ran. No row is lost. It is so in 1.0.0 and 1.0.1,
   and it is known by reading the code, not by a run. "The name of a
-  log" in docs/running.md says what to do before such a server starts.
+  log" in docs/running.md says what there is to do.
 
 ## 1.0.1, 20 December 2026
 

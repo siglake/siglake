@@ -657,8 +657,8 @@ fn keep_log_kind(wal_dir: &std::path::Path, signal: Signal) -> Result<()> {
     }
     std::fs::create_dir_all(wal_dir).with_context(|| format!("create {}", wal_dir.display()))?;
     let mut file = std::fs::File::create(&path).with_context(|| format!("create {}", path.display()))?;
-    std::io::Write::write_all(&mut file, signal.table().as_bytes())?;
-    file.sync_all()?;
+    std::io::Write::write_all(&mut file, signal.table().as_bytes()).with_context(|| format!("write {}", path.display()))?;
+    file.sync_all().with_context(|| format!("sync {}", path.display()))?;
     std::fs::File::open(wal_dir).and_then(|dir| dir.sync_all()).with_context(|| format!("sync {}", wal_dir.display()))?;
     Ok(())
 }
@@ -668,7 +668,8 @@ fn keep_log_kind(wal_dir: &std::path::Path, signal: Signal) -> Result<()> {
 /// log from before logs said so. A file that is there and does not read,
 /// or names no kind, is an error that names it, and not a log that does
 /// not say. Taken for one, the log of a table that nobody had made would
-/// be read as the server's own kind: the table made for that kind, the
+/// be read as the kind of whoever opens the table, which is the server's
+/// own at a look and a request's: the table made for that kind, the
 /// log's requests put into it as rows of that kind, and the log's files
 /// let go of once those were committed.
 fn log_kind(wal_dir: &std::path::Path) -> Result<Option<Signal>> {
@@ -676,11 +677,11 @@ fn log_kind(wal_dir: &std::path::Path) -> Result<Option<Signal>> {
     let kept = match std::fs::read_to_string(&path) {
         Ok(kept) => kept,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => anyhow::bail!("the kind of telemetry in the log could not be read from {}, and the server's own is not taken in its place, as which the requests of a table that nobody has made yet would be read into a table of another kind than theirs (write the kind that was sent to the table into the file: logs, traces or metrics): {err}", path.display()),
+        Err(err) => anyhow::bail!("the kind of telemetry in the log could not be read from {}, and no other kind is taken in its place, as which the requests of a table that nobody has made yet would be read into a table of another kind than theirs (write the kind that was sent to the table into the file: logs, traces or metrics): {err}", path.display()),
     };
     match Signal::named(kept.trim()) {
         Some(signal) => Ok(Some(signal)),
-        None => anyhow::bail!("{} names no kind of telemetry in the {} bytes it holds, and the server's own is not taken in its place, as which the requests of a table that nobody has made yet would be read into a table of another kind than theirs (write the kind that was sent to the table into the file: logs, traces or metrics)", path.display(), kept.len()),
+        None => anyhow::bail!("{} names no kind of telemetry in the {} bytes it holds, and no other kind is taken in its place, as which the requests of a table that nobody has made yet would be read into a table of another kind than theirs (write the kind that was sent to the table into the file: logs, traces or metrics)", path.display(), kept.len()),
     }
 }
 
@@ -1035,9 +1036,11 @@ impl Tables {
     /// What the table `name` is written with: the server's settings, with
     /// the shape, the division and the indexes the table was made with. One
     /// that is not there yet is made for the kind of telemetry that asks for
-    /// it: in the server's own shape if that is of the kind, and otherwise
-    /// in the kind's shape with the indexes a table of it has by default.
-    /// As [`Tables::start`], not for an ingest thread's own time.
+    /// it, or for the kind of the rows in its log where the log holds any
+    /// ([`Tables::kind_in_log`]): in the server's own shape if that is of
+    /// the kind, and otherwise in the kind's shape with the indexes a table
+    /// of it has by default. As [`Tables::start`], not for an ingest
+    /// thread's own time.
     fn settings_as_made(&self, name: &TableName, signal: Signal) -> Result<EngineArgs> {
         let mut args = self.settings(name);
         let made = match args.table_store()? {
@@ -1056,24 +1059,32 @@ impl Tables {
                     args.index = made.index;
                 }
             }
-            None if args.shape.signal() != signal => {
-                args.shape = signal.shape();
-                args.index = None;
+            None => {
+                // The rows in its log come before whoever asks for it.
+                let signal = self.kind_in_log(name)?.unwrap_or(signal);
+                if args.shape.signal() != signal {
+                    args.shape = signal.shape();
+                    args.index = None;
+                }
             }
-            None => {}
         }
         Ok(args)
     }
 
-    /// Whether somebody has made the table `name`: what
-    /// [`Tables::settings_as_made`] goes by. As [`Tables::start`], not for
-    /// an ingest thread's own time.
-    fn made(&self, name: &TableName) -> Result<bool> {
-        let made = match self.settings(name).table_store()? {
-            Some(store) => tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(crate::iceberg::Table::made_as(&store))?,
-            None => None,
-        };
-        Ok(made.is_some())
+    /// The kind of telemetry of the rows that the log of the table `name`
+    /// holds, where the log holds a segment and says: what a table that
+    /// nobody has made is made as, whoever opens it, a look or a request
+    /// of another kind. Were it for the request to say, the log would be
+    /// read as rows of the request's kind and told that kind. `None` for
+    /// a log without a segment, which holds no row and is told its kind
+    /// anew, and for one that does not say. A log whose directory cannot
+    /// be listed is not one without a segment, and a `kind` that is there
+    /// and does not read is an error ([`log_kind`]).
+    fn kind_in_log(&self, name: &TableName) -> Result<Option<Signal>> {
+        match self.wal_dir(name) {
+            Some(dir) if holds_log(&dir).map_err(anyhow::Error::new)? => log_kind(&dir),
+            _ => Ok(None),
+        }
     }
 
     /// Whether the table `name` is there: in the catalog, or under the
@@ -1243,7 +1254,7 @@ impl Tables {
         if self.told.lock().expect("the closer of tables").leaving {
             return Ok(());
         }
-        let mut left: Vec<(TableName, Result<Option<Signal>, String>)> = Vec::new();
+        let mut left: Vec<TableName> = Vec::new();
         // Those left alone by this look, and what was last said of each.
         let mut waiting: Vec<(String, String)> = Vec::new();
         // Those whose directories could not be listed, and why.
@@ -1298,11 +1309,13 @@ impl Tables {
             // The table says what it is, and for one that was never made
             // its log says which kind its rows are. A log that does not
             // say, from before logs said so, has rows of the server's own
-            // kind. One whose word cannot be read has not: see [`log_kind`].
-            left.push((name, log_kind(&path).map_err(|err| format!("{err:#}"))));
+            // kind. One whose word cannot be read has not. All of that
+            // is the opening's to find, for a request as for a look
+            // ([`Tables::kind_in_log`]).
+            left.push(name);
         }
         // In the order of their names, whatever order the directory gave them in.
-        left.sort_by_key(|(name, _)| name.to_string());
+        left.sort_by_key(|name| name.to_string());
         waiting.sort();
         opening.sort();
         closing.sort();
@@ -1326,7 +1339,7 @@ impl Tables {
         // the one it names.
         let not_listed: Vec<String> = unlisted.iter().map(|(name, _)| name.clone()).collect();
         let here: std::collections::HashSet<String> =
-            left.iter().map(|(name, _)| name.to_string()).chain(waiting.iter().map(|(name, _)| name.clone())).chain(opening.iter().cloned()).chain(unlisted.iter().map(|(name, _)| name.clone())).collect();
+            left.iter().map(|name| name.to_string()).chain(waiting.iter().map(|(name, _)| name.clone())).chain(opening.iter().cloned()).chain(unlisted.iter().map(|(name, _)| name.clone())).collect();
         unopened.retain(|key, _| here.contains(key));
         // A few at once, as long as each can be: a server that was writing
         // hundreds of tables is not ready until all of them are open.
@@ -1336,20 +1349,11 @@ impl Tables {
             for _ in 0..left.len().min(AT_ONCE) {
                 scope.spawn(|| {
                     while !failed.load(Relaxed) {
-                        let Some((name, kind)) = left.get(next.fetch_add(1, Relaxed)) else { break };
-                        let own = self.template.shape.signal();
-                        let table = match kind {
-                            Ok(kind) => self.start(name, (*kind).unwrap_or(own)),
-                            // What its log says of its kind is wanted of
-                            // a table that nobody has made, and of no
-                            // other: one that is made says what it is,
-                            // and its log is told it again.
-                            Err(unread) => match self.made(name) {
-                                Ok(true) => self.start(name, own),
-                                Ok(false) => Err(anyhow::anyhow!("{unread}")),
-                                Err(err) => Err(err),
-                            },
-                        };
+                        let Some(name) = left.get(next.fetch_add(1, Relaxed)) else { break };
+                        // As a request of the server's own kind would
+                        // open it: what the table is, or what the rows
+                        // in its log are, comes before that kind.
+                        let table = self.start(name, self.template.shape.signal());
                         // At the start the first that fails ends the
                         // opening. Later the look goes on to the others.
                         failed.fetch_or(table.is_err() && starting, Relaxed);
@@ -5458,6 +5462,141 @@ mod tests {
         std::fs::write(&own, crate::wal::frame_of(&logs(3), Encoding::Identity, None)).unwrap();
         run().unwrap();
         assert_eq!((made_at(&dir.join("root/acme/says_no_kind")).shape, rows_at(&dir.join("root/acme/says_no_kind"))), (Shape::Otel, Some(3)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The request's door to a table that nobody has made: the rows in
+    /// its log say what it is made as, and not the kind of the request
+    /// that names it first. [`Tables::start`] is what a request's opening
+    /// runs ([`Tables::opened`]); the look runs it too, as a request of
+    /// the server's own kind would.
+    #[test]
+    fn the_rows_in_its_log_and_no_request_say_what_a_table_nobody_made_is_whose_kind_cannot_be_read_or_is_anothers() {
+        use crate::batch::Shape;
+        use clap::Parser;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("log-kind-by-a-request");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        // A server whose own kind is logs, which runs and has looked.
+        // What is put into the log from here on is found by a request,
+        // as the log of a table is that a look could not open, or has
+        // not come to in a server that started with the catalog away.
+        let flags = [
+            "serve", "--ingest-threads", "1", "--workers", "2", "--remember-requests", "0", "--max-batch-age-secs", "0.1", "--commit-interval-secs", "0.1", "--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir",
+            wal.to_str().unwrap(),
+        ];
+        let asked = Asked::parse_from(flags);
+        let metrics = Arc::new(Metrics::default());
+        let (engine, tables, shards) = begin(&asked.serve, &metrics).unwrap();
+        let tables = tables.unwrap();
+        passes_over(&tables);
+        let log_of = |table: &str| wal.join("tables").join(table);
+        let made_in = |table: &str| dir.join("root").join(table.replace('.', "/"));
+        let says = |table: &str| String::from_utf8_lossy(&std::fs::read(log_of(table).join(LOG_KIND_FILE)).unwrap()).into_owned();
+        let there = |file: &std::path::Path| if file.exists() { "there" } else { "gone" };
+        // Three spans acknowledged for a table that nobody has made, in
+        // its log and in no commit.
+        let spans_left = |table: &str| {
+            let file = log_of(table).join("shard-00").join("0000000000001-00000000.wal");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, crate::wal::frame_of(&spans(3), Encoding::Identity, None)).unwrap();
+            file
+        };
+        // What the first request that names `table` does, a request of
+        // `signal`.
+        let open = |table: &str, signal: Signal| tables.start(&TableName::parse(table).unwrap(), signal).map_err(|err| format!("{err:#}"));
+        let no_text: [u8; 3] = [0xff, 0xfe, 0xfd];
+
+        // A request of logs names a table whose log holds spans and says
+        // so. The table is made for spans and has the three as they were
+        // sent; what the request is answered goes by the shape the table
+        // is open in, which is that of another kind than the request's.
+        let name = "acme.asked_as_logs";
+        let file = spans_left(name);
+        std::fs::write(log_of(name).join(LOG_KIND_FILE), b"traces").unwrap();
+        let table = open(name, Signal::Logs).unwrap();
+        let as_spans = table.shape == Shape::Traces;
+        tables.close(name, &table);
+        let made = made_at(&made_in(name)).shape;
+        assert!(
+            as_spans && made == Shape::Traces,
+            "a request of logs said what a table nobody had made is, whose log holds spans: it is made for {made:?} and has {:?} rows, read as logs, where 3 spans were given; its log now says {:?}, and the file of the log is {}",
+            rows_of(&made_in(name), Shape::Otel),
+            says(name),
+            there(&file)
+        );
+        assert_eq!((rows_of(&made_in(name), Shape::Traces), says(name), file.exists()), (Some(3), "traces".to_string(), false));
+
+        // The kind of the log cannot be read, or names none: no request
+        // says it in its place, of whichever kind, and nothing is written
+        // over what the file holds.
+        let name = "acme.kind_not_read";
+        let (file, kind) = (spans_left(name), log_of(name).join(LOG_KIND_FILE));
+        for (held, said) in [(&no_text[..], "the kind of telemetry in the log could not be read from"), (&b"spans"[..], "names no kind of telemetry in the 5 bytes it holds")] {
+            std::fs::write(&kind, held).unwrap();
+            for signal in [Signal::Logs, Signal::Traces] {
+                match open(name, signal) {
+                    Err(err) => assert!(err.contains(said) && err.contains(&kind.display().to_string()), "{err:?}"),
+                    Ok(table) => {
+                        let opened_as = format!("{:?}", table.shape);
+                        tables.close(name, &table);
+                        panic!("a request said what a table nobody had made is, the kind of whose log cannot be read: it was opened as {opened_as}; its log now says {:?}, and the file of the log is {}", says(name), there(&file));
+                    }
+                }
+                assert_eq!((std::fs::read(&kind).unwrap(), file.exists()), (held.to_vec(), true));
+            }
+        }
+
+        // A log without a segment holds no row: the request says what
+        // the table is, as before, and the log is told that kind,
+        // whatever its file held.
+        for (name, held) in [("acme.empty_unread", &no_text[..]), ("acme.empty_other", &b"traces"[..])] {
+            std::fs::create_dir_all(log_of(name)).unwrap();
+            std::fs::write(log_of(name).join(LOG_KIND_FILE), held).unwrap();
+            let table = open(name, Signal::Logs).unwrap_or_else(|err| panic!("a log without a segment was asked its kind, which only rows in it make wanted: {err}"));
+            let as_logs = table.shape == Shape::Otel;
+            tables.close(name, &table);
+            assert!(as_logs && says(name) == "logs", "a log without a segment said what its table is: opened for logs {as_logs}, and the log now says {:?}", says(name));
+        }
+
+        // A log whose directory cannot be listed is not one without a
+        // segment: the request does not say what the table is then
+        // either, and what the log says is not written over.
+        let name = "acme.not_listed";
+        let (file, kind) = (spans_left(name), log_of(name).join(LOG_KIND_FILE));
+        let shard = file.parent().unwrap().to_path_buf();
+        std::fs::write(&kind, b"traces").unwrap();
+        if lists_what_nobody_may(&dir) {
+            println!("skipped: whoever runs the tests may list every directory, so that no log can be made one that a request cannot list");
+        } else {
+            std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let ended = open(name, Signal::Logs).map(|table| tables.close(name, &table));
+            std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let err = ended.expect_err("a request that cannot list the log of the table it names");
+            assert!(err.contains(&format!("the directory {} of the log could not be listed", shard.display())), "{err}");
+            assert_eq!((says(name), file.exists()), ("traces".to_string(), true), "a request that could not list a log took it for one without a segment, and told it the request's kind");
+        }
+
+        // Whether the table is made cannot be asked, where its metadata
+        // does not read: the opening ends at that, and is not gone on
+        // with as for a table that nobody has made.
+        let name = "acme.not_asked";
+        let (file, kind) = (spans_left(name), log_of(name).join(LOG_KIND_FILE));
+        std::fs::write(&kind, no_text).unwrap();
+        std::fs::create_dir_all(made_in(name).join("metadata")).unwrap();
+        std::fs::write(made_in(name).join("metadata").join("v1.metadata.json"), b"no metadata").unwrap();
+        match open(name, Signal::Logs) {
+            Err(err) => assert!(!err.contains("the kind of telemetry in the log could not be read"), "a table of which it could not be asked whether it is made was taken for one that nobody has made: {err:?}"),
+            Ok(table) => {
+                tables.close(name, &table);
+                panic!("a table was opened of which it could not be asked whether it is made");
+            }
+        }
+        assert_eq!((std::fs::read(&kind).unwrap(), file.exists()), (no_text.to_vec(), true));
+
+        drop(shards);
+        tables.shutdown().unwrap();
+        engine.shutdown().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

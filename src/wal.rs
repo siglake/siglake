@@ -3963,9 +3963,10 @@ mod tests {
         std::fs::remove_dir(&file).unwrap();
         // What reads and is no name is not taken for one: zero bytes
         // where the name was, which are text to whoever reads them; a
-        // name cut short; one in capitals. The error says how long the
-        // file is, and nothing of what it holds.
-        for no_name in [vec![0u8; 32], name.as_bytes()[..20].to_vec(), b"0123456789ABCDEF0123456789ABCDEF".to_vec()] {
+        // name cut short; one in capitals; one with a letter past `f`;
+        // one a character too long. The error says how long the file
+        // is, and nothing of what it holds.
+        for no_name in [vec![0u8; 32], name.as_bytes()[..20].to_vec(), b"0123456789ABCDEF0123456789ABCDEF".to_vec(), b"0123456789abcdef0123456789abcdeg".to_vec(), format!("{name}0").into_bytes()] {
             std::fs::write(&file, &no_name).unwrap();
             let err = format!("{:#}", log_name(&dir).unwrap_err());
             assert!(err.contains(&unread(&file)) && err.ends_with(&format!("the {} bytes it holds are no name, which is 32 characters of lower-case hexadecimal", no_name.len())), "{err:?}");
