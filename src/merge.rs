@@ -2047,9 +2047,11 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
     // Before a row is read or anything is sent: what the sources'
     // directories say one word's positions would come to in the index of
     // the file, which holds so much of one word and no more. An index of
-    // every row, or none: where a source has none no index is read, of
-    // whichever source, as none is merged. On a thread of its own, as
-    // whatever reads a directory through is.
+    // every row, or none: where a source has none no directory is read,
+    // of whichever source, as no index is merged. Each source's index has
+    // been opened by now, whole or by its end, and one that did not open
+    // has failed the merge whatever the others have. On a thread of its
+    // own, as whatever reads a directory through is.
     let stored = opened.iter().fold(0u64, |bytes, s| bytes.saturating_add(s.file.size));
     let (mut opened, within) = tokio::task::spawn_blocking(move || {
         let within = match opened.iter().all(|s| s.index.is_some()) {
@@ -8721,8 +8723,15 @@ pub(crate) mod tests {
         // Planned again as it was, and refused again before its work.
         merger.plan(&mut table).await;
         merger.drain_all(&mut table).await;
-        assert_eq!((merger.bound_for_positions(), said(&metrics)), (Some(POSITIONS_BOUND_LEAST), (1, 1, 1, 1, POSITIONS_BOUND_LEAST)), "{:?}", merger.told);
-        assert!(matches!(merger.told.as_slice(), [_, failed] if failed.starts_with("a merge of old files failed, for the first time, and is tried again in ") && failed.ends_with(&refused.to_string())), "{:?}", merger.told);
+        // It waits 20 ms here, which may be over by now: it is counted
+        // as waiting only while it waits.
+        let (refusals, failures, waiting, tables, bytes) = said(&metrics);
+        assert_eq!((merger.bound_for_positions(), refusals, failures, tables, bytes), (Some(POSITIONS_BOUND_LEAST), 1, 1, 1, POSITIONS_BOUND_LEAST), "{:?}", merger.told);
+        assert!(waiting == 1 || (waiting == 0 && merger.waits().is_zero()), "{waiting} waiting, {:?}", merger.waits());
+        // The line that says so ends with what was reckoned for the merge,
+        // as it is given by hand.
+        let reckons = format!("{refused}. `--merge-max-file-gib {}` ({reckoned} bytes) was reckoned for this merge, under the least a table's bound is lowered to by itself: given that or less by hand, these commits are planned within it, and a file of half as much or more is left as it is", reckoned as f64 / (1u64 << 30) as f64);
+        assert!(matches!(merger.told.as_slice(), [_, failed] if failed.starts_with("a merge of old files failed, for the first time, and is tried again in ") && failed.ends_with(&reckons)), "{:?}", merger.told);
         let files: Vec<u64> = table.list_files().await.unwrap().iter().flat_map(|files| files.iter().map(|f| f.rows)).collect();
         assert_eq!((files, metrics.old_merges.load(Relaxed)), (vec![4000; 6], 0));
         drop(merger);
@@ -8735,6 +8744,14 @@ pub(crate) mod tests {
     /// does not read fails no such merge, ahead of the source without one
     /// or behind it, at hand or in the store. Where every source has an
     /// index, one that does not read fails the merge.
+    ///
+    /// At hand that is the whole of it. In the store it is the directory
+    /// that is not read: each source's index is opened before the merge
+    /// asks whether every source has one, whole where it is of 4 MiB or
+    /// less, as this one of 28 bytes is, and else by its end, which is
+    /// parsed there. A large index whose end does not read fails the
+    /// merge at its opening, with or without a source that has none, as
+    /// it always has.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_merge_reads_no_index_where_a_source_has_none() {
         /// The two files in the store under `name`, with these indexes.

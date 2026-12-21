@@ -216,27 +216,36 @@ pub(crate) const ALIKE_PLAIN: u32 = 5;
 /// table's merges to ([`Merger::hold`]): one that reckons less lowers the
 /// bound to this and no further.
 ///
-/// What a bound leaves as it is, a file of half of it or more and a
-/// commit whose files pass it together, is settled
-/// ([`crate::merge::settled`]), and settled commits are listed in
-/// gathered manifests, whose files no merge takes again
-/// ([`crate::upkeep::gather`]). So what is left for a bound is, once
-/// gathered, left for good: no start and no larger bound brings it back
-/// into a merge. A bound that went down with whatever was reckoned would
-/// leave ordinary small files so, after one burst of rows that carry much
-/// of one word for a stored byte.
+/// What a bound leaves as it is, it leaves by the commit. A commit with
+/// a file of half the bound or more, and one whose files pass the bound
+/// together, is settled whole ([`crate::merge::settled`]), and settled
+/// commits are listed in gathered manifests, whose files no merge takes
+/// again ([`crate::upkeep::gather`]). So what is left for a bound is,
+/// once gathered, left for good: no start and no larger bound brings it
+/// back into a merge. That is a file alone in its commit from half the
+/// bound up, and every file of a commit of several, whatever its size,
+/// where one of them is of half the bound or they pass the bound
+/// together. A commit is a batch of ingest, or what one merge put in the
+/// table, which is a large file and a small one where its rows were of
+/// two days. A bound that went down with whatever was reckoned would
+/// leave a table's ordinary small files so, after one burst of rows that
+/// carry much of one word for a stored byte.
 ///
-/// At a gibibyte what is left for good is a file of 512 MiB stored or
+/// At a gibibyte a file left alone in its commit is of 512 MiB stored or
 /// more. That is over ten million rows of logs as a billion of them are
 /// stored here, at 42 bytes a row, which is what a merge behind ingest
 /// aims for; and of whole conversations sent as one record each it is
-/// some twenty of a worker's files, at 27 MB. Those conversations reckon
-/// 4.2 GB, four times this: a table comes down to it only where a stored
-/// byte carries four times as much of one word as theirs does, fewer
-/// than 0.286 stored bytes for a byte of the word's positions where they
-/// have 1.12. And a merge refused at it has failed as any other that
-/// fails, with its wait: what it cost is its sources' footers and
-/// directories, not their rows.
+/// some twenty of a worker's files, at 27 MB. Smaller files are left
+/// with it only in the commits of several that it settles: beside a file
+/// of 512 MiB, or a gibibyte of them in one commit. Those conversations
+/// reckon 4.2 GB, four times this: a table comes down to it only where a
+/// stored byte carries four times as much of one word as theirs does,
+/// fewer than 0.286 stored bytes for a byte of the word's positions
+/// where they have 1.12. And a merge refused at it has failed as any
+/// other that fails, with its wait, and says what was reckoned for it
+/// ([`Merger::fail`]): what it cost is its sources' footers and their
+/// indexes' directories, an index of 4 MiB or less being read whole, and
+/// not their rows.
 pub(crate) const POSITIONS_BOUND_LEAST: u64 = 1 << 30;
 
 #[cfg(test)]
@@ -609,6 +618,14 @@ impl Merger {
             (true, true, _, _) => said_of_one_left(tried, did, "this compactor is handing the table over and begins nothing more of it", err),
             (true, false, true, _) => said_of_one_left(tried, did, "this compactor is stopping and begins nothing more", err),
         };
+        // A refusal for one word's positions that has failed
+        // ([`Merger::hold`]): what was reckoned for its merge, as it is
+        // given by hand, which no other line says once a table is at the
+        // least it is held to and none says under a bound given below it.
+        let said = match err.downcast_ref::<PastPositions>().and_then(PastPositions::bound) {
+            Some(bound) => format!("{said}. `--merge-max-file-gib {}` ({bound} bytes) was reckoned for this merge, under the least a table's bound is lowered to by itself: given that or less by hand, these commits are planned within it, and a file of half as much or more is left as it is", bound as f64 / (1u64 << 30) as f64),
+            None => said,
+        };
         eprintln!("{said}");
         #[cfg(test)]
         self.told.push(said);
@@ -632,9 +649,9 @@ impl Merger {
     /// The bound is this process's. Started again, the merger plans by
     /// what it was told, and the first merge that takes files left as they
     /// are for this bound alone is refused before its work, which reads
-    /// their footers and directories and no row, and the bound is found
-    /// again. What was gathered under it is not: see
-    /// [`POSITIONS_BOUND_LEAST`].
+    /// their footers and their indexes' directories (an index of 4 MiB or
+    /// less whole) and no row, and the bound is found again. What was
+    /// gathered under it is not: see [`POSITIONS_BOUND_LEAST`].
     ///
     /// A refusal that lowers nothing is answered too where its merge's
     /// sources come to more stored bytes than the bound in force: it was
@@ -644,14 +661,18 @@ impl Merger {
     /// within the bound. No plan makes a merge whose sources pass the
     /// bound it is given: a commit whose files pass it together waits for
     /// no merge ([`Policy::waits`]), and a run of commits is cut where one
-    /// more would take it past ([`crate::merge::plan`]). So a merge
-    /// refused twice was planned within the bound the second time, and
-    /// then lowers it or has failed: the refusals answered here end.
+    /// more would take it past ([`crate::merge::plan`]). That is said of
+    /// merges; a fold, which writes rows anew, never raises this refusal.
+    /// So a merge refused twice was planned within the bound the second
+    /// time, and then lowers it or has failed: the refusals answered here
+    /// end.
     ///
     /// Every other is a failure like any other, with its wait: one that
     /// does not say what its merge's sources came to, and one of a merge
     /// within the bound that lowers nothing, which is one met at the least
-    /// a table is held to or under a bound given by hand below that.
+    /// a table is held to or under a bound given by hand below that. The
+    /// line of such a failure says what was reckoned for its merge
+    /// ([`Merger::fail`]).
     fn hold(&mut self, tried: &Tried, err: &anyhow::Error) -> bool {
         let Some(past) = err.downcast_ref::<PastPositions>() else { return false };
         let Some(reckoned) = past.bound() else { return false };
@@ -1663,6 +1684,19 @@ mod tests {
         let mut by_hand = Merger::new(cfg(1000), store.clone(), Shape::Otel, false, metrics.clone(), None);
         assert!(!by_hand.hold(&tried, &refused(2 * POSITIONS_MOST, 800)));
         assert_eq!((by_hand.cfg.policy.max_file_bytes, by_hand.bound_for_positions(), said(&metrics), by_hand.told.len()), (1000, None, (2, 0, 0), 0));
+        // What it is then said to have failed with ends with what was
+        // reckoned for it, as it is given by hand: no other line says it
+        // under such a bound. One that does not say its merge's bytes
+        // reckons nothing, and a failure of another kind says none of this.
+        by_hand.fail(&tried, "failed", &refused(2 * POSITIONS_MOST, 800));
+        let reckoned = format!("(a merge of 4 files of 800 bytes stored). `--merge-max-file-gib {}` (350 bytes) was reckoned for this merge, under the least a table's bound is lowered to by itself: given that or less by hand, these commits are planned within it, and a file of half as much or more is left as it is", 350.0 / (1u64 << 30) as f64);
+        assert!(matches!(by_hand.told.as_slice(), [said] if said.starts_with("a merge of old files failed, for the first time, and is tried again in ") && said.ends_with(&reckoned)), "{:?}", by_hand.told);
+        let given: f64 = by_hand.told[0].split("`--merge-max-file-gib ").nth(1).unwrap().split('`').next().unwrap().parse().unwrap();
+        assert_eq!(Policy::bytes_of_gib(given), 350);
+        by_hand.fail(&tried, "failed", &refused(2 * POSITIONS_MOST, 0));
+        by_hand.fail(&tried, "failed", &anyhow::anyhow!("the store is away"));
+        assert!(matches!(by_hand.told.as_slice(), [_, unsaid, away] if unsaid.ends_with("which holds 4294967295 of one word (a merge of 4 files of 0 bytes stored)") && away.ends_with("the store is away")), "{:?}", by_hand.told);
+        assert_eq!((by_hand.cfg.policy.max_file_bytes, by_hand.bound_for_positions(), said(&metrics)), (1000, None, (2, 0, 0)));
         // Given none: what is reckoned, here seven of the sixteen
         // gibibytes of which eight fit.
         let mut free = Merger::new(cfg(0), store.clone(), Shape::Otel, false, metrics.clone(), None);

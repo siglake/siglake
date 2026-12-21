@@ -1380,9 +1380,11 @@
   its beginning for as long as its sources stood, by a server and by a
   compactor alike: half a second after it first failed, twice as long after
   each time more, half a minute at the most. A compactor told to stop when it
-  is idle (`--until-idle-secs`) could stop within one of those waits, and
-  then said nothing of the merge it left. No row was lost and every question
-  was answered:
+  is idle (`--until-idle-secs`) could stop within one of those waits: its
+  log had a line for each failure and its report counted them
+  (`merge_failures`), but nothing at its stopping said that a merge was
+  left, and its status was zero. No row was lost and every question was
+  answered:
   the files it would have put together stayed as they were, and were asked
   one by one. It takes rows with many words that no other row has. Of
   made-up rows with 16 such words each (173 bytes of dictionary a row) the
@@ -1449,17 +1451,31 @@
   and, of a compactor, `max_file_bytes_for_positions` in its report).
 
   No refusal lowers a bound under 1 GiB, since what a bound leaves as it
-  is is left for good: a file of half the bound or more, or a commit
-  whose files pass the bound together, is settled, settled commits are
-  gathered, and no merge takes a file of a gathered manifest again,
-  whatever bound comes after. At 1 GiB that is a file of 512 MiB or
-  more. A merge refused within 1 GiB has failed, as any merge that
-  fails in this release: it waits by itself and longer each time, and a
-  compactor told to stop when it is idle stops with it owed once it has
-  failed five times running in the same way; each try costs its files'
-  footers and their indexes' directories, and no row. The bound itself
-  is not kept across a start: it is found again at the first merge of
-  files left for it alone and not yet gathered, which is refused before
+  is is left for good, and by the commit: a commit with a file of half
+  the bound or more, or whose files pass the bound together, is settled
+  whole, settled commits are gathered, and no merge takes a file of a
+  gathered manifest again, whatever bound comes after. At 1 GiB a file
+  alone in its commit is left from 512 MiB up; in a commit of several,
+  which a batch of ingest is, each file is left whatever its size where
+  one of them is of 512 MiB or they pass 1 GiB together. So a table
+  whose rows carry four times as much of one word for a stored byte as
+  the conversations above is not merged in ever smaller parts: its
+  merge fails until an operator acts. It is refused
+  before its work each time, which costs its files' footers and their
+  indexes' directories (an index of 4 MiB or less is read whole) and no
+  row. It waits by itself as any merge that fails in this release:
+  half a second, twice as long after each time more, five minutes at
+  the most, with a line in the log for each try, which says the
+  `--merge-max-file-gib` reckoned for that merge. A server goes on
+  trying it for as long as it runs; a compactor told to stop when it is
+  idle stops with it owed after five failures in the same way, with a
+  status that is not zero; and `siglake loadgen --wait-merged` does not
+  take such a table for one at rest. Given that figure or less by hand,
+  the table's merges are planned within it, with what such a bound
+  leaves as it is, and one refused within it fails in the same way. The
+  bound itself is not kept: it is one process's, for as long as it has
+  the table open, and is found again at the merges of files left for it
+  alone and not yet gathered, each of which is refused before
   a row is read. `siglake merge` holds nothing between its runs, and one
   that is refused ends with the `--max-file-gib` to give it, which is
   reckoned from that merge and under which a later run may be refused in
