@@ -3173,20 +3173,36 @@ mod tests {
     }
 
     /// The same of the runtime `questions` is the handle of.
+    ///
+    /// The tasks are begun one at a time, each when the one before it has
+    /// begun, so that a thread that comes for one finds it alone among
+    /// them on the queue the threads share. Begun together, two may be
+    /// taken by one thread, which runs the first and keeps the second on
+    /// its own queue (tokio takes more than one from the shared queue
+    /// where more than one waits). The first never gives its thread up,
+    /// and tokio does not promise that another thread comes for what
+    /// waits behind it: a thread that is not let look for work, another
+    /// being counted as looking, goes to sleep without a look, and the
+    /// one that found the work wakes another only if one sleeps at that
+    /// moment. Then this waited for ever for the second to begin, which
+    /// was seen once. A task that waits alone on the shared queue, with a
+    /// thread free, is found: that much tokio does promise.
     fn every_thread_of(questions: &tokio::runtime::Handle, threads: usize) -> Taken {
         let taken = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let begun = Arc::new(AtomicU64::new(0));
-        for _ in 0..threads {
-            let (taken, begun) = (taken.clone(), begun.clone());
-            questions.spawn(async move {
-                begun.fetch_add(1, Relaxed);
-                while taken.load(Relaxed) {
-                    std::hint::spin_loop();
+        for nth in 1..=threads as u64 {
+            questions.spawn({
+                let (taken, begun) = (taken.clone(), begun.clone());
+                async move {
+                    begun.fetch_add(1, Relaxed);
+                    while taken.load(Relaxed) {
+                        std::hint::spin_loop();
+                    }
                 }
             });
-        }
-        while begun.load(Relaxed) < threads as u64 {
-            std::thread::sleep(Duration::from_millis(1));
+            while begun.load(Relaxed) < nth {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         Taken(taken)
     }
