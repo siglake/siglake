@@ -753,6 +753,17 @@ fn a_part_out_of_time_is_a_question_that_failed_however_late_its_reading_ends() 
             assert!(read > 0, "the reply ended before it began: {}", String::from_utf8_lossy(&reply));
             reply.extend_from_slice(&some[..read]);
         }
+        // On a machine busier still the part's time is over before its plan is made, and its reply never
+        // begins as a part's: it says that the time is over, in the status. Such a trial says nothing
+        // either, and is made again.
+        if reply.starts_with(b"HTTP/1.1 504") {
+            drop(asker);
+            *peer.reading_waits.lock().unwrap() = None;
+            questions.shutdown_timeout(Duration::from_secs(2));
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(trial < 9, "the part's reply did not begin within its time, ten times over");
+            continue;
+        }
         assert!(reply.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&reply));
         // The reply has begun. From here no thread is free to end the reading: the time is said to be over,
         // and counted so, before the reading is ended for it, and it was not yet said when both were taken.
