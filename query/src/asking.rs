@@ -36,6 +36,14 @@
 //!   question's failure ([`Lost`]): what was worked out of its rows cannot
 //!   be taken back. Such a question is asked again of this reader alone,
 //!   once, where nothing of its answer was given to its asker.
+//! - A part's reply ends with what answering the part took, as a reader
+//!   says of any question. What its plan left its scans to read and what
+//!   it read of the store are added to this reader's own, so what is said
+//!   of answering the question is the sum of its parts ([`Divided`]). A
+//!   sort that keeps a few rows is done with a part when it has the rows
+//!   it wants of it, before it asks for the part's end: a batch of such a
+//!   part is handed on once what follows it has come, so a part of one
+//!   batch has said what it took by then.
 //!
 //! - This reader says when the question's time is over, and lets go of
 //!   every part then. A part is told the time its question has left and a
@@ -154,6 +162,24 @@ pub struct Asks {
     left_out: Duration,
     /// The name the peers are looked up by, where they are.
     named: Option<Named>,
+    /// What it has asked of them since it started.
+    counts: Counts,
+}
+
+/// What a reader has asked of its peers since it started, as `/metrics`
+/// says it ([`Asks::asked`]).
+#[derive(Default)]
+struct Counts {
+    /// The questions it asked in parts.
+    questions: AtomicU64,
+    /// The parts of those that it asked of peers: all but its own.
+    parts: AtomicU64,
+    /// Those of them it ran in the peer's place.
+    here: AtomicU64,
+    /// And those that were lost when rows of theirs had been handed on,
+    /// or that it could not run in the peer's place: each the failure of
+    /// its question as it was asked in parts ([`Lost`]).
+    lost: AtomicU64,
 }
 
 impl fmt::Debug for Asks {
@@ -288,7 +314,7 @@ impl Asks {
         // and no longer, which is the question's to say and not the
         // client's: an aggregate's part sends nothing while it works.
         let peers_of = clients.into_iter().map(|(said, client)| Arc::new(Peer { said, id: String::new(), client: client.waiting(None), out: Mutex::new(None), doubted: AtomicBool::new(false) })).collect();
-        Asks { peers: Mutex::new(peers_of), secret: peers.borne(), id: borne(peers.id()), floor, left_out, named: None }
+        Asks { peers: Mutex::new(peers_of), secret: peers.borne(), id: borne(peers.id()), floor, left_out, named: None, counts: Counts::default() }
     }
 
     /// Of the readers that `name` answers (`http://name:port`), looked up
@@ -324,7 +350,7 @@ impl Asks {
     /// its own, and nothing passes a wire.
     pub(crate) fn by(said: String, lookup: Lookup, reach: Reach, peers: &Peers, floor: u64, left_out: Duration) -> Asks {
         let named = Named { said, lookup, reach, looked: Default::default(), failed: AtomicU64::new(0) };
-        Asks { peers: Mutex::new(Vec::new()), secret: peers.borne(), id: borne(peers.id()), floor, left_out, named: Some(named) }
+        Asks { peers: Mutex::new(Vec::new()), secret: peers.borne(), id: borne(peers.id()), floor, left_out, named: Some(named), counts: Counts::default() }
     }
 
     /// Begin looking the peers' name up: now, and every
@@ -508,6 +534,29 @@ impl Asks {
         (self.at_hand().len(), self.named.as_ref().map_or(0, |named| named.failed.load(Relaxed)))
     }
 
+    /// What this reader has asked of its peers since it started: the
+    /// questions it asked in parts, the parts of those that it asked of
+    /// peers, those of them it ran in the peer's place, and those that
+    /// were lost ([`Counts`]).
+    pub(crate) fn asked(&self) -> [u64; 4] {
+        let Counts { questions, parts, here, lost } = &self.counts;
+        [questions, parts, here, lost].map(|count| count.load(Relaxed))
+    }
+
+    /// A question is asked in `of` parts, all but this reader's own of its
+    /// peers.
+    pub(crate) fn in_parts(&self, of: usize) {
+        self.counts.questions.fetch_add(1, Relaxed);
+        self.counts.parts.fetch_add(of.saturating_sub(1) as u64, Relaxed);
+    }
+
+    /// This reader runs a part of the question that `divided` is of in the
+    /// place of the peer it was asked of.
+    pub(crate) fn runs_here(&self, divided: &Divided) {
+        divided.here.fetch_add(1, Relaxed);
+        self.counts.here.fetch_add(1, Relaxed);
+    }
+
     /// The bytes a question is forecast to read from which it is asked in
     /// parts.
     pub(crate) fn floor(&self) -> u64 {
@@ -673,13 +722,71 @@ pub(crate) struct Divided {
     pub(crate) of: usize,
     /// Which of the places its plan is cut at.
     pub(crate) cut: Kind,
+    /// Whether a part gives its rows when it has read all it reads, and
+    /// its end with them: the parts of a sort that keeps a few rows
+    /// ([`crate::shared::Cut::keeps_a_few`]). The plan of the answer is
+    /// done with such a part when it has the rows it wants of it, which
+    /// may be before it asks for the part's end; so a batch of one is
+    /// handed on once what follows it has come ([`Coming::next`]), and a
+    /// part that gave its few rows in one batch has said what it took
+    /// when they are handed on.
+    pub(crate) at_their_ends: bool,
     /// The parts this reader ran in a peer's place.
     pub(crate) here: AtomicUsize,
+    /// What the peers' parts said they took ([`Divided::told`]).
+    took: Took,
 }
 
+/// What the parts of a question that its reader's peers answered took, as
+/// each said at its end, summed: how many of them said, what their plans
+/// left their scans to read ([`PLANNED`]) and the bytes they read of the
+/// store.
+#[derive(Debug, Default)]
+struct Took {
+    parts: AtomicUsize,
+    planned: [AtomicU64; PLANNED.len()],
+    read: AtomicU64,
+}
+
+/// What a plan left its scans to read, as what is said of answering a
+/// question names each of them under `planned`, in the order a question
+/// counts them in ([`crate::lanes::Question::planned`]).
+pub(crate) const PLANNED: [&str; 5] = ["files", "row_groups", "rows", "bytes", "bytes_at_most"];
+
 impl Divided {
+    /// Of a question asked in `of` parts whose plan is cut at `cut`.
+    pub(crate) fn of(of: usize, cut: Kind, at_their_ends: bool) -> Divided {
+        Divided { of, cut, at_their_ends, here: AtomicUsize::new(0), took: Took::default() }
+    }
+
+    /// How the question was asked: of how many parts, where its plan was
+    /// cut, how many of the parts this reader ran in a peer's place, and
+    /// how many of its peers' parts are in the sums of what answering it
+    /// took ([`Divided::took`]).
     pub(crate) fn said(&self) -> Value {
-        json!({"of": self.of, "cut": self.cut.to_string(), "run_here": self.here.load(Relaxed)})
+        json!({"of": self.of, "cut": self.cut.to_string(), "run_here": self.here.load(Relaxed), "summed": self.took.parts.load(Relaxed)})
+    }
+
+    /// A peer's part ended whole, and its reply says in `stats` what
+    /// answering it took, as a reader says of any question: what the
+    /// part's plan left its scans to read and what it read of the store
+    /// are the question's, with this reader's own.
+    fn told(&self, stats: &Value) {
+        let said = |of: Option<&Value>| of.and_then(Value::as_u64).unwrap_or(0);
+        for (sum, key) in self.took.planned.iter().zip(PLANNED) {
+            sum.fetch_add(said(stats.get("planned").and_then(|planned| planned.get(key))), Relaxed);
+        }
+        self.took.read.fetch_add(said(stats.get("read_bytes")), Relaxed);
+        self.took.parts.fetch_add(1, Relaxed);
+    }
+
+    /// What the peers' parts took, of those that said so before the
+    /// answer was done: what their plans left their scans to read, each
+    /// of [`PLANNED`], and the bytes they read of the store. A part this
+    /// reader ran in a peer's place is not in it: that is this reader's
+    /// own work, counted to its question as its own part is.
+    pub(crate) fn took(&self) -> ([u64; PLANNED.len()], u64) {
+        (std::array::from_fn(|nth| self.took.planned[nth].load(Relaxed)), self.took.read.load(Relaxed))
     }
 }
 
@@ -769,6 +876,17 @@ impl Read {
         self.batches.pop_front()
     }
 
+    /// How many batches of rows have come and were not taken.
+    fn waiting(&self) -> usize {
+        self.batches.len()
+    }
+
+    /// What the reply's last frame says answering the part took, where it
+    /// has come and says so.
+    fn took(&self) -> Option<&Value> {
+        self.ended.as_ref()?.get("stats")
+    }
+
     /// How the part ended, the reply's body having ended. `Err` where the
     /// reply does not say: it was cut short, within a frame or before the
     /// last one; or where what it says is not what came: its Arrow stream
@@ -833,6 +951,11 @@ pub(crate) struct Coming {
     pub(crate) schema: SchemaRef,
     pub(crate) terms: String,
     pub(crate) cut: String,
+    /// The reply has ended, and says that the part ended whole.
+    whole: bool,
+    /// What the reply says the part took, from when it has ended whole
+    /// until that is taken from here.
+    took: Option<Value>,
 }
 
 impl Coming {
@@ -860,24 +983,32 @@ impl Coming {
         };
         let beside = |key: &str| schema.metadata().get(key).cloned().ok_or_else(|| format!("the reply does not say {key} beside its columns"));
         let (terms, cut) = (beside(TERMS)?, beside(CUT)?);
-        Ok(Coming { from, asks, part, of, reply, read, schema, terms, cut })
+        Ok(Coming { from, asks, part, of, reply, read, schema, terms, cut, whole: false, took: None })
     }
 
     /// The next batch of the part's rows, `None` once the part has ended
-    /// whole. `Err` says why it did not.
-    async fn next(&mut self) -> std::result::Result<Option<RecordBatch>, NoPart> {
+    /// whole. `Err` says why it did not. With `followed`, a batch is given
+    /// once what follows it has come, another batch or the part's end: so
+    /// the last batch of a part is given when the part is known to have
+    /// ended whole, and a part that ends otherwise has given none of the
+    /// rows that came last.
+    async fn next(&mut self, followed: bool) -> std::result::Result<Option<RecordBatch>, NoPart> {
         loop {
-            if let Some(batch) = self.read.next() {
-                return Ok(Some(batch));
+            if self.read.waiting() > usize::from(followed && !self.whole) {
+                return Ok(self.read.next());
+            }
+            if self.whole {
+                return Ok(None);
             }
             match self.reply.chunk().await {
                 Ok(Some(bytes)) => self.read.take(&bytes)?,
-                Ok(None) => {
-                    return match self.read.end()? {
-                        Whole::Yes => Ok(None),
-                        Whole::No { kind, error } => Err(NoPart::said(&kind, format!("{error} ({kind})"))),
+                Ok(None) => match self.read.end()? {
+                    Whole::Yes => {
+                        self.whole = true;
+                        self.took = Some(self.read.took().cloned().unwrap_or(Value::Null));
                     }
-                }
+                    Whole::No { kind, error } => return Err(NoPart::said(&kind, format!("{error} ({kind})"))),
+                },
                 Err(failure) => return Err(NoPart::peers(failure.message)),
             }
         }
@@ -996,34 +1127,50 @@ impl ExecutionPlan for PartExec {
                 let mut reading = reading;
                 loop {
                     match reading {
-                        Reading::Theirs(mut coming, handed) => match coming.next().await {
-                            Ok(Some(batch)) => {
-                                let batch = RecordBatch::try_new(columns.clone(), batch.columns().to_vec())?;
-                                return Ok(Some((batch, Reading::Theirs(coming, true))));
+                        Reading::Theirs(mut coming, handed) => {
+                            let next = coming.next(divided.at_their_ends).await;
+                            // What the part took is the question's from
+                            // when its reply has ended whole, whether or
+                            // not the plan asks for anything after the
+                            // rows it is handed now.
+                            if let Some(took) = coming.took.take() {
+                                divided.told(&took);
                             }
-                            Ok(None) => return Ok::<_, DataFusionError>(None),
-                            Err(why) => {
-                                coming.asks.gave_none(&coming.from, &why);
-                                let why = why.why;
-                                let (from, part, of) = (coming.from.said.clone(), coming.part, coming.of);
-                                // The reply is let go of, and with it
-                                // what the peer still does for the part.
-                                drop(coming);
-                                let lost = move |why: String| DataFusionError::External(Box::new(Lost { from: from.clone(), part, of, why }));
-                                if handed {
-                                    return Err(lost(format!("after some of its rows had come, {why}")));
+                            match next {
+                                Ok(Some(batch)) => {
+                                    let batch = RecordBatch::try_new(columns.clone(), batch.columns().to_vec())?;
+                                    return Ok(Some((batch, Reading::Theirs(coming, true))));
                                 }
-                                // Lost with none of its rows handed on:
-                                // the part is run here. What stands in
-                                // the way of that is told as the loss,
-                                // so that the question is asked again
-                                // alone and says its own fault, if it
-                                // has one.
-                                divided.here.fetch_add(1, Relaxed);
-                                let ours = here(context.clone()).await.map_err(|err| lost(format!("{why}; and this reader did not run the part in its place: {err}")))?;
-                                reading = Reading::Ours(ours);
+                                Ok(None) => return Ok::<_, DataFusionError>(None),
+                                Err(why) => {
+                                    coming.asks.gave_none(&coming.from, &why);
+                                    let why = why.why;
+                                    let (asks, from, part, of) = (coming.asks.clone(), coming.from.said.clone(), coming.part, coming.of);
+                                    // The reply is let go of, and with it
+                                    // what the peer still does for the part.
+                                    drop(coming);
+                                    let lost = {
+                                        let asks = asks.clone();
+                                        move |why: String| {
+                                            asks.counts.lost.fetch_add(1, Relaxed);
+                                            DataFusionError::External(Box::new(Lost { from: from.clone(), part, of, why }))
+                                        }
+                                    };
+                                    if handed {
+                                        return Err(lost(format!("after some of its rows had come, {why}")));
+                                    }
+                                    // Lost with none of its rows handed on:
+                                    // the part is run here. What stands in
+                                    // the way of that is told as the loss,
+                                    // so that the question is asked again
+                                    // alone and says its own fault, if it
+                                    // has one.
+                                    asks.runs_here(&divided);
+                                    let ours = here(context.clone()).await.map_err(|err| lost(format!("{why}; and this reader did not run the part in its place: {err}")))?;
+                                    reading = Reading::Ours(ours);
+                                }
                             }
-                        },
+                        }
                         Reading::Ours(mut ours) => {
                             return match ours.next().await {
                                 Some(Ok(batch)) => Ok(Some((RecordBatch::try_new(columns.clone(), batch.columns().to_vec())?, Reading::Ours(ours)))),
@@ -1117,20 +1264,32 @@ mod tests {
     /// handed to the wire, and the batches of rows it carries. Two batches
     /// of three rows, and the end that counts them.
     fn reply() -> (Vec<Bytes>, Vec<RecordBatch>) {
+        reply_of(2)
+    }
+
+    /// What the reply of [`reply_of`] says its part took, as a question's
+    /// reader sums it: what its plan left its scans to read, and the bytes
+    /// it read.
+    const TOOK: ([u64; 5], u64) = ([2, 5, 6, 700, 800], 90);
+
+    /// The same of `batches` batches.
+    fn reply_of(batches: i64) -> (Vec<Bytes>, Vec<RecordBatch>) {
         let beside = HashMap::from([(TERMS.to_string(), "the terms".to_string()), (CUT.to_string(), "the cut".to_string())]);
         let schema = Arc::new(Schema::new(vec![Field::new("service_name", DataType::Utf8, true), Field::new("n", DataType::Int64, true)]).with_metadata(beside));
         let batch = |from: i64| {
             let names: Vec<String> = (from..from + 3).map(|n| format!("svc-{n}")).collect();
             RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(names)), Arc::new(Int64Array::from((from..from + 3).collect::<Vec<i64>>()))]).unwrap()
         };
-        let batches = vec![batch(0), batch(3)];
+        let batches: Vec<RecordBatch> = (0..batches).map(|nth| batch(3 * nth)).collect();
         let columns: Vec<String> = schema.fields().iter().map(|field| field.name().clone()).collect();
         let (mut written, first) = Written::begin(Form::Part, &columns, &schema).unwrap();
         let mut frames = vec![first];
         for batch in &batches {
             frames.push(written.rows(batch).unwrap());
         }
-        frames.push(written.end(6, false, &json!({"elapsed_ms": 1})).unwrap());
+        let ([files, row_groups, rows, bytes, most], read) = TOOK;
+        let took = json!({"elapsed_ms": 1, "planned": {"files": files, "row_groups": row_groups, "rows": rows, "bytes": bytes, "bytes_at_most": most, "keeps_few": true, "grouped": false}, "read_bytes": read});
+        frames.push(written.end(3 * batches.len(), false, &took).unwrap());
         (frames, batches)
     }
 
@@ -1267,10 +1426,16 @@ mod tests {
     /// The same, held to `columns` where they are given, and to the
     /// reply's own otherwise.
     async fn part_in(asks: &Arc<Asks>, here: Vec<RecordBatch>, columns: Option<SchemaRef>) -> (std::result::Result<PartExec, String>, Arc<Divided>) {
+        part_as(asks, here, columns, false).await
+    }
+
+    /// The same, of a question whose parts give their rows at their ends
+    /// where `at_their_ends`.
+    async fn part_as(asks: &Arc<Asks>, here: Vec<RecordBatch>, columns: Option<SchemaRef>, at_their_ends: bool) -> (std::result::Result<PartExec, String>, Arc<Divided>) {
         let peer = asks.at_hand().remove(0);
         let asking = Asking { sql: "select 1", bears: None, until: None };
         let coming = asks.ask(&peer, &asking, 1, 2, 0, &BTreeMap::new()).begun().await.map_err(|none| none.why);
-        let divided = Arc::new(Divided { of: 2, cut: Kind::States, here: Default::default() });
+        let divided = Arc::new(Divided::of(2, if at_their_ends { Kind::Sorted } else { Kind::States }, at_their_ends));
         let ran: Here = Arc::new(move |_task: Arc<TaskContext>| -> Pin<Box<dyn Future<Output = Result<SendableRecordBatchStream>> + Send>> {
             let here = here.clone();
             Box::pin(async move {
@@ -1319,7 +1484,54 @@ mod tests {
         assert_eq!(lines(&gave), lines(&batches));
         assert!(gave.iter().all(|batch| batch.schema().fields().iter().all(|field| !field.is_nullable())));
         // Nothing was run here, and the peer is asked the next question as well.
-        assert_eq!((divided.here.load(Relaxed), asks.at_hand().len()), (0, 1));
+        assert_eq!((divided.here.load(Relaxed), asks.at_hand().len(), asks.asked()), (0, 1, [0; 4]));
+    }
+
+    /// What `divided` says of its peers' parts: how many of them are in
+    /// the sums of what they took, and the sums.
+    fn summed(divided: &Divided) -> (u64, ([u64; 5], u64)) {
+        (divided.said()["summed"].as_u64().unwrap(), divided.took())
+    }
+
+    /// The next batch `stream` gives, by its columns.
+    async fn next(stream: &mut SendableRecordBatchStream) -> Option<Vec<Vec<arrow::array::ArrayRef>>> {
+        stream.next().await.map(|batch| lines(&[batch.unwrap()]))
+    }
+
+    #[tokio::test]
+    async fn what_a_part_took_is_its_questions_from_when_its_reply_has_ended_whole() {
+        let (frames, batches) = reply();
+        let nothing = (0, ([0; 5], 0));
+        // A part whose rows are handed on as they come says what it took when the plan has asked for
+        // its end, and not before.
+        let asks_whole = || asks(replies(frames.clone(), frames.len()));
+        let (exec, divided) = part_of(&asks_whole(), batches.clone()).await;
+        let mut stream = exec.unwrap().execute(0, Arc::new(TaskContext::default())).unwrap();
+        for batch in &batches {
+            assert_eq!((next(&mut stream).await, summed(&divided)), (Some(lines(std::slice::from_ref(batch))), nothing));
+        }
+        assert_eq!((next(&mut stream).await, summed(&divided)), (None, (1, TOOK)));
+        // One that gives its rows at its end hands a batch on when what follows it has come: its
+        // last batch with what it took, whether or not the plan asks for anything after those rows.
+        let (exec, divided) = part_as(&asks_whole(), batches.clone(), None, true).await;
+        let mut stream = exec.unwrap().execute(0, Arc::new(TaskContext::default())).unwrap();
+        assert_eq!((next(&mut stream).await, summed(&divided)), (Some(lines(&batches[..1])), nothing));
+        assert_eq!((next(&mut stream).await, summed(&divided)), (Some(lines(&batches[1..])), (1, TOOK)));
+        assert_eq!((next(&mut stream).await, summed(&divided)), (None, (1, TOOK)));
+        // And of one batch, which is all a part of a few rows has: handed on with what the part took.
+        let (few, batch) = reply_of(1);
+        let (exec, divided) = part_as(&asks(replies(few.clone(), few.len())), batch.clone(), None, true).await;
+        let mut stream = exec.unwrap().execute(0, Arc::new(TaskContext::default())).unwrap();
+        assert_eq!((next(&mut stream).await, summed(&divided)), (Some(lines(&batch)), (1, TOOK)));
+        drop(stream);
+        // Lost when its first rows had come and what follows them had not, it has handed none on: it
+        // is run here, where a part whose rows are handed on as they come is the question's failure
+        // then. What a part run here took is no peer's.
+        let asks_short = asks(replies(frames.clone(), 2));
+        let (exec, divided) = part_as(&asks_short, batches[1..].to_vec(), None, true).await;
+        let (gave, ended) = given(exec.unwrap()).await;
+        assert!(ended.is_none(), "{ended:?}");
+        assert_eq!((lines(&gave), divided.here.load(Relaxed), summed(&divided), asks_short.asked()), (lines(&batches[1..]), 1, nothing, [0, 0, 1, 0]));
     }
 
     #[tokio::test]
@@ -1332,7 +1544,7 @@ mod tests {
         let (exec, divided) = part_of(&asks_first, here.clone()).await;
         let (gave, ended) = given(exec.unwrap()).await;
         assert!(ended.is_none(), "{ended:?}");
-        assert_eq!((lines(&gave), divided.here.load(Relaxed), asks_first.at_hand().len()), (lines(&here), 1, 0));
+        assert_eq!((lines(&gave), divided.here.load(Relaxed), asks_first.at_hand().len(), asks_first.asked()), (lines(&here), 1, 0, [0, 0, 1, 0]));
         // It ends after its first rows, which were handed on: the question's failure, in words that
         // name the peer and the part, and nothing is run here.
         let asks_later = asks(replies(frames.clone(), 2));
@@ -1342,7 +1554,7 @@ mod tests {
         assert!(lost(&ended), "{ended}");
         let said = ended.to_string();
         assert!(said.contains("part 1 of 2") && said.contains("a reader of the test") && said.contains("after some of its rows had come"), "{said}");
-        assert_eq!((lines(&gave), divided.here.load(Relaxed), asks_later.at_hand().len()), (lines(&batches[..1]), 0, 0));
+        assert_eq!((lines(&gave), divided.here.load(Relaxed), asks_later.at_hand().len(), asks_later.asked()), (lines(&batches[..1]), 0, 0, [0, 0, 0, 1]));
         assert!(matches!(crate::Unanswered::of(ended), crate::Unanswered::Peer(_)));
         // And one whose reader says what went wrong before any row: run here as well. The peer is left
         // out for what it lacks, room or the time it gives a part, and not for a mistake of the asker's,

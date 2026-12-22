@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.0.3, not yet released
+
+### New
+
+- **The readers of a deployment answer a question together.** A reader
+  that is told its peers asks them for parts of a question that reads a
+  gibibyte or more: each reads a part of the table's rows, and the reader
+  that was asked puts the parts together. Aggregates are asked so, and
+  sorts that keep a few rows by anything but the table's time; the latest
+  rows, rows that would all cross to one reader, and questions of two
+  tables stay the asked reader's. The answer is the one a reader gives
+  alone. A part that a peer refuses, or that is lost before its rows were
+  taken, is run by the reader that asked; a question whose part is lost
+  later is answered again by that reader alone, and fails only where rows
+  of its answer were sent already. Off unless set: a secret every reader
+  is started with (`--peer-secret`, `SIGLAKE_PEER_SECRET_FILE`) and the
+  others' addresses (`--peers`) or a name that answers them all
+  (`--peers-name`, a headless Service: `deploy/k8s/components/peers`),
+  with `--parts-from-mib` for the size from which a question is asked in
+  parts. A reader asks only readers of its own release, so a deployment
+  is upgraded with every question answered. An answer's `stats` say
+  `parts`, and `planned` and `read_bytes` are then the sum of its parts;
+  `/metrics` counts the questions asked in parts, their parts, those run
+  in a peer's place and those lost, and on the reader that answers them
+  the parts among its questions. Tried with up to five readers on one
+  machine, and not yet on several: no published figure is of a question
+  asked in parts ("A question answered by several readers" in
+  docs/running.md).
+
 ## 1.0.2, not yet released
 
 ### Moving from 1.0.1

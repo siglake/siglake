@@ -96,7 +96,9 @@
 //! bears the deployment's secret, once. Without the secret it is refused
 //! (403 of the kind `part`) before anything the body says of the part is
 //! looked at, and counted at `/metrics`
-//! (`siglake_query_parts_refused_without_secret`).
+//! (`siglake_query_parts_refused_without_secret`). The parts it took up
+//! as questions are counted there among its questions and by themselves
+//! (`siglake_query_parts_for_peers`, `siglake_query_parts_refused`).
 //!
 //! The part is a question here as any is: its asker's token is held to
 //! it, it has a place among the questions answered at once and among its
@@ -195,6 +197,14 @@ pub struct Served {
     /// Requests for a part of a question that did not bear the secret of
     /// this reader's deployment: none of them was begun as a question.
     parts_without_secret: AtomicU64,
+    /// The parts of other readers' questions among the questions that
+    /// have ended, answered or not.
+    parts: AtomicU64,
+    /// And among the questions told to come back or refused: a part this
+    /// reader had no place for, one it does not answer as it was asked,
+    /// one its asker's token is not for. The reader that asked runs each
+    /// in its place.
+    parts_refused: AtomicU64,
 }
 
 /// Whether a question stands aside from those under way, as one does
@@ -380,9 +390,11 @@ impl Drop for Question {
         }
         if self.refused {
             served.refused.fetch_add(1, Relaxed);
+            served.parts_refused.fetch_add(u64::from(self.let_go.is_some()), Relaxed);
             return;
         }
         served.ended.fetch_add(1, Relaxed);
+        served.parts.fetch_add(u64::from(self.let_go.is_some()), Relaxed);
         // A part that the reader which asked for it let go of is no
         // question this reader failed ([`LetGo`]).
         let let_go = self.let_go.as_ref().is_some_and(|let_go| let_go.load(Relaxed));
@@ -525,6 +537,15 @@ fn prometheus(engine: &Engine, served: &Served, tables: bool) -> String {
     let (at_hand, lookups_failed) = engine.peers_counted();
     let _ = writeln!(text, "siglake_query_peers_at_hand {at_hand}");
     let _ = writeln!(text, "siglake_query_peers_lookups_failed {lookups_failed}");
+    // And what it has asked of them: the questions it asked in parts, the parts of those that
+    // it asked of peers, those of them it ran in the peer's place, and those that were lost
+    // when some of their rows had been taken, each the failure of its question as it was
+    // asked in parts.
+    let [in_parts, asked, run_here, lost] = engine.parts_asked();
+    let _ = writeln!(text, "siglake_query_questions_in_parts {in_parts}");
+    let _ = writeln!(text, "siglake_query_parts_asked {asked}");
+    let _ = writeln!(text, "siglake_query_parts_run_here {run_here}");
+    let _ = writeln!(text, "siglake_query_parts_lost {lost}");
     let held = engine.questions_memory();
     let _ = writeln!(text, "siglake_query_questions_memory_bytes {held}");
     let _ = writeln!(text, "siglake_query_questions_memory_limit_bytes {}", engine.questions_memory_limit());
@@ -641,6 +662,11 @@ fn questions(served: &Served, text: &mut String) {
     let _ = writeln!(text, "siglake_query_questions_out_of_memory {}", served.out_of_memory.load(Relaxed));
     let _ = writeln!(text, "siglake_query_questions_refused {}", served.refused.load(Relaxed));
     let _ = writeln!(text, "siglake_query_workspace_questions_refused {}", served.workspaces_refused.load(Relaxed));
+    // The parts of other readers' questions among those ([`crate::asking`]): each is one of
+    // the questions counted above as well, but those that did not bear the deployment's
+    // secret, which were begun as nothing.
+    let _ = writeln!(text, "siglake_query_parts_for_peers {}", served.parts.load(Relaxed));
+    let _ = writeln!(text, "siglake_query_parts_refused {}", served.parts_refused.load(Relaxed));
     let _ = writeln!(text, "siglake_query_parts_refused_without_secret {}", served.parts_without_secret.load(Relaxed));
     let _ = writeln!(text, "# TYPE siglake_query_question_seconds histogram");
     for (bound, count) in WITHIN_SECS.iter().zip(within) {
@@ -2090,6 +2116,7 @@ where
                 // asker, which is this reader ([`crate::shared::Peers::its_own`]).
                 Some(_) if peers.is_some_and(|peers| peers.its_own(asker.as_deref())) => {
                     served.refused.fetch_add(1, Relaxed);
+                    served.parts_refused.fetch_add(1, Relaxed);
                     return Ok(unanswered(StatusCode::CONFLICT, "part", "this reader asked for the part itself, and answers no part of its own asking: the address it was asked at is not one reader's"));
                 }
                 Some(_) => (Form::Part, false),
@@ -2144,6 +2171,7 @@ where
                 Ok(places) => places.flatten(),
                 Err(NoPlace { workspace, most }) => {
                     served.refused.fetch_add(1, Relaxed);
+                    served.parts_refused.fetch_add(u64::from(asked.part.is_some()), Relaxed);
                     let why = format!("{most} questions of the workspace {workspace:?} are being answered, as many as may be at once: ask again");
                     let mut response = unanswered(StatusCode::TOO_MANY_REQUESTS, "busy", why);
                     response.headers_mut().insert("retry-after", hyper::header::HeaderValue::from_static("1"));
@@ -2151,6 +2179,7 @@ where
                 }
             };
             let Some(mut question) = served.begin(limits.at_once) else {
+                served.parts_refused.fetch_add(u64::from(asked.part.is_some()), Relaxed);
                 let mut response = unanswered(StatusCode::SERVICE_UNAVAILABLE, "busy", "as many questions are being answered as may be at once: ask again");
                 response.headers_mut().insert("retry-after", hyper::header::HeaderValue::from_static("1"));
                 return Ok(response);
@@ -3449,17 +3478,28 @@ mod tests {
             assert!(text.lines().any(|l| l == line), "{line} in {text}");
         }
         assert!(text.contains("siglake_query_questions_out_of_time 0\nsiglake_query_questions_out_of_memory 0\nsiglake_query_questions_refused 1\n"), "{text}");
-        assert!(text.lines().any(|line| line == "siglake_query_parts_refused_without_secret 0"), "{text}");
-        assert_eq!(text.lines().count(), 9 + WITHIN_SECS.len() + 3);
+        // None of them was a part of another reader's question.
+        assert!(text.contains("siglake_query_parts_for_peers 0\nsiglake_query_parts_refused 0\nsiglake_query_parts_refused_without_secret 0\n"), "{text}");
+        assert_eq!(text.lines().count(), 11 + WITHIN_SECS.len() + 3);
         // A part of another reader's question that had no answer: failed, unless that reader let go of it.
-        for (let_go, counted) in [(false, "siglake_query_questions 3\nsiglake_query_questions_failed 2\n"), (true, "siglake_query_questions 4\nsiglake_query_questions_failed 2\n")] {
+        // A part either way, and one of the reader's questions.
+        for (let_go, counted, parts) in [(false, "siglake_query_questions 3\nsiglake_query_questions_failed 2\n", 1), (true, "siglake_query_questions 4\nsiglake_query_questions_failed 2\n", 2)] {
             let mut part = served.begin(None).unwrap();
             part.let_go = Some(Arc::new(AtomicBool::new(let_go)));
             drop(part);
             let mut text = String::new();
             questions(&served, &mut text);
             assert!(text.starts_with(&format!("siglake_query_questions_under_way 0\n{counted}")), "let go of {let_go}: {text}");
+            assert!(text.contains(&format!("siglake_query_parts_for_peers {parts}\nsiglake_query_parts_refused 0\n")), "let go of {let_go}: {text}");
         }
+        // And one that was refused is a question refused, and a part refused.
+        let mut part = served.begin(None).unwrap();
+        part.let_go = Some(Arc::new(AtomicBool::new(false)));
+        part.refused();
+        drop(part);
+        let mut text = String::new();
+        questions(&served, &mut text);
+        assert!(text.contains("siglake_query_questions_refused 2\n") && text.contains("siglake_query_parts_for_peers 2\nsiglake_query_parts_refused 1\n"), "{text}");
     }
 
     /// An endpoint served, with `threads` threads for its questions: where

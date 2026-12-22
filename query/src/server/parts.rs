@@ -927,11 +927,14 @@ async fn a_part_has_a_place_among_the_questions_answered_at_once_or_is_told_to_c
     assert_eq!((response.status(), response.headers().get("retry-after").map(|after| after.as_bytes())), (StatusCode::SERVICE_UNAVAILABLE, Some(&b"1"[..])));
     let reply: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(reply["kind"], "busy");
-    assert_eq!(metric(&reader, "siglake_query_questions_refused"), 1);
+    // Counted as a question told to come back, and as a part that was.
+    assert_eq!((metric(&reader, "siglake_query_questions_refused"), metric(&reader, "siglake_query_parts_refused"), metric(&reader, "siglake_query_parts_for_peers")), (1, 1, 0));
     assert_eq!(first.await.unwrap(), StatusCode::GATEWAY_TIMEOUT);
-    // With the place free it is taken up.
+    // With the place free it is taken up: refused as a part with no place to cut is, and counted so.
     settled(&reader).await;
     assert_eq!(unanswered(&reader, as_a_peer(), &asks).await.0, StatusCode::CONFLICT);
+    settled(&reader).await;
+    assert_eq!((metric(&reader, "siglake_query_questions_refused"), metric(&reader, "siglake_query_parts_refused"), metric(&reader, "siglake_query_parts_for_peers")), (2, 2, 0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1140,6 +1143,7 @@ async fn a_part_has_a_place_among_its_workspaces_questions_or_is_told_to_come_ba
     let reply: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert!(reply["kind"] == "busy" && reply["error"].as_str().unwrap().starts_with("1 questions of the workspace \"default\" are being answered"), "{reply}");
     assert_eq!((metric(&reader, "siglake_query_workspace_questions_refused"), metric(&reader, "siglake_query_questions_refused"), metric(&reader, "siglake_query_questions_under_way")), (1, 1, 1));
+    assert_eq!(metric(&reader, "siglake_query_parts_refused"), 1);
     // A part of a question that reads no table is of no workspace, and is taken up meanwhile: refused
     // as a part with no place to cut is.
     assert_eq!(unanswered(&reader, as_a_peer(), &body("select 1", &share)).await.0, StatusCode::CONFLICT);
@@ -1165,6 +1169,9 @@ async fn a_part_has_a_place_among_its_workspaces_questions_or_is_told_to_come_ba
     settled(&reader).await;
     unplaced(&reader).await;
     assert_eq!((metric(&reader, "siglake_query_workspace_questions_refused"), metric(&reader, "siglake_query_questions")), (2, 3));
+    // Of the three questions that ended, two were parts: the one let go of and the one answered. And
+    // three parts were refused: two told to come back for the workspace's limit, one with no place to cut.
+    assert_eq!((metric(&reader, "siglake_query_parts_for_peers"), metric(&reader, "siglake_query_parts_refused")), (2, 3));
     std::fs::remove_file(&path).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }

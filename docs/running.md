@@ -1345,6 +1345,10 @@ For `siglake query`:
 | `--memory-ahead-ms` | 0 | Go by what the reader would hold in so long at the pace it grows, once it holds half the mark, and not by what it holds. A question that is given up stops a moment later and takes more until then: with 150 a reader of 8 GiB outlived 48 askers at once of a count that ends it at 0. The price is that large questions are given up that would have fitted, one asked alone among them. |
 | `--best-groups` | 10,000 | The most groups that a question with a grouping, an order and a limit (`select distinct v ... order by v limit 100`) keeps alone. What they may take is asked for before the first row, on every thread, whether there are as many or not. One with a higher limit and offset keeps every group there is and is counted what they take, which is slower, and refused where they are more than there is room for. 0: every such question does. |
 | `--batch-text-mib` | 32 | MiB of text that a batch of long rows is to hold where a question reads many: rows of 100 KB are read and put together some 300 at a time, and not by the 8,192 that others are. Of a batch no count is kept, and each thread has some. Less holds less and is slower. More has the rows of few files on fewer threads, which is less where a long text of each group is kept: the first and the last prompt of 2,000 users in 8 files, refused in half of the runs by a reader of 8 GiB at 32, were answered at 512. |
+| `--peer-secret` | `SIGLAKE_PEER_SECRET_FILE`, or none | The file of the secret every reader of a deployment is started with: one line of 32 bytes or more (`openssl rand -hex 32`), read once, when the reader starts. With it a reader answers a part of another reader's question to a request that bears it ([a question answered by several readers](#a-question-answered-by-several-readers)). Without it the reader answers no part and asks for none. |
+| `--peers` | none | The other readers of the deployment by their addresses (`http://host:port`, with commas between them or the flag given again), not this reader's own: it asks them for parts of its questions. Needs the secret. Without this and `--peers-name` every question is the reader's own. |
+| `--peers-name` | none | In place of `--peers`, a name that answers the address of every reader (`http://name:port`), as a headless Service's does, for readers that are added and taken away. It is looked up every 5 seconds, and each address is asked which reader it is before it is asked for a part, so the name may answer this reader too. |
+| `--parts-from-mib` | 1024 | Mebibytes a question is forecast to read, by the files of its table that its times do not leave out, from which it is asked of the peers in parts. One that reads less is this reader's own and costs no asking. 0: every question that can be asked in parts is. |
 
 ## Long questions beside short ones
 
@@ -1841,6 +1845,190 @@ reads waited for their turns. A question's `stats` say `long_by` (`bytes`
 or `rows` by its plan, `read` or `time` as it ran) where it was long,
 with `planned`, what its plan left its scans to read, and `read_bytes`,
 what it read of the store.
+
+## A question answered by several readers
+
+A reader answers the questions it is asked by itself, unless it is told
+that it has peers. Told, the reader a question is asked of asks the other
+readers of its deployment for parts of it: each reads a part of the
+table's rows, and the asked reader puts what they give with its own part.
+The answer is the one a reader gives alone, at whichever reader it is
+asked and in whichever form. What changes is whose processors read the
+rows, and how long that takes.
+
+It is off unless set. Every reader of a deployment is given the same
+secret in a file (`--peer-secret`, or `SIGLAKE_PEER_SECRET_FILE`) and is
+told the others: by their addresses (`--peers`), or by a name that answers
+all of them (`--peers-name`), which is what a set of readers that grows
+and shrinks needs. On Kubernetes that is `deploy/k8s/components/peers`: a
+headless Service of the readers, the flag, and the Secret `siglake-peers`.
+
+```bash
+openssl rand -hex 32 > /etc/siglake/peer-secret && chmod 600 /etc/siglake/peer-secret
+siglake query --listen 0.0.0.0:7280 --peer-secret /etc/siglake/peer-secret \
+  --peers http://reader-b:7280,http://reader-c:7280
+```
+
+### Which questions
+
+A question of one table, forecast to read `--parts-from-mib` or more (a
+gibibyte unless told) by the files its times do not leave out, while a
+peer is at hand. Below that a question is the asked reader's own and costs
+no asking. Above it, what is first done with the table's rows decides:
+
+| the question | |
+|---|---|
+| an aggregate: `count`, `sum`, `count(distinct ...)`, with or without `group by` | In parts. Each reader works out the groups of its part, and only groups cross to the asked reader (`"cut": "states"`); where the indexes give the counts by value, those cross (`"cut": "counts"`). |
+| a sort that keeps a few rows, by anything but the table's time: `order by duration_ns desc limit 20` | In parts. Each reader keeps the few of its part (`"cut": "sorted"`). |
+| the latest or the earliest few rows by the table's time; a few rows whichever come first (`limit` with no order) | The asked reader's own. It reads only the files that can hold them, or stops when it has them, where every part would find as many of its own. |
+| rows with no count to stop at, sorted or not; a window; an aggregate that takes its rows in an order (`array_agg(body order by timestamp)`) | The asked reader's own: every row would cross to it. |
+| two tables, or one table read twice | The asked reader's own. Rows given in the question itself (`values`) are no table: a table set against those is asked in parts as above. |
+| one row of a whole table that its list of files answers: `select count(*) from acme.logs` | The asked reader's own, with no row read. |
+
+An answer says which it was: its `stats` have `parts` where it was asked
+in parts ([what a reader says](#what-a-reader-says-of-it)), and not
+otherwise.
+
+### A part
+
+The table's files are dealt among the parts, a file of a gibibyte or more
+by stretches of its row groups, so that each row is in one part. Every
+part is read at the version of the table that the asked reader holds, and
+planned at the instant the question was asked: `now()` is one instant in
+all of them. A reader that no longer has that version, or holds another
+list of files for it, refuses the part.
+
+A part is a question on the reader that answers it. It bears the token its
+question came with, which that reader holds to its own tokens, so the
+readers of a deployment are given the same tokens. It has a place among
+the questions that reader answers at once (`--max-questions`) and among
+its workspace's, or is told to come back; it is a long question there
+where the whole question is one ([holding long questions
+apart](#holding-long-questions-apart)), and what it holds is counted and
+refused as any question's is. The asked reader says when the question's
+time is over, and lets go of every part then.
+
+A sort that keeps a few rows reads its row groups by fewer streams in each
+part than in one reader: the streams a scan is given (`--scan-partitions`)
+divided by the parts. Every stream begins a row group before a sort has
+rows enough to refuse the rest, so parts that each read by all of them
+would begin, together, as many times the row groups one reader begins as
+there are parts.
+
+### When a part does not come
+
+- **Refused, or its reader not reached.** A reader that is asked for a
+  part and has no place for it, is of another release, no longer has the
+  version, or was not given the secret refuses it at once; one that is
+  away is not reached within a second. The asked reader runs that part
+  itself, at the same version, and the question is answered as if it had
+  come. The reader that gave none is left out of the questions of the next
+  5 seconds, and where peers are found by a name, until it has said again
+  which reader it is.
+- **Lost before any of its rows was taken.** The same: the asked reader
+  runs it.
+- **Lost when some of its rows had been taken.** What was worked out of
+  those rows cannot be taken back, so the question is asked again of the
+  asked reader alone, once, where nothing of its answer had been sent: an
+  answer sent whole, and an aggregate's in any form. Its `stats` then say
+  `"asked_again_alone": true`. Where rows of the answer had been sent, the
+  question fails and names the reader and the part (the kind `peer`, in
+  the last line of an answer sent as lines of JSON; other forms end
+  short).
+- **Slow.** No part is asked a second time, of the same reader or of
+  another, and a reader that is slow is not told from one that works: an
+  aggregate's part sends nothing until it is done. The question's own time
+  (`--max-seconds`, `timeout_ms`) is the limit.
+
+A reader asks only readers of its own release. While a deployment is
+upgraded, the readers of each release answer in parts among themselves,
+and every question is answered throughout.
+
+### What readers say to each other
+
+A part is asked for at the address a reader was given, or the address its
+peers' name answered, by `http`, and bears the secret and the token the
+question came with. Where the network between the readers is not to carry
+those as they are, what carries them keeps them (a service mesh's mutual
+TLS); addresses given with `--peers` may be `https://`. The secret goes to
+every address a name answers, so the name is to be the deployment's own to
+answer.
+
+What is asked and said there is the readers' own and no part of the API:
+the key `"share"` of a question's body, and `GET /peer`. Either may change
+from one release to the next. Without the secret a request for a part is
+refused (403, the kind `part`) before anything it says is looked at; a
+reader that was not given a secret does not know the key at all.
+
+### What a reader says of it
+
+At `/metrics`, of what a reader asked of its peers:
+
+| | |
+|---|---|
+| `siglake_query_peers_at_hand` | the readers a question asked now would be asked of, beside this one: those known and not left out |
+| `siglake_query_peers_lookups_failed` | lookups of the peers' name that gave no answer |
+| `siglake_query_questions_in_parts` | questions it asked in parts |
+| `siglake_query_parts_asked` | the parts of those that it asked of peers: all but its own |
+| `siglake_query_parts_run_here` | those of them it ran itself in a peer's place. Against `parts_asked`, this is how often the peers do not give what they are asked for: some while readers are replaced or one is full, none otherwise |
+| `siglake_query_parts_lost` | parts lost when some of their rows had been taken, or that the reader could not run in the peer's place: each a question asked again of this reader alone, or failed |
+
+And of what it answered for them:
+
+| | |
+|---|---|
+| `siglake_query_parts_for_peers` | parts of other readers' questions among `siglake_query_questions`: those that ended here, answered or not |
+| `siglake_query_parts_refused` | parts among `siglake_query_questions_refused`: no place for one, the token, another release, a version it no longer has |
+| `siglake_query_parts_refused_without_secret` | requests for a part that did not bear the secret: begun as nothing, and counted nowhere else |
+
+A part is counted on the reader that answers it as one of its questions,
+in `siglake_query_questions_under_way` among them: an autoscaler that goes
+by the questions under way counts the parts a reader answers with the
+questions it was asked.
+
+An answer's `stats` say how its question was asked:
+`"parts": {"of": 4, "cut": "states", "run_here": 0, "summed": 3}` is four
+parts, cut at an aggregate's first step, none of which the asked reader
+ran in a peer's place. `planned` and `read_bytes`, and what the plan left
+to read of the table (`rows_to_read` and the others), are then sums: the
+asked reader's own and what each peer's part said it took when it ended.
+A file of a gibibyte or more, which several parts read stretches of, is
+counted among the files by each of them; its row groups, rows and bytes
+are counted once. Each part plans for itself, with the files it has, so
+the sums are not always the plan the reader alone would say: what a
+reader weighs over all the files of a question, as whether asking their
+indexes once more is worth what it saves, a part weighs over its own,
+and the parts together may plan a row group that the reader alone would
+not. `summed` is how many of the peers' parts are in them. It is every
+part a peer answered, but for a sort that keeps more rows than a reader
+hands on at a time (8,192): the answer of one is done when it has its
+rows, which may be before a part has said what it took. The reader's own
+sums in `stats` (`gets`, `bytes`, the waits) stay the asked reader's:
+each reader's `/metrics` and `/stats` have its own.
+
+When its peers are found by a name, a reader says a line when they are
+not those there were: how many there are now, which came, which went, and
+which addresses it asks for no part and why (itself, not ready, another
+release, not reached).
+
+### What it costs, and what is not known of it
+
+- Every reader keeps what it has read for itself. A part may read from
+  the store what the asked reader has in memory, and a question asked a
+  second time is fast only where each part is read by the reader that
+  read it before: the parts are dealt by the readers at hand, so they
+  stay where they were while the readers do.
+- Every part plans the question and asks its indexes. A question that its
+  indexes answer in a few milliseconds gains nothing by it, which is what
+  `--parts-from-mib` is for.
+- Each reader paces its reads of a table by itself (`--store-mib-per-s`,
+  1,200 MiB a second unless told), which suits one reader on a machine
+  allowed 15 Gbit/s in bursts. Readers that share one machine share its
+  network: give each its share of the rate.
+- It has been tried with up to five readers on one machine, which share
+  its processors and its network, and not yet on several machines. No
+  figure in [benchmarks.md](benchmarks.md) is of a question asked in
+  parts: every one of them is one reader's.
 
 ## What to watch
 
@@ -3367,6 +3555,7 @@ seconds. That release counted it, and its readers were killed still:
 | `components/tokens` | Mounts the Secret `siglake-tokens` (key `tokens.json`) into ingest and the readers. A token is added or taken away by changing the Secret, and no pod is started again: on the test cluster a new token was taken by both ingest pods 27 s after the Secret changed. |
 | `components/limits` | Mounts the ConfigMap `siglake-limits` (key `limits.json`) into ingest: what each workspace may send a pod a second. A limit is changed by changing the ConfigMap, and no pod is started again. Each pod holds a workspace to the limit by itself. It renders, and has not been applied to a cluster. |
 | `components/own-measures` | The readers' and the compactors' autoscalers go by the pods' own measures in place of processor use: the questions a reader has under way (8 a pod) and the rows of old files that wait for a compactor (100 million a pod). Only where the cluster has something that reads the pods' `/metrics` and an adapter that serves the two to the autoscalers (`custom.metrics.k8s.io`): the pods carry the `prometheus.io` annotations, and `adapter-rules.yaml` beside it is the two rules as prometheus-adapter takes them. List it after `components/tables`. |
+| `components/peers` | The readers answer a question in parts ([a question answered by several readers](#a-question-answered-by-several-readers)): a headless Service `siglake-query-peers` whose name answers every ready reader, `--peers-name` in the readers' arguments, and the secret they show each other, the key `secret` of the Secret `siglake-peers`, which has to be there. A reader the autoscaler adds is asked for parts within 5 seconds of being ready, and one it takes away finishes the parts it has under way. It renders, and has not been applied to a cluster. |
 | `components/catalog-ca` | For a catalog database whose certificate the machine's own authorities do not vouch for, as a managed database's, signed by its provider's authority: every pod checks the certificate against the key `ca.pem` of the Secret `siglake-catalog`. |
 | `overlays/aws` | EBS gp3 volumes for the log at 8,000 IOPS and 350 MiB/s, the pods' IAM role, and two network load balancers, for senders and for those who ask from outside the cluster (they need the AWS Load Balancer Controller). The namespace is labelled so that the controller holds a new pod not ready until its load balancer passes it connections. |
 | `overlays/eks-test`, `overlays/eks-test-tables` | The test cluster of `infra/eks-up.sh`, with the sender and a Postgres for the catalog inside it; they name this release's image. |

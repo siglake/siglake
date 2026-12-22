@@ -52,7 +52,13 @@
 # A pod's /metrics says how many readers a question asked of it now would be
 # asked of beside itself (`siglake_query_peers_at_hand`), and how many
 # lookups of the name were not answered
-# (`siglake_query_peers_lookups_failed`).
+# (`siglake_query_peers_lookups_failed`); the questions it asked in parts,
+# their parts, and those of them it ran itself because a reader gave none
+# (`siglake_query_questions_in_parts`, `siglake_query_parts_asked`,
+# `siglake_query_parts_run_here`); and the parts among the questions it
+# answered (`siglake_query_parts_for_peers`). A part is one of the questions
+# under way on the pod that answers it, which an autoscaler by that measure
+# counts with the rest (components/own-measures).
 #
 # It renders (kubectl kustomize) on the base alone, with every other
 # component, and beneath overlays/aws and overlays/single-node: the Service

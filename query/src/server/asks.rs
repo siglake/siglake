@@ -194,10 +194,20 @@ fn held(sql: &str, rows: Vec<String>) -> Vec<String> {
 }
 
 /// How a question was asked in parts, as what is said of answering it
-/// says: of how many, where its plan was cut, and how many of the parts
-/// its reader ran in a peer's place.
+/// says: of how many, where its plan was cut, how many of the parts its
+/// reader ran in a peer's place, and how many of its peers' parts are in
+/// the sums of what answering it took: every part that a peer answered.
 fn parts(of: usize, cut: &str, run_here: usize) -> Value {
-    json!({"of": of, "cut": cut, "run_here": run_here})
+    json!({"of": of, "cut": cut, "run_here": run_here, "summed": of - 1 - run_here})
+}
+
+/// The same without the last. A sort that keeps more rows than a batch
+/// has is done when it has its rows, which may be before it has asked a
+/// part for its last: how many of the parts had said what they took by
+/// then is as the rows fell.
+fn without_summed(mut parts: Value) -> Value {
+    parts.as_object_mut().expect("how a question was asked in parts").remove("summed");
+    parts
 }
 
 /// A question whose plan is cut at an aggregate's first step, and one cut
@@ -242,15 +252,33 @@ async fn a_question_asked_in_parts_is_answered_as_by_one_reader_at_each_cut() {
             assert_eq!((&last["stats"]["parts"], last["row_count"].as_u64()), (&parts(of, cut, 0), Some(whole.len() as u64)), "{of} readers: {sql}");
             // Each of the others was asked for a part of each, and no more.
             assert_eq!(readers.taken().await, vec![2 * (nth as u64 + 1); of - 1], "{of} readers: {sql}");
-            // What the reader that asked planned to read is its own part's: fewer rows than the table has.
+            // What is said of its plan is the sum of its parts', which is what one reader's plan
+            // leaves to read: of the question and of its table alike.
+            let planned = |stats: &Value| ["files", "row_groups", "rows", "bytes"].map(|key| stats["planned"][key].as_u64().unwrap());
+            assert_eq!(planned(&stats), planned(&of_one), "{of} readers: {sql}");
+            let of_its_table = |key: &str| stats[key].as_u64().unwrap_or(0);
+            assert_eq!([of_its_table("files_to_read"), of_its_table("row_groups_to_read"), of_its_table("rows_to_read"), of_its_table("bytes_to_read")], planned(&stats), "{of} readers: {sql}: {stats}");
+            // And so of what was read of the store, by readers that had read nothing before: no
+            // less in all the parts than one reader reads.
             if nth == 0 {
-                let rows_planned = |stats: &Value| stats["planned"]["rows"].as_u64().unwrap();
-                assert!(rows_planned(&stats) < rows_planned(&of_one), "{of} readers: {} rows planned of {}", rows_planned(&stats), rows_planned(&of_one));
+                let read = |stats: &Value| stats["read_bytes"].as_u64().unwrap();
+                assert!(read(&of_one) > 0 && read(&stats) >= read(&of_one), "{of} readers: {} bytes read in parts and {} by one reader", read(&stats), read(&of_one));
             }
         }
         readers.all_answered().await;
         settled(&asker).await;
         assert_eq!((metric(&asker, "siglake_query_questions"), metric(&asker, "siglake_query_questions_failed")), (2 * questions.len() as u64, 0));
+        // Counted by the reader that asked: each question asked in parts, twice, and its parts asked
+        // of the others, none of which it ran itself and none of which was lost. And by each of the
+        // others: the parts among its questions, none refused.
+        let asked = 2 * questions.len() as u64;
+        assert_eq!(asker.engine.parts_asked(), [asked, asked * (of as u64 - 1), 0, 0], "{of} readers");
+        assert_eq!((measured(&asker, "siglake_query_questions_in_parts").await, measured(&asker, "siglake_query_parts_asked").await), (asked, asked * (of as u64 - 1)), "{of} readers");
+        assert_eq!((measured(&asker, "siglake_query_parts_run_here").await, measured(&asker, "siglake_query_parts_lost").await), (0, 0), "{of} readers");
+        for reader in &readers.asked {
+            assert_eq!((metric(reader, "siglake_query_parts_for_peers"), metric(reader, "siglake_query_parts_refused")), (asked, 0), "{of} readers");
+        }
+        assert_eq!((metric(&asker, "siglake_query_parts_for_peers"), metric(&alone, "siglake_query_parts_for_peers")), (0, 0), "{of} readers");
         readers.gone();
     }
 }
@@ -388,6 +416,10 @@ async fn a_part_that_does_not_come_as_asked_is_run_by_the_reader_that_asked() {
             assert_eq!((rows, stats.get("parts")), (whole_sorted.clone(), among.as_ref()), "{of} readers, the last {what}");
             settled(&asker).await;
             assert_eq!(metric(&asker, "siglake_query_questions_failed"), 0, "{of} readers, the last {what}");
+            // Counted by the reader that asked: the questions it asked in parts, their parts asked
+            // of the others, the one of them it ran itself, and none lost.
+            let (questions, asked) = if of > 2 { (2, 2 * of as u64 - 3) } else { (1, 1) };
+            assert_eq!(asker.engine.parts_asked(), [questions, asked, 1, 0], "{of} readers, the last {what}");
         }
         // A part cut elsewhere that gives the very columns of the reader's own cut is told by the words of
         // its cut alone: a sort that keeps a row more. Nothing of it is taken, and its part is run here.
@@ -428,8 +460,10 @@ async fn a_reader_answers_no_part_of_its_own_asking() {
     let (rows, stats) = tokio::time::timeout(Duration::from_secs(60), answered(&asker, STATES)).await.expect("a reader waited for a part of its own asking");
     assert_eq!((sorted(rows), &stats["parts"]), (whole, &parts(3, "states", 1)));
     settled(&asker).await;
-    // The part was refused, which is no failure of a question; the question was answered.
-    assert_eq!((metric(&asker, "siglake_query_questions_refused"), metric(&asker, "siglake_query_questions_failed")), (1, 0));
+    // The part was refused, which is no failure of a question; the question was answered. Counted
+    // twice by the one reader: as a part it refused, and as a part it ran in a peer's place.
+    assert_eq!((metric(&asker, "siglake_query_questions_refused"), metric(&asker, "siglake_query_parts_refused"), metric(&asker, "siglake_query_questions_failed")), (1, 1, 0));
+    assert_eq!(asker.engine.parts_asked(), [1, 2, 1, 0]);
     // The other reader gave its part, to a reader of another id than its own.
     assert_eq!(readers.taken().await[0], 1);
     readers.all_answered().await;
@@ -567,18 +601,33 @@ async fn readers_come_and_go_by_their_name_while_questions_are_asked() {
 async fn a_question_asked_in_parts_is_of_the_lane_of_the_whole_question() {
     use datafusion::physical_plan::ExecutionPlanProperties;
     let readers = Readers::of("lane", 2).await;
-    // A reader that holds no question apart, of which what is said of answering says what the plan of its own
-    // part, one of two, hands its grouping.
+    // The plan of a question's answer as a reader that asks makes it: how many streams it has, whether its
+    // question is held apart as a long one, and the rows the plan of the reader's own part leaves its scans
+    // to read, which are counted to the question as they are where a reader plans one alone.
+    let planned_by = |asker: &Arc<Endpoint>| {
+        let engine = asker.engine.clone();
+        async move {
+            let (question, mine) = (engine.lanes.question(), engine.mine());
+            let frame = crate::shared::tests::asked(&engine, STATES).await;
+            let asking = Asking { sql: STATES, bears: None, until: None };
+            let planned = engine.planned_for(frame, &question, &mine, Some(&asking));
+            let (plan, _, divided) = crate::parquet_io::PLANNED_FOR.scope(question.share().clone(), planned).await.unwrap_or_else(|why| panic!("{why}"));
+            assert!(divided.is_some(), "the question was to be asked in parts");
+            (plan.output_partitioning().partition_count(), question.is_long(), question.planned()[2])
+        }
+    };
+    // A reader that holds no question apart. What is said of answering says of the plan what both parts'
+    // plans leave to read, and that the plan of the reader's own part hands its rows to a grouping.
     let plain = readers.asker().await;
     let (rows, stats) = answered(&plain, STATES).await;
     let whole = sorted(rows);
     assert!(stats["parts"] == parts(2, "states", 0) && stats["planned"]["grouped"] == true && stats.get("long_by").is_none(), "{stats}");
-    let own = stats["planned"]["rows"].as_u64().unwrap();
-    assert!(own > 0, "{stats}");
+    let (both, own) = (stats["planned"]["rows"].as_u64().unwrap(), planned_by(&plain).await.2);
+    assert!(0 < own && own < both, "{own} rows in the plan of the reader's own part, {both} in both: {stats}");
     // One row of the whole table that the table's list does not answer has its whole plan made first, to see
-    // whether it does. What is said of its plan is of the reader's own part all the same, counted alone.
+    // whether it does. What is said of its plan is of the two parts all the same, each counted once.
     let (_, stats) = answered(&plain, "select min(body) as first, max(body) as last from logs").await;
-    assert_eq!((&stats["parts"], stats["planned"]["rows"].as_u64()), (&parts(2, "states", 0), Some(own)), "{stats}");
+    assert_eq!((&stats["parts"], stats["planned"]["rows"].as_u64()), (&parts(2, "states", 0), Some(both)), "{stats}");
     // A reader that holds a question apart as a long one when a grouping is handed more than so many rows,
     // answers one such at a time, and plans them for one partition.
     let held_apart = |long_rows: u64| {
@@ -597,27 +646,15 @@ async fn a_question_asked_in_parts_is_of_the_lane_of_the_whole_question() {
     let (short, long) = (held_apart(2 * own).await, held_apart(2 * own - 1).await);
     for (asker, long_by) in [(&short, None), (&long, Some("rows"))] {
         let (rows, stats) = answered(asker, STATES).await;
-        assert_eq!((sorted(rows), &stats["parts"], stats["long_by"].as_str(), stats["planned"]["rows"].as_u64()), (whole.clone(), &parts(2, "states", 0), long_by, Some(own)), "{stats}");
+        assert_eq!((sorted(rows), &stats["parts"], stats["long_by"].as_str(), stats["planned"]["rows"].as_u64()), (whole.clone(), &parts(2, "states", 0), long_by, Some(both)), "{stats}");
     }
 
     // The plan of a long question's answer is made again for a long question's partitions, as the plan of a
-    // question that is one reader's is: one, where the reader's questions have four.
-    let streams = |asker: &Arc<Endpoint>| {
-        let engine = asker.engine.clone();
-        async move {
-            let (question, mine) = (engine.lanes.question(), engine.mine());
-            let frame = crate::shared::tests::asked(&engine, STATES).await;
-            let asking = Asking { sql: STATES, bears: None, until: None };
-            // What the plan's scans are left with is counted to the question, as it is where a reader plans one.
-            let planned = engine.planned_for(frame, &question, &mine, Some(&asking));
-            let (plan, _, divided) = crate::parquet_io::PLANNED_FOR.scope(question.share().clone(), planned).await.unwrap_or_else(|why| panic!("{why}"));
-            assert!(divided.is_some(), "the question was to be asked in parts");
-            (plan.output_partitioning().partition_count(), question.is_long())
-        }
-    };
+    // question that is one reader's is: one, where the reader's questions have four. Its own part's rows
+    // are counted once, of the plan made last.
     places_free(&long).await;
-    let ((wide, plain_long), narrow) = (streams(&plain).await, streams(&long).await);
-    assert!(wide > 1 && !plain_long && narrow == (1, true), "{wide} streams and long {plain_long} on a reader that holds no question apart, {narrow:?} on one that does");
+    let ((wide, plain_long, _), narrow) = (planned_by(&plain).await, planned_by(&long).await);
+    assert!(wide > 1 && !plain_long && narrow == (1, true, own), "{wide} streams and long {plain_long} on a reader that holds no question apart, {narrow:?} on one that does");
 
     // And where every place among the long ones is taken, the question waits for one as long as a question
     // may and is told to come back. What it asked of its peer by then is let go of.
@@ -665,7 +702,7 @@ async fn a_part_lost_when_some_of_it_had_come_is_asked_again_alone_or_fails_nami
         in_batches_of(&last.engine, 64);
         // While every reader answers, it is answered in parts.
         let (rows, stats) = answered(&in_small_batches(&readers).await, long).await;
-        assert_eq!((rows, &stats["parts"]), (whole_long.clone(), &parts(of, "sorted", 0)), "{of} readers");
+        assert_eq!((rows, without_summed(stats["parts"].clone())), (whole_long.clone(), without_summed(parts(of, "sorted", 0))), "{of} readers");
 
         // The last reader's reading ends after the first batch of each part it answers, as one that
         // panics does: the part's reply says so after the rows of that batch.
@@ -675,6 +712,8 @@ async fn a_part_lost_when_some_of_it_had_come_is_asked_again_alone_or_fails_nami
         let asker = readers.asker().await;
         let (rows, stats) = answered(&asker, STATES).await;
         assert_eq!((sorted(rows), stats.get("parts"), &stats["asked_again_alone"]), (whole.clone(), None, &json!(true)), "{of} readers");
+        // Counted by the reader that asked: one question asked in parts, its parts, and the one lost.
+        assert_eq!(asker.engine.parts_asked(), [1, of as u64 - 1, 0, 1], "{of} readers");
         let (rows, stats) = answered(&asker, STATES).await;
         let among = (of > 2).then(|| parts(of - 1, "states", 0));
         assert_eq!((sorted(rows), stats.get("parts"), stats.get("asked_again_alone")), (whole.clone(), among.as_ref(), None), "{of} readers");
@@ -685,7 +724,10 @@ async fn a_part_lost_when_some_of_it_had_come_is_asked_again_alone_or_fails_nami
         let (rows, last_line) = streamed(&readers.asker().await, STATES).await;
         assert_eq!((sorted(rows), last_line["stats"].get("parts"), &last_line["stats"]["asked_again_alone"]), (whole.clone(), None, &json!(true)), "{of} readers");
         // And one whose first rows were given when the part was lost: the question fails, once, in
-        // words that name the reader and the part. What was given of it are rows of its answer.
+        // words that name the reader and the part. What was given of it are rows of its answer. A
+        // part of a sort that keeps a few rows has a batch handed on when the next has come, so
+        // the reading ends after the second.
+        *last.reading_ends_after.lock().unwrap() = Some(2);
         let asker = in_small_batches(&readers).await;
         let (rows, last_line) = streamed(&asker, long).await;
         assert_eq!((last_line["kind"].as_str(), last_line.get("row_count")), (Some("peer"), None), "{of} readers: {last_line}");
@@ -696,8 +738,8 @@ async fn a_part_lost_when_some_of_it_had_come_is_asked_again_alone_or_fails_nami
         assert_eq!(metric(&asker, "siglake_query_questions_failed"), 1);
         // Asked again, it is answered without that reader.
         let (rows, last_line) = streamed(&asker, long).await;
-        let among = (of > 2).then(|| parts(of - 1, "sorted", 0));
-        assert_eq!((rows, last_line["stats"].get("parts"), last_line["row_count"].as_u64()), (whole_long.clone(), among.as_ref(), Some(600)), "{of} readers");
+        let among = (of > 2).then(|| without_summed(parts(of - 1, "sorted", 0)));
+        assert_eq!((rows, last_line["stats"].get("parts").cloned().map(without_summed), last_line["row_count"].as_u64()), (whole_long.clone(), among, Some(600)), "{of} readers");
         readers.gone();
     }
 }

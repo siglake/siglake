@@ -683,6 +683,14 @@ impl Cut {
         self.sorted.as_ref().map(|(by, _)| by)
     }
 
+    /// Whether the cut is a sort that keeps a few rows. A part of one
+    /// gives nothing until it has read all it reads, and then its few
+    /// rows and its end, one after the other
+    /// ([`crate::asking::Divided::at_their_ends`]).
+    pub(crate) fn keeps_a_few(&self) -> bool {
+        matches!(self.sorted, Some((_, Some(_))))
+    }
+
     /// What the cut says of the question's cost in parts: whether it is
     /// one that is left to the reader it was asked of, and why. The rules
     /// are [`alone`]'s, which tells the same from the question as it was

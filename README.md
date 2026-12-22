@@ -124,8 +124,8 @@ its OTLP/gRPC exporter have each been checked against the server
 ([docs/otlp-endpoint.md](docs/otlp-endpoint.md)).
 
 On Kubernetes, `deploy/k8s` is a kustomize base with components for several
-tables, tokens and autoscaling by each program's own measure, and an overlay
-for AWS. [docs/running.md](docs/running.md) covers it, along with what each
+tables, tokens, autoscaling by each program's own measure and readers that
+answer a question together, and an overlay for AWS. [docs/running.md](docs/running.md) covers it, along with what each
 program needs, every setting that matters and what it costs, memory, tokens,
 retention, and what happens when the catalog or the store is away.
 

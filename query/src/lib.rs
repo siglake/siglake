@@ -1601,6 +1601,15 @@ impl Engine {
         self.asks.get().map_or((0, 0), |asks| asks.counted())
     }
 
+    /// What the reader has asked of its peers since it started: the
+    /// questions it asked in parts, the parts of those that it asked of
+    /// peers, those of them it ran in the peer's place, and those that
+    /// were lost ([`asking::Asks::asked`]). Noughts for a reader that
+    /// asks nobody.
+    pub(crate) fn parts_asked(&self) -> [u64; 4] {
+        self.asks.get().map_or([0; 4], |asks| asks.asked())
+    }
+
     /// What the process has done so far.
     pub fn totals(&self) -> Value {
         let (gets, bytes) = self.reads.snapshot();
@@ -2183,9 +2192,11 @@ impl Engine {
         }
         let (task, streams) = (run_with(&made.state), made.state.config().target_partitions());
         let (columns, order, terms) = (made.cut.below().schema(), made.cut.order().cloned(), made.share.terms());
+        let at_their_ends = made.cut.keeps_a_few();
         let mut gathering = shared::Gathering::of(&made.share, made.cut);
         let reads = gathering.reads().to_string();
-        let divided = Arc::new(asking::Divided { of, cut: gathering.kind(), here: Default::default() });
+        let divided = Arc::new(asking::Divided::of(of, gathering.kind(), at_their_ends));
+        asks.in_parts(of);
         for asked_of in sent {
             let (part, peer) = (asked_of.part, asked_of.peer.clone());
             // The part run by this reader, where the peer's is lost when
@@ -2221,7 +2232,7 @@ impl Engine {
             // cut elsewhere: the part is this reader's, planned now.
             if let Err(why) = theirs {
                 asks.gave_none(&peer, &why);
-                divided.here.fetch_add(1, Relaxed);
+                asks.runs_here(&divided);
                 let Some(ours) = own(part, plain.clone()).await.map_err(Unanswered::of)? else { return Ok(None) };
                 let gives = ours.cut.given(streams).map_err(Unanswered::of)?;
                 gathering.take(part, &ours.share.terms(), ours.cut.reads(), gives).map_err(Unanswered::of)?;
@@ -2893,20 +2904,31 @@ impl Engine {
         // What this question's own scans were planned to read and what
         // was read of the store for it, which no other question's work is
         // counted in; and whether it was a long one, and why.
+        //
+        // Of a question asked of the reader's peers in parts, both are
+        // sums: this reader's own, which has its part and the parts it
+        // ran in a peer's place, and what each peer's part said it took
+        // when its reply ended ([`asking::Divided::took`]). Each part
+        // plans for itself, so the sums are what the parts planned and
+        // not always what this reader would have alone: what a scan
+        // weighs over all its files, as whether a round more of asking
+        // the indexes is worth what it saves, a part weighs over its own.
+        let (theirs, read_by_them) = divided.as_ref().map_or(([0; 5], 0), |divided| divided.took());
         if let Some(question) = question {
-            let ([files, row_groups, rows, bytes, most], shape) = (question.planned(), question.shape());
+            let (own, shape) = (question.planned(), question.shape());
+            let [files, row_groups, rows, bytes, most]: [u64; 5] = std::array::from_fn(|nth| own[nth] + theirs[nth]);
             stats.insert("planned".into(), json!({"files": files, "row_groups": row_groups, "rows": rows, "bytes": bytes, "bytes_at_most": most, "keeps_few": shape.few, "grouped": shape.grouped}));
-            stats.insert("read_bytes".into(), json!(question.bytes_read()));
+            stats.insert("read_bytes".into(), json!(question.bytes_read() + read_by_them));
             if let Some(why) = question.long_by() {
                 stats.insert("long_by".into(), json!(why.name()));
             }
         }
         // How the question was asked of the reader's peers in parts: how
-        // many, where its plan was cut, and how many of them this reader
-        // ran in a peer's place. What is said of the plan and of what was
-        // read is of this reader's own work, and not of the peers'. And
-        // whether it was asked again of this reader alone for a part that
-        // was lost.
+        // many, where its plan was cut, how many of them this reader ran
+        // in a peer's place, and how many of the peers' parts are in the
+        // sums above: those whose replies had ended when the answer was
+        // done. And whether it was asked again of this reader alone for a
+        // part that was lost.
         if let Some(divided) = divided {
             stats.insert("parts".into(), divided.said());
         }
@@ -2980,11 +3002,14 @@ impl Engine {
         // in those, and a question begun again is counted once. The other
         // keys are what was counted on the table while the question ran,
         // other questions' with it.
+        // Of a question asked in parts they are the sums that `planned`
+        // has: such a question scans one table, and each of its parts
+        // that table.
         let alone = *whole && self.tables().len() == 1;
         for (name, own) in scanned.iter().zip(to_read.iter().chain(std::iter::repeat(&[0u64; 5]))) {
             for key in ["files_in_range", "files_asked", "files_by_minute", "files_to_read", "row_groups_to_read", "rows_from_index", "rows_to_read", "bytes_to_read", "bytes_to_read_at_most", "row_groups_out_of_reach", "row_groups_read_for_times", "rows_read_for_times", "row_groups_out_of_range", "row_groups_in_range", "lookups_us", "footers_us", "index_files_opened", "index_open_us", "dictionary_blocks", "dictionary_blocks_kept", "postings_blocks", "postings_rows", "footers_read", "scan_reads", "scan_read_us", "pack_answered", "pack_passed", "pack_terms", "pack_directory_us", "pack_read_us", "pack_terms_us", "tally_answered", "tally_passed", "tallies_read", "tally_us"] {
                 let value = match ["files_to_read", "row_groups_to_read", "rows_to_read", "bytes_to_read", "bytes_to_read_at_most"].iter().position(|planned| *planned == key) {
-                    Some(nth) => json!(own[nth]),
+                    Some(nth) => json!(own[nth] + theirs[nth]),
                     None if OF_THE_PLAN.contains(&key) => of_the_plan(&["tables", name, key]),
                     None => delta(&["tables", name, key]),
                 };
