@@ -411,12 +411,15 @@ fn orphan(path: &str, oldest: u64) -> Option<bool> {
 
 /// Delete the objects under the table's location that neither the oldest
 /// nor the newest version in the store names and that are more than `older`
-/// older than the oldest version.
+/// older than the oldest version, and than the present.
 ///
 /// That is every object no version names, as long as no file waits longer
 /// than `older` between being stored and being committed: a file a version
 /// in between names was committed after the oldest version, so it is not
-/// that much older than it.
+/// that much older than it. The present bounds it as well because a
+/// version bears the time of its writer's clock: one dated ahead of this
+/// machine's would put the line past files stored a moment ago, which
+/// still wait for their commit.
 pub async fn sweep(store: &Store, shape: Shape, older: Duration, dry_run: bool, report: &mut Report) -> Result<()> {
     let versions = iceberg::versions(store).await?;
     let (Some(&oldest), Some(&newest)) = (versions.first(), versions.last()) else { return Ok(()) };
@@ -439,7 +442,7 @@ pub async fn sweep(store: &Store, shape: Shape, older: Duration, dry_run: bool, 
         };
         gathered.extend(named.into_iter().map(|(path, _, _)| path));
     }
-    let horizon_ms = first.written_ms - older.as_millis() as i64;
+    let horizon_ms = first.written_ms.min(unix_ms() as i64) - older.as_millis() as i64;
     let root = store.prefix.trim_matches('/');
     let mut gone = Vec::new();
     for dir in ["data", "index", "metadata"] {
@@ -1051,6 +1054,55 @@ mod tests {
         assert_eq!((kinds("-g0.avro"), kinds("-g0.files.json.zst"), kinds("-m0.avro")), (1, 1, 1));
         let read = iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
         assert_eq!((read.rows, read.files.len()), (120 * 6_000_000 + 10, 121));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A table whose versions are dated two days ahead of this machine's
+    /// clock, as a writer whose clock ran fast dates them. Files stored now
+    /// that wait for their commit are older than a day by that date and by
+    /// no clock: the look for files no version names leaves them, and their
+    /// commit holds. A file no version names that is older than a day by
+    /// the present goes as before.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_table_dated_ahead_of_the_clock_keeps_the_files_that_wait_for_their_commit() {
+        let dir = std::env::temp_dir().join(format!("siglake-upkeep-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let day = Duration::from_secs(86_400);
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        put(&store, "data/a.parquet").await;
+        put(&store, "index/a.puffin").await;
+        table.append(&[file(&store, "a", 10)], None).await.unwrap();
+        assert_eq!(iceberg::versions(&store).await.unwrap(), [1, 2]);
+        for version in [1, 2] {
+            let at = dir.join(format!("metadata/v{version}.metadata.json"));
+            let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
+            doc["last-updated-ms"] = (unix_ms() as i64 + 2 * day.as_millis() as i64).into();
+            std::fs::write(&at, doc.to_string()).unwrap();
+        }
+        let dated = iceberg::version_refs(&store, Shape::Otel, 1, true).await.unwrap().unwrap().written_ms;
+        assert!(dated > unix_ms() as i64 + day.as_millis() as i64);
+
+        // A file and its index stored now and not yet committed, and a file
+        // of two days ago that no version names.
+        put(&store, "data/waiting.parquet").await;
+        put(&store, "index/waiting.puffin").await;
+        put(&store, "data/stray.parquet").await;
+        let old = std::time::SystemTime::now() - 2 * day;
+        std::fs::File::options().write(true).open(dir.join("data/stray.parquet")).unwrap().set_modified(old).unwrap();
+
+        let mut report = Report::default();
+        sweep(&store, Shape::Otel, day, false, &mut report).await.unwrap();
+        assert_eq!((report.orphans, report.unknown, report.failed_deletes), (1, 0, 0));
+        assert_eq!(names(&dir, "data"), ["a.parquet", "waiting.parquet"]);
+        assert_eq!(names(&dir, "index"), ["a.puffin", "waiting.puffin"]);
+
+        // The commit that was waited for names what is there.
+        let outcome = table.append(&[file(&store, "waiting", 5)], None).await.unwrap();
+        assert_eq!(outcome.version, 3);
+        let read = iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((read.rows, read.files.len()), (15, 2));
+        let current = iceberg::version_refs(&store, Shape::Otel, 3, true).await.unwrap().unwrap();
+        assert!(!current.partial && current.objects.keys().all(|path| dir.join(path).exists()));
         std::fs::remove_dir_all(dir).ok();
     }
 

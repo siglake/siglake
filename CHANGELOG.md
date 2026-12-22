@@ -3083,6 +3083,19 @@
   (400) or as a failure of the reader's (500), by which step it was. It is
   507 now, kind `memory`, and says what to ask for instead.
 
+- **Upkeep no longer deletes a file stored a moment ago on a table whose
+  oldest version is dated ahead of the present.** Upkeep deletes the
+  objects no version names that are older than the oldest version in the
+  store by more than an age, a day unless told otherwise
+  (`--upkeep-orphan-secs`). A version bears the time of its writer's
+  clock. In 1.0.0 and 1.0.1, on a table whose oldest version was dated
+  further ahead of the store's time than that age, by a writer whose
+  clock ran fast, the line fell after the present: files stored a moment
+  ago, which their writer had not yet committed, were deleted, and the
+  commit that followed named files that were gone. The line is now the
+  earlier of that version's time and the clock of the machine that runs
+  upkeep, less the age. Nothing is deleted that was not deleted before.
+
 ### Not in it yet
 
 - **A bound on all that questions take.** What can still end a reader that is
