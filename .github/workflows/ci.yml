@@ -93,7 +93,7 @@ jobs:
     # The client alone on a Mac, for both of its processors: built from the lock file with warnings refused,
     # as scripts/client_programs.sh builds a release's, and the one this machine runs asked its version and a
     # server's command. The crate's tests are not run here: some of them read /proc, which is Linux's.
-    runs-on: macos-26
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: The compiler rust-toolchain.toml names
@@ -104,7 +104,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             client/target
-          key: macos-26-${{ hashFiles('client/Cargo.lock', 'rust-toolchain.toml') }}
+          key: macos-15-${{ hashFiles('client/Cargo.lock', 'rust-toolchain.toml') }}
       - name: The client alone, for arm64 and x86-64
         env:
           RUSTFLAGS: -Dwarnings

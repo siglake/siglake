@@ -120,7 +120,7 @@ jobs:
             targets: x86_64-unknown-linux-musl
           - runner: ubuntu-24.04-arm
             targets: aarch64-unknown-linux-musl
-          - runner: macos-26
+          - runner: macos-15
             targets: aarch64-apple-darwin x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
     steps:
