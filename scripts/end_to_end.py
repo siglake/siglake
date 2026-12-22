@@ -661,7 +661,9 @@ def look(table, shape, partition):
 def released(where):
     releases = [json.loads(made.read_text()) for made in sorted(RELEASED.glob("*/MADE.json"))]
     held = open(f"{PLACE}.lock", "w")
-    if not expect(f"released: no other run has {PLACE}", bool(until(lambda: alone(held)))):
+    # Another run of this part has the place for some ten seconds. Several beside each other, as the parts
+    # of scripts/take_outs.py are on one machine, wait their turn: five minutes at the most.
+    if not expect(f"released: no other run has {PLACE}", bool(until(lambda: alone(held), within=10 * WAIT))):
         return
     try:
         shutil.rmtree(PLACE, ignore_errors=True)
