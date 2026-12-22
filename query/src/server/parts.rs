@@ -1176,6 +1176,18 @@ async fn a_part_that_needs_more_than_questions_may_hold_is_given_up_as_a_questio
     settled(&held).await;
     let counted = ["siglake_query_questions", "siglake_query_questions_failed", "siglake_query_questions_out_of_memory", "siglake_query_questions_refused"].map(|name| metric(&held, name));
     assert_eq!(counted, [3, 1, 1, 0]);
+    // What a part's rows are worked out with is counted to the part's question, as a question's is: that is
+    // how the reply above waited for what its part held, and how a part let go of is given no more.
+    {
+        let sent = Sent::of(&share).unwrap();
+        let (question, mine) = (held.engine.lanes.question(), held.engine.mine());
+        let planned = held.engine.part_planned_for(asked(&held.engine, few).await, &sent, &question, &mine);
+        let (_plan, task, _) = crate::parquet_io::PLANNED_FOR.scope(question.share().clone(), planned).await.unwrap_or_else(|why| panic!("{why}"));
+        let step = datafusion::execution::memory_pool::MemoryConsumer::new("a step of a part").register(&task.runtime_env().memory_pool);
+        let before = mine.own().held();
+        step.grow(1024);
+        assert_eq!(mine.own().held(), before + 1024, "what a part's step took was not counted to the part's question");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
