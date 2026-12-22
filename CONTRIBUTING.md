@@ -59,6 +59,19 @@ logged, committed, merged or read back is tried by it; a new part belongs
 there when a rule can only be seen with the programs running, and in a
 package's tests otherwise.
 
+Its part `released` reads what the programs of each release left
+([`scripts/released`](scripts/released): tables of log records, spans and
+metric points, a server's log as a kill leaves it, with records that are in
+the table and records that are in no file, and `MADE.json`, which says how
+each was made and what the release's own reader answered then), and goes on
+from it with the programs you built: a server on that log, which is to write
+the one kind and pass by the other, a compactor and upkeep on those tables,
+every answer the one recorded and each table's files still found by its file
+list. A change to what a table, an index or a log is in the store is tried
+against every release by it. What a release leaves is made once, by
+[`scripts/released_make.py`](scripts/released_make.py) with that release's
+programs, and is kept small: under a megabyte for all the releases.
+
 [`scripts/readme_check.py`](scripts/readme_check.py) starts the programs
 you built, each role as the README starts it, and tries everything the
 README shows against them. The pages

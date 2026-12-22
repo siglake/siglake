@@ -42,16 +42,28 @@ its own:
               runs out in seconds and goes when a compactor next uses the catalog. A script killed
               outright leaves its tables' rows as well: `siglake catalog forget e2e_<digits>.logs`,
               and so for traces and metrics, takes them out
+    released  what each release's own programs left (scripts/released, a directory a release: tables of
+              log records, spans and metric points, a server's log with acknowledged records in it, and
+              MADE.json, which says how each was made and what the release's reader answered then) is
+              read by the programs you built and gone on from. Every answer is the one recorded, by the
+              table's file list and by its manifests, and a look that changes nothing counts the rows
+              recorded. A server started on the release's log writes what it holds, a compactor puts the
+              release's files together, upkeep takes its versions out, and the answers are those the
+              release gave once its own server had read that log. A table names its files by their whole
+              place, so the tables are put back where they were written, /tmp/siglake-released, which
+              one run has at a time and leaves empty (scripts/released_make.py makes a release's)
 
 Prints a line for each thing it holds to, "ok" or "WRONG" with what it saw, and ends with status 1 if
 anything was wrong. --keep leaves the directories (the programs' own output is in them) and says where.
 """
-import hashlib, json, os, pathlib, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request, uuid
+import fcntl, hashlib, json, os, pathlib, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request, uuid
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SIGLAKE = os.environ.get("SIGLAKE_BIN", str(HERE / "target/release/siglake"))
 # The catalog the part with one is run against: a database it may write to.
 CATALOG = os.environ.get("SIGLAKE_TEST_CATALOG", "").strip()
+# What each release's programs left, and the place its tables were written at and are put back at.
+RELEASED, PLACE = HERE / "scripts/released", pathlib.Path("/tmp/siglake-released")
 # How long anything is waited for before it is called wrong: it takes a second or two.
 WAIT = 30.0
 # A server that writes and commits within half a second of each, and a reader that looks for a table's new
@@ -254,21 +266,22 @@ class Compactor(Program):
     It looks twice a second, puts four commits together, keeps a version three seconds after another took
     its place, and its name on a table runs out four seconds after it is gone: the defaults are minutes."""
 
-    def __init__(self, where, name, workspace=None):
+    def __init__(self, where, name, workspace=None, more=()):
         self.at = f"127.0.0.1:{a_port()}"
         table = ["--namespace", workspace, "--find-secs", "1"] if workspace else ["--table", f"file://{where / 'logs'}", "--take", "all", "--quiet-secs", "1"]
         super().__init__(where, name, ["compact", *table, "--name", name, "--listen", self.at, "--merge-factor", "4", "--look-secs", "0.5", "--lease-secs", "4", "--upkeep-keep-secs", "3",
-                                       "--upkeep-interval-secs", "1", "--jobs", "1", "--old-jobs", "1", "--threads", "2"], catalog=bool(workspace))
+                                       "--upkeep-interval-secs", "1", "--jobs", "1", "--old-jobs", "1", "--threads", "2", *more], catalog=bool(workspace))
 
 
 class Reader(Program):
-    """A reader of the part's one table, as `logs`; or, with `workspace`, of the tables the catalog has,
-    asked for that workspace's logs."""
+    """A reader of the part's one table, as `logs`, or of another of its tables, `table`, which the reader
+    is told of by `told`; or, with `workspace`, of the tables the catalog has, asked for that workspace's
+    logs."""
 
-    def __init__(self, where, name, workspace=None):
-        self.table = f"{workspace}.logs" if workspace else "logs"
-        table = [] if workspace else ["--table", f"logs=file://{where / 'logs'}"]
-        super().__init__(where, name, ["query", *table, "--listen", "127.0.0.1:0", "--follow-ms", "200"], catalog=bool(workspace))
+    def __init__(self, where, name, workspace=None, table="logs", told="--table", more=()):
+        self.table = f"{workspace}.logs" if workspace else table
+        tables = [] if workspace else [told, f"{table}=file://{where / table}"]
+        super().__init__(where, name, ["query", *tables, "--listen", "127.0.0.1:0", "--follow-ms", "200", *more], catalog=bool(workspace))
 
     def answers(self):
         """Wait until it says where it listens and that it is ready."""
@@ -312,6 +325,19 @@ class Reader(Program):
     def answers_as(self, some):
         """Every question whose answer is not what the records `some` give, with both."""
         return [{"asked": query, "answered": got, "the records say": said} for query, said in questions(some, self.table) for got in [self.ask(query)] if got != said]
+
+    def otherwise(self, recorded):
+        """Every question of `recorded`, each with the answer it was given once, that is answered otherwise."""
+        return [{"asked": query, "answered": got, "recorded": said} for query, said in recorded for got in [self.ask(query)] if got != said]
+
+    def listed(self):
+        """Whether the reader has the table's files from the table's file list and not from its manifests,
+        as the answer to a question that scans the table says; or what was said in place of that."""
+        status, text = http("POST", self.at, "/api/v1/sql", json.dumps({"query": f"select * from {self.table} limit 1"}).encode(), {"content-type": "application/json"})
+        try:
+            return json.loads(text)["stats"]["file_list"]
+        except (ValueError, KeyError, TypeError):
+            return {"status": status, "text": text[:300]}
 
 
 def directory(part):
@@ -452,8 +478,8 @@ def held(where):
 
 
 def data_files(where, table="logs"):
-    """How many data files the table's directory holds."""
-    return sum(1 for _ in (where / table / "data").glob("*.parquet"))
+    """How many data files the table's directory holds, under its days if it is divided by day."""
+    return sum(1 for _ in (where / table / "data").rglob("*.parquet"))
 
 
 def versions(where, table="logs"):
@@ -561,7 +587,83 @@ def workspace(where):
             siglake("catalog", "forget", f"{name}.{table}")
 
 
-PARTS = {"taken": taken, "killed": killed, "amid": amid, "told": told, "held": held, "merged": merged, "workspace": workspace}
+# A release's tables: each with what a reader is told of it by, its shape and how it is divided.
+TABLES = (("logs", "--table", "otel", "day"), ("spans", "--traces-table", "traces", "none"), ("points", "--metrics-table", "metrics", "none"))
+# What a server of a table divided by day is told: such a table's files are cut from rows in the order of time.
+BY_DAY = ["--partition", "day", "--order", "time"]
+
+
+def alone(held):
+    """Whether this run now has the place the releases' tables are put back at, and no other."""
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def look(table, shape, partition):
+    """A writer's look over a table that changes nothing (`siglake upkeep --dry-run`, with a retention of a
+    hundred years): its status and what it reports."""
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("SIGLAKE_")}
+    ran = subprocess.run([SIGLAKE, "upkeep", "--table", f"file://{table}", "--shape", shape, "--partition", partition, "--dry-run", "--retention-secs", "3153600000"],
+                         stdin=subprocess.DEVNULL, capture_output=True, text=True, env=environment, timeout=WAIT)
+    try:
+        return ran.returncode, json.loads(ran.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return ran.returncode, {"said": (ran.stdout + ran.stderr)[-600:]}
+
+
+def released(where):
+    releases = [json.loads(made.read_text()) for made in sorted(RELEASED.glob("*/MADE.json"))]
+    held = open(f"{PLACE}.lock", "w")
+    if not expect(f"released: no other run has {PLACE}", bool(until(lambda: alone(held)))):
+        return
+    try:
+        shutil.rmtree(PLACE, ignore_errors=True)
+        shutil.copytree(RELEASED, PLACE)
+        # Read as it was left: each table by a reader on its defaults and by one told to go by the manifests.
+        readers = {(release["version"], table): [Reader(PLACE / release["version"], f"reader-{table}{'-by-manifests' if more else ''}", table=table, told=told, more=more) for more in ([], ["--no-file-list"])]
+                   for release in releases for table, told, _, _ in TABLES}
+        for release in releases:
+            version = release["version"]
+            for table, _, shape, partition in TABLES:
+                differs = [reader.otherwise(release[table]["answers"])[:3] if reader.answers() else reader.says()[-600:] for reader in readers[version, table]]
+                expect(f"released: {version}: {table}: every answer is the one the release's own reader gave, by the file list and by the manifests", differs == [[], []], differs)
+                # A file list this tree no longer reads costs no answer, only the time of going by the manifests.
+                lists = [reader.listed() for reader in readers[version, table]]
+                expect(f"released: {version}: {table}: the reader on its defaults has the files from the release's file list, and the other from its manifests", lists == [True, False], lists)
+                status, report = look(PLACE / version / table, shape, partition)
+                expect(f"released: {version}: {table}: a look that changes nothing counts the rows the release left", (status, report.get("rows_left")) == (0, release[table]["rows"]), [status, report])
+        # Gone on from: a server on the release's log, then a compactor beside it.
+        servers = {release["version"]: Server(PLACE / release["version"], "server", [*SOON, "--max-segment-age-secs", "0.2", "--merge=false", *BY_DAY]) for release in releases}
+        for release in releases:
+            version, logs, reader = release["version"], release["logs"], readers[release["version"], "logs"][0]
+            expect(f"released: {version}: a server started on the release's log writes the records it holds", servers[version].answers() and reader.holds(logs["rows_with_log"]), servers[version].says()[-600:])
+            # One segment of the log is in the table already, which the table's entry for the log says.
+            expect(f"released: {version}: it says that a segment of the log was committed, and does not read that one back", "were committed before the server stopped: not replayed" in servers[version].says(), servers[version].says()[-800:])
+            expect(f"released: {version}: every answer is the one the release gave once its own server had read that log", reader.otherwise(logs["answers_with_log"]) == [], reader.otherwise(logs["answers_with_log"])[:3])
+        small = {release["version"]: data_files(PLACE / release["version"]) for release in releases}
+        compactors = {release["version"]: Compactor(PLACE / release["version"], "compactor", more=["--partition", "day"]) for release in releases}
+        for release in releases:
+            version, logs, root, compactor = release["version"], release["logs"], PLACE / release["version"], compactors[release["version"]]
+            expect(f"released: {version}: a compactor puts the release's files together: the table comes to fewer", compactor.answers() and bool(until(lambda: data_files(root) < small[version])),
+                   [small[version], data_files(root), compactor.says()[-600:]])
+            settled = versions(root)[-1]
+            expect(f"released: {version}: upkeep takes out every version the release left", bool(until(lambda: versions(root)[0] >= settled)), [settled, versions(root)])
+            late = Reader(root, "reader-late")
+            differs = [reader.otherwise(logs["answers_with_log"])[:3] if reader.answers() else reader.says()[-600:] for reader in (readers[version, "logs"][0], late)]
+            expect(f"released: {version}: every answer is that one still, by the reader that saw it happen and by one started now", differs == [[], []], differs)
+    finally:
+        for program in list(running):
+            program.end(signal.SIGKILL, within=10)
+        # With the part's directory, which is kept if anything was wrong: the place is left empty.
+        if PLACE.exists():
+            shutil.move(str(PLACE), str(where / "released"))
+        held.close()
+
+
+PARTS = {"taken": taken, "killed": killed, "amid": amid, "told": told, "held": held, "merged": merged, "workspace": workspace, "released": released}
 
 
 def main():
