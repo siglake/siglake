@@ -98,7 +98,9 @@
 //!   average, the set of values for a count of distinct ones), and the last
 //!   step is run once;
 //! * a sort over such rows: each part comes sorted, cut to the rows the
-//!   sort keeps if it keeps a few, and they are merged and cut once;
+//!   sort keeps if it keeps a few, and they are merged and cut once. A
+//!   part of a sort that keeps a few reads by its share of a scan's
+//!   streams ([`Cut::begun_as_one_of`]);
 //! * the counts the indexes give by a column's values or by the minute
 //!   ([`crate::counts`]), which are added up by their values.
 //!
@@ -119,9 +121,10 @@ use arrow::datatypes::SchemaRef;
 use arrow::row::{RowConverter, SortField};
 use datafusion::catalog::Session;
 use datafusion::common::alias::AliasGenerator;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::JoinType;
-use datafusion::datasource::physical_plan::ParquetSource;
+use datafusion::datasource::listing::PartitionedFile;
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
@@ -726,6 +729,75 @@ impl Cut {
 }
 
 impl Cut {
+    /// The cut of one of `of` parts as the part is run: where it is a sort
+    /// that keeps a few rows, the scans under it read by their share of
+    /// the streams they were planned with, a stream at the least.
+    ///
+    /// Every stream of a scan begins a row group before the sort over it
+    /// holds rows enough to say which row groups it no longer wants, so a
+    /// sort that is full with the first rows it is given still costs the
+    /// row groups its scan's streams began: 128 of them, in a reader as it
+    /// is set unless told. Each part has a sort of its own, which is told
+    /// nothing of what the others hold. Planned with the streams of a
+    /// whole question, every part began that many row groups, and the
+    /// question asked the store for as many times what one reader asks it
+    /// for as it had parts: measured on a table of a thousand million
+    /// rows, the five rows last by a column that not every row has were
+    /// 281 MiB of the store in one reader, 539 MiB in two parts and 1,060
+    /// MiB in four. With its share of the streams each, the parts
+    /// begin no more row groups between them than one reader does, as
+    /// long as there are no more parts than streams.
+    ///
+    /// A sort that goes on to read every row group has then, in all its
+    /// parts together, the reads under way at once that it has in one
+    /// reader, and the processors and the pace of every reader that runs a
+    /// part. The row groups are read in the order they were planned in: a
+    /// scan's streams take them from one line, each the next when it is
+    /// free ([`crate::soon`]), and fewer streams take them from the same
+    /// line.
+    ///
+    /// A sort that keeps every row begins no row group for nothing, and
+    /// nor does an aggregate's first step: their scans keep their streams.
+    fn begun_as_one_of(mut self, of: usize) -> Result<Cut> {
+        if !matches!(self.sorted, Some((_, Some(_)))) {
+            return Ok(self);
+        }
+        self.below = self
+            .below
+            .transform_up(|node| {
+                Ok(match in_a_share_of_its_streams(&node, of) {
+                    Some(fewer) => Transformed::yes(fewer),
+                    None => Transformed::no(node),
+                })
+            })
+            .data()?;
+        Ok(self)
+    }
+}
+
+/// `node` in one part's share of its streams, where it is a scan of a
+/// table's row groups planned with more than that: the same row groups in
+/// the same order, in the streams it was planned with divided by `of`, one
+/// at the least ([`Cut::begun_as_one_of`]).
+fn in_a_share_of_its_streams(node: &Arc<dyn ExecutionPlan>, of: usize) -> Option<Arc<dyn ExecutionPlan>> {
+    let scan = node.downcast_ref::<DataSourceExec>().filter(|_| scan_of_ours(node))?;
+    let (config, _) = scan.downcast_to_file_source::<ParquetSource>()?;
+    let planned = config.file_groups.len();
+    let share = (planned / of.max(1)).max(1);
+    if share >= planned {
+        return None;
+    }
+    // One run of them after another, as even as they go: the order the
+    // streams take them in is the order of the runs.
+    let row_groups: Vec<PartitionedFile> = config.file_groups.iter().flat_map(FileGroup::iter).cloned().collect();
+    let (each, more) = (row_groups.len() / share, row_groups.len() % share);
+    let mut row_groups = row_groups.into_iter();
+    let runs: Vec<FileGroup> = (0..share).map(|run| FileGroup::new(row_groups.by_ref().take(each + usize::from(run < more)).collect())).collect();
+    let told = FileScanConfigBuilder::from(config.clone()).with_file_groups(runs).build();
+    Some(Arc::new(scan.clone().with_data_source(Arc::new(told))))
+}
+
+impl Cut {
     /// The plan of what is above the cut, over `together`: what every part
     /// gives at the cut, each part in streams of its own ([`Cut::given`] of
     /// it, or its [`Cut::below`] as it stands), and every stream in the
@@ -1179,14 +1251,18 @@ pub(crate) struct Made {
 /// what a reader that asks makes of its own part and of each part it runs
 /// in a peer's place ([`crate::asking`]). `state` is the session the
 /// question was read in, and is told the part here: each planning takes a
-/// share of its own. `None` where the plan has no place to cut.
+/// share of its own. `None` where the plan has no place to cut. The cut is
+/// as one part of `of` runs it ([`Cut::begun_as_one_of`]).
 pub(crate) async fn made(part: usize, of: usize, asked: SystemTime, versions: BTreeMap<String, At>, state: SessionState, question: &LogicalPlan) -> Result<Option<Made>> {
     let share = Share::new(part, of, asked, versions)?;
     let mut state = share.told_to(state)?;
     // By the one way a question's plan is made here, so that a part's is
     // held to what planning may take as any question's is.
     let plan = crate::plan_in(&mut state, question, true).await?;
-    Ok(cut_of(question, &plan)?.map(|cut| Made { share, cut, state }))
+    match cut_of(question, &plan)? {
+        Some(cut) => Ok(Some(Made { share, cut: cut.begun_as_one_of(of)?, state })),
+        None => Ok(None),
+    }
 }
 
 /// A part that was sent, planned ([`Sent::planned`]).
@@ -1710,10 +1786,9 @@ pub(crate) mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::util::display::{ArrayFormatter, FormatOptions};
     use datafusion::common::stats::Precision;
-    use datafusion::common::tree_node::Transformed;
     use datafusion::dataframe::DataFrame;
     use datafusion::datasource::memory::MemorySourceConfig;
-    use datafusion::datasource::physical_plan::FileScanConfigBuilder;
+    use datafusion::datasource::physical_plan::parquet::ParquetAccessPlan;
     use datafusion::execution::object_store::ObjectStoreUrl;
     use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_expr::PhysicalSortExpr;
@@ -4443,6 +4518,85 @@ pub(crate) mod tests {
             reads.dedup();
             assert_eq!(reads.len(), 1, "{sql}: {reads:#?}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The scans of a table's row groups under `plan`: the streams each
+    /// reads in, and its row groups in the order the streams take them.
+    fn scans_under(plan: &Arc<dyn ExecutionPlan>) -> (Vec<usize>, Vec<String>) {
+        let (mut streams, mut row_groups) = (Vec::new(), Vec::new());
+        plan.apply(|node| {
+            if let Some((config, _)) = node.downcast_ref::<DataSourceExec>().filter(|_| scan_of_ours(node)).and_then(|scan| scan.downcast_to_file_source::<ParquetSource>()) {
+                streams.push(config.file_groups.len());
+                row_groups.extend(config.file_groups.iter().flat_map(FileGroup::iter).map(|file| format!("{} {:?}", file.object_meta.location, file.extension::<ParquetAccessPlan>())));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        (streams, row_groups)
+    }
+
+    #[tokio::test]
+    async fn the_parts_of_a_sort_that_keeps_a_few_rows_read_by_a_share_of_the_streams_each() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-begun-{}", std::process::id()));
+        made(&dir).await;
+        // A reader whose scans are of four streams, asked in one part to seven: every file of the tests' table
+        // has four row groups or more. And one whose scans are of six, asked in two parts: three streams a
+        // part, among which the row groups of one part at the least do not go evenly, the table having 28.
+        let mut uneven = 0;
+        for (wide, parts) in [(4usize, &[1usize, 2, 3, 4, 7][..]), (6, &[2][..])] {
+            let engine = opened(&dir, Options { scan_partitions: wide, ..of_streams(4) }).await;
+            let scan_reads = || engine.tables()[0].1.footers.scan_reads.load(Relaxed);
+            // Each with whether its parts have a share of the streams, and whether its sort refuses row groups:
+            // the one by time does, by the times a table's scan is given beside each row group.
+            for (sql, shared, refuses) in [
+                ("select body from logs order by body desc limit 5", true, false),
+                ("select timestamp_ns, body from logs where length(body) > 0 order by timestamp_ns desc limit 5", true, true),
+                // A sort that keeps every row, and an aggregate's first step, begin no row group for nothing.
+                ("select body from logs order by body desc", false, false),
+                ("select service_name, max(length(body)) as longest from logs group by service_name", false, false),
+            ] {
+                let frame = asked(&engine, sql).await;
+                let (state, question) = frame.clone().into_parts();
+                let whole = state.create_physical_plan(&question).await.unwrap();
+                assert_eq!(scans_under(&whole).0, [wide], "{sql}:\n{}", words(&whole));
+                let answer = given(&engine, whole).await;
+                for &of in parts {
+                    let share = if shared { (wide / of).max(1) } else { wide };
+                    let (mut shares, mut cuts, mut begun, mut theirs) = (Vec::new(), Vec::new(), 0, 0);
+                    for part in 0..of {
+                        // The part as its plan is cut, and as it is run.
+                        let (_, plan) = planned_of(&frame, Some(&Share::new(part, of, when(), BTreeMap::new()).unwrap())).await.unwrap();
+                        let planned = cut_of(&question, &plan).unwrap().unwrap_or_else(|| panic!("{sql}: no place to cut"));
+                        let run = super::made(part, of, when(), BTreeMap::new(), frame.clone().into_parts().0, &question).await.unwrap().unwrap_or_else(|| panic!("{sql}: no place to cut"));
+                        let ((streams_planned, row_groups_planned), (streams, row_groups)) = (scans_under(planned.below()), scans_under(run.cut.below()));
+                        assert!(streams_planned.iter().all(|streams| *streams == wide), "{sql}: part {part} of {of} was planned with {streams_planned:?} streams");
+                        assert!(streams.iter().all(|streams| *streams == share), "{sql}: part {part} of {of} is run with {streams:?} streams and its share is {share}");
+                        assert_eq!(row_groups, row_groups_planned, "{sql}: part {part} of {of} reads other row groups, or in another order, than it was planned to");
+                        // Where its streams are fewer than it was planned with, and its row groups more than they take evenly.
+                        uneven += usize::from(streams.first().zip(streams_planned.first()).is_some_and(|(run_with, planned_with)| run_with < planned_with && row_groups.len() % run_with != 0));
+                        assert_eq!(run.cut.reads(), planned.reads(), "{sql}: part {part} of {of}");
+                        begun += streams.iter().sum::<usize>();
+                        theirs += row_groups.len();
+                        shares.push(run.share);
+                        cuts.push(run.cut);
+                    }
+                    if shared {
+                        assert!(begun <= wide.max(of), "{sql}: the {of} parts begin {begun} row groups between them and one reader {wide}");
+                        // The parts put together answer as one reader, and the sort's word still reaches the scan
+                        // it is over: the parts do not read every row group they have.
+                        let before = scan_reads();
+                        let together = gathered(&shares, cuts, None, Some(4)).unwrap().over().unwrap();
+                        assert_eq!(given(&engine, together).await, answer, "{sql} in {of} parts");
+                        let read = (scan_reads() - before) as usize;
+                        assert!(!refuses || of > 2 || read < theirs, "{sql}: the {of} parts read {read} times for their {theirs} row groups");
+                    }
+                }
+            }
+        }
+        // A part's row groups were more than its share of the streams takes evenly: its first streams have
+        // one more each, and none is left out.
+        assert!(uneven > 0, "no part's row groups were uneven among its share of the streams");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
