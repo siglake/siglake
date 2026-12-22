@@ -31,7 +31,7 @@
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
-use arrow::array::{Array, ArrayRef, AsArray, LargeStringArray, RecordBatch, StringArray, StringViewArray};
+use arrow::array::{Array, ArrayRef, AsArray, LargeStringArray, RecordBatch, RecordBatchOptions, StringArray, StringViewArray};
 use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
 use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
@@ -268,6 +268,11 @@ impl Written {
             }
             Written::Csv { nested } => csv_rows(batch, nested),
             Written::Parquet { writer, sent } => {
+                // A Parquet file counts its rows by its columns: of rows without columns it would say
+                // that there are none.
+                if sent.fields().is_empty() && batch.num_rows() > 0 {
+                    bail!("rows without columns are held by no Parquet file, which counts its rows by its columns: an Arrow stream holds them");
+                }
                 writer.write(&as_sent(batch, sent)?)?;
                 if writer.memory_size() >= HELD {
                     writer.flush()?;
@@ -352,14 +357,16 @@ fn part_as(schema: &SchemaRef) -> SchemaRef {
     Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
-/// `batch` with the schema it is sent with.
+/// `batch` with the schema it is sent with. Its rows are as many as the
+/// batch says, whatever its columns: a question may ask for rows without
+/// columns (`select from`), which no column counts.
 fn as_sent(batch: &RecordBatch, sent: &SchemaRef) -> Result<RecordBatch> {
     if batch.num_columns() != sent.fields().len() {
         bail!("rows of {} columns in an answer of {}", batch.num_columns(), sent.fields().len());
     }
     let columns: Vec<ArrayRef> =
         batch.columns().iter().zip(sent.fields()).map(|(column, field)| if column.data_type() == field.data_type() { Ok(column.clone()) } else { arrow::compute::cast(column, field.data_type()) }).collect::<Result<_, _>>()?;
-    Ok(RecordBatch::try_new(sent.clone(), columns)?)
+    Ok(RecordBatch::try_new_with_options(sent.clone(), columns, &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())))?)
 }
 
 /// The cells of one column of a batch.
@@ -676,6 +683,11 @@ pub(crate) mod tests {
         let none = written(Form::Arrow, &[batch(0, 0)], false);
         let (schema, read) = arrow_read(&none.concat());
         assert_eq!((none.len(), schema.fields().len(), read.len()), (2, 12, 0));
+        // Rows without columns, which a question may ask for (`select from`): as many of them, counted
+        // by nothing but the batch they came in.
+        let bare = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &RecordBatchOptions::new().with_row_count(Some(7))).unwrap();
+        let (schema, read) = arrow_read(&written(Form::Arrow, std::slice::from_ref(&bare), false).concat());
+        assert_eq!((schema.fields().len(), read.iter().map(|batch| batch.num_rows()).collect::<Vec<_>>()), (0, vec![7]));
         // Without its end a stream is the first of an answer, and a reader that asks for the end is told there is none.
         let short = [&parts[0][..], &parts[1][..], &parts[2][..parts[2].len() / 2]].concat();
         let mut reader = arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(&short[..]), None).unwrap();
@@ -696,6 +708,15 @@ pub(crate) mod tests {
         // Without its end it is no Parquet file at all.
         let short = parts[..parts.len() - 1].concat();
         assert!(parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(Bytes::from(short)).is_err());
+        // Rows without columns are held by no Parquet file, which counts its rows by its columns and would
+        // say that there are none: refused in words. None of them is a file of no rows, as of any columns.
+        let (mut file, _) = Written::begin(Form::Parquet, &[], &bare.schema()).unwrap();
+        let why = file.rows(&bare).err().map(|why| why.to_string());
+        assert!(why.as_deref().is_some_and(|why| why.starts_with("rows without columns")), "{why:?}");
+        let (mut file, first) = Written::begin(Form::Parquet, &[], &bare.schema()).unwrap();
+        let rest = [file.rows(&bare.slice(0, 0)).unwrap(), file.end(0, false, &json!({})).unwrap()];
+        let (schema, read, _, _) = parquet_read([&first[..], &rest[0][..], &rest[1][..]].concat());
+        assert_eq!((schema.fields().len(), read.iter().map(|batch| batch.num_rows()).sum::<usize>()), (0, 0));
     }
 
     /// A part's reply read as the reader that asked for the part reads
