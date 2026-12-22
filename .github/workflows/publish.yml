@@ -17,8 +17,10 @@ name: publish
 # last job publishes the release on GitHub with the twelve files attached
 # and the changelog's entry for the version as its notes; a version with a
 # suffix (1.2.3-rc.1) is marked a pre-release and takes the entry of the
-# version it is a candidate for. So the commit is measured before it is
-# tagged, not after: see "Releases" in README.md.
+# version it is a candidate for. An entry longer than the notes of a release
+# may be is given as far as it fits, in whole items, with where the rest of
+# it is. So the commit is measured before it is tagged, not after: see
+# "Releases" in README.md.
 on:
   push:
     tags: ["v*"]
@@ -204,7 +206,20 @@ jobs:
             echo
             echo "The client alone, \`siglake\` with the commands that ask a reader and none of a server's, is attached as \`siglake-client-$VERSION-<system>-<arch>.tar.gz\`: Linux on arm64 and x86-64, one file that needs nothing else of the machine, and macOS on arm64 and x86-64."
             echo
-            cat entry.md
           } > notes.md
+          # The notes of a release may be 125,000 characters, and an entry can be longer: whole items are
+          # given from the top for as long as they fit, and then where the rest is.
+          REST="The rest of this entry is in [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/CHANGELOG.md) as it is at this tag: the notes of a release cannot be longer."
+          ROOM=$((120000 - $(wc -c < notes.md) - ${#REST} - 2))
+          KEPT=$(LC_ALL=C awk -v room="$ROOM" '
+            function ends() { if (!cut) { if (used + size > room) cut = 1; else { used += size; kept = last } } size = 0 }
+            /^### / { ends(); headed = 1 }
+            /^- / { if (!headed) ends(); headed = 0 }
+            { size += length($0) + 1; last = NR }
+            END { ends(); print kept + 0 }
+          ' entry.md)
+          head -n "$KEPT" entry.md >> notes.md
+          if [ "$KEPT" -lt "$(wc -l < entry.md)" ]; then printf '\n%s\n' "$REST" >> notes.md; fi
+          test "$(wc -c < notes.md)" -le 120000
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag $PRE \
             --title "Siglake $VERSION" --notes-file notes.md "${ATTACHED[@]}"
