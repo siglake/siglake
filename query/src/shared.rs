@@ -2997,7 +2997,7 @@ pub(crate) mod tests {
         assert_eq!((read(), refused_at()), (most as u64, 0));
         // A part told one version more is refused, in words that say the versions being read. No
         // read is begun for it and nothing is asked of the store; it does not wait.
-        let refused = logs.part_of(&shares[most]).await.unwrap_err().to_string();
+        let refused = tokio::time::timeout(Duration::from_secs(20), logs.part_of(&shares[most])).await.expect("a part told one version more than are read at once waited for a read").unwrap_err().to_string();
         let being_read = ats[..most].iter().map(|at| at.version.to_string()).collect::<Vec<_>>().join(", ");
         assert!(refused.contains(REFUSED) && refused.contains(&format!("is reading {most} other versions")) && refused.contains(&format!("({being_read})")), "{refused}");
         assert!(refused.contains(&format!("it starts no read of version {}", ats[most].version)), "{refused}");
