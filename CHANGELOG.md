@@ -2610,6 +2610,16 @@
   it says of a member that is cut short, after the others are replayed. A
   body of one member costs what it did: the same call says how much of the
   body it read.
+- **`word_terms` asks for every word it is given.** Where the rows are read
+  for it, as they are for rows no index holds yet, for a table without one
+  and beside another filter, a question of more than 64 words went by the
+  first 64 in text that is ASCII: a row that lacked the sixty-fifth was
+  found. The index asked for them all, so the same question had one answer of
+  the index and another of the rows. So it was in 1.0.0 and 1.0.1: an asker
+  was given rows that do not have all the words that were asked for, and more
+  of them in a count than there are. Every word counts now, however many they
+  are. A question of 64 words or fewer is answered as it was and costs what
+  it did.
 
 ### Not in it yet
 

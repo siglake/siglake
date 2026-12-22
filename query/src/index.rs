@@ -2343,6 +2343,31 @@ mod tests {
         assert_eq!(indexes.ask(&store, &key, size, &not(value("scope_name", "scope.45")), false).await.unwrap().count(), n as u64 - 99);
     }
 
+    /// Every word of a long list is asked for, by the index and of the rows:
+    /// row `i` holds all of 150 words but the one numbered `i % 200`.
+    #[tokio::test]
+    async fn an_index_and_the_rows_agree_on_a_question_of_many_words() {
+        use arrow::array::StringArray;
+        use object_store::memory::InMemory;
+
+        let rows: Vec<String> = (0..3_000).map(|i| (0..150).filter(|word| *word != i % 200).map(|word| format!("word{word} ")).collect()).collect();
+        let store = InMemory::new();
+        let index = siglake::index::seg4_index(&StringArray::from(rows.clone()), 1000, 1024).unwrap();
+        let file = siglake::index::puffin_file(SEG4_BLOB_TYPE, 9, &index, None, &[]).unwrap();
+        let (key, size) = (Path::from("index/many.puffin"), file.len() as u64);
+        store.put(&key, file.into()).await.unwrap();
+        let indexes = Indexes::new(4096);
+        for n in [1usize, 63, 64, 65, 66, 128, 129, 150] {
+            let words: Vec<String> = (0..n).map(|word| format!("word{word}")).collect();
+            let node = Node::Leaf(Text::parse("word_terms", &words.join(" ")).unwrap());
+            let Matched::Rows(found) = indexes.ask(&store, &key, size, &node, true).await.unwrap() else { panic!("rows were asked for") };
+            for (i, row) in rows.iter().enumerate() {
+                let holds = i % 200 >= n;
+                assert_eq!((found.get(i as u32), matches(&node, row.as_bytes())), (holds, holds), "{n} words, row {i}: by the index, and by the row");
+            }
+        }
+    }
+
     /// Questions of every kind, short words and phrases among them: the
     /// index's answer is the rows' own.
     #[tokio::test]

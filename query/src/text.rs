@@ -208,12 +208,13 @@ impl Text {
             return self.matches_lowered(&Lowered::of(row));
         }
         match self {
-            Text::All(words) => {
-                // A question has few words: a bit per word found so far.
-                let all = if words.len() >= 64 { u64::MAX } else { (1u64 << words.len()) - 1 };
+            // A question has few words: a bit per word found so far, and the
+            // row read once for every 64 of them.
+            Text::All(words) => words.chunks(64).all(|words| {
+                let all = u64::MAX >> (64 - words.len());
                 let mut found = 0u64;
                 for word in Words::new(row) {
-                    for (i, wanted) in words.iter().enumerate().take(64) {
+                    for (i, wanted) in words.iter().enumerate() {
                         if word.eq_ignore_ascii_case(wanted.as_bytes()) {
                             found |= 1 << i;
                         }
@@ -223,7 +224,7 @@ impl Text {
                     }
                 }
                 false
-            }
+            }),
             Text::Any(words) => Words::new(row).any(|word| words.iter().any(|wanted| word.eq_ignore_ascii_case(wanted.as_bytes()))),
             Text::Prefix(prefix) => Words::new(row).any(|word| word.len() >= prefix.len() && word[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())),
             Text::Pattern(pattern) => Words::new(row).any(|word| glob(pattern.as_bytes(), word)),
@@ -391,6 +392,27 @@ mod tests {
         assert!(Text::parse("word_prefix", "é-").is_err() && Text::parse("word_pattern", "é é").is_err());
         assert_eq!(t("word_prefix", "ÉT"), Text::Prefix("ét".to_string()));
         assert_eq!(t("word_pattern", "*ÉT?"), Text::Pattern("*ét?".to_string()));
+    }
+
+    /// However many words are asked for, each of them is: one the row does
+    /// not hold is missed wherever it stands among them, in text that is
+    /// ASCII and in text that is not.
+    #[test]
+    fn a_row_is_asked_for_every_word() {
+        let words: Vec<String> = (0..200).map(|i| format!("word{i}")).collect();
+        let row = words.join(" ");
+        for n in [1, 2, 63, 64, 65, 127, 128, 129, 200] {
+            let asked = words[..n].join(" ");
+            for (row, of) in [(row.clone(), "ASCII"), (format!("{row} é"), "not ASCII")] {
+                assert!(t("word_terms", &asked).matches(row.as_bytes()), "{n} words of a row that is {of}");
+                for missing in [0, n / 2, n - 1] {
+                    let asked = asked.replacen(&format!("word{missing}"), "missing", 1);
+                    assert!(!t("word_terms", &asked).matches(row.as_bytes()), "{n} words, the {missing}th not in a row that is {of}");
+                    assert!(n == 1 || t("word_any", &asked).matches(row.as_bytes()));
+                    assert!(!t("word_phrase", &asked).matches(row.as_bytes()));
+                }
+            }
+        }
     }
 
     #[test]
