@@ -28,6 +28,8 @@ pub mod limits;
 pub mod indexbench;
 pub mod loadgen;
 #[cfg(test)]
+mod damaged;
+#[cfg(test)]
 mod malformed;
 pub mod merge;
 pub mod merger;

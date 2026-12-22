@@ -2131,6 +2131,38 @@ mod tests {
         out
     }
 
+    /// Every term of an index with its rows, as a reader that has the whole
+    /// index reads them, or what was refused first: a part that lies
+    /// outside the index among it.
+    fn read_terms(index: &[u8]) -> Result<BTreeMap<Vec<u8>, Vec<u32>>> {
+        let part = |offset: u64, len: u64| index.get(offset as usize..offset.saturating_add(len) as usize).context("a part of the index lies outside it");
+        let trailer = Trailer::parse(index)?;
+        let directory = Directory::parse(part(trailer.dir_offset, trailer.dir_len)?, &trailer)?;
+        let mut out: BTreeMap<Vec<u8>, Vec<u32>> = BTreeMap::new();
+        for group in &directory.groups {
+            for block in &group.blocks {
+                let raw = block.dict.open(part(block.dict.offset, u64::from(block.dict.len))?)?;
+                let mut shared: Option<Vec<u8>> = None;
+                let mut terms = Terms::new(&raw, directory.version, group, block)?;
+                while let Some(entry) = terms.next()? {
+                    let mut rows = Vec::new();
+                    match &entry.place {
+                        Place::Shared(_) => {
+                            if shared.is_none() {
+                                shared = Some(block.postings.open(part(block.postings.offset, u64::from(block.postings.len))?)?);
+                            }
+                            entry.for_each_row(group, shared.as_deref().expect("just opened"), |row| rows.push(row))?;
+                        }
+                        Place::Own { range, .. } => entry.for_each_row(group, part(range.start, range.end.saturating_sub(range.start))?, |row| rows.push(row))?,
+                    }
+                    ensure!(rows.len() == entry.rows as usize, "a term lists {} rows and says {}", rows.len(), entry.rows);
+                    out.entry(terms.term().to_vec()).or_default().extend(rows);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Every term of an index, with its rows as [`TermRows`] gives them.
     fn all_terms(index: &[u8]) -> BTreeMap<Vec<u8>, Vec<u32>> {
         let directory = directory(index);
@@ -3786,6 +3818,62 @@ mod tests {
             let found = all_terms(&index);
             assert_eq!(found.keys().collect::<Vec<_>>(), expected.keys().collect::<Vec<_>>());
             assert!(found == expected, "groups of {group_rows}");
+        }
+    }
+
+    /// An index file read back damaged: the index of a file's words, the
+    /// keys of its rows and the footer that places them, as they are
+    /// stored together, in each version of the index a reader takes. Cut
+    /// short it is refused. With a bit changed it is refused, or read as
+    /// it was where the bit says nothing: every part but the footer is
+    /// checked against a checksum of what it holds. A bit of the footer
+    /// may lose the file its keys, which a reader then does without. It
+    /// is never read as other terms, other rows or other keys, and never
+    /// with a panic.
+    #[test]
+    fn an_index_file_cut_short_or_changed_is_refused_or_read_as_it_was() {
+        use crate::index::{puffin_blob, puffin_index_file, puffin_keys, Keyed, SEG2_BLOB_TYPE, SEG3_BLOB_TYPE, SEG4_BLOB_TYPE};
+        const ROWS: u64 = 1_500;
+        let body = StringArray::from(rows().into_iter().take(ROWS as usize).collect::<Vec<_>>());
+        let mut keys = crate::keys::KeysBuilder::with_capacity(ROWS as usize);
+        for row in 0..ROWS {
+            keys.push(row, &(row / 7).to_le_bytes());
+        }
+        let keys = keys.finish(ROWS).unwrap();
+        let keyed = || Some(Keyed { column: Some("trace_id"), attributes: "", field_id: 4, built: &keys });
+        let files = [
+            ("version 2", puffin_index_file(SEG2_BLOB_TYPE, 10, &seg2_index(&body, 500).unwrap(), &[], None).unwrap()),
+            ("version 3 with keys", puffin_index_file(SEG3_BLOB_TYPE, 10, &seg3_index(&body, 500, 1 << 10).unwrap(), &[], keyed()).unwrap()),
+            ("version 4 with keys", puffin_index_file(SEG4_BLOB_TYPE, 10, &seg4_index(&body, 500, 1 << 10).unwrap(), &[], keyed()).unwrap()),
+        ];
+        type Keys = Vec<(u64, Option<Vec<u32>>)>;
+        let read = |file: &[u8]| -> Result<(BTreeMap<Vec<u8>, Vec<u32>>, Option<Keys>)> {
+            let (_, index) = puffin_blob(file)?;
+            let keys = match puffin_keys(file)? {
+                Some((table, buckets)) => {
+                    let table = crate::keys::KeyTable::parse(table)?;
+                    let mut all = Vec::new();
+                    table.walk(buckets, |key, rows| all.push((key, rows.map(<[u32]>::to_vec))))?;
+                    Some(all)
+                }
+                None => None,
+            };
+            Ok((read_terms(index)?, keys))
+        };
+        for (seed, (what, file)) in files.iter().enumerate() {
+            let written = read(file).unwrap();
+            assert!(written.0.len() > 1_000 && written.1.as_ref().map_or(*what == "version 2", |keys| keys.len() > 200), "{what}");
+            // Where the footer begins, and the index's own trailer: every
+            // byte of it, the version and the place of the directory.
+            let footer = file.len() - 12 - u32::from_le_bytes(file[file.len() - 12..file.len() - 8].try_into().unwrap()) as usize;
+            let (blob, index) = puffin_blob(file).unwrap();
+            let index_ends = blob["offset"].as_u64().unwrap() as usize + index.len();
+            let named: Vec<usize> = (index_ends - TRAILER_LEN..index_ends).chain([4, footer]).collect();
+            let damaged = crate::damaged::damaged(file, &named, 10 + seed as u64, read);
+            assert!(damaged.refused > 1_000 && damaged.cut_and_read.is_empty() && damaged.stopped.is_empty(), "{what}: {}", damaged.said());
+            for (at, other) in &damaged.changed_and_other {
+                assert!(*at >= footer && other.0 == written.0 && other.1.is_none(), "{what}: {}", damaged.said());
+            }
         }
     }
 

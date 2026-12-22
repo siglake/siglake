@@ -15,6 +15,10 @@
 pub mod bound;
 pub mod chains;
 pub mod counts;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../src/damaged.rs"]
+mod damaged;
 pub mod forms;
 mod given_up;
 mod giving;

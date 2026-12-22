@@ -1371,6 +1371,65 @@ mod tests {
         assert_eq!(failed.rows, 18000);
     }
 
+    /// A term pack read back damaged: its trailer, its directory, what the
+    /// files hold of each term, the rows and the positions, and its tally.
+    /// Cut short it is refused. With a bit changed it is refused, or read
+    /// as it was where the bit says nothing: every part is checked against
+    /// a checksum of what it holds. It is never read as other terms, other
+    /// rows or other positions, and never with a panic.
+    #[test]
+    fn a_term_pack_cut_short_or_changed_is_refused_or_read_as_it_was() {
+        let batches = [batch(0, 2000, "alpha"), batch(2000, 1500, "beta"), batch(3500, 2500, "alpha")];
+        let files: Vec<Bytes> = batches.iter().map(index_of).collect();
+        let sources: Vec<PackSource> = files.iter().enumerate().map(|(i, file)| source_of(&format!("index/{i}.puffin"), file).unwrap().expect("an index that lists its terms")).collect();
+        let pack = build(&sources).unwrap().bytes;
+        // Of each term, what each file holds: how many rows it says, the
+        // rows, and the positions as they are stored.
+        type Read = (Vec<(Vec<u8>, Vec<Option<(u32, Vec<u32>, Vec<u8>)>>)>, Option<crate::tally::Tally>);
+        let read = |pack: &[u8]| -> Result<Read> {
+            let part = |range: &Range<u64>| pack.get(range.start as usize..range.end as usize).context("a part of the pack lies outside it");
+            let trailer = PackTrailer::parse(pack)?;
+            let directory = PackDirectory::parse(part(&trailer.directory())?, &trailer)?;
+            let mut terms = Vec::new();
+            for term in &directory.terms {
+                let mut of_files = Vec::new();
+                for (entry, file) in directory.entries(term, part(&term.header())?, true)?.iter().zip(&directory.files) {
+                    of_files.push(match entry {
+                        Some(entry) => {
+                            let Place::Own { range, .. } = &entry.place else { bail!("rows apart") };
+                            let group = crate::seg2::Group { first_row: 0, n_rows: file.n_rows, blocks: Vec::new(), own: None, last_term: None };
+                            let mut rows = Vec::new();
+                            entry.for_each_row(&group, part(range)?, |row| rows.push(row))?;
+                            let positions = match &entry.positions {
+                                Some(place @ PositionsPlace::Own { range, .. }) => place.open(part(range)?)?.into_owned(),
+                                _ => Vec::new(),
+                            };
+                            Some((entry.rows, rows, positions))
+                        }
+                        None => None,
+                    });
+                }
+                terms.push((term.term.to_vec(), of_files));
+            }
+            let tally = match &directory.tally {
+                Some(range) => Some(crate::tally::Tally::parse(part(range)?)?),
+                None => None,
+            };
+            Ok((terms, tally))
+        };
+        let written = read(&pack).unwrap();
+        assert!(written.0.len() > 8 && written.1.is_some(), "{} terms", written.0.len());
+        // The trailer, where the directory begins, and what the files hold
+        // of the first terms, which is where each term's rows and positions
+        // are placed and counted: every byte of each.
+        let trailer = PackTrailer::parse(&pack).unwrap();
+        let directory = PackDirectory::parse(&pack[trailer.directory().start as usize..trailer.directory().end as usize], &trailer).unwrap();
+        let mut named: Vec<usize> = (pack.len() - PACK_TRAILER_LEN..pack.len()).chain([trailer.dir_offset as usize]).collect();
+        named.extend(directory.terms.iter().take(4).flat_map(|term| term.header().start as usize..term.header().end as usize));
+        let damaged = crate::damaged::damaged(&pack, &named, 20, read);
+        assert!(damaged.refused > 1_000 && damaged.cut_and_read.is_empty() && damaged.changed_and_other.is_empty() && damaged.stopped.is_empty(), "{}", damaged.said());
+    }
+
     #[test]
     fn a_pack_tallies_its_files_by_the_terms_their_rows_hold() {
         let batches = [batch(0, 6000, "alpha"), batch(6000, 5000, "beta"), batch(11000, 7000, "alpha")];
