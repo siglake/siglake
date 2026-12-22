@@ -1,0 +1,57 @@
+name: take-outs
+
+# Once a week, and when it is asked for: every take-out of scripts/take_outs.json, tried by
+# scripts/take_outs.py. A take-out is one change of the product that a test is there to catch. The job
+# fails when a test no longer notices one, and when a take-out's text is no longer in the product: the
+# script's own head says what to do then.
+#
+# It is not run for a pull request. Each take-out costs a build of what it changed, and all of them take
+# hours of a runner, so they are tried in parts beside each other, each part on a runner of its own with
+# the Postgres the catalog's tests need.
+on:
+  schedule:
+    # Saturdays, 03:17 UTC.
+    - cron: '17 3 * * 6'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  take-outs:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
+    runs-on: ubuntu-24.04
+    # A part is some sixteen take-outs, a minute and three quarters to five and a half each on a machine of
+    # four processors once everything is built, and a runner builds everything first: an hour and a half
+    # to two hours as a rule, ended after four.
+    timeout-minutes: 240
+    env:
+      # A database made for this run and gone with it.
+      SIGLAKE_TEST_CATALOG: postgres://siglake:siglake-ci@127.0.0.1:5432/siglake
+    steps:
+      - uses: actions/checkout@v4
+      - name: What the build needs
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang protobuf-compiler
+      - name: The compiler rust-toolchain.toml names
+        run: rustup show
+      - name: A Postgres for the catalog's tests
+        run: |
+          docker run -d --name catalog -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_USER=siglake -e POSTGRES_PASSWORD=siglake-ci -e POSTGRES_DB=siglake \
+            postgres:17 -c max_connections=400
+          for _ in $(seq 60); do docker exec catalog pg_isready -U siglake -q && break; sleep 1; done
+      # What the ci job built of the crates this tree depends on, where it kept that: read and not written.
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            query/target
+            client/target
+          key: ubuntu-24.04-${{ hashFiles('Cargo.lock', 'query/Cargo.lock', 'client/Cargo.lock', 'rust-toolchain.toml') }}
+      - name: The take-outs of this part
+        run: scripts/take_outs.py --part ${{ matrix.part }}/8

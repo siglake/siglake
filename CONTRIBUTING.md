@@ -72,6 +72,18 @@ against every release by it. What a release leaves is made once, by
 [`scripts/released_make.py`](scripts/released_make.py) with that release's
 programs, and is kept small: under a megabyte for all the releases.
 
+[`scripts/take_outs.py`](scripts/take_outs.py) tries what the tests are
+there to catch. A take-out is one change of the product that a test is to
+notice: a guard left out, a count gone wrong, a rule turned round.
+[`scripts/take_outs.json`](scripts/take_outs.json) lists them, each with the
+tests, or the parts of the end-to-end script, that are to fail with it; the
+script makes the change, runs those, and puts the file back. Each costs a
+build of what it changed, so all of them are a job of their own once a week
+and nothing a pull request waits for. When you write a test for a rule, add
+the take-out that shows the test bites, and try it by its name. When you
+move a rule, move its take-outs with it: the weekly job says which of them
+no longer finds its text.
+
 [`scripts/readme_check.py`](scripts/readme_check.py) starts the programs
 you built, each role as the README starts it, and tries everything the
 README shows against them. The pages
