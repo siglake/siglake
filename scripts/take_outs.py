@@ -17,7 +17,7 @@ there, or the take-outs that name it are said and nothing is tried.
 
 Each take-out is named before it is tried (`try`), and then said to have held or gone wrong. So a run that
 is ended from outside, as a job is at its time limit, has said which take-out it was at; told to end or
-interrupted, it says so itself (`ENDED`), with how many it had judged.
+interrupted, it ends what it had started and says so itself (`ENDED`), with how many it had judged.
 
     scripts/take_outs.py --list                            every take-out and what is to notice it
     scripts/take_outs.py a-pack-is-stored-and-not-named    one, or several, by name
@@ -65,9 +65,25 @@ def text(of):
 
 
 def run(command, where=ROOT, env=None):
-    """A command run to its end: its status and what it wrote, both streams as one."""
-    ran = subprocess.run(command, cwd=where, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    return ran.returncode, ran.stdout
+    """A command run to its end: its status and what it wrote, both streams as one. It is started in a
+    group of its own, and when this script is ended before the command is, the group is ended with it:
+    asked first, with the time `in_time.py` needs to end what it runs, then not asked."""
+    child = subprocess.Popen(command, cwd=where, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, errors="replace", start_new_session=True)
+    try:
+        said, _ = child.communicate()
+    except BaseException:
+        for sig, wait in ((signal.SIGTERM, 30), (signal.SIGKILL, 5)):
+            try:
+                os.killpg(child.pid, sig)
+                child.communicate(timeout=wait)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+            except (OSError, ValueError):
+                break
+        raise
+    return child.returncode, said
 
 
 def built(crate):
