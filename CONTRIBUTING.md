@@ -55,9 +55,9 @@ another, and every answer set beside one worked out from the records as they
 were sent. Its part with a catalog is left out unless `SIGLAKE_TEST_CATALOG`
 names a Postgres. It takes about a minute, and CI runs it after the
 packages' tests, on both architectures. A change to how records are taken,
-logged, committed, merged or read back is tried by it; a new part belongs
-there when a rule can only be seen with the programs running, and in a
-package's tests otherwise.
+logged, committed, merged, gathered into a term pack or read back is tried
+by it; a new part belongs there when a rule can only be seen with the
+programs running, and in a package's tests otherwise.
 
 Its part `released` reads what the programs of each release left
 ([`scripts/released`](scripts/released): tables of log records, spans and

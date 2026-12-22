@@ -30,7 +30,10 @@ its own:
               takes the files of old versions out of the directory, while records go on being taken: the
               answers stay those the records give. A second compactor keeps nothing while the first is
               there, and takes the table over when the first is killed. When the versions before the
-              last have had their time and are gone, a reader started then reads all the table names
+              last have had their time and are gone, a reader started then reads all the table names.
+              Before any of it `siglake pack` gathers a term pack from the small files: the reader
+              counts by the pack's tally, the server commits on the pack's commit, and the files the
+              pack was gathered from are then merged away under it
     workspace with a catalog, a Postgres database that SIGLAKE_TEST_CATALOG names (the part is left out,
               and said to be, without it): a workspace's table is written by a server of several tables
               beside a compactor of the workspace, read by a reader that finds it in the catalog, and
@@ -142,18 +145,23 @@ def questions(some, table="logs"):
     asked = [traces[0], traces[len(traces) // 2], traces[-1]] if traces else []
     times = sorted(r["at"] for r in some)
     since, until = (times[len(times) // 4], times[3 * len(times) // 4]) if times else (0, 0)
-    by_service = {}
+    terms, phrase, either = (lambda r: "refused" in words(r) and "connection" in words(r)), (lambda r: words(r)[:2] == ["session", "expired"]), (lambda r: "drained" in words(r) or "rebuilt" in words(r))
+    by_service, by_words = {}, {}
     for r in some:
         by_service[r["service"]] = by_service.get(r["service"], 0) + 1
+        by_words[terms(r), phrase(r), either(r)] = by_words.get((terms(r), phrase(r), either(r)), 0) + 1
     out = [
         ("select count(*) from logs", count(lambda r: True)),
         ("select count(distinct log_attributes['id']) from logs", count(lambda r: True)),
         ("select service_name, count(*) from logs group by service_name order by service_name", [[service, n] for service, n in sorted(by_service.items())]),
         ("select count(*) from logs where severity_number >= 17", count(lambda r: r["severity"] >= 17)),
         ("select count(*) from logs where severity_text = 'WARN' and service_name = 'ledger'", count(lambda r: r["severity_text"] == "WARN" and r["service"] == "ledger")),
-        ("select count(*) from logs where word_terms(body, 'refused connection')", count(lambda r: "refused" in words(r) and "connection" in words(r))),
-        ("select count(*) from logs where word_phrase(body, 'session expired')", count(lambda r: words(r)[:2] == ["session", "expired"])),
-        ("select count(*) from logs where word_any(body, 'drained rebuilt')", count(lambda r: "drained" in words(r) or "rebuilt" in words(r))),
+        ("select count(*) from logs where word_terms(body, 'refused connection')", count(terms)),
+        ("select count(*) from logs where word_phrase(body, 'session expired')", count(phrase)),
+        ("select count(*) from logs where word_any(body, 'drained rebuilt')", count(either)),
+        # The same three asked for as values: no index says those, each is worked out from a row's text.
+        ("select word_terms(body, 'refused connection'), word_phrase(body, 'session expired'), word_any(body, 'drained rebuilt'), count(*) from logs group by 1, 2, 3 order by 1, 2, 3",
+         [[*held, n] for held, n in sorted(by_words.items())]),
         ("select count(*) from logs where log_attributes['kind'] = 'k3'", count(lambda r: r["kind"] == "k3")),
         ("select sum(log_attributes_int['n']) from logs", [[sum(r["n"] for r in some) if some else None]]),
         (f"select count(*) from logs where timestamp_ns >= {since} and timestamp_ns < {until}", count(lambda r: since <= r["at"] < until)),
@@ -330,6 +338,11 @@ class Reader(Program):
         """Every question of `recorded`, each with the answer it was given once, that is answered otherwise."""
         return [{"asked": query, "answered": got, "recorded": said} for query, said in recorded for got in [self.ask(query)] if got != said]
 
+    def tallied(self):
+        """How many questions it has answered from the tallies of the table's term packs with no file
+        asked, as it counts them at /stats; 0 when it gives no such count."""
+        return self.stats().get("tables", {}).get(self.table, {}).get("tally_answered", 0)
+
     def listed(self):
         """Whether the reader has the table's files from the table's file list and not from its manifests,
         as the answer to a question that scans the table says; or what was said in place of that."""
@@ -487,8 +500,19 @@ def versions(where, table="logs"):
     return sorted(int(path.name[1:].split(".")[0]) for path in (where / table / "metadata").glob("v*.metadata.json"))
 
 
+def pack(where, table="logs"):
+    """`siglake pack` run to its end on the table: what it says it did, or its status and what it said."""
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("SIGLAKE_")}
+    ran = subprocess.run([SIGLAKE, "pack", "--table", f"file://{where / table}"], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=environment, timeout=WAIT)
+    try:
+        said = json.loads(ran.stdout) if ran.returncode == 0 else None
+    except ValueError:
+        said = None
+    return said if isinstance(said, dict) else {"status": ran.returncode, "said": (ran.stdout + ran.stderr)[-600:]}
+
+
 def merged(where):
-    some = records(0, 1_400, base())
+    some = records(0, 1_600, base())
     rounds = [some[at:at + 100] for at in range(0, len(some), 100)]
     server, reader = Server(where, "server", [*SOON, "--max-segment-age-secs", "0.2", "--merge=false"]), Reader(where, "reader")
     if not expect("merged: a server that merges nothing, and a reader, answer", server.answers() and reader.answers(), [server.says()[-600:], reader.says()[-600:]]):
@@ -504,20 +528,28 @@ def merged(where):
             well = server.send(requests(one)) == [] and reader.holds(sent) and well
         return well
 
-    expect("merged: six rounds of records are taken, each a commit of its own", send(rounds[:6]) and data_files(where) >= 6, data_files(where))
+    expect("merged: eight rounds of records are taken, each a commit of its own", send(rounds[:8]) and data_files(where) >= 8, data_files(where))
     expect("merged: every answer is the one the records give", reader.answers_as(some[:sent]) == [], reader.answers_as(some[:sent])[:3])
+    # A term pack, gathered from the indexes of the files there are: a reader goes to one for a question
+    # that asks eight files or more. The server's next commit meets the pack's, and its file is not one
+    # the pack speaks for. What follows merges the pack's files away under the pack.
+    said, counted = pack(where), reader.tallied()
+    expect("merged: `siglake pack` gathers a term pack from the index of every file and names it in the table", bool(said.get("pack")) and said.get("files") == said.get("table_files") == data_files(where),
+           [said, data_files(where)])
+    expect("merged: a round more is taken on the pack's commit: every answer is the one the records give, some counted by the pack's tally",
+           send(rounds[8:9]) and reader.answers_as(some[:sent]) == [] and reader.tallied() > counted, [reader.answers_as(some[:sent])[:3], counted, reader.tallied()])
     small = data_files(where)
     first = Compactor(where, "first")
     expect("merged: a compactor started on the table keeps it", first.answers() and bool(until(lambda: first.stats().get("compactor_tables_kept") == 1)), first.says()[-600:])
     second = Compactor(where, "second")
-    expect("merged: four more rounds are taken while it works", second.answers() and send(rounds[6:10]), second.says()[-600:])
+    expect("merged: three more rounds are taken while it works", second.answers() and send(rounds[9:12]), second.says()[-600:])
     expect("merged: it puts small files together", bool(until(lambda: first.stats().get("merge_commits", 0) >= 1)), first.says()[-600:])
     stats = second.stats()
     expect("merged: a second compactor of the table keeps nothing and merges nothing while the first is there", (stats.get("compactor_tables_kept"), stats.get("merge_commits")) == (0, 0),
            {key: stats.get(key) for key in ("compactor_tables_kept", "merge_commits")})
     expect("merged: every answer is the one the records give, with files merged under the reader", reader.answers_as(some[:sent]) == [], reader.answers_as(some[:sent])[:3])
     first.end(signal.SIGKILL)
-    expect("merged: the first killed, four more rounds are taken", send(rounds[10:]))
+    expect("merged: the first killed, four more rounds are taken", send(rounds[12:]))
     expect("merged: the second keeps the table once the first's name on it has run out", bool(until(lambda: second.stats().get("compactor_tables_kept") == 1)), second.says()[-600:])
     expect("merged: and merges: the table comes to a few files, and those of old versions are taken out of its directory",
            bool(until(lambda: second.stats().get("merge_commits", 0) >= 1 and data_files(where) <= 4)), [small, data_files(where), second.says()[-600:]])
