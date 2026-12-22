@@ -2394,6 +2394,17 @@
   [settings that matter](docs/running.md#settings-that-matter). Nothing of
   the format changes and no file is written differently. In 1.0.0 and
   1.0.1.
+- **The autoscaler of the `tables` component is made in the namespace
+  of the compactors it scales.** `deploy/k8s/components/tables` adds a
+  `HorizontalPodAutoscaler` for the compactors and named no namespace
+  for it. The base names `siglake` for its own objects only, so under
+  an overlay that names none, as `overlays/single-node` does, the
+  autoscaler was rendered without a namespace and was made in whatever
+  namespace the command applied to: anywhere but `siglake` it found no
+  Deployment to scale. Under `overlays/aws`, which names the namespace
+  for everything, it was right. It names `siglake` itself now. Shown by
+  rendering the manifests both ways, not on a cluster. In 1.0.0 and
+  1.0.1.
 
 ### Not in it yet
 

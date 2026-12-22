@@ -20,6 +20,7 @@ apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
   name: siglake-compactor
+  namespace: siglake
   labels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: compactor}
 spec:
   scaleTargetRef:
