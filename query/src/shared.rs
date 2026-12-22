@@ -839,6 +839,17 @@ pub(crate) const CUT: &str = "siglake.part.cut";
 /// deployment in ([`Peers`]).
 pub const PEER: &str = "siglake-peer";
 
+/// The header a request for a part bears the id of the reader that asks
+/// in ([`Peers::id`]).
+pub const ASKER: &str = "siglake-peer-id";
+
+/// The path at which a reader says which reader it is, to a reader of its
+/// deployment that looks its peers up by a name ([`Peers::who`],
+/// [`crate::asking`]). It is the readers' own and no part of the API: what
+/// is asked and said there may change from one release to the next, as a
+/// part's request and reply may.
+pub const WHO: &str = "/peer";
+
 /// The environment variable that names the file of that secret when
 /// `--peer-secret` does not. It names a file and says so; and what it
 /// holds is never said back, in an error or anywhere: where someone took
@@ -870,9 +881,19 @@ pub const SECRET_LEAST: usize = 32;
 /// its reply is stay between the readers of one deployment, and need not
 /// be kept as they are from one release to the next.
 ///
+/// A reader that has peers is one of them, and is told from the others by
+/// an id it makes when it starts: random, and its own until it ends. Which
+/// reader answers at an address is said by the id and by nothing of the
+/// address, which a network may lay as it likes: an address that reaches
+/// this reader itself says this reader's id, and two addresses of one
+/// reader say one id ([`Peers::who`]). A reader asks no part of its own
+/// id, and answers none ([`Peers::its_own`]).
+///
 /// This is the one place that says who may ask a part.
 pub struct Peers {
     secret: Vec<u8>,
+    /// 32 hex digits, of 16 random bytes.
+    id: String,
 }
 
 impl fmt::Debug for Peers {
@@ -917,7 +938,34 @@ impl Peers {
             secret.iter().all(|byte| *byte >= b' ') && hyper::header::HeaderValue::from_bytes(secret).is_ok(),
             "the secret is not what a request's header can bear: it is one line, of no byte below a space and without the byte 127"
         );
-        Ok(Peers { secret: secret.to_vec() })
+        let mut id = [0u8; 16];
+        aws_lc_rs::rand::fill(&mut id).map_err(|_| anyhow::anyhow!("no random bytes were given for the reader's id among its peers"))?;
+        Ok(Peers { secret: secret.to_vec(), id: id.iter().map(|byte| format!("{byte:02x}")).collect() })
+    }
+
+    /// The id this reader made when it started ([`Peers`]).
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// What this reader says of itself at [`WHO`], to a request that bears
+    /// the secret: its id and its build ([`build`]). A reader that looks
+    /// its peers up by a name asks it of each address the name answers
+    /// before it asks that address for a part: the one that says the
+    /// asker's own id is the asker, and one of another build would refuse
+    /// every part.
+    pub(crate) fn who(&self) -> String {
+        serde_json::json!({"id": self.id, "build": build()}).to_string()
+    }
+
+    /// Whether a part whose request bears `asker` in its [`ASKER`] header
+    /// was asked by this very reader. A reader asks no address for a part
+    /// that said the reader's own id; this is for an address that is not
+    /// one reader's, as a balancer's is, behind which a part may come back
+    /// to the reader that asked it. That reader would wait for its own
+    /// part while the part waits for the place its question has.
+    pub(crate) fn its_own(&self, asker: Option<&[u8]>) -> bool {
+        asker.is_some_and(|asker| asker.trim_ascii() == self.id.as_bytes())
     }
 
     /// The secret as a request for a part bears it, in its [`PEER`]
@@ -946,7 +994,7 @@ impl Peers {
 /// asks for a part says it is, and what a reader that is asked holds that
 /// to: so two builds of one release that were both told no commit pass
 /// for one.
-fn build() -> &'static str {
+pub(crate) fn build() -> &'static str {
     siglake::version::version()
 }
 

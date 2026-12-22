@@ -1594,6 +1594,13 @@ impl Engine {
         let _ = self.asks.set(asks);
     }
 
+    /// How many peers a question asked now would be asked of, and how many
+    /// lookups of the peers' name gave no answer: noughts for a reader that
+    /// asks nobody.
+    pub(crate) fn peers_counted(&self) -> (usize, u64) {
+        self.asks.get().map_or((0, 0), |asks| asks.counted())
+    }
+
     /// What the process has done so far.
     pub fn totals(&self) -> Value {
         let (gets, bytes) = self.reads.snapshot();

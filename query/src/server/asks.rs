@@ -7,6 +7,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,7 @@ use siglake_client::http::{Client, Fault, Handed, Takes};
 use super::parts::{peer, places_free, told, SECRET};
 use super::tests::{lines, metric, sent, served, settled};
 use super::{handle, Endpoint, Limits};
-use crate::asking::{Asking, Asks};
+use crate::asking::{Asking, Asks, Name};
 use crate::shared::tests::{gave, held_to, of_streams, opened, order_of, planned_of, reader, sorted, time, uncut, Order, GATHERED};
 use crate::shared::Peers;
 use crate::{Engine, Within};
@@ -38,9 +39,14 @@ fn takes_as(endpoint: &Arc<Endpoint>, changed: impl Fn(&mut Value) + Send + Sync
         let (endpoint, changed) = (endpoint.clone(), changed.clone());
         Box::pin(async move {
             let (head, body) = request.into_parts();
-            let mut asked: Value = serde_json::from_slice(&body.collect().await.expect("a body held whole").to_bytes()).expect("a question");
-            changed(&mut asked);
-            let response = match handle(endpoint, Request::from_parts(head, Full::new(Bytes::from(asked.to_string())))).await {
+            let mut body = body.collect().await.expect("a body held whole").to_bytes();
+            // What is asked without a body, as which reader this is, is asked as it is.
+            if !body.is_empty() {
+                let mut asked: Value = serde_json::from_slice(&body).expect("a question");
+                changed(&mut asked);
+                body = Bytes::from(asked.to_string());
+            }
+            let response = match handle(endpoint, Request::from_parts(head, Full::new(body))).await {
                 Ok(response) => response,
                 Err(never) => match never {},
             };
@@ -401,6 +407,156 @@ async fn a_part_that_does_not_come_as_asked_is_run_by_the_reader_that_asked() {
         }
         readers.gone();
     }
+}
+
+/// A part that comes back to the reader that asked for it, by an address
+/// that is not one reader's, is refused there before anything is read for
+/// it, and run there as a part that did not come is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_answers_no_part_of_its_own_asking() {
+    let readers = Readers::of("own", 3).await;
+    let whole = sorted(answered(&readers.alone().await, STATES).await.0);
+    // A reader with two addresses to ask, of which the last reaches the reader itself.
+    let own = Arc::new(Peers::of(SECRET.as_bytes()).unwrap());
+    let asker = Endpoint::new(Arc::new(another(&readers.dir).await), None, true, Limits::default());
+    asker.answers_parts(own.clone());
+    let mut clients = readers.clients();
+    clients.last_mut().unwrap().1 = Client::within(takes(&asker), None);
+    asker.engine.asks_parts(Arc::new(Asks::of(clients, &own, 0, LONG)));
+    // Were the part taken, it would be a question of the reader that waits for it: the answer is
+    // given a time, so that the test fails where it would wait.
+    let (rows, stats) = tokio::time::timeout(Duration::from_secs(60), answered(&asker, STATES)).await.expect("a reader waited for a part of its own asking");
+    assert_eq!((sorted(rows), &stats["parts"]), (whole, &parts(3, "states", 1)));
+    settled(&asker).await;
+    // The part was refused, which is no failure of a question; the question was answered.
+    assert_eq!((metric(&asker, "siglake_query_questions_refused"), metric(&asker, "siglake_query_questions_failed")), (1, 0));
+    // The other reader gave its part, to a reader of another id than its own.
+    assert_eq!(readers.taken().await[0], 1);
+    readers.all_answered().await;
+    readers.gone();
+}
+
+/// `endpoint` as a reader that asks reaches it while `there` says it is
+/// there. Once it is not, what a reader that has gone leaves at its
+/// address: nothing that answers as a reader.
+fn reached_while(endpoint: &Arc<Endpoint>, there: &Arc<AtomicBool>) -> Client {
+    let (reader, there) = (takes(endpoint), there.clone());
+    let takes: Takes = Arc::new(move |request: Request<Full<Bytes>>| -> Pin<Box<dyn Future<Output = Response<Handed>> + Send>> {
+        match there.load(Relaxed) {
+            true => reader(request),
+            false => Box::pin(async { Response::builder().status(502).body(Full::new(Bytes::from_static(b"nothing answers here")).map_err(|never| -> Fault { match never {} }).boxed_unsync()).unwrap() }),
+        }
+    });
+    Client::within(takes, None)
+}
+
+/// What `reader` says of `name` at `/metrics`.
+async fn measured(reader: &Arc<Endpoint>, name: &str) -> u64 {
+    let (status, text) = sent(reader, Request::get("/metrics"), "").await;
+    assert_eq!(status, StatusCode::OK);
+    text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok()).unwrap_or_else(|| panic!("{name} in {text}"))
+}
+
+/// The readers of a deployment come and go while questions are asked of
+/// one that looks them up by their name. Every question is answered as
+/// one reader answers it, and none fails: a reader that came is asked from
+/// the lookup that first answers it, one that went without a word gives
+/// one part less, which the reader that asked runs, and is asked for none
+/// after.
+#[tokio::test(flavor = "multi_thread")]
+async fn readers_come_and_go_by_their_name_while_questions_are_asked() {
+    let readers = Readers::of("named", 4).await;
+    let alone = readers.alone().await;
+    let whole = [(STATES, held(STATES, answered(&alone, STATES).await.0)), (SORTED, held(SORTED, answered(&alone, SORTED).await.0))];
+    // The reader that is asked is one of the deployment: its name answers its own address too.
+    // A peer that gave no part is left out for no time, so what keeps it from being asked again
+    // is that it has not said again which reader it is.
+    let (own, name) = (Arc::new(Peers::of(SECRET.as_bytes()).unwrap()), Name::default());
+    let asks = Arc::new(name.asks(&own, Duration::ZERO));
+    let engine = another(&readers.dir).await;
+    engine.asks_parts(asks.clone());
+    let asker = Endpoint::new(Arc::new(engine), None, true, Limits::default());
+    asker.answers_parts(own.clone());
+    let there: Vec<Arc<AtomicBool>> = (0..3).map(|_| Arc::new(AtomicBool::new(true))).collect();
+    name.at("10.0.0.1:7280", Client::within(takes(&asker), None));
+    for (nth, reader) in readers.asked.iter().enumerate() {
+        name.at(&format!("10.0.0.{}:7280", nth + 2), reached_while(reader, &there[nth]));
+    }
+    let (itself, first, second, third) = ("10.0.0.1:7280", "10.0.0.2:7280", "10.0.0.3:7280", "10.0.0.4:7280");
+    // A question asked now: answered as one reader answers it, and of how many parts, with how
+    // many of them run by the reader that was asked.
+    let asked_now = || async {
+        let (rows, stats) = answered(&asker, STATES).await;
+        assert_eq!(held(STATES, rows), whole[0].1);
+        stats.get("parts").map(|parts| (parts["of"].as_u64().unwrap(), parts["run_here"].as_u64().unwrap()))
+    };
+    let counted = || async { (measured(&asker, "siglake_query_peers_at_hand").await, measured(&asker, "siglake_query_peers_lookups_failed").await) };
+
+    // The name is not answered yet: the reader answers alone, and says that its lookup failed.
+    asks.looked_up().await;
+    assert_eq!((counted().await, asked_now().await), ((0, 1), None));
+
+    // From here on questions are asked on two tasks, one after another, until the test has done.
+    let done = Arc::new(AtomicBool::new(false));
+    let asking: Vec<_> = (0..2)
+        .map(|_| {
+            let (asker, done, whole) = (asker.clone(), done.clone(), whole.clone());
+            tokio::spawn(async move {
+                let mut asked = Vec::new();
+                while !done.load(Relaxed) {
+                    for (sql, whole) in &whole {
+                        let (rows, stats) = answered(&asker, sql).await;
+                        assert_eq!(&held(sql, rows), whole, "{sql}");
+                        asked.push(stats.get("parts").map(|parts| (parts["of"].as_u64().unwrap(), parts["run_here"].as_u64().unwrap())));
+                    }
+                }
+                asked
+            })
+        })
+        .collect();
+
+    // The readers come one after another: each is asked from the lookup that first answers it.
+    for (answered_by, of) in [(vec![itself, first], 2), (vec![itself, first, second], 3), (vec![itself, first, second, third], 4)] {
+        name.answers(&answered_by);
+        asks.looked_up().await;
+        assert_eq!((counted().await, asked_now().await), ((of - 1, 1), Some((of, 0))));
+    }
+    // The first goes without a word, and its name answers it still. The question that finds it gone
+    // runs its part; whichever that was, it is asked for no part after.
+    there[0].store(false, Relaxed);
+    let found = asked_now().await;
+    assert!(found == Some((4, 1)) || found == Some((3, 0)), "{found:?}");
+    assert_eq!((asked_now().await, counted().await), (Some((3, 0)), (2, 1)));
+    // Looked up, it does not say which reader it is; and then its name answers it no more.
+    asks.looked_up().await;
+    assert_eq!((asked_now().await, counted().await), (Some((3, 0)), (2, 1)));
+    name.answers(&[itself, second, third]);
+    asks.looked_up().await;
+    assert_eq!((asked_now().await, counted().await), (Some((3, 0)), (2, 1)));
+    // It comes back, and is asked again.
+    there[0].store(true, Relaxed);
+    name.answers(&[itself, first, second, third]);
+    asks.looked_up().await;
+    assert_eq!((asked_now().await, counted().await), (Some((4, 0)), (3, 1)));
+    // The name answers nobody but the reader that is asked: it answers alone again.
+    name.answers(&[itself]);
+    asks.looked_up().await;
+    assert_eq!((asked_now().await, counted().await), (None, (0, 1)));
+
+    done.store(true, Relaxed);
+    let mut asked = Vec::new();
+    for asking in asking {
+        asked.extend(asking.await.unwrap());
+    }
+    // Every question the tasks asked was answered, as one reader answers it; they were asked alone
+    // and in two, three and four parts, as the readers were at hand; and no more of them ran a part
+    // of the reader that went than were asked at once.
+    let run_here = asked.iter().filter(|parts| parts.is_some_and(|(_, run_here)| run_here > 0)).count();
+    assert!(asked.iter().all(|parts| parts.is_none_or(|(of, run_here)| (2..=4).contains(&of) && run_here <= 1)) && run_here <= 2, "{asked:?}");
+    settled(&asker).await;
+    assert_eq!(metric(&asker, "siglake_query_questions_failed"), 0);
+    readers.none_failed().await;
+    readers.gone();
 }
 
 /// A question asked in parts is of the lane of the whole question, as a

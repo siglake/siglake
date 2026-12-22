@@ -22,7 +22,7 @@ use super::tests::{endpoint, every_thread_taken, metric, served, settled};
 use super::{handle, Endpoint, Limits};
 use crate::forms::tests::frames_of;
 use crate::shared::tests::{an_hour_on, asked, asked_at, at, at_three_versions, gave, given, held_to, of_streams, opened, order_of, planned, planned_of, reader, said, sorted, time, uncut, work, Order, GATHERED, ROWS};
-use crate::shared::{cut_of, At, Gathering, Kind, Peers, Sent, Share, CUT, PEER, REFUSED, TERMS};
+use crate::shared::{cut_of, At, Gathering, Kind, Peers, Sent, Share, CUT, PEER, REFUSED, TERMS, WHO};
 use crate::{Engine, Within};
 
 /// The instant the tests' parts say their question was asked at, where
@@ -201,6 +201,43 @@ async fn together(asking: &Engine, peer: &Arc<Endpoint>, sql: &str, of: usize, o
 /// The answer to `sql` by one reader.
 async fn alone(engine: &Engine, sql: &str) -> Vec<String> {
     sorted(given(engine, planned(engine, sql, None).await.1).await)
+}
+
+/// Which reader it is, a reader says to a reader of its deployment that
+/// looks its peers up by a name ([`crate::asking`]), once it is ready to
+/// answer, and to nobody else.
+#[tokio::test]
+async fn a_reader_says_which_reader_it_is_to_its_deployment_once_it_is_ready() {
+    let who = || Request::get(WHO).header(PEER, SECRET);
+    // One that was not told it has peers knows the path no more than any other it does not answer.
+    let reader = endpoint(Limits::default());
+    let (status, kind, _) = unanswered(&reader, who(), "").await;
+    assert_eq!((status, kind.as_str()), (StatusCode::NOT_FOUND, "request"));
+    // Told, it says its id and its build to a request that bears the secret.
+    let peers = Arc::new(Peers::of(SECRET.as_bytes()).unwrap());
+    reader.answers_parts(peers.clone());
+    let (status, is, said) = replied(&reader, who(), "").await;
+    let said: Value = serde_json::from_slice(&said).unwrap();
+    assert_eq!((status, is.as_str(), &said), (StatusCode::OK, "application/json", &json!({"id": peers.id(), "build": siglake::version::version()})));
+    // The id is the reader's own: 32 hex digits, which another reader started with the same secret
+    // does not have.
+    let id = peers.id();
+    assert!(id.len() == 32 && id.bytes().all(|digit| digit.is_ascii_hexdigit()) && id != Peers::of(SECRET.as_bytes()).unwrap().id(), "{id}");
+    // Without the secret, with another and with it twice, the request is refused as a part's is and
+    // counted, and is told nothing of the reader.
+    for request in [Request::get(WHO), Request::get(WHO).header(PEER, "what the readers of another deployment were started with"), who().header(PEER, SECRET)] {
+        let (status, kind, why) = unanswered(&reader, request, "").await;
+        assert_eq!((status, kind.as_str()), (StatusCode::FORBIDDEN, "part"), "{why}");
+        assert!(!why.contains(id) && why.contains(PEER), "{why}");
+    }
+    assert_eq!(metric(&reader, "siglake_query_parts_refused_without_secret"), 3);
+    // A reader that has not read its tables is none to ask for a part yet, and says so until it has.
+    let unready = Endpoint::new(Arc::new(Engine::with_catalog(&[], &crate::Options::default(), None).unwrap()), None, false, Limits::default());
+    unready.answers_parts(peers.clone());
+    let (status, kind, _) = unanswered(&unready, who(), "").await;
+    assert_eq!((status, kind.as_str()), (StatusCode::SERVICE_UNAVAILABLE, "busy"));
+    unready.engine.read_tables().await.unwrap();
+    assert_eq!(replied(&unready, who(), "").await.0, StatusCode::OK);
 }
 
 #[tokio::test(flavor = "multi_thread")]

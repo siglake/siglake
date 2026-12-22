@@ -570,6 +570,18 @@ enum Command {
         /// tables. Without it every question is this reader's own.
         #[arg(long, value_delimiter = ',')]
         peers: Vec<String>,
+        /// The other readers of this deployment, by a name that answers
+        /// the address of every reader (http://name:port), as the name of
+        /// a headless Service does: in place of --peers, for readers that
+        /// are added and taken away while the deployment runs. The name
+        /// is looked up every 5 seconds, and each address it answers is
+        /// asked which reader it is before it is asked for a part: so the
+        /// name may answer this reader too, and a reader of another
+        /// release, and neither is asked. While its lookups fail the
+        /// peers of its last answer are kept for 30 seconds, and then the
+        /// reader answers alone until the name answers again.
+        #[arg(long, conflicts_with = "peers")]
+        peers_name: Option<String>,
         /// Mebibytes a question is forecast to read, by the files of its
         /// table that its times do not leave out, from which it is asked
         /// of the peers in parts: one that reads less is answered by this
@@ -728,7 +740,7 @@ fn main() -> Result<()> {
         }
     }
     match cli.command {
-        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow, spare_threads, unwell_at, peer_secret, peers: asks_of, parts_from_mib } => {
+        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow, spare_threads, unwell_at, peer_secret, peers: asks_of, peers_name, parts_from_mib } => {
             let mut limits = siglake_query::server::Limits {
                 question_bytes: max_question_bytes,
                 time: (max_seconds > 0.0).then(|| std::time::Duration::from_secs_f64(max_seconds)),
@@ -741,7 +753,10 @@ fn main() -> Result<()> {
             let allowed = siglake::allowed::named(allow)?;
             let peers_of_the_environment = std::env::var_os(siglake_query::shared::PEER_SECRET_ENV).filter(|named| !named.is_empty()).map(std::path::PathBuf::from);
             let peers = siglake_query::shared::Peers::named(peer_secret.as_deref(), peers_of_the_environment.as_deref())?;
-            let asks = asks_named(peers.as_deref(), &asks_of, parts_from_mib)?;
+            let asks = match peers_name.as_deref() {
+                Some(name) => Some(asks_by_name(peers.as_deref(), name, parts_from_mib)?),
+                None => asks_named(peers.as_deref(), &asks_of, parts_from_mib)?,
+            };
             let held_to = siglake_query::server::limits_taken(held_to.as_deref(), std::env::var_os(siglake::limits::LIMITS_ENV).filter(|named| !named.is_empty()).map(std::path::PathBuf::from))?;
             if !no_program_read {
                 let (bytes, took) = siglake_query::program::read();
@@ -791,7 +806,12 @@ fn main() -> Result<()> {
                     endpoint.answers_parts(peers);
                 }
                 if let Some(asks) = asks {
-                    eprintln!("the reader asks its peers for parts of a question forecast to read {parts_from_mib} MiB or more: {}", asks_of.join(", "));
+                    let asked = match &peers_name {
+                        Some(name) => format!("those that {name} answers, looked up every {} s", siglake_query::asking::LOOKED_UP_EVERY.as_secs()),
+                        None => asks_of.join(", "),
+                    };
+                    eprintln!("the reader asks its peers for parts of a question forecast to read {parts_from_mib} MiB or more: {asked}");
+                    asks.looks_up();
                     engine.asks_parts(asks);
                 }
                 endpoint.mcp.told(siglake_query::server::mcp::Settings::of(!no_mcp, mcp_max_rows, mcp_max_bytes, limits.time));
@@ -900,6 +920,17 @@ fn asks_named(secret: Option<&siglake_query::shared::Peers>, named: &[String], f
     }
 }
 
+/// The readers `serve` asks for the parts of its questions where it was
+/// told the name that answers them (`--peers-name`) in place of their
+/// addresses: as [`asks_named`], and refused without the secret as that
+/// is.
+fn asks_by_name(secret: Option<&siglake_query::shared::Peers>, name: &str, from_mib: u64) -> Result<std::sync::Arc<siglake_query::asking::Asks>> {
+    match secret {
+        Some(secret) => Ok(std::sync::Arc::new(siglake_query::asking::Asks::by_name(name, secret, from_mib.saturating_mul(1 << 20))?)),
+        None => anyhow::bail!("--peers-name names readers that answer a part of a question only to a request that bears the deployment's secret: give --peer-secret as well, or name its file in {}", siglake_query::shared::PEER_SECRET_ENV),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -928,6 +959,32 @@ mod tests {
         assert!(asks_named(Some(&secret), &many[..4095], from_mib).unwrap().is_some());
         let refused = asks_named(Some(&secret), &many, from_mib).unwrap_err().to_string();
         assert!(refused.contains("4096 peers are named") && refused.contains("4096 parts at the most"), "{refused}");
+    }
+
+    #[test]
+    fn serve_asks_the_readers_that_a_name_answers_in_place_of_addresses() {
+        let told = |flags: &[&str]| match Cli::try_parse_from(["siglake-query", "serve"].iter().chain(flags)).map_err(|err| err.to_string())?.command {
+            Command::Serve { peers, peers_name, .. } => Ok::<_, String>((peers, peers_name)),
+            _ => Err("not the command that serves".to_string()),
+        };
+        let name = "http://siglake-query-peers:7280";
+        assert_eq!(told(&[]), Ok((Vec::new(), None)));
+        assert_eq!(told(&["--peers-name", name]), Ok((Vec::new(), Some(name.to_string()))));
+        // One or the other: a reader is told its peers' addresses or the name that answers them.
+        let refused = told(&["--peers-name", name, "--peers", "http://10.0.0.2:7280"]).unwrap_err();
+        assert!(refused.contains("--peers-name") && refused.contains("cannot be used with"), "{refused}");
+        // With the secret the name's readers are those it asks; without it the name is refused as
+        // addresses are, in words that say what is missing.
+        let secret = siglake_query::shared::Peers::of(b"what the readers were all started with").unwrap();
+        assert!(asks_by_name(Some(&secret), name, 1024).is_ok());
+        let refused = asks_by_name(None, name, 1024).unwrap_err().to_string();
+        assert!(refused.contains("--peers-name") && refused.contains("--peer-secret") && refused.contains("SIGLAKE_PEER_SECRET_FILE"), "{refused}");
+        // A name is given as http: what is behind it is reached at its addresses, which no
+        // certificate is for. And what is no address of a name is refused in words that say so.
+        let refused = asks_by_name(Some(&secret), "https://siglake-query-peers:7280", 1024).unwrap_err().to_string();
+        assert!(refused.contains("http://name:port") && refused.contains("service mesh"), "{refused}");
+        let refused = asks_by_name(Some(&secret), "siglake-query-peers:7280", 1024).unwrap_err().to_string();
+        assert!(refused.contains("the peers' name") && refused.contains("siglake-query-peers:7280"), "{refused}");
     }
 
     /// What `serve` was told of the Model Context Protocol: whether not to

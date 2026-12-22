@@ -42,17 +42,25 @@
 //!   little more ([`crate::shared::PART_OVER`]): its own time is for a
 //!   reader that asked and is gone without a word.
 //!
+//! A reader's peers are the readers at the addresses it was started with
+//! ([`Asks::named`]), or the readers that a name answers
+//! ([`Asks::by_name`]): then the name is looked up every few seconds
+//! ([`LOOKED_UP_EVERY`]), and each address it answers is asked which
+//! reader it is before it is asked for a part ([`Asks::looked_up`]). A
+//! reader that comes up is asked from the lookup that first answers it,
+//! and one the name no longer answers is asked no more: a set of readers
+//! that grows and shrinks is asked as it is.
+//!
 //! What a reader does not do: ask a part a second time of another peer,
-//! or of the same; tell a peer that is slow from one that works (an
+//! or of the same; or tell a peer that is slow from one that works (an
 //! aggregate's part sends nothing until it is done), so that the
-//! question's own time is the only limit of a part's; or look anywhere
-//! for its peers, which are the addresses it was started with.
+//! question's own time is the only limit of a part's.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -70,10 +78,10 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Par
 use hyper::header::{HeaderName, HeaderValue};
 use serde_json::{json, Value};
 use siglake_client::config::Resolved;
-use siglake_client::http::{Client, Reply};
+use siglake_client::http::{Client, Reply, Target};
 
 use crate::forms::{Form, PART_ENDED, PART_ROWS};
-use crate::shared::{At, Kind, Peers, Sent, CUT, MOST_PARTS, PART_OVER, PEER, TERMS};
+use crate::shared::{At, Kind, Peers, Sent, ASKER, CUT, MOST_PARTS, PART_OVER, PEER, TERMS, WHO};
 
 /// How long a peer that gave no part of a question is left out of the
 /// questions that follow: asked again then, it is found to answer or not.
@@ -88,6 +96,30 @@ pub const FLOOR: u64 = 1 << 30;
 /// own readers, a network's hop away: one that is not reached in this is
 /// away, and its part is run by the reader that asked.
 const CONNECT_WITHIN: Duration = Duration::from_secs(1);
+
+/// How often the name of a reader's peers is looked up
+/// ([`Asks::by_name`]): a reader that comes up is asked for parts within
+/// this of the name answering its address, and one that the name no longer
+/// answers is asked for none within it.
+pub const LOOKED_UP_EVERY: Duration = Duration::from_secs(5);
+
+/// How long a lookup of the name is waited for. One that has not answered
+/// in this has failed, as one that was answered with an error has.
+const LOOKUP_WITHIN: Duration = Duration::from_secs(2);
+
+/// How long the peers of the name's last answer are kept while its lookups
+/// fail: a name that is not answered for a moment says nothing of the
+/// readers behind it, which answer parts as they did, and one that has
+/// gone meanwhile is found gone by the part it does not give. Past this
+/// the reader asks nobody, until the name is answered again.
+pub const KEPT: Duration = Duration::from_secs(30);
+
+/// How long an address is waited for to say which reader it is, from the
+/// connection to it to the last of what it says.
+const SAID_WITHIN: Duration = Duration::from_secs(2);
+
+/// How many addresses are asked at once which readers they are.
+const ASKED_AT_ONCE: usize = 64;
 
 /// The bytes before a frame's own: its kind, and how many they are.
 const FRAME_HEAD: usize = 9;
@@ -108,36 +140,126 @@ const HELD: &str = "what is kept of a peer";
 /// The readers a reader asks for the parts of its questions, and what it
 /// asks them with.
 pub struct Asks {
-    peers: Vec<Arc<Peer>>,
+    /// The peers as a question finds them: the readers at the addresses
+    /// this reader was started with, or those the last lookup of their
+    /// name left ([`Asks::looked_up`]).
+    peers: Mutex<Vec<Arc<Peer>>>,
     /// The deployment's secret, as each request for a part bears it.
     secret: HeaderValue,
+    /// This reader's own id, as each request for a part bears it.
+    id: HeaderValue,
     /// A question forecast to read fewer bytes than this is one reader's.
     floor: u64,
     /// How long a peer that gave no part is left out.
     left_out: Duration,
+    /// The name the peers are looked up by, where they are.
+    named: Option<Named>,
 }
 
 impl fmt::Debug for Asks {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let said: Vec<&str> = self.peers.iter().map(|peer| peer.said.as_str()).collect();
+        let said: Vec<String> = self.peers.lock().expect(HELD).iter().map(|peer| peer.said.clone()).collect();
         write!(f, "Asks({said:?}, a secret, from {} bytes)", self.floor)
     }
 }
 
 /// One of them.
 pub(crate) struct Peer {
-    /// Its address, as this reader was told it.
+    /// Its address, as this reader was told it or as its name answered it.
     said: String,
+    /// The id it said when it was asked which reader it is. Empty for a
+    /// reader whose address this one was started with: that one is taken
+    /// to be the peer its operator named.
+    id: String,
     client: Client,
     /// The instant it is left out until, when it is.
     out: Mutex<Option<Instant>>,
+    /// It gave no part, and has not said since which reader it is: what
+    /// answers at its address may be another reader by now, or none.
+    doubted: AtomicBool,
 }
 
 impl Peer {
     fn at_hand(&self, now: Instant) -> bool {
         let out = *self.out.lock().expect(HELD);
-        out.is_none_or(|until| now >= until)
+        !self.doubted.load(Relaxed) && out.is_none_or(|until| now >= until)
     }
+}
+
+/// What a name answers when it is looked up: the addresses of the readers
+/// behind it, each as `address:port`. A test's is a function of its own.
+pub(crate) type Lookup = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = std::io::Result<Vec<String>>> + Send>> + Send + Sync>;
+
+/// How the reader at an address that the name answered is reached.
+pub(crate) type Reach = Arc<dyn Fn(&str) -> anyhow::Result<Client> + Send + Sync>;
+
+/// The name a reader's peers are looked up by, and what is known of the
+/// addresses it answered last.
+struct Named {
+    /// The name, as the reader was told it.
+    said: String,
+    lookup: Lookup,
+    reach: Reach,
+    /// Held through a lookup and what follows from it: one at a time.
+    looked: tokio::sync::Mutex<Looked>,
+    /// The lookups that gave no answer.
+    failed: AtomicU64,
+}
+
+/// What the lookups of a name have left.
+#[derive(Default)]
+struct Looked {
+    /// What each address of the name's last answer is.
+    known: BTreeMap<String, Is>,
+    /// When the name last answered.
+    answered: Option<tokio::time::Instant>,
+    /// Whether its last lookup failed.
+    failing: bool,
+    /// The addresses that are asked for no part and why, as last said in a
+    /// line of the log.
+    not_asked: String,
+}
+
+/// What an address that the name answers is.
+enum Is {
+    /// This reader: the address said this reader's own id.
+    Itself,
+    /// A reader that is asked for parts.
+    Peer(Arc<Peer>),
+    /// None that is asked for parts, as things are: it is asked again
+    /// which reader it is at each lookup.
+    No(Not),
+}
+
+/// Why an address is asked for no part.
+#[derive(Debug, Clone, PartialEq)]
+enum Not {
+    /// It was not reached, or did not say which reader it is in time.
+    Away,
+    /// It is a reader that is not ready to answer yet.
+    NotReady,
+    /// It is a reader of another build, which would refuse every part.
+    Build(String),
+    /// What answers there does not say which reader it is: its status.
+    NoPeer(u16),
+}
+
+impl fmt::Display for Not {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Not::Away => f.write_str("not reached"),
+            Not::NotReady => f.write_str("not ready"),
+            Not::Build(build) => write!(f, "of the build [{build}]"),
+            Not::NoPeer(status) => write!(f, "no reader of this deployment answers there: {status}"),
+        }
+    }
+}
+
+/// What an address said when it was asked which reader it is.
+enum Said {
+    Itself,
+    Peer { id: String, client: Client },
+    No(Not),
 }
 
 impl Asks {
@@ -165,8 +287,225 @@ impl Asks {
         // A part's reply is waited for as long as its question may take
         // and no longer, which is the question's to say and not the
         // client's: an aggregate's part sends nothing while it works.
-        let peers_of = clients.into_iter().map(|(said, client)| Arc::new(Peer { said, client: client.waiting(None), out: Mutex::new(None) })).collect();
-        Asks { peers: peers_of, secret: peers.borne(), floor, left_out }
+        let peers_of = clients.into_iter().map(|(said, client)| Arc::new(Peer { said, id: String::new(), client: client.waiting(None), out: Mutex::new(None), doubted: AtomicBool::new(false) })).collect();
+        Asks { peers: Mutex::new(peers_of), secret: peers.borne(), id: borne(peers.id()), floor, left_out, named: None }
+    }
+
+    /// Of the readers that `name` answers (`http://name:port`), looked up
+    /// from when [`Asks::looks_up`] is called, and asked with the secret
+    /// `peers` holds. Until the first lookup has answered and the readers
+    /// behind it have said which they are, the reader asks nobody.
+    ///
+    /// The name is looked up as the machine looks any name up, and every
+    /// address it answers is taken, of either family. Each is reached as
+    /// it is, by `http`: a certificate is for a name and not for the
+    /// addresses behind it, so `https` is refused here in words that say
+    /// what to do instead.
+    pub fn by_name(name: &str, peers: &Peers, floor: u64) -> anyhow::Result<Asks> {
+        let target = Target::parse(name).map_err(|failure| anyhow::anyhow!("the peers' name: {}", failure.message))?;
+        anyhow::ensure!(
+            !target.https,
+            "the peers' name is looked up and each reader behind it is asked at its own address, which no certificate is for: give it as http://name:port, and where what readers say to each other is to be kept from the network between them, let what carries it do that (a service mesh's mutual TLS)"
+        );
+        let (host, port, prefix) = (target.host.clone(), target.port, target.prefix.clone());
+        let lookup: Lookup = Arc::new(move || -> Pin<Box<dyn Future<Output = std::io::Result<Vec<String>>> + Send>> {
+            let host = host.clone();
+            Box::pin(async move { Ok::<Vec<String>, std::io::Error>(tokio::net::lookup_host((host.as_str(), port)).await?.map(|address| address.to_string()).collect()) })
+        });
+        let reach: Reach = Arc::new(move |address: &str| -> anyhow::Result<Client> {
+            let resolved = Resolved { endpoint: format!("http://{address}{prefix}"), token: None, ca_file: None, said_by: "what the peers' name answered (--peers-name)".into(), token_withheld: None, connect_timeout: CONNECT_WITHIN };
+            Client::new(&resolved).map_err(|failure| anyhow::anyhow!("a peer's address: {}", failure.message))
+        });
+        Ok(Asks::by(target.url(), lookup, reach, peers, floor, LEFT_OUT))
+    }
+
+    /// Of the readers that the name `said` answers, which is looked up by
+    /// `lookup`, each reached by `reach`: for a test both are functions of
+    /// its own, and nothing passes a wire.
+    pub(crate) fn by(said: String, lookup: Lookup, reach: Reach, peers: &Peers, floor: u64, left_out: Duration) -> Asks {
+        let named = Named { said, lookup, reach, looked: Default::default(), failed: AtomicU64::new(0) };
+        Asks { peers: Mutex::new(Vec::new()), secret: peers.borne(), id: borne(peers.id()), floor, left_out, named: Some(named) }
+    }
+
+    /// Begin looking the peers' name up: now, and every
+    /// [`LOOKED_UP_EVERY`] from when a lookup and what followed from it
+    /// are done, on the threads this is called on, for as long as the
+    /// reader runs. Nothing is begun for a reader that was started with
+    /// its peers' addresses.
+    pub fn looks_up(self: &Arc<Self>) {
+        if self.named.is_none() {
+            return;
+        }
+        let asks = self.clone();
+        tokio::spawn(async move {
+            loop {
+                asks.looked_up().await;
+                tokio::time::sleep(LOOKED_UP_EVERY).await;
+            }
+        });
+    }
+
+    /// One lookup of the peers' name, and what follows from it.
+    ///
+    /// The addresses it answers are the readers of the deployment, this
+    /// one among them where the name answers every reader, as a headless
+    /// Service's does. Which reader answers at an address is what the
+    /// address says when it is asked ([`Asks::who`]), and nothing of the
+    /// address itself. So before an address is asked for a part it has
+    /// said that it is a reader of this deployment, ready to answer, of
+    /// this reader's build, and not this reader: no question is cut for a
+    /// part that would only be refused. It is asked once, at the lookup
+    /// that first answers it, and stays what it said for as long as the
+    /// name answers it and it gives the parts it is asked for. A peer that
+    /// gave no part is asked again which reader it is before it is asked
+    /// for another ([`Asks::gave_none`]), and an address that is no peer
+    /// is asked again at each lookup: one that was not ready is asked for
+    /// parts once it is.
+    ///
+    /// - The peers are those of this answer and no others. An address the
+    ///   name no longer answers is forgotten, and one that answers nobody
+    ///   but this reader leaves it alone at once: the name is taken at its
+    ///   word.
+    /// - A peer that stays is the peer it was, with the time it is left
+    ///   out for.
+    /// - Two addresses that say one id are one reader, as one with an
+    ///   address of each family is: one peer, at the first of them.
+    /// - A lookup that fails, or does not answer in [`LOOKUP_WITHIN`], is
+    ///   counted and changes nothing for [`KEPT`] from the last answer:
+    ///   past that the reader asks nobody until the name answers again.
+    ///   The first lookup failing is no different, and the reader starts.
+    ///
+    /// A line is said when the peers are not those there were, or when an
+    /// address is asked for no part for another reason than before; a
+    /// lookup that changes nothing says nothing.
+    pub(crate) async fn looked_up(&self) {
+        let Some(named) = &self.named else { return };
+        let mut looked = named.looked.lock().await;
+        let answered = match tokio::time::timeout(LOOKUP_WITHIN, (named.lookup)()).await {
+            Ok(Ok(answered)) => answered,
+            failed => {
+                let why = match failed {
+                    Ok(Err(err)) => err.to_string(),
+                    _ => format!("no answer within {} s", LOOKUP_WITHIN.as_secs()),
+                };
+                named.failed.fetch_add(1, Relaxed);
+                if !std::mem::replace(&mut looked.failing, true) {
+                    eprintln!("the reader's peers: the lookup of {} failed ({why}): the peers of its last answer are kept for {} s from that answer, and then the reader asks nobody until the name answers", named.said, KEPT.as_secs());
+                }
+                let kept = looked.answered.is_some_and(|answered| answered.elapsed() < KEPT);
+                if !kept && !looked.known.is_empty() {
+                    looked.known.clear();
+                    self.left(named, &mut looked);
+                }
+                return;
+            }
+        };
+        looked.answered = Some(tokio::time::Instant::now());
+        if std::mem::take(&mut looked.failing) {
+            eprintln!("the reader's peers: the lookup of {} is answered again", named.said);
+        }
+        let answered: BTreeSet<String> = answered.into_iter().collect();
+        looked.known.retain(|address, _| answered.contains(address));
+        // Asked which reader it is: an address that is new, one that was no peer, and a
+        // peer that gave no part since it last said.
+        let asked: Vec<&String> = answered
+            .iter()
+            .filter(|address| match looked.known.get(*address) {
+                Some(Is::Itself) => false,
+                Some(Is::Peer(peer)) => peer.doubted.load(Relaxed),
+                Some(Is::No(_)) | None => true,
+            })
+            .collect();
+        let mut said: Vec<(String, Said)> = Vec::with_capacity(asked.len());
+        for some in asked.chunks(ASKED_AT_ONCE) {
+            let mut asking = Vec::with_capacity(some.len());
+            for &address in some {
+                asking.push(async move { (address.clone(), self.who(named, address).await) });
+            }
+            said.extend(futures::future::join_all(asking).await);
+        }
+        for (address, said) in said {
+            let is = match (said, looked.known.remove(&address)) {
+                (Said::Itself, _) => Is::Itself,
+                (Said::Peer { id, .. }, Some(Is::Peer(peer))) if peer.id == id => {
+                    peer.doubted.store(false, Relaxed);
+                    Is::Peer(peer)
+                }
+                (Said::Peer { id, client }, _) => Is::Peer(Arc::new(Peer { said: address.clone(), id, client: client.waiting(None), out: Mutex::new(None), doubted: AtomicBool::new(false) })),
+                (Said::No(why), _) => Is::No(why),
+            };
+            looked.known.insert(address, is);
+        }
+        self.left(named, &mut looked);
+    }
+
+    /// Which reader answers at `address`, by what it says at [`WHO`] to a
+    /// request that bears the deployment's secret: its id and its build.
+    /// One small request, on a connection of its own, as a part's is.
+    async fn who(&self, named: &Named, address: &str) -> Said {
+        let Ok(client) = (named.reach)(address) else { return Said::No(Not::Away) };
+        let asked = client.bearing(HeaderName::from_static(PEER), self.secret.clone());
+        let said = async {
+            let mut reply = asked.send(hyper::Method::GET, WHO, None, None, false).await.map_err(|_| Not::Away)?;
+            match reply.status {
+                200 => {}
+                503 => return Err(Not::NotReady),
+                other => return Err(Not::NoPeer(other)),
+            }
+            let said = reply.collect(MOST_SAID).await.ok().flatten().and_then(|said| serde_json::from_slice::<Value>(&said).ok());
+            let of = |key: &str| Some(said.as_ref()?.get(key)?.as_str()?.to_string());
+            match (of("id"), of("build")) {
+                (Some(id), Some(build)) if !id.is_empty() => Ok((id, build)),
+                _ => Err(Not::NoPeer(200)),
+            }
+        };
+        match tokio::time::timeout(SAID_WITHIN, said).await {
+            Ok(Ok((id, _))) if id.as_bytes() == self.id.as_bytes() => Said::Itself,
+            Ok(Ok((_, build))) if build != crate::shared::build() => Said::No(Not::Build(build)),
+            Ok(Ok((id, _))) => Said::Peer { id, client },
+            Ok(Err(why)) => Said::No(why),
+            Err(_) => Said::No(Not::Away),
+        }
+    }
+
+    /// The peers that `looked` leaves, in the place of those there were,
+    /// and a line that says who came and who went where it is not the
+    /// same.
+    fn left(&self, named: &Named, looked: &mut Looked) {
+        let mut ids = BTreeSet::new();
+        let now: Vec<Arc<Peer>> = looked
+            .known
+            .values()
+            .filter_map(|is| match is {
+                Is::Peer(peer) if ids.insert(peer.id.as_str()) => Some(peer.clone()),
+                _ => None,
+            })
+            .collect();
+        let not_asked: Vec<String> = looked
+            .known
+            .iter()
+            .filter_map(|(address, is)| match is {
+                Is::Itself => Some(format!("{address} (this reader)")),
+                Is::Peer(peer) if !now.iter().any(|kept| Arc::ptr_eq(kept, peer)) => Some(format!("{address} (the reader that {} is)", now.iter().find(|kept| kept.id == peer.id).map_or("another", |kept| kept.said.as_str()))),
+                Is::Peer(_) => None,
+                Is::No(why) => Some(format!("{address} ({why})")),
+            })
+            .collect();
+        let not_asked = listed(&not_asked);
+        let mut peers = self.peers.lock().expect(HELD);
+        let came: Vec<String> = now.iter().filter(|peer| !among(peers.as_slice(), peer)).map(|peer| peer.said.clone()).collect();
+        let went: Vec<String> = peers.iter().filter(|peer| !among(now.as_slice(), peer)).map(|peer| peer.said.clone()).collect();
+        if !came.is_empty() || !went.is_empty() || not_asked != looked.not_asked {
+            eprintln!("the reader's peers by {}: {} now; came: {}; went: {}; asked for no part: {not_asked}", named.said, now.len(), listed(&came), listed(&went));
+        }
+        looked.not_asked = not_asked;
+        *peers = now;
+    }
+
+    /// How many peers a question asked now would be asked of, and how many
+    /// lookups of the peers' name gave no answer.
+    pub(crate) fn counted(&self) -> (usize, u64) {
+        (self.at_hand().len(), self.named.as_ref().map_or(0, |named| named.failed.load(Relaxed)))
     }
 
     /// The bytes a question is forecast to read from which it is asked in
@@ -176,10 +515,13 @@ impl Asks {
     }
 
     /// The peers a question asked now is asked of: those that are not
-    /// left out.
+    /// left out, and no more of them than a question has parts for beside
+    /// this reader's own, which a name may answer where the addresses a
+    /// reader is started with may not be.
     pub(crate) fn at_hand(&self) -> Vec<Arc<Peer>> {
         let now = Instant::now();
-        self.peers.iter().filter(|peer| peer.at_hand(now)).cloned().collect()
+        let peers = self.peers.lock().expect(HELD);
+        peers.iter().filter(|peer| peer.at_hand(now)).take(MOST_PARTS - 1).cloned().collect()
     }
 
     /// `peer` gave no part of a question, or not all of one, for `why`: it
@@ -188,6 +530,10 @@ impl Asks {
     pub(crate) fn gave_none(&self, peer: &Peer, why: &NoPart) {
         if !why.questions {
             *peer.out.lock().expect(HELD) = Instant::now().checked_add(self.left_out);
+            // Where the peers are looked up, it says again which reader it is before it is
+            // asked for another part: the reader that was at its address may have gone, and
+            // another may have come there.
+            peer.doubted.store(self.named.is_some(), Relaxed);
         }
     }
 
@@ -196,7 +542,7 @@ impl Asks {
     /// begun here and goes on by itself; let go of, it ends, and with it
     /// the peer's work on the part.
     pub(crate) fn ask(self: &Arc<Self>, peer: &Arc<Peer>, asking: &Asking<'_>, part: usize, of: usize, asked_ns: i64, versions: &BTreeMap<String, At>) -> Asked {
-        let mut client = peer.client.bearing(HeaderName::from_static(PEER), self.secret.clone());
+        let mut client = peer.client.bearing(HeaderName::from_static(PEER), self.secret.clone()).bearing(HeaderName::from_static(ASKER), self.id.clone());
         if let Some(bears) = asking.bears {
             client = client.bearing(hyper::header::AUTHORIZATION, bears.clone());
         }
@@ -219,6 +565,25 @@ impl Asks {
             Coming::begun(from, asks, part, of, reply).await
         });
         Asked { peer: peer.clone(), part, reply: Ended(reply) }
+    }
+}
+
+/// Whether `peer` is one of `those`: the very peer, and not another at
+/// its address.
+fn among(those: &[Arc<Peer>], peer: &Arc<Peer>) -> bool {
+    those.iter().any(|other| Arc::ptr_eq(other, peer))
+}
+
+/// `id`, as a request's header bears it.
+fn borne(id: &str) -> HeaderValue {
+    HeaderValue::from_str(id).expect("an id of hex digits")
+}
+
+/// `those` with commas between them, or that there are none.
+fn listed(those: &[String]) -> String {
+    match those.is_empty() {
+        true => "none".to_string(),
+        false => those.join(", "),
     }
 }
 
@@ -674,6 +1039,65 @@ impl ExecutionPlan for PartExec {
     }
 }
 
+/// The name of a test's deployment: what it answers when it is looked up
+/// and what answers at each of its addresses, both as the test sets them
+/// while it runs.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct Name {
+    /// `None`: its lookup fails.
+    answered: Arc<Mutex<Option<Vec<String>>>>,
+    /// Set, its lookup does not answer at all.
+    silent: Arc<AtomicBool>,
+    reached: Arc<Mutex<BTreeMap<String, Client>>>,
+}
+
+#[cfg(test)]
+impl Name {
+    /// The name answers `addresses` from now on.
+    pub(crate) fn answers(&self, addresses: &[&str]) {
+        *self.answered.lock().unwrap() = Some(addresses.iter().map(|address| address.to_string()).collect());
+    }
+
+    /// Its lookup fails from now on.
+    pub(crate) fn fails(&self) {
+        *self.answered.lock().unwrap() = None;
+    }
+
+    /// Its lookup does not answer from now on, or does again.
+    pub(crate) fn silent(&self, silent: bool) {
+        self.silent.store(silent, Relaxed);
+    }
+
+    /// What answers at `address` from now on is what `client` reaches.
+    pub(crate) fn at(&self, address: &str, client: Client) {
+        self.reached.lock().unwrap().insert(address.to_string(), client);
+    }
+
+    /// Nothing answers at `address` from now on.
+    pub(crate) fn gone(&self, address: &str) {
+        self.reached.lock().unwrap().remove(address);
+    }
+
+    /// What a reader with the id of `peers` asks with, that looks its
+    /// peers up by this name, asks every question in parts and leaves a
+    /// peer that gave none out for `left_out`.
+    pub(crate) fn asks(&self, peers: &Peers, left_out: Duration) -> Asks {
+        let (answered, silent, reached) = (self.answered.clone(), self.silent.clone(), self.reached.clone());
+        let lookup: Lookup = Arc::new(move || -> Pin<Box<dyn Future<Output = std::io::Result<Vec<String>>> + Send>> {
+            let (answered, silent) = (answered.lock().unwrap().clone(), silent.load(Relaxed));
+            Box::pin(async move {
+                if silent {
+                    std::future::pending::<()>().await;
+                }
+                answered.ok_or_else(|| std::io::Error::other("the name is not answered"))
+            })
+        });
+        let reach: Reach = Arc::new(move |address: &str| -> anyhow::Result<Client> { reached.lock().unwrap().get(address).cloned().ok_or_else(|| anyhow::anyhow!("nothing answers at {address}")) });
+        Asks::by("http://readers.test:7280".to_string(), lookup, reach, peers, 0, left_out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1047,5 +1471,208 @@ mod tests {
             let why = exec.unwrap_err();
             assert!(why.contains(crate::shared::REFUSED) && why.contains("part 1 gives other columns than its cut says"), "{why}");
         }
+    }
+
+    /// The secret of the readers that a test's name answers.
+    const THEIRS: &str = "what the readers of the tests were all started with";
+
+    /// What answers at an address with the status `status` and `said`,
+    /// whatever it is asked, and counts in `asked` how often it was.
+    fn saying(status: u16, said: &str, asked: &Arc<AtomicUsize>) -> Client {
+        let (said, asked) = (said.to_string(), asked.clone());
+        let takes: Takes = Arc::new(move |_request: hyper::Request<http_body_util::Full<Bytes>>| -> Pin<Box<dyn Future<Output = hyper::Response<Handed>> + Send>> {
+            asked.fetch_add(1, Relaxed);
+            let said = http_body_util::Full::new(Bytes::from(said.clone()));
+            Box::pin(async move { hyper::Response::builder().status(status).header("content-type", "application/json").body(BodyExt::boxed_unsync(BodyExt::map_err(said, Fault::from))).unwrap() })
+        });
+        Client::within(takes, None)
+    }
+
+    /// A reader of the id `id` and the build `build`, as far as a reader
+    /// that looks its peers up knows one: it says which it is to a request
+    /// that asks so and bears the secret once, and refuses any other.
+    fn a_reader(id: &str, build: &str, asked: &Arc<AtomicUsize>) -> Client {
+        let (said, asked) = (json!({"id": id, "build": build}).to_string(), asked.clone());
+        let takes: Takes = Arc::new(move |request: hyper::Request<http_body_util::Full<Bytes>>| -> Pin<Box<dyn Future<Output = hyper::Response<Handed>> + Send>> {
+            asked.fetch_add(1, Relaxed);
+            let mut borne = request.headers().get_all(PEER).iter();
+            let shown = request.method() == hyper::Method::GET && request.uri().path() == WHO && matches!((borne.next(), borne.next()), (Some(secret), None) if secret.as_bytes() == THEIRS.as_bytes());
+            let (status, said) = if shown { (200, said.clone()) } else { (403, String::new()) };
+            let said = http_body_util::Full::new(Bytes::from(said));
+            Box::pin(async move { hyper::Response::builder().status(status).header("content-type", "application/json").body(BodyExt::boxed_unsync(BodyExt::map_err(said, Fault::from))).unwrap() })
+        });
+        Client::within(takes, None)
+    }
+
+    /// The addresses of the peers a question asked now is asked of.
+    fn said(asks: &Asks) -> Vec<String> {
+        asks.at_hand().iter().map(|peer| peer.said.clone()).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_peers_that_a_name_answers_are_the_readers_that_say_they_are() {
+        let peers = Peers::of(THEIRS.as_bytes()).unwrap();
+        let (name, build) = (Name::default(), crate::shared::build());
+        let asks = name.asks(&peers, Duration::from_secs(60));
+        let asked: Vec<Arc<AtomicUsize>> = (0..8).map(|_| Arc::default()).collect();
+        let times = || asked.iter().map(|asked| asked.load(Relaxed)).collect::<Vec<usize>>();
+        // Before its name was looked up the reader asks nobody.
+        assert_eq!((said(&asks), asks.counted()), (Vec::new(), (0, 0)));
+        // What the name answers: this reader; two others of its build, the second at an address of each
+        // family; one of another build; one that is not ready; something that is no reader; and an
+        // address at which nothing answers.
+        name.at("10.0.0.1:7280", a_reader(peers.id(), build, &asked[0]));
+        name.at("10.0.0.2:7280", a_reader("b", build, &asked[1]));
+        name.at("10.0.0.3:7280", a_reader("c", build, &asked[2]));
+        name.at("[fd00::3]:7280", a_reader("c", build, &asked[3]));
+        name.at("10.0.0.4:7280", a_reader("d", "another build", &asked[4]));
+        name.at("10.0.0.5:7280", saying(503, "reading the tables", &asked[5]));
+        name.at("10.0.0.6:7280", saying(404, "not found", &asked[6]));
+        name.answers(&["10.0.0.1:7280", "10.0.0.2:7280", "10.0.0.3:7280", "[fd00::3]:7280", "10.0.0.4:7280", "10.0.0.5:7280", "10.0.0.6:7280", "10.0.0.7:7280"]);
+        asks.looked_up().await;
+        assert_eq!((said(&asks), asks.counted()), (vec!["10.0.0.2:7280".to_string(), "10.0.0.3:7280".to_string()], (2, 0)));
+        assert_eq!(times(), [1, 1, 1, 1, 1, 1, 1, 0]);
+        // Looked up again: what said which reader it is is not asked again, and what is no peer is.
+        asks.looked_up().await;
+        assert_eq!((said(&asks).len(), times()), (2, vec![1, 1, 1, 1, 2, 2, 2, 0]));
+        // The reader of another build is of this one now, the one that was not ready is ready, and
+        // something answers at the last address, not in a reader's words.
+        name.at("10.0.0.4:7280", a_reader("d", build, &asked[4]));
+        name.at("10.0.0.5:7280", a_reader("e", build, &asked[5]));
+        name.at("10.0.0.7:7280", saying(200, r#"{"id": 7}"#, &asked[7]));
+        asks.looked_up().await;
+        assert_eq!(said(&asks), ["10.0.0.2:7280", "10.0.0.3:7280", "10.0.0.4:7280", "10.0.0.5:7280"]);
+        // The name answers fewer: a reader it no longer answers is asked no more, and the one with two
+        // addresses is asked at the one it has left.
+        name.answers(&["10.0.0.1:7280", "[fd00::3]:7280", "10.0.0.4:7280"]);
+        asks.looked_up().await;
+        assert_eq!(said(&asks), ["10.0.0.4:7280", "[fd00::3]:7280"]);
+        // An answer that names this reader alone is taken at its word: it has no peers.
+        name.answers(&["10.0.0.1:7280"]);
+        asks.looked_up().await;
+        assert_eq!((said(&asks), asks.counted()), (Vec::new(), (0, 0)));
+        // This reader's own address said once which reader it is, and was not asked again.
+        assert_eq!(asked[0].load(Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_a_name_answers_says_which_reader_it_is_again_after_it_gave_no_part() {
+        let peers = Peers::of(THEIRS.as_bytes()).unwrap();
+        let (name, build, asked) = (Name::default(), crate::shared::build(), Arc::new(AtomicUsize::new(0)));
+        name.at("10.0.0.2:7280", a_reader("b", build, &asked));
+        name.at("10.0.0.3:7280", a_reader("c", build, &asked));
+        name.answers(&["10.0.0.2:7280", "10.0.0.3:7280"]);
+        let (away, mistaken) = (NoPart::peers("it was not reached"), NoPart::said(THE_QUESTIONS, "no column of that name".to_string()));
+        // Left out for no time at all, a peer is still asked for no part until it has said again which
+        // reader it is: unless what stood in the way was the question's own.
+        let asks = name.asks(&peers, Duration::ZERO);
+        asks.looked_up().await;
+        let b = asks.at_hand().remove(0);
+        asks.gave_none(&b, &mistaken);
+        assert_eq!(said(&asks).len(), 2);
+        asks.gave_none(&b, &away);
+        assert_eq!(said(&asks), ["10.0.0.3:7280"]);
+        asks.looked_up().await;
+        assert_eq!((said(&asks).len(), asked.load(Relaxed)), (2, 3));
+        // It is the peer it was, with the time it is left out for, where that is a time.
+        let asks = name.asks(&peers, Duration::from_secs(60));
+        asks.looked_up().await;
+        let b = asks.at_hand().remove(0);
+        asks.gave_none(&b, &away);
+        asks.looked_up().await;
+        assert_eq!(said(&asks), ["10.0.0.3:7280"]);
+        // Another reader has come to its address: that one lacked nothing, and is asked.
+        asks.gave_none(&b, &away);
+        name.at("10.0.0.2:7280", a_reader("e", build, &asked));
+        asks.looked_up().await;
+        assert_eq!(said(&asks), ["10.0.0.2:7280", "10.0.0.3:7280"]);
+        // Nothing answers at the other's address any more, which the name has not said yet: it gives
+        // no part once, and is asked for none after.
+        let c = asks.at_hand().remove(1);
+        name.gone("10.0.0.3:7280");
+        asks.gave_none(&c, &away);
+        asks.looked_up().await;
+        assert_eq!(said(&asks), ["10.0.0.2:7280"]);
+        // A reader that was started with its peers' addresses asks one that was left out for no time
+        // at once, as it did: it has nothing to look up.
+        let told = Asks::of(vec![("a reader of the test".to_string(), a_reader("b", build, &asked))], &peers, 0, Duration::ZERO);
+        let b = told.at_hand().remove(0);
+        told.gave_none(&b, &away);
+        assert_eq!(told.at_hand().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_peers_of_a_names_last_answer_are_kept_for_a_while_when_its_lookups_fail() {
+        let peers = Peers::of(THEIRS.as_bytes()).unwrap();
+        let (name, build, asked) = (Name::default(), crate::shared::build(), Arc::new(AtomicUsize::new(0)));
+        name.at("10.0.0.2:7280", a_reader("b", build, &asked));
+        let asks = name.asks(&peers, Duration::from_secs(60));
+        // The first lookup fails: the reader has no peers yet, and goes on.
+        asks.looked_up().await;
+        assert_eq!(asks.counted(), (0, 1));
+        name.answers(&["10.0.0.2:7280"]);
+        asks.looked_up().await;
+        assert_eq!(asks.counted(), (1, 1));
+        // The name is not answered: for a while that says nothing of the readers behind it.
+        name.fails();
+        asks.looked_up().await;
+        tokio::time::advance(Duration::from_secs(29)).await;
+        asks.looked_up().await;
+        assert_eq!(asks.counted(), (1, 3));
+        // Past that the reader asks nobody.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        asks.looked_up().await;
+        assert_eq!(asks.counted(), (0, 4));
+        // A lookup that does not answer is waited for as long as a lookup is, and has failed then.
+        name.silent(true);
+        let began = tokio::time::Instant::now();
+        asks.looked_up().await;
+        assert_eq!(asks.counted(), (0, 5));
+        assert!((Duration::from_secs(2)..Duration::from_millis(2100)).contains(&began.elapsed()), "{:?}", began.elapsed());
+        // Answered again, the name's readers are asked again.
+        name.silent(false);
+        name.answers(&["10.0.0.2:7280"]);
+        asks.looked_up().await;
+        assert_eq!(asks.counted(), (1, 5));
+        // An address that takes the asking and says nothing is waited for as long as an address is,
+        // and is asked for no part.
+        let silent: Takes = Arc::new(|_request: hyper::Request<http_body_util::Full<Bytes>>| -> Pin<Box<dyn Future<Output = hyper::Response<Handed>> + Send>> { Box::pin(std::future::pending::<hyper::Response<Handed>>()) });
+        name.at("10.0.0.3:7280", Client::within(silent, None));
+        name.answers(&["10.0.0.2:7280", "10.0.0.3:7280"]);
+        let began = tokio::time::Instant::now();
+        asks.looked_up().await;
+        assert_eq!(said(&asks), ["10.0.0.2:7280"]);
+        assert!((Duration::from_secs(2)..Duration::from_millis(2100)).contains(&began.elapsed()), "{:?}", began.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_name_is_looked_up_when_its_reader_starts_and_every_five_seconds_after() {
+        let peers = Peers::of(THEIRS.as_bytes()).unwrap();
+        let (name, build, asked) = (Name::default(), crate::shared::build(), Arc::new(AtomicUsize::new(0)));
+        name.at("10.0.0.2:7280", a_reader("b", build, &asked));
+        name.at("10.0.0.3:7280", a_reader("c", build, &asked));
+        name.answers(&["10.0.0.2:7280"]);
+        let asks = Arc::new(name.asks(&peers, Duration::from_secs(60)));
+        asks.looks_up();
+        // At once: a reader that has just come up asks the others from its first question on.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(said(&asks), ["10.0.0.2:7280"]);
+        // And then every five seconds: a reader that came since is asked from the next lookup.
+        name.answers(&["10.0.0.2:7280", "10.0.0.3:7280"]);
+        tokio::time::sleep(Duration::from_millis(4800)).await;
+        assert_eq!(said(&asks), ["10.0.0.2:7280"]);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(said(&asks), ["10.0.0.2:7280", "10.0.0.3:7280"]);
+        name.answers(&["10.0.0.3:7280"]);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(said(&asks), ["10.0.0.3:7280"]);
+    }
+
+    #[test]
+    fn a_question_is_asked_of_no_more_peers_than_it_has_parts_for_beside_its_readers_own() {
+        let peers = Peers::of(THEIRS.as_bytes()).unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let at_hand = |many: usize| Asks::of((0..many).map(|nth| (format!("reader {nth}"), saying(200, "", &asked))).collect(), &peers, 0, LEFT_OUT).at_hand().len();
+        assert_eq!((at_hand(MOST_PARTS - 1), at_hand(MOST_PARTS + 2)), (MOST_PARTS - 1, MOST_PARTS - 1));
     }
 }

@@ -519,6 +519,12 @@ fn prometheus(engine: &Engine, served: &Served, tables: bool) -> String {
     let _ = writeln!(text, "siglake_query_rss_bytes {}", siglake::metrics::rss_bytes());
     let _ = writeln!(text, "siglake_query_store_requests {gets}");
     let _ = writeln!(text, "siglake_query_store_bytes {bytes}");
+    // The readers this one asks for parts of its questions ([`crate::asking`]): how many a
+    // question asked now would be asked of, and the lookups of their name that gave no
+    // answer. Noughts for a reader that asks nobody.
+    let (at_hand, lookups_failed) = engine.peers_counted();
+    let _ = writeln!(text, "siglake_query_peers_at_hand {at_hand}");
+    let _ = writeln!(text, "siglake_query_peers_lookups_failed {lookups_failed}");
     let held = engine.questions_memory();
     let _ = writeln!(text, "siglake_query_questions_memory_bytes {held}");
     let _ = writeln!(text, "siglake_query_questions_memory_limit_bytes {}", engine.questions_memory_limit());
@@ -676,6 +682,17 @@ fn reply(status: StatusCode, content_type: &str, body: String) -> Response<Body>
 /// thing it was, which is what a program reads.
 fn unanswered(status: StatusCode, kind: &str, why: impl std::fmt::Display) -> Response<Body> {
     reply(status, "application/json", no_answer(kind, why))
+}
+
+/// What a request bears in its header `name`, where it bears that header
+/// once: one that bears it twice bears nothing there, whichever of the two
+/// is what was looked for.
+fn borne_once(headers: &hyper::HeaderMap, name: &str) -> Option<Vec<u8>> {
+    let mut borne = headers.get_all(name).iter();
+    match (borne.next(), borne.next()) {
+        (Some(one), None) => Some(one.as_bytes().to_vec()),
+        _ => None,
+    }
 }
 
 fn no_answer(kind: &str, why: impl std::fmt::Display) -> String {
@@ -1963,6 +1980,19 @@ where
         (&Method::GET, "/healthz") => reply(StatusCode::OK, "text/plain", "ok\n".into()),
         (&Method::GET, "/readyz") if *ready_unread || engine.tables_read() => reply(StatusCode::OK, "text/plain", "ok\n".into()),
         (&Method::GET, "/readyz") => reply(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "reading the tables, or waiting for the catalog\n".into()),
+        // Which reader this is, for a reader of its deployment that looks its peers up by a
+        // name ([`crate::asking`]): said to a request that bears the deployment's secret, by a
+        // reader that was told it has peers, once it is ready as `/readyz` says. A reader that
+        // was not told knows the path no more than it knows a part.
+        (&Method::GET, crate::shared::WHO) if peers.is_some() => match peers.filter(|peers| peers.admits(borne_once(request.headers(), crate::shared::PEER).as_deref())) {
+            None => {
+                served.parts_without_secret.fetch_add(1, Relaxed);
+                let why = format!("which reader this is is said to a reader of this reader's deployment, which the request does not show: it bears the deployment's secret as its {:?} header, and bears that header once", crate::shared::PEER);
+                unanswered(StatusCode::FORBIDDEN, "part", why)
+            }
+            Some(_) if !(*ready_unread || engine.tables_read()) => unanswered(StatusCode::SERVICE_UNAVAILABLE, "busy", "reading the tables, or waiting for the catalog: this reader answers no part yet"),
+            Some(peers) => reply(StatusCode::OK, "application/json", peers.who()),
+        },
         (&Method::GET, "/stats") => reply(StatusCode::OK, "application/json", engine.totals().to_string()),
         // Open, as what scrapes it expects: but for the lines that name
         // tables, which are for whoever may be told of every workspace.
@@ -2003,13 +2033,9 @@ where
             let bears = request.headers().get(hyper::header::AUTHORIZATION).map(crate::Bears::of);
             // The secret a request for a part bears: in one header. A request that bears two
             // bears none, whichever of the two is the secret.
-            let peer = {
-                let mut borne = request.headers().get_all(crate::shared::PEER).iter();
-                match (borne.next(), borne.next()) {
-                    (Some(one), None) => Some(one.as_bytes().to_vec()),
-                    _ => None,
-                }
-            };
+            let peer = borne_once(request.headers(), crate::shared::PEER);
+            // The id of the reader that asks a part, which it bears beside the secret.
+            let asker = borne_once(request.headers(), crate::shared::ASKER);
             // What the token may ask of is held to twice: the workspaces the question's words
             // name before it is planned, below, and the tables its plan reads once it is made
             // ([`Within::workspaces`]). One for every workspace is held to nothing.
@@ -2059,6 +2085,13 @@ where
             };
             let (form, after) = match &asked.part {
                 Some(_) if explain => return Ok(unanswered(StatusCode::BAD_REQUEST, "request", "a part of a question is asked for at /api/v1/sql: no plan is said of one")),
+                // A part this reader asked for itself, come back to it by an address that is not
+                // one reader's: refused before anything is read or held for it, and run by its
+                // asker, which is this reader ([`crate::shared::Peers::its_own`]).
+                Some(_) if peers.is_some_and(|peers| peers.its_own(asker.as_deref())) => {
+                    served.refused.fetch_add(1, Relaxed);
+                    return Ok(unanswered(StatusCode::CONFLICT, "part", "this reader asked for the part itself, and answers no part of its own asking: the address it was asked at is not one reader's"));
+                }
                 Some(_) => (Form::Part, false),
                 None => (form, after),
             };
