@@ -12,7 +12,12 @@ A take-out HOLDS when a test fails with it. It has gone WRONG when
     the tree does not build       the same
 
 Before any change is made, what is to notice the take-outs asked for is run on the tree as it is, and has
-to pass: a test that fails anyway shows nothing.
+to pass: a test that fails anyway shows nothing. Every test and part a take-out names has to have run
+there, or the take-outs that name it are said and nothing is tried.
+
+Each take-out is named before it is tried (`try`), and then said to have held or gone wrong. So a run that
+is ended from outside, as a job is at its time limit, has said which take-out it was at; told to end or
+interrupted, it says so itself (`ENDED`), with how many it had judged.
 
     scripts/take_outs.py --list                            every take-out and what is to notice it
     scripts/take_outs.py a-pack-is-stored-and-not-named    one, or several, by name
@@ -117,7 +122,7 @@ def noticed(by):
 def as_it_is(takes):
     """What is to notice `takes`, run on the tree before anything is changed: once a crate, once the
     end-to-end script with every part asked for, once each command. Returns what is the matter, or None."""
-    asked = {}
+    asked, named_by = {}, {}
     for take in takes:
         kind, what = take["by"].partition(":")[0].strip(), take["by"].partition(":")[2].strip()
         if kind == "run":
@@ -125,9 +130,12 @@ def as_it_is(takes):
         else:
             asked.setdefault((kind, None), [])
             asked[kind, None] += [name for name in what.split() if name not in asked[kind, None]]
+            for name in what.split():
+                named_by.setdefault((kind, name), []).append(take["name"])
     for (kind, command), names in asked.items():
         by = f"{kind}: {command if command else ' '.join(names)}"
         began = time.monotonic()
+        print(f"as it is  {kind}: built and run before anything is changed", flush=True)
         passed, failed, said = noticed(by)
         if passed is None:
             return f"the tree as it is does not build ({kind}):\n{said[-3000:]}"
@@ -136,11 +144,12 @@ def as_it_is(takes):
         if kind in CRATES:
             none = [name for name in names if not any(name in test for test in passed)]
             if none:
-                return f"no test of {kind} is named {', '.join(none)}: a take-out names a test that is not there"
+                return "\n".join(f"no test of {kind} is named {name}, which is to notice {', '.join(named_by[kind, name])}: write the take-out again with the test that holds it now" for name in none)
         if kind == "end-to-end":
             none = [name for name in names if not any(check.startswith(name + ":") for check in passed)]
             if none:
-                return f"the part {', '.join(none)} of the end-to-end script made no check here (without SIGLAKE_TEST_CATALOG the part `workspace` is left out)"
+                return "\n".join(f"the part {name} of the end-to-end script made no check here, which is to notice {', '.join(named_by[kind, name])} "
+                                 "(without SIGLAKE_TEST_CATALOG the part `workspace` is left out)" for name in none)
         print(f"as it is  {kind}: {len(passed)} passed ({time.monotonic() - began:.0f} s)", flush=True)
     return None
 
@@ -148,8 +157,11 @@ def as_it_is(takes):
 def tried(take):
     """One take-out: whether it held, and what to say of it."""
     path = ROOT / take["file"]
-    with open(path, encoding="utf-8", newline="") as it:
-        whole = it.read()
+    try:
+        with open(path, encoding="utf-8", newline="") as it:
+            whole = it.read()
+    except (OSError, UnicodeError) as err:
+        return False, f"its file {take['file']} is not read, so its text is not there once: {err}"
     old, new = text(take["old"]), text(take["new"])
     if whole.count(old) != 1:
         return False, f"its text is in {take['file']} {whole.count(old)} times, not once"
@@ -211,17 +223,24 @@ def main():
     if matter:
         print(matter, flush=True)
         return 2
-    wrong, programs_built = [], False
+    wrong, judged, programs_built = [], 0, False
     try:
         for take in takes:
             began = time.monotonic()
-            held, said = tried(take)
+            print(f"try    {take['name']} ({judged + 1} of {len(takes)})", flush=True)
             programs_built = programs_built or take["by"].startswith("end-to-end")
+            held, said = tried(take)
             wrong += [] if held else [take["name"]]
+            judged += 1
             print(f"{'held ' if held else 'WRONG'}  {take['name']}: {said} ({time.monotonic() - began:.0f} s)", flush=True)
-    except (KeyboardInterrupt, SystemExit):
+    except (KeyboardInterrupt, SystemExit) as ended:
+        left = takes[judged:]
+        print(f"ENDED  at {left[0]['name'] if left else 'its end'}, {judged + 1} of {len(takes)}: it and the {max(len(left) - 1, 0)} after it are not judged; "
+              f"{judged - len(wrong)} held before it" + (f", {len(wrong)} went wrong: {', '.join(wrong)}" if wrong else ""), flush=True)
         if programs_built:
-            print("ended before its end: the programs under target/ may have a change built in, build them again", flush=True)
+            print("the programs under target/ may have a change built in: build them again", flush=True)
+        if isinstance(ended, KeyboardInterrupt):
+            return 130
         raise
     if programs_built:
         print("the programs are built again as the tree is" if programs()[0] else "the programs could not be built again as the tree is: build them before you run them", flush=True)

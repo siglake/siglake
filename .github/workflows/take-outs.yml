@@ -26,7 +26,8 @@ jobs:
     runs-on: ubuntu-24.04
     # A part is some sixteen take-outs, a minute and three quarters to five and a half each on a machine of
     # four processors once everything is built, and a runner builds everything first: an hour and a half
-    # to two hours as a rule, ended after four.
+    # to two hours as a rule. Each part is a job of its own and is ended after four hours, a limit of its
+    # own; the script names each take-out before it tries it, so a part that is ended has said where.
     timeout-minutes: 240
     env:
       # A database made for this run and gone with it.
