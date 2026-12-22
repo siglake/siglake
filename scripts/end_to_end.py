@@ -550,6 +550,8 @@ def merged(where):
     expect("merged: every answer is the one the records give, with files merged under the reader", reader.answers_as(some[:sent]) == [], reader.answers_as(some[:sent])[:3])
     first.end(signal.SIGKILL)
     expect("merged: the first killed, four more rounds are taken", send(rounds[12:]))
+    # The server's last commit is this version or one before it. From here it is sent nothing.
+    had = versions(where)[-1]
     expect("merged: the second keeps the table once the first's name on it has run out", bool(until(lambda: second.stats().get("compactor_tables_kept") == 1)), second.says()[-600:])
     expect("merged: and merges: the table comes to a few files, and those of old versions are taken out of its directory",
            bool(until(lambda: second.stats().get("merge_commits", 0) >= 1 and data_files(where) <= 4)), [small, data_files(where), second.says()[-600:]])
@@ -561,6 +563,16 @@ def merged(where):
         late = Reader(where, "reader-late")
         expect("merged: and nothing the table still names: a reader started now gives every answer the records give", late.answers() and late.answers_as(some) == [],
                late.answers_as(some)[:3] if late.answers() else late.says()[-600:])
+        # The version the server last made is among those taken out, and so is the one after it: that
+        # name is free again, and the table has gone on far past it. What the server takes now is to be
+        # in the table all the same, and not at the name it would have had.
+        more = records(len(some), 100, base())
+        free = bool(until(lambda: versions(where)[0] > had + 1))
+        taken = server.send(requests(more))
+        expect("merged: a round more, taken by the server once its last version and the name after it are taken out, is in the table",
+               free and taken == [] and reader.holds(len(some) + len(more)), [had, versions(where), taken[:2], server.says()[-600:]])
+        both = [it.answers_as(some + more)[:3] if it.holds(len(some) + len(more)) else it.rows() for it in (reader, late)]
+        expect("merged: and every answer is the one all the records give, by the reader that followed the table and by the one started after the versions went", both == [[], []], both)
         late.end()
     expect("merged: told to end, the compactor gives the table up and ends in order", second.end() == 0 and "gives the table up" in second.says(), second.says()[-600:])
     server.end(), reader.end()
