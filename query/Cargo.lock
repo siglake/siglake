@@ -3251,7 +3251,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "siglake"
-version = "1.0.2-rc.2"
+version = "1.0.2-rc.3"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3290,7 +3290,7 @@ dependencies = [
 
 [[package]]
 name = "siglake-client"
-version = "1.0.2-rc.2"
+version = "1.0.2-rc.3"
 dependencies = [
  "bytes",
  "clap",
@@ -3314,7 +3314,7 @@ dependencies = [
 
 [[package]]
 name = "siglake-query"
-version = "1.0.2-rc.2"
+version = "1.0.2-rc.3"
 dependencies = [
  "ahash",
  "anyhow",
