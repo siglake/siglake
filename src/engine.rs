@@ -44,7 +44,7 @@ pub fn merge_keep_for(may_count_on: u64) -> u64 {
 /// (`--batch-mb`): one of long rows is held four times over while it is
 /// written, as its rows, those in order, their index and their file, and the
 /// requests that wait behind it are beside.
-fn batch_mb_for(workers: usize, may_count_on: u64) -> usize {
+pub(crate) fn batch_mb_for(workers: usize, may_count_on: u64) -> usize {
     match may_count_on >> 20 {
         0 => 512,
         mib => (mib as usize / workers.max(1) / 7).clamp(64, 512),

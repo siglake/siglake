@@ -45,7 +45,7 @@ use object_store::ObjectStoreExt;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::WriterProperties;
-use tokio::sync::{mpsc, Semaphore, SemaphorePermit};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
 use crate::batch::{col, Shape, DAY_NS, THIN_PREFIX};
 use crate::iceberg::{ColumnStats, DataFile, IndexFile};
@@ -98,6 +98,15 @@ pub struct Room {
     /// The files its folds have stored.
     #[cfg(test)]
     stored: AtomicU64,
+    /// The row groups fetched and not yet read, at the most, how often its
+    /// folds had the allocator give back, and the files whose rows were held
+    /// as they were read when the file was done.
+    #[cfg(test)]
+    most_ahead: AtomicU64,
+    #[cfg(test)]
+    gave_back: AtomicU64,
+    #[cfg(test)]
+    held_twice: AtomicU64,
 }
 
 /// The most a process's folds put by on a disk where it is not told otherwise:
@@ -130,6 +139,12 @@ impl Room {
             free: AtomicU64::new(u64::MAX),
             #[cfg(test)]
             stored: AtomicU64::new(0),
+            #[cfg(test)]
+            most_ahead: AtomicU64::new(0),
+            #[cfg(test)]
+            gave_back: AtomicU64::new(0),
+            #[cfg(test)]
+            held_twice: AtomicU64::new(0),
         }
     }
 
@@ -255,7 +270,8 @@ struct Sizes {
     file_rows: usize,
     /// The bytes of a file's rows as they are held in memory
     /// ([`bytes_of`]) at which the file is full whatever its rows: what a
-    /// worker's batch is cut at (`--batch-mb`). A file is one row group
+    /// worker's batch is cut at (`--batch-mb`), or less where there is less
+    /// memory ([`Sizes::file_bytes_for`]). A file is one row group
     /// and is held whole, and rows that carry long values are that many
     /// bytes long before they are `file_rows`: of spans with what a model
     /// was asked and said, 262,144 are 17 GiB.
@@ -284,6 +300,13 @@ fn bytes_of(batch: &RecordBatch) -> usize {
 }
 
 impl Sizes {
+    /// The bytes a file is full at where the process may count on so much
+    /// memory: a batch's, were it to have three workers. While one file is
+    /// built another waits for the store and a third is on its way there.
+    fn file_bytes_for(may_count_on: u64) -> usize {
+        Sizes::default().file_bytes.min(crate::engine::batch_mb_for(3, may_count_on) << 20)
+    }
+
     /// The rows to read at a time of a row group of `rows` rows that are
     /// `bytes` in full.
     fn read_rows_of(&self, rows: i64, bytes: u64) -> usize {
@@ -424,6 +447,8 @@ struct Read {
     group: usize,
     window: Window,
     path: Arc<str>,
+    /// Its part of what may be fetched and not yet read.
+    ahead: Option<OwnedSemaphorePermit>,
 }
 
 /// One file of a fold, built and not yet stored.
@@ -473,7 +498,7 @@ fn put_by(mut from: mpsc::Receiver<Read>, shape: Shape, dir: Option<&Path>, size
     // What a spill holds before it is written, of which there may be as many
     // as days.
     let held = (sizes.put_by / 1024).clamp(1 << 10, 256 << 10) as usize;
-    while let Some(Read { reader, group, window, path }) = from.blocking_recv() {
+    while let Some(Read { reader, group, window, path, ahead: _until_read }) = from.blocking_recv() {
         let said = reader.metadata().row_group(group);
         let read_rows = sizes.read_rows_of(said.num_rows(), in_full_of(reader.metadata(), group));
         // Those bytes are of strings that are stored once for many rows.
@@ -567,10 +592,26 @@ fn build(day: Option<i64>, spill: Spill, shape: Shape, how: &Fold, properties: &
             continue;
         }
         let started = Instant::now();
-        let batch = concat_batches(&held[0].schema(), &held)?;
+        let long = bytes >= sizes.file_bytes / 2;
+        let give_back = || {
+            if long {
+                #[cfg(not(test))]
+                crate::heap::collect(crate::heap::Give::All);
+                #[cfg(test)]
+                how.room.gave_back.fetch_add(1, Relaxed);
+            }
+        };
+        let read = concat_batches(&held[0].schema(), &held)?;
         held.clear();
         (rows, bytes) = (0, 0);
-        let batch = in_order(&batch, shape, how.parquet.order)?;
+        let batch = in_order(&read, shape, how.parquet.order)?;
+        // Nothing asks for them as they were read, which is as much again as
+        // the file's rows. What long ones were held in goes back at once: the
+        // allocator keeps it a second, and the next file is begun in less.
+        #[cfg(test)]
+        let as_read = Arc::downgrade(read.column(0));
+        drop(read);
+        give_back();
         let ts = batch.column_by_name(col::TIMESTAMP_NS).context("timestamp_ns column")?.as_primitive::<Int64Type>().values();
         let (min_ts_ns, max_ts_ns) = ts.iter().fold((i64::MAX, i64::MIN), |(min, max), &t| (min.min(t), max.max(t)));
         let indexing = Instant::now();
@@ -588,6 +629,10 @@ fn build(day: Option<i64>, spill: Spill, shape: Shape, how: &Fold, properties: &
             index_ns,
             build_ns: started.elapsed().as_nanos() as u64,
         };
+        #[cfg(test)]
+        how.room.held_twice.fetch_add(as_read.strong_count() as u64, Relaxed);
+        drop(batch);
+        give_back();
         // Whoever stores the files says why, where it has stopped.
         to.blocking_send(built).ok().context("the fold's files are not taken")?;
     }
@@ -622,7 +667,8 @@ pub(crate) async fn fold_files(store: &Store, sources: Vec<MergeSource>, shape: 
         return Err(Crowded { wanted: wanted.min(PART / 4), free }.into());
     }
     let read_bytes = Sizes::default().read_bytes.min(put_by as usize / 8);
-    match fold_as(store, &sources, &footers, shape, column_stats, how, Sizes { put_by, read_bytes, ..Sizes::default() }).await {
+    let file_bytes = Sizes::file_bytes_for(crate::metrics::memory_bytes());
+    match fold_as(store, &sources, &footers, shape, column_stats, how, Sizes { put_by, read_bytes, file_bytes, ..Sizes::default() }).await {
         Err(err) if err.is::<Past>() => Err(TooLong { in_full, stored, most: put_by, one: true }.into()),
         done => done,
     }
@@ -666,6 +712,11 @@ async fn fold_as(store: &Store, sources: &[MergeSource], footers: &[Arc<ParquetM
             anyhow::Ok((rows, started.elapsed().as_nanos() as u64 - build_ns))
         }
     });
+    // As many row groups are fetched before the one that is read as come to
+    // what a file may be, or that one alone.
+    let mib = |bytes: u64| bytes.div_ceil(1 << 20).max(1) as u32;
+    let most_ahead = mib(sizes.file_bytes as u64);
+    let ahead = Arc::new(Semaphore::new(most_ahead as usize));
     let fetching = async {
         for (source, footer) in sources.iter().zip(footers) {
             let path: Arc<str> = Arc::from(source.file.path.as_str());
@@ -674,11 +725,16 @@ async fn fold_as(store: &Store, sources: &[MergeSource], footers: &[Arc<ParquetM
             let key = key_of(store, &path)?;
             for group in 0..footer.num_row_groups() {
                 let span = span_of(footer, group);
-                let bytes = match &source.kept {
-                    Some((data, _)) => data.slice(span.start as usize..span.end as usize),
-                    None => store.store.get_range(&key, span.clone()).await.with_context(|| format!("fetch row group {group} of {path}"))?,
+                let (bytes, ahead) = match &source.kept {
+                    Some((data, _)) => (data.slice(span.start as usize..span.end as usize), None),
+                    None => {
+                        let taken = ahead.clone().acquire_many_owned(mib(span.end - span.start).min(most_ahead)).await?;
+                        #[cfg(test)]
+                        how.room.most_ahead.fetch_max(Arc::strong_count(&ahead) as u64 - 1, Relaxed);
+                        (store.store.get_range(&key, span.clone()).await.with_context(|| format!("fetch row group {group} of {path}"))?, Some(taken))
+                    }
                 };
-                if to.send(Read { reader: reader.clone(), group, window: Window::at(span.start, bytes), path: path.clone() }).await.is_err() {
+                if to.send(Read { reader: reader.clone(), group, window: Window::at(span.start, bytes), path: path.clone(), ahead }).await.is_err() {
                     // Whoever puts the rows by has stopped, and says why.
                     return Ok(());
                 }
@@ -918,7 +974,7 @@ mod tests {
         assert!(data.len() < LONG, "{} bytes", data.len());
         let reader = ArrowReaderMetadata::try_new(Arc::new(footer_of(&data, "a source").unwrap()), ArrowReaderOptions::new()).unwrap();
         let (to, from) = mpsc::channel::<Read>(1);
-        assert!(to.try_send(Read { reader, group: 0, window: Window::whole(data), path: Arc::from("a source") }).is_ok());
+        assert!(to.try_send(Read { reader, group: 0, window: Window::whole(data), path: Arc::from("a source"), ahead: None }).is_ok());
         drop(to);
         let mut days = Vec::new();
         put_by(from, Shape::Otel, None, Sizes::default(), &mut |day, spill| {
@@ -1022,7 +1078,7 @@ mod tests {
             let (to, from) = mpsc::channel(1);
             let bytes = stored(&store, &first).await;
             let reader = ArrowReaderMetadata::load(&bytes, ArrowReaderOptions::new()).unwrap();
-            to.send(Read { reader, group: 0, window: Window::at(0, bytes), path: "a source".into() }).await.unwrap();
+            to.send(Read { reader, group: 0, window: Window::at(0, bytes), path: "a source".into(), ahead: None }).await.unwrap();
             drop(to);
             let built = tokio::task::spawn_blocking(move || {
                 let mut built = Vec::new();
@@ -1447,6 +1503,8 @@ mod tests {
         let mut whole_rows: Vec<u64> = whole.iter().map(|f| f.file.rows).collect();
         whole_rows.sort();
         assert_eq!(whole_rows, [100, 4000, 6000]);
+        assert_eq!((how.room.gave_back.load(Relaxed), how.room.held_twice.load(Relaxed)), (0, 0));
+        how.room.most_ahead.store(0, Relaxed);
         // A file full at what 2,000 of these rows are in memory: the
         // first day is cut into three, where its rows would have made
         // one, each of 2,000 rows and what was read with the last of
@@ -1454,12 +1512,23 @@ mod tests {
         let row_bytes = bytes_of(&rows[0]) / rows[0].num_rows();
         assert!(row_bytes > 100, "{row_bytes}");
         let by_bytes = Sizes { file_bytes: 2000 * row_bytes, ..by_rows };
-        let (sources_b, _) = sources(&store, &how).await;
+        let (mut sources_b, _) = sources(&store, &how).await;
+        sources_b.iter_mut().for_each(|source| source.kept = None);
         let files = fold_as(&store, &sources_b, &footers_of(&store, &sources_b).await.unwrap(), Shape::Otel, false, &how, by_bytes).await.unwrap();
         let first: Vec<u64> = files.iter().filter(|f| lane(&f.file.path, f.file.min_ts_ns, f.file.max_ts_ns) == Lane::Day(DAY0)).map(|f| f.file.rows).collect();
         assert_eq!(first.iter().sum::<u64>(), 6000);
         assert!((2..=4).contains(&first.len()) && first.iter().all(|rows| *rows <= 3000), "{first:?}");
         assert!(files.len() > whole.len());
+        // Their rows are held once while each is made, and what they were held
+        // in is given back twice for each that is half as much as a file may
+        // be, or more: all but the third day's 100 rows and what is over of
+        // the first day.
+        let gave_back = how.room.gave_back.load(Relaxed);
+        assert!(gave_back % 2 == 0 && (6..=2 * files.len() as u64 - 2).contains(&gave_back), "{gave_back} for {} files", files.len());
+        assert_eq!(how.room.held_twice.load(Relaxed), 0);
+        // And no row group is fetched before the one that is read is done
+        // with, where the two are more than a file may be.
+        assert_eq!(how.room.most_ahead.load(Relaxed), 1);
         // Every row is in them once.
         let mut found = Vec::new();
         for file in &files {
@@ -1469,6 +1538,9 @@ mod tests {
         found.sort();
         wanted.sort();
         assert_eq!(found, wanted);
+        // A file is as many bytes as the memory has room for, and the same
+        // from ten and a half gigabytes on.
+        assert_eq!([3 << 30, 6 << 30, 21 << 29, 48 << 30, 0].map(|bytes| Sizes::file_bytes_for(bytes) >> 20), [146, 292, 512, 512, 512]);
         // Long rows are read fewer at a time: rows of 64 KiB unpacked a
         // thousand at a time where 32,768 short ones are read, and a row
         // longer than what is read at a time by itself.
