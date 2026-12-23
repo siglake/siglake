@@ -420,7 +420,8 @@ fn every_thread_that_reads_a_question_has_the_stack_for_it() {
     let mut seen = std::collections::BTreeSet::new();
     for thread in std::fs::read_dir(format!("{process}/task")).unwrap() {
         let thread = thread.unwrap().path();
-        let name = std::fs::read_to_string(thread.join("comm")).unwrap().trim().to_string();
+        let named = || std::fs::read_to_string(thread.join("comm")).map(|name| name.trim().to_string()).unwrap_or_default();
+        let name = named();
         if !["siglake-http", "siglake-long", "tokio-rt-worker"].contains(&name.as_str()) {
             continue;
         }
@@ -434,6 +435,10 @@ fn every_thread_that_reads_a_question_has_the_stack_for_it() {
             }
             at
         });
+        // A thread that has only begun has the name of the one that began it.
+        if named() != name {
+            continue;
+        }
         let at = at.unwrap_or_else(|| panic!("{name} never waits"));
         let maps = std::fs::read_to_string(format!("{process}/maps")).unwrap();
         let mapped = maps.lines().find_map(|line| {
