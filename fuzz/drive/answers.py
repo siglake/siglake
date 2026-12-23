@@ -29,6 +29,8 @@ TABLES = {
     "groups": dict(requests=6, rows=2500, long=0, most=0, values=40, flags=["--row-group-rows", "3", "--merge=false"]),
     "long": dict(requests=8, rows=2500, long=2503, most=24 << 20, values=30, flags=["--merge-factor", "3", "--merge-min-level-rows", "1000"]),
     "many": dict(requests=8, rows=25000, long=0, most=0, values=8, fresh=1500, flags=["--merge-factor", "3", "--merge-min-level-rows", "1000"]),
+    # every group has rows in many files, of which each is read by itself; a few rows are long
+    "scattered": dict(requests=64, rows=2000, long=5003, most=3 << 20, values=24, pool=30_000, flags=["--merge=false"]),
     "values": dict(requests=12, rows=5000, long=0, most=0, values=1200, flags=["--merge-factor", "3", "--merge-min-level-rows", "1000"]),
 }
 
@@ -36,7 +38,7 @@ TABLES = {
 def rows_of(name, seed):
     """The rows of a table, request by request: (n, ts, sev, svc, body, u, c, m, d)."""
     t, rng = TABLES[name], random.Random(f"{name}-{seed}")
-    n = 0
+    n, pool = 0, [f"{rng.randrange(1 << 40):011x}" + rng.choice("abc") * rng.randrange(t["values"]) for _ in range(t.get("pool", 0))]
     for k in range(t["requests"]):
         out = []
         for i in range(t["rows"]):
@@ -47,7 +49,9 @@ def rows_of(name, seed):
             u = f"{rng.randrange(1 << 40):011x}" + rng.choice("abc") * rng.randrange(t["values"])
             if t.get("fresh"):  # text no two rows share and nothing makes small
                 u += "%0*x" % (t["fresh"], rng.getrandbits(4 * t["fresh"]))
-            if out and rng.random() < 0.3:
+            if pool:
+                u = rng.choice(pool)
+            elif out and rng.random() < 0.3:
                 u = rng.choice(out)[5]
             out.append((n, r.BASE_NS + (n * 7919 % 1000003) * 1000 + n % 1000, rng.choice((0, 1, 5, 9, 9, 9, 13, 17, 24)), f"s{k % 3}", body, u, rng.choice(("200", "404", "500", "-1", "")), rng.choice((None, None, "x", "y", "Y", " z")), rng.choice((None, 0, 1, -7, 2 ** 53 + 1, -2 ** 63, 2 ** 63 - 1))))
         yield f"s{k % 3}", out
@@ -99,8 +103,8 @@ LIMITS = [0, 1, 1, 2, 5, 10, 10, 100, 1000, 1001, 8191, 8192, 8193, 20000, 65536
 class Made:
     """One question, as each of the two is asked it."""
 
-    def __init__(self, rng, sample, most=2 ** 63):
-        self.rng, self.sample, self.limits = rng, sample, [n for n in LIMITS if n <= most]
+    def __init__(self, rng, sample, most=2 ** 63, best=0.0, other=False):
+        self.rng, self.sample, self.limits, self.best, self.other = rng, sample, [n for n in LIMITS if n <= most], best, other
         self.kind, self.ours, self.theirs = self.shape()
 
     def constant(self, c):
@@ -189,10 +193,73 @@ class Made:
             out.append(tuple(f"{p} as v{i}" for p in pair))
         return out
 
+    def some(self):
+        """How many of the best are asked for, and from which on: about where another way is taken as often as not."""
+        rng = self.rng
+        limit = rng.choice((1, 3, 10, 100, 1000, 2500, 3000, 3700, 5000, 9000, 9999, 10_000, 10_001, 12_000, 40_000, 10 ** 6))
+        offset = rng.choice((0, 0, 0, 1, 10, 999, 1000, 5000, 9000, 9999, 10_000, 15_000, 29_990, 10 ** 6, 10 ** 12))
+        offset = rng.choice((offset, max(0, 10_000 - limit))) if limit < 10_000 else offset
+        return f" limit {limit}" + (f" offset {offset}" if offset else "")
+
+    def best_of(self, name="logs"):
+        """The best groups by one thing no two of them share, or the first of what is different: (the question, the twin's, its columns)."""
+        rng = self.rng
+        w = self.where(0.5)
+        c = rng.choice(("u", "u", "u", "u", "rest", "or", "c", "part", "m", "sev"))
+        ours, theirs, _ = COLUMNS[c]
+        nulls = lambda: rng.choice(("", " nulls first", " nulls last")) if c not in ("m", "or", "c") else rng.choice((" nulls first", " nulls last"))
+        tail = self.some()
+        if rng.random() < 0.4:
+            way = rng.choice(("asc", "desc"))
+            own = nulls() or (" nulls last" if way == "asc" else " nulls first")
+            group = rng.random() < 0.3
+            text = lambda x: f"select {x} as k, count(*) as v from {name}{{}} group by 1 order by k {way}{own}{tail}" if group else f"select distinct {x} as k from {name}{{}} order by k {way}{own}{tail}"
+            return text(ours).format(w[0]), text(theirs).format(w[1]), ["k", "v"] if group else ["k"]
+        what, f = rng.choice(("n", "ts")), rng.choice(("max", "max", "min"))
+        way = rng.choice(("desc", "desc", "asc") if f == "max" else ("asc", "asc", "desc"))
+        more = rng.choice(("", "", "", ", count(*) as a"))
+        text = lambda x, v: f"select {x} as k, {f}({v}) as v{more} from {name}{{}} group by 1 order by {rng_by} {way} nulls last{tail}"
+        rng_by = rng.choice(("v", "2"))
+        return text(ours, COLUMNS[what][0]).format(w[0]), text(theirs, COLUMNS[what][1]).format(w[1]), ["k", "v"]
+
+    def of_best(self, two):
+        """The best groups, and the best groups within another question."""
+        rng = self.rng
+        a = self.best_of()
+        way = rng.choice(("alone", "alone", "alone", "grouped again", "best again", "joined", "in", "both", "beside", "windowed", "counted") + (("other", "other joined", "other beside") if self.other else ()))
+        if way == "alone":
+            return "best alone", a[0], a[1]
+        name = "other" if way.startswith("other") else "logs"
+        b, w = self.best_of(name), self.where(0.6)
+        u = COLUMNS["u"]
+        if way == "grouped again":
+            return "best " + way, *two(lambda i: f"select substr(cast(k as varchar), 1, 1) as p, count(*) as n, max(k) as x from ({a[i]}) z group by 1 order by p nulls first")
+        if way == "best again":
+            col = rng.choice(a[2])
+            tail = self.some()
+            return "best " + way, *two(lambda i: f"select distinct {col} as x from ({a[i]}) z order by x desc nulls last{tail}")
+        if way in ("joined", "other"):
+            join = rng.choice(("join", "left join", "full join" if sqlite3.sqlite_version_info >= (3, 39) else "join"))
+            return "best " + way, *two(lambda i: f"select count(*) as n, count(x.k) as a, count(y.k) as b, max(x.k) as c, min(y.k) as d from (select cast(k as varchar) as k from ({a[i]}) p) x {join} (select cast(k as varchar) as k from ({b[i]}) q) y on x.k = y.k")
+        if way in ("in", "other joined"):
+            word = rng.choice(("in", "in", "not in"))
+            return "best " + way, *two(lambda i: f"select count(*) as n, count(distinct {u[i]}) as d, max(timestamp_ns) as t from {name}{w[i]}{' and' if w[i] else ' where'} {u[i]} {word} (select cast(k as varchar) from ({a[i]}) z where k is not null)".replace("timestamp_ns", COLUMNS["ts"][i]))
+        if way == "both":
+            tail = self.some()
+            return "best " + way, *two(lambda i: f"select k from (select cast(k as varchar) as k from ({a[i]}) x union all select cast(k as varchar) as k from ({b[i]}) y) z order by k nulls first{tail}")
+        if way in ("beside", "other beside"):
+            return "best " + way, *two(lambda i: f"select (select count(*) from ({a[i]}) x) as p, (select max(k) from ({b[i]}) y) as q, count(*) as n, max(length(body)) as l from {name}{w[i]}")
+        if way == "windowed":
+            col = a[2][-1]
+            return "best " + way, *two(lambda i: f"select max(p) as p, count(*) as n, min(k) as k from (select k, row_number() over (order by {col} nulls last, k nulls last) as p from ({a[i]}) x) z")
+        return "best " + way, *two(lambda i: f"select count(*) as n, count(distinct k) as d, max(k) as x, min(k) as y from ({a[i]}) z")
+
     def shape(self):
         rng = self.rng
-        w = self.where()
         two = lambda f: (f(0), f(1))
+        if rng.random() < self.best:
+            return self.of_best(two)
+        w = self.where()
         kind = rng.choice(("rows", "rows", "rows", "ties", "different", "different", "groups", "groups", "groups", "line", "line", "window", "join", "sets"))
         if kind == "rows":  # in an order that is whole, the row's own number being last
             cols = rng.sample(list(COLUMNS), rng.choice((1, 2, 3, 5)))
@@ -244,8 +311,11 @@ class Made:
         return kind, *two(lambda k: f"select x from (select {COLUMNS[c][k]} as x from logs{w[k]} {word} select {COLUMNS[c][k]} as x from logs{v[k]}) a{tail}")
 
 
-def twin_of(path):
+def twin_of(path, other=None):
     c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
+    if other:
+        c.execute("attach database ? as another", (f"file:{other}?mode=ro",))
+        c.execute("create temp view other as select * from another.logs")
     c.execute("pragma case_sensitive_like = on")
     c.create_function("lower", 1, lambda s: None if s is None else s.lower(), deterministic=True)
     return c
@@ -279,7 +349,8 @@ def work(*given):
 def asks(k, args, tables, readers, found, count, lock, end, shared):
     rng = random.Random(f"{args.seed}-{k}")
     names = list(tables)
-    twins = {t: twin_of(tables[t][1]) for t in names}
+    others = {t: args.other if args.other and args.other != t else None for t in names}  # a table beside each, asked in one question with it
+    twins = {t: twin_of(tables[t][1], tables[others[t]][1] if others[t] else None) for t in names}
     samples = {}
     for t in names:
         rows = twins[t].execute("select " + ", ".join(COLUMNS[c][1] for c in COLUMNS if c != "null") + ", null from logs order by random() limit 400").fetchall()
@@ -289,9 +360,11 @@ def asks(k, args, tables, readers, found, count, lock, end, shared):
     mine = {}
     while time.time() < end:
         t = rng.choice(names)
-        q = Made(rng, samples[t], args.most_limit)
+        q = Made(rng, samples[t], args.most_limit, args.best, bool(others[t]))
         if args.only and q.kind not in args.only.split(","):
             continue
+        stop = time.time() + 20
+        twins[t].set_progress_handler(lambda: time.time() > stop, 100_000)  # a question too long for the twin is counted, and passed over
         try:
             true = twins[t].execute(q.theirs).fetchall()
         except (sqlite3.Error, OverflowError) as e:
@@ -303,13 +376,13 @@ def asks(k, args, tables, readers, found, count, lock, end, shared):
                 with shared[2]:
                     if (t, label) not in shared[0] or not shared[0][t, label].program.alive():
                         shared[1][t, label] = shared[1].get((t, label), 0) + 1
-                        shared[0][t, label] = base.Reader(programs, f"{args.label}-all-{t}-{label}-{shared[1][t, label]}", args.port + 4 * names.index(t) + p, {"logs": tables[t][0]}, limit=args.limit)
+                        shared[0][t, label] = base.Reader(programs, f"{args.label}-all-{t}-{label}-{shared[1][t, label]}", args.port + 4 * names.index(t) + p, {"logs": tables[t][0], **({"other": tables[others[t]][0]} if others[t] else {})}, limit=args.limit)
                     if mine.get((t, label), (None, 0))[1] != shared[1][t, label]:
                         mine[t, label] = shared[0][t, label].beside(), shared[1][t, label]
                 reader = mine[t, label][0]
             else:
                 if (t, label) not in mine:
-                    mine[t, label] = base.Reader(programs, f"{args.label}-{k}-{t}-{label}", args.port + 40 * k + 4 * names.index(t) + p, {"logs": tables[t][0]}, limit=args.limit)
+                    mine[t, label] = base.Reader(programs, f"{args.label}-{k}-{t}-{label}", args.port + 40 * k + 4 * names.index(t) + p, {"logs": tables[t][0], **({"other": tables[others[t]][0]} if others[t] else {})}, limit=args.limit)
                 reader = mine[t, label]
             a = reader.ask(q.ours, seconds=20, whole=True)
             wrong = right(a, true)
@@ -348,6 +421,8 @@ def main():
     p.add_argument("--most-limit", type=int, default=2 ** 63, help="the largest limit and offset a question may say")
     p.add_argument("--made", help="the label of a run before this one, whose tables are asked again")
     p.add_argument("--only")
+    p.add_argument("--best", type=float, default=0.0, help="the share of the questions that keep the best groups of many, alone or within another question")
+    p.add_argument("--other", help="one of the tables, to stand beside each of the others")
     p.add_argument("--allowed")
     args = p.parse_args()
     r.load()
