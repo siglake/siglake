@@ -742,9 +742,9 @@ impl Merger {
         true
     }
 
-    /// What the folds of this process may have put by.
+    /// What the rows of one fold may be in full.
     fn fold_room(&self) -> u64 {
-        self.cfg.fold.as_ref().map_or(u64::MAX, |fold| fold.room.most())
+        self.cfg.fold.as_ref().map_or(u64::MAX, |fold| fold.room.full())
     }
 
     /// A fold as the folds to make of it: of no more commits each than come

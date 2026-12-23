@@ -26,7 +26,7 @@
 //! file's worth at a time. With no scratch disk what is put by is held in
 //! memory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -43,7 +43,6 @@ use arrow::ipc::CompressionType;
 use bytes::Bytes;
 use object_store::ObjectStoreExt;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
-use parquet::basic::Compression;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::WriterProperties;
 use tokio::sync::{mpsc, Semaphore, SemaphorePermit};
@@ -81,12 +80,17 @@ pub struct Fold {
 /// What the folds of a process may have put by at one time, on its scratch
 /// disk or in memory. A fold writes every row there in full, and what a file
 /// of late rows has once for all of them once for each: a request of 2 MB
-/// whose resource says a megabyte makes 40 GB of it. A fold that comes to
-/// more is not made, and its rows stay in the files they are in
+/// whose resource says a megabyte makes 40 GB of it. Where its part is taken
+/// it writes the files of what it has put by of a day, and goes on.
+///
+/// That bounds what it puts by and not what it does. A fold of rows that
+/// come to more than `full` in full, and to more than [`UNPACKED`] times what
+/// they are stored, is not made, and they stay in the files they are in
 /// ([`TooLong`]).
 #[derive(Debug)]
 pub struct Room {
     most: u64,
+    full: u64,
     left: Semaphore,
     /// What a test says is free where rows are put by.
     #[cfg(test)]
@@ -97,9 +101,19 @@ pub struct Room {
 /// ten million ordinary rows are three to five gigabytes there.
 const ROOM: u64 = 8 << 30;
 
-/// How many times smaller than in full rows are put by, at the most: a fold
-/// whose footers say more than so many times its room is not begun.
+/// What the rows of one fold may be in full whatever its room, and how many
+/// times its room they may be: ten million ordinary rows are ten gigabytes or
+/// two.
+const FULL: u64 = 64 << 30;
 const PACKED: u64 = 8;
+
+/// And how many times what they are stored, whatever they come to: ordinary
+/// rows are ten to forty.
+const UNPACKED: u64 = 64;
+
+/// The part of its room a fold is given at the least, if its rows are as much,
+/// and a quarter of it is what it begins with where the disk has no more.
+const PART: u64 = 256 << 20;
 
 impl Room {
     /// Room for `most` bytes, or more by less than a mebibyte.
@@ -107,6 +121,7 @@ impl Room {
         let mib = most.div_ceil(1 << 20).clamp(1, u32::MAX as u64);
         Room {
             most: mib << 20,
+            full: FULL.max(PACKED * (mib << 20)),
             left: Semaphore::new(mib as usize),
             #[cfg(test)]
             free: AtomicU64::new(u64::MAX),
@@ -129,9 +144,9 @@ impl Room {
         scratch().and_then(crate::wal::disk).map_or(u64::MAX, |(_, free)| free)
     }
 
-    /// All of it.
-    pub(crate) fn most(&self) -> u64 {
-        self.most
+    /// What the rows of one fold may be in full.
+    pub(crate) fn full(&self) -> u64 {
+        self.full
     }
 
     /// Wait for so many bytes of it, no more than all.
@@ -153,19 +168,24 @@ pub(crate) fn room() -> Arc<Room> {
     ROOM_SAID.get_or_init(|| Arc::new(Room::unsaid(scratch().and_then(crate::wal::disk).map(|(bytes, _)| bytes), scratch().is_none_or(in_memory), crate::metrics::memory_bytes()))).clone()
 }
 
-/// What a fold is refused with whose rows are more, put by in full, than all
-/// the room there is ([`Room`]). Nothing of it is stored.
+/// What a fold is refused with whose rows are more in full than one writes
+/// again ([`Room`]), or of which one is more than the room there is.
 #[derive(Debug)]
 pub(crate) struct TooLong {
     /// What the rows of each of its files are in full, by the files' paths.
     pub in_full: Vec<(String, u64)>,
-    pub most: u64,
+    most: u64,
+    one: bool,
 }
 
 impl std::fmt::Display for TooLong {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-        write!(f, "its rows are {:.1} GiB with every value written out, and put by for a fold that is more than the {:.1} GiB there is room for (--merge-fold-room-mib)", gib(self.in_full.iter().map(|(_, bytes)| bytes).sum()), gib(self.most))
+        let whole = gib(self.in_full.iter().map(|(_, bytes)| bytes).sum());
+        match self.one {
+            false => write!(f, "its rows are {whole:.1} GiB with every value written out, and a fold writes no more than {:.1} GiB again ({PACKED} times --merge-fold-room-mib, {} GiB at the least)", gib(self.most), FULL >> 30),
+            true => write!(f, "one of its rows is more than the {:.1} GiB there is room for (--merge-fold-room-mib)", gib(self.most)),
+        }
     }
 }
 
@@ -187,13 +207,13 @@ impl std::fmt::Display for Crowded {
 
 impl std::error::Error for Crowded {}
 
-/// What putting rows by ends with where they are more than was reckoned.
+/// What putting rows by ends with where one is more than all the room.
 #[derive(Debug)]
 struct Past;
 
 impl std::fmt::Display for Past {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the rows are more, put by, than the fold has room for")
+        f.write_str("a row is more, put by, than the fold has room for")
     }
 }
 
@@ -202,12 +222,13 @@ impl std::error::Error for Past {}
 /// What the rows of a file are with every value written out, by its footer:
 /// of a column that does not say it, what it is unpacked.
 fn in_full(footer: &ParquetMetaData) -> u64 {
-    let of_group = |group: usize| {
-        let strings: u64 = held(footer, group, |_| true).map(|(at, bytes)| bytes.unwrap_or(footer.row_group(group).column(at).uncompressed_size().max(0) as u64)).sum();
-        let values: u64 = footer.row_group(group).columns().iter().map(|column| column.num_values().max(0) as u64).sum();
-        strings + 8 * values
-    };
-    (0..footer.num_row_groups()).map(of_group).sum()
+    (0..footer.num_row_groups()).map(|group| in_full_of(footer, group)).sum()
+}
+
+fn in_full_of(footer: &ParquetMetaData, group: usize) -> u64 {
+    let strings: u64 = held(footer, group, |_| true).map(|(at, bytes)| bytes.unwrap_or(footer.row_group(group).column(at).uncompressed_size().max(0) as u64)).sum();
+    let values: u64 = footer.row_group(group).columns().iter().map(|column| column.num_values().max(0) as u64).sum();
+    strings + 8 * values
 }
 
 /// The sizes a fold goes by.
@@ -232,8 +253,8 @@ struct Sizes {
     /// Rows read at a time of a source.
     read_rows: usize,
     /// The bytes read at a time of a source, about, by what its footer
-    /// says its rows are unpacked: fewer rows at a time where they are
-    /// long.
+    /// says its rows are in full, and the most put by at a time of more rows
+    /// than one: fewer rows at a time where they are long.
     read_bytes: usize,
     /// The bytes the fold may put by.
     put_by: u64,
@@ -254,9 +275,9 @@ fn bytes_of(batch: &RecordBatch) -> usize {
 
 impl Sizes {
     /// The rows to read at a time of a row group of `rows` rows that are
-    /// `unpacked` bytes.
-    fn read_rows_of(&self, rows: i64, unpacked: i64) -> usize {
-        let row_bytes = (unpacked.max(0) as usize).checked_div(rows.max(0) as usize).unwrap_or(0).max(1);
+    /// `bytes` in full.
+    fn read_rows_of(&self, rows: i64, bytes: u64) -> usize {
+        let row_bytes = (bytes as usize).checked_div(rows.max(0) as usize).unwrap_or(0).max(1);
         self.read_rows.min((self.read_bytes / row_bytes).max(1))
     }
 }
@@ -266,26 +287,42 @@ impl Sizes {
 /// go ([`index::scratch_file`]), or in memory where there is no such disk.
 enum Put {
     Disk(StreamWriter<BufWriter<Counted>>),
-    Memory(Vec<RecordBatch>),
+    Memory(Vec<RecordBatch>, Taken),
 }
 
 /// A file of the scratch disk that takes no more than is left of what its
 /// fold may put by.
 struct Counted {
     file: std::fs::File,
-    left: Arc<AtomicU64>,
+    taken: Taken,
 }
 
-/// Take so many of the bytes left, if they are.
-fn taken(left: &AtomicU64, bytes: u64) -> bool {
-    left.try_update(Relaxed, Relaxed, |left| left.checked_sub(bytes)).is_ok()
+/// What a spill has taken of what its fold may put by, given back when it is
+/// let go of.
+struct Taken {
+    left: Arc<AtomicU64>,
+    bytes: u64,
+    past: bool,
+}
+
+impl Taken {
+    /// Take so many more, if they are left.
+    fn take(&mut self, bytes: u64) -> bool {
+        self.past |= self.left.try_update(Relaxed, Relaxed, |left| left.checked_sub(bytes)).is_err();
+        self.bytes += if self.past { 0 } else { bytes };
+        !self.past
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        self.left.fetch_add(self.bytes, Relaxed);
+    }
 }
 
 impl Write for Counted {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if !taken(&self.left, bytes.len() as u64) {
-            // What is left is of no more use, and says why this failed.
-            self.left.store(0, Relaxed);
+        if !self.taken.take(bytes.len() as u64) {
             return Err(std::io::Error::other(Past));
         }
         self.file.write_all(bytes)?;
@@ -300,50 +337,73 @@ impl Write for Counted {
 struct Spill {
     put: Put,
     rows: usize,
-    left: Arc<AtomicU64>,
 }
 
 impl Spill {
-    fn new(dir: Option<&Path>, schema: &SchemaRef, left: &Arc<AtomicU64>) -> Result<Spill> {
+    fn new(dir: Option<&Path>, schema: &SchemaRef, left: &Arc<AtomicU64>, held: usize) -> Result<Spill> {
+        let taken = Taken { left: left.clone(), bytes: 0, past: false };
         let put = match dir {
             Some(dir) => {
                 // Compressed lightly: text is most of a row, and the disk
                 // is slower than the processor that packs it.
                 let options = IpcWriteOptions::default().try_with_compression(Some(CompressionType::LZ4_FRAME))?;
-                let file = BufWriter::with_capacity(256 << 10, Counted { file: index::scratch_file(dir)?, left: left.clone() });
+                let file = BufWriter::with_capacity(held, Counted { file: index::scratch_file(dir)?, taken });
                 Put::Disk(StreamWriter::try_new_with_options(file, schema, options)?)
             }
-            None => Put::Memory(Vec::new()),
+            None => Put::Memory(Vec::new(), taken),
         };
-        Ok(Spill { put, rows: 0, left: left.clone() })
+        Ok(Spill { put, rows: 0 })
+    }
+
+    fn taken(&self) -> &Taken {
+        match &self.put {
+            Put::Disk(writer) => &writer.get_ref().get_ref().taken,
+            Put::Memory(_, taken) => taken,
+        }
     }
 
     fn write(&mut self, batch: RecordBatch) -> Result<()> {
         self.rows += batch.num_rows();
         match &mut self.put {
-            Put::Disk(writer) => writer.write(&batch).map_err(|err| if self.left.load(Relaxed) == 0 { Past.into() } else { anyhow::Error::from(err) }).context("put rows by on the scratch disk"),
-            Put::Memory(batches) => {
-                if !taken(&self.left, bytes_of(&batch) as u64) {
-                    return Err(Past.into());
-                }
+            Put::Disk(writer) => {
+                let put = writer.write(&batch);
+                self.put_by(put)
+            }
+            Put::Memory(batches, taken) => {
+                ensure!(taken.take(bytes_of(&batch) as u64), Past);
                 batches.push(batch);
                 Ok(())
             }
         }
     }
 
+    /// `put`, which may have failed for want of room.
+    fn put_by(&self, put: Result<(), arrow::error::ArrowError>) -> Result<()> {
+        ensure!(!self.taken().past, Past);
+        put.context("put rows by on the scratch disk")
+    }
+
     /// What was put by, to be read back in the order it was written.
-    fn read(self) -> Result<Box<dyn Iterator<Item = Result<RecordBatch>> + Send>> {
+    fn read(mut self) -> Result<Box<dyn Iterator<Item = Result<RecordBatch>> + Send>> {
+        if let Put::Disk(writer) = &mut self.put {
+            // Everything written, which the reader's own reads then see.
+            let put = writer.finish().and_then(|()| Ok(writer.get_mut().flush()?));
+            self.put_by(put)?;
+        }
         match self.put {
-            Put::Disk(mut writer) => {
-                let past = |err: anyhow::Error| if self.left.load(Relaxed) == 0 { Past.into() } else { err };
-                writer.finish().map_err(|err| past(err.into())).context("put rows by on the scratch disk")?;
-                let mut file = writer.into_inner()?.into_inner().map_err(|err| past(anyhow::anyhow!("put rows by on the scratch disk: {}", err.error())))?.file;
+            Put::Disk(writer) => {
+                let Counted { mut file, taken } = writer.into_inner()?.into_inner().map_err(|err| anyhow::anyhow!("put rows by on the scratch disk: {}", err.error()))?;
                 file.seek(SeekFrom::Start(0)).context("read back what was put by")?;
                 let reader = StreamReader::try_new(BufReader::with_capacity(256 << 10, file), None)?;
-                Ok(Box::new(reader.map(|batch| batch.context("read back what was put by"))))
+                Ok(Box::new(reader.map(move |batch| {
+                    let _until_read = &taken;
+                    batch.context("read back what was put by")
+                })))
             }
-            Put::Memory(batches) => Ok(Box::new(batches.into_iter().map(Ok))),
+            Put::Memory(batches, taken) => Ok(Box::new(batches.into_iter().map(move |batch| {
+                let _until_read = &taken;
+                Ok(batch)
+            }))),
         }
     }
 }
@@ -369,16 +429,43 @@ struct Built {
     build_ns: u64,
 }
 
-/// The rows of the sources put by, each day's apart: the days in their
-/// order, and last the thin days together, when any row is of one.
-fn put_by(mut from: mpsc::Receiver<Read>, shape: Shape, dir: Option<&Path>, sizes: Sizes) -> Result<Vec<(Option<i64>, Spill)>> {
+/// What a fold has put by: each day's rows apart, and the thin days' together.
+struct Putting {
+    days: BTreeMap<i64, Spill>,
+    thin: Option<Spill>,
+    /// The days that have files of their own, those written already among
+    /// them.
+    given: BTreeSet<i64>,
+    left: Arc<AtomicU64>,
+}
+
+impl Putting {
+    /// The spill that has taken the most, taken out: the last it is of the
+    /// day where nothing more comes, and no small one where there is room for
+    /// a few.
+    fn largest(&mut self) -> Option<(Option<i64>, Spill)> {
+        let day = self.days.iter().max_by_key(|(_, spill)| spill.taken().bytes).map(|(day, spill)| (*day, spill.taken().bytes));
+        match (day, &self.thin) {
+            (Some((_, bytes)), Some(thin)) if thin.taken().bytes > bytes => self.thin.take().map(|spill| (None, spill)),
+            (Some((day, _)), _) => self.days.remove(&day).map(|spill| (Some(day), spill)),
+            (None, _) => self.thin.take().map(|spill| (None, spill)),
+        }
+    }
+}
+
+/// The rows of the sources put by, each day's apart, and given to `build` in
+/// the order of their days, last the thin days together when any row is of
+/// one; those of the day that has taken the most before that, wherever what
+/// comes next may be more than is left.
+fn put_by(mut from: mpsc::Receiver<Read>, shape: Shape, dir: Option<&Path>, sizes: Sizes, build: &mut dyn FnMut(Option<i64>, Spill) -> Result<()>) -> Result<()> {
     let columns = shape.schema();
-    let mut days: BTreeMap<i64, Spill> = BTreeMap::new();
-    let mut thin: Option<Spill> = None;
-    let left = Arc::new(AtomicU64::new(sizes.put_by));
+    let mut put = Putting { days: BTreeMap::new(), thin: None, given: BTreeSet::new(), left: Arc::new(AtomicU64::new(sizes.put_by)) };
+    // What a spill holds before it is written, of which there may be as many
+    // as days.
+    let held = (sizes.put_by / 1024).clamp(1 << 10, 256 << 10) as usize;
     while let Some(Read { reader, group, window, path }) = from.blocking_recv() {
         let said = reader.metadata().row_group(group);
-        let read_rows = sizes.read_rows_of(said.num_rows(), said.total_byte_size());
+        let read_rows = sizes.read_rows_of(said.num_rows(), in_full_of(reader.metadata(), group));
         // Those bytes are of strings that are stored once for many rows.
         let fits = crate::room::fits_of(|| window.view(), reader.metadata(), group);
         let batches = crate::room::rows_of(window, reader, group, &fits, read_rows).with_context(|| format!("read row group {group} of {path}"))?;
@@ -402,79 +489,97 @@ fn put_by(mut from: mpsc::Receiver<Read>, shape: Shape, dir: Option<&Path>, size
                 for (row, t) in ts.iter().enumerate() {
                     rows.entry(t.div_euclid(DAY_NS)).or_default().push(row as u32);
                 }
-                for (day, rows) in rows {
+                for (day, rows) in rows.into_iter().rev() {
                     pieces.push((day, take_record_batch(&batch, &UInt32Array::from(rows))?));
                 }
             }
-            for (day, piece) in pieces {
+            // Long rows may stand together among short ones. A slice of a
+            // map has all of its entries: they are copied.
+            while let Some((day, piece)) = pieces.pop() {
+                let rows = piece.num_rows() as u32;
+                if rows > 1 && bytes_of(&piece) > sizes.read_bytes {
+                    for half in [rows / 2..rows, 0..rows / 2] {
+                        pieces.push((day, take_record_batch(&piece, &UInt32Array::from_iter_values(half))?));
+                    }
+                    continue;
+                }
+                // It is no more than this put by, with what each spill holds
+                // and what is said of its columns.
+                let bytes = (bytes_of(&piece) + bytes_of(&piece) / 64 + (64 << 10).min(16 * held) + (put.days.len() + 2) * held) as u64;
+                while put.left.load(Relaxed) < bytes {
+                    let Some((day, spill)) = put.largest() else { break };
+                    build(day, spill)?;
+                }
                 let schema = piece.schema();
-                let spill = match days.contains_key(&day) || days.len() < sizes.days_most {
-                    true => match days.entry(day) {
-                        std::collections::btree_map::Entry::Occupied(spill) => spill.into_mut(),
-                        std::collections::btree_map::Entry::Vacant(place) => place.insert(Spill::new(dir, &schema, &left)?),
-                    },
-                    false => match &mut thin {
+                let spill = match put.given.contains(&day) || put.given.len() < sizes.days_most {
+                    true => {
+                        put.given.insert(day);
+                        match put.days.entry(day) {
+                            std::collections::btree_map::Entry::Occupied(spill) => spill.into_mut(),
+                            std::collections::btree_map::Entry::Vacant(place) => place.insert(Spill::new(dir, &schema, &put.left, held)?),
+                        }
+                    }
+                    false => match &mut put.thin {
                         Some(spill) => spill,
-                        None => thin.insert(Spill::new(dir, &schema, &left)?),
+                        None => put.thin.insert(Spill::new(dir, &schema, &put.left, held)?),
                     },
                 };
                 spill.write(piece)?;
             }
         }
     }
-    Ok(days.into_iter().map(|(day, spill)| (Some(day), spill)).chain(thin.map(|spill| (None, spill))).collect())
+    for (day, spill) in put.days {
+        build(Some(day), spill)?;
+    }
+    put.thin.map_or(Ok(()), |spill| build(None, spill))
 }
 
-/// The files of what was put by, built one at a time and handed on: a
-/// day's rows read back a file's worth at a time, put in the table's
-/// order, their index made and the file encoded, as a worker does.
-fn build(spills: Vec<(Option<i64>, Spill)>, shape: Shape, how: &Fold, properties: &WriterProperties, sizes: Sizes, to: &mpsc::Sender<Built>) -> Result<()> {
-    let mut buffers = index::Scratch::default();
-    for (day, spill) in spills {
-        let mut left = spill.rows;
-        let mut held: Vec<RecordBatch> = Vec::new();
-        let (mut rows, mut bytes) = (0usize, 0usize);
-        let mut batches = spill.read()?.peekable();
-        while let Some(batch) = batches.next() {
-            let batch = batch?;
-            rows += batch.num_rows();
-            bytes += bytes_of(&batch);
-            left = left.saturating_sub(batch.num_rows());
-            held.push(batch);
-            // A file is full at its rows, unless what is left of the day
-            // would be a small one by itself; and at its bytes whatever
-            // is left, which is then no small one for its few rows.
-            let full = (rows >= sizes.file_rows && left >= sizes.file_rows / 4) || bytes >= sizes.file_bytes;
-            if !(full || batches.peek().is_none()) {
-                continue;
-            }
-            let started = Instant::now();
-            let batch = concat_batches(&held[0].schema(), &held)?;
-            held.clear();
-            (rows, bytes) = (0, 0);
-            let batch = in_order(&batch, shape, how.parquet.order)?;
-            let ts = batch.column_by_name(col::TIMESTAMP_NS).context("timestamp_ns column")?.as_primitive::<Int64Type>().values();
-            let (min_ts_ns, max_ts_ns) = ts.iter().fold((i64::MAX, i64::MIN), |(min, max), &t| (min.min(t), max.max(t)));
-            let indexing = Instant::now();
-            let indexes = index::build(&batch, shape, &how.index, how.parquet.row_group_rows, &mut buffers)?;
-            let index_ns = indexing.elapsed().as_nanos() as u64;
-            let file = encode(&batch, properties, batch.num_rows() * 256, indexes.footer)?;
-            let built = Built {
-                thin: day.is_none(),
-                data: file.bytes,
-                metadata: file.metadata,
-                sidecar: indexes.sidecar,
-                rows: batch.num_rows() as u64,
-                min_ts_ns,
-                max_ts_ns,
-                index_ns,
-                build_ns: started.elapsed().as_nanos() as u64,
-            };
-            if to.blocking_send(built).is_err() {
-                // Whoever stores the files has stopped, and says why.
-                return Ok(());
-            }
+/// The files of what was put by of a day, or of the thin ones, built one at
+/// a time and handed on: its rows read back a file's worth at a time, put in
+/// the table's order, their index made and the file encoded, as a worker does.
+#[allow(clippy::too_many_arguments)]
+fn build(day: Option<i64>, spill: Spill, shape: Shape, how: &Fold, properties: &WriterProperties, sizes: Sizes, buffers: &mut index::Scratch, to: &mpsc::Sender<Built>) -> Result<()> {
+    let mut left = spill.rows;
+    let mut held: Vec<RecordBatch> = Vec::new();
+    let (mut rows, mut bytes) = (0usize, 0usize);
+    let mut batches = spill.read()?.peekable();
+    while let Some(batch) = batches.next() {
+        let batch = batch?;
+        rows += batch.num_rows();
+        bytes += bytes_of(&batch);
+        left = left.saturating_sub(batch.num_rows());
+        held.push(batch);
+        // A file is full at its rows, unless what is left of the day
+        // would be a small one by itself; and at its bytes whatever
+        // is left, which is then no small one for its few rows.
+        let full = (rows >= sizes.file_rows && left >= sizes.file_rows / 4) || bytes >= sizes.file_bytes;
+        if !(full || batches.peek().is_none()) {
+            continue;
         }
+        let started = Instant::now();
+        let batch = concat_batches(&held[0].schema(), &held)?;
+        held.clear();
+        (rows, bytes) = (0, 0);
+        let batch = in_order(&batch, shape, how.parquet.order)?;
+        let ts = batch.column_by_name(col::TIMESTAMP_NS).context("timestamp_ns column")?.as_primitive::<Int64Type>().values();
+        let (min_ts_ns, max_ts_ns) = ts.iter().fold((i64::MAX, i64::MIN), |(min, max), &t| (min.min(t), max.max(t)));
+        let indexing = Instant::now();
+        let indexes = index::build(&batch, shape, &how.index, how.parquet.row_group_rows, buffers)?;
+        let index_ns = indexing.elapsed().as_nanos() as u64;
+        let file = encode(&batch, properties, batch.num_rows() * 256, indexes.footer)?;
+        let built = Built {
+            thin: day.is_none(),
+            data: file.bytes,
+            metadata: file.metadata,
+            sidecar: indexes.sidecar,
+            rows: batch.num_rows() as u64,
+            min_ts_ns,
+            max_ts_ns,
+            index_ns,
+            build_ns: started.elapsed().as_nanos() as u64,
+        };
+        // Whoever stores the files says why, where it has stopped.
+        to.blocking_send(built).ok().context("the fold's files are not taken")?;
     }
     Ok(())
 }
@@ -484,33 +589,32 @@ fn build(spills: Vec<(Option<i64>, Spill)>, shape: Shape, how: &Fold, properties
 /// The files hold the sources' rows, every one once.
 ///
 /// It waits for its part of what the folds of the process may put by
-/// ([`Room`]): a third of what its rows are in full, which is what ordinary
-/// ones come to at the most, and where these are more, all there is. Where
-/// they are more than that too it is refused ([`TooLong`]), and what is
-/// surely more is before a row is read. Where the disk is too full for its
-/// part it is put off ([`Crowded`]).
+/// ([`Room`]): a third of what its rows are in full, which is more than
+/// ordinary ones come to, or all there is. Where the disk is too full for a
+/// part worth having it is put off ([`Crowded`]), and where its rows are more
+/// in full than a fold writes again it is refused ([`TooLong`]): both before a
+/// row is read.
 pub(crate) async fn fold_files(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool, how: &Fold) -> Result<Vec<Merged>> {
     let footers = footers_of(store, &sources).await?;
     let in_full: Vec<(String, u64)> = sources.iter().zip(&footers).map(|(source, footer)| (source.file.path.clone(), in_full(footer))).collect();
-    let (whole, most) = (in_full.iter().map(|(_, bytes)| bytes).sum::<u64>(), how.room.most);
-    let first = (whole / 3).clamp(1 << 20, most);
-    let mut put_by = if whole / PACKED > most { 0 } else { first };
-    while put_by > 0 {
-        let _room = how.room.take(put_by).await?;
-        // Others fill the disk too: some of what is free is left to them.
-        let free = how.room.free();
-        if put_by > free / 4 * 3 {
-            if put_by == first {
-                return Err(Crowded { wanted: put_by, free }.into());
-            }
-            break;
-        }
-        match fold_as(store, &sources, &footers, shape, column_stats, how, Sizes { put_by, ..Sizes::default() }).await {
-            Err(err) if err.is::<Past>() => put_by = if put_by < most { most } else { 0 },
-            done => return done,
-        }
+    let whole = in_full.iter().map(|(_, bytes)| bytes).sum::<u64>();
+    if whole > how.room.full.max(UNPACKED * sources.iter().map(|source| source.file.size).sum::<u64>()) {
+        return Err(TooLong { in_full, most: how.room.full, one: false }.into());
     }
-    Err(TooLong { in_full, most }.into())
+    // What says where they are comes to little beside them, but of few.
+    let wanted = (whole / 3).max((whole + whole / 32 + (1 << 20)).min(PART)).min(how.room.most);
+    let _room = how.room.take(wanted).await?;
+    // Others fill the disk too: some of what is free is left to them.
+    let free = how.room.free();
+    let put_by = wanted.min(free / 4 * 3);
+    if put_by < wanted.min(PART / 4) {
+        return Err(Crowded { wanted: wanted.min(PART / 4), free }.into());
+    }
+    let read_bytes = Sizes::default().read_bytes.min(put_by as usize / 8);
+    match fold_as(store, &sources, &footers, shape, column_stats, how, Sizes { put_by, read_bytes, ..Sizes::default() }).await {
+        Err(err) if err.is::<Past>() => Err(TooLong { in_full, most: put_by, one: true }.into()),
+        done => done,
+    }
 }
 
 /// The footers of a fold's sources.
@@ -529,85 +633,94 @@ async fn footers_of(store: &Store, sources: &[MergeSource]) -> Result<Vec<Arc<Pa
 async fn fold_as(store: &Store, sources: &[MergeSource], footers: &[Arc<ParquetMetaData>], shape: Shape, column_stats: bool, how: &Fold, sizes: Sizes) -> Result<Vec<Merged>> {
     let rows: u64 = sources.iter().map(|source| source.file.rows).sum();
     let (count, from_memory) = (sources.len(), sources.iter().filter(|source| source.kept.is_some()).count());
-    // The sources' rows, read a row group at a time and put by.
-    let fetching = Instant::now();
-    let (to, from) = mpsc::channel::<Read>(2);
-    let putting = tokio::task::spawn_blocking(move || put_by(from, shape, scratch(), sizes));
-    let mut compression: Option<Compression> = None;
-    'sources: for (source, footer) in sources.iter().zip(footers) {
-        let path: Arc<str> = Arc::from(source.file.path.as_str());
-        ensure!(footer.file_metadata().num_rows() as u64 == source.file.rows, "{path} has {} rows as it is held here and the table says {}", footer.file_metadata().num_rows(), source.file.rows);
-        if compression.is_none() {
-            compression = footer.row_groups().first().and_then(|group| group.columns().first()).map(|column| column.compression());
-        }
-        let reader = ArrowReaderMetadata::try_new(footer.clone(), ArrowReaderOptions::new()).with_context(|| format!("read the columns of {path}"))?;
-        let key = key_of(store, &path)?;
-        for group in 0..footer.num_row_groups() {
-            let span = span_of(footer, group);
-            let bytes = match &source.kept {
-                Some((data, _)) => data.slice(span.start as usize..span.end as usize),
-                None => store.store.get_range(&key, span.clone()).await.with_context(|| format!("fetch row group {group} of {path}"))?,
-            };
-            if to.send(Read { reader: reader.clone(), group, window: Window::at(span.start, bytes), path: path.clone() }).await.is_err() {
-                // Whoever puts the rows by has stopped, and says why.
-                break 'sources;
-            }
-        }
-    }
-    drop(to);
-    let spills = putting.await.context("the fold stopped")??;
-    let fetch_ns = fetching.elapsed().as_nanos() as u64;
-    let put_by: u64 = spills.iter().map(|(_, spill)| spill.rows as u64).sum();
-    ensure!(put_by == rows, "the fold read {put_by} rows of its sources and the table says {rows}");
-
-    // The files, built one at a time and stored as they come.
     let mut properties = writer_properties_builder(&how.parquet, shape)?;
-    if let Some(compression) = compression {
-        properties = properties.set_compression(compression);
+    if let Some(column) = footers.iter().find_map(|footer| footer.row_groups().first()?.columns().first()) {
+        properties = properties.set_compression(column.compression());
     }
-    let properties = properties.build();
-    let (to, mut from) = mpsc::channel::<Built>(1);
-    let building = tokio::task::spawn_blocking({
-        let how = how.clone();
-        move || build(spills, shape, &how, &properties, sizes, &to)
+    // The sources' rows, read a row group at a time and put by, and the
+    // files, built one at a time.
+    let (to, from) = mpsc::channel::<Read>(2);
+    let (built, mut files_built) = mpsc::channel::<Built>(1);
+    let working = tokio::task::spawn_blocking({
+        let (how, properties) = (how.clone(), properties.build());
+        move || {
+            let (started, mut buffers, mut rows, mut build_ns) = (Instant::now(), index::Scratch::default(), 0u64, 0u64);
+            put_by(from, shape, scratch(), sizes, &mut |day, spill| {
+                let building = Instant::now();
+                rows += spill.rows as u64;
+                build(day, spill, shape, &how, &properties, sizes, &mut buffers, &built)?;
+                build_ns += building.elapsed().as_nanos() as u64;
+                Ok(())
+            })?;
+            anyhow::Ok((rows, started.elapsed().as_nanos() as u64 - build_ns))
+        }
     });
-    let mut files: Vec<Merged> = Vec::new();
-    while let Some(built) = from.recv().await {
-        let storing = Instant::now();
-        let name = format!("{}f-{}", if built.thin { THIN_PREFIX } else { "late-" }, uuid::Uuid::now_v7().simple());
-        let (data_path, index_path) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
-        let size = built.data.len() as u64;
-        let stats = column_stats.then(|| ColumnStats::from_footer(&built.metadata));
-        let (data_key, index_key) = (store.key(&data_path), store.key(&index_path));
-        let (index, index_bytes) = match built.sidecar {
-            Some(sidecar) => {
-                let (index_bytes, tail) = (sidecar.len() as u64, index::index_tail(&sidecar));
-                // The index first, as a worker's files are stored.
-                put_multipart(store, &index_key, sidecar, 16 << 20, 8).await.with_context(|| format!("store {index_path}"))?;
-                (Some(IndexFile { path: store.url_for(&index_path), size: index_bytes, tail }), index_bytes)
+    let fetching = async {
+        for (source, footer) in sources.iter().zip(footers) {
+            let path: Arc<str> = Arc::from(source.file.path.as_str());
+            ensure!(footer.file_metadata().num_rows() as u64 == source.file.rows, "{path} has {} rows as it is held here and the table says {}", footer.file_metadata().num_rows(), source.file.rows);
+            let reader = ArrowReaderMetadata::try_new(footer.clone(), ArrowReaderOptions::new()).with_context(|| format!("read the columns of {path}"))?;
+            let key = key_of(store, &path)?;
+            for group in 0..footer.num_row_groups() {
+                let span = span_of(footer, group);
+                let bytes = match &source.kept {
+                    Some((data, _)) => data.slice(span.start as usize..span.end as usize),
+                    None => store.store.get_range(&key, span.clone()).await.with_context(|| format!("fetch row group {group} of {path}"))?,
+                };
+                if to.send(Read { reader: reader.clone(), group, window: Window::at(span.start, bytes), path: path.clone() }).await.is_err() {
+                    // Whoever puts the rows by has stopped, and says why.
+                    return Ok(());
+                }
             }
-            None => (None, 0),
-        };
-        put_multipart(store, &data_key, built.data, 16 << 20, 8).await.with_context(|| format!("store {data_path}"))?;
-        let file = DataFile { path: store.url_for(&data_path), size, rows: built.rows, min_ts_ns: built.min_ts_ns, max_ts_ns: built.max_ts_ns, sorted: false, day: None, stats, index, index_blob: None };
-        // The first file answers for what was read.
-        let first = files.is_empty();
-        files.push(Merged {
-            file,
-            sources: if first { count } else { 0 },
-            from_memory: if first { from_memory } else { 0 },
-            index_bytes,
-            terms: 0,
-            fetch_ns: if first { fetch_ns } else { 0 },
-            splice_ns: built.build_ns.saturating_sub(built.index_ns),
-            again_rows: built.rows,
-            index_ns: built.index_ns,
-            index_wait_ns: 0,
-            index_pour_ns: 0,
-            store_ns: storing.elapsed().as_nanos() as u64,
-        });
+        }
+        drop(to);
+        Ok(())
+    };
+    let storing = async {
+        let mut files: Vec<Merged> = Vec::new();
+        while let Some(built) = files_built.recv().await {
+            let storing = Instant::now();
+            let name = format!("{}f-{}", if built.thin { THIN_PREFIX } else { "late-" }, uuid::Uuid::now_v7().simple());
+            let (data_path, index_path) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
+            let size = built.data.len() as u64;
+            let stats = column_stats.then(|| ColumnStats::from_footer(&built.metadata));
+            let (data_key, index_key) = (store.key(&data_path), store.key(&index_path));
+            let (index, index_bytes) = match built.sidecar {
+                Some(sidecar) => {
+                    let (index_bytes, tail) = (sidecar.len() as u64, index::index_tail(&sidecar));
+                    // The index first, as a worker's files are stored.
+                    put_multipart(store, &index_key, sidecar, 16 << 20, 8).await.with_context(|| format!("store {index_path}"))?;
+                    (Some(IndexFile { path: store.url_for(&index_path), size: index_bytes, tail }), index_bytes)
+                }
+                None => (None, 0),
+            };
+            put_multipart(store, &data_key, built.data, 16 << 20, 8).await.with_context(|| format!("store {data_path}"))?;
+            let file = DataFile { path: store.url_for(&data_path), size, rows: built.rows, min_ts_ns: built.min_ts_ns, max_ts_ns: built.max_ts_ns, sorted: false, day: None, stats, index, index_blob: None };
+            // The first file answers for what was read.
+            let first = files.is_empty();
+            files.push(Merged {
+                file,
+                sources: if first { count } else { 0 },
+                from_memory: if first { from_memory } else { 0 },
+                index_bytes,
+                terms: 0,
+                fetch_ns: 0,
+                splice_ns: built.build_ns.saturating_sub(built.index_ns),
+                again_rows: built.rows,
+                index_ns: built.index_ns,
+                index_wait_ns: 0,
+                index_pour_ns: 0,
+                store_ns: storing.elapsed().as_nanos() as u64,
+            });
+        }
+        anyhow::Ok(files)
+    };
+    let ((), mut files) = tokio::try_join!(fetching, storing)?;
+    let (put_by, fetch_ns) = working.await.context("the fold stopped")??;
+    ensure!(put_by == rows, "the fold read {put_by} rows of its sources and the table says {rows}");
+    if let Some(first) = files.first_mut() {
+        first.fetch_ns = fetch_ns;
     }
-    building.await.context("the fold stopped")??;
     let written: u64 = files.iter().map(|file| file.file.rows).sum();
     ensure!(written == rows, "the fold wrote {written} rows and its sources hold {rows}");
     Ok(files)
@@ -615,8 +728,6 @@ async fn fold_as(store: &Store, sources: &[MergeSource], footers: &[Arc<ParquetM
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering::Relaxed;
-
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
     use super::*;
@@ -780,7 +891,12 @@ mod tests {
         let (to, from) = mpsc::channel::<Read>(1);
         assert!(to.try_send(Read { reader, group: 0, window: Window::whole(data), path: Arc::from("a source") }).is_ok());
         drop(to);
-        let days = put_by(from, Shape::Otel, None, Sizes::default()).unwrap();
+        let mut days = Vec::new();
+        put_by(from, Shape::Otel, None, Sizes::default(), &mut |day, spill| {
+            days.push((day, spill));
+            Ok(())
+        })
+        .unwrap();
         let rows: Vec<usize> = days.into_iter().flat_map(|(_, spill)| spill.read().unwrap()).map(|batch| batch.unwrap().num_rows()).collect();
         assert_eq!((rows.iter().sum::<usize>(), rows.iter().max()), (1_000, Some(&335)));
     }
@@ -828,40 +944,64 @@ mod tests {
         files
     }
 
-    /// A fold puts by no more than there is room for. What its footers say is
-    /// far more is not begun, what proves to be more is ended there, and
-    /// what is more than a third of what it is in full is begun again with
-    /// all the room.
+    /// A fold puts by no more than there is room for, on a disk or in memory:
+    /// where that is taken it writes what it has of a day, and goes on. Every
+    /// row is in its files once, in its day's. What is more in full than a
+    /// fold writes again it does not begin, nor one row that is more than all
+    /// the room.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fold_puts_by_no_more_than_there_is_room_for() {
         let (dir, store) = a_store();
         // 200 rows of 100,000 bytes each, which a megabyte or two hold.
         let file = long_late(&store, &how(), 0, &[DAY0, DAY0 + 1], 100, 100_000).await;
         let source = MergeSource { file: LiveFile { path: file.path, rows: file.rows, size: file.size, min_ts_ns: file.min_ts_ns, max_ts_ns: file.max_ts_ns, sorted: false, day: None, index: file.index }, kept: None };
-        assert!(source.file.size < 1 << 20);
+        assert!(source.file.size < 200_000);
+        let first = source.file.path.clone();
         let in_full = in_full(&footers_of(&store, std::slice::from_ref(&source)).await.unwrap()[0]);
         assert!((20_000_000..21_000_000).contains(&in_full), "{in_full}");
-        for (mib, made) in [(1, false), (2, false), (3, false), (19, false), (20, true), (64, true)] {
-            let how = Fold { room: Arc::new(Room::of(mib << 20)), ..how() };
+        let fold = async |room: Room| {
+            let how = Fold { room: Arc::new(room), ..how() };
             let folded = fold_files(&store, vec![MergeSource { file: source.file.clone(), kept: None }], Shape::Otel, true, &how).await;
-            assert_eq!(how.room.left.available_permits() as u64, mib);
-            match folded {
-                Ok(files) => assert_eq!((made, files.iter().map(|file| file.file.rows).collect::<Vec<_>>()), (true, vec![100, 100]), "{mib} MiB"),
-                Err(err) => {
-                    let long = err.downcast_ref::<TooLong>().unwrap_or_else(|| panic!("{mib} MiB: {err:#}"));
-                    assert_eq!((made, long.most, long.in_full.as_slice()), (false, mib << 20, [(source.file.path.clone(), in_full)].as_slice()), "{mib} MiB");
-                }
+            assert_eq!(how.room.left.available_permits() as u64, how.room.most >> 20);
+            folded.map(|files| files.iter().map(|file| (lane(&file.file.path, file.file.min_ts_ns, file.file.max_ts_ns), file.file.rows)).collect::<Vec<_>>())
+        };
+        for (mib, least) in [(1, 10), (4, 5), (30, 2), (64, 2)] {
+            let files = fold(Room::of(mib << 20)).await.unwrap();
+            assert!(files.len() >= least && (files.len() == 2) == (mib >= 30), "{mib} MiB: {files:?}");
+            for day in [DAY0, DAY0 + 1] {
+                assert_eq!(files.iter().filter(|(lane, _)| *lane == Lane::Day(day)).map(|(_, rows)| rows).sum::<u64>(), 100);
             }
         }
+        for (full, one, room) in [(in_full, false, 64), (in_full - 1, true, 64)] {
+            let folded = fold(Room { full, ..Room::of(room << 20) }).await;
+            let long = folded.as_ref().err().map(|err| err.downcast_ref::<TooLong>().unwrap());
+            assert_eq!(long.map(|long| (long.most, long.one, long.in_full.as_slice())), one.then_some((full, false, [(source.file.path.clone(), in_full)].as_slice())));
+        }
+        let long = long_late(&store, &how(), 1, &[DAY0], 1, 3_000_000).await;
+        let source = MergeSource { file: LiveFile { path: long.path, rows: long.rows, size: long.size, min_ts_ns: long.min_ts_ns, max_ts_ns: long.max_ts_ns, sorted: false, day: None, index: long.index }, kept: None };
+        for (mib, one) in [(1, true), (5, false)] {
+            let how = Fold { room: Arc::new(Room::of(mib << 20)), ..how() };
+            let folded = fold_files(&store, vec![source.clone()], Shape::Otel, true, &how).await;
+            assert_eq!(folded.err().map(|err| err.downcast_ref::<TooLong>().unwrap().one), one.then_some(true));
+        }
         // Where there is no disk it is held in memory, and to the same.
-        for (put_by, made) in [(10 << 20, false), (30 << 20, true)] {
+        for put_by in [4 << 20, 30 << 20] {
             let (to, from) = mpsc::channel(1);
-            let bytes = stored(&store, &source.file.path).await;
+            let bytes = stored(&store, &first).await;
             let reader = ArrowReaderMetadata::load(&bytes, ArrowReaderOptions::new()).unwrap();
             to.send(Read { reader, group: 0, window: Window::at(0, bytes), path: "a source".into() }).await.unwrap();
             drop(to);
-            let put = tokio::task::spawn_blocking(move || super::put_by(from, Shape::Otel, None, Sizes { put_by, ..Sizes::default() })).await.unwrap();
-            assert_eq!((put.is_ok(), put.err().is_none_or(|err| err.is::<Past>())), (made, true));
+            let built = tokio::task::spawn_blocking(move || {
+                let mut built = Vec::new();
+                super::put_by(from, Shape::Otel, None, Sizes { put_by, read_bytes: 1 << 20, ..Sizes::default() }, &mut |day, spill| {
+                    assert!(spill.taken().bytes <= put_by);
+                    built.push((day.unwrap(), spill.rows));
+                    Ok(())
+                })
+                .map(|()| built)
+            });
+            let built = built.await.unwrap().unwrap();
+            assert_eq!((built.len() == 2, built.iter().map(|(_, rows)| rows).sum::<usize>()), (put_by == 30 << 20, 200));
         }
         // Said of nothing, it is a part of the memory where it is held there.
         // And no more than half of the disk.
@@ -875,7 +1015,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn late_rows_too_long_to_put_by_stay_where_they_are_and_others_are_folded() {
         let (dir, store) = a_store();
-        let how = Fold { room: Arc::new(Room::of(4 << 20)), ..how() };
+        let how = Fold { room: Arc::new(Room { full: 20 << 20, ..Room::of(4 << 20) }), ..how() };
         let mut table = Table::open_or_create(store.clone(), TableOptions { index: Some(how.index), ..TableOptions::default() }).await.unwrap();
         for n in 0..3 {
             let file = match n {
