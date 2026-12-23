@@ -55,8 +55,11 @@ def make(name):
 class Capped:
     """A program in a control group of its own: a limit of memory, no swap, so that a kill is a kill."""
 
+    made = 0  # a group's name is used once: the last of the same name may still be on its way out
+
     def __init__(self, name, command, limit, log, env=None):
-        self.unit = f"siglake-fuzz-{os.getpid()}-{name}.scope"
+        Capped.made += 1
+        self.unit = f"siglake-fuzz-{os.getpid()}-{Capped.made}-{name}.scope"
         self.group = f"/sys/fs/cgroup/system.slice/{self.unit}"
         self.log = log
         keep = [f"--setenv={k}={v}" for k, v in (env or {}).items()]
@@ -130,7 +133,7 @@ class Capped:
             subprocess.run(["sudo", "-n", "systemctl", "kill", "-s", "KILL", self.unit], stderr=subprocess.DEVNULL)
             self.process.wait()
 
-    def said(self, words=("panicked", "overflow", "Error", "error", "failed"), most=200):
+    def said(self, words=("panicked", "overflow", "Error", "error", "Failed", "failed"), most=200):
         """The first line of its log that sounds like trouble."""
         try:
             with open(self.log, errors="replace") as f:
@@ -179,7 +182,7 @@ class Reader:
         self.link = None
         self.program = Capped(f"{name}-{self.starts}", [f"{programs}/siglake-query", "serve", "--listen", f"127.0.0.1:{port}", *[w for t, url in tables.items() for w in ("--table", f"{t}={url}")], *flags], limit, log or f"{ROOT}/{name}.log")
         if not up(self.program, port, "/metrics"):
-            raise SystemExit(f"the reader did not start: {self.program.said()}")
+            raise RuntimeError(f"the reader did not start: {self.program.said()}")
 
     def again(self):
         self.program.stop()
