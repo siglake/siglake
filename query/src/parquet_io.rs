@@ -394,6 +394,63 @@ const BATCHES_HELD: u64 = 2;
 /// values repeat is small in its file and is a value a row once read.
 const ROW_LEAST: u64 = 8;
 
+/// The text of the rows of one batch, about, at the most, in the columns
+/// read: 4 KiB a row of [`BATCH_ROWS`], and as many rows as hold this much
+/// where they hold more.
+const BATCH_TEXT: u64 = 32 << 20;
+
+/// The text of one column of a row group as it is once read, each row's own
+/// copy of what the file may keep once for all of them.
+struct Texts {
+    rows: u64,
+    bytes: u64,
+    /// The rows of its pages whose rows hold more than 4 KiB each, on the
+    /// average of the page, and what those hold.
+    long: (u64, u64),
+}
+
+impl Texts {
+    /// Of column `leaf` of row group `row_group`, by its pages: the files of
+    /// every release say it of each. None for a column that is not of text,
+    /// and where the file does not say.
+    fn of(footer: &ParquetMetaData, row_group: usize, leaf: usize) -> Option<Texts> {
+        let group = footer.row_group(row_group);
+        let (column, rows) = (group.column(leaf), group.num_rows().max(0) as u64);
+        if column.column_type() != parquet::basic::Type::BYTE_ARRAY {
+            return None;
+        }
+        let mut texts = Texts { rows, bytes: 0, long: (0, 0) };
+        let mut holds = |rows: u64, bytes: u64| {
+            texts.bytes += bytes;
+            if bytes > rows * (BATCH_TEXT / BATCH_ROWS) {
+                texts.long = (texts.long.0 + rows, texts.long.1 + bytes);
+            }
+        };
+        let index = footer.page_index_for_row_group(row_group);
+        match index.offset_index(leaf).and_then(|pages| Some((pages.page_locations(), pages.unencoded_byte_array_data_bytes()?))) {
+            Some((pages, bytes)) => {
+                let ends = pages.iter().skip(1).map(|page| page.first_row_index.max(0) as u64).chain([rows]);
+                pages.iter().zip(ends).zip(bytes).for_each(|((page, end), bytes)| holds(end.saturating_sub(page.first_row_index.max(0) as u64), (*bytes).max(0) as u64));
+            }
+            None => holds(rows, column.unencoded_byte_array_data_bytes()?.max(0) as u64),
+        }
+        Some(texts)
+    }
+
+    /// The most any `n` of its rows hold, about: its long ones first.
+    fn most(&self, n: u64) -> u64 {
+        let share = |bytes: u64, of: u64, n: u64| (bytes as u128 * n.min(of) as u128 / of.max(1) as u128) as u64;
+        let (rows, bytes) = self.long;
+        share(bytes, rows, n) + share(self.bytes - bytes, self.rows - rows, n.saturating_sub(rows))
+    }
+}
+
+/// The leaves of `group` that belong to the columns named in `columns`, or
+/// all of them when there is no list.
+fn leaves_of<'a>(group: &'a parquet::file::metadata::RowGroupMetaData, columns: Option<&'a HashSet<String>>) -> impl Iterator<Item = usize> + 'a {
+    (0..group.num_columns()).filter(move |leaf| columns.is_none_or(|columns| group.column(*leaf).column_path().parts().first().is_some_and(|root| columns.contains(root))))
+}
+
 /// The room a reader's scans have, all its tables' together, for the row
 /// groups they are reading.
 ///
@@ -1352,33 +1409,69 @@ impl ScanRoom {
 
 /// The bytes reading row group `row_group` of a file with `footer` is taken
 /// to hold at once: of each column named in `columns` (every column when
-/// there is no list), what is fetched of it, a page of it opened, and
-/// [`BATCHES_HELD`] batches of its rows as they are in memory, or all the
-/// rows read if they are fewer. All the row group's rows are read, or
-/// `chosen` of them: then no more pages are fetched than rows are chosen,
-/// where the footer says where the pages are. It is told from the footer
-/// alone, and is no more than an estimate.
+/// there is no list), what is fetched of it, a page of it opened, its
+/// dictionary, and [`BATCHES_HELD`] batches of its rows as they are in
+/// memory, or all the rows read if they are fewer. All the row group's rows
+/// are read, or `chosen` of them: then no more pages are fetched than rows
+/// are chosen, where the footer says where the pages are. It is told from
+/// the footer alone, and is no more than an estimate.
+///
+/// A dictionary is in memory whole before the first row is read, however
+/// few rows are, and twice while it is taken in ([`dictionary_of`]): the
+/// page as it was opened, and what the rows are made from. It was not
+/// counted before, and is small in most files. In one of a fleet whose
+/// 50,000 pods each say a command line of their own it was 220 MB a row
+/// group, of a file of 20: sixteen questions about the latest rows, counted
+/// to hold 1.4 GiB, held 6 GiB of dictionaries.
+///
+/// And the rows are as long as the texts in them, not as what the file
+/// keeps of texts that repeat.
 pub fn held_reading(footer: &ParquetMetaData, row_group: usize, chosen: Option<u64>, columns: Option<&HashSet<String>>) -> u64 {
     let Some(group) = footer.row_groups().get(row_group) else { return 0 };
     let rows = group.num_rows().max(1) as u64;
     let read = chosen.map_or(rows, |chosen| chosen.min(rows));
     let pages = footer.page_index_for_row_group(row_group);
-    let mut held = 0u64;
-    for (leaf, column) in group.columns().iter().enumerate() {
-        if columns.is_some_and(|columns| !column.column_path().parts().first().is_some_and(|root| columns.contains(root))) {
-            continue;
-        }
+    let (mut held, mut taken_in) = (0u64, 0u64);
+    let at_once = read.min(BATCHES_HELD * BATCH_ROWS);
+    for leaf in leaves_of(group, columns) {
+        let column = group.column(leaf);
         let (stored, plain) = (column.compressed_size().max(0) as u64, column.uncompressed_size().max(0) as u64);
+        let (kept, dictionary) = dictionary_of(column);
         let n_pages = pages.page_locations(leaf).map_or(0, |pages| pages.len() as u64);
         let fetched = match chosen {
-            Some(_) if n_pages > read => stored * read / n_pages,
+            Some(_) if n_pages > read => kept + (stored - kept) * read / n_pages,
             _ => stored,
         };
-        let page = if n_pages > 0 { plain / n_pages } else { plain.min(1 << 20) };
-        let a_row = (plain / rows).max(ROW_LEAST);
-        held += fetched + page + a_row * read.min(BATCHES_HELD * BATCH_ROWS);
+        let of_rows = plain.saturating_sub(dictionary);
+        let page = if n_pages > 0 { of_rows / n_pages } else { of_rows.min(1 << 20) };
+        // Each value of a text has its place among the others beside it.
+        let texts = Texts::of(footer, row_group, leaf).map_or(0, |texts| texts.most(at_once) + 4 * column.num_values().max(0) as u64 * at_once / rows);
+        held += fetched + page + dictionary + texts.max((of_rows / rows).max(ROW_LEAST) * at_once);
+        // The columns are read one after another: one dictionary at a time
+        // is there twice.
+        taken_in = taken_in.max(dictionary);
     }
-    held
+    held + taken_in
+}
+
+/// The bytes the dictionary of `column` is stored in, and what it holds once
+/// it is read, about; none of either where it has none. The footer says
+/// where the dictionary ends and the pages of rows begin, and how large all
+/// of it is opened, and not how large the dictionary is. Where every page of
+/// rows is by the dictionary, what is not theirs is the dictionary's, and
+/// they are no smaller opened than stored. Where the dictionary was given up
+/// for a part of the rows, whose values are then written out as the
+/// dictionary's are, it is as much of the whole as it is of what is stored.
+fn dictionary_of(column: &parquet::file::metadata::ColumnChunkMetaData) -> (u64, u64) {
+    let stored = column.compressed_size().max(0) as u64;
+    let begins = column.dictionary_page_offset().filter(|begins| (0..column.data_page_offset()).contains(begins));
+    let Some(kept) = begins.map(|begins| (column.data_page_offset() - begins) as u64).filter(|kept| *kept <= stored) else { return (0, 0) };
+    let plain = column.uncompressed_size().max(0) as u64;
+    let by_it = column.page_encoding_stats_mask().is_some_and(|encodings| encodings.encodings().all(|encoding| matches!(encoding, parquet::basic::Encoding::RLE_DICTIONARY | parquet::basic::Encoding::PLAIN_DICTIONARY)));
+    match by_it {
+        true => (kept, plain.saturating_sub(stored - kept).max(kept)),
+        false => (kept, (plain as u128 * kept as u128 / stored.max(1) as u128) as u64),
+    }
 }
 
 /// The bytes a scan fetches of row group `row_group` of a file with
@@ -2804,17 +2897,21 @@ mod tests {
         assert!(whole >= stored + 6 * 250 * ROW_LEAST, "{whole} for {stored} stored");
         // The columns named, a map by its name: together what all are.
         let (text, rest) = (held_reading(&footer, 1, None, Some(&named(&["body"]))), held_reading(&footer, 1, None, Some(&named(&["at", "name", "id", "attrs"]))));
-        assert!(text > 0 && rest > 0 && text + rest == whole, "{text} + {rest} of {whole}");
+        // But for the one dictionary that is there twice, the largest, which each has of its own.
+        let largest = |leaves: &[usize]| leaves.iter().map(|leaf| dictionary_of(group.column(*leaf)).1).max().unwrap();
+        assert!(text > 0 && rest > 0 && text + rest == whole + largest(&[2]).min(largest(&[0, 1, 3, 4, 5])), "{text} + {rest} of {whole}");
         assert_eq!(held_reading(&footer, 1, None, Some(&named(&[]))), 0);
         assert_eq!(held_reading(&footer, 1, None, Some(&named(&["not_there"]))), 0);
         // Two rows chosen of 250, in five pages: two pages fetched at the
         // most, and two rows in memory.
         let (few, body) = (held_reading(&footer, 1, Some(2), Some(&named(&["body"]))), group.column(2));
-        let (stored, plain) = (body.compressed_size() as u64, body.uncompressed_size() as u64);
-        assert_eq!(few, stored * 2 / 5 + plain / 5 + (plain / 250).max(ROW_LEAST) * 2);
+        let (stored, (kept, dictionary)) = (body.compressed_size() as u64, dictionary_of(body));
+        let (page, a_row) = ((body.uncompressed_size() as u64 - dictionary) / 5, "line 250 of the text".len() as u64 + 4);
+        assert!(dictionary >= 250 * a_row && kept > 0);
+        assert_eq!(few, kept + (stored - kept) * 2 / 5 + page + 2 * dictionary + a_row * 2);
         assert!(few < text);
         // More rows chosen than there are pages: every page.
-        assert_eq!(held_reading(&footer, 1, Some(100), Some(&named(&["body"]))), stored + plain / 5 + (plain / 250).max(ROW_LEAST) * 100);
+        assert_eq!(held_reading(&footer, 1, Some(100), Some(&named(&["body"]))), stored + page + 2 * dictionary + a_row * 100);
         // A row group the file has not: nothing.
         assert_eq!(held_reading(&footer, 4, None, None), 0);
         // What a scan fetches: of every row, every column's bytes, or the named columns'.
@@ -2837,6 +2934,51 @@ mod tests {
         assert_eq!(fetched_reading(&footer, 1, &chosen(vec![skip(250)]), Some(&text)), 0);
         assert_eq!(fetched_reading(&footer, 1, &RowGroupAccess::Skip, None), 0);
         assert_eq!((fetched_reading(&footer, 1, &every, Some(&named(&["not_there"]))), fetched_reading(&footer, 4, &every, None)), (0, 0));
+    }
+
+    /// The dictionary of a column is counted to what reading its row group
+    /// holds, twice, however few of its rows are read and however small it
+    /// is stored; and rows made from it as long as they are.
+    #[tokio::test]
+    async fn a_dictionary_is_counted_to_what_reading_a_row_group_holds() {
+        use parquet::basic::{Compression, ZstdLevel};
+        const ROWS: usize = 2_000;
+        const TEXTS: usize = 500;
+        const LONG: usize = 8_000;
+        let texts: Vec<String> = (0..TEXTS).map(|text| crate::short::tests::noise(text, LONG)).collect();
+        let column: ArrayRef = Arc::new(StringArray::from_iter_values((0..ROWS).map(|row| &texts[row % TEXTS])));
+        let batch = RecordBatch::try_from_iter([("cmd", column)]).unwrap();
+        let named: HashSet<String> = HashSet::from(["cmd".to_string()]);
+        let dictionary = (TEXTS * (LONG + 4)) as u64;
+        let near = |bytes: u64, wanted: u64| (wanted - wanted / 100..=wanted + wanted / 20).contains(&bytes);
+        for (most, compression) in [(64 << 20, Compression::UNCOMPRESSED), (64 << 20, Compression::ZSTD(ZstdLevel::try_new(1).unwrap())), (1 << 20, Compression::UNCOMPRESSED), (1 << 20, Compression::ZSTD(ZstdLevel::try_new(1).unwrap())), (0, Compression::UNCOMPRESSED)] {
+            let how = WriterProperties::builder().set_dictionary_enabled(most > 0).set_dictionary_page_size_limit(most.max(1)).set_write_batch_size(50).set_data_page_row_count_limit(100).set_compression(compression).set_statistics_enabled(EnabledStatistics::Page).build();
+            let mut out = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut out, batch.schema(), Some(how)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let store = InMemory::new();
+            let path = Path::from("data/d.parquet");
+            let size = out.len() as u64;
+            store.put(&path, PutPayload::from(Bytes::from(out))).await.unwrap();
+            let footer = Footers::new(1 << 10).get(&store, &path, size).await.unwrap();
+            let (stored, kept) = (footer.row_group(0).column(0).compressed_size() as u64, dictionary_of(footer.row_group(0).column(0)));
+            let all = held_reading(&footer, 0, None, Some(&named));
+            let ten = held_reading(&footer, 0, Some(10), Some(&named));
+            let rows = |rows: usize| (rows * (LONG + 4)) as u64;
+            if most > 1 << 20 {
+                // Every row by the dictionary: what is fetched is hardly more than it.
+                assert!(near(kept.1, dictionary) && near(all, stored + 2 * dictionary + rows(ROWS)), "{kept:?}, {all}");
+                assert!(near(ten, kept.0 + 2 * dictionary + rows(10)), "{ten} with {kept:?}");
+            } else if most == 0 {
+                assert_eq!(kept, (0, 0));
+                assert!(near(all, stored + rows(ROWS)), "{all} for {stored} stored");
+            } else {
+                // A dictionary given up at a mebibyte, and the rest written out.
+                assert!((900 << 10..1200 << 10).contains(&kept.1), "{kept:?}");
+                assert!(all >= stored + 2 * kept.1 + rows(ROWS) && all < stored + 4 * (1 << 20) + rows(ROWS), "{all} with {kept:?}");
+            }
+        }
     }
 
     #[tokio::test]
