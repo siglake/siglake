@@ -348,8 +348,9 @@ pub struct EngineArgs {
     pub merge_left_secs: f64,
     /// Merged files being built at once: each takes a processor while its
     /// index is merged. The default is 3, or 2 where the process may use
-    /// less than 8 GiB of memory and 1 under 6, where the merges of old files
-    /// and the folds of late rows take turns with it as well.
+    /// less than 8 GiB of memory and 1 under 5.3 (5,462 MiB), where the
+    /// merges of old files and the folds of late rows take turns with it as
+    /// well.
     #[arg(long, default_value_t = merge_jobs_for(crate::metrics::memory_bytes()))]
     pub merge_jobs: usize,
     /// Threads for the merges' object-store I/O.
@@ -945,6 +946,7 @@ mod tests {
     #[test]
     fn a_small_server_makes_fewer_merges_at_once() {
         assert_eq!([1, 3, 4, 5, 6, 7, 8, 48].map(|gib| merge_jobs_for(gib << 30)), [1, 1, 1, 1, 2, 2, 3, 3]);
+        assert_eq!([5_461, 5_462, 8_191, 8_192].map(|mib| merge_jobs_for(mib << 20)), [1, 2, 2, 3]);
         assert_eq!(merge_jobs_for(0), 3);
         #[derive(clap::Parser)]
         struct Program {
