@@ -81,7 +81,10 @@ class Asker:
         if missed:
             out["readyz missed"] = missed
         if busy and busy > 0.2:
-            out["busy after"] = round(busy, 2)
+            out["busy after"], since = round(busy, 2), time.time()
+            while (busy or 0) > 0.2 and time.time() - since < 60 and self.reader.program.alive():
+                busy = self.reader.busy(0, 0.5)
+            out["idle after"] = round(time.time() - since + 1, 1)  # seconds from the answer, or from its giving up
         if a.status in ("ENDED", "CUT", "TIMEOUT") or out.get("busy after"):
             self.reader.again()
         return out
