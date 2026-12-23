@@ -143,6 +143,19 @@ struct Common {
     /// than 0 questions are given up that would have fitted.
     #[arg(long, default_value_t = 0)]
     memory_ahead_ms: u64,
+    /// MiB of text that a batch of long rows is to hold, where a question
+    /// reads many: rows of 100 KB are then read and put together some 300 at
+    /// a time, and not by the 8,192 that others are, of which no count is
+    /// kept. Less holds less and is slower.
+    #[arg(long, default_value_t = 32)]
+    batch_text_mib: u64,
+    /// The most groups that a question with a grouping, an order and a limit
+    /// (the latest 100 different messages) keeps alone: what they take is
+    /// reserved before the first row, on every thread, whether there are as
+    /// many or not. One with a higher limit keeps every group there is, and
+    /// is counted what they take. 0: every such question does.
+    #[arg(long, default_value_t = 10_000)]
+    best_groups: usize,
     /// MiB a row group's reader may keep of the columns a filter looked
     /// at, so as not to read them again for the answer. It is kept for
     /// each row group being read and counted nowhere; measured, a question
@@ -590,6 +603,8 @@ fn engine(common: &Common) -> Result<(Engine, usize)> {
         ),
         memory_high_bytes: siglake_query::held::high_for(common.memory_high_mib, siglake::metrics::memory_bytes()),
         memory_full_bytes: siglake_query::held::full_for(common.memory_full_mib, siglake::metrics::memory_bytes()),
+        batch_text_bytes: common.batch_text_mib.max(1).saturating_mul(1 << 20),
+        best_groups: common.best_groups,
         memory_watch: !common.no_memory_watch,
         memory_ahead_ms: common.memory_ahead_ms,
         predicate_cache_bytes: Some(common.predicate_cache_mib << 20),

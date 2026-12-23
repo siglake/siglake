@@ -118,6 +118,12 @@ pub struct Options {
     /// every question it has under way. 0: no such mark. The program gives
     /// a share of its memory unless told ([`held::full_for`]).
     pub memory_full_bytes: u64,
+    /// The bytes of text a batch of long rows is to hold: as many rows are
+    /// put together as hold so many, where a question reads many long ones.
+    pub batch_text_bytes: u64,
+    /// The most groups that a question that wants the best few of them by
+    /// their order keeps alone; one that wants more keeps every group.
+    pub best_groups: usize,
     /// Give a question up once the reader is past that mark, the one that
     /// holds the most, whether it asks for more or not ([`given_up`]).
     pub memory_watch: bool,
@@ -253,7 +259,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, memory_watch: true, memory_ahead_ms: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default() }
+        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, batch_text_bytes: parquet_io::BATCH_TEXT, best_groups: 10_000, memory_watch: true, memory_ahead_ms: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default() }
     }
 }
 
@@ -1078,6 +1084,8 @@ pub struct Engine {
     /// What the questions under way hold together, the most they may and
     /// the most they have.
     held: Arc<held::Watched>,
+    /// See [`Options::best_groups`].
+    best_groups: usize,
     /// The questions let go of that hold something of it still.
     gone: Arc<held::Gone>,
     /// What gives questions up as the process comes near the most memory it
@@ -1179,7 +1187,7 @@ impl Maker {
                 footers.keeping_slices(slices.clone()).keeping_ranges_up_to(options.storage_cache_range_bytes)
             }),
             Arc::new(pack::Packs::new().keeping_slices(slices.clone())),
-            ScanOptions { room: self.room.clone(), predicate_cache: options.predicate_cache_bytes, term_packs: options.term_packs && options.own_terms, tallies: options.tallies, index_tails: options.index_tails, partitions: options.scan_partitions, lookups: options.lookups, file_list: options.file_list, severity: options.severity_index, row_group_times: options.row_group_times, page_times: options.page_times, read_times: options.read_times, read_times_from: options.read_times_from_bytes, first_list: options.first_list, footers_ahead: options.footers_ahead, minute_ranges: options.minute_ranges },
+            ScanOptions { room: self.room.clone(), predicate_cache: options.predicate_cache_bytes, term_packs: options.term_packs && options.own_terms, tallies: options.tallies, index_tails: options.index_tails, partitions: options.scan_partitions, batch_text: options.batch_text_bytes, best_groups: options.best_groups, lookups: options.lookups, file_list: options.file_list, severity: options.severity_index, row_group_times: options.row_group_times, page_times: options.page_times, read_times: options.read_times, read_times_from: options.read_times_from_bytes, first_list: options.first_list, footers_ahead: options.footers_ahead, minute_ranges: options.minute_ranges },
         ));
         Ok(table)
     }
@@ -1348,7 +1356,7 @@ impl Engine {
             })
         };
         let settling = settle::Settling::of(registry.clone(), options.keep_data, options.metadata_cache_bytes, giving::Giving::new());
-        Ok(Engine { lanes, scan_room, watch, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, settling, tables_read: Default::default(), io, held, gone: Arc::new(held::Gone::past(options.memory_full_bytes)), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] slow_to_begin: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default() })
+        Ok(Engine { lanes, scan_room, watch, best_groups: options.best_groups, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, settling, tables_read: Default::default(), io, held, gone: Arc::new(held::Gone::past(options.memory_full_bytes)), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] slow_to_begin: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default() })
     }
 
     /// See that each table's store can be reached, [`LogsTable::reach`],
@@ -2009,7 +2017,7 @@ impl Engine {
     fn rows_of(&self, plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>, context: Arc<datafusion::execution::TaskContext>, question: &lanes::Question) -> datafusion::error::Result<datafusion::execution::SendableRecordBatchStream> {
         // The reading of the plan just made, which is this one.
         let reading = question.share().reading();
-        let (plan, context) = provider::few_at_once(plan, context)?;
+        let (plan, context) = provider::few_at_once(plan, context, self.best_groups)?;
         let rows = match self.lanes.threads().filter(|_| question.is_long()) {
             Some(threads) => lanes::Lanes::stream_on(threads, plan, context),
             None => match datafusion::physical_plan::execute_stream(plan, context) {
