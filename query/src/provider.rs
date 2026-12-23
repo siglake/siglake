@@ -4780,6 +4780,22 @@ mod tests {
         assert_eq!(reply["rows"], serde_json::json!([{"rows": GROUPS, "with_one": GROUPS}]));
         let refused = answer(reader(1 << 20)).await.err();
         assert!(matches!(&refused, Some(Unanswered::Memory(why)) if format!("{why:#}").contains("what a scan is to read")), "{refused:?}");
+
+        // A question planned a second time, as a long one is, is counted for
+        // the plan it is answered by and not for both.
+        let lanes = crate::lanes::Settings { long_bytes: 1, partitions: 1, ..Default::default() };
+        let long = Engine::with_catalog(&[("logs".to_string(), location.clone())], &Options { questions_memory_bytes: held * 3 / 2, lanes, ..Options::default() }, None).unwrap();
+        assert_eq!(long.run("select body from logs").await.unwrap().rows, GROUPS);
+        // Nor does one that is begun again, for a table that moved on, wait
+        // for what its first plan is counted to hold.
+        long.tables().remove(0).1.look_with(tokio::spawn(async { Ok(true) }));
+        let mut rows = tokio::time::timeout(std::time::Duration::from_secs(20), long.rows_within("select body from logs", crate::Within::default())).await.expect("a wait for a plan that is not run").unwrap();
+        let mut read = 0;
+        while let Some(batch) = rows.next().await {
+            read += batch.unwrap().num_rows();
+        }
+        assert_eq!((read, &rows.stats(&long)["answered_again"]), (GROUPS, &serde_json::json!(1)));
+        drop(rows);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -539,7 +539,7 @@ fn plan_mixed(commits: Vec<Commit>, policy: &Policy, what: Waiting, newest_ns: i
     let (small, after_ms) = (policy.target_rows / 2, policy.old_after_ns / 1_000_000);
     let rows_of = |commit: &Commit| commit.1.iter().map(|f| f.rows).sum::<u64>();
     let waited = |manifest: &ManifestRef| crate::iceberg::manifest_time_ms(&manifest.path).is_some_and(|written| now_ms.saturating_sub(written) > after_ms);
-    let due = |commit: &Commit| what == Waiting::All || !commit.1.iter().all(|f| f.rows < small && !crate::batch::is_full(&f.path)) || waited(&commit.0);
+    let due = |commit: &Commit| what == Waiting::All || !commit.1.iter().all(|f| f.rows < small) || waited(&commit.0);
     let (mut fold, waiting): (Vec<Commit>, Vec<Commit>) = commits.into_iter().filter(|(_, files)| !files.is_empty()).partition(due);
     // What waits is all small: nothing of it is looked at for files of
     // days long past.
@@ -6476,31 +6476,56 @@ pub(crate) mod tests {
     /// and what is not full goes on being merged. Whether the sources are at
     /// hand or in the store, and the rows are there once each. A table that
     /// is asked to leave nothing waiting takes no full file again.
+    ///
+    /// So by each way in which files are put together: as commits wait, on a
+    /// table that is quiet, whose earlier merged files are taken again a few
+    /// at a time however few commits wait ([`to_settle`]), among them files
+    /// that a program without such a bound made, and of days long past.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_of_row_groups_that_stay_apart_is_merged_into_files_of_so_many() {
         const MOST: usize = 8;
         let set = "time-buckets,group-counts,seg3,positions,fields,minutes";
         let how = Streaming { together: Together { held: 4_000_000, most: MOST, ..Together::default() }, ..Streaming::default() };
-        let policy = Policy { merge_factor: 3, max_merge_factor: 4, ..Policy::default() };
-        for at_hand in [true, false] {
+        let few = Policy { merge_factor: 3, max_merge_factor: 4, ..Policy::default() };
+        let quiet = Policy { merge_factor: 1000, max_merge_factor: 1000, ..few };
+        // Rows of one time, which are old by this as they come.
+        let past = Policy { target_rows: 2, old_target_rows: 100_000, old_after_ns: -1, ..few };
+        for (at_hand, policy, each) in [(true, few, Waiting::Wait), (false, few, Waiting::Wait), (true, quiet, Waiting::Settle), (true, past, Waiting::All)] {
+            // The row groups of the files that are there from before.
+            let earlier: &[usize] = if each == Waiting::Settle { &[12, 6, 5] } else { &[] };
             let dir = std::env::temp_dir().join(format!("siglake-merge-apart-{}", uuid::Uuid::now_v7().simple()));
             let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
             let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
             let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
-            let (mut rows, mut merges) = (0u64, 0);
-            for commit in 0..50usize {
-                // Four in five say 100 KB in each of thirty rows.
-                let batch = if commit % 5 == 4 { batch(commit * 1000, 200) } else { crate::room::tests::said_by_resources(Shape::Otel, &[b'a' + (commit % 26) as u8], 100_000, 30) };
-                let source = source(&batch, set);
+            let (mut rows, mut merges, mut parted) = (0u64, 0, 0);
+            for (at, &groups) in earlier.iter().enumerate() {
+                let letters: Vec<u8> = (0..groups).map(|group| b'a' + group as u8).collect();
+                let source = source_as(&crate::room::tests::said_by_resources(Shape::Otel, &letters, 100_000, 30), set, 30, true);
+                assert_eq!(footer_of(&source.data, "").unwrap().num_row_groups(), groups);
                 rows += source.file.rows;
-                let (data, index) = (format!("data/ab-00-{commit:06}.parquet"), format!("index/ab-00-{commit:06}.puffin"));
-                let sidecar = source.index.clone().unwrap();
+                let name = format!("m-{at:032x}");
+                let (data, index, sidecar) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"), source.index.clone().unwrap());
                 store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
                 store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
                 let index = IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: crate::index::index_tail(&sidecar) };
-                let file = DataFile { path: store.url_for(&data), size: source.data.len() as u64, rows: source.file.rows, min_ts_ns: source.file.min_ts_ns, max_ts_ns: source.file.max_ts_ns, sorted: true, day: None, stats: None, index: Some(index), index_blob: None };
-                table.append(&[file], None).await.unwrap();
-                for waiting in if commit == 49 { vec![Waiting::Wait, Waiting::All, Waiting::All] } else { vec![Waiting::Wait] } {
+                table.append(&[DataFile { path: store.url_for(&data), size: source.data.len() as u64, rows: source.file.rows, min_ts_ns: source.file.min_ts_ns, max_ts_ns: source.file.max_ts_ns, sorted: true, day: None, stats: None, index: Some(index), index_blob: None }], None).await.unwrap();
+            }
+            for commit in 0..50usize {
+                // Four in five say 100 KB in each of thirty rows, and one in four is of six such files.
+                let batch = if commit % 5 == 4 { batch(commit * 1000, 200) } else { crate::room::tests::said_by_resources(Shape::Otel, &[b'a' + (commit % 26) as u8], 100_000, 30) };
+                let source = source(&batch, set);
+                let sidecar = source.index.clone().unwrap();
+                let mut files = Vec::new();
+                for part in 0..if commit % 4 == 3 && commit % 5 != 4 { 6 } else { 1 } {
+                    rows += source.file.rows;
+                    let (data, index) = (format!("data/ab-{part:02}-{commit:06}.parquet"), format!("index/ab-{part:02}-{commit:06}.puffin"));
+                    store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
+                    store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+                    let index = IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: crate::index::index_tail(&sidecar) };
+                    files.push(DataFile { path: store.url_for(&data), size: source.data.len() as u64, rows: source.file.rows, min_ts_ns: source.file.min_ts_ns, max_ts_ns: source.file.max_ts_ns, sorted: true, day: None, stats: None, index: Some(index), index_blob: None });
+                }
+                table.append(&files, None).await.unwrap();
+                for waiting in if commit == 49 { vec![each, Waiting::All, Waiting::All] } else { vec![each] } {
                     loop {
                         let listed = table.list_files().await.unwrap();
                         let tasks = plan(table.manifests().iter().cloned().zip(listed).collect(), &policy, waiting);
@@ -6508,7 +6533,7 @@ pub(crate) mod tests {
                             break;
                         }
                         merges += 1;
-                        assert!(merges < 60, "merges without end");
+                        assert!(merges < 120, "merges without end");
                         for task in tasks {
                             let mut added = Vec::new();
                             for files in &task.outputs {
@@ -6521,7 +6546,9 @@ pub(crate) mod tests {
                                     };
                                     sources.push(MergeSource { file: file.clone(), kept });
                                 }
-                                added.extend(merge_within_as(&store, sources, Shape::Otel, true, 4, &how).await.unwrap().into_iter().map(|merged| merged.file));
+                                let made = merge_within_as(&store, sources, Shape::Otel, true, 4, &how).await.unwrap();
+                                parted += made.len() - 1;
+                                added.extend(made.into_iter().map(|merged| merged.file));
                             }
                             table.replace(&task.manifests, &added).await.unwrap();
                         }
@@ -6535,20 +6562,32 @@ pub(crate) mod tests {
                     for file in files.iter() {
                         let footer = fetch_footer(&store, &file.path, file.size, FOOTER_READ).await.unwrap();
                         let small = footer.num_row_groups();
-                        assert!(small <= MOST && (full > 0) == (small >= MOST / 2), "{small} in {}", file.path);
-                        assert!(commit < 49 || was_merged(&file.path));
+                        // One there from before that is more is copied by itself, once.
+                        let made = !earlier.iter().enumerate().any(|(at, _)| file.path.contains(&format!("m-{at:032x}")));
+                        let most = if earlier.contains(&small) { small } else { MOST };
+                        assert!(!made || small <= most && (full > 0) == (small >= MOST / 2), "{small} in {}", file.path);
+                        assert!(commit < 49 || each != Waiting::Wait || was_merged(&file.path));
                     }
                 }
             }
-            // Fifty commits: forty row groups that stay apart, and between them the ordinary rows of ten commits.
+            // Fifty commits: ninety row groups that stay apart, and between them the ordinary rows of ten commits.
             let listed = table.list_files().await.unwrap();
             let commits: Vec<Commit> = table.manifests().iter().cloned().zip(listed).collect();
             let files: Vec<&LiveFile> = commits.iter().flat_map(|(_, files)| files.iter()).collect();
             let full = files.iter().filter(|file| crate::batch::is_full(&file.path)).count();
-            assert!(files.len() <= 14 && files.len() - full <= 1, "{full} full of {}", files.len());
+            // Of old files only neighbours are put together, and a full one is none.
+            let left = if each == Waiting::All { full + 1 } else { 1 };
+            assert!(files.len() <= 25 + earlier.len() && files.len() - full <= left, "{full} full of {}", files.len());
             let newest = newest_ns(&commits);
             let settled = settled(commits.clone(), &policy, newest, &HashSet::new());
-            assert_eq!(settled.len(), commits.iter().filter(|(_, files)| crate::batch::is_full(&files[0].path)).count());
+            assert!(settled.len() >= commits.iter().filter(|(_, files)| crate::batch::is_full(&files[0].path)).count());
+            assert!(parted > 0, "no merge was of more row groups than one file is made with");
+            // Of those there from before none is left that was taken with others.
+            assert!(!(1..earlier.len()).any(|at| files.iter().any(|file| file.path.contains(&format!("m-{at:032x}")))));
+            // Nor once their rows are of days long past.
+            let old = Policy { old_target_rows: 100_000, ..policy };
+            let (runs, stay, _) = old_runs(commits, &old, Waiting::All, i64::MAX, &HashSet::new(), &[]);
+            assert!(full > 1 && runs.is_empty() && stay.len() >= settled.len(), "{runs:?}");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
