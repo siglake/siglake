@@ -39,6 +39,8 @@ use crate::store::Slices;
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, RowSelection};
 use parquet::arrow::async_reader::{AsyncFileReader, MetadataFetch};
 use parquet::errors::{ParquetError, Result};
+use parquet::schema::types::ColumnDescriptor;
+use parquet::basic::{Encoding, Type as PhysicalType};
 use parquet::file::metadata::{ColumnChunkMask, KeyValue, PageIndexPolicy, ParquetMetaData, ParquetMetaDataOptions, ParquetMetaDataReader, ParquetMetaDataWriter, ParquetStatisticsPolicy};
 
 /// Of a large data file this share is read from its end, which holds its
@@ -85,6 +87,125 @@ fn pack(metadata: &ParquetMetaData) -> Result<Bytes> {
 fn unpack(packed: &[u8]) -> Result<ParquetMetaData> {
     let raw = Bytes::from(zstd::stream::decode_all(packed).map_err(|err| ParquetError::External(Box::new(err)))?);
     ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Optional).parse_and_finish(&raw)
+}
+
+/// What a footer held says of its file's dictionaries: the ones that do not
+/// hold everything, each as `row group.leaf`, and the row groups the file's
+/// own footer says nothing of, each as its number. No file has an entry of
+/// the name: it is made as the footer is read.
+pub(crate) const SPILLED: &str = "siglake-query.spilled";
+
+/// Whether a leaf may have a dictionary that is asked what the column holds
+/// ([`crate::provider::attributes`]): the keys of a map, and a table's own
+/// column of texts or small numbers.
+fn listed_by_its_dictionary(leaf: &ColumnDescriptor) -> bool {
+    match leaf.path().parts() {
+        [_] => matches!(leaf.physical_type(), PhysicalType::BYTE_ARRAY | PhysicalType::INT32),
+        [_, _, key] => key == "key",
+        _ => false,
+    }
+}
+
+/// The entry [`SPILLED`] of the footer `metadata` as it was just read. The
+/// writer of a column begins with a dictionary and gives it up where its
+/// entries outgrow what they may take: the pages from there on have their
+/// values in full. A footer says in which encodings the pages are, unless a
+/// merge copied the row group into its file: then only the pages do
+/// ([`of_its_dictionary`]).
+fn spilled_of(metadata: &ParquetMetaData) -> KeyValue {
+    let leaves: Vec<usize> = metadata.file_metadata().schema_descr().columns().iter().enumerate().filter(|(_, leaf)| listed_by_its_dictionary(leaf)).map(|(at, _)| at).collect();
+    let mut said = String::new();
+    for (g, group) in metadata.row_groups().iter().enumerate() {
+        let of_dictionary = leaves.iter().filter(|&&leaf| group.column(leaf).dictionary_page_offset().is_some());
+        let pages: Option<Vec<_>> = of_dictionary.map(|&leaf| group.column(leaf).page_encoding_stats_mask().map(|pages| (leaf, pages))).collect();
+        let Some(pages) = pages else {
+            said.push_str(&format!("{g} "));
+            continue;
+        };
+        for (leaf, _) in pages.iter().filter(|(_, pages)| !pages.encodings().all(|encoding| matches!(encoding, Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY))) {
+            said.push_str(&format!("{g}.{leaf} "));
+        }
+    }
+    KeyValue::new(SPILLED.to_string(), said)
+}
+
+/// Which dictionaries of a data file hold all their column chunks do.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Spilled {
+    chunks: ahash::AHashSet<(usize, usize)>,
+    unsaid: ahash::AHashSet<usize>,
+}
+
+impl Spilled {
+    /// What the footer says of its dictionaries, of the leaves that are
+    /// asked ([`listed_by_its_dictionary`]). `None` where it was not read
+    /// by [`Footers::get`].
+    pub(crate) fn of(footer: &ParquetMetaData) -> Option<Spilled> {
+        let said = footer.file_metadata().key_value_metadata()?.iter().find(|kv| kv.key == SPILLED)?.value.as_deref()?;
+        let mut spilled = Spilled::default();
+        for one in said.split_ascii_whitespace() {
+            match one.split_once('.') {
+                Some((group, leaf)) => drop(spilled.chunks.insert((group.parse().ok()?, leaf.parse().ok()?))),
+                None => drop(spilled.unsaid.insert(one.parse().ok()?)),
+            }
+        }
+        Some(spilled)
+    }
+
+    /// Whether the dictionary of a column chunk holds everything the chunk
+    /// does, where the footer says.
+    pub(crate) fn whole(&self, group: usize, leaf: usize) -> Option<bool> {
+        (!self.unsaid.contains(&group)).then(|| !self.chunks.contains(&(group, leaf)))
+    }
+}
+
+/// The bytes a page begins with that [`of_its_dictionary`] takes: more than
+/// its header has up to what is asked of it.
+pub(crate) const PAGE_HEADER: u64 = 64;
+
+/// Whether the values of a data page are entries of the chunk's dictionary,
+/// by the header it begins with; `None` where that does not say. A writer
+/// that gives a dictionary up does not come back to it, so the dictionary
+/// holds the whole chunk where the last page is of it.
+pub(crate) fn of_its_dictionary(page: &[u8]) -> Option<bool> {
+    // Thrift's compact protocol: a field is a byte of how far its number is
+    // from the one before and of its type, and a number is a varint.
+    fn number(page: &mut &[u8]) -> Option<u64> {
+        let mut number = 0u64;
+        for shift in (0..64).step_by(7) {
+            let (&byte, rest) = page.split_first()?;
+            *page = rest;
+            number |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(number);
+            }
+        }
+        None
+    }
+    let mut page = page;
+    // A header has a header in it, of the page's kind, and that the encoding.
+    let (mut field, mut within) = (0u8, None);
+    loop {
+        let (&byte, rest) = page.split_first()?;
+        page = rest;
+        let (further, kind) = (byte >> 4, byte & 0x0f);
+        if further == 0 {
+            return None;
+        }
+        field = field.checked_add(further)?;
+        match (kind, within) {
+            (5, _) => {
+                let value = number(&mut page)?;
+                if matches!((within, field), (Some(5), 2) | (Some(8), 4)) {
+                    // Written doubled, as every signed number is: 2 and 8 are
+                    // the two names of the encoding by a dictionary.
+                    return Some(matches!(value, 4 | 16));
+                }
+            }
+            (12, None) => (field, within) = (0, Some(field)),
+            _ => return None,
+        }
+    }
 }
 
 /// What is held of one data file's footer.
@@ -303,8 +424,10 @@ impl Footers {
             // Keep what a reader of the columns needs. The rest can be large:
             // summaries and filters other readers take from the footer.
             // And what the file says of its copies of short attributes,
-            // without which a copy is not read ([`crate::short`]), and of how
-            // many rows of a long column may be read at one time.
+            // without which a copy is not read ([`crate::short`]), of how
+            // many rows of a long column may be read at one time, and of
+            // which dictionaries hold everything, which is said by what is
+            // lost when a footer is packed ([`Spilled`]).
             let mut kept = metadata.file_metadata().key_value_metadata().map(|all| all.iter().filter(|kv| kv.key == "ARROW:schema" || kv.key == siglake::batch::SHORT_FOOTER_KEY || kv.key == siglake::room::WIDE_KEY).cloned().collect::<Vec<_>>());
             // And whether its rows are to be read fewer at a time, which is
             // asked of the footer once and not by every question.
@@ -314,6 +437,7 @@ impl Footers {
             if (0..metadata.num_row_groups()).any(|row_group| !long_texts(&metadata, row_group, None, None).is_empty()) {
                 kept.get_or_insert_default().push(KeyValue::new(LONG_KEY.to_string(), None));
             }
+            kept.get_or_insert_default().push(spilled_of(&metadata));
             self.read.fetch_add(1, Relaxed);
             let metadata = Arc::new(metadata.into_builder().set_key_value_metadata(kept).build());
             if self.narrow.is_some() {
@@ -362,6 +486,15 @@ impl Footers {
             entry.views.truncate(VIEWS_KEPT);
         }
         view
+    }
+
+    /// `ranges` of the data file at `location`, short ones: kept between
+    /// questions as what a scan reads of its columns is.
+    pub(crate) async fn ranges(&self, store: &dyn ObjectStore, location: &Path, ranges: &[Range<u64>]) -> object_store::Result<Vec<Bytes>> {
+        match &self.slices {
+            Some(slices) => slices.read(store, location, ranges, 0, |i| self.keeps(&ranges[i])).await,
+            None => crate::store::read_ranges(ranges, |range| store.get_range(location, range), 0).await,
+        }
     }
 
     /// Ask for a footer that will be wanted shortly, and do not wait for it.

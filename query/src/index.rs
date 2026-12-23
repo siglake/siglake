@@ -381,6 +381,28 @@ struct Keys {
     buckets: u64,
 }
 
+/// The terms of an index that begin alike, before one of them is read
+/// ([`Indexes::terms_under`]).
+#[derive(Debug)]
+pub(crate) struct TermsUnder {
+    index: Arc<OpenIndex>,
+    /// The dictionary blocks they are in: of which row group of the index,
+    /// and which of its blocks.
+    blocks: Vec<(usize, usize, seg2::Block)>,
+    /// The rows of the data file they are of: those of each row group of
+    /// the index that was asked of. A merge puts one over the rows of many
+    /// row groups of the file.
+    pub rows: Vec<Range<u64>>,
+    prefix: Vec<u8>,
+}
+
+impl TermsUnder {
+    /// The bytes their blocks take in the file.
+    pub fn bytes(&self) -> u64 {
+        self.blocks.iter().map(|(_, _, block)| block.dict.len as u64).sum()
+    }
+}
+
 impl OpenIndex {
     fn holds(&self, column: &str) -> bool {
         self.fields.iter().any(|field| field == column)
@@ -606,11 +628,17 @@ impl Indexes {
         let room = MemoryConsumer::new("index").register(&crate::held::room_of(pool));
         // A question the reader has let go of is refused as that, and not
         // as one for which there was no room.
-        room.try_grow(bytes).map_err(|err| match crate::held::LetGo::said(&err) {
+        room.try_grow(bytes).map_err(|err| Self::no_room(key, bytes, err))?;
+        Ok(Some(room))
+    }
+
+    /// Why the `bytes` that the part of an answer from the index of `key`
+    /// holds have no room, where `err` refused them.
+    pub(crate) fn no_room(key: &Path, bytes: usize, err: datafusion::error::DataFusionError) -> anyhow::Error {
+        match crate::held::LetGo::said(&err) {
             true => anyhow::Error::new(crate::held::LetGo),
             false => anyhow::Error::new(crate::held::NoRoom(format!("the index of {key} has no room for the {bytes} bytes its part of the answer holds: {err}"))),
-        })?;
-        Ok(Some(room))
+        }
     }
 
     /// The same, keeping in `slices` what questions read of the rows and
@@ -973,6 +1001,79 @@ impl Indexes {
             }
         }
         Ok(Some(rows))
+    }
+
+    /// Where the index file at `key` has the terms that begin with `prefix`,
+    /// where it holds the attributes of `map`; none where it does not. The
+    /// terms are those of the row groups of the index that `of` says are
+    /// asked of, by where their rows are in the file.
+    pub(crate) async fn terms_under(&self, store: &dyn ObjectStore, key: &Path, size: u64, map: &str, prefix: &[u8], of: impl Fn(&Range<u64>) -> bool) -> Result<Option<TermsUnder>> {
+        let index = self.open(store, key, size).await?;
+        if !index.holds(map) {
+            return Ok(None);
+        }
+        let directory = &index.directory;
+        let mut fetch = Fetch::default();
+        // Of a directory held as runs of blocks the runs are read first,
+        // which say where their blocks are.
+        let mut read: Option<Vec<seg2::HeldGroup>> = None;
+        if directory.in_runs() {
+            let asking = directory.asking();
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            for (g, group) in asking.groups.iter().enumerate() {
+                group.blocks_for_prefix(prefix).for_each(|b| drop(group.block(b)));
+                for m in group.asked() {
+                    fetch.want(index.blob, Section::Entries(g, m), group.run_places(m).0);
+                    runs.push((g, m));
+                }
+            }
+            fetch.run(store, key, self.slices.as_deref(), true).await?;
+            let mut groups = Vec::with_capacity(directory.groups.len());
+            for (g, group) in directory.groups.iter().enumerate() {
+                let mut entries: Vec<(usize, &[u8])> = Vec::new();
+                for (_, m) in runs.iter().filter(|(of, _)| *of == g) {
+                    entries.push((*m, fetch.held.get(&Section::Entries(g, *m)).context("index: the entries of a run of blocks were not read")?));
+                }
+                groups.push(group.with_runs(entries).with_context(|| format!("a run of blocks of {key}"))?);
+            }
+            read = Some(groups);
+        }
+        let groups: &[seg2::HeldGroup] = read.as_deref().unwrap_or(&directory.groups);
+        let (mut blocks, mut rows) = (Vec::new(), Vec::new());
+        for (g, group) in groups.iter().enumerate() {
+            let its = u64::from(group.head.first_row)..u64::from(group.head.first_row) + u64::from(group.head.n_rows);
+            if of(&its) {
+                blocks.extend(group.blocks_for_prefix(prefix).map(|b| (g, b, group.block(b))));
+                rows.push(its);
+            }
+        }
+        Ok(Some(TermsUnder { index, blocks, rows, prefix: prefix.to_vec() }))
+    }
+
+    /// Give `each` the terms of `under`, which are of the index file at
+    /// `key`. One comes once for each row group of the index that has it.
+    ///
+    /// Counted to the question while they are read: the blocks as they are
+    /// stored. They are opened one at a time.
+    pub(crate) async fn each_term(&self, store: &dyn ObjectStore, key: &Path, under: &TermsUnder, mut each: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        let directory = &under.index.directory;
+        let _room = self.room_for(key, under.bytes() as usize)?;
+        let mut fetch = Fetch::default();
+        for (g, b, block) in &under.blocks {
+            fetch.want(under.index.blob, Section::Dictionary(*g, *b), block.dict.range());
+        }
+        fetch.run(store, key, self.slices.as_deref(), true).await?;
+        for (g, b, block) in &under.blocks {
+            let stored = fetch.held.get(&Section::Dictionary(*g, *b)).context("index: a dictionary block was not read")?;
+            let opened = block.dict.open(stored)?;
+            let mut terms = seg2::Terms::new(&opened, directory.version, &directory.groups[*g].head, block)?;
+            while terms.next()?.is_some() {
+                if terms.term().starts_with(&under.prefix) {
+                    each(terms.term())?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Ask the index file at `key` which rows of its data file match `node`.
@@ -2815,6 +2916,46 @@ mod tests {
             // Every row is under the term: sixteen or more of a row group hold each.
             assert!(found == expected, "{map}[{name}] = {value}: {} rows of {}", found.count(), expected.count());
             assert_eq!(indexes.ask(&store, &key, size, &node, false).await.unwrap().count(), count as u64);
+        }
+        // The values under a key that enough rows hold for terms are listed,
+        // each once for every row group that has it: by a reader of whole
+        // directories and one that holds their blocks as runs.
+        for reader in [Indexes::new(4096), Indexes::new(4096).in_runs()] {
+            let listed_of = async |rows: Range<u64>, map: &str, name: &str, begins: &str| {
+                let mut terms = std::collections::BTreeSet::new();
+                let of_key = siglake::index::attribute_term(map, name.as_bytes(), b"").len();
+                let prefix = siglake::index::attribute_term(map, name.as_bytes(), begins.as_bytes());
+                let base = siglake::batch::typed_base(map).unwrap_or(map);
+                let under = reader.terms_under(&store, &key, size, base, &prefix, |of| of.start < rows.end && rows.start < of.end).await.unwrap()?;
+                // It says which rows its terms are of, the ones asked of among them.
+                assert!(under.rows.iter().any(|of| of.start <= rows.start && rows.start < of.end) && under.rows.last().unwrap().end >= rows.end.min(n as u64));
+                let each = |term: &[u8]| {
+                    terms.insert(String::from_utf8(term[of_key..].to_vec()).unwrap());
+                    Ok(())
+                };
+                reader.each_term(&store, &key, &under, each).await.unwrap();
+                Some(terms.into_iter().collect::<Vec<_>>())
+            };
+            let listed = async |map: &str, name: &str, begins: &str| listed_of(0..u64::MAX, map, name, begins).await;
+            let terms = |all: &[&str]| Some(all.iter().map(|term| term.to_string()).collect::<Vec<_>>());
+            for (map, name, begins, wanted) in [
+                ("resource_attributes", "zone", "", &["zone-0", "zone-1", "zone-2"][..]),
+                ("resource_attributes", "zone", "zone-2", &["zone-2"]),
+                ("resource_attributes_double", "cpu.limit", "", &["0.25", "0.5", "1e21", "2.0"]),
+                ("log_attributes_int", "status", "", &["200", "404", "500"]),
+                ("log_attributes", "status", "", &["500"]),
+                // Of one row each, and of none.
+                ("log_attributes_int", "seq", "", &[]),
+                ("resource_attributes", "zon", "", &[]),
+            ] {
+                assert_eq!(listed(map, name, begins).await, terms(wanted), "{map}[{name}] from {begins:?}");
+            }
+            // Of the row groups asked of alone, by where their rows are: the first and the last ten resources'.
+            for (rows, wanted) in [(0..1, &["-1", "-2", "0", "1", "2", "3", "4", "5", "6", "7"]), (n as u64 - 1..n as u64, &["-2", "10", "2", "3", "4", "5", "6", "7", "8", "9"])] {
+                assert_eq!(listed_of(rows, "resource_attributes_int", "process.pid", "").await, terms(wanted));
+            }
+            // Of a map it does not hold it says nothing.
+            assert_eq!(listed("span_attributes", "zone", "").await, None);
         }
         // Two at once, and one beside a word.
         let both = Node::And(vec![attribute("resource_attributes_bool", "spot", "true"), attribute("log_attributes_int", "status", "404")]);

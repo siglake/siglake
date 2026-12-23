@@ -635,7 +635,8 @@ pub(crate) mod tests {
 
     /// What a file says of its copies and of how many rows of a long column
     /// to read at one time stays with its footer, before the marks that the
-    /// reader puts there, and nothing else it says.
+    /// reader puts there, which of its dictionaries hold everything last of
+    /// them, and nothing else it says.
     #[tokio::test]
     async fn what_a_file_says_of_how_to_read_it_is_kept_of_its_footer() {
         let props = writer_properties(&ParquetOptions::default(), Shape::Otel).unwrap();
@@ -649,7 +650,8 @@ pub(crate) mod tests {
             store.put(&path, file.bytes.clone().into()).await.unwrap();
             let footer = crate::parquet_io::Footers::new(1 << 10).get(&store, &path, file.bytes.len() as u64).await.unwrap();
             let kept: Vec<_> = footer.file_metadata().key_value_metadata().unwrap().iter().filter(|said| said.key != "ARROW:schema").map(|said| (said.key.clone(), said.value.clone())).collect();
-            let asked: Vec<_> = said[1..].iter().map(|(key, said)| (key.clone(), Some(said.clone()))).chain(marks.iter().map(|key| (key.to_string(), None))).collect();
+            let whole = Some((crate::parquet_io::SPILLED.to_string(), Some(String::new())));
+            let asked: Vec<_> = said[1..].iter().map(|(key, said)| (key.clone(), Some(said.clone()))).chain(marks.iter().map(|key| (key.to_string(), None))).chain(whole).collect();
             assert_eq!(kept, asked);
         }
     }

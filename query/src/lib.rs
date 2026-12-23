@@ -63,6 +63,7 @@ use crate::newest::NewestFirst;
 use crate::index::Indexes;
 use crate::kept::Registry;
 use crate::parquet_io::Footers;
+use crate::provider::attributes::{self, Look, RowsUnder};
 use crate::provider::{LogsTable, ScanOptions};
 use crate::store::{Counted, Reads, Slices};
 
@@ -395,6 +396,13 @@ impl std::fmt::Display for NotFor {
 
 impl std::error::Error for NotFor {}
 
+/// The table of the reader's that `provider` reads: itself, or the one it
+/// was made to answer of.
+fn table_read(provider: &dyn datafusion::catalog::TableProvider) -> Option<&LogsTable> {
+    let of_attributes = || provider.downcast_ref::<Look>().or_else(|| provider.downcast_ref::<RowsUnder>().map(|rows| rows.look.as_ref())).map(|look| look.table.as_ref());
+    provider.downcast_ref::<LogsTable>().or_else(of_attributes)
+}
+
 /// Whether `provider`, which is no table of the reader's, is known to read
 /// no table at all. There are two such in a plan as a question is taken for
 /// it: the rows `range` and `generate_series` make, and what a recursive
@@ -403,6 +411,22 @@ impl std::error::Error for NotFor {}
 fn reads_no_table(provider: &dyn datafusion::catalog::TableProvider) -> bool {
     use datafusion::{datasource::cte_worktable::CteWorkTable, functions_table::generate_series::GenerateSeriesTable};
     provider.is::<GenerateSeriesTable>() || provider.is::<CteWorkTable>()
+}
+
+/// The workspace of the table `named` in a question: what stands before the
+/// table's own name, and the default one where nothing does.
+fn workspace_named(named: &datafusion::common::TableReference) -> &str {
+    named.schema().unwrap_or(siglake::server::DEFAULT_WORKSPACE)
+}
+
+/// What is put to the reader. Whichever it is, it is planned, held to its
+/// asker's token, run and counted in one way.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Put<'a> {
+    /// A question in SQL.
+    Sql(&'a str),
+    /// One about the keys or the values of a table's attributes.
+    Attributes(&'a Arc<attributes::Asked>),
 }
 
 /// Why a question was not answered.
@@ -1039,6 +1063,11 @@ async fn gathered(stream: datafusion::execution::SendableRecordBatchStream, with
 impl Answer {
     pub fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// Its rows as they were written, in one piece.
+    pub(crate) fn rows_written(&self) -> Vec<u8> {
+        self.written.concat()
     }
 
     /// The reply the HTTP endpoint gives.
@@ -1712,7 +1741,7 @@ impl Engine {
         let made = called_for_rows(&statement, state.config_options().sql_parser.enable_ident_normalization, &functions)?;
         let named = state.resolve_table_references(&statement)?;
         let of_a_workspace = named.iter().filter(|table| !made.contains(*table));
-        let mut workspaces: Vec<String> = of_a_workspace.map(|table| table.schema().unwrap_or(siglake::server::DEFAULT_WORKSPACE).to_string()).collect();
+        let mut workspaces: Vec<String> = of_a_workspace.map(|table| workspace_named(table).to_string()).collect();
         workspaces.sort();
         workspaces.dedup();
         Ok(workspaces)
@@ -1754,7 +1783,7 @@ impl Engine {
         use datafusion::logical_expr::{LogicalPlan, Show, ShowKind};
         use datafusion::sql::parser::Statement;
         use datafusion::sql::sqlparser::ast::Statement as Sql;
-        let allowed = |provider: &Arc<dyn TableProvider>| match provider.downcast_ref::<LogsTable>() {
+        let allowed = |provider: &Arc<dyn TableProvider>| match table_read(provider.as_ref()) {
             None => reads_no_table(provider.as_ref()),
             // One the reader does not know as its own is of no workspace
             // that may be asked of.
@@ -2055,11 +2084,11 @@ impl Engine {
         // for it.
         let functions = |name: &str| state.table_functions().contains_key(name);
         let called = called_for_rows(&statement, state.config_options().sql_parser.enable_ident_normalization, &functions).unwrap_or_default();
-        let named: Vec<_> = named.into_iter().filter(|table| !called.contains(table)).collect();
         // As the tables are kept: a name alone for one the reader was told,
         // `namespace.table` for one found in a catalog.
         let named: Vec<String> = named
             .iter()
+            .filter(|table| !called.contains(*table))
             .flat_map(|table| match table.schema() {
                 // Named with the default workspace, it is the table the
                 // reader was started with if there is one of the name.
@@ -2164,19 +2193,26 @@ impl Engine {
 
     /// The answer to `sql` within what a question may take, or why there is none.
     pub async fn run_within(&self, sql: &str, within: Within) -> Result<Answer, Unanswered> {
-        self.run_known(sql, within, &|_| ()).await
+        self.run_known(Put::Sql(sql), within, &|_| ()).await
+    }
+
+    /// The answer to what is `asked` of a table's attributes within what a
+    /// question may take, as it is sent, or why there is none.
+    pub async fn attributes_within(&self, asked: &Arc<attributes::Asked>, within: Within) -> Result<String, Unanswered> {
+        let answer = self.run_known(Put::Attributes(asked), within, &|_| ()).await?;
+        attributes::told(asked, &answer).map_err(Unanswered::Failed)
     }
 
     /// [`Engine::run_within`], with `told` told why there is no answer the
     /// moment it is known, where the reply then waits ([`Told`]).
-    pub(crate) async fn run_known(&self, sql: &str, within: Within, told: &(dyn Fn(&Unanswered) + Send + Sync)) -> Result<Answer, Unanswered> {
+    pub(crate) async fn run_known(&self, put: Put<'_>, within: Within, told: &(dyn Fn(&Unanswered) + Send + Sync)) -> Result<Answer, Unanswered> {
         #[cfg(test)]
         self.fault();
         let until = within.time.and_then(|limit| tokio::time::Instant::now().checked_add(limit));
         let mut mine = self.mine();
         let question = self.watch.begin();
         question.counts(&mine.own());
-        let answer = question.or_over(self.answer(sql, &within, &mut mine));
+        let answer = question.or_over(self.answer(put, &within, &mut mine));
         let answer = match within.time {
             // Letting the question go ends the reading for it; what it has
             // asked of a file's index by then is answered and kept or let go.
@@ -2196,7 +2232,11 @@ impl Engine {
         // time is over, as it always was, and an answer is not kept from
         // its asker: what those hold still is on its way back, and nothing
         // waits for it ([`held::Gone`]).
-        let answer = answer.map_err(|why| why.to_its_asker(within.of_every_workspace()));
+        let answer = answer.map_err(|why| match (put, why) {
+            // It is sent whole in every form, and has no rows or columns to ask fewer of.
+            (Put::Attributes(_), Unanswered::Size(most)) => Unanswered::Memory(anyhow::anyhow!("what was found is of more than {most} bytes, the most the reader holds of an answer that it sends whole: ask for fewer with \"limit\", or for those that begin with a \"prefix\"")),
+            (_, why) => why.to_its_asker(within.of_every_workspace()),
+        });
         if let Err(why) = &answer {
             if !matches!(why, Unanswered::Time(_)) {
                 told(why);
@@ -2278,7 +2318,7 @@ impl Engine {
         let _ = plan.apply_with_subqueries(|node| {
             if let datafusion::logical_expr::LogicalPlan::TableScan(scan) = node {
                 if let Ok(provider) = datafusion::datasource::source_as_provider(&scan.source) {
-                    if let Some(table) = provider.downcast_ref::<LogsTable>() {
+                    if let Some(table) = table_read(provider.as_ref()) {
                         if let Some(kept) = tables.iter().find(|(_, kept)| std::ptr::eq(Arc::as_ptr(kept), table)) {
                             if !scanned.iter().any(|(name, _)| *name == kept.0) {
                                 scanned.push(kept.clone());
@@ -2292,11 +2332,55 @@ impl Engine {
         scanned
     }
 
-    async fn answer(&self, sql: &str, within: &Within, mine: &mut held::Mine) -> Result<Answer, Unanswered> {
+    /// What is `put`, as DataFusion holds it.
+    async fn frame_of(&self, put: Put<'_>, may: Option<&[String]>) -> Result<datafusion::dataframe::DataFrame, Unanswered> {
+        match put {
+            Put::Sql(sql) => self.asked(sql, may).await.map_err(|err| self.unasked(sql, err)),
+            Put::Attributes(asked) => self.asked_of_attributes(asked, may).await.map_err(Unanswered::of),
+        }
+    }
+
+    /// The plan of what is asked of a table's attributes. It is held to
+    /// the workspaces `may` names as the plan of a question in SQL is:
+    /// before the table is looked for, by the name it is asked under, and
+    /// by the plan once it is made.
+    async fn asked_of_attributes(&self, asked: &Arc<attributes::Asked>, may: Option<&[String]>) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
+        use datafusion::error::DataFusionError;
+        let not_for = || DataFusionError::External(Box::new(NotFor));
+        let named = asked.reference();
+        if may.is_some_and(|may| !may.iter().any(|workspace| workspace == "*" || workspace == workspace_named(&named))) {
+            return Err(not_for());
+        }
+        let table = self.ctx.table_provider(named.clone()).await.map_err(|err| match err.find_root() {
+            // In the words a question in SQL is told so.
+            DataFusionError::Plan(_) => DataFusionError::Plan(format!("table '{named}' not found")),
+            _ => err,
+        })?;
+        // The reader's schemas give no table but its own.
+        let Ok(table) = (table as Arc<dyn std::any::Any + Send + Sync>).downcast::<LogsTable>() else {
+            return Err(DataFusionError::Internal(format!("{} is no table of records", asked.table)));
+        };
+        let plan = attributes::plan(table, asked.clone())?;
+        // It is held to what a question's plan may be, as any is, small as it is.
+        let state = self.ctx.state();
+        written::held(&plan, chains::Room::of(&state))?;
+        if let Some(may) = may {
+            if !self.reads_within("", &plan, may).await? {
+                return Err(not_for());
+            }
+        }
+        Ok(datafusion::dataframe::DataFrame::new(state, plan))
+    }
+
+    async fn answer(&self, put: Put<'_>, within: &Within, mine: &mut held::Mine) -> Result<Answer, Unanswered> {
         let may = within.workspaces.as_deref();
         let mut begun = self.begin(within);
         let started = begun.started;
-        self.load_named(sql).await.map_err(Unanswered::failed)?;
+        // A look at attributes reads its table as its plan is made: nothing
+        // of the plan rests on what the table's indexes hold.
+        if let Put::Sql(sql) = put {
+            self.load_named(sql).await.map_err(Unanswered::failed)?;
+        }
         begun.loaded = started.elapsed();
         // What this question holds of the scans' room, whichever of its scans holds it.
         let share = begun.share.clone();
@@ -2310,7 +2394,7 @@ impl Engine {
             share.plans_again();
             let mut scanned = Vec::new();
             let answer = async {
-                let frame = Engine::of_question(self.asked(sql, may).await.map_err(|err| self.unasked(sql, err))?, mine);
+                let frame = Engine::of_question(self.frame_of(put, may).await?, mine);
                 scanned = self.scanned(frame.logical_plan());
                 let framed = started.elapsed();
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();

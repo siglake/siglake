@@ -87,6 +87,8 @@ use crate::parquet_io::{long_texts, rows_holding, short_texts, Factory, Footers,
 use crate::text::{Indexed, Text, ATTRIBUTE, FUNCTIONS};
 use crate::udf::literal_string;
 
+pub mod attributes;
+
 /// What each of `asks` gives, in their order, with at most `limit` of them
 /// in the air at once.
 ///
@@ -1109,16 +1111,7 @@ impl LogsTable {
                             })
                             .collect()
                     });
-                    // Between which times each row group's rows lie, where its footer says.
-                    let time = footer.file_metadata().schema_descr().columns().iter().position(|column| column.path().string() == col::TIMESTAMP);
-                    let times: Vec<Option<(i64, i64)>> = footer
-                        .row_groups()
-                        .iter()
-                        .map(|group| match time.and_then(|time| group.column(time).statistics()) {
-                            Some(ParquetStatistics::Int64(times)) => times.min_opt().copied().zip(times.max_opt().copied()),
-                            _ => None,
-                        })
-                        .collect();
+                    let times = times_said(&footer);
                     let places: Vec<Place> = times.iter().map(|times| times.zip(placing).map_or(Place::Cut, |(times, (range, unit_ns, _))| range.place(times, unit_ns))).collect();
                     let counted: Vec<bool> = places.iter().map(|place| *place == Place::Outside || (*place == Place::Inside && placing.is_some_and(|(_, _, count_only)| count_only))).collect();
                     let accesses = row_group_accesses(&sizes, chosen.as_ref(), &counted).with_context(|| format!("choose the rows of {}", file.key))?;
@@ -1192,7 +1185,29 @@ impl LogsTable {
     /// reading them ([`known`]), for a scan of every row of its files. Any
     /// other scan says how many rows it gives at the most ([`at_most`]).
     fn parquet(&self, state: &dyn Session, units: Vec<Unit>, projection: Option<Vec<usize>>, predicate: Option<Arc<dyn PhysicalExpr>>, limit: Option<usize>, known: Option<Statistics>) -> Result<Arc<dyn ExecutionPlan>> {
+        self.plans_to_read(&units, projection.as_deref(), predicate.as_ref());
         self.parquet_of(units, projection, predicate, limit, known, None, Some(state))
+    }
+
+    /// The columns a scan reads: the ones wanted and the ones the predicate
+    /// looks at. None said: every one.
+    fn columns_read(&self, projection: Option<&[usize]>, predicate: Option<&Arc<dyn PhysicalExpr>>) -> Option<HashSet<String>> {
+        projection.map(|wanted| {
+            let mut columns: HashSet<String> = wanted.iter().map(|&at| self.schema.field(at).name().clone()).collect();
+            if let Some(predicate) = predicate {
+                columns.extend(datafusion::physical_expr::utils::collect_columns(predicate).into_iter().map(|column| column.name().to_string()));
+            }
+            columns
+        })
+    }
+
+    /// Count what the question is planned to read by a scan of `units`,
+    /// said before a row is read: the bytes as they are reckoned, and at the
+    /// most.
+    fn plans_to_read(&self, units: &[Unit], projection: Option<&[usize]>, predicate: Option<&Arc<dyn PhysicalExpr>>) {
+        let columns = self.columns_read(projection, predicate);
+        let (bytes, most) = units.iter().map(|unit| unit.bytes(columns.as_ref())).fold((0u64, 0u64), |sum, each| (sum.0 + each.0, sum.1 + each.1));
+        self.plans([0, 0, 0, bytes, most]);
     }
 
     /// [`LogsTable::parquet`], with what `times` says beside each row group:
@@ -1200,10 +1215,12 @@ impl LogsTable {
     /// their times ([`LogsTable::found_by_reading`]), or what would be,
     /// for a plan that is not run. And the session the scan is
     /// `of_the_plan` of: one that reads rows' times while the plan is made
-    /// is of none, and what it reads is not counted to what the plan is
-    /// planned to read. What the scan holds to say what it is to read
+    /// is of none. What the scan holds to say what it is to read
     /// ([`Unit::held`]) is counted to the question for as long as the plan
-    /// is held, and a question it is too much for is refused here.
+    /// is held, and a question it is too much for is refused here. What it
+    /// reads is counted by whoever makes it: to what the plan is planned to
+    /// read ([`LogsTable::plans_to_read`]), or, of the rows a look at the
+    /// table's attributes leaves to be read, by the look ([`attributes`]).
     #[allow(clippy::too_many_arguments)]
     fn parquet_of(&self, units: Vec<Unit>, projection: Option<Vec<usize>>, predicate: Option<Arc<dyn PhysicalExpr>>, limit: Option<usize>, known: Option<Statistics>, times: Option<Said>, of_the_plan: Option<&dyn Session>) -> Result<Arc<dyn ExecutionPlan>> {
         let n_groups = self.streams().clamp(1, units.len().max(1));
@@ -1211,19 +1228,7 @@ impl LogsTable {
         let said = known.unwrap_or_else(|| at_most(&self.schema, units.iter().map(|unit| unit.rows).sum()));
         // What reading a row group holds is told from the columns read: the
         // ones wanted and the ones the predicate looks at.
-        let columns: Option<HashSet<String>> = projection.as_ref().map(|wanted| {
-            let mut columns: HashSet<String> = wanted.iter().map(|&at| self.schema.field(at).name().clone()).collect();
-            if let Some(predicate) = &predicate {
-                columns.extend(datafusion::physical_expr::utils::collect_columns(predicate).into_iter().map(|column| column.name().to_string()));
-            }
-            columns
-        });
-        // What the question is planned to read, said before a row is read:
-        // the bytes as they are reckoned, and at the most.
-        if of_the_plan.is_some() {
-            let (bytes, most) = units.iter().map(|unit| unit.bytes(columns.as_ref())).fold((0u64, 0u64), |sum, each| (sum.0 + each.0, sum.1 + each.1));
-            self.plans([0, 0, 0, bytes, most]);
-        }
+        let columns = self.columns_read(projection.as_deref(), predicate.as_ref());
         let long = LongRows::of(&units, columns.as_ref(), &self.footers, self.options.batch_text);
         let texts = Arc::new(ShortTexts { groups: units.iter().filter_map(|unit| Some((Arc::downgrade(unit.footer.as_ref()?), unit.row_group))).collect(), columns: columns.clone(), said: Default::default() });
         let held = match of_the_plan.and_then(|state| crate::held::own_of(state.config())) {
@@ -1865,6 +1870,17 @@ pub(crate) struct Times {
 /// The part of what the rows chosen of a row group take, in bytes, that a
 /// list of its file's row groups may take beside them ([`Unit::told`]).
 const LISTED: usize = 16;
+
+/// Between which times the rows of each row group of a file lie, in the
+/// time column's own unit, where its footer says.
+fn times_said(footer: &ParquetMetaData) -> Vec<Option<(i64, i64)>> {
+    let time = footer.file_metadata().schema_descr().columns().iter().position(|column| column.path().string() == col::TIMESTAMP);
+    let of = |group: &parquet::file::metadata::RowGroupMetaData| match time.and_then(|time| group.column(time).statistics()) {
+        Some(ParquetStatistics::Int64(times)) => times.min_opt().copied().zip(times.max_opt().copied()),
+        _ => None,
+    };
+    footer.row_groups().iter().map(of).collect()
+}
 
 /// One row group of a data file, and what to read of it.
 #[derive(Debug, Clone)]
@@ -4252,7 +4268,9 @@ impl LogsTable {
                 });
                 // The comparisons of other columns let the reader skip pages
                 // and rows; DataFusion checks them again above the scan.
-                plans.push(self.parquet_of(units, projection.map(<[usize]>::to_vec), physical(state, &column_filters, &table_schema)?, limit, said, times_said, Some(state))?);
+                let predicate = physical(state, &column_filters, &table_schema)?;
+                self.plans_to_read(&units, projection, predicate.as_ref());
+                plans.push(self.parquet_of(units, projection.map(<[usize]>::to_vec), predicate, limit, said, times_said, Some(state))?);
             }
         }
         if !checked.is_empty() && !filled {
