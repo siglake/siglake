@@ -310,6 +310,9 @@ impl Footers {
             if siglake::room::wide(&metadata) {
                 kept.get_or_insert_default().push(KeyValue::new(siglake::room::WIDE_KEY.to_string(), None));
             }
+            if (0..metadata.num_row_groups()).any(|row_group| !long_texts(&metadata, row_group, None).is_empty()) {
+                kept.get_or_insert_default().push(KeyValue::new(LONG_KEY.to_string(), None));
+            }
             self.read.fetch_add(1, Relaxed);
             let metadata = Arc::new(metadata.into_builder().set_key_value_metadata(kept).build());
             if self.narrow.is_some() {
@@ -397,7 +400,11 @@ const ROW_LEAST: u64 = 8;
 /// The text of the rows of one batch, about, at the most, in the columns
 /// read: 4 KiB a row of [`BATCH_ROWS`], and as many rows as hold this much
 /// where they hold more.
-const BATCH_TEXT: u64 = 32 << 20;
+pub(crate) const BATCH_TEXT: u64 = 32 << 20;
+
+/// The entry kept with the footer of a file that has rows of more text than
+/// that ([`long_texts`]): of any other a scan asks nothing more.
+pub(crate) const LONG_KEY: &str = "siglake.long";
 
 /// The text of one column of a row group as it is once read, each row's own
 /// copy of what the file may keep once for all of them.
@@ -449,6 +456,36 @@ impl Texts {
 /// all of them when there is no list.
 fn leaves_of<'a>(group: &'a parquet::file::metadata::RowGroupMetaData, columns: Option<&'a HashSet<String>>) -> impl Iterator<Item = usize> + 'a {
     (0..group.num_columns()).filter(move |leaf| columns.is_none_or(|columns| group.column(*leaf).column_path().parts().first().is_some_and(|root| columns.contains(root))))
+}
+
+/// The long rows of row group `row_group` ([`Texts::long`]) and what they
+/// hold, of each column named in `columns` that has any, or of every one
+/// when there is no list.
+pub(crate) fn long_texts(footer: &ParquetMetaData, row_group: usize, columns: Option<&HashSet<String>>) -> Vec<(u64, u64)> {
+    leaves_of(footer.row_group(row_group), columns).filter_map(|leaf| Texts::of(footer, row_group, leaf)).map(|texts| texts.long).filter(|(rows, _)| *rows > 0).collect()
+}
+
+/// What the columns named in `columns` hold of text in row group `row_group`,
+/// or every column when there is no list. None where one does not say.
+pub(crate) fn text_of(footer: &ParquetMetaData, row_group: usize, columns: Option<&HashSet<String>>) -> Option<u64> {
+    let group = footer.row_group(row_group);
+    let texts = leaves_of(group, columns).filter(|leaf| group.column(*leaf).column_type() == parquet::basic::Type::BYTE_ARRAY);
+    texts.map(|leaf| Texts::of(footer, row_group, leaf).map(|texts| texts.bytes)).sum()
+}
+
+/// The most rows a batch can be of, up to [`BATCH_ROWS`], and hold no more
+/// than `most` bytes of the long texts of `long`, each so many rows and
+/// what they hold: whichever rows are in it, so the longest come first.
+pub(crate) fn rows_holding(long: &mut [(u64, u64)], mut most: u64) -> u64 {
+    long.sort_unstable_by_key(|(rows, bytes)| std::cmp::Reverse(bytes / rows.max(&1)));
+    let mut fit = 0;
+    for &(rows, bytes) in long.iter() {
+        if bytes > most {
+            return (fit + (rows as u128 * most as u128 / bytes as u128) as u64).clamp(1, BATCH_ROWS);
+        }
+        (fit, most) = (fit + rows, most - bytes);
+    }
+    BATCH_ROWS
 }
 
 /// The room a reader's scans have, all its tables' together, for the row
@@ -1411,10 +1448,10 @@ impl ScanRoom {
 /// to hold at once: of each column named in `columns` (every column when
 /// there is no list), what is fetched of it, a page of it opened, its
 /// dictionary, and [`BATCHES_HELD`] batches of its rows as they are in
-/// memory, or all the rows read if they are fewer. All the row group's rows
-/// are read, or `chosen` of them: then no more pages are fetched than rows
-/// are chosen, where the footer says where the pages are. It is told from
-/// the footer alone, and is no more than an estimate.
+/// memory, `at_once` rows each, or all the rows read if they are fewer. All
+/// the row group's rows are read, or `chosen` of them: then no more pages
+/// are fetched than rows are chosen, where the footer says where the pages
+/// are. It is told from the footer alone, and is no more than an estimate.
 ///
 /// A dictionary is in memory whole before the first row is read, however
 /// few rows are, and twice while it is taken in ([`dictionary_of`]): the
@@ -1426,13 +1463,13 @@ impl ScanRoom {
 ///
 /// And the rows are as long as the texts in them, not as what the file
 /// keeps of texts that repeat.
-pub fn held_reading(footer: &ParquetMetaData, row_group: usize, chosen: Option<u64>, columns: Option<&HashSet<String>>) -> u64 {
+pub fn held_reading(footer: &ParquetMetaData, row_group: usize, chosen: Option<u64>, columns: Option<&HashSet<String>>, at_once: u64) -> u64 {
     let Some(group) = footer.row_groups().get(row_group) else { return 0 };
     let rows = group.num_rows().max(1) as u64;
     let read = chosen.map_or(rows, |chosen| chosen.min(rows));
     let pages = footer.page_index_for_row_group(row_group);
     let (mut held, mut taken_in) = (0u64, 0u64);
-    let at_once = read.min(BATCHES_HELD * BATCH_ROWS);
+    let at_once = read.min(BATCHES_HELD * at_once);
     for leaf in leaves_of(group, columns) {
         let column = group.column(leaf);
         let (stored, plain) = (column.compressed_size().max(0) as u64, column.uncompressed_size().max(0) as u64);
@@ -1528,10 +1565,13 @@ pub struct Factory {
 /// Beside each file a scan is given, the row group of it that is read: the
 /// scan's reader waits for the room of that one, and of as many of its rows
 /// as are `chosen` where not all are.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Reads {
     pub row_group: usize,
     pub chosen: Option<u64>,
+    /// The long rows of the whole scan, where it has any: the same beside
+    /// every file.
+    pub long: Option<Arc<crate::provider::LongRows>>,
 }
 
 impl Factory {
@@ -1571,6 +1611,7 @@ impl ParquetFileReaderFactory for Factory {
             share: self.share.clone(),
             reading: self.reading.clone(),
             columns: self.columns.clone(),
+            at_once: file.extension::<Reads>().and_then(|reads| reads.long.as_ref()).map_or(BATCH_ROWS, |long| long.at_once() as u64),
             reads: file.extension::<Reads>().map(|reads| vec![(reads.row_group, reads.chosen)]),
             taken: None,
         });
@@ -1599,6 +1640,8 @@ struct Admission {
     share: Arc<RoomShare>,
     reading: Arc<Reading>,
     columns: Option<Arc<HashSet<String>>>,
+    /// How many rows it hands on at one time.
+    at_once: u64,
     /// The row groups it reads, each with how many of its rows where they
     /// are chosen. `None`: all of them, whole.
     reads: Option<Vec<(usize, Option<u64>)>>,
@@ -1619,8 +1662,8 @@ impl Reader {
         let Some(admission) = self.admission.as_mut() else { return Ok(()) };
         let columns = admission.columns.as_deref();
         let most = match &admission.reads {
-            Some(reads) => reads.iter().map(|&(row_group, chosen)| held_reading(&footer, row_group, chosen, columns)).max(),
-            None => (0..footer.num_row_groups()).map(|row_group| held_reading(&footer, row_group, None, columns)).max(),
+            Some(reads) => reads.iter().map(|&(row_group, chosen)| held_reading(&footer, row_group, chosen, columns, admission.at_once)).max(),
+            None => (0..footer.num_row_groups()).map(|row_group| held_reading(&footer, row_group, None, columns, admission.at_once)).max(),
         };
         // No room for a row group of a reading that was let go of: no one
         // waits for its rows, and what asks here is about to be ended.
@@ -2890,30 +2933,30 @@ mod tests {
         let footer = Footers::new(1 << 10).get(&store, &path, bytes.len() as u64).await.unwrap();
         let named = |names: &[&str]| -> HashSet<String> { names.iter().map(|name| name.to_string()).collect() };
         let group = footer.row_group(1);
-        let whole = held_reading(&footer, 1, None, None);
+        let whole = held_reading(&footer, 1, None, None, BATCH_ROWS);
         // Every column: what is stored of each, and its 250 rows in memory
         // at no less than eight bytes a row a leaf.
         let stored: u64 = group.columns().iter().map(|column| column.compressed_size() as u64).sum();
         assert!(whole >= stored + 6 * 250 * ROW_LEAST, "{whole} for {stored} stored");
         // The columns named, a map by its name: together what all are.
-        let (text, rest) = (held_reading(&footer, 1, None, Some(&named(&["body"]))), held_reading(&footer, 1, None, Some(&named(&["at", "name", "id", "attrs"]))));
+        let (text, rest) = (held_reading(&footer, 1, None, Some(&named(&["body"])), BATCH_ROWS), held_reading(&footer, 1, None, Some(&named(&["at", "name", "id", "attrs"])), BATCH_ROWS));
         // But for the one dictionary that is there twice, the largest, which each has of its own.
         let largest = |leaves: &[usize]| leaves.iter().map(|leaf| dictionary_of(group.column(*leaf)).1).max().unwrap();
         assert!(text > 0 && rest > 0 && text + rest == whole + largest(&[2]).min(largest(&[0, 1, 3, 4, 5])), "{text} + {rest} of {whole}");
-        assert_eq!(held_reading(&footer, 1, None, Some(&named(&[]))), 0);
-        assert_eq!(held_reading(&footer, 1, None, Some(&named(&["not_there"]))), 0);
+        assert_eq!(held_reading(&footer, 1, None, Some(&named(&[])), BATCH_ROWS), 0);
+        assert_eq!(held_reading(&footer, 1, None, Some(&named(&["not_there"])), BATCH_ROWS), 0);
         // Two rows chosen of 250, in five pages: two pages fetched at the
         // most, and two rows in memory.
-        let (few, body) = (held_reading(&footer, 1, Some(2), Some(&named(&["body"]))), group.column(2));
+        let (few, body) = (held_reading(&footer, 1, Some(2), Some(&named(&["body"])), BATCH_ROWS), group.column(2));
         let (stored, (kept, dictionary)) = (body.compressed_size() as u64, dictionary_of(body));
         let (page, a_row) = ((body.uncompressed_size() as u64 - dictionary) / 5, "line 250 of the text".len() as u64 + 4);
         assert!(dictionary >= 250 * a_row && kept > 0);
         assert_eq!(few, kept + (stored - kept) * 2 / 5 + page + 2 * dictionary + a_row * 2);
         assert!(few < text);
         // More rows chosen than there are pages: every page.
-        assert_eq!(held_reading(&footer, 1, Some(100), Some(&named(&["body"]))), stored + page + 2 * dictionary + a_row * 100);
+        assert_eq!(held_reading(&footer, 1, Some(100), Some(&named(&["body"])), BATCH_ROWS), stored + page + 2 * dictionary + a_row * 100);
         // A row group the file has not: nothing.
-        assert_eq!(held_reading(&footer, 4, None, None), 0);
+        assert_eq!(held_reading(&footer, 4, None, None, BATCH_ROWS), 0);
         // What a scan fetches: of every row, every column's bytes, or the named columns'.
         let all: u64 = group.columns().iter().map(|column| column.compressed_size() as u64).sum();
         let (every, text) = (RowGroupAccess::Scan, named(&["body"]));
@@ -2963,13 +3006,16 @@ mod tests {
             store.put(&path, PutPayload::from(Bytes::from(out))).await.unwrap();
             let footer = Footers::new(1 << 10).get(&store, &path, size).await.unwrap();
             let (stored, kept) = (footer.row_group(0).column(0).compressed_size() as u64, dictionary_of(footer.row_group(0).column(0)));
-            let all = held_reading(&footer, 0, None, Some(&named));
-            let ten = held_reading(&footer, 0, Some(10), Some(&named));
+            assert_eq!(long_texts(&footer, 0, Some(&named)), [(ROWS as u64, (ROWS * LONG) as u64)]);
+            let all = held_reading(&footer, 0, None, Some(&named), BATCH_ROWS);
+            let ten = held_reading(&footer, 0, Some(10), Some(&named), BATCH_ROWS);
             let rows = |rows: usize| (rows * (LONG + 4)) as u64;
             if most > 1 << 20 {
                 // Every row by the dictionary: what is fetched is hardly more than it.
                 assert!(near(kept.1, dictionary) && near(all, stored + 2 * dictionary + rows(ROWS)), "{kept:?}, {all}");
                 assert!(near(ten, kept.0 + 2 * dictionary + rows(10)), "{ten} with {kept:?}");
+                // As many rows as are handed on at one time, twice.
+                assert!(near(held_reading(&footer, 0, None, Some(&named), 100), stored + 2 * dictionary + rows(200)));
             } else if most == 0 {
                 assert_eq!(kept, (0, 0));
                 assert!(near(all, stored + rows(ROWS)), "{all} for {stored} stored");
@@ -2995,7 +3041,7 @@ mod tests {
             location: path.clone(),
             size: bytes.len() as u64,
             footers: footers.clone(),
-            admission: Some(Admission { room: room.clone(), share: Arc::default(), reading: Arc::default(), columns: None, reads: Some(vec![(row_group, None)]), taken: None }),
+            admission: Some(Admission { room: room.clone(), share: Arc::default(), reading: Arc::default(), columns: None, at_once: BATCH_ROWS, reads: Some(vec![(row_group, None)]), taken: None }),
             asked: None,
         };
         let mut first = reader(0);

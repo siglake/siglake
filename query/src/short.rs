@@ -287,8 +287,9 @@ fn told(node: Arc<dyn ExecutionPlan>, read: &[Read]) -> Result<Arc<dyn Execution
     if let Some(scan) = node.downcast_ref::<DataSourceExec>() {
         let Some((config, source)) = scan.downcast_to_file_source::<ParquetSource>() else { return Ok(node) };
         let (Some(asked), Some(inner)) = (asked_of(source, &node.schema(), read), source.parquet_file_reader_factory().cloned()) else { return Ok(node) };
+        let config = crate::provider::asked_of_long_rows(config.clone(), &asked);
         let source = source.clone().with_parquet_file_reader_factory(Arc::new(Telling { inner, asked: Arc::new(asked) }));
-        let config = FileScanConfigBuilder::from(config.clone()).with_source(Arc::new(source)).build();
+        let config = FileScanConfigBuilder::from(config).with_source(Arc::new(source)).build();
         return Ok(Arc::new(scan.clone().with_data_source(Arc::new(config))));
     }
     let children: Vec<Arc<dyn ExecutionPlan>> = node.children().into_iter().cloned().collect();
