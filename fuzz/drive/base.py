@@ -2,7 +2,9 @@
 and what was found written down once.
 
 Runs on Linux with cgroups of version 2 and `sudo` for `systemd-run`, and needs nothing but Python 3.9."""
+import atexit
 import collections
+import copy
 import http.client
 import json
 import os
@@ -55,6 +57,7 @@ def make(name):
 class Capped:
     """A program in a control group of its own: a limit of memory, no swap, so that a kill is a kill."""
 
+    running = set()  # stopped when the driver ends, however it ends
     made = 0  # a group's name is used once: the last of the same name may still be on its way out
 
     def __init__(self, name, command, limit, log, env=None):
@@ -68,6 +71,7 @@ class Capped:
                 ["sudo", "-n", "systemd-run", "--scope", "--quiet", "--collect", f"--unit={self.unit}", "-p", f"MemoryMax={limit}", "-p", "MemorySwapMax=0", f"--uid={os.getuid()}", *keep, *command],
                 stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         self.pid = None
+        Capped.running.add(self)
 
     def _read(self, name):
         try:
@@ -125,6 +129,7 @@ class Capped:
                 pass
 
     def stop(self):
+        Capped.running.discard(self)
         if self.alive():
             self.signal(signal.SIGKILL)
         try:
@@ -154,6 +159,21 @@ def get(port, path, timeout=3):
         return None
 
 
+@atexit.register
+def stop_all():
+    for program in list(Capped.running):
+        program.stop()
+
+
+def free(port):
+    """Nothing listens there: what answers at `port` afterwards is the program started next."""
+    s = socket.socket()
+    try:
+        return s.connect_ex(("127.0.0.1", port)) != 0
+    finally:
+        s.close()
+
+
 def up(program, port, path, most=30):
     """Wait until `path` answers. False where the program ended first, or time did."""
     end = time.time() + most
@@ -180,6 +200,8 @@ class Reader:
         self.port = port
         self.starts += 1
         self.link = None
+        if not free(port):
+            raise RuntimeError(f"something listens at port {port} already")
         self.program = Capped(f"{name}-{self.starts}", [f"{programs}/siglake-query", "serve", "--listen", f"127.0.0.1:{port}", *[w for t, url in tables.items() for w in ("--table", f"{t}={url}")], *flags], limit, log or f"{ROOT}/{name}.log")
         if not up(self.program, port, "/metrics"):
             raise RuntimeError(f"the reader did not start: {self.program.said()}")
@@ -187,6 +209,12 @@ class Reader:
     def again(self):
         self.program.stop()
         self.start()
+
+    def beside(self):
+        """Another asker of the same reader, with a link of its own. Its answers' processor time and peak are those of all who ask."""
+        other = copy.copy(self)
+        other.link = None
+        return other
 
     def stop(self):
         self.program.stop()
@@ -251,6 +279,8 @@ class Server:
     def start(self, most=30):
         programs, name, port, run, limit, flags, workers, shape = self.args
         self.starts += 1
+        if not free(port):
+            raise RuntimeError(f"something listens at port {port} already")
         self.program = Capped(f"{name}-{self.starts}", [f"{programs}/siglake", "ingest", "--sink", self.table, "--wal-dir", f"{run}/wal", "--listen", f"127.0.0.1:{port}", "--workers", str(workers), "--ingest-threads", str(workers), *(["--shape", shape] if shape else []), *flags], limit, f"{run}/server.log")
         return up(self.program, port, "/healthz", most)
 

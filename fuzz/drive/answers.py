@@ -1,0 +1,379 @@
+"""Ask questions whose answers are known: the rows are made here, kept in SQLite as well, and each question is asked of both.
+
+    python3 answers.py PROGRAMS[,PROGRAMS…] OUT [--minutes 10] [--tables mixed,groups,values,long,many] [--askers 4] [--shared] [--only WORDS]
+
+Each of the PROGRAMS answers every question: where one is right and another is not, the difference is between the two.
+A question is made of a choice of columns, a condition grown at random, and one of the shapes a question may have
+(rows in an order, the different ones, groups, one line, places in a window, a join by a key, sets of rows). Where rows
+may come in more than one order it is only asked for what every such order gives.
+"""
+import argparse
+import json
+import os
+import queue
+import random
+import re
+import sqlite3
+import sys
+import threading
+import time
+
+import base
+import requests_grown as r
+
+WORDS = "alpha beta gamma delta error failed order charge charged Zürich timeout 100% under_score O'Brien".split()
+
+# A table: how many requests of how many rows, what a server is told, and which rows are long.
+TABLES = {
+    "mixed": dict(requests=20, rows=1000, long=211, most=1 << 20, values=300, flags=["--row-group-rows", "500", "--merge=false"]),
+    "groups": dict(requests=6, rows=2500, long=0, most=0, values=40, flags=["--row-group-rows", "3", "--merge=false"]),
+    "long": dict(requests=8, rows=2500, long=2503, most=24 << 20, values=30, flags=["--merge-factor", "3", "--merge-min-level-rows", "1000"]),
+    "many": dict(requests=8, rows=25000, long=0, most=0, values=8, fresh=1500, flags=["--merge-factor", "3", "--merge-min-level-rows", "1000"]),
+    "values": dict(requests=12, rows=5000, long=0, most=0, values=1200, flags=["--merge-factor", "3", "--merge-min-level-rows", "1000"]),
+}
+
+
+def rows_of(name, seed):
+    """The rows of a table, request by request: (n, ts, sev, svc, body, u, c, m, d)."""
+    t, rng = TABLES[name], random.Random(f"{name}-{seed}")
+    n = 0
+    for k in range(t["requests"]):
+        out = []
+        for i in range(t["rows"]):
+            n += 1
+            body = " ".join(rng.choice(WORDS) for _ in range(rng.randrange(7)))
+            if t["long"] and n % t["long"] == 0:
+                body = (body + " ") + rng.choice("xyzü ") * rng.randrange(1 << 10, t["most"])
+            u = f"{rng.randrange(1 << 40):011x}" + rng.choice("abc") * rng.randrange(t["values"])
+            if t.get("fresh"):  # text no two rows share and nothing makes small
+                u += "%0*x" % (t["fresh"], rng.getrandbits(4 * t["fresh"]))
+            if out and rng.random() < 0.3:
+                u = rng.choice(out)[5]
+            out.append((n, r.BASE_NS + (n * 7919 % 1000003) * 1000 + n % 1000, rng.choice((0, 1, 5, 9, 9, 9, 13, 17, 24)), f"s{k % 3}", body, u, rng.choice(("200", "404", "500", "-1", "")), rng.choice((None, None, "x", "y", "Y", " z")), rng.choice((None, 0, 1, -7, 2 ** 53 + 1, -2 ** 63, 2 ** 63 - 1))))
+        yield f"s{k % 3}", out
+
+
+def make(programs, name, port, seed, label):
+    """The table and its twin. Their addresses."""
+    run = base.make(f"{label}-{name}")
+    server = base.Server(programs, f"{label}-{name}-s", port, run, limit="8G", flags=["--commit-interval-secs", "0.1", "--max-batch-age-secs", "0.3", "--max-segment-age-secs", "0.05", "--max-body-mb", "200", *TABLES[name]["flags"]])
+    if not server.start():
+        raise SystemExit("the server did not start: " + server.program.said())
+    twin = sqlite3.connect(f"{run}/twin.db")
+    twin.execute("create table logs (n integer, ts integer, sev integer, svc text, body text, u text, c text, m text, d integer)")
+    sent = 0
+    for svc, rows in rows_of(name, seed):
+        def one(i):
+            n, ts, sev, _, body, u, c, m, d = rows[i]
+            more = [{"key": b"n", "value": {"int_value": n}}, {"key": b"u", "value": {"string_value": u.encode()}}, {"key": b"c", "value": {"string_value": c.encode()}}]
+            more += [{"key": b"m", "value": {"string_value": m.encode()}}] if m is not None else []
+            more += [{"key": b"d", "value": {"int_value": d}}] if d is not None else []
+            return r.row("logs", None, {"time_unix_nano": ts, "severity_number": sev, "body": {"string_value": body.encode()}, "attributes": more})
+        body = r.request("logs", {1: {"resource": {"attributes": [{"key": b"service.name", "value": {"string_value": svc.encode()}}]}}}, one, len(rows))
+        status, said = server.send(body)
+        if status != 200:
+            raise SystemExit(f"a request of the table got {status} {said}")
+        twin.executemany("insert into logs values (?,?,?,?,?,?,?,?,?)", rows)
+        sent += len(rows)
+        if server.committed(sent, 120) != sent:
+            raise SystemExit("the table's rows were not committed")
+    twin.commit()
+    twin.close()
+    time.sleep(3)
+    server.program.signal(15)
+    server.program.process.wait(60)
+    return server.table, f"{run}/twin.db"
+
+
+# What can be named: how Siglake says it, how the twin does, and what it is.
+COLUMNS = {
+    "n": ("log_attributes_int['n']", "n", "int"), "ts": ("timestamp_ns", "ts", "int"), "sev": ("severity_number", "sev", "int"), "svc": ("service_name", "svc", "text"), "body": ("body", "body", "text"),
+    "u": ("log_attributes['u']", "u", "text"), "c": ("log_attributes['c']", "c", "text"), "m": ("log_attributes['m']", "m", "text"), "d": ("log_attributes_int['d']", "d", "int"),
+    "size": ("length(body)", "length(body)", "int"), "rest": ("substr(body, 3, 40)", "substr(body, 3, 40)", "text"), "low": ("lower(log_attributes['m'])", "lower(m)", "text"), "part": ("substr(log_attributes['u'], 1, 2)", "substr(u, 1, 2)", "text"),
+    "null": ("log_attributes['none']", "null", "text"), "or": ("coalesce(log_attributes['m'], log_attributes['c'])", "coalesce(m, c)", "text"), "tens": ("severity_number % 5", "sev % 5", "int"),
+}
+FEW = ["sev", "svc", "c", "m", "low", "part", "or", "tens", "null", "d"]
+LIMITS = [0, 1, 1, 2, 5, 10, 10, 100, 1000, 1001, 8191, 8192, 8193, 20000, 65536, 10 ** 6, 2 ** 31 - 1, 2 ** 31, 10 ** 12, 2 ** 63 - 1]
+
+
+class Made:
+    """One question, as each of the two is asked it."""
+
+    def __init__(self, rng, sample, most=2 ** 63):
+        self.rng, self.sample, self.limits = rng, sample, [n for n in LIMITS if n <= most]
+        self.kind, self.ours, self.theirs = self.shape()
+
+    def constant(self, c):
+        """A value of the column that is there, or nearly."""
+        rng = self.rng
+        row = rng.choice(self.sample)
+        v = row[c]
+        if COLUMNS[c][2] == "int":
+            v = 0 if v is None else v
+            v = rng.choice((v, v, v, max(v - 1, -2 ** 63), min(v + 1, 2 ** 63 - 1), 0))
+            return str(v) if v > -2 ** 63 else "(-9223372036854775807 - 1)"
+        v = "" if v is None else v[:200]
+        if rng.random() < 0.2:
+            v = v[:rng.randrange(len(v) + 1)] + rng.choice(("", "", "a", "~"))
+        return "'" + v.replace("'", "''") + "'"
+
+    def term(self):
+        rng = self.rng
+        c = rng.choice(list(COLUMNS))
+        ours, theirs, kind = COLUMNS[c]
+        way = rng.random()
+        if way < 0.5:
+            tail = f" {rng.choice(('=', '=', '=', '<>', '<', '<=', '>', '>='))} {self.constant(c)}"
+        elif way < 0.62:
+            tail = rng.choice((" is null", " is not null"))
+        elif way < 0.76:
+            tail = rng.choice((" in (", " not in (")) + ", ".join(self.constant(c) for _ in range(rng.choice((1, 2, 5, 30)))) + rng.choice((")", ")", ", null)"))
+        elif way < 0.86:
+            tail = rng.choice((" between ", " not between ")) + self.constant(c) + " and " + self.constant(c)
+        elif kind == "text":
+            word = rng.choice(WORDS + ["", "a", "xx", "s1"]).replace("'", "''")
+            tail = rng.choice((" like '", " not like '")) + rng.choice(("%", "", "_")) + word + rng.choice(("%", "%", "")) + "'"
+        else:
+            tail = f" is distinct from {self.constant(c)}"
+            return ours + tail, theirs + tail.replace("is distinct from", "is not")
+        return ours + tail, theirs + tail
+
+    def condition(self, depth=2):
+        rng = self.rng
+        if depth == 0 or rng.random() < 0.35:
+            return self.term()
+        if rng.random() < 0.2:
+            a = self.condition(depth - 1)
+            return f"not ({a[0]})", f"not ({a[1]})"
+        word = rng.choice((" and ", " or "))
+        parts = [self.condition(depth - 1) for _ in range(rng.choice((2, 2, 3)))]
+        return tuple("(" + word.join(p[k] for p in parts) + ")" for k in (0, 1))
+
+    def where(self, often=0.7):
+        if self.rng.random() > often:
+            return "", ""
+        a = self.condition()
+        return " where " + a[0], " where " + a[1]
+
+    def limit(self):
+        rng = self.rng
+        if rng.random() < 0.25:
+            return ""
+        return f" limit {rng.choice(self.limits)}" + (f" offset {rng.choice(self.limits)}" if rng.random() < 0.4 else "")
+
+    def said(self, names):
+        return tuple(", ".join(f"{COLUMNS[c][k]} as {self.named(c)}" for c in names) for k in (0, 1))
+
+    @staticmethod
+    def named(c):
+        return "k_" + c
+
+    def order(self, keys):
+        return " order by " + ", ".join(f"{k} {self.rng.choice(('asc', 'desc'))} nulls {self.rng.choice(('first', 'last'))}" for k in keys)
+
+    def aggregates(self):
+        rng, out = self.rng, []
+        for i in range(rng.choice((1, 1, 2, 3))):
+            c = rng.choice([c for c in COLUMNS if c not in ("null",)])
+            ours, theirs, kind = COLUMNS[c]
+            if rng.random() < 0.3:
+                pair = ("count(*)", "count(*)")
+            elif kind == "int" and c not in ("ts", "d") and rng.random() < 0.4:
+                pair = (f"sum({ours})", f"sum({theirs})")
+            else:
+                f = rng.choice(("max", "min", "max", "count", "count(distinct"))
+                pair = tuple(f"{f}({x})" if "(" not in f else f"count(distinct {x})" for x in (ours, theirs))
+            if rng.random() < 0.12:
+                a = self.term()
+                pair = tuple(p + f" filter (where {x})" for p, x in zip(pair, a))
+            out.append(tuple(f"{p} as v{i}" for p in pair))
+        return out
+
+    def shape(self):
+        rng = self.rng
+        w = self.where()
+        two = lambda f: (f(0), f(1))
+        kind = rng.choice(("rows", "rows", "rows", "ties", "different", "different", "groups", "groups", "groups", "line", "line", "window", "join", "sets"))
+        if kind == "rows":  # in an order that is whole, the row's own number being last
+            cols = rng.sample(list(COLUMNS), rng.choice((1, 2, 3, 5)))
+            keys = rng.sample(cols, rng.randrange(len(cols) + 1))
+            s = self.said(dict.fromkeys(cols + ["n"]))
+            tail = self.order([self.named(c) for c in keys if c != "n"] + [self.named("n")]) + self.limit()
+            return kind, *two(lambda k: f"select {s[k]} from logs{w[k]}{tail}")
+        if kind == "ties":  # rows alike in all that is ordered by: nothing else is shown
+            cols = rng.sample(list(COLUMNS), rng.choice((1, 1, 2)))
+            s = self.said(cols)
+            tail = self.order([self.named(c) for c in cols]) + self.limit()
+            return kind, *two(lambda k: f"select {s[k]} from logs{w[k]}{tail}")
+        if kind == "different":
+            cols = rng.sample(list(COLUMNS), rng.choice((1, 1, 2, 3)))
+            s = self.said(cols)
+            tail = self.order(rng.sample([self.named(c) for c in cols], len(cols))) + self.limit()
+            return kind, *two(lambda k: f"select distinct {s[k]} from logs{w[k]}{tail}")
+        if kind == "groups":
+            cols = rng.sample(FEW + ["u", "u", "body"], rng.choice((1, 1, 2)))
+            cols = list(dict.fromkeys(cols))
+            s, aggs = self.said(cols), self.aggregates()
+            keys = [self.named(c) for c in cols]
+            order = self.order((["v0"] if rng.random() < 0.6 else []) + keys)
+            having = rng.choice(("", "", "", " having count(*) > 1", " having count(*) = 1"))
+            by = ", ".join(str(i + 1) for i in range(len(cols)))
+            tail = f" group by {by}{having}{order}{self.limit()}"
+            return kind, *two(lambda k: f"select {s[k]}, {', '.join(a[k] for a in aggs)} from logs{w[k]}{tail}")
+        if kind == "line":
+            aggs = self.aggregates()
+            return kind, *two(lambda k: f"select {', '.join(a[k] for a in aggs)} from logs{w[k]}")
+        if kind == "window":
+            c, d = rng.choice(FEW), rng.choice(("ts", "size", "u", "sev"))
+            way = rng.choice(("asc", "desc"))
+            f = rng.choice(("row_number()", "rank()", "dense_rank()", "count(*)", "sum(k_sev)", "max(k_u)", "lag(k_n)"))
+            over = f"{f} over (partition by k_{c} order by k_{d} {way} nulls last, k_n)"
+            s = self.said(dict.fromkeys(["n", "sev", "u", c, d]))
+            most = rng.choice((1, 2, 10))
+            tail = f" order by k_n{self.limit()}"
+            if f in ("row_number()", "rank()", "dense_rank()") and rng.random() < 0.6:
+                return kind, *two(lambda k: f"select k_n, p from (select k_n, {over} as p from (select {s[k]} from logs{w[k]}) a) b where p <= {most}{tail}")
+            return kind, *two(lambda k: f"select k_n, {over} as p from (select {s[k]} from logs{w[k]}) a{tail}")
+        if kind == "join":
+            c, v = rng.choice(("n", "u", "ts")), self.where(1.0)
+            join = rng.choice(("join", "left join", "join"))
+            return kind, *two(lambda k: f"select count(*) as v0, count(b.x) as v1, max(a.x) as v2 from (select {COLUMNS[c][k]} as x from logs{w[k]}) a {join} (select distinct {COLUMNS[c][k]} as x from logs{v[k]}) b on a.x = b.x")
+        c, v = rng.choice(list(COLUMNS)), self.where(1.0)
+        word = rng.choice(("union", "union all", "except", "intersect"))
+        tail = self.order(["x"]) + self.limit()
+        return kind, *two(lambda k: f"select x from (select {COLUMNS[c][k]} as x from logs{w[k]} {word} select {COLUMNS[c][k]} as x from logs{v[k]}) a{tail}")
+
+
+def twin_of(path):
+    c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
+    c.execute("pragma case_sensitive_like = on")
+    c.create_function("lower", 1, lambda s: None if s is None else s.lower(), deterministic=True)
+    return c
+
+
+def right(answer, true):
+    """None where the answer is the twin's; else what is different."""
+    if answer.status != 200:
+        return f"status {answer.status}"
+    said = json.loads(answer.body)
+    cols = said["columns"]
+    have = [tuple(row.get(c) for c in cols) for row in said["rows"]]
+    want = true[:len(have)] if said["truncated"] else true
+    if len(have) != len(want):
+        return f"{len(have)} rows for {len(want)}"
+    for i, (a, b) in enumerate(zip(have, want)):
+        if a != tuple(b):
+            return f"row {i} is {str(a)[:120]} for {str(tuple(b))[:120]}"
+    return None
+
+
+def work(*given):
+    count = given[5]
+    try:
+        asks(*given)
+    except BaseException as e:  # an asker that fell silent is no asker that found nothing
+        count["ASKER FAILED: " + repr(e)[:300]] = 1
+        raise
+
+
+def asks(k, args, tables, readers, found, count, lock, end, shared):
+    rng = random.Random(f"{args.seed}-{k}")
+    names = list(tables)
+    twins = {t: twin_of(tables[t][1]) for t in names}
+    samples = {}
+    for t in names:
+        rows = twins[t].execute("select " + ", ".join(COLUMNS[c][1] for c in COLUMNS if c != "null") + ", null from logs order by random() limit 400").fetchall()
+        keys = [c for c in COLUMNS if c != "null"] + ["null"]
+        samples[t] = [dict(zip(keys, row)) for row in rows]
+    # A reader of each of the programs for each table, the asker's own.
+    mine = {}
+    while time.time() < end:
+        t = rng.choice(names)
+        q = Made(rng, samples[t], args.most_limit)
+        if args.only and q.kind not in args.only.split(","):
+            continue
+        try:
+            true = twins[t].execute(q.theirs).fetchall()
+        except (sqlite3.Error, OverflowError) as e:
+            with lock:
+                count[f"the twin: {str(e)[:60]}"] = count.get(f"the twin: {str(e)[:60]}", 0) + 1
+            continue
+        for p, (label, programs) in enumerate(readers.items()):
+            if args.shared:
+                with shared[2]:
+                    if (t, label) not in shared[0] or not shared[0][t, label].program.alive():
+                        shared[1][t, label] = shared[1].get((t, label), 0) + 1
+                        shared[0][t, label] = base.Reader(programs, f"{args.label}-all-{t}-{label}-{shared[1][t, label]}", args.port + 4 * names.index(t) + p, {"logs": tables[t][0]}, limit=args.limit)
+                    if mine.get((t, label), (None, 0))[1] != shared[1][t, label]:
+                        mine[t, label] = shared[0][t, label].beside(), shared[1][t, label]
+                reader = mine[t, label][0]
+            else:
+                if (t, label) not in mine:
+                    mine[t, label] = base.Reader(programs, f"{args.label}-{k}-{t}-{label}", args.port + 40 * k + 4 * names.index(t) + p, {"logs": tables[t][0]}, limit=args.limit)
+                reader = mine[t, label]
+            a = reader.ask(q.ours, seconds=20, whole=True)
+            wrong = right(a, true)
+            if a.status in ("ENDED", "CUT") and not args.shared:
+                reader.again()
+            with lock:
+                count[label, q.kind] = count.get((label, q.kind), 0) + 1
+                if wrong:
+                    said = a.body.decode(errors="replace")[:300] if a.status != 200 else ""
+                    sort = wrong if wrong.startswith("status") else "another number of rows" if " rows for " in wrong else "a row that is not so"
+                    if said.startswith("{"):
+                        sort += " " + re.sub(r"[0-9]+", "0", json.loads(a.body)["error"])[:60]
+                    found.add(f"{label} {t} {q.kind}: {sort}", len(q.ours), {"wrong": wrong, "table": t, "said": said, "seconds": round(a.seconds, 2), "gib": a.peak and round(a.peak / 2 ** 30, 2)}, q.ours + "\n-- the twin:\n" + q.theirs)
+    for reader in mine.values() if not args.shared else ():
+        reader.stop()
+
+
+def base_resident(reader):
+    reader.program.forget_peak()
+    return reader.program.peak()
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("programs")
+    p.add_argument("out")
+    p.add_argument("--minutes", type=float, default=10)
+    p.add_argument("--tables", default="mixed,groups,values")
+    p.add_argument("--askers", type=int, default=4)
+    p.add_argument("--limit", default="6G")
+    p.add_argument("--port", type=int, default=18000)
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--label", default="answers")
+    p.add_argument("--writer", help="the programs that make the tables, if not the first")
+    p.add_argument("--shared", action="store_true", help="all ask one reader of each of the programs at once, and not each their own")
+    p.add_argument("--most-limit", type=int, default=2 ** 63, help="the largest limit and offset a question may say")
+    p.add_argument("--made", help="the label of a run before this one, whose tables are asked again")
+    p.add_argument("--only")
+    p.add_argument("--allowed")
+    args = p.parse_args()
+    r.load()
+    readers = {os.path.basename(x.rstrip("/")): x for x in args.programs.split(",")}
+    os.makedirs(args.out, exist_ok=True)
+    tables = {t: (f"file://{base.place(args.made + '-' + t)}/t/logs", f"{base.place(args.made + '-' + t)}/twin.db") for t in args.tables.split(",")} if args.made else {t: make(args.writer or args.programs.split(",")[0], t, args.port + 900, args.seed, args.label) for t in args.tables.split(",")}
+    print(json.dumps({"tables": tables}), flush=True)
+    found, count, lock = base.Found(args.out, "answers", base.allowed(args.allowed) if args.allowed else None), {}, threading.Lock()
+    shared = {}, {}, threading.Lock()  # the readers all ask, how often each was started, and who may start one
+    end = time.time() + args.minutes * 60
+    crew = [threading.Thread(target=work, args=(k, args, tables, readers, found, count, lock, end, shared)) for k in range(args.askers)]
+    for c in crew:
+        c.start()
+    for c in crew:
+        c.join()
+    for (t, label), reader in shared[0].items():
+        busy = reader.busy()
+        if busy is not None and busy > 0.2:
+            found.add(f"{label} {t}: busy with nobody asking", 0, {"wrong": f"{busy:.2f} processors", "table": t}, "the last of what was asked")
+        count[f"{label} {t}: starts, and GiB resident after"] = shared[1][t, label], round((base_resident(reader) or 0) / 2 ** 30, 2)
+        reader.stop()
+    found.write()
+    print(json.dumps({"asked": {" ".join(k) if isinstance(k, tuple) else k: v for k, v in sorted(count.items(), key=str)}, "kinds of fault": {g: v[3] for g, v in sorted(found.groups.items())}}, indent=1))
+    if any(str(k).startswith("ASKER") for k in count) or not any(isinstance(k, tuple) for k in count):
+        raise SystemExit("an asker failed, or nothing was asked: this run says nothing")
+
+
+if __name__ == "__main__":
+    main()
