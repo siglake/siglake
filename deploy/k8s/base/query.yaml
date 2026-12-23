@@ -81,9 +81,15 @@ spec:
             httpGet: {path: /readyz, port: http}
             periodSeconds: 2
             failureThreshold: 2
+          # Says no once questions that no one asks any longer have so many
+          # of its threads that it is to be started again (docs/running.md,
+          # "Questions left at work"), and not of a reader that is busy.
+          # /readyz says no with it, so that others are asked meanwhile. A
+          # reader of 1.0.1 has no /healthz: it asked for the port alone.
           livenessProbe:
-            tcpSocket: {port: http}
+            httpGet: {path: /healthz, port: http}
             periodSeconds: 10
+            timeoutSeconds: 5
             failureThreshold: 6
           lifecycle:
             preStop:

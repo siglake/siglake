@@ -2218,6 +2218,7 @@ mod tests {
             (Method::GET, "/heap"),
             (Method::GET, "/heap/allocator"),
             (Method::GET, "/readyz"),
+            (Method::GET, "/healthz"),
             (Method::GET, "/api/v1/version"),
             (Method::POST, PATH),
             (Method::GET, "/api/v1/sql"),
@@ -2233,7 +2234,7 @@ mod tests {
             assert_eq!(ask(method.clone(), path).await, not_found, "{method} {path}");
         }
         // Asked from outside, the reader answers some of those: it is here that they are not asked.
-        for path in ["/stats", "/metrics", "/api/v1/version", "/readyz"] {
+        for path in ["/stats", "/metrics", "/api/v1/version", "/readyz", "/healthz"] {
             assert_eq!(sent(&endpoint, Request::get(path), "").await.0, StatusCode::OK, "{path}");
         }
         assert_eq!(asked(&endpoint, legacy("tools/list", json!({}))).await.0, StatusCode::OK);

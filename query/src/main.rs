@@ -526,6 +526,21 @@ enum Command {
         /// names, and without either no workspace is held to anything.
         #[arg(long)]
         limits: Option<std::path::PathBuf>,
+        /// Threads beside those it answers with, which sleep until some of
+        /// those have been in one turn of a question for half a second, as
+        /// the making of a costly plan is one, and are let in for them then,
+        /// so that others are answered meanwhile. As many more plans may be
+        /// made at once, and nothing counts what they hold: a reader of 8 GiB
+        /// with 64 was ended for its memory where one with none lived. Told
+        /// nothing, none.
+        #[arg(long)]
+        spare_threads: Option<usize>,
+        /// Say at `/healthz` that the reader is not well (503), to be started
+        /// again, once so many questions whose askers are gone are still at
+        /// work, each with a thread. Told nothing: one more than three
+        /// quarters of the threads it answers with. 0: never.
+        #[arg(long)]
+        unwell_at: Option<usize>,
     },
     /// Run one query and print its reply.
     Sql {
@@ -676,7 +691,7 @@ fn main() -> Result<()> {
         }
     }
     match cli.command {
-        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow } => {
+        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow, spare_threads, unwell_at } => {
             let mut limits = siglake_query::server::Limits {
                 question_bytes: max_question_bytes,
                 time: (max_seconds > 0.0).then(|| std::time::Duration::from_secs_f64(max_seconds)),
@@ -717,7 +732,8 @@ fn main() -> Result<()> {
             if !no_mcp {
                 eprintln!("the Model Context Protocol is answered at /mcp, to whoever a question is answered");
             }
-            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).thread_stack_size(siglake_query::chains::STACK_BYTES).enable_all().build()?;
+            let at_work = siglake_query::server::Threads::of(threads, spare_threads, unwell_at);
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(threads + at_work.spare).thread_stack_size(siglake_query::chains::STACK_BYTES).enable_all().build()?;
             let served = runtime.block_on(async {
                 if store_check {
                     let (took, said) = engine.reach_stores().await;
@@ -732,6 +748,7 @@ fn main() -> Result<()> {
                 let endpoint = siglake_query::server::Endpoint::held_to(engine.clone(), tokens, ready_unread, limits, held_to);
                 endpoint.mcp.told(siglake_query::server::mcp::Settings::of(!no_mcp, mcp_max_rows, mcp_max_bytes, limits.time));
                 endpoint.allows(allowed);
+                endpoint.threads(at_work);
                 siglake_query::server::serve(endpoint, listen).await
             });
             if served.is_ok() {

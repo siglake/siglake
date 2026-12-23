@@ -89,6 +89,11 @@
   stored of it, or, where all of them are no request this server takes, with
   its first alone, as that release would have: the start then says so in its
   log, with the bytes and the rows that are left out.
+- **The manifest's liveness probe of a reader asks `/healthz`**, which 1.0.1
+  and 1.0.0 answer with 404: they were asked whether the port is open. Where
+  you put an image of those back, put the manifest of that release back with
+  it, or Kubernetes starts the reader again about every minute. Why is under
+  Fixed.
 - **A server holds its `--wal-dir`**, by a lock on the directory and on a
   file `held` that it makes there. A server of 1.0.1 or 1.0.0 on the same
   directory takes no hold and is not stopped by one: do not run the two
@@ -2720,6 +2725,31 @@
   threads. Of keys of 1,000 bytes and a limit of 10,000 a reader of 8 GiB on
   16 processors has room for eight at once, and of sixteen asked together
   between two and all were answered.
+- **A reader whose threads are held by questions that no one asks any longer
+  says so, and is started again.** The making of a plan is one turn of a
+  thread that answers questions, and a question whose asker is gone ends when
+  its turn does. So one whose plan has no end keeps its thread for good. In
+  1.0.1 sixteen such questions of 3 KB, `with`s over one another, at once or
+  one after another, had every thread of a reader on 16 processors: it
+  answered nobody from then on, `/readyz` went on saying that it was ready,
+  and nothing started it again. Such questions as are known are refused before
+  they are planned now (`--max-planning-seconds`). Should another get through,
+  or that bound be lifted: those whose askers are gone and that are still at
+  work are counted (`siglake_query_questions_left_at_work`), give their places
+  back, and the log tells of them by their time, length and digest, without
+  their text. With 13 of them on 16 processors (`--unwell-at`) the reader says
+  at `/healthz`, which is new to it, and at `/readyz` that it is not well. The
+  manifest's liveness probe asks the first of them now: Kubernetes starts the
+  reader again after about a minute, and gives it no questions meanwhile.
+  Nothing else starts a reader again: without an orchestrator, watch the
+  count. **What is left**: a plan that is being made is not ended, and sixteen
+  without an end stop the reader until it is started again. A reader may be
+  given threads to spare (`--spare-threads`), which have it go on answering
+  meanwhile, and let more plans be made at once than its memory may bear: it
+  has none unless told ("Questions left at work" in docs/running.md). Ordinary
+  questions take as long as they did: of four kinds, asked by 16 and by 64 at
+  once, the answers a second are the same within 2 in 100, and the middle
+  answer took no more than 2 in 100 longer.
 - **The question that holds the most is given up before the system ends the
   reader for it.** Some steps of a question take memory that they do not
   count. In 1.0.0 and 1.0.1 one question at such a step (`array_agg` of long

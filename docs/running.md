@@ -676,9 +676,9 @@ asked under closes it (where a reader is only ever asked under
 addresses, `--allow localhost` names nothing new and has every other
 name refused). Tokens close what asks for a token: the rows, the names
 of the tables and what the reader says of itself at length. `/readyz`,
-`/api/v1/version` and `/metrics` but for its lines that name tables ask
-for none, and a page reads them so on a reader with tokens too, until
-names are listed there.
+`/healthz`, `/api/v1/version` and `/metrics` but for its lines that name
+tables ask for none, and a page reads them so on a reader with tokens
+too, until names are listed there.
 
 **What a page has a browser fetch without reading it.** A browser sends
 no `Origin` with a GET that a page does not read: an image, a script, a
@@ -732,9 +732,9 @@ told that they may read, as above, and what their browser asks ahead,
 which it sends without the token, is answered before the token is asked
 for. Told of a name, it holds every request to the name it asks under
 as a reader without tokens does once names are listed: at every
-address, `/readyz`, `/api/v1/version` and `/metrics` among them, and
-before a token is looked at. Told of no name it holds none, on loopback
-either. `/mcp` alone refuses an origin it was not told of with tokens
+address, `/readyz`, `/healthz`, `/api/v1/version` and `/metrics` among
+them, and before a token is looked at. Told of no name it holds none, on
+loopback either. `/mcp` alone refuses an origin it was not told of with tokens
 as without ([mcp.md](mcp.md#over-http-from-the-reader-itself)).
 
 `siglake_query_requests_refused{why="origin"}` and `{why="name"}` count
@@ -1282,6 +1282,8 @@ For `siglake query`:
 | `--mcp-max-bytes` | 1 MiB | The most bytes of rows a call at `/mcp` may ask for; it is answered 32,768 unless it says. The reader holds an answer whole until it is sent: its rows 2.0 times over, and up to 3.0 where they are full of what JSON escapes; more while it is made ([mcp.md](mcp.md#what-a-call-may-take)). |
 | `--limits` | `SIGLAKE_LIMITS`, or none | The file of limits a server is given ([what a workspace may ask at once](#what-a-workspace-may-ask-at-once)): of it a reader takes `questions_at_once`. |
 | `--max-questions` | four a thread | Questions answered at once; one more is told to come back (503, `Retry-After: 1`). A question that failed keeps its place while its reply waits for what it held to be given back and for the steps of its plan that are there still to end ([what a question may take](sql-endpoint.md#what-a-question-may-take)). Unless told, four for each thread the reader answers with (64 on 16 processors), past which the answers a second fall and every answer waits longer; 0 is no most. |
+| `--spare-threads` | 0: none | Threads beside those the reader answers with, which sleep until some of those have been in one turn of a question for half a second and are let in for them then, so that others are answered meanwhile. What they cost: [questions left at work](#questions-left-at-work). |
+| `--unwell-at` | one more than three quarters of the threads | Questions whose askers are gone and that are still at work, from which on the reader says at `/healthz` that it is not well (13 on 16 processors, 2 on two and 1 on one: [questions left at work](#questions-left-at-work)). 0: it never does. |
 | `--long-mib` | 0: no question is long by its bytes | Mebibytes a question's scans may read, by its plan at the most, past which it is a long question ([holding long questions apart](#holding-long-questions-apart)); one that has read as much of the store is a long one from then on. With this, `--long-rows` and `--long-after-s` all 0, no question is held apart and the settings below do nothing. |
 | `--long-rows` | 0: none is long by its rows | Rows a question's scans may hand a grouping, by its plan, past which it is a long question. |
 | `--long-after-s` | 0: none is long by its time | Seconds a question may run before it is counted a long one. |
@@ -1797,17 +1799,18 @@ what it read of the store.
 
 ## What to watch
 
-Every role answers `GET /metrics` (Prometheus text) and `/stats` (JSON).
-The server and the compactor answer `/healthz`, which says the process is
-alive. The server and the reader answer `/readyz`: a reader says it is ready
-once it has read its tables' lists of files, and with a catalog once the
-catalog has answered; a server of several tables once the catalog has
-answered and the tables an earlier run left rows of in its log are open.
-Either goes on saying so when the catalog goes away later. A compactor
-answers only where it is told to listen (`--listen`). A reader answers
-these on two threads of its own, on which no question runs: a question
-that has every processor does not keep `/readyz` waiting, and Kubernetes
-does not take a reader out for one asker's question.
+Every role answers `GET /metrics` (Prometheus text), `/stats` (JSON) and
+`/healthz`, which says that the process is alive, and says no of a reader that
+is to be started again ([questions left at work](#questions-left-at-work)).
+The server and the reader answer `/readyz`: a reader says it is ready once it
+has read its tables' lists of files, and with a catalog once the catalog has
+answered; a server of several tables once the catalog has answered and the
+tables an earlier run left rows of in its log are open. Either goes on saying
+so when the catalog goes away later. A reader whose `/healthz` says no is not
+ready either. A compactor answers only where it is told to listen
+(`--listen`). A reader answers these on two threads of its own, on which no
+question runs: a question that has every processor does not keep `/readyz`
+waiting, and Kubernetes does not take a reader out for one asker's question.
 
 - **Ingest** grows with processor use: at full rate every processor of a
   server is at work. Per table, `siglake_table_requests`,
@@ -1995,6 +1998,83 @@ does not take a reader out for one asker's question.
   keeps was let go of for it). A reader whose scans wait for
   long, or that gives questions up for memory, wants more memory or more
   readers beside it.
+
+### Questions left at work
+
+A question whose asker is gone, or was told that its time is over, ends when
+the turn it is in on a thread does. That is within milliseconds for most, and
+within seconds for one over many files whose columns take long to work out.
+But the making of a plan is one turn, and nothing can stop it from outside: a
+question whose plan has no end in any time one would wait keeps its thread,
+and a processor's time, until the reader ends. What the reader reckons to take
+long to plan it refuses before it is planned (`--max-planning-seconds`), and
+every question of that kind that was known when this was written is refused
+so. What follows is for one that is let through all the same, or where that
+bound is lifted. `siglake_query_questions_left_at_work` is how many questions
+there are now whose askers are gone and that a thread is still in a turn of,
+half a second later. They have given back their places among the questions
+answered at once.
+
+**With as many of them as it has threads a reader answers no question any
+more.** So from `--unwell-at` of them on (13 on 16 processors, where fewer
+than a quarter of the threads are left) it answers `/healthz` with 503, half a
+second to a second after so many askers have gone, and says so in its log. The
+manifest's liveness probe asks for that every 10 seconds, and after six such
+answers in a row Kubernetes starts the reader again: about a minute, in which
+a reader that has no thread left answers no question. `/readyz` says no with
+it, so that in that minute questions go to the other readers; where there is
+no other, whoever asks is told at once that there is none, and does not wait
+for one that answers nobody. A reader that has fewer of them goes on with the
+threads it has left. On a reader of one thread the number is 1 and on one of
+two it is 2, since with more it would never be said: there one or two such
+questions, or costly ones that are asked and given up again and again, have
+the reader started again after a minute.
+
+**A reader that runs without an orchestrator is started again by nothing**:
+watch the gauge there, and start the reader again when it stays above none.
+
+Questions whose askers still wait are not counted, however long they take: a
+reader that is busy is well. Counted is a question's own work and not that of
+its scans, which ends by itself: many askers of a costly question over many
+files, gone at once, can have `/healthz` and `/readyz` say no for a second or
+so, which is less than either probe of the manifest asks for.
+
+**Spare threads** (`--spare-threads`, none unless told) have the reader go on
+answering meanwhile. They sleep until threads have been half a second in their
+turns while questions wait for one, and as many as those are let in;
+`siglake_query_spare_threads_let_in` says how many are, of
+`siglake_query_spare_threads`. `/healthz` says no from the same number of
+questions on, with them or without. Give a reader few of them, and only one
+that has memory to spare. What they are worth, and what they cost, on 16
+processors:
+
+| | none | 64 spare threads |
+|---|---|---|
+| The slowest answer to a short question, asked once a second beside one asker of a question over many files whose columns take long to work out | 4.3 s | 0.2 s |
+| The same beside sixteen | one not answered within 5 s | 0.7 s |
+| The same beside 64 askers of a question of eight steps that is costly to plan | 1.4 s | 0.1 s |
+| An answer beside 32 questions left at work whose plans have no end | none | 0.01 s |
+| 64 askers at once of one of nine steps (2 s and 0.3 to 0.4 GiB for one asker), a reader of 8 GiB | lives, 3.4 and 4.8 GiB held | **ended for its memory in 4 to 5 s**, in 4 of 4 runs |
+| The middle answer to a short question, 64 askers of it at once and nothing else | 1.02 and 14.5 ms | 1.09 and 15.7 ms, none let in |
+
+The fifth line is why a reader has none unless told. The making of a plan is
+one turn, so no more plans are made at once than there are threads, and
+nothing counts what a plan holds while it is made: with spare threads as many
+more are made at once as are let in, and the reader's limits on memory do not
+see them. And spare threads go by how long a thread has worked and not by what
+it does, which the runtime says once in 61 turns: honest questions whose turns
+take 8 ms and more, with others waiting, may have them let in as well, and
+there are more threads than processors for that while.
+
+The log tells of the first of them, and no more than once a minute of another:
+when it was asked, its length in bytes, the workspaces it names, and the first
+twelve digits of the SHA-256 of its text. The text is not said, since it holds
+what its asker looked for. Whoever may have asked it can reckon the same of
+the `query` they sent:
+
+```bash
+printf %s "$query" | sha256sum | cut -c1-12
+```
 
 ## Memory
 
