@@ -53,7 +53,7 @@
   `question`), where 1.0.1 planned it for a minute or for as long as the
   memory lasted: a column cleaned by a `case` in more than 15 `with`s one
   upon another and then filtered by is one, and it is refused at 16, which
-  1.0.1 answered in 10 s with 1.7 GB. How much is planned for one question
+  1.0.1 answered in 14 s with 1.7 GiB. How much is planned for one question
   is `--max-planning-seconds`, 10 unless told: a reader started with more
   answers more of them, and with 0 all that 1.0.1 did but what is too deep.
   The bounds are in "What a question may take" in docs/sql-endpoint.md, and
@@ -2564,63 +2564,88 @@
   so. Neither the end of `timeout_ms` nor the asker's leaving ended any of
   these. A question is now looked at four times: before it is parsed, before
   a plan is made of it, before the plan is optimized and after. More than
-  2,000 operators over one another in one expression, as it is written or
-  once its columns are written out, 500 `select`s, joins, listed tables,
-  windows and set operations over one another, 5,000 `with`s or some 16 in
-  one another is refused (400, kind `question`), and so is an `explain` of
-  an `explain`, what has some 17 `position(` in one another, and a statement
-  that does not read, before a plan is made of it. So is a question the
-  reader reckons to take more than ten seconds or about a GiB to plan: one
-  of more than 15,000,000 parts as it is planned, of 1,500 joins, of types
-  with more than 3,000,000 fields, or whose texts hold what a column does
-  more than 4,000 times. Those four are moved together by
-  `--max-planning-seconds`, and lifted by 0. A refusal says what was too
-  much, what to ask instead and which setting it is. What they let through
-  was planned in eleven seconds at the most on an AWS m9gd.4xlarge and held
-  no more than some 1.4 GiB, of all that was tried but one: a list of very
-  many values (`a in (1, 2, ...)`) has no bound but the question's length.
-  50,000 of them took 0.3 s asked of a column and 49 s asked of an attribute
-  (`log_attributes['k'] in (...)`), as in 1.0.1.
+  2,000 operators over one another in one expression, as it is written or once
+  its columns are written out, 500 `select`s, joins, listed tables, windows
+  and set operations over one another, 120 aggregates or windows over all rows
+  over one another, 5,000 `with`s or some 16 in one another is refused (400,
+  kind `question`), and so is an `explain` of an `explain`, what has some 17
+  `position(` in one another, and a statement that does not read, before a
+  plan is made of it. So is a question the reader reckons to take more than
+  ten seconds or about a GiB to plan: one of more than 15,000,000 parts as it
+  is planned, of 1,500 joins, of 10,000 sets of columns that rows are grouped
+  by, of types with more than 3,000,000 fields, or whose texts hold what a
+  column does more than 4,000 times. Those five are moved together by
+  `--max-planning-seconds`, and lifted by 0. A refusal says what was too much,
+  what to ask instead and which setting it is. What they let through was
+  planned in twelve seconds at the most on an AWS m9gd.4xlarge and held no
+  more than some 1.4 GiB over a table of few files. A plan holds some 2 kB
+  beside that for each row group of each scan in it, as in 1.0.1, and no bound
+  here counts them: 500 `select`s over a table of 5,000 row groups hold 5 GiB,
+  and the mark of the reader's memory is what refuses them (507).
   Every thread that parses, plans or answers has a stack of 64 MiB, of which
   it holds in memory only what it has used. Of each kind of chain that was
   tried, whatever its terms are (`a = 1`, `t.a = 1`, `m['k'] = 'v'`), as many
   are answered as 1.0.1 answered before it ended, or more, but where the next
-  lines say less. What 1.0.1 answered and this refuses unless it is told to
-  plan longer, each at the first size refused, and what 1.0.1 took for it:
+  lines say less. Among what ended 1.0.1 and is answered: 498 counts put
+  together by `union all`, 160 `with`s of a model one upon another, a `case`
+  of 2,100 `when`s, 1,990 `not like`s and 1,500 pairs (`(a = 'x' and b = 'y')
+  or ...`). What 1.0.1 answered and this refuses unless it is told to plan
+  longer, each at the first size refused, and what 1.0.1 took for it:
   - asked for by a filter, with a `with` for each step: 20 that double a
-    number (13.7 s), 19 whose `case` does (15 s), 16 that clean a column by
-    a `case` (9.6 s and 1.7 GiB), 15 by `coalesce(a, b)` (7.7 s and 1.3
-    GiB), 10 by `coalesce(nullif(trim(a), ''), b)` (9.7 s), 14 by a `case`
-    of `trim` (26 s); a `max`, or an `order by` with a `limit`, of 22 that
-    double (4.8 s and 13 s, 1.6 and 2.1 GiB);
+    number (13.7 s), 16 that clean a column by a `case` (13.5 s and 1.7 GiB),
+    15 by `coalesce(a, b)` (7.7 s and 1.3 GiB), 10 by
+    `coalesce(nullif(trim(a), ''), b)` (9.7 s), 14 by a `case` of `trim` (26
+    s); a `max`, or an `order by` with a `limit`, of 22 that double (4.8 s and
+    13 s, 1.6 and 2.1 GiB) or of 16 that clean by a `case` (9.7 s and 1.5
+    GiB);
   - a `with` for each step that names the one before twice: 16 united (5.8 s
     and 1.6 GiB; 17 that nothing names, 0.5 s), 11 joined or asked by `in`
     (0.5 and 0.7 s and 0.6 GiB, and 4 GiB with huge pages on), a share of a
-    total 14 deep (17 s and 1.9 GiB), a funnel of 56 steps, each counted
-    (3.9 s and 5.2 GiB);
-  - a `cube` of 21 columns (10.5 s and 4 GiB, most of it rows);
-  - what rows are put in order or told apart by: a row told from others by
-    89 columns in one text (11.5 s); after another key, 308 columns added up
-    in an `order by` (11 s), 264 with a key after them (12 s), 367 in a
-    window's (11 s) and 213 in a `partition by` (6 s); and where two columns
-    beside it are known to be equal, 194 in an `order by` (11 s), 176 in a
-    window's (10 s), 153 in a `partition by` (9.7 s) and 297 in a `group by`
-    (11 s);
+    total 14 deep (17 s and 1.9 GiB), a funnel of 56 steps, each counted (3.9
+    s and 5.2 GiB);
+  - a `cube` of 14 columns (8.4 s and 4.5 GiB over 200,000 rows on 16 threads;
+    one of 16 ended a reader of 8 GiB, and so did `explain` of 2,400 sets
+    written out, 61 kB), and `explain` of 900 sets that are each a column of
+    their own (1.9 s and 1.2 GiB; asked, no more than 64 columns are
+    answered);
+  - what rows are put in order or told apart by: a row told from others by 91
+    columns in one text (12.8 s), and rows in the order of time and then of
+    118 in one text (8.1 s); after another key, 282 columns added up in an
+    `order by` (7.8 s), 236 with a key after them (7.3 s), 324 in a window's
+    (6.9 s) and 217 in a `partition by` (6.5 s); where two columns beside it
+    are known to be equal, or one is another and one more (`select a, a + 1 as
+    b from t order by a + a + ...`), 144 in an `order by` (11.4 s, and 26 s
+    for 192), 121 that are each multiplied (11 s), 161 in a window's (7.0 s),
+    140 in a `partition by` (6.7 s) and 270 in a `group by` (7.5 s); and where
+    a window numbers rows by such a sum, 386 with `where n = 1` over it (9.3
+    s), 374 with a join (6.3 s) and 542 with a `select` that makes a column of
+    another (7.3 s);
+  - a list that rows are filtered by, `a in (1, 2, ...)`, of 35,400 numbers (6
+    s) or texts (7.6 s), or of 25,000 asked of an attribute (11 s), which
+    grows with the square of them: `a in (select * from (values (1), (2),
+    ...))` has no such bound;
   - structs of a column twice, 17 one in another of which nothing is asked
     (0.1 s) and 15 that are selected (5.1 s), or 14 that are grouped by (22
-    s); a text put to itself 12 times (9 ms of one letter, and 4,096 times
-    the text there is of any);
-  - in one expression: 16 `coalesce`s one in another in a `where` (0.3 s,
-    and 4.9 s and 2.4 GiB for 20), 18 `between`s (5 s), 19 casts to a text
-    whose `length` is taken (0.1 s, and 2.2 s and 3.8 GiB for 23), 21
-    comparisons each cast to a number (2.6 s, and 10.6 s for 23), 410 lists
-    joined by `||` (9.8 s) and 353 slices of slices (5.2 s).
+    s); a text put to itself 12 times (9 ms of one letter, and 4,096 times the
+    text there is of any);
+  - in one expression: `coalesce`s in one another, 10 where each holds a
+    `nullif` (16 s), 14 that are each the first argument of the next (19 s of
+    attributes that are selected; 13 under a `where`, 4.8 s), and 20 that are
+    each the last argument of the one before, or as many `case`s each in the
+    `else` of another (7.6 s and 1.2 GiB; 45 ended it), while one `coalesce(a,
+    b, c, ...)` or one `case` may be as long as a question is; 18 `between`s
+    (5 s), 19 casts to a text whose `length` is taken (0.1 s, and 2.2 s and
+    3.8 GiB for 23), 21 comparisons each cast to a number (2.6 s, and 10.6 s
+    for 23), 410 lists joined by `||` (9.8 s) and 353 slices of slices (5.2
+    s).
 
   The columns of a `select` are no chain and have no such bound, nor have
   the `when`s of a `case` that says anything but true or false, or whose
-  `when`s each compare a column with a value of their own. None of some
-  4,800 questions of the documentation, the tests and the benchmarks comes
-  near a bound, and looking at one takes 0.01 ms as a rule.
+  `when`s each compare a column with a value of their own. None of some 4,800
+  questions of the documentation, the tests and the benchmarks comes near a
+  bound, none of 5,855 more that were made up at random of what is asked in
+  earnest was refused or answered otherwise, and looking at one takes 0.01 ms
+  as a rule.
 - **A gzip body of several members is taken whole.** A gzip body may be
   several members one after another, which is what appending to a compressed
   file makes, and what it holds is what all of them hold. In 1.0.0 and 1.0.1
@@ -2721,6 +2746,14 @@
   second later may be answered. The reader does not yet ask again itself,
   nor say in the refusal when to
   ([what a reader holds](docs/running.md#what-a-reader-holds)).
+- **Some questions of 128 steps or more over one another do not end before
+  their time is over.** Each step that gathers rows before it gives any lets
+  the others have the thread after 128 of them have asked in turn, and starts
+  again from the first: 128 aggregates or windows over all rows over one
+  another, which are refused above 120 now, but also as many `group by`s over
+  one row or a few, or as many `with`s each cross joined with one row, which
+  are not. In 1.0.1 too such a question holds a thread until `--max-seconds`
+  or its `timeout_ms` ends it (504).
 - **What a log has committed, once it made no commit for more than
   thirty days.** A table keeps a log's entry for thirty days after the
   log's last commit, and the next commit of another log takes it out
