@@ -206,7 +206,12 @@ impl TableAggregates {
         let over: Vec<String> =
             self.groups.iter().filter(|(_, counts)| counts.values.len() > GROUP_VALUE_CAP || counts.bytes() > GROUP_COUNT_BYTES).map(|(name, _)| name.clone()).collect();
         for name in over {
-            self.groups.remove(&name);
+            // Values too long together are too long in the crossed counts as
+            // well, where each stands once a bucket.
+            if self.groups.remove(&name).is_some_and(|counts| counts.bytes() > GROUP_COUNT_BYTES) {
+                self.time_groups.remove(&name);
+                self.dropped_time_groups.insert(name.clone());
+            }
             self.dropped_groups.insert(name);
         }
 
@@ -406,9 +411,10 @@ mod tests {
         assert!(table.time_groups.contains_key("host.name"));
     }
 
-    /// A name of six hundred thousand bytes is counted, and two are not; in
-    /// the crossed counts it stands once an hour, for as many hours as there
-    /// is room for, and an ordinary column stays whatever it does.
+    /// A name of six hundred thousand bytes is counted, and two are not, in
+    /// neither; in the crossed counts one stands once an hour, for as many
+    /// hours as there is room for, and an ordinary column stays whatever it
+    /// does.
     #[test]
     fn values_too_long_together_drop_the_column() {
         let long = "a".repeat(600_000);
@@ -424,7 +430,7 @@ mod tests {
         };
         assert_eq!(table_of(&[&long, &long], 27), (true, true));
         assert_eq!(table_of(&[&long, &long], 28), (true, false));
-        assert_eq!(table_of(&[&long, &long.replace('a', "b")], 1), (false, true));
+        assert_eq!(table_of(&[&long, &long.replace('a', "b")], 1), (false, false));
     }
 
     #[test]
