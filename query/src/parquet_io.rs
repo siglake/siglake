@@ -403,6 +403,9 @@ const ROW_LEAST: u64 = 8;
 /// where they hold more.
 pub(crate) const BATCH_TEXT: u64 = 32 << 20;
 
+/// The most a row of a page holds of a column whose texts are not long.
+pub(crate) const LONGEST_SHORT: u64 = BATCH_TEXT / BATCH_ROWS;
+
 /// The entry kept with the footer of a file that has rows of more text than
 /// that ([`long_texts`]): of any other a scan asks nothing more.
 pub(crate) const LONG_KEY: &str = "siglake.long";
@@ -415,6 +418,9 @@ struct Texts {
     /// The rows of its pages whose rows hold more than 4 KiB each, on the
     /// average of the page, and what those hold.
     long: (u64, u64),
+    /// What a row of any other page holds, on the average of the page that
+    /// has the most.
+    short: u64,
 }
 
 impl Texts {
@@ -427,11 +433,13 @@ impl Texts {
         if column.column_type() != parquet::basic::Type::BYTE_ARRAY {
             return None;
         }
-        let mut texts = Texts { rows, bytes: 0, long: (0, 0) };
+        let mut texts = Texts { rows, bytes: 0, long: (0, 0), short: 0 };
         let mut holds = |rows: u64, bytes: u64| {
             texts.bytes += bytes;
-            if bytes > rows * (BATCH_TEXT / BATCH_ROWS) {
+            if bytes > rows * LONGEST_SHORT {
                 texts.long = (texts.long.0 + rows, texts.long.1 + bytes);
+            } else {
+                texts.short = texts.short.max(bytes.div_ceil(rows.max(1)));
             }
         };
         let index = footer.page_index_for_row_group(row_group);
@@ -464,6 +472,20 @@ fn leaves_of<'a>(group: &'a parquet::file::metadata::RowGroupMetaData, columns: 
 /// when there is no list.
 pub(crate) fn long_texts(footer: &ParquetMetaData, row_group: usize, columns: Option<&HashSet<String>>) -> Vec<(u64, u64)> {
     leaves_of(footer.row_group(row_group), columns).filter_map(|leaf| Texts::of(footer, row_group, leaf)).map(|texts| texts.long).filter(|(rows, _)| *rows > 0).collect()
+}
+
+/// How long a text of row group `row_group` may be that is not one of its
+/// long ones, on the average of a page, and what all such hold: of the
+/// columns named in `columns`, or of every one when there is no list. Where a
+/// column does not say, as long as one can be that is not long.
+pub(crate) fn short_texts(footer: &ParquetMetaData, row_group: usize, columns: Option<&HashSet<String>>) -> (u64, u64) {
+    let group = footer.row_group(row_group);
+    let texts = leaves_of(group, columns).filter(|leaf| group.column(*leaf).column_type() == parquet::basic::Type::BYTE_ARRAY);
+    let of_each = texts.map(|leaf| match Texts::of(footer, row_group, leaf) {
+        Some(texts) => (texts.short, texts.bytes - texts.long.1),
+        None => (LONGEST_SHORT, LONGEST_SHORT * group.num_rows().max(0) as u64),
+    });
+    of_each.fold((0, 0), |(longest, all), (long, bytes)| (longest.max(long), all + bytes))
 }
 
 /// What the columns named in `columns` hold of text in row group `row_group`,
@@ -1573,6 +1595,8 @@ pub(crate) struct Reads {
     /// The long rows of the whole scan, where it has any: the same beside
     /// every file.
     pub long: Option<Arc<crate::provider::LongRows>>,
+    /// How long its other texts are, which is looked up when it is asked.
+    pub texts: Arc<crate::provider::ShortTexts>,
 }
 
 impl Factory {
