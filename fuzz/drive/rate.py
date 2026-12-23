@@ -34,7 +34,7 @@ def one(args, programs, bodies, port):
     held.server = server
     if not server.start(30):
         raise SystemExit("the server did not start: " + server.program.said())
-    for z in bodies:
+    for z in bodies * args.over:
         todo.put(z)
     taken = []
 
@@ -78,6 +78,7 @@ def main():
     p.add_argument("--requests", type=int, default=160)
     p.add_argument("--senders", type=int, default=4)
     p.add_argument("--times", type=int, default=2)
+    p.add_argument("--over", type=int, default=1, help="how often each request is sent: a run is to be long beside the time between commits")
     p.add_argument("--letters", type=int, default=940)
     p.add_argument("--flags", default="", help="more for the server, with + between")
     p.add_argument("--port", type=int, default=32700)
