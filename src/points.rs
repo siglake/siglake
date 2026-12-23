@@ -566,8 +566,8 @@ pub fn count_points(payload: &[u8]) -> PbResult<Counted> {
                     }
                     let mut d = Reader::new(data);
                     while let Some((f, v)) = d.next()? {
-                        if let (1, Value::Bytes(_)) = (f, v) {
-                            counted.rows += 1;
+                        if let (1, Value::Bytes(point)) = (f, v) {
+                            counted.row(point);
                         }
                     }
                 }

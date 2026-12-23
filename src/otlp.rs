@@ -36,7 +36,7 @@ pub fn count_records(payload: &[u8]) -> PbResult<Counted> {
             let mut sl = Reader::new(scope_logs);
             while let Some((f, v)) = sl.next()? {
                 match (f, v) {
-                    (2, Value::Bytes(_)) => counted.rows += 1,
+                    (2, Value::Bytes(record)) => counted.row(record),
                     (_, Value::Bytes(bytes)) => around += bytes.len(),
                     _ => {}
                 }
@@ -768,6 +768,10 @@ fn write_json_string(out: &mut Vec<u8>, s: &[u8]) {
                 const HEX: &[u8; 16] = b"0123456789abcdef";
                 out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 15) as usize]]);
                 start = i + 1;
+                // Six for one: a value too long for its row is known by now.
+                if out.len() > crate::room::most() {
+                    return;
+                }
                 continue;
             }
             _ => continue,

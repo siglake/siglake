@@ -22,7 +22,7 @@ use arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit};
 
 use crate::batch::{field, BatchInfo, Shape, StrCol};
 use crate::pb::{Reader, Value};
-use crate::room::{Place, Room, COLUMN_BYTES};
+use crate::room::{most, Place, Room, COLUMN_BYTES};
 
 /// Column names, in schema order. Field ids are 1..=8 in the same order.
 pub mod col {
@@ -241,16 +241,6 @@ fn repeated(msg: &[u8], field: u32) -> impl Iterator<Item = &[u8]> {
 
 /// Deeper nesting than a protobuf decoder accepts is written as null.
 const MAX_DEPTH: u32 = 100;
-
-/// What a column can hold ([`COLUMN_BYTES`]), and no more is written: the
-/// tests say less, and see what is made of a row that is more.
-#[inline]
-fn most() -> usize {
-    #[cfg(test)]
-    return tests::MOST.with(std::cell::Cell::get);
-    #[cfg(not(test))]
-    COLUMN_BYTES
-}
 
 /// Whether what is written is past what a column can hold: nothing more is
 /// put then. No row a table takes comes to that. One that is measured to
@@ -1238,11 +1228,6 @@ pub(crate) mod tests {
     use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
     use opentelemetry_proto::tonic::resource::v1::Resource;
     use prost::Message;
-
-    thread_local! {
-        /// What a column can hold, for a test that says less ([`most`]).
-        pub(crate) static MOST: std::cell::Cell<usize> = const { std::cell::Cell::new(COLUMN_BYTES) };
-    }
 
     fn s(v: &str) -> Option<AnyValue> {
         Some(AnyValue { value: Some(any_value::Value::StringValue(v.to_string())) })

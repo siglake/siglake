@@ -144,6 +144,14 @@ pub struct ServeArgs {
     /// does. A shard's segment is handed to the workers at as many rows too.
     #[arg(long, default_value_t = 1 << 20, value_parser = clap::value_parser!(u64).range(1..))]
     pub max_request_rows: u64,
+    /// Largest row (log record, span or data point), in MiB of all its
+    /// columns together with what its resource, its scope and its metric say.
+    /// Rows are written so many at a time as a worker has memory for, and one
+    /// row is not cut in two: a text takes a worker up to seventeen times its
+    /// length. A request with a larger one is refused whole, with 413. More
+    /// than 2,032 MiB no table takes.
+    #[arg(long, default_value_t = 128, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=2032))]
+    pub max_row_mb: usize,
     /// Memory for requests held as they arrived (in segments that are open,
     /// queued or being decoded) before requests wait, as this many segments
     /// of the full size. Zero picks twice the thread count and one for each
@@ -2193,6 +2201,8 @@ struct Limits {
     /// The rows of one request, which are not bytes: see
     /// [`ServeArgs::max_request_rows`].
     rows: u64,
+    /// One of them, as its columns hold it.
+    row: usize,
 }
 
 impl Shard {
@@ -2683,7 +2693,7 @@ async fn accept(shard: &Shard, lane: &Lane, wire: Bytes, encoding: Encoding, pay
     if records > shard.limits.rows {
         return Err(Refusal(StatusCode::PAYLOAD_TOO_LARGE, "more rows than a request may hold"));
     }
-    if !crate::room::plain(lane.shape, payload.len(), &sent) && looked_at(shard, lane.shape, payload.clone()).await? {
+    if !crate::room::plain(lane.shape, &sent, shard.limits.row) && looked_at(shard, lane.shape, payload.clone()).await? {
         return Err(Refusal(StatusCode::PAYLOAD_TOO_LARGE, TOO_LARGE_STORED));
     }
     let m = &shard.metrics;
@@ -2732,21 +2742,23 @@ fn no_room(m: &Metrics) -> Refusal {
     Refusal(StatusCode::TOO_MANY_REQUESTS, "this server has no room for the request: send again")
 }
 
-/// The requests looked at at once, whoever sends them: each look may hold a
-/// row as large as a table takes.
+/// The requests looked at at once, whoever sends them: a look may hold a row
+/// as large as one may be a few times over, and one at a request that is
+/// large itself ([`LARGE_LOOK`]) is alone.
 static LOOKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+const LARGE_LOOK: usize = 16 << 20;
 
 /// [`crate::room::too_large`], of a request whose count does not tell: on a
 /// thread of its own, since this one takes other senders' requests and the
 /// look may be as long as decoding the request. One that has to wait for
 /// those before it waits as long as it may wait for room.
 async fn looked_at(shard: &Shard, shape: crate::batch::Shape, payload: Bytes) -> Result<bool, Refusal> {
-    let until = shard.max_wait.map(|most| tokio::time::Instant::now() + most);
-    let look = within(until, LOOKS.acquire()).await.map_err(|NoRoom| no_room(&shard.metrics))?.expect("never closed");
+    let (until, most_of_one) = (shard.max_wait.map(|most| tokio::time::Instant::now() + most), shard.limits.row);
+    let look = within(until, LOOKS.acquire_many(if payload.len() > LARGE_LOOK { 2 } else { 1 })).await.map_err(|NoRoom| no_room(&shard.metrics))?.expect("never closed");
     tokio::task::spawn_blocking(move || {
         // Held by the look and not by who waits for it, who may leave.
         let _look = look;
-        crate::room::too_large(shape, &payload)
+        crate::room::too_large(shape, &payload, most_of_one)
     })
     .await
     .map_err(|_| Refusal(StatusCode::SERVICE_UNAVAILABLE, "ingest is unavailable"))
@@ -2754,7 +2766,7 @@ async fn looked_at(shard: &Shard, shape: crate::batch::Shape, payload: Bytes) ->
 
 /// What a sender is told of a request that is short and whose rows are not
 /// ([`crate::room::too_large`]).
-const TOO_LARGE_STORED: &str = "the request's rows are larger than a table takes of one request: what a resource, a scope or a metric says is written in every row under it, and comes to more than 128 GiB, or one row comes to 2 GiB, all its columns together";
+const TOO_LARGE_STORED: &str = "the request's rows are larger than a table takes of one request: what a resource, a scope or a metric says is written in every row under it, and comes to more than 128 GiB, or one row comes to more than a row may here (--max-row-mb), all its columns together";
 
 /// What became of a request given to [`Shard::append`].
 enum Appended {
@@ -3159,6 +3171,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
                 decompressed: args.max_decompressed_mb << 20,
                 grpc_message: args.max_grpc_message_mb << 20,
                 rows: args.max_request_rows,
+                row: (args.max_row_mb << 20).min(crate::room::ROW_BYTES),
             },
             metrics: metrics.clone(),
             tokens: tokens.clone(),
@@ -6334,6 +6347,52 @@ mod tests {
         assert_eq!(metrics.records_in.load(Relaxed), 100_000);
         assert_eq!(send(&shard, &zipped), Err(StatusCode::PAYLOAD_TOO_LARGE));
         assert_eq!(metrics.records_in.load(Relaxed), 100_000);
+        rt.block_on(shard.seal_now());
+        drop(shard);
+        engine.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// One row is not cut in two, so what one may be is what a worker has the
+    /// memory to write. A request with a larger one is refused whole, before
+    /// it is logged; and one that is in the log, whose sender was told that
+    /// it is taken, is replayed by a server that is told less.
+    #[test]
+    fn a_request_with_a_row_larger_than_one_may_be_is_refused_whole() {
+        use crate::room::tests::{attribute, message, saying, text};
+        let dir = scratch("row");
+        let (wal, left) = (dir.join("wal"), dir.join("left"));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let send = |shard: &Arc<Shard>, body: Vec<u8>| {
+            let body = Bytes::from(body);
+            rt.block_on(take(shard, Addressed::logs(None), body.clone(), Encoding::Identity, body)).map(|_| ()).map_err(|Refusal(status, said)| (status, said))
+        };
+        const MIB: usize = 1 << 20;
+        let resource = |bytes: usize| message(&[(1, &message(&[(1, &attribute(b"k", &text(&b"v".repeat(bytes))))]))]);
+        let with = |bytes: usize, around: usize| saying(crate::batch::Shape::Otel, &[&[], &resource(around), &[], &[]], 1, &message(&[(5, &text(&b"t".repeat(bytes)))]));
+        let among = |large: Vec<u8>| [logs(3).to_vec(), large, logs(4).to_vec()].concat();
+        let refused = Err((StatusCode::PAYLOAD_TOO_LARGE, TOO_LARGE_STORED));
+
+        let (metrics, engine, _, shard) = begun(&["--sink", "null", "--wal-dir", wal.to_str().unwrap(), "--max-row-mb", "2"]);
+        assert_eq!(send(&shard, among(with(2 * MIB - 4_096, 0))), Ok(()));
+        assert_eq!(metrics.records_in.load(Relaxed), 8);
+        assert_eq!(send(&shard, among(with(2 * MIB, 0))), refused);
+        // By what stands around it alone, and with that, where neither is too
+        // much by itself.
+        assert_eq!(send(&shard, among(with(0, 2 * MIB))), refused);
+        assert_eq!((send(&shard, among(with(MIB, MIB))), metrics.records_in.load(Relaxed)), (refused, 8));
+        assert_eq!((send(&shard, with(MIB, 0)), send(&shard, with(0, MIB))), (Ok(()), Ok(())));
+        // What a kill would leave now.
+        for file in walkdir(&wal) {
+            let to = left.join(file.strip_prefix(&wal).unwrap());
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(&file, &to).unwrap();
+        }
+        rt.block_on(shard.seal_now());
+        drop(shard);
+        engine.shutdown().unwrap();
+        let (metrics, engine, _, shard) = begun(&["--sink", "null", "--wal-dir", left.to_str().unwrap(), "--max-row-mb", "1"]);
+        assert_eq!((metrics.records_in.load(Relaxed), send(&shard, with(MIB, 0))), (10, refused));
         rt.block_on(shard.seal_now());
         drop(shard);
         engine.shutdown().unwrap();

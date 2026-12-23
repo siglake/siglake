@@ -83,7 +83,7 @@ impl Table {
     /// took it. The rows it was acknowledged for, or `None` for one refused.
     fn give(&mut self, body: &[u8], what: &dyn Fn() -> String) -> Option<u64> {
         let _reading = Reading(what);
-        let Ok(crate::room::Counted { rows: counted, repeated }) = self.shape.count(body) else {
+        let Ok(crate::room::Counted { rows: counted, repeated, .. }) = self.shape.count(body) else {
             self.refused += 1;
             return None;
         };

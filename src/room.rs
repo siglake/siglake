@@ -86,6 +86,10 @@ pub struct Counted {
     /// The bytes that stand around the rows, a resource's, a scope's and a
     /// metric's, each as often as it has rows under it.
     pub repeated: u64,
+    /// The bytes of the longest row, and the most that one resource, scope or
+    /// metric says around one.
+    longest: usize,
+    around: usize,
 }
 
 impl Counted {
@@ -93,6 +97,14 @@ impl Counted {
     #[inline]
     pub(crate) fn under(&mut self, rows: u64, bytes: usize) {
         self.repeated = self.repeated.saturating_add(rows.saturating_mul(bytes as u64));
+        self.around = self.around.max(bytes);
+    }
+
+    /// One more.
+    #[inline]
+    pub(crate) fn row(&mut self, row: &[u8]) {
+        self.rows += 1;
+        self.longest = self.longest.max(row.len());
     }
 }
 
@@ -182,20 +194,36 @@ fn row_adds(shape: Shape, row: &[u8], around: usize, least: usize) -> usize {
     around * of_around + own + EACH_ROW
 }
 
-/// Whether a request of `bytes` is known by its count to be one a table
-/// takes: its rows no more than may be, whatever is in it. Any other is
-/// looked at ([`too_large`]).
-pub fn plain(shape: Shape, bytes: usize, counted: &Counted) -> bool {
+/// The counts of the buckets of an exponential histogram's point, which are a
+/// byte each and more, and eight in its columns.
+fn counts(point: &[u8]) -> usize {
+    let (mut counts, mut r) = (0, Reader::new(point));
+    while let Ok(Some((f, v))) = r.next() {
+        let (8 | 9, Value::Bytes(buckets)) = (f, v) else { continue };
+        let mut r = Reader::new(buckets);
+        while let Ok(Some((f, v))) = r.next() {
+            if let (2, Value::Bytes(packed)) = (f, v) {
+                counts += packed.iter().filter(|&&byte| byte < 0x80).count();
+            }
+        }
+    }
+    counts
+}
+
+/// Whether a request is known by its count to be one that is taken where a row
+/// may come to `most_of_one` bytes: its rows no more than may be, whatever is
+/// in it. Any other is looked at ([`too_large`]).
+pub fn plain(shape: Shape, counted: &Counted, most_of_one: usize) -> bool {
     let (of_around, of_own) = grows(shape);
     let (of_around, of_own) = (of_around.max(MAP_ENTRY / 2), of_own.max(MAP_ENTRY / 2));
     let repeated = counted.repeated.saturating_mul(of_around as u64).saturating_add(counted.rows.saturating_mul(EACH_ROW as u64));
-    // No row is longer than its request, with all that stands around it.
-    repeated <= MOST_REPEATED && bytes.saturating_mul(of_around.max(of_own)).saturating_add(EACH_ROW) <= ROW_BYTES
+    // Around a row stand a resource, a scope and a metric.
+    let of_one = counted.longest.saturating_mul(of_own).saturating_add((3 * of_around).saturating_mul(counted.around)).saturating_add(EACH_ROW);
+    repeated <= MOST_REPEATED && of_one <= most_of_one
 }
 
 /// Whether the rows of a request repeat more than [`MOST_REPEATED`], or one
-/// of them is more than a table takes ([`ROW_BYTES`]): measured in batches of
-/// its own that are made as the table's are, with what a resource says kept
+/// of them comes to more than `most_of_one`: measured in batches of its own that are made as the table's are, with what a resource says kept
 /// once ([`Rows::note_sources`]), and counted in every row all the same where
 /// it is long ([`crate::batch::REPEATED_BYTES`]).
 ///
@@ -211,13 +239,19 @@ pub fn plain(shape: Shape, bytes: usize, counted: &Counted) -> bool {
 /// which an events table writes no more than a column can hold: twice that,
 /// once put together and once in the column, and the part itself a few times
 /// over, are the most there is at once.
-pub fn too_large(shape: Shape, payload: &[u8]) -> bool {
-    past(shape, payload, MOST_REPEATED, ROW_BYTES)
+///
+/// A sender's row may be as much as the server is told (`--max-row-mb`), and
+/// one that is in the log, which was taken, as much as a table takes
+/// ([`ROW_BYTES`]).
+pub fn too_large(shape: Shape, payload: &[u8], most_of_one: usize) -> bool {
+    past(shape, payload, MOST_REPEATED, most_of_one)
 }
 
 /// [`too_large`], with what the rows may repeat and what one may be.
 fn past(shape: Shape, payload: &[u8], most_repeated: u64, most_of_one: usize) -> bool {
-    let past = !Look::new(shape, most_repeated, most_of_one).takes(payload);
+    // A value is written as far as it takes to know that it is too long, with
+    // what the batch it is measured in may hold before it.
+    let past = !with_most(most_of_one + 2 * MEASURED_BYTES, || Look::new(shape, most_repeated, most_of_one).takes(payload));
     // Told and counted when the rows are decoded to be written.
     crate::repairs::take();
     past
@@ -232,6 +266,31 @@ const MEASURED_BYTES: usize = 64 << 10;
 
 /// A record with a number of severity and nothing else.
 const SAYS_LITTLE: &[u8] = &[2 << 3, 1];
+
+thread_local! {
+    /// What is written of a column on this thread ([`most`]).
+    static MOST: std::cell::Cell<usize> = const { std::cell::Cell::new(COLUMN_BYTES) };
+}
+
+/// The most that is written of one value: what a column can hold, or less
+/// where rows are measured that may not come to as much. Asked by what writes
+/// more than it reads, JSON and its escapes.
+#[inline]
+pub(crate) fn most() -> usize {
+    MOST.with(std::cell::Cell::get)
+}
+
+/// What `measure` finds where no more than `most` is written of a value.
+fn with_most<T>(most: usize, measure: impl FnOnce() -> T) -> T {
+    struct Before(usize);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            MOST.set(self.0);
+        }
+    }
+    let _before = Before(MOST.replace(most.min(MOST.get())));
+    measure()
+}
 
 struct Look<'a> {
     shape: Shape,
@@ -318,7 +377,11 @@ impl<'a> Look<'a> {
     /// stands around it the most their bytes may be: by what they are.
     #[cold]
     fn takes_large(&mut self, row: &'a [u8], own: usize) -> bool {
-        // Not decoded where its exemplars or its links alone are too many.
+        // Not decoded where it is too long as it was sent, or its exemplars,
+        // its links or the counts of its buckets alone are too many.
+        if row.len() > self.most_of_one || self.shape == Shape::Metrics && counts(row) * 8 > self.most_of_one {
+            return false;
+        }
         if matches!(self.shape, Shape::Traces | Shape::Metrics) && own - row.len() * (MAP_ENTRY / 2) > self.most_of_one {
             return false;
         }
@@ -393,6 +456,10 @@ impl<'a> Look<'a> {
         // Nothing stands around a request.
         if says.is_empty() || level == 0 {
             return Adds { measured: true, ..Adds::default() };
+        }
+        // Too long as it was sent for any row under it.
+        if says.len() > self.most_of_one {
+            return Adds { most: says.len(), measured: true, ..Adds::default() };
         }
         if self.shape == Shape::Events {
             let (most, attributes) = self.added(level, &says, &[], true, 1);
@@ -1154,7 +1221,7 @@ pub(crate) mod tests {
     pub(crate) fn only_counted_large(shape: Shape) -> Vec<u8> {
         let once = message(&[(1, &message(&[(1, &attribute(b"k", &text(&b"v".repeat(1 << 20))))]))]);
         let request = saying(shape, &[&[], &once, &[], &[]], 25_000, &[]);
-        assert!(!plain(shape, request.len(), &shape.count(&request).unwrap()));
+        assert!(!plain(shape, &shape.count(&request).unwrap(), ROW_BYTES));
         request
     }
 
@@ -1630,7 +1697,6 @@ pub(crate) mod tests {
     /// written further than a column goes.
     #[test]
     fn a_row_near_what_a_column_holds_is_measured_for_what_it_is() {
-        use crate::events::tests::MOST;
         const HOLDS: usize = 8 << 20;
         const TAKES: usize = HOLDS - (1 << 20);
         let shape = Shape::Events;
@@ -1747,7 +1813,17 @@ pub(crate) mod tests {
             let resource = |n: usize| past(shape, &saying(shape, &[&[], &message(&[(1, &message(&[(1, b"")]).repeat(n))]), &[], &[]], 1, &[]), u64::MAX, MOST);
             assert!(!own(16_000) && own(17_000) && !resource(16_000) && resource(17_000), "{shape}");
         }
-        // Values that become more than they were sent as.
+        // Values that become more than they were sent as, and are written no
+        // further than it takes to know it.
+        let controls = |n: usize| message(&[(6, &attribute(b"k", &message(&[(5, &message(&[(1, &text(&b"\x01".repeat(n)))]))])))]);
+        assert!(!past(Shape::Otel, &request(Shape::Otel, 10, 1, &controls(MOST / 7)), u64::MAX, MOST));
+        assert!(past(Shape::Otel, &request(Shape::Otel, 10, 1, &controls(MOST / 6)), u64::MAX, MOST));
+        let written = |n: usize| with_most(MOST, || {
+            let mut rows = Rows::new(Shape::Otel);
+            rows.decode(&request(Shape::Otel, 10, 1, &controls(n)));
+            rows.bytes()
+        });
+        assert!((MOST..MOST + 1_000).contains(&written(MOST)), "{}", written(MOST));
         let empties = |n: usize| message(&[(5, &message(&[(5, &message(&[(1, b"")]).repeat(n))]))]);
         let refused = |row: &[u8]| past(Shape::Events, &request(Shape::Events, 10, 1, row), u64::MAX, MOST);
         assert!(!refused(&empties(7_000)) && refused(&empties(9_000)));
@@ -1761,7 +1837,7 @@ pub(crate) mod tests {
             let count = |body: &[u8]| shape.count(body).unwrap();
             // What an agent or a collector sends is not looked at.
             for body in [&[][..], &request(shape, 100, 10_000, &[9; 0]), &request(shape, 2_000, 8_192, &[])] {
-                assert!(plain(shape, body.len(), &count(body)), "{shape}");
+                assert!(plain(shape, &count(body), ROW_BYTES), "{shape}");
             }
             // A million rows under 100 KiB of a schema's address are a
             // hundred gigabytes of them, which go to a hundred files. (The
@@ -1773,8 +1849,8 @@ pub(crate) mod tests {
                     _ => saying(shape, &[&[], &message(&[(3, &b"n".repeat(length))]), &[], &[]], 1 << 20, &[]),
                 };
                 assert_eq!(count(&body).rows, 1 << 20);
-                assert!(!plain(shape, body.len(), &count(&body)), "{shape}");
-                too_large(shape, &body)
+                assert!(!plain(shape, &count(&body), ROW_BYTES), "{shape}");
+                too_large(shape, &body, ROW_BYTES)
             };
             assert!(!large(100 << 10), "{shape}");
             assert!(large(130 << 10), "{shape}");
@@ -1786,17 +1862,17 @@ pub(crate) mod tests {
                 let mut says: [&[u8]; 4] = [&[]; 4];
                 let said = message(&[(1, &attribute)]);
                 says[whose] = &said;
-                assert_eq!(too_large(shape, &saying(shape, &says, 1 << 20, &[])), length > 128 << 10, "{shape}: {length} bytes of {whose}");
+                assert_eq!(too_large(shape, &saying(shape, &says, 1 << 20, &[]), ROW_BYTES), length > 128 << 10, "{shape}: {length} bytes of {whose}");
             }
             // Two thousand attributes that say nothing are 16 KB of a row
             // in a batch, and as long to write as 128.
             if shape != Shape::Events {
-                let empty = |n: usize| too_large(shape, &saying(shape, &[&[], &message(&[(1, &message(&[(1, b"")]).repeat(n))]), &[], &[]], 1 << 20, &[]));
+                let empty = |n: usize| too_large(shape, &saying(shape, &[&[], &message(&[(1, &message(&[(1, b"")]).repeat(n))]), &[], &[]], 1 << 20, &[]), ROW_BYTES);
                 assert!(!empty(2_000) && empty(2_100), "{shape}");
             }
             // The same of one resource among others.
             let body = [request(shape, 10, 10, &[]), request(shape, 200 << 10, 1 << 20, &[])].concat();
-            assert!(!plain(shape, body.len(), &count(&body)) && too_large(shape, &body), "{shape}");
+            assert!(!plain(shape, &count(&body), ROW_BYTES) && too_large(shape, &body, ROW_BYTES), "{shape}");
         }
         // What is small as it is sent and large as events hold it: not
         // plain, and refused by what it comes to.
@@ -1808,8 +1884,8 @@ pub(crate) mod tests {
         let resource = message(&[(1, &attribute(b"k", &message(&[(5, &nan.repeat(16 << 10 >> 3))])))]);
         let body = saying(Shape::Events, &[&[], &message(&[(1, &resource)]), &[], &[]], 1 << 20, &[]);
         let counted = Shape::Events.count(&body).unwrap();
-        assert!(counted.repeated < MOST_REPEATED / 4 && !plain(Shape::Events, body.len(), &counted));
-        assert!(too_large(Shape::Events, &body));
+        assert!(counted.repeated < MOST_REPEATED / 4 && !plain(Shape::Events, &counted, ROW_BYTES));
+        assert!(too_large(Shape::Events, &body, ROW_BYTES));
     }
 
     /// A list of 40,000 keys was looked through for each of them.
