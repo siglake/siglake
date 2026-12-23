@@ -635,6 +635,9 @@ impl Unanswered {
             }
             return Unanswered::Memory(said);
         }
+        if matches!(err.find_root(), E::ArrowError(arrow, _) if too_much_text(arrow)) {
+            return Unanswered::Memory(anyhow::Error::msg(format!("{TOO_MUCH_TEXT} ({said})")));
+        }
         if no_such_table(&err) {
             return Unanswered::Table(said);
         }
@@ -642,6 +645,29 @@ impl Unanswered {
             true => Unanswered::Question(said),
             false => Unanswered::Failed(said),
         }
+    }
+}
+
+/// Told of a question that failed because a step of it put more text into one
+/// column of a batch than its 2 GiB ([`too_much_text`]).
+const TOO_MUCH_TEXT: &str = "a step of the question had more than 2 GiB of text to hold in one column at one time, which is more than it can: ask for fewer rows, or for less of each";
+
+/// Whether `why` is that a column of a batch came to more text than its
+/// offsets can tell apart, 2 GiB.
+///
+/// Which rows go into a batch is the reader's doing: a step that puts the
+/// lists of `array_agg` together, or the rows a thread is to be given, asks
+/// no one how long they are. So it is said as the refusal of memory it is.
+/// A function that is asked for a text of more than that, as
+/// `repeat('x', 3000000000)` is, refuses in words of its own, which are of
+/// the question. The one text that cannot be told from a batch is what
+/// `a || b` makes: Arrow says the same of either.
+fn too_much_text(why: &arrow::error::ArrowError) -> bool {
+    use arrow::error::ArrowError;
+    match why {
+        ArrowError::OffsetOverflowError(_) => true,
+        ArrowError::ComputeError(said) => said.starts_with("Failed to concatenate column") && said.contains("ffset overflow"),
+        _ => false,
     }
 }
 
@@ -2496,6 +2522,29 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// More text than a column of a batch can hold is the reader's to say
+    /// as a refusal of memory, wherever Arrow says it of a batch; a text of
+    /// more than that which a question asks a function for is the asker's.
+    #[tokio::test]
+    async fn a_batch_of_more_text_than_a_column_can_hold_is_refused_for_memory() {
+        use arrow::error::ArrowError;
+        use datafusion::error::DataFusionError;
+        let of = |why: ArrowError| Unanswered::of(DataFusionError::from(why).context("while the rows were put together"));
+        for why in [ArrowError::OffsetOverflowError(2_240_440_400), ArrowError::ComputeError("Failed to concatenate column 'array_agg(t.body)': Offset overflow error: 2240440400".into())] {
+            let said = of(why);
+            assert!(matches!(said, Unanswered::Memory(_)) && said.to_string().starts_with(TOO_MUCH_TEXT) && said.to_string().contains("2240440400"), "{said:?}");
+        }
+        for why in [ArrowError::ComputeError("Failed to concatenate column 'b': Dictionary key bigger than the key type".into()), ArrowError::ComputeError("Offset overflow error".into()), ArrowError::DivideByZero] {
+            assert!(matches!(of(why), Unanswered::Question(_)));
+        }
+        let ctx = datafusion::prelude::SessionContext::new();
+        for own in ["repeat('x', 2999999999 + value)", "rpad('x', 2999999999 + value, 'y')"] {
+            let why = ctx.sql(&format!("select length({own}) from generate_series(1, 1)")).await.unwrap().collect().await.unwrap_err();
+            let said = Unanswered::of(why);
+            assert!(matches!(said, Unanswered::Question(_)), "{own}: {said:?}");
+        }
+    }
 
     /// Whatever holds a text, and however often: an answer is of no fewer
     /// bytes than are counted before it is written, and of few more where
