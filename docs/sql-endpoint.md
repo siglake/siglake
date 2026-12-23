@@ -727,11 +727,14 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   in the middle, and what a question held takes a moment to come back. A
   reader that is given a limit by its container can be ended by these, in
   1.0.0 and 1.0.1 as well:
-  - a call that makes one huge value, or a long one for each row, of a short
-    question: `range`, `generate_series`, `repeat`, `lpad`, `rpad`,
-    `array_resize`, `array_repeat` and what is built of them. `select range(0,
-    2147483647)` and `select max(length(repeat(body, 200000))) from logs`
-    each end one of 8 GiB within four seconds;
+  - a call that makes one huge value, or a long one for each row, in most
+    places where a question can put it: `range` and `generate_series` of some
+    2^31 numbers, and `unnest` over one; `repeat`, `lpad` and `rpad` to 2 GB
+    or by a column; `array_repeat`, `array_resize`, `make_array`,
+    `array_concat` and `array_to_string` of such; `concat`, `||`, `concat_ws`,
+    `replace`, `regexp_replace` and `encode` over a `repeat`. `select range(0,
+    2147483647)` and `select max(length(repeat(body, 200000))) from logs` each
+    end one of 8 GiB within four seconds;
   - another step that takes gigabytes in one go: `a.b || c.b` of texts of 60
     KB over a cross join, a gigabyte on each thread, ends one of 8 GiB, and
     `array_agg` or `string_agg` of more long texts than the reader has memory
@@ -755,11 +758,14 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   `--memory-full-mib`, which refuses more of them and sooner: sixteen askers
   at once of the first 10,000 of two million values of 3,900 bytes had a
   reader of 8 GiB hold 7.5 GiB at the most at 7,168, with 11 of 80 answered,
-  and up to 7.9 GiB at its default, with 42 of 160; in some 70 such runs in
-  all two readers were ended. A reader of 4 GiB that serves groupings over
-  long keys can set it to three quarters of its memory (3072): the first 1,000
-  of two million keys, one in eleven of them of 39,000 bytes and those first
-  in order, ended it in none of 92 runs then, against 11 of 268 at the
+  and up to 7.9 GiB at its default, with 42 of 160. It comes to its limit in
+  nearly every such run, and whether it lives is luck: about 3 of 100 runs
+  ended it (6 of 191). One asker alone of the latest 10,000 keys of 4,200
+  bytes was refused about once in 20 asks (20 of 380) by a reader of 8 GiB,
+  and in none of 60 by one of 16 GiB. A reader of 4 GiB that serves groupings
+  over long keys can set it to three quarters of its memory (3072): the first
+  1,000 of two million keys, one in eleven of them of 39,000 bytes and those
+  first in order, ended it in none of 92 runs then, against 11 of 268 at the
   default. With 16 heavy questions at once, one of them may be refused that
   would have been answered. No other size was measured.
 - **Questions at once** is four for each thread the reader answers with

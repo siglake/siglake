@@ -56,20 +56,33 @@
   may take" in docs/sql-endpoint.md, and why is under Fixed.
 - **A question that takes nearly all of a reader's memory may be refused**
   (507, kind `memory`), where 1.0.1 answered it or was ended by it: more of
-  what questions take is counted, and the one that holds the most is given up
-  where the reader comes near the end of its memory. `select count(distinct
-  body)` over 180,000 different texts of 100 KB, 18 GB of them, is one on a
-  reader of 48 GiB: 1.0.1 answered it and held 40 to 43 GiB, and it is
-  answered now in 5 of 9 runs, at 29 to 31 GiB. A sort asks for about twice
-  what it holds, so one may be refused at half of the reader's memory: `select
-  distinct v ... order by v limit 1000` over 1,000 values of 3 MB on a reader
-  of 16 GiB, which 1.0.1 answered or refused with nearly all of it in hand.
-  And the 10,000 latest keys by `max`, of keys of 4,200 bytes, were refused by
-  a reader of 8 GiB in 11 of 180 runs with nobody else asking, and in none of
-  60 by one of 16 GiB. Ask for fewer rows or a lower `limit`, or give the
-  reader more memory (`--questions-memory-mib` where it has it: at three
-  quarters of the memory the first two were answered, asked alone). Why is
-  under Fixed.
+  what questions take is counted, a sort is counted at about twice what it
+  holds, and the question that holds the most is given up where the reader
+  comes near the end of its memory. Seen with nobody else asking:
+  - `select count(distinct body)` over 180,000 different texts of 100 KB, 18
+    GB of them, on a reader of 48 GiB: answered in 5 of 9 runs, at 29 to 31
+    GiB, and by 1.0.1 in 3 of 3, at 40 to 43. Over 30,000 prompts of 64 KB,
+    1.9 GB of them, on one of 8 GiB: in 3 of 8, and by 1.0.1 in 7 of 8. The
+    same count of 6,000 values of 3 MB on one of 48 GiB: in none of 6, and by
+    1.0.1 in 1 of 3.
+  - `select distinct v ... order by v limit 1000` over 1,000 values of 3 MB on
+    a reader of 16 GiB: refused in each of 11 runs, with less than half of the
+    memory in hand, and answered by 1.0.1 in 5 of 10, with nearly all of it.
+    Over 1,500 of them on one of 32 GiB: answered in 4 of 6, and by 1.0.1 in 5
+    of 5.
+  - Each user's latest prompt by `row_number()` over seven tenths of those
+    30,000 prompts, on a reader of 8 GiB: in none of 8, and by 1.0.1 in 2 of
+    8. Over six tenths both answered every time.
+  - The first or last long text of each group, over a table of few files
+    ("Many long rows are read and put together by the text they hold", under
+    Fixed, has the setting that answers it).
+  - The latest 10,000 keys by `max`, of keys of 4,200 bytes, on a reader of 8
+    GiB: refused about once in 20 asks (20 of 380), and in none of 60 by one
+    of 16 GiB.
+  Ask for fewer rows or a lower `limit`, or give the reader more memory, or
+  its questions more of it: with `--questions-memory-mib` at three quarters of
+  the reader's memory the count of 18 GB and the first 1,000 of 1,000 values
+  were answered, asked alone. Why is under Fixed.
 - **A gzip body with bytes after its end is refused** (400, or 413 where
   the last four of them say a size that is too large), where 1.0.1 passed
   over them: a new line that a script put after the compressed bytes, for
@@ -2740,8 +2753,15 @@
   such askers were all answered, of files this release wrote. The time goes to
   the number of batches: 125,000 of 8 rows over 29 columns where there were
   124. And the latest few rows, where the newest pages hold such rows, take
-  0.7 s where they took a hundredth. A table of ordinary records with one of a
-  megabyte here and there is read as it was.
+  0.7 s where they took a hundredth. And a grouping that keeps a long text of
+  each group (`first_value(body ...)`, `last_value`) keeps one on every
+  thread, where a table of fewer files than the reader has processors gave
+  rows to only some of them before: the first and the last prompt of 2,000
+  users, of 30,000 prompts of 64 KB in 8 files, was refused in half of the
+  runs (6 of 12) on a reader of 8 GiB with 16 processors, where it was always
+  answered. `--batch-text-mib 512` answers it. In 18 and in 25 files both
+  answered it, and this release held less. A table of ordinary records with
+  one of a megabyte here and there is read as it was.
 - **More text than a column can hold is refused as memory.** A step that came
   to more than 2 GiB of text in one column of one batch, as `array_agg` of
   long texts or `a || b` does, had its question refused as the asker's fault
@@ -2752,13 +2772,21 @@
 
 - **A bound on all that questions take.** What can still end a reader that is
   given a limit by its container, in 1.0.0 and 1.0.1 as well:
-  - One call that makes one huge value, or a long one for each row: `range`,
-    `generate_series`, `repeat`, `lpad`, `rpad`, `array_resize`,
-    `array_repeat`, and what is built of them. `select range(0, 2147483647)`
-    and `select max(length(repeat(body, 200000))) from logs` each end a reader
-    of 8 GiB within four seconds. That is one step, in which nothing is counted
-    and nothing can be stopped, so giving up the question that holds the most
-    does not help. A reader whose askers are not all trusted is given a limit
+  - One call that makes one huge value, or a long one for each row, in most
+    places where a question can put it: `range` and `generate_series` of some
+    2^31 numbers, and `unnest` over one; `repeat`, `lpad` and `rpad` to 2 GB
+    or by a column; `array_repeat`, `array_resize`, `make_array`,
+    `array_concat` and `array_to_string` of such; `concat`, `||`, `concat_ws`,
+    `replace`, `regexp_replace` and `encode` over a `repeat`. `select range(0,
+    2147483647)` and `select max(length(repeat(body, 200000))) from logs` each
+    end a reader of 8 GiB within four seconds. That is one step, in which
+    nothing is counted and nothing can be stopped, so giving up the question
+    that holds the most does not help: of 546 questions made to take much,
+    asked one at a time, 320 ended a reader of 8 GiB, and 318 ended one of
+    1.0.1. Some are refused for memory sooner: `distinct` over such texts
+    ended the reader and is refused within two seconds, and `repeat` to 2 GB
+    in an order failed or ran out of its time after 18 to 20 s and is refused
+    after 5 to 7. A reader whose askers are not all trusted is given a limit
     of its own, so that it ends alone and is started again.
   - Another step that takes gigabytes in one go. `a.b || c.b` of texts of 60
     KB over a cross join takes a gigabyte on each thread and ends one of 8
@@ -2783,12 +2811,13 @@
     the reader was past its mark. So it is where there is no room for the best
     groups and every group is kept. Of values of 3,900 bytes, sixteen askers
     at once of the first 10,000 are mostly refused by a reader of 8 GiB, and
-    ended it in 2 of some 70 runs; this release's program before these changes
-    was ended in 3 of 3. A reader of 4 GiB that serves groupings over long
-    keys can set `--memory-full-mib` to three quarters of its memory (3072):
-    none of 92 runs of the question that could end it did so then. With 16
-    heavy questions at once, one of them may be refused that would have been
-    answered. No other size was measured.
+    ended it in about 3 of 100 runs (6 of 191); this release's program before
+    these changes was ended in 3 of 3. The reader comes to its limit in nearly
+    every such run, so whether it lives is luck. A reader of 4 GiB that serves
+    groupings over long keys can set `--memory-full-mib` to three quarters of
+    its memory (3072): none of 92 runs of the question that could end it did
+    so then. With 16 heavy questions at once, one of them may be refused that
+    would have been answered. No other size was measured.
 
   "What a question may take" in docs/sql-endpoint.md says what to give such a
   reader.
@@ -2802,9 +2831,17 @@
 - **A reader past `--memory-high-mib` that serves everyone.** Asked more heavy
   questions than it has memory for, it reads one row group at a time and
   answers next to nobody for as long as that lasts, a question of 5 ms after
-  up to 43 s; so it is in 1.0.0 and 1.0.1.
+  up to 43 s; so it is in 1.0.0 and 1.0.1. With `--memory-high-mib` at the
+  value of `--memory-full-mib` questions are refused instead of all waiting,
+  and others are answered; 1.0.1 set so refused thousands meanwhile.
   `siglake_query_scans_waiting_row_groups` shows it ([what a reader
   holds](docs/running.md#what-a-reader-holds)).
+- **A grouping by names of megabytes, counted as what they are.** `select
+  service_name, cast(date_trunc('hour', timestamp) as bigint), count(*) from
+  logs group by 1, 2` was refused (507) by a reader of 6 GiB with nobody else
+  asking, over 40,000 rows in 3 files, merged, with two service names of 2
+  MiB. It was seen once and not looked into. It is as if a text that a file
+  has once were counted for every row that has it.
 - **A reader that is asked about many workspaces and stays as quick.** What
   every question costs grows with the workspaces the reader was asked about
   since it started, whatever the size of the catalog. One asker's `select 1`

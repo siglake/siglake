@@ -1297,7 +1297,7 @@ For `siglake query`:
 | `--no-memory-watch` | off | Past that mark give up only a question that asks for more, and not the one that holds the most ([what a reader holds](#what-a-reader-holds)). |
 | `--memory-ahead-ms` | 0 | Go by what the reader would hold in so long at the pace it grows, once it holds half the mark, and not by what it holds. A question that is given up stops a moment later and takes more until then: with 150 a reader of 8 GiB outlived 48 askers at once of a count that ends it at 0. The price is that large questions are given up that would have fitted, one asked alone among them. |
 | `--best-groups` | 10,000 | The most groups that a question with a grouping, an order and a limit (`select distinct v ... order by v limit 100`) keeps alone. What they may take is asked for before the first row, on every thread, whether there are as many or not. One with a higher limit and offset keeps every group there is and is counted what they take, which is slower, and refused where they are more than there is room for. 0: every such question does. |
-| `--batch-text-mib` | 32 | MiB of text that a batch of long rows is to hold where a question reads many: rows of 100 KB are read and put together some 300 at a time, and not by the 8,192 that others are. Of a batch no count is kept, and each thread has some. Less holds less and is slower. |
+| `--batch-text-mib` | 32 | MiB of text that a batch of long rows is to hold where a question reads many: rows of 100 KB are read and put together some 300 at a time, and not by the 8,192 that others are. Of a batch no count is kept, and each thread has some. Less holds less and is slower. More has the rows of few files on fewer threads, which is less where a long text of each group is kept: the first and the last prompt of 2,000 users in 8 files, refused in half of the runs by a reader of 8 GiB at 32, were answered at 512. |
 
 ## Long questions beside short ones
 
@@ -2909,6 +2909,14 @@ takes 5 ms. It is so in every release. `siglake_query_scans_waiting_row_groups`
 in the thousands, with most of the processors idle, is that. More memory or
 more readers are what it wants, and fewer questions at once (`--max-questions`,
 [holding long questions apart](#holding-long-questions-apart)) keep it off.
+
+Where that is seen, `--memory-high-mib` at the value of `--memory-full-mib`
+(7680 on a reader of 8 GiB) has questions refused instead of all waiting:
+under the same load a reader gave 47 answers to the funnels and 5,400 to the
+others in 110 s, for 3 and 349, and no ordinary question was seen to wait
+longer than 2 s. No reader was ended by it in the thirteen loads that were
+tried. That is of this release: 1.0.1 set so refused thousands of questions
+meanwhile.
 
 What a question gives back is the allocator's before it is the system's
 again. The allocator has no clock of its own. What is freed waits in
