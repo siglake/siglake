@@ -10,30 +10,47 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::batch::{LogBatchBuilder, MapCol, MapTemplate, StrCol};
+use crate::batch::{LogBatchBuilder, MapCol, MapTemplate, Shape, StrCol};
 use crate::pb::{PbResult, Reader, Value};
+use crate::room::{Counted, Place, Room, COLUMN_BYTES};
 
-/// Check the request's framing down to each log record and count the records.
+/// Check the request's framing down to each log record, and count the
+/// records and what stands around them.
 ///
 /// This is the only work the accept path does on a payload before it
 /// acknowledges: it reads field tags and lengths and skips every value.
-pub fn count_log_records(payload: &[u8]) -> PbResult<u64> {
-    let mut n = 0u64;
+pub fn count_records(payload: &[u8]) -> PbResult<Counted> {
+    let mut counted = Counted::default();
     let mut req = Reader::new(payload);
     while let Some((f, v)) = req.next()? {
         let (1, Value::Bytes(resource_logs)) = (f, v) else { continue };
+        let (before, mut around) = (counted.rows, 0);
         let mut rl = Reader::new(resource_logs);
         while let Some((f, v)) = rl.next()? {
-            let (2, Value::Bytes(scope_logs)) = (f, v) else { continue };
+            let Value::Bytes(scope_logs) = v else { continue };
+            if f != 2 {
+                around += scope_logs.len();
+                continue;
+            }
+            let (before, mut around) = (counted.rows, 0);
             let mut sl = Reader::new(scope_logs);
             while let Some((f, v)) = sl.next()? {
-                if let (2, Value::Bytes(_)) = (f, v) {
-                    n += 1;
+                match (f, v) {
+                    (2, Value::Bytes(_)) => counted.rows += 1,
+                    (_, Value::Bytes(bytes)) => around += bytes.len(),
+                    _ => {}
                 }
             }
+            counted.under(counted.rows - before, around);
         }
+        counted.under(counted.rows - before, around);
     }
-    Ok(n)
+    Ok(counted)
+}
+
+/// The records of [`count_records`].
+pub fn count_log_records(payload: &[u8]) -> PbResult<u64> {
+    count_records(payload).map(|counted| counted.rows)
 }
 
 pub(crate) fn now_ns() -> i64 {
@@ -63,14 +80,40 @@ impl Rows {
     /// Decode one export request of the table's signal: an
     /// `ExportLogsServiceRequest`, for the traces table an
     /// `ExportTraceServiceRequest`, for the metrics table an
-    /// `ExportMetricsServiceRequest`. Returns the rows appended.
+    /// `ExportMetricsServiceRequest`. Returns the rows appended, which are
+    /// all of the request's.
     #[inline]
     pub fn decode(&mut self, payload: &[u8]) -> usize {
+        let (rows, whole) = self.decode_from(payload, &mut Place::default(), COLUMN_BYTES);
+        assert!(whole, "a request with more rows than there was room for beside those before it");
+        rows
+    }
+
+    /// Decode such a request from `place` on, for as long as there is room
+    /// for its rows in columns that may hold `most` bytes together
+    /// ([`Room`]). Returns the rows appended, and whether they are the last:
+    /// if not, the rows held are to be taken ([`Rows::finish`]) and the rest
+    /// asked for from `place`, which is moved to where it begins. At least
+    /// one is appended to a batch that has none.
+    #[inline]
+    pub fn decode_from(&mut self, payload: &[u8], place: &mut Place, most: usize) -> (usize, bool) {
+        let mut room = Room::new(self.shape(), *place, most);
+        let rows = match self {
+            Rows::Otel(decoder, batch) => decoder.decode_from(payload, &mut room, batch),
+            Rows::Events(decoder, batch) => decoder.decode_from(payload, &mut room, batch),
+            Rows::Traces(decoder, batch) => decoder.decode_from(payload, &mut room, batch),
+            Rows::Metrics(decoder, batch) => decoder.decode_from(payload, &mut room, batch),
+        };
+        *place = room.place(rows);
+        (rows, !room.full())
+    }
+
+    fn shape(&self) -> Shape {
         match self {
-            Rows::Otel(decoder, batch) => decoder.decode(payload, batch),
-            Rows::Events(decoder, batch) => decoder.decode(payload, batch),
-            Rows::Traces(decoder, batch) => decoder.decode(payload, batch),
-            Rows::Metrics(decoder, batch) => decoder.decode(payload, batch),
+            Rows::Otel(..) => Shape::Otel,
+            Rows::Events(..) => Shape::Events,
+            Rows::Traces(..) => Shape::Traces,
+            Rows::Metrics(..) => Shape::Metrics,
         }
     }
 
@@ -93,12 +136,26 @@ impl Rows {
         }
     }
 
-    pub fn max_buffer_bytes(&self) -> usize {
+    /// The bytes the columns' strings, and the entries of their maps and
+    /// lists, take together: more than any one column's offsets count.
+    pub fn bytes(&self) -> usize {
         match self {
-            Rows::Otel(_, batch) => batch.max_buffer_bytes(),
-            Rows::Events(_, batch) => batch.max_buffer_bytes(),
-            Rows::Traces(_, batch) => batch.max_buffer_bytes(),
-            Rows::Metrics(_, batch) => batch.max_buffer_bytes(),
+            Rows::Otel(_, batch) => batch.bytes(),
+            Rows::Events(_, batch) => batch.bytes(),
+            Rows::Traces(_, batch) => batch.bytes(),
+            Rows::Metrics(_, batch) => batch.bytes(),
+        }
+    }
+
+    /// What the maps of the rows held count for beside their bytes where a
+    /// request is measured ([`crate::batch::MapCol::beside`]). The events
+    /// table has none.
+    pub(crate) fn beside(&self) -> usize {
+        match self {
+            Rows::Otel(_, batch) => batch.beside(),
+            Rows::Events(..) => 0,
+            Rows::Traces(_, batch) => batch.beside(),
+            Rows::Metrics(_, batch) => batch.beside(),
         }
     }
 
@@ -158,19 +215,33 @@ impl Decoder {
     /// down to each record, and anything malformed inside a record ends that
     /// field early. Every record always appends exactly one value per column.
     pub fn decode(&mut self, payload: &[u8], out: &mut LogBatchBuilder) -> usize {
-        let before = out.rows();
+        let mut room = Room::new(Shape::Otel, Place::default(), COLUMN_BYTES);
+        let rows = self.decode_from(payload, &mut room, out);
+        assert!(!room.full(), "a request with more rows than there was room for beside those before it");
+        rows
+    }
+
+    /// The same of the rows of the request there is `room` for.
+    pub(crate) fn decode_from(&mut self, payload: &[u8], room: &mut Room, out: &mut LogBatchBuilder) -> usize {
+        let (before, first) = (out.rows(), room.first());
         let now = now_ns();
-        let mut req = Reader::new(payload);
+        let (mut req, mut at) = room.from(0, payload);
         while let Some((f, v)) = req.next_or_end() {
             if let (1, Value::Bytes(resource_logs)) = (f, v) {
-                self.resource_logs(resource_logs, now, out);
+                self.resource_logs(resource_logs, now, room, out);
+                if room.full() {
+                    room.left(0, at);
+                    break;
+                }
             }
+            at = req.position();
         }
-        out.raw_bytes += payload.len();
+        // Counted with the first of its rows, or with none where it has none.
+        out.raw_bytes += if first && (out.rows() > before || !room.full()) { payload.len() } else { 0 };
         out.rows() - before
     }
 
-    fn resource_logs(&mut self, rl: &[u8], now: i64, out: &mut LogBatchBuilder) {
+    fn resource_logs(&mut self, rl: &[u8], now: i64, room: &mut Room, out: &mut LogBatchBuilder) {
         // The resource normally precedes the scopes, but field order is not
         // guaranteed on the wire, so find it first. This pass only reads tags
         // and lengths.
@@ -184,6 +255,7 @@ impl Decoder {
                 _ => {}
             }
         }
+        room.under(0, resource.len() + schema_url.len());
         self.res.load(resource, 1, &mut self.scratch);
         self.service.clear();
         if let Some(v) = self.res.service() {
@@ -191,15 +263,20 @@ impl Decoder {
         }
         set_utf8(&mut self.res_schema_url, schema_url);
 
-        let mut r = Reader::new(rl);
+        let (mut r, mut at) = room.from(1, rl);
         while let Some((f, v)) = r.next_or_end() {
             if let (2, Value::Bytes(scope_logs)) = (f, v) {
-                self.scope_logs(scope_logs, now, out);
+                self.scope_logs(scope_logs, now, room, out);
+                if room.full() {
+                    room.left(1, at);
+                    break;
+                }
             }
+            at = r.position();
         }
     }
 
-    fn scope_logs(&mut self, sl: &[u8], now: i64, out: &mut LogBatchBuilder) {
+    fn scope_logs(&mut self, sl: &[u8], now: i64, room: &mut Room, out: &mut LogBatchBuilder) {
         let mut scope: &[u8] = &[];
         let mut schema_url: &[u8] = &[];
         let mut r = Reader::new(sl);
@@ -219,16 +296,21 @@ impl Decoder {
                 _ => {}
             }
         }
+        room.under(1, scope.len() + schema_url.len());
         load_template(&mut self.scope, scope, 3, &mut self.scratch);
         set_utf8(&mut self.scope_name, name);
         set_utf8(&mut self.scope_version, version);
         set_utf8(&mut self.scope_schema_url, schema_url);
 
-        let mut r = Reader::new(sl);
+        let (mut r, mut at) = room.from(2, sl);
         while let Some((f, v)) = r.next_or_end() {
             if let (2, Value::Bytes(record)) = (f, v) {
+                if !room.takes(record, || (out.rows(), out.bytes())) {
+                    return room.left(2, at);
+                }
                 self.record(record, now, out);
             }
+            at = r.position();
         }
     }
 
@@ -508,8 +590,12 @@ impl TypedMaps {
         self.bools.rows_to(rows);
     }
 
-    pub(crate) fn max_data_len(&self) -> usize {
-        self.ints.data_len().max(self.doubles.data_len()).max(self.bools.data_len())
+    pub(crate) fn bytes(&self) -> usize {
+        self.ints.bytes() + self.doubles.bytes() + self.bools.bytes()
+    }
+
+    pub(crate) fn beside(&self) -> usize {
+        self.ints.beside() + self.doubles.beside() + self.bools.beside()
     }
 
     /// Append one row holding the typed entries of a template: a resource's

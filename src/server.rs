@@ -227,7 +227,9 @@ pub struct ServeArgs {
     /// How long a request may wait for the server to have room for it, in
     /// seconds: for memory for its rows, which there is none of while the
     /// workers are behind or hold what may wait for a commit
-    /// (--max-uncommitted-mb), and for the workers' queue. A request that
+    /// (--max-uncommitted-mb), and for the workers' queue. One whose rows
+    /// have to be measured first waits for that as long at the most, and
+    /// then for room. A request that
     /// has waited this long is refused with 429 and told to send again in
     /// a second (UNAVAILABLE over gRPC), with none of it taken. Zero lets a
     /// request wait for as long as it takes. Four seconds is several times
@@ -2669,9 +2671,13 @@ async fn take_sent(shard: &Shard, to: Addressed<'_>, wire: Bytes, encoding: Enco
 /// like any other.
 #[allow(clippy::too_many_arguments)]
 async fn accept(shard: &Shard, lane: &Lane, wire: Bytes, encoding: Encoding, payload: Bytes, arrived: u64, untold: Option<&Arc<crate::repairs::Untold>>, said: Option<&[u8]>) -> Result<Option<Took>, Refusal> {
-    let records = lane.shape.count_rows(&payload).map_err(|_| Refusal(StatusCode::BAD_REQUEST, "malformed export request"))?;
+    let sent = lane.shape.count(&payload).map_err(|_| Refusal(StatusCode::BAD_REQUEST, "malformed export request"))?;
+    let records = sent.rows;
     if records > shard.limits.rows {
         return Err(Refusal(StatusCode::PAYLOAD_TOO_LARGE, "more rows than a request may hold"));
+    }
+    if !crate::room::plain(lane.shape, payload.len(), &sent) && looked_at(shard, lane.shape, payload.clone()).await? {
+        return Err(Refusal(StatusCode::PAYLOAD_TOO_LARGE, TOO_LARGE_STORED));
     }
     let m = &shard.metrics;
     let len = payload.len() as u64;
@@ -2679,12 +2685,7 @@ async fn accept(shard: &Shard, lane: &Lane, wire: Bytes, encoding: Encoding, pay
     if records > 0 {
         let key = shard.seen.as_ref().map(|_| crate::seen::key(lane.seed, &payload, said));
         let appended = shard.append(lane, payload, records, wire, encoding, arrived, untold.cloned(), key).await.map_err(|err| match err.is::<NoRoom>() {
-            true => {
-                m.refused_full.fetch_add(1, Relaxed);
-                // The server is well and its senders are to slow down: 429,
-                // where a server that cannot take a request answers 503.
-                Refusal(StatusCode::TOO_MANY_REQUESTS, "this server has no room for the request: send again")
-            }
+            true => no_room(m),
             false => Refusal(StatusCode::SERVICE_UNAVAILABLE, "ingest is unavailable"),
         })?;
         match appended {
@@ -2715,6 +2716,38 @@ async fn accept(shard: &Shard, lane: &Lane, wire: Bytes, encoding: Encoding, pay
     }
     Ok(Some(took))
 }
+
+/// A request has waited for as long as one may ([`ServeArgs::max_wait_secs`]).
+/// The server is well and its senders are to slow down: 429, where a server
+/// that cannot take a request answers 503.
+fn no_room(m: &Metrics) -> Refusal {
+    m.refused_full.fetch_add(1, Relaxed);
+    Refusal(StatusCode::TOO_MANY_REQUESTS, "this server has no room for the request: send again")
+}
+
+/// The requests looked at at once, whoever sends them: each look may hold a
+/// row as large as a table takes.
+static LOOKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// [`crate::room::too_large`], of a request whose count does not tell: on a
+/// thread of its own, since this one takes other senders' requests and the
+/// look may be as long as decoding the request. One that has to wait for
+/// those before it waits as long as it may wait for room.
+async fn looked_at(shard: &Shard, shape: crate::batch::Shape, payload: Bytes) -> Result<bool, Refusal> {
+    let until = shard.max_wait.map(|most| tokio::time::Instant::now() + most);
+    let look = within(until, LOOKS.acquire()).await.map_err(|NoRoom| no_room(&shard.metrics))?.expect("never closed");
+    tokio::task::spawn_blocking(move || {
+        // Held by the look and not by who waits for it, who may leave.
+        let _look = look;
+        crate::room::too_large(shape, &payload)
+    })
+    .await
+    .map_err(|_| Refusal(StatusCode::SERVICE_UNAVAILABLE, "ingest is unavailable"))
+}
+
+/// What a sender is told of a request that is short and whose rows are not
+/// ([`crate::room::too_large`]).
+const TOO_LARGE_STORED: &str = "the request's rows are larger than a table takes of one request: what a resource, a scope or a metric says is written in every row under it, and comes to more than 128 GiB, or one row comes to 2 GiB, all its columns together";
 
 /// What became of a request given to [`Shard::append`].
 enum Appended {
@@ -4293,6 +4326,55 @@ mod tests {
         assert_eq!(metrics.records_in.load(Relaxed), 5);
         assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(8));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A request of more rows than a batch's columns hold is several files.
+    /// A server that is killed with some of them stored and the others not
+    /// has committed none of its rows and let go of none: the one that
+    /// starts after it puts every row in the table once.
+    #[test]
+    fn a_server_killed_between_two_files_of_a_request_puts_each_of_its_rows_in_the_table_once() {
+        use crate::batch::Shape::{Events, Metrics, Otel, Traces};
+        for (shape, signal, named) in [(Otel, Signal::Logs, "acme.logs"), (Events, Signal::Logs, "acme.logs"), (Traces, Signal::Traces, "acme.traces"), (Metrics, Signal::Metrics, "acme.metrics")] {
+            let dir = scratch("between-files");
+            let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+            let mut flags = vec!["--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir", wal.to_str().unwrap()];
+            if shape == Events {
+                flags.extend(["--shape", "events", "--order", "time", "--index", "none"]);
+            }
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let name = HeaderValue::from_static(named);
+            let to = || Addressed { signal, table: Some(&name), workspace: None, untold: None, key: None };
+            let address = format!("{root}/{}", named.replace('.', "/"));
+            // Its batches hold a megabyte, and its worker stops with two
+            // files handed over.
+            crate::pipeline::STANDS_STILL_AFTER.lock().unwrap().push((address.clone(), 1 << 20, 2));
+            let (metrics, engine, tables, shard) = begun(&flags);
+            let requests = [(10, 7), (4_096, 1_000), (10, 5)].map(|(name, rows)| Bytes::from(crate::room::tests::request(shape, name, rows, &[])));
+            rt.block_on(async {
+                for request in &requests {
+                    assert_eq!(take_sent(&shard, to(), request.clone(), Encoding::Identity, request.clone()).await.map_err(|Refusal(status, _)| status), Ok(Took::Now), "{shape}");
+                }
+                shard.seal_now().await;
+            });
+            let began = Instant::now();
+            while metrics.files_uploaded.load(Relaxed) < 2 && began.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Ten times what its commits wait for one another.
+            std::thread::sleep(Duration::from_secs(1));
+            assert_eq!((metrics.files_uploaded.load(Relaxed), metrics.commits.load(Relaxed), metrics.rows_committed.load(Relaxed)), (2, 0, 0), "{shape}");
+            // Killed as it stands: nothing of it is dropped.
+            std::mem::forget((shard, tables, engine));
+            crate::pipeline::STANDS_STILL_AFTER.lock().unwrap().retain(|(table, ..)| *table != address);
+            let (metrics, engine, tables, shard) = begun(&flags);
+            drop(shard);
+            tables.unwrap().shutdown().unwrap();
+            engine.shutdown().unwrap();
+            assert_eq!(metrics.rows_committed.load(Relaxed), 1_012, "{shape}");
+            assert_eq!(rows_of(&dir.join("root").join(named.replace('.', "/")), shape), Some(1_012), "{shape}");
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     #[test]
@@ -6245,6 +6327,58 @@ mod tests {
         drop(shard);
         engine.shutdown().unwrap();
         assert_eq!(metrics.segments.load(Relaxed), 3);
+    }
+
+    /// A request that has to be looked at waits for those before it as long
+    /// as it may wait for room, and is told to send again. Others are taken
+    /// meanwhile.
+    #[test]
+    fn a_request_waits_for_a_look_no_longer_than_for_room() {
+        let (metrics, engine, _, shard) = begun(&["--sink", "null", "--no-wal", "--max-wait-secs", "0.1"]);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let send = |body: &Bytes| rt.block_on(take(&shard, Addressed::logs(None), body.clone(), Encoding::Identity, body.clone())).map(|_| ()).map_err(|Refusal(status, _)| status);
+        let looked_at = Bytes::from(crate::room::tests::only_counted_large(crate::batch::Shape::Otel));
+        let looks = rt.block_on(LOOKS.acquire_many(2)).unwrap();
+        assert_eq!((send(&looked_at), send(&logs(3))), (Err(StatusCode::TOO_MANY_REQUESTS), Ok(())));
+        assert_eq!((metrics.refused_full.load(Relaxed), metrics.records_in.load(Relaxed)), (1, 3));
+        drop(looks);
+        assert_eq!(send(&looked_at), Ok(()));
+        drop(shard);
+        engine.shutdown().unwrap();
+    }
+
+    /// What a resource says once is written in every row under it: a short
+    /// request may be more than a table can be given of one.
+    #[test]
+    fn a_request_whose_rows_would_repeat_too_much_is_refused_before_it_is_logged() {
+        let dir = std::env::temp_dir().join(format!("siglake-server-repeats-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let (metrics, engine, _, shard) = begun(&["--sink", "null", "--wal-dir", dir.to_str().unwrap()]);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let send = |body: Vec<u8>| {
+            let body = Bytes::from(body);
+            rt.block_on(take(&shard, Addressed::logs(None), body.clone(), Encoding::Identity, body)).map(|_| ()).map_err(|Refusal(status, said)| (status, said))
+        };
+        let request = |name, rows| crate::room::tests::request(crate::batch::Shape::Otel, name, rows, &[]);
+        let logged = || -> u64 {
+            fn under(dir: &std::path::Path) -> u64 {
+                std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap()).map(|entry| if entry.path().is_dir() { under(&entry.path()) } else { entry.metadata().unwrap().len() }).sum()
+            }
+            under(&dir)
+        };
+        let before = logged();
+        assert_eq!(send(request(140 << 10, 1 << 20)), Err((StatusCode::PAYLOAD_TOO_LARGE, TOO_LARGE_STORED)));
+        // One that has more rows than it may is told that, and not looked at.
+        assert_eq!(send(request(140 << 10, (1 << 20) + 1)), Err((StatusCode::PAYLOAD_TOO_LARGE, "more rows than a request may hold")));
+        assert_eq!((metrics.requests.load(Relaxed), metrics.records_in.load(Relaxed), logged()), (0, 0, before));
+        // As much said once and fewer rows, and as many rows under less.
+        assert_eq!((send(request(17 << 10, 100)), send(request(17, 200_000))), (Ok(()), Ok(())));
+        // One is not refused for what its count alone says it may be.
+        assert_eq!(send(crate::room::tests::only_counted_large(crate::batch::Shape::Otel)), Ok(()));
+        assert_eq!(metrics.records_in.load(Relaxed), 225_100);
+        drop(shard);
+        engine.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A request is held to a number of rows as it is to a number of bytes,

@@ -1827,6 +1827,7 @@ impl Engine {
     fn rows_of(&self, plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>, context: Arc<datafusion::execution::TaskContext>, question: &lanes::Question) -> datafusion::error::Result<datafusion::execution::SendableRecordBatchStream> {
         // The reading of the plan just made, which is this one.
         let reading = question.share().reading();
+        let (plan, context) = provider::few_at_once(plan, context)?;
         let rows = match self.lanes.threads().filter(|_| question.is_long()) {
             Some(threads) => lanes::Lanes::stream_on(threads, plan, context),
             None => match datafusion::physical_plan::execute_stream(plan, context) {

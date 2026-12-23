@@ -848,6 +848,13 @@
   and 4,059,636 and 4,086,488 after (3,185.4 and 3,206.5) for the hard
   corpus's, and the tables hold the same rows. The columns of fixed
   width and the lists of the maps still take their room at the finish.
+- **A batch of long rows ends a little sooner.** A worker ended a batch once
+  its largest column held 1 GiB, and ends it now where all its columns
+  together hold seven eighths of that, so that the next request has room.
+  A batch of ordinary rows is full by its bytes or its rows before either
+  (`--batch-mb`, `--batch-rows`), and its files are what they were; one of
+  rows whose text is mostly in several columns may be more files than it
+  was. Why it is measured so is under Fixed.
 
 ### Fixed
 
@@ -2405,6 +2412,108 @@
   for everything, it was right. It names `siglake` itself now. Shown by
   rendering the manifests both ways, not on a cluster. In 1.0.0 and
   1.0.1.
+- **A short request that is very large once it is written out no longer ends
+  the server, then and at every start.** What a resource, a scope or a
+  metric says once in a request is in every row under it, and a server
+  looked at no more than the request's own bytes and its rows. In 1.0.0 and
+  1.0.1 anyone who might send to a server could end it with one request,
+  and keep it from starting: the request was answered 200 and was in the
+  log, so each start ended on it too, and the requests logged beside it, of
+  any sender, were not stored until someone took the file away. Each of
+  these did it:
+  - 2.1 MB, a service's name of 4,096 bytes over 1,048,576 empty log
+    records: the names are 4 GiB, a column counts its bytes in 32 bits, and
+    the process ended by a fault of memory. So it was in all four kinds of
+    table, by a service's name, a scope's, a metric's name, unit or
+    description, and in the events table by any attribute of a resource.
+  - 49 KB under gzip, one attribute of 50 MB over 20,000 empty records; or
+    two requests at once, of any two senders, with one of 5 MB each over
+    3,000. A batch keeps what a resource or a scope says once; its file did
+    so only up to 8 MiB of different values (`--dictionary-page-mib`), and
+    wrote every row's in full from there: a terabyte, of which the server
+    held as much as there was.
+  - 243 KB under gzip, a resource of 125,000,000 attributes that say nothing:
+    19 GB for each row under it.
+
+  And in the events table one of 10 MB of fields that no resource has, over
+  a million records, was gone through again for each record: it held a worker
+  for minutes, and nothing beside it was committed.
+
+  A batch is now ended before a row its columns may have no room for, and the
+  request goes on in further files of the same commit; and what a batch keeps
+  once is once in its file, however long it is. The first request above is
+  taken, and a log that holds it is replayed: its million rows were in the
+  table within ten seconds, in five files of one commit, and merged into one
+  after. The server says so once and counts the files
+  (`siglake_files_cut_by_bytes`). **Refused with 413 before it is logged** is
+  a request whose rows repeat more than 128 GiB of what is said once for
+  them: 128 KiB over a million rows, 50 MB over 2,700. Attributes of a
+  resource or a scope that come to more than 16 KiB together are counted so
+  too, though a batch and its file keep them once: whoever reads the file
+  goes through them in every row. So is one with a row whose columns come to
+  more than 2 GiB together, less 16 MiB, or that has more than some 33
+  million attributes. 1.0.0 and 1.0.1 took and stored some of these: an
+  attribute of 200 KiB over a million rows is refused now. Nearly every
+  request is known to be neither by its rows and its bytes; of spans and data
+  points one of more than some 53 MB, and of log records one of more than 66
+  MB, is measured first: 60 MB of spans were answered in 109 ms where they
+  had been in 88. A start holds what an earlier release left in its log to
+  the same two: a request past them is said with its rows, counted as damage,
+  its file kept under `damaged/`, and every other request is replayed
+  (`--wal-stop-at-damage` stops there instead). What this does not bound is
+  how much memory a batch takes while it is written: one filled with such
+  rows took a worker up to 7 GB and one row of nearly 2 GiB 10.2 GB, where
+  a batch of ordinary rows takes 1 GB; nor that such a request is finished
+  before the server ends when it is told to stop, 45 s for the longest that
+  was tried ("A request that is more than one file" in docs/running.md says
+  what to give a server whose senders are not trusted).
+- **Long text that many rows say is read, and merged.** What a resource or a
+  scope says once is once in a file, and whoever reads the file has it in
+  every row again. A question, a merge and a fold of late rows read 8,192
+  rows at a time, and where so many held more than 2 GiB of one column they
+  failed (`index overflow decoding byte array`). In 1.0.0 and 1.0.1 anyone
+  who might send to a server could make rows so that no question reads that
+  column of the table, by any filter that comes to their file:
+  - with one request, an attribute of 7 MB over 50,000 records, which is
+    7 KB under gzip and was stored;
+  - with three of a kilobyte, a service's name of 1 MB over 1,000 records
+    each. They were read at first. The server's own merge put them together
+    within a minute, and from then on they were not.
+
+  The merge of such files failed as a question did, holding 5.6 GB while it
+  tried, and was tried again after half a second, a second and so on up to
+  every five minutes, and at every start; what other senders sent beside them
+  stayed unmerged with them. Now each reads as few rows at a time as a column
+  can hold, by what the footer of the file says, which those of 1.0.0 and
+  1.0.1 say too; and a merge puts small row groups together only as far as
+  their rows can be read so, and copies the others as they are. **Nothing has
+  to be done about files that are there**: this release reads them, and
+  merges them. Files without such rows are read as they were, and a table
+  without them has the row groups it had. What is left: an answer's rows in
+  one order are put together once they are found, and where those hold more
+  than 2 GiB of one column (the latest 300 with 7 MB each) the question is
+  told `Offset overflow error`.
+- **A long attribute of each of many pods is in a file once.** A file kept
+  the different values of a column up to 8 MiB in a row group and wrote the
+  rest in every row, in 1.0.0 and 1.0.1 as well. Fleets whose pods say what
+  Kubernetes senders mostly put on them (17 attributes, some 450 bytes a pod)
+  were not harmed by it: up to 200,000 pods their files were as large as
+  files without that limit, and up to a fifth larger in one set. The cost was
+  for one long value a pod beside those, such as a command line with its
+  class path. Of 10,000 pods, 100,000 rows a second, files were a third to a
+  half larger with 4,000 bytes a pod and took a quarter more of the
+  processors, and with 8,000 twice as large and two thirds more; and what
+  the server merged of the files of 2,000 such pods was larger than the files
+  were, 1.3 and 1.9 times. Only long values that have little in common did
+  worse, with nobody meaning harm: 1,000 pods with 10,000 random bytes each
+  sent 320 MB in 20 s and had 7 to 12 GB of files made of it; 200 with 65,536
+  each had the server ended for memory at 48 GB within 40 s, and 200 with
+  200,000 had its merge do it. What the rows of a batch say four times or more
+  on average is now once in its file, and stays so in a merge and in a
+  fold. The 10,000 pods are 23 to 25 bytes a row with 4,000 or 8,000 bytes
+  each, as they are with no limit at all, where they were 35 and 52; what is
+  merged is half to four fifths of its files; and the two of random bytes are
+  0.1 GB and end nothing. Where rows say it fewer times the file is as it was.
 
 ### Not in it yet
 

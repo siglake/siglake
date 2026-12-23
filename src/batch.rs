@@ -157,13 +157,19 @@ impl Shape {
     }
 
     /// Check the framing of one export request of the table's signal down
-    /// to each row it will make, and count the rows. Logs and traces are
-    /// framed alike down to each record or span, so one count serves both.
-    pub fn count_rows(self, payload: &[u8]) -> crate::pb::PbResult<u64> {
+    /// to each row it will make, and count the rows and what they repeat
+    /// ([`crate::room::too_large`]). Logs and traces are framed alike down
+    /// to each record or span, so one count serves both.
+    pub fn count(self, payload: &[u8]) -> crate::pb::PbResult<crate::room::Counted> {
         match self {
-            Shape::Otel | Shape::Events | Shape::Traces => crate::otlp::count_log_records(payload),
-            Shape::Metrics => crate::points::count_data_points(payload),
+            Shape::Otel | Shape::Events | Shape::Traces => crate::otlp::count_records(payload),
+            Shape::Metrics => crate::points::count_points(payload),
         }
+    }
+
+    /// The rows of [`Shape::count`].
+    pub fn count_rows(self, payload: &[u8]) -> crate::pb::PbResult<u64> {
+        self.count(payload).map(|counted| counted.rows)
     }
 
     /// The column the text indexes cover, and its field id.
@@ -515,6 +521,13 @@ pub const LONG_VALUE: usize = crate::index::ATTRIBUTE_VALUE_MAX;
 
 /// What the field ids of a copy are above those of the map it copies.
 pub const SHORT_FIELD_IDS: i32 = 1_000_000_000;
+
+/// Strings that a resource or a scope says, or the keys of its numbers, and
+/// that are more than this many bytes together, are counted in every row
+/// under it where a request is measured ([`crate::room`]), though a batch and
+/// its file keep them once: whoever reads the file has each row's own copy
+/// of them. The names and labels of a pod are a kilobyte or two.
+pub const REPEATED_BYTES: usize = 16 << 10;
 
 /// The footer's entry that says which row groups have a copy and what is
 /// not in it: see [`ShortFooter`].
@@ -955,11 +968,15 @@ pub struct KeyedCol<T> {
     /// the template's stamp: a template comes row after row.
     current: Vec<i32>,
     stamp: u64,
+    /// The bytes of its keys, and what rows repeat of long ones
+    /// ([`REPEATED_BYTES`]).
+    current_bytes: usize,
+    repeated: usize,
 }
 
 impl<T: Kept> Default for KeyedCol<T> {
     fn default() -> Self {
-        KeyedCol { leading: 0, offsets: vec![0], keys: Interned::default(), key_numbers: Vec::new(), vals: Vec::new(), current: Vec::new(), stamp: 0 }
+        KeyedCol { leading: 0, offsets: vec![0], keys: Interned::default(), key_numbers: Vec::new(), vals: Vec::new(), current: Vec::new(), stamp: 0, current_bytes: 0, repeated: 0 }
     }
 }
 
@@ -995,7 +1012,10 @@ impl<T: Kept> KeyedCol<T> {
                     self.current.push(self.keys.number(&entries.key_data[start..end as usize]));
                     start = end as usize;
                 }
-                self.stamp = stamp;
+                (self.stamp, self.current_bytes) = (stamp, start);
+            }
+            if self.current_bytes > REPEATED_BYTES {
+                self.repeated += self.current_bytes;
             }
             self.key_numbers.extend_from_slice(&self.current);
             self.vals.extend_from_slice(&entries.vals);
@@ -1014,8 +1034,16 @@ impl<T: Kept> KeyedCol<T> {
         }
     }
 
-    pub(crate) fn data_len(&self) -> usize {
-        self.keys.strings.data_len()
+    /// Bytes of its keys, and twelve for each entry, of which its offsets
+    /// count one.
+    pub(crate) fn bytes(&self) -> usize {
+        self.keys.strings.data_len() + 12 * self.vals.len()
+    }
+
+    /// What it counts for beside its bytes where a request is measured: its
+    /// entries, and what rows repeat of long keys ([`REPEATED_BYTES`]).
+    pub(crate) fn beside(&self) -> usize {
+        crate::room::ENTRY_BESIDE * self.vals.len() + self.repeated
     }
 
     /// The finished column, its entries as `entries` says but for the keys,
@@ -1045,7 +1073,7 @@ impl<T: Kept> KeyedCol<T> {
         let keys: ArrayRef = Arc::new(DictionaryArray::<arrow::datatypes::Int32Type>::new(numbers, Arc::new(self.keys.finish())));
         // The numbers were of this batch's keys.
         self.current.clear();
-        self.stamp = 0;
+        (self.stamp, self.repeated) = (0, 0);
         let vals = T::array(std::mem::replace(&mut self.vals, Vec::with_capacity(hint)));
         let fields: Fields = [Arc::new(fields[0].as_ref().clone().with_data_type(keys.data_type().clone())), fields[1].clone()].into_iter().collect();
         let entries = Arc::new(entries.as_ref().clone().with_data_type(DataType::Struct(fields.clone())));
@@ -1200,6 +1228,10 @@ impl StrCol {
     pub(crate) fn finish_nullable(&mut self, nulls: Option<NullBuffer>) -> StringArray {
         let rows = self.len();
         let bytes = self.data.len();
+        // No decoder fills one so far ([`crate::room`]). Were one to, the
+        // offsets would have wrapped, and what reads the array would read
+        // memory that is not its own.
+        assert!(bytes <= crate::room::COLUMN_BYTES, "a column of {bytes} bytes of strings, which is more than its offsets can count");
         // One offset and room for no other: the next value put finds the
         // buffer full ([`StrCol::room`]).
         let offsets = std::mem::replace(&mut self.offsets, Vec::from([0]));
@@ -1463,6 +1495,12 @@ struct Sources {
     last: u32,
     stamp: u64,
     next: u32,
+    /// The bytes of its strings where they are long ([`REPEATED_BYTES`]), and
+    /// the first row that has them; and what the rows before that one have
+    /// of long ones.
+    long: usize,
+    since: usize,
+    repeated: usize,
     /// Room for the next batch's numbers of keys and of values, as the last
     /// batch took, which the first row put afterwards takes: see
     /// [`StrCol::aside`].
@@ -1619,6 +1657,9 @@ impl Sources {
             last: 0,
             stamp: 0,
             next: 0,
+            long: 0,
+            since: 0,
+            repeated: 0,
             aside: 0,
             sought: 0,
             found: 0,
@@ -1633,6 +1674,18 @@ impl Sources {
     fn number(&mut self) -> u32 {
         self.next = self.next.wrapping_add(1);
         self.next
+    }
+
+    /// The rows from the next one on have strings of so many `bytes`.
+    fn begins(&mut self, bytes: usize) {
+        self.repeated = self.repeats();
+        (self.long, self.since) = (if bytes > REPEATED_BYTES { bytes } else { 0 }, self.of_rows.len());
+    }
+
+    /// What the rows have of long strings that are kept once, each its own.
+    /// Counted from one source to the next, and not in each row.
+    fn repeats(&self) -> usize {
+        self.repeated + self.long * (self.of_rows.len() - self.since)
     }
 
     /// The number of the template with `t`'s entries, nought for one with
@@ -1758,6 +1811,7 @@ impl Sources {
     fn finish(&mut self) -> Vec<u32> {
         self.forget();
         (self.last, self.next) = (0, 0);
+        (self.long, self.since, self.repeated) = (0, 0, 0);
         std::mem::take(&mut self.of_rows)
     }
 }
@@ -1793,10 +1847,17 @@ impl MapCol {
         Some(UInt32Array::from(self.sources.as_mut()?.finish()))
     }
 
-    /// Bytes of the larger of its two string buffers.
-    pub(crate) fn max_data_len(&self) -> usize {
-        let kept = self.sources.as_ref().map_or(0, |sources| sources.keys.strings.data_len().max(sources.values.strings.data_len()));
-        self.keys.data_len().max(self.vals.data_len()).max(kept)
+    /// Bytes of its strings together, and eight for each entry, of which
+    /// its offsets count one.
+    pub(crate) fn bytes(&self) -> usize {
+        let kept = self.sources.as_ref().map_or(0, |sources| sources.keys.strings.data_len() + sources.values.strings.data_len() + 8 * sources.key_numbers.len());
+        self.keys.data_len() + self.vals.data_len() + 8 * self.keys.len() + kept
+    }
+
+    /// As [`KeyedCol::beside`], of long strings that are kept once.
+    pub(crate) fn beside(&self) -> usize {
+        let (kept, repeated) = self.sources.as_ref().map_or((0, 0), |sources| (sources.key_numbers.len(), sources.repeats()));
+        crate::room::ENTRY_BESIDE * (self.keys.len() + kept) + repeated
     }
 
     #[inline]
@@ -1817,6 +1878,7 @@ impl MapCol {
             if sources.aside != 0 {
                 sources.room();
             }
+            sources.begins(self.keys.data.len() + self.vals.data.len());
             // Entries put one by one: a source of the row's own, and each
             // string is numbered as it leaves the buffers it was put in.
             for (strings, kept, numbers) in [(&mut self.keys, &mut sources.keys, &mut sources.key_numbers), (&mut self.vals, &mut sources.values, &mut sources.value_numbers)] {
@@ -1852,6 +1914,7 @@ impl MapCol {
             }
             if t.stamp != sources.stamp {
                 (sources.last, sources.stamp) = (sources.number_of(t), t.stamp);
+                sources.begins(t.key_data.len() + t.val.data.len());
             }
             sources.of_rows.push(sources.last);
             let entries = sources.current.len() / 2;
@@ -2028,16 +2091,17 @@ impl LogBatchBuilder {
         self.ts_ns.len()
     }
 
-    /// The largest string buffer, which is what bounds a batch: Arrow string
-    /// offsets are 32-bit.
-    pub fn max_buffer_bytes(&self) -> usize {
-        self.body
-            .data_len()
-            .max(self.log_attrs.vals.data_len())
-            .max(self.log_typed.max_data_len())
-            .max(self.res_typed.max_data_len())
-            .max(self.scope_typed.max_data_len())
-            .max(self.res_attrs.max_data_len())
+    /// The bytes its strings and the entries of its maps take together,
+    /// which are what a batch of any rows grows by ([`crate::room`]).
+    pub fn bytes(&self) -> usize {
+        [&self.sev_text, &self.service, &self.body, &self.res_schema_url, &self.scope_schema_url, &self.scope_name, &self.scope_version, &self.event_name].map(StrCol::data_len).iter().sum::<usize>()
+            + [&self.res_attrs, &self.scope_attrs, &self.log_attrs].map(MapCol::bytes).iter().sum::<usize>()
+            + [&self.log_typed, &self.res_typed, &self.scope_typed].map(crate::otlp::TypedMaps::bytes).iter().sum::<usize>()
+    }
+
+    /// See [`MapCol::beside`].
+    pub(crate) fn beside(&self) -> usize {
+        [&self.res_attrs, &self.scope_attrs, &self.log_attrs].map(MapCol::beside).iter().sum::<usize>() + [&self.log_typed, &self.res_typed, &self.scope_typed].map(crate::otlp::TypedMaps::beside).iter().sum::<usize>()
     }
 
     #[inline]

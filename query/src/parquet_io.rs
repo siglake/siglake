@@ -39,7 +39,7 @@ use crate::store::Slices;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::{AsyncFileReader, MetadataFetch};
 use parquet::errors::{ParquetError, Result};
-use parquet::file::metadata::{ColumnChunkMask, PageIndexPolicy, ParquetMetaData, ParquetMetaDataOptions, ParquetMetaDataReader, ParquetMetaDataWriter, ParquetStatisticsPolicy};
+use parquet::file::metadata::{ColumnChunkMask, KeyValue, PageIndexPolicy, ParquetMetaData, ParquetMetaDataOptions, ParquetMetaDataReader, ParquetMetaDataWriter, ParquetStatisticsPolicy};
 
 /// Of a large data file this share is read from its end, which holds its
 /// footer and the page indexes before it in one request: together they are
@@ -304,7 +304,12 @@ impl Footers {
             // summaries and filters other readers take from the footer.
             // And what the file says of its copies of short attributes,
             // without which a copy is not read ([`crate::short`]).
-            let kept = metadata.file_metadata().key_value_metadata().map(|all| all.iter().filter(|kv| kv.key == "ARROW:schema" || kv.key == siglake::batch::SHORT_FOOTER_KEY).cloned().collect::<Vec<_>>());
+            let mut kept = metadata.file_metadata().key_value_metadata().map(|all| all.iter().filter(|kv| kv.key == "ARROW:schema" || kv.key == siglake::batch::SHORT_FOOTER_KEY).cloned().collect::<Vec<_>>());
+            // And whether its rows are to be read fewer at a time, which is
+            // asked of the footer once and not by every question.
+            if siglake::room::wide(&metadata) {
+                kept.get_or_insert_default().push(KeyValue::new(siglake::room::WIDE_KEY.to_string(), None));
+            }
             self.read.fetch_add(1, Relaxed);
             let metadata = Arc::new(metadata.into_builder().set_key_value_metadata(kept).build());
             if self.narrow.is_some() {
@@ -1687,6 +1692,9 @@ mod tests {
         assert_eq!((footers.read.load(Relaxed), footers.unpacked.load(Relaxed), footers.held()), (1, 1, 1));
         assert!(!Arc::ptr_eq(&first, &again));
         assert_eq!(again.file_metadata().num_rows(), 1000);
+        // Either way it says what its rows hold, and that any number of
+        // them can be read at one time.
+        assert!(!siglake::room::wide(&first) && !siglake::room::wide(&again));
         for group in 0..4 {
             let (a, b) = (first.row_group(group), again.row_group(group));
             assert_eq!((a.num_rows(), a.total_byte_size(), a.file_offset()), (b.num_rows(), b.total_byte_size(), b.file_offset()));

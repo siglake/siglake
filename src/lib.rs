@@ -45,6 +45,7 @@ pub mod pointgen;
 pub mod points;
 pub mod processor;
 pub mod retime;
+pub mod room;
 pub mod version;
 pub mod s3bench;
 pub mod seen;

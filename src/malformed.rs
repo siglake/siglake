@@ -64,6 +64,9 @@ struct Table {
     rows: Rows,
     /// Rows decoded and not yet made a batch of.
     waiting: u64,
+    /// The most they may have added to any column, by what each is let in
+    /// by ([`crate::room::Room`]).
+    most: usize,
     taken: u64,
     refused: u64,
     /// What was mended inside records, by [`crate::repairs::Repair`].
@@ -73,18 +76,19 @@ struct Table {
 impl Table {
     fn new(shape: Shape) -> Table {
         crate::repairs::take();
-        Table { shape, rows: Rows::new(shape), waiting: 0, taken: 0, refused: 0, mended: [0; 3] }
+        Table { shape, rows: Rows::new(shape), waiting: 0, most: 0, taken: 0, refused: 0, mended: [0; 3] }
     }
 
     /// One body as a server is given it: counted, and decoded if the count
     /// took it. The rows it was acknowledged for, or `None` for one refused.
     fn give(&mut self, body: &[u8], what: &dyn Fn() -> String) -> Option<u64> {
         let _reading = Reading(what);
-        let Ok(counted) = self.shape.count_rows(body) else {
+        let Ok(crate::room::Counted { rows: counted, repeated }) = self.shape.count(body) else {
             self.refused += 1;
             return None;
         };
         let decoded = self.rows.decode(body) as u64;
+        self.most += crate::room::adds(self.shape, repeated as usize, body.len()) + counted as usize * crate::room::adds(self.shape, 0, 0);
         assert_eq!(decoded, counted, "acknowledged for {counted} rows and decoded to {decoded}");
         self.waiting += counted;
         assert_eq!(self.rows.rows() as u64, self.waiting);
@@ -113,7 +117,9 @@ impl Table {
                 panic!("column {} of a batch is not valid: {err}", field.name());
             }
         }
-        self.waiting = 0;
+        let widest = crate::room::tests::widest(&batch);
+        assert!(widest <= self.most, "{widest} bytes in a column, of rows taken for {}", self.most);
+        (self.waiting, self.most) = (0, 0);
     }
 }
 
@@ -460,10 +466,10 @@ fn what_rows_of_nothing_cost() {
             let mut table = Rows::new(shape);
             assert_eq!(table.decode(&request), rows);
             let decoded = began.elapsed() - counted;
-            let largest = table.max_buffer_bytes();
             let (batch, _) = table.finish();
+            let largest = crate::room::tests::widest(&batch);
             eprintln!(
-                "{shape:?}: {rows} rows of nothing in a request of {} bytes: counted in {:.1} ms, decoded in {:.1} ms, a batch of {:.1} MiB ({:.0} bytes a row), its largest buffer {:.1} MiB",
+                "{shape:?}: {rows} rows of nothing in a request of {} bytes: counted in {:.1} ms, decoded in {:.1} ms, a batch of {:.1} MiB ({:.0} bytes a row), its widest column {:.1} MiB",
                 request.len(),
                 counted.as_secs_f64() * 1e3,
                 decoded.as_secs_f64() * 1e3,
@@ -517,10 +523,10 @@ fn what_rows_of_nothing_cost() {
         let mut table = Rows::new(shape);
         assert_eq!(table.decode(&request), 1, "{what}");
         let decoded = began.elapsed();
-        let largest = table.max_buffer_bytes();
         let (batch, _) = table.finish();
+        let largest = crate::room::tests::widest(&batch);
         eprintln!(
-            "{shape:?}: one row of {many} {what}, a request of {} bytes: decoded in {:.1} ms, a batch of {:.1} MiB ({:.1} bytes for each byte of the request), its largest buffer {:.1} MiB",
+            "{shape:?}: one row of {many} {what}, a request of {} bytes: decoded in {:.1} ms, a batch of {:.1} MiB ({:.1} bytes for each byte of the request), its widest column {:.1} MiB",
             request.len(),
             decoded.as_secs_f64() * 1e3,
             batch.get_array_memory_size() as f64 / 1048576.0,

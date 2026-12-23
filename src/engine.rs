@@ -134,7 +134,8 @@ pub struct EngineArgs {
     /// file with each of their strings kept once, the rows holding numbers:
     /// rows of one resource repeat its map, and neither the strings are
     /// copied for each nor looked up again when the file is written. On
-    /// unless `--repeated-maps=false`.
+    /// unless `--repeated-maps=false`; and always for the rest of a request
+    /// that is more than one batch holds.
     #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, overrides_with = "repeated_maps")]
     pub repeated_maps: bool,
     /// How many rows of a file as ingest writes it must hold an attribute
@@ -694,6 +695,7 @@ impl Engine {
                 repeated_maps: args.repeated_maps,
                 busy: shared.map(|shared| shared.busy.clone()),
                 leave: crate::pipeline::LEAVE,
+                column_bytes: crate::room::BATCH_BYTES,
                 mended,
             },
             uploader,

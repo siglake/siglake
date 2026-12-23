@@ -709,6 +709,66 @@ pub fn short_footer(footer: &ParquetMetaData) -> Option<crate::batch::ShortFoote
     crate::batch::ShortFooter::read(text, footer.num_row_groups(), |name| columns.iter().any(|column| column.name() == name))
 }
 
+/// The properties of a file of `batch` where `props` would have it write in
+/// each row a long string that the batch keeps once. A dictionary longer than
+/// its limit is given up, and the strings that come after are written each in
+/// full; and of strings that come numbered the writer asks after every 1,024
+/// how long the page has become. So a value of 50 MB that a resource says was
+/// 50 GB of memory before the first page of it ended. The dictionary of such
+/// a column is let be as long as it is, which is what the batch holds. So is
+/// that of shorter ones which in full would come to [`REPEATED`] times it: of
+/// the rows of a thousand pods with 10 KB of their own each a file was 7.5
+/// GB, and of 8 KB each, a dictionary just within its limit, 18 MB.
+fn kept_once(batch: &RecordBatch, props: &WriterProperties) -> Option<WriterProperties> {
+    let mut made: Option<WriterPropertiesBuilder> = None;
+    for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+        let Some(map) = column.as_map_opt() else { continue };
+        for (leaf, strings) in [("key", map.keys()), ("value", map.values())] {
+            let Some(strings) = strings.as_dictionary_opt::<Int32Type>() else { continue };
+            let Some(kept) = strings.values().as_string_opt::<i32>() else { continue };
+            let path = ColumnPath::new(vec![field.name().clone(), "key_value".to_string(), leaf.to_string()]);
+            if kept.value_data().len() + 4 * kept.len() < props.column_dictionary_page_size_limit(&path) {
+                continue;
+            }
+            // Any others are written in full from there on, as they were.
+            let length = |ends: &[i32]| (ends[1] - ends[0]) as usize;
+            let long = kept.value_offsets().windows(2).any(|ends| length(ends) > crate::batch::REPEATED_BYTES);
+            let in_full = || strings.keys().values().iter().map(|&number| length(&kept.value_offsets()[number as usize..])).sum::<usize>();
+            if long || in_full() >= REPEATED * kept.value_data().len() {
+                made = Some(made.unwrap_or_else(|| props.clone().into_builder()).set_column_dictionary_page_size_limit(path, usize::MAX));
+            }
+        }
+    }
+    made.map(WriterPropertiesBuilder::build)
+}
+
+/// `properties` for the rows of `groups`, which are read to be written again
+/// ([`crate::merge`], [`crate::fold`]): rows as they are read have no
+/// dictionary, so a column whose strings come to [`REPEATED`] times what the
+/// row groups store of it, before compression, keeps the one it is given, as
+/// in [`kept_once`]. No longer than a batch, which is what the page of one
+/// may be with room to spare.
+pub(crate) fn kept_again<'a>(mut properties: WriterPropertiesBuilder, groups: impl Iterator<Item = (&'a ParquetMetaData, usize)>) -> WriterPropertiesBuilder {
+    let mut columns: std::collections::HashMap<&ColumnPath, (u64, u64)> = std::collections::HashMap::new();
+    for (footer, group) in groups {
+        for (at, in_full) in crate::room::held(footer, group, |_| true) {
+            let chunk = footer.row_group(group).column(at);
+            let column = columns.entry(chunk.column_path()).or_default();
+            *column = (column.0 + chunk.uncompressed_size().max(0) as u64, column.1 + in_full.unwrap_or(0));
+        }
+    }
+    for (path, (stored, in_full)) in columns {
+        if in_full >= REPEATED as u64 * stored {
+            properties = properties.set_column_dictionary_page_size_limit(path.clone(), crate::room::BATCH_BYTES);
+        }
+    }
+    properties
+}
+
+/// How often each string of a column is said on average where a file keeps its
+/// dictionary however long that is ([`kept_once`]).
+const REPEATED: usize = 4;
+
 pub fn encode(batch: &RecordBatch, props: &WriterProperties, size_hint: usize, footer: Vec<(String, String)>) -> Result<EncodedFile> {
     encode_as(batch, props, size_hint, footer, crate::batch::short_copies_made())
 }
@@ -760,7 +820,8 @@ pub fn encode_as(batch: &RecordBatch, props: &WriterProperties, size_hint: usize
     // strings by their numbers, and no string is looked up twice.
     let as_written = plain_schema(&batch.schema());
     let mut buf: Vec<u8> = Vec::with_capacity(size_hint);
-    let mut writer = ArrowWriter::try_new(&mut buf, as_written, Some(props.clone()))?;
+    let props = kept_once(batch, props).unwrap_or_else(|| props.clone());
+    let mut writer = ArrowWriter::try_new(&mut buf, as_written, Some(props))?;
     writer.write(batch)?;
     for (key, value) in footer {
         writer.append_key_value_metadata(KeyValue::new(key, value));
@@ -826,6 +887,65 @@ mod tests {
             assert!(back.project(&table).unwrap() == read(&without.bytes), "{shape:?}: the columns of the table");
             assert!(short_footer(&without.metadata).is_none());
             assert!(crate::iceberg::ColumnStats::from_footer(&file.metadata).sizes.iter().all(|(id, _)| *id < crate::batch::SHORT_FIELD_IDS), "{shape:?}");
+        }
+    }
+
+    /// A long string that a batch keeps once is once in its file, whatever a
+    /// dictionary may be long: in each of 3,000 rows this one was 300 MB
+    /// of pages, and one of 50 MB the end of the server. Short ones are once
+    /// in it too where they are said often.
+    #[test]
+    fn what_a_batch_keeps_once_is_written_once_however_long_it_is() {
+        use crate::room::tests::{attribute, message, saying, text};
+        const ROWS: usize = 3_000;
+        const LONG: usize = 100_000;
+        let long = b"w".repeat(LONG);
+        let number = [3 << 3, 7];
+        let said = [("resource_attributes", text(&long)), ("resource_attributes_int", number.to_vec()), ("scope_attributes", text(&long)), ("scope_attributes_int", number.to_vec())];
+        let opts = ParquetOptions { dictionary_page_bytes: 50_000, codec: Codec::None, ..ParquetOptions::default() };
+        for shape in [Shape::Otel, Shape::Traces, Shape::Metrics] {
+            let props = writer_properties(&opts, shape).unwrap();
+            for (column, value) in &said {
+                let key: &[u8] = if value.len() > LONG { b"k" } else { &long };
+                let whose = usize::from(column.starts_with("scope")) + 1;
+                let says = message(&[(1, &message(&[(2 * whose as u32 - 1, &attribute(key, value))]))]);
+                let mut around: [&[u8]; 4] = [&[]; 4];
+                around[whose] = &says;
+                let mut rows = crate::otlp::Rows::new(shape);
+                rows.note_sources();
+                rows.decode(&saying(shape, &around, ROWS, &[]));
+                let batch = rows.finish().0;
+                let file = encode(&batch, &props, 0, Vec::new()).unwrap();
+                assert!(file.bytes.len() < 4 * LONG, "{shape}, {column}: a file of {} bytes", file.bytes.len());
+                let columns = file.metadata.row_groups().iter().flat_map(|group| group.columns());
+                let longest = columns.max_by_key(|column| column.uncompressed_size()).unwrap();
+                assert!(longest.column_path().string().starts_with(&format!("{column}.")) && longest.uncompressed_size() < 3 * LONG as i64, "{shape}, {column}: {} of {} bytes", longest.column_path(), longest.uncompressed_size());
+                // And every row has it.
+                let mut read = 0;
+                for back in ParquetRecordBatchReaderBuilder::try_new(file.bytes.clone()).unwrap().with_batch_size(500).build().unwrap() {
+                    let back = back.unwrap();
+                    let map = back.column_by_name(column).unwrap().as_map();
+                    let strings = if value.len() > LONG { map.values() } else { map.keys() }.as_string::<i32>();
+                    assert!(strings.len() == back.num_rows() && strings.iter().all(|one| one.unwrap().as_bytes() == long));
+                    read += back.num_rows();
+                }
+                assert_eq!(read, ROWS);
+            }
+            // Five of them that only together are past the limit.
+            let five: Vec<u8> = [b"a", b"b", b"c", b"d", b"e"].iter().flat_map(|letter| saying(shape, &[&[], &message(&[(1, &message(&[(1, &attribute(b"k", &text(&letter.repeat(LONG / 4))))]))]), &[], &[]], ROWS, &[])).collect();
+            let mut rows = crate::otlp::Rows::new(shape);
+            rows.note_sources();
+            rows.decode(&five);
+            let file = encode(&rows.finish().0, &props, 0, Vec::new()).unwrap();
+            assert!(file.metadata.file_metadata().num_rows() == 5 * ROWS as i64 && file.bytes.len() < 4 * LONG, "{shape}: a file of {} bytes", file.bytes.len());
+            // Many short ones, together past the limit.
+            let resource = |i: usize, each| saying(shape, &[&[], &message(&[(1, &message(&[(1, &attribute(b"k", &text(&crate::batch::noise(i, 1_000).into_bytes())))]))]), &[], &[]], each, &[]);
+            let mut rows = crate::otlp::Rows::new(shape);
+            rows.note_sources();
+            for (each, keeps) in [(3, false), (4, true)] {
+                rows.decode(&(0..200).flat_map(|i| resource(i, each)).collect::<Vec<u8>>());
+                assert_eq!(kept_once(&rows.finish().0, &props).is_some(), keeps, "{shape}: each in {each} rows");
+            }
         }
     }
 

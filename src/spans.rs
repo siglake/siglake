@@ -17,9 +17,10 @@ use arrow::array::{ArrayRef, Int32Array, Int64Array, ListArray, RecordBatch, Str
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 
-use crate::batch::{field, map_type, typed_fields, with_sources, BatchInfo, FixedCol, MapCol, MapTemplate, StrCol};
+use crate::batch::{field, map_type, typed_fields, with_sources, BatchInfo, FixedCol, MapCol, MapTemplate, Shape, StrCol};
 use crate::otlp::{load_template, now_ns, push_key_value, push_key_value_typed, set_utf8, Templates, TypedMaps};
 use crate::pb::{Reader, Value};
+use crate::room::{Place, Room, COLUMN_BYTES};
 
 /// Column names, in schema order.
 pub mod col {
@@ -147,6 +148,15 @@ pub(crate) fn list_offsets(offsets: &mut Vec<i32>) -> OffsetBuffer<i32> {
     unsafe { OffsetBuffer::new_unchecked(ScalarBuffer::from(taken)) }
 }
 
+/// What an event takes beside its name and its attributes: its time, its
+/// places among the names and the attributes, and what it dropped.
+const EVENT: usize = 8 + 4 + 4 + 4;
+
+/// What a link takes beside its trace state and its attributes: the ids of
+/// its trace and its span and whether each is there, its places among the
+/// states and the attributes, what it dropped, and its flags.
+const LINK: usize = 17 + 9 + 4 + 4 + 4 + 4;
+
 /// The events of spans: a list of structs in each row.
 pub struct EventsCol {
     offsets: Vec<i32>,
@@ -186,10 +196,6 @@ impl EventsCol {
     #[inline]
     fn end_row(&mut self) {
         self.offsets.push(self.time_ns.len() as i32);
-    }
-
-    fn data_len(&self) -> usize {
-        self.name.data_len().max(self.attrs.max_data_len())
     }
 
     fn finish(&mut self, (element, fields, entries): &(Arc<Field>, Fields, Arc<Field>)) -> ListArray {
@@ -256,10 +262,6 @@ impl LinksCol {
     #[inline]
     fn end_row(&mut self) {
         self.offsets.push(self.flags.len() as i32);
-    }
-
-    fn data_len(&self) -> usize {
-        self.trace_state.data_len().max(self.attrs.max_data_len())
     }
 
     fn finish(&mut self, (element, fields, entries): &(Arc<Field>, Fields, Arc<Field>)) -> ListArray {
@@ -363,20 +365,22 @@ impl SpanBatchBuilder {
         self.ts_ns.len()
     }
 
-    /// The largest string buffer, which is what bounds a batch: Arrow string
-    /// offsets are 32-bit.
-    pub fn max_buffer_bytes(&self) -> usize {
-        self.name
-            .data_len()
-            .max(self.status_message.data_len())
-            .max(self.span_attrs.max_data_len())
-            .max(self.span_typed.max_data_len())
-            .max(self.res_typed.max_data_len())
-            .max(self.scope_typed.max_data_len())
-            .max(self.res_attrs.max_data_len())
-            .max(self.scope_attrs.max_data_len())
-            .max(self.events.data_len())
-            .max(self.links.data_len())
+    /// The bytes its strings and the entries of its maps and lists take
+    /// together ([`crate::room`]).
+    pub fn bytes(&self) -> usize {
+        [&self.trace_state, &self.name, &self.status_message, &self.service, &self.res_schema_url, &self.scope_schema_url, &self.scope_name, &self.scope_version, &self.events.name, &self.links.trace_state]
+            .map(StrCol::data_len)
+            .iter()
+            .sum::<usize>()
+            + [&self.res_attrs, &self.scope_attrs, &self.span_attrs, &self.events.attrs, &self.links.attrs].map(MapCol::bytes).iter().sum::<usize>()
+            + [&self.span_typed, &self.res_typed, &self.scope_typed].map(TypedMaps::bytes).iter().sum::<usize>()
+            + EVENT * self.events.time_ns.len()
+            + LINK * self.links.flags.len()
+    }
+
+    /// See [`MapCol::beside`].
+    pub(crate) fn beside(&self) -> usize {
+        [&self.res_attrs, &self.scope_attrs, &self.span_attrs, &self.events.attrs, &self.links.attrs].map(MapCol::beside).iter().sum::<usize>() + [&self.span_typed, &self.res_typed, &self.scope_typed].map(TypedMaps::beside).iter().sum::<usize>()
     }
 
     #[inline]
@@ -486,19 +490,33 @@ impl SpanDecoder {
     /// the framing down to each span, and anything malformed inside a span
     /// ends that field early. Every span appends exactly one value per column.
     pub fn decode(&mut self, payload: &[u8], out: &mut SpanBatchBuilder) -> usize {
-        let before = out.rows();
+        let mut room = Room::new(Shape::Traces, Place::default(), COLUMN_BYTES);
+        let rows = self.decode_from(payload, &mut room, out);
+        assert!(!room.full(), "a request with more rows than there was room for beside those before it");
+        rows
+    }
+
+    /// The same of the rows of the request there is `room` for.
+    pub(crate) fn decode_from(&mut self, payload: &[u8], room: &mut Room, out: &mut SpanBatchBuilder) -> usize {
+        let (before, first) = (out.rows(), room.first());
         let now = now_ns();
-        let mut req = Reader::new(payload);
+        let (mut req, mut at) = room.from(0, payload);
         while let Some((f, v)) = req.next_or_end() {
             if let (1, Value::Bytes(resource_spans)) = (f, v) {
-                self.resource_spans(resource_spans, now, out);
+                self.resource_spans(resource_spans, now, room, out);
+                if room.full() {
+                    room.left(0, at);
+                    break;
+                }
             }
+            at = req.position();
         }
-        out.raw_bytes += payload.len();
+        // Counted with the first of its rows, or with none where it has none.
+        out.raw_bytes += if first && (out.rows() > before || !room.full()) { payload.len() } else { 0 };
         out.rows() - before
     }
 
-    fn resource_spans(&mut self, rs: &[u8], now: i64, out: &mut SpanBatchBuilder) {
+    fn resource_spans(&mut self, rs: &[u8], now: i64, room: &mut Room, out: &mut SpanBatchBuilder) {
         // The resource normally precedes the scopes, but field order is not
         // guaranteed on the wire, so find it first.
         let mut resource: &[u8] = &[];
@@ -511,6 +529,7 @@ impl SpanDecoder {
                 _ => {}
             }
         }
+        room.under(0, resource.len() + schema_url.len());
         self.res.load(resource, 1, &mut self.scratch);
         self.service.clear();
         if let Some(v) = self.res.service() {
@@ -518,15 +537,20 @@ impl SpanDecoder {
         }
         set_utf8(&mut self.res_schema_url, schema_url);
 
-        let mut r = Reader::new(rs);
+        let (mut r, mut at) = room.from(1, rs);
         while let Some((f, v)) = r.next_or_end() {
             if let (2, Value::Bytes(scope_spans)) = (f, v) {
-                self.scope_spans(scope_spans, now, out);
+                self.scope_spans(scope_spans, now, room, out);
+                if room.full() {
+                    room.left(1, at);
+                    break;
+                }
             }
+            at = r.position();
         }
     }
 
-    fn scope_spans(&mut self, ss: &[u8], now: i64, out: &mut SpanBatchBuilder) {
+    fn scope_spans(&mut self, ss: &[u8], now: i64, room: &mut Room, out: &mut SpanBatchBuilder) {
         let mut scope: &[u8] = &[];
         let mut schema_url: &[u8] = &[];
         let mut r = Reader::new(ss);
@@ -546,16 +570,21 @@ impl SpanDecoder {
                 _ => {}
             }
         }
+        room.under(1, scope.len() + schema_url.len());
         load_template(&mut self.scope, scope, 3, &mut self.scratch);
         set_utf8(&mut self.scope_name, name);
         set_utf8(&mut self.scope_version, version);
         set_utf8(&mut self.scope_schema_url, schema_url);
 
-        let mut r = Reader::new(ss);
+        let (mut r, mut at) = room.from(2, ss);
         while let Some((f, v)) = r.next_or_end() {
             if let (2, Value::Bytes(span)) = (f, v) {
+                if !room.takes(span, || (out.rows(), out.bytes())) {
+                    return room.left(2, at);
+                }
                 self.span(span, now, out);
             }
+            at = r.position();
         }
     }
 

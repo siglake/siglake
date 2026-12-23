@@ -20,9 +20,10 @@ use arrow::array::{ArrayRef, BooleanArray, Int32Array, Int64Array, ListArray, Pr
 use arrow::buffer::{NullBuffer, ScalarBuffer};
 use arrow::datatypes::{ArrowPrimitiveType, DataType, Field, Fields, Float64Type, Int32Type, Int64Type, Schema, SchemaRef, TimeUnit};
 
-use crate::batch::{field, map_type, with_sources, BatchInfo, FixedCol, MapCol, MapTemplate, StrCol};
+use crate::batch::{field, map_type, with_sources, BatchInfo, FixedCol, MapCol, MapTemplate, Shape, StrCol};
 use crate::otlp::{load_template, now_ns, push_key_value, push_key_value_typed, set_utf8, Templates, TypedMaps};
 use crate::pb::{PbResult, Reader, Value};
+use crate::room::{Counted, Place, Room, COLUMN_BYTES};
 use crate::spans::list_offsets;
 
 /// Column names, in schema order.
@@ -233,6 +234,11 @@ impl<T: ArrowPrimitiveType> ListCol<T> {
     }
 }
 
+/// What an exemplar takes beside its attributes: its time, its values, the
+/// ids of its trace and its span and whether each is there, and its place
+/// among the attributes.
+const ENTRY: usize = 8 + 2 * 9 + 17 + 9 + 4;
+
 /// The exemplars of points: a list of structs in each row.
 pub struct ExemplarsCol {
     offsets: Vec<i32>,
@@ -287,10 +293,6 @@ impl ExemplarsCol {
     #[inline]
     fn end_row(&mut self) {
         self.offsets.push(self.time_ns.len() as i32);
-    }
-
-    fn data_len(&self) -> usize {
-        self.attrs.max_data_len()
     }
 
     fn finish(&mut self, element: &Arc<Field>) -> ListArray {
@@ -421,20 +423,20 @@ impl PointBatchBuilder {
         self.ts_ns.len()
     }
 
-    /// The largest string buffer, which is what bounds a batch: Arrow string
-    /// offsets are 32-bit.
-    pub fn max_buffer_bytes(&self) -> usize {
-        self.name
-            .data_len()
-            .max(self.description.data_len())
-            .max(self.unit.data_len())
-            .max(self.point_attrs.max_data_len())
-            .max(self.point_typed.max_data_len())
-            .max(self.res_typed.max_data_len())
-            .max(self.scope_typed.max_data_len())
-            .max(self.res_attrs.max_data_len())
-            .max(self.scope_attrs.max_data_len())
-            .max(self.exemplars.data_len())
+    /// The bytes its strings and the entries of its maps and lists take
+    /// together ([`crate::room`]).
+    pub fn bytes(&self) -> usize {
+        [&self.name, &self.description, &self.unit, &self.kind, &self.service, &self.res_schema_url, &self.scope_schema_url, &self.scope_name, &self.scope_version].map(StrCol::data_len).iter().sum::<usize>()
+            + [&self.res_attrs, &self.scope_attrs, &self.point_attrs, &self.exemplars.attrs].map(MapCol::bytes).iter().sum::<usize>()
+            + [&self.point_typed, &self.res_typed, &self.scope_typed].map(TypedMaps::bytes).iter().sum::<usize>()
+            + 8 * [&self.bucket_counts, &self.positive_counts, &self.negative_counts].map(|list| list.values.len()).iter().sum::<usize>()
+            + 8 * [&self.bounds, &self.quantiles, &self.quantile_values].map(|list| list.values.len()).iter().sum::<usize>()
+            + ENTRY * self.exemplars.time_ns.len()
+    }
+
+    /// See [`MapCol::beside`].
+    pub(crate) fn beside(&self) -> usize {
+        [&self.res_attrs, &self.scope_attrs, &self.point_attrs, &self.exemplars.attrs].map(MapCol::beside).iter().sum::<usize>() + [&self.point_typed, &self.res_typed, &self.scope_typed].map(TypedMaps::beside).iter().sum::<usize>()
     }
 
     #[inline]
@@ -529,34 +531,58 @@ impl PointBatchBuilder {
     }
 }
 
-/// Check the request's framing down to each data point and count the
-/// points: what [`crate::otlp::count_log_records`] does for logs. A metric
-/// holds its points in whichever of its five kinds it is.
-pub fn count_data_points(payload: &[u8]) -> PbResult<u64> {
-    let mut n = 0u64;
+/// Check the request's framing down to each data point, and count the
+/// points and what stands around them: what [`crate::otlp::count_records`]
+/// does for logs. A metric holds its points in whichever of its five kinds
+/// it is.
+pub fn count_points(payload: &[u8]) -> PbResult<Counted> {
+    let mut counted = Counted::default();
     let mut req = Reader::new(payload);
     while let Some((f, v)) = req.next()? {
         let (1, Value::Bytes(resource_metrics)) = (f, v) else { continue };
+        let (before, mut around) = (counted.rows, 0);
         let mut rm = Reader::new(resource_metrics);
         while let Some((f, v)) = rm.next()? {
-            let (2, Value::Bytes(scope_metrics)) = (f, v) else { continue };
+            let Value::Bytes(scope_metrics) = v else { continue };
+            if f != 2 {
+                around += scope_metrics.len();
+                continue;
+            }
+            let (before, mut around) = (counted.rows, 0);
             let mut sm = Reader::new(scope_metrics);
             while let Some((f, v)) = sm.next()? {
-                let (2, Value::Bytes(metric)) = (f, v) else { continue };
+                let Value::Bytes(metric) = v else { continue };
+                if f != 2 {
+                    around += metric.len();
+                    continue;
+                }
+                let (before, mut around) = (counted.rows, 0);
                 let mut m = Reader::new(metric);
                 while let Some((f, v)) = m.next()? {
-                    let (5 | 7 | 9 | 10 | 11, Value::Bytes(data)) = (f, v) else { continue };
+                    let Value::Bytes(data) = v else { continue };
+                    if Kind::of(f).is_none() {
+                        around += data.len();
+                        continue;
+                    }
                     let mut d = Reader::new(data);
                     while let Some((f, v)) = d.next()? {
                         if let (1, Value::Bytes(_)) = (f, v) {
-                            n += 1;
+                            counted.rows += 1;
                         }
                     }
                 }
+                counted.under(counted.rows - before, around);
             }
+            counted.under(counted.rows - before, around);
         }
+        counted.under(counted.rows - before, around);
     }
-    Ok(n)
+    Ok(counted)
+}
+
+/// The points of [`count_points`].
+pub fn count_data_points(payload: &[u8]) -> PbResult<u64> {
+    count_points(payload).map(|counted| counted.rows)
 }
 
 /// The kind of a metric: which field of `Metric` holds its points.
@@ -691,19 +717,33 @@ impl PointDecoder {
     /// ends that field early. Every point appends exactly one value per
     /// column.
     pub fn decode(&mut self, payload: &[u8], out: &mut PointBatchBuilder) -> usize {
-        let before = out.rows();
+        let mut room = Room::new(Shape::Metrics, Place::default(), COLUMN_BYTES);
+        let rows = self.decode_from(payload, &mut room, out);
+        assert!(!room.full(), "a request with more rows than there was room for beside those before it");
+        rows
+    }
+
+    /// The same of the rows of the request there is `room` for.
+    pub(crate) fn decode_from(&mut self, payload: &[u8], room: &mut Room, out: &mut PointBatchBuilder) -> usize {
+        let (before, first) = (out.rows(), room.first());
         let now = now_ns();
-        let mut req = Reader::new(payload);
+        let (mut req, mut at) = room.from(0, payload);
         while let Some((f, v)) = req.next_or_end() {
             if let (1, Value::Bytes(resource_metrics)) = (f, v) {
-                self.resource_metrics(resource_metrics, now, out);
+                self.resource_metrics(resource_metrics, now, room, out);
+                if room.full() {
+                    room.left(0, at);
+                    break;
+                }
             }
+            at = req.position();
         }
-        out.raw_bytes += payload.len();
+        // Counted with the first of its rows, or with none where it has none.
+        out.raw_bytes += if first && (out.rows() > before || !room.full()) { payload.len() } else { 0 };
         out.rows() - before
     }
 
-    fn resource_metrics(&mut self, rm: &[u8], now: i64, out: &mut PointBatchBuilder) {
+    fn resource_metrics(&mut self, rm: &[u8], now: i64, room: &mut Room, out: &mut PointBatchBuilder) {
         // The resource normally precedes the scopes, but field order is not
         // guaranteed on the wire, so find it first.
         let mut resource: &[u8] = &[];
@@ -716,6 +756,7 @@ impl PointDecoder {
                 _ => {}
             }
         }
+        room.under(0, resource.len() + schema_url.len());
         self.res.load(resource, 1, &mut self.scratch);
         self.service.clear();
         if let Some(v) = self.res.service() {
@@ -723,15 +764,20 @@ impl PointDecoder {
         }
         set_utf8(&mut self.res_schema_url, schema_url);
 
-        let mut r = Reader::new(rm);
+        let (mut r, mut at) = room.from(1, rm);
         while let Some((f, v)) = r.next_or_end() {
             if let (2, Value::Bytes(scope_metrics)) = (f, v) {
-                self.scope_metrics(scope_metrics, now, out);
+                self.scope_metrics(scope_metrics, now, room, out);
+                if room.full() {
+                    room.left(1, at);
+                    break;
+                }
             }
+            at = r.position();
         }
     }
 
-    fn scope_metrics(&mut self, sm: &[u8], now: i64, out: &mut PointBatchBuilder) {
+    fn scope_metrics(&mut self, sm: &[u8], now: i64, room: &mut Room, out: &mut PointBatchBuilder) {
         let mut scope: &[u8] = &[];
         let mut schema_url: &[u8] = &[];
         let mut r = Reader::new(sm);
@@ -751,20 +797,26 @@ impl PointDecoder {
                 _ => {}
             }
         }
+        room.under(1, scope.len() + schema_url.len());
         load_template(&mut self.scope, scope, 3, &mut self.scratch);
         set_utf8(&mut self.scope_name, name);
         set_utf8(&mut self.scope_version, version);
         set_utf8(&mut self.scope_schema_url, schema_url);
 
-        let mut r = Reader::new(sm);
+        let (mut r, mut at) = room.from(2, sm);
         while let Some((f, v)) = r.next_or_end() {
             if let (2, Value::Bytes(metric)) = (f, v) {
-                self.metric(metric, now, out);
+                self.metric(metric, now, room, out);
+                if room.full() {
+                    room.left(2, at);
+                    break;
+                }
             }
+            at = r.position();
         }
     }
 
-    fn metric(&mut self, metric: &[u8], now: i64, out: &mut PointBatchBuilder) {
+    fn metric(&mut self, metric: &[u8], now: i64, room: &mut Room, out: &mut PointBatchBuilder) {
         // The name follows the points on no wire seen yet, but may.
         let (mut name, mut description, mut unit): (&[u8], &[u8], &[u8]) = (&[], &[], &[]);
         let mut r = Reader::new(metric);
@@ -776,22 +828,27 @@ impl PointDecoder {
                 _ => {}
             }
         }
+        room.under(2, name.len() + description.len() + unit.len());
         set_utf8(&mut self.name, name);
         set_utf8(&mut self.description, description);
         set_utf8(&mut self.unit, unit);
 
-        let mut r = Reader::new(metric);
+        let (mut r, mut at) = room.from(3, metric);
         while let Some((f, v)) = r.next_or_end() {
-            let Value::Bytes(data) = v else { continue };
-            if let Some(kind) = Kind::of(f) {
-                self.points(data, kind, now, out);
+            if let (Some(kind), Value::Bytes(data)) = (Kind::of(f), v) {
+                self.points(data, kind, now, room, out);
+                if room.full() {
+                    room.left(3, at);
+                    break;
+                }
             }
+            at = r.position();
         }
     }
 
     /// The points of one metric: `data` is its `Gauge`, `Sum`, `Histogram`,
     /// `ExponentialHistogram` or `Summary`.
-    fn points(&mut self, data: &[u8], kind: Kind, now: i64, out: &mut PointBatchBuilder) {
+    fn points(&mut self, data: &[u8], kind: Kind, now: i64, room: &mut Room, out: &mut PointBatchBuilder) {
         // How the points add up is said once for all of them, after them.
         let (mut temporality, mut monotonic) = (0u64, false);
         let mut r = Reader::new(data);
@@ -802,9 +859,16 @@ impl PointDecoder {
                 _ => {}
             }
         }
-        let mut r = Reader::new(data);
+        let (mut r, mut at) = room.from(4, data);
         while let Some((f, v)) = r.next_or_end() {
-            let (1, Value::Bytes(point)) = (f, v) else { continue };
+            let (1, Value::Bytes(point)) = (f, v) else {
+                at = r.position();
+                continue;
+            };
+            if !room.takes(point, || (out.rows(), out.bytes())) {
+                return room.left(4, at);
+            }
+            at = r.position();
             let p = match kind {
                 Kind::Gauge | Kind::Sum => self.number(point, out),
                 Kind::Histogram => self.histogram(point, out),

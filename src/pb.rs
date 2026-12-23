@@ -41,6 +41,12 @@ impl<'a> Reader<'a> {
         Reader { buf, pos: 0 }
     }
 
+    /// A cursor that begins `pos` bytes into the message, where a field does.
+    #[inline]
+    pub fn from(buf: &'a [u8], pos: usize) -> Self {
+        Reader { buf, pos }
+    }
+
     /// Bytes of the message read so far.
     #[inline]
     pub fn position(&self) -> usize {

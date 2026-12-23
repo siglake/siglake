@@ -193,6 +193,10 @@ counters! {
     /// built from (--max-file-terms): the rows after them went on in
     /// another file.
     files_cut_by_terms,
+    /// Files a worker ended inside a request, because the request's rows
+    /// had filled what one batch's columns may hold: the rows after them
+    /// went on in another file.
+    files_cut_by_bytes,
     /// Worker time encoding Parquet.
     encode_ns,
     /// Worker time building indexes.

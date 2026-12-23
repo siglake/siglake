@@ -28,6 +28,7 @@ use crate::index::{self, IndexSet};
 use crate::metrics::Metrics;
 use crate::otlp::Rows;
 use crate::parquet_out::{encode, late_rows_apart, sort_by_service_apart, sort_by_time_apart, sort_points_apart, sort_spans_apart, writer_properties, ParquetOptions, RowOrder};
+use crate::room::Place;
 use crate::sink::{FileJob, Uploader};
 
 /// A run of acknowledged request payloads from one ingest thread.
@@ -143,6 +144,19 @@ impl BatchTokens {
     }
 }
 
+/// For the test of a server that dies between two files of one request: the
+/// tables, each by its address, whose batches hold no more than so many
+/// bytes in a column, and the files that are handed over before the worker
+/// stands still for good.
+#[cfg(test)]
+pub(crate) static STANDS_STILL_AFTER: Mutex<Vec<(String, usize, usize)>> = Mutex::new(Vec::new());
+
+/// What [`STANDS_STILL_AFTER`] says of the table at `address`.
+#[cfg(test)]
+fn stands_still_after(address: &str) -> Option<(usize, usize)> {
+    STANDS_STILL_AFTER.lock().expect("the tables whose worker is to stop").iter().find(|(table, ..)| table == address).map(|&(_, bytes, files)| (bytes, files))
+}
+
 /// How far a worker takes each batch. The shorter stages exist to measure
 /// where the time goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,6 +227,10 @@ pub struct PipelineConfig {
     /// threads of a table follow what it is sent. Zero keeps every worker
     /// that has begun.
     pub leave: Duration,
+    /// The bytes a batch's columns may hold together, whatever its rows:
+    /// a request there is no room for the rest of goes on in another file
+    /// ([`crate::room`]).
+    pub column_bytes: usize,
     /// Where what is mended inside this table's records is counted for the
     /// table, beside the server's own count of it. `None` where the server
     /// writes one table and its count is the table's.
@@ -341,14 +359,11 @@ impl Default for PipelineConfig {
             repeated_maps: true,
             busy: None,
             leave: LEAVE,
+            column_bytes: crate::room::BATCH_BYTES,
             mended: None,
         }
     }
 }
-
-/// Arrow string offsets are 32-bit; flush well before any one buffer gets
-/// there, whatever the configured batch size.
-const MAX_COLUMN_BYTES: usize = 1 << 30;
 
 /// Which workers begin a batch when few segments wait.
 ///
@@ -402,6 +417,9 @@ struct Turns {
     /// again after closing it for want of requests: it is said once more
     /// then.
     said_cut: AtomicBool,
+    /// Whether one has said, in the same way, that a request was written as
+    /// more files than one ([`crate::room`]).
+    said_large: AtomicBool,
 }
 
 /// What every worker of a pipeline has: [`Worker`], but for its number.
@@ -444,6 +462,7 @@ impl Turns {
             handles: std::sync::Mutex::new(Vec::new()),
             files: (0..workers).map(|_| AtomicU64::new(0)).collect(),
             said_cut: AtomicBool::new(false),
+            said_large: AtomicBool::new(false),
         }
     }
 
@@ -660,6 +679,11 @@ impl Pipeline {
             bail!("files divided by day are cut from rows in time order: --partition day needs --order time");
         }
         let (tx, rx) = flume::bounded::<Segment>(cfg.queue_depth);
+        #[cfg(test)]
+        let cfg = match stands_still_after(&cfg.table) {
+            Some((column_bytes, _)) => PipelineConfig { column_bytes, ..cfg },
+            None => cfg,
+        };
         let mut parquet = cfg.parquet.clone();
         parquet.order = cfg.order;
         let props = writer_properties(&parquet, cfg.shape)?;
@@ -802,6 +826,9 @@ impl Worker {
         let m = &self.metrics;
         let mut batch = self.fresh();
         let mut tokens: Vec<SegmentToken> = Vec::new();
+        // The batch some of whose files are written while a segment of its
+        // is still being decoded.
+        let mut open: Option<Arc<BatchTokens>> = None;
         let mut oldest: Option<Instant> = None;
         let mut mended_said: Option<Instant> = None;
         // Compressed size of the previous file, to size the next output buffer.
@@ -856,19 +883,58 @@ impl Worker {
             match received {
                 Ok(segment) => {
                     m.queue_depth.fetch_sub(1, Relaxed);
-                    let t = Instant::now();
+                    let Segment { payloads, from, permit, .. } = segment;
+                    // The claim on the WAL file goes before the rows: a
+                    // batch that is written before they are all decoded is
+                    // of this segment too.
+                    tokens.push(SegmentToken { wal_path: segment.wal_path, logged: segment.logged, keys: segment.keys, synced: segment.synced });
+                    oldest.get_or_insert(segment.created);
+                    let mut t = Instant::now();
                     let mut rows = 0usize;
                     let mut mended = [0u64; 3];
-                    for (at, payload) in segment.payloads.iter().enumerate() {
-                        rows += batch.decode(payload);
+                    for (at, payload) in payloads.iter().enumerate() {
+                        let mut put = 0usize;
                         // What was mended in this request, for its sender
                         // to be told when it next sends.
-                        let here = crate::repairs::take();
+                        let mut here = [0u64; 3];
+                        let mut place = Place::default();
+                        loop {
+                            let (more, whole) = batch.decode_from(payload, &mut place, self.cfg.column_bytes);
+                            put += more;
+                            for (here, one) in here.iter_mut().zip(crate::repairs::take()) {
+                                *here += one;
+                            }
+                            if whole {
+                                break;
+                            }
+                            // The columns have no room for more of it: what
+                            // they hold is written, and the rest goes to
+                            // other files of the same commit, since a commit
+                            // takes a segment whole.
+                            // Said of a request that fills them by itself.
+                            let alone = more > 0 && batch.rows() == more;
+                            m.decode_ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+                            self.flush_or_stop(&mut batch, &mut tokens, &mut open, true, &mut size_hint, &mut scratch, &mut batch_rows);
+                            // A batch is reckoned with a resource's attributes
+                            // kept once, whatever this server is told
+                            // (`--repeated-maps`): so they are from here on.
+                            batch.note_sources();
+                            m.files_cut_by_bytes.fetch_add(1, Relaxed);
+                            if alone && !self.turns.said_large.swap(true, SeqCst) {
+                                say(format!(
+                                    "table {}: the rows of one request of {} bytes are more than the columns of one batch can hold, and were written as files of their own, in one commit. What a resource, a scope or a metric says once is written in every row under it, and here that is long. Said once each time the table is opened; counted at /metrics as siglake_files_cut_by_bytes.",
+                                    if self.cfg.table.is_empty() { "(not stored)" } else { &self.cfg.table },
+                                    payload.len()
+                                ));
+                            }
+                            t = Instant::now();
+                        }
+                        rows += put;
                         if here != [0; 3] {
                             for (sum, one) in mended.iter_mut().zip(here) {
                                 *sum += one;
                             }
-                            if let Some(Some(untold)) = segment.from.get(at) {
+                            if let Some(Some(untold)) = from.get(at) {
                                 untold.add(here);
                             }
                         }
@@ -894,10 +960,9 @@ impl Worker {
                     m.decode_ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
                     m.rows_decoded.fetch_add(rows as u64, Relaxed);
                     m.bytes_decoded.fetch_add(segment.bytes as u64, Relaxed);
-                    oldest.get_or_insert(segment.created);
-                    // Dropping the segment frees the payloads and its permit;
-                    // only the claim on the WAL file lives on.
-                    tokens.push(SegmentToken { wal_path: segment.wal_path, logged: segment.logged, keys: segment.keys, synced: segment.synced });
+                    // This frees the payloads and their permit; only the
+                    // claim on the WAL file lives on.
+                    drop((payloads, permit));
                 }
                 Err(flume::RecvTimeoutError::Timeout) => {}
                 Err(flume::RecvTimeoutError::Disconnected) => closed = true,
@@ -905,16 +970,11 @@ impl Worker {
 
             let full = batch.rows() as f64 >= batch_rows as f64 * share
                 || batch.raw_bytes() as f64 >= self.cfg.batch_bytes as f64 * share
-                || batch.max_buffer_bytes() >= MAX_COLUMN_BYTES;
+                // Before a request finds no room and is cut in two.
+                || batch.bytes() >= self.cfg.column_bytes / 8 * 7;
             let aged = oldest.is_some_and(|t| t.elapsed() >= self.cfg.max_batch_age);
-            if batch.rows() > 0 && (full || aged || closed) {
-                if let Err(err) = self.flush(&mut batch, &mut tokens, &mut size_hint, &mut scratch, &mut batch_rows) {
-                    // Nothing sensible can continue from a failed encode: the
-                    // rows are acknowledged. Stop the process so the WAL
-                    // replays them.
-                    eprintln!("worker {}: flush failed: {err:#}", self.id);
-                    std::process::abort();
-                }
+            if batch.rows() > 0 && (full || aged || closed || open.is_some()) {
+                self.flush_or_stop(&mut batch, &mut tokens, &mut open, false, &mut size_hint, &mut scratch, &mut batch_rows);
                 oldest = None;
                 share = 1.0;
             }
@@ -927,10 +987,27 @@ impl Worker {
         }
     }
 
+    /// [`Worker::flush`], which is not to fail.
+    #[allow(clippy::too_many_arguments)]
+    fn flush_or_stop(&self, builder: &mut Rows, tokens: &mut Vec<SegmentToken>, open: &mut Option<Arc<BatchTokens>>, more: bool, size_hint: &mut usize, scratch: &mut index::Scratch, batch_rows: &mut usize) {
+        if let Err(err) = self.flush(builder, tokens, open, more, size_hint, scratch, batch_rows) {
+            // Nothing sensible can continue from a failed encode: the rows
+            // are acknowledged. Stop the process so the WAL replays them.
+            eprintln!("worker {}: flush failed: {err:#}", self.id);
+            std::process::abort();
+        }
+    }
+
+    /// Write the rows held as files of one batch. With `more` to come of
+    /// the segment decoded last, the batch is left `open`, and what is
+    /// flushed next is files of it as well.
+    #[allow(clippy::too_many_arguments)]
     fn flush(
         &self,
         builder: &mut Rows,
         tokens: &mut Vec<SegmentToken>,
+        open: &mut Option<Arc<BatchTokens>>,
+        more: bool,
         size_hint: &mut usize,
         scratch: &mut index::Scratch,
         batch_rows: &mut usize,
@@ -1005,7 +1082,19 @@ impl Worker {
         // a worker waits here, its rows in hand, when a commit that cannot
         // be made has left as much of the log waiting as may.
         let logged: u64 = tokens.iter().map(|token| token.logged).sum();
-        let shared = full.then(|| BatchTokens::new(std::mem::take(tokens), parts.len(), Some(self.uploader.place(logged))));
+        // One with more to come counts a file for it, so that it is never
+        // all there before the last of it is.
+        let files = parts.len() + usize::from(more);
+        let shared = full.then(|| match open.take() {
+            Some(shared) => {
+                (1..files).for_each(|_| shared.another());
+                shared
+            }
+            None => BatchTokens::new(std::mem::take(tokens), files, Some(self.uploader.place(logged))),
+        });
+        if more {
+            open.clone_from(&shared);
+        }
 
         // Where a file ends by its terms depends on the rows the worker had
         // in hand, which depends on what it took before: the same rows in
@@ -1096,6 +1185,12 @@ impl Worker {
                 day,
                 tokens: shared.clone(),
             });
+            #[cfg(test)]
+            if stands_still_after(&self.cfg.table).is_some_and(|(_, files)| self.uploader.handed.lock().unwrap().len() >= files) {
+                loop {
+                    std::thread::park();
+                }
+            }
         }
         if cut > 0 {
             // Rows like these fill a file's table of terms before a batch
@@ -1234,6 +1329,139 @@ mod tests {
         }
     }
 
+    /// A request whose rows are more than a batch's columns can hold is
+    /// several files, and one commit takes them all: with the requests
+    /// before it that were in the worker's hands, and those after it in its
+    /// segment.
+    #[test]
+    fn a_request_larger_than_a_batch_can_hold_is_files_of_one_commit() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        for shape in crate::room::tests::SHAPES {
+            said();
+            let (mut worker, metrics, files) = worker_alone(&rt, PipelineConfig { shape, column_bytes: 1 << 20, ..PipelineConfig::default() });
+            worker.cfg.index = IndexSet::default();
+            let (tx, rx) = flume::bounded(8);
+            worker.rx = rx;
+            let request = |name, rows| Bytes::from(crate::room::tests::request(shape, name, rows, &[]));
+            let segment = |number: u32, payloads: Vec<Bytes>| Segment {
+                from: Vec::new(),
+                keys: vec![[number as u8; 16]],
+                bytes: payloads.iter().map(Bytes::len).sum(),
+                records: payloads.iter().map(|payload| shape.count_rows(payload).unwrap()).sum(),
+                payloads,
+                created: Instant::now(),
+                wal_path: Some(PathBuf::from(format!("segment-{number}"))),
+                logged: 10,
+                permit: None,
+                synced: None,
+            };
+            // Four megabytes of names in the second, a megabyte at a time;
+            // and a segment after it that has nothing to do with it.
+            for (number, payloads) in [(1, vec![request(10, 50)]), (2, vec![request(10, 7), request(4_096, 1_000), request(10, 3)]), (3, vec![request(10, 40)])] {
+                metrics.queue_depth.fetch_add(1, Relaxed);
+                tx.send(segment(number, payloads)).unwrap();
+            }
+            drop(tx);
+            worker.run();
+            let stored = |files: &flume::Receiver<crate::sink::StoredFile>| {
+                let mut stored = Vec::new();
+                while let Ok(file) = files.recv_timeout(Duration::from_secs(10)) {
+                    stored.push(file);
+                }
+                stored
+            };
+            let mut stored = stored(&files);
+            stored.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+            let after = stored.iter().position(|file| file.tokens.wal_paths() == [PathBuf::from("segment-3")]).expect("a file of the last segment's");
+            let last = stored.remove(after);
+            assert_eq!((last.rows, last.tokens.files()), (40, 1));
+            // The others are one batch's, which says how many it is, and
+            // names both of its segments.
+            assert!((4..=9).contains(&stored.len()) && stored.iter().all(|file| Arc::ptr_eq(&file.tokens, &stored[0].tokens)), "{shape}: {} files", stored.len());
+            assert_eq!(stored[0].tokens.files(), stored.len(), "{shape}");
+            assert_eq!(stored.iter().map(|file| file.rows).sum::<u64>(), 50 + 7 + 1_000 + 3, "{shape}");
+            assert_eq!(stored[0].tokens.wal_paths(), [PathBuf::from("segment-1"), PathBuf::from("segment-2")]);
+            assert_eq!(stored[0].tokens.take_keys(), [[1; 16], [2; 16]]);
+            // The log is let go of with the last of them, and not before.
+            let gone: Vec<usize> = stored.iter().map(|file| file.tokens.committed().len()).collect();
+            assert!(gone[..gone.len() - 1].iter().all(|&gone| gone == 0) && gone[gone.len() - 1] == 2, "{shape}: {gone:?}");
+            assert_eq!(metrics.files_cut_by_bytes.load(Relaxed), stored.len() as u64 - 1, "{shape}");
+            assert_eq!((metrics.rows_decoded.load(Relaxed), metrics.rows_encoded.load(Relaxed)), (1_100, 1_100));
+        }
+    }
+
+    /// What is malformed in a resource is mended for every file that its
+    /// request's rows go to, and is one thing that its sender did.
+    #[test]
+    fn what_is_mended_in_a_request_is_counted_once_however_many_files_it_is() {
+        use crate::room::tests::{attribute, message, saying, text};
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        for shape in crate::room::tests::SHAPES {
+            let counted = |column_bytes| {
+                let (mut worker, metrics, files) = worker_alone(&rt, PipelineConfig { shape, column_bytes, ..PipelineConfig::default() });
+                worker.cfg.index = IndexSet::default();
+                let (tx, rx) = flume::bounded(8);
+                worker.rx = rx;
+                // Two resources, each with a text that is none and an
+                // attribute cut short, the second with a long name; a
+                // scope's name that is none; and in every row one more.
+                let resource = |name: &[u8]| message(&[(1, &[message(&[(1, &attribute(b"service.name", &text(name))), (1, &attribute(b"k", &text(b"\xff")))]), b"\x0a\x7fcut".to_vec()].concat())]);
+                let scope = message(&[(1, &message(&[(1, b"scope \xfe")]))]);
+                let key = if shape == Shape::Traces { 9 } else if shape == Shape::Metrics { 7 } else { 6 };
+                let row = message(&[(key, &attribute(b"own", &text(b"\xfd")))]);
+                let body = [saying(shape, &[&[], &resource(b"a"), &scope, b""], 100, &row), saying(shape, &[&[], &resource(&[b'n'; 4_096]), &scope, b""], 1_000, &row)].concat();
+                let (told, untold) = (Arc::new(crate::repairs::Untold::default()), Arc::new(crate::repairs::Untold::default()));
+                metrics.queue_depth.fetch_add(1, Relaxed);
+                let (bytes, whole) = (2 * body.len(), saying(shape, &[&[], &[], &[], &[]], 1, &[]));
+                tx.send(Segment { from: vec![Some(told.clone()), Some(untold.clone())], keys: Vec::new(), bytes, records: 1_101, payloads: vec![body.into(), whole.into()], created: Instant::now(), wal_path: None, logged: 0, permit: None, synced: None }).unwrap();
+                drop(tx);
+                worker.run();
+                assert_eq!(files.iter().map(|file| file.rows).sum::<u64>(), 1_101);
+                assert_eq!(untold.take(), None, "{shape}");
+                let counts = [&metrics.repaired_text, &metrics.repaired_cut, &metrics.repaired_ids].map(|count| count.load(Relaxed));
+                assert_eq!(told.take(), Some((1, counts)), "{shape}");
+                (counts, metrics.files_cut_by_bytes.load(Relaxed))
+            };
+            let (at_once, in_pieces) = (counted(usize::MAX), counted(1 << 20));
+            assert!(at_once.1 == 0 && in_pieces.1 >= 3, "{shape}: {} files more", in_pieces.1);
+            // Texts are mended in the events table and not counted.
+            let least = if shape == Shape::Events { [0, 2, 0] } else { [1_100, 2, 0] };
+            assert!(at_once.0.iter().zip(least).all(|(&count, least)| count >= least && count < least + 10), "{shape}: {:?}", at_once.0);
+            assert_eq!(in_pieces.0, at_once.0, "{shape}");
+        }
+    }
+
+    /// A server told not to keep a resource's attributes once does so all
+    /// the same for the rest of a request that is more than a batch: how
+    /// much a batch holds is reckoned so. And a request is no more files than
+    /// it takes: a row was let in as six times what is said around it, and
+    /// with 200 MB of it was a file. A scope's name is in every row.
+    #[test]
+    fn a_request_that_is_more_than_a_batch_keeps_a_resource_once_whatever_is_told() {
+        use crate::room::tests::{attribute, message, saying, text};
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        // Four megabytes of the attributes of one resource, or of a scope's
+        // name, and twenty of longer ones.
+        let cases = [Shape::Otel, Shape::Traces, Shape::Metrics].map(|shape| [(shape, 1, 4_096, 1_000, 1..=1), (shape, 1, 200_000, 100, 1..=1), (shape, 2, 4_096, 1_000, 3..=5), (shape, 2, 200_000, 100, 19..=25)]);
+        for (shape, whose, long, rows, cut) in cases.into_iter().flatten() {
+            let (mut worker, metrics, files) = worker_alone(&rt, PipelineConfig { shape, column_bytes: 1 << 20, repeated_maps: false, ..PipelineConfig::default() });
+            worker.cfg.index = IndexSet::default();
+            let (tx, rx) = flume::bounded(8);
+            worker.rx = rx;
+            let long_one = b"v".repeat(long);
+            let (attribute, name) = (attribute(b"k", &text(&long_one)), [(1, &long_one[..])]);
+            let says = message(&[(1, &if whose == 1 { message(&[(1, &attribute)]) } else { message(&name) })]);
+            let body = saying(shape, &[&[], if whose == 1 { &says } else { &[] }, if whose == 2 { &says } else { &[] }, &[]], rows, &[]);
+            metrics.queue_depth.fetch_add(1, Relaxed);
+            tx.send(Segment { from: Vec::new(), keys: Vec::new(), bytes: body.len(), records: rows as u64, payloads: vec![body.into()], created: Instant::now(), wal_path: None, logged: 0, permit: None, synced: None }).unwrap();
+            drop(tx);
+            worker.run();
+            assert_eq!(files.iter().map(|file| file.rows).sum::<u64>(), rows as u64, "{shape}");
+            let were = metrics.files_cut_by_bytes.load(Relaxed);
+            assert!(cut.contains(&were), "{shape}: {were} files more for {rows} rows under {long} bytes of {whose}");
+        }
+    }
+
     /// What a file's table of terms held as `--max-file-terms` counts it,
     /// reckoned here from the file's own rows: the different words of
     /// letters and digits in their texts that are no shorter than `least`
@@ -1273,7 +1501,7 @@ mod tests {
             b.log_attrs.end_row();
             b.event_name.push(b"");
         }
-        worker.flush(&mut batch, &mut Vec::new(), &mut 0, &mut index::Scratch::default(), batch_rows).unwrap();
+        worker.flush(&mut batch, &mut Vec::new(), &mut None, false, &mut 0, &mut index::Scratch::default(), batch_rows).unwrap();
         let handed = std::mem::take(&mut *worker.uploader.handed.lock().unwrap());
         let (mut made, mut waits_for, mut got) = (Vec::new(), 0, 0);
         while got < rows.len() as u64 {

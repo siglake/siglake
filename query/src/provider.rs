@@ -44,12 +44,12 @@ use arrow::array::{AsArray, RecordBatch, RecordBatchOptions, StringArray};
 use arrow::datatypes::{DataType, Int64Type, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType};
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue, Statistics};
 use datafusion::common::stats::Precision;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::{ParquetAccessPlan, RowGroupAccess};
-use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::TableType;
 use datafusion::error::{DataFusionError, Result};
@@ -60,7 +60,7 @@ use datafusion::logical_expr::{BinaryExpr, Expr, Operator, TableProviderFilterPu
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use datafusion::physical_plan::filter::FilterExecBuilder;
+use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties};
@@ -73,6 +73,7 @@ use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::statistics::Statistics as ParquetStatistics;
 use siglake::batch::{col, Shape};
 use siglake::index::{attribute_key, bool_text, double_text, int_text, minute_of, minute_value, severity_values, value_minute, Compare, FIELD_VALUE_MAX, MINUTE_FIELD, SEVERITY_FIELD};
+use siglake::room::READ_ROWS;
 use siglake::sink::Store;
 
 use crate::bound::{Counted, Said, TimesRead, TimesUnread};
@@ -1210,6 +1211,7 @@ impl LogsTable {
             let (bytes, most) = units.iter().map(|unit| unit.bytes(columns.as_ref())).fold((0u64, 0u64), |sum, each| (sum.0 + each.0, sum.1 + each.1));
             self.plans([0, 0, 0, bytes, most]);
         }
+        let at_once = units.iter().map(|unit| unit.at_once(columns.as_ref())).min().unwrap_or(READ_ROWS);
         // Dealt in turn, so the streams begin with the newest row groups and
         // a file's row groups are read side by side.
         for (i, unit) in units.into_iter().enumerate() {
@@ -1244,6 +1246,7 @@ impl LogsTable {
             .with_file_groups(groups.into_iter().map(FileGroup::new).collect())
             .with_projection_indices(projection)?
             .with_limit(limit)
+            .with_batch_size((at_once < READ_ROWS).then_some(at_once))
             .with_statistics(said);
         Ok(DataSourceExec::from_data_source(config.build()))
     }
@@ -1667,6 +1670,8 @@ impl LogsTable {
                 continue;
             }
             let plan = self.read_checked(state, files, wanted.clone(), time_filters, &[]).await?;
+            // What the reading holds is counted to the question the plan is made for.
+            let (plan, task) = few_at_once(plan, crate::held::task_of(state))?;
             // The plan's streams are counted as their rows arrive, by twice
             // as many tasks as the session has processors for, each with
             // the streams dealt to it: no rows are held, and the counting
@@ -1677,8 +1682,6 @@ impl LogsTable {
             // sixteen processors: two a processor loses least either way.
             let streams = datafusion::physical_plan::ExecutionPlanProperties::output_partitioning(&plan).partition_count();
             let tasks = (2 * state.config().target_partitions()).clamp(1, streams.max(1));
-            // What the reading holds is counted to the question the plan is made for.
-            let task = crate::held::task_of(state);
             let mut dealt: Vec<Vec<SendableRecordBatchStream>> = (0..tasks).map(|_| Vec::new()).collect();
             for partition in 0..streams {
                 dealt[partition % tasks].push(plan.execute(partition, task.clone())?);
@@ -1879,6 +1882,40 @@ impl Unit {
             _ => (chunks, chunks),
         }
     }
+
+    /// The rows of it to read at one time for `columns`, every column without
+    /// a list: fewer than [`READ_ROWS`] where one of them would hold more of
+    /// so many than a column can ([`siglake::room::rows_at_once`]).
+    fn at_once(&self, columns: Option<&HashSet<String>>) -> usize {
+        let wide = |footer: &&Arc<ParquetMetaData>| footer.file_metadata().key_value_metadata().is_some_and(|said| said.iter().any(|said| said.key == siglake::room::WIDE_KEY));
+        self.footer.as_ref().filter(wide).map_or(READ_ROWS, |footer| siglake::room::rows_at_once(footer, self.row_group, |column| columns.is_none_or(|wanted| wanted.contains(column)), READ_ROWS))
+    }
+}
+
+/// `plan` and what it is run with, where a scan of it reads fewer rows at a
+/// time than others do ([`Unit::at_once`]): the steps over it put rows
+/// together until they have a batch of them, and are told that so few are
+/// one, or the column the scan reads so few of would be more than a column
+/// can hold there. Any other plan is run as it is.
+pub(crate) fn few_at_once(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>) -> Result<(Arc<dyn ExecutionPlan>, Arc<TaskContext>)> {
+    let mut at_once = READ_ROWS;
+    plan.apply(|step| {
+        let scan = step.downcast_ref::<DataSourceExec>().and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>());
+        at_once = at_once.min(scan.and_then(|scan| scan.batch_size).unwrap_or(READ_ROWS));
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    if at_once == READ_ROWS {
+        return Ok((plan, task));
+    }
+    // A filter was told when it was made, and the others ask what they are run with.
+    let told = |step: Arc<dyn ExecutionPlan>| match step.downcast_ref::<FilterExec>().filter(|filter| filter.batch_size() > at_once) {
+        Some(filter) => Ok(Transformed::yes(Arc::new(filter.with_batch_size(at_once)?) as Arc<dyn ExecutionPlan>)),
+        None => Ok(Transformed::no(step)),
+    };
+    let config = task.session_config().clone().with_batch_size(at_once);
+    let functions = (task.scalar_functions().clone(), task.higher_order_functions().clone(), task.aggregate_functions().clone(), task.window_functions().clone());
+    let task = TaskContext::new(task.task_id(), task.session_id(), config, functions.0, functions.1, functions.2, functions.3, task.runtime_env());
+    Ok((plan.transform_up(told).data()?, Arc::new(task)))
 }
 
 /// Of `units` and `checked`, those that can hold a row `newest` keeps. Every
@@ -4583,6 +4620,54 @@ mod tests {
         assert_eq!((cut_pages(&groups, None), cut_pages(&groups, Some(&rows)), cut_pages(&groups, Some(&Bitmap::empty(115_000)))), (4, 3, 0));
         rows.set(109_999);
         assert_eq!(cut_pages(&groups, Some(&rows)), 4);
+    }
+
+    /// A file of a few kilobytes whose rows each say the same megabyte is
+    /// read, as few rows at a time as a column can hold, by every road:
+    /// those of 1.0.1 and earlier were made by requests of a kilobyte, and
+    /// no question of that column was answered from then on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rows_that_say_long_things_once_are_read() {
+        use siglake::pb::{put_bytes, put_fixed64};
+        const ROWS: usize = 2_100;
+        let message = |fields: &[(u32, &[u8])]| {
+            let mut out = Vec::new();
+            fields.iter().for_each(|(field, bytes)| put_bytes(&mut out, *field, bytes));
+            out
+        };
+        let long = message(&[(1, b"k"), (2, &message(&[(1, &b"v".repeat(1 << 20))]))]);
+        let mut under = Vec::new();
+        for i in 0..ROWS {
+            let mut row = Vec::new();
+            put_fixed64(&mut row, 1, 1_797_000_000_000_000_000 + i as u64);
+            put_bytes(&mut row, 5, &message(&[(1, format!("record {i}").as_bytes())]));
+            put_bytes(&mut under, 2, &row);
+        }
+        let mut rows = siglake::otlp::Rows::new(Shape::Otel);
+        rows.note_sources();
+        rows.decode(&message(&[(1, &[message(&[(1, &message(&[(1, &long)]))]), message(&[(2, &under)])].concat())]));
+        let rows = rows.finish().0;
+
+        let dir = std::env::temp_dir().join(format!("siglake-wide-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (location, store, mut table) = crate::short::tests::made(&dir, "wide").await;
+        crate::short::tests::put_as(&store, &mut table, "wide0", &rows, Shape::Otel, false, &siglake::parquet_out::ParquetOptions::default()).await;
+        let engine = crate::Engine::with_catalog(&[("wide".to_string(), location)], &crate::Options::default(), None).unwrap();
+        for (sql, answer) in [
+            ("select count(*) as n, max(length(resource_attributes['k'])) as l from wide", r#"[{"n":2100,"l":1048576}]"#),
+            // Through a step that puts rows together before it hands them on: a filter, and a join.
+            ("select count(*) as n, sum(length(resource_attributes['k'])) as l from wide where random() < 2", r#"[{"n":2100,"l":2202009600}]"#),
+            ("select count(*) as n, sum(length(resource_attributes['k'])) as l from wide join (values ('record'), ('other')) as few(says) on substr(body, 1, 6) = says", r#"[{"n":2100,"l":2202009600}]"#),
+            ("select count(*) as n from wide where length(resource_attributes['k']) > 5", r#"[{"n":2100}]"#),
+            ("select body, length(resource_attributes['k']) as l from wide order by timestamp_ns desc limit 1", r#"[{"body":"record 2099","l":1048576}]"#),
+            ("select length(resource_attributes['k']) as l from wide where body = 'record 7'", r#"[{"l":1048576}]"#),
+            ("select count(*) as n from wide where body like 'record %'", r#"[{"n":2100}]"#),
+        ] {
+            let said = engine.run(sql).await.unwrap_or_else(|err| panic!("{sql}: {err:#}")).to_json().unwrap();
+            let said: serde_json::Value = serde_json::from_str(&said).unwrap();
+            assert_eq!(said["rows"], serde_json::from_str::<serde_json::Value>(answer).unwrap(), "{sql}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

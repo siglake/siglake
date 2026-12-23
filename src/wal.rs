@@ -1248,8 +1248,36 @@ thread_local! {
     static FOUND_ASKED: std::cell::RefCell<(Option<Box<dyn Fn()>>, usize)> = const { std::cell::RefCell::new((None, 0)) };
 }
 
+/// Why a request that is whole does not read back, and its rows where they
+/// were counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Unread {
+    why: &'static str,
+    rows: u64,
+}
+
+impl From<&'static str> for Unread {
+    fn from(why: &'static str) -> Unread {
+        Unread { why, rows: 0 }
+    }
+}
+
+/// The rows of a request read back, as `shape` counts them; or why it is
+/// not replayed. One whose rows are more than a table takes of one request
+/// ([`crate::room::too_large`]) is in no log this release writes, and one an
+/// earlier release took and could store is measured to be none. It is left
+/// out as what cannot be read is, so that the start says so, counts it and
+/// keeps the file, and every other request is replayed.
+fn rows_of(payload: &[u8], shape: crate::batch::Shape) -> Result<u64, Unread> {
+    let counted = shape.count(payload).map_err(|_| "its rows cannot be counted")?;
+    match !crate::room::plain(shape, payload.len(), &counted) && crate::room::too_large(shape, payload) {
+        true => Err(Unread { why: "its rows are larger than a table takes of one request", rows: counted.rows }),
+        false => Ok(counted.rows),
+    }
+}
+
 /// The request a whole frame of `data` holds, as a start reads it back:
-/// its payload and how many rows that is, as `shape` counts them. `Err`
+/// its payload and how many rows that is ([`rows_of`]). `Err`
 /// says why it does not read back. The frame is whole by its checksum, so
 /// it was written whole, by a server that had counted its rows: one that
 /// does not read back is no torn write.
@@ -1280,15 +1308,15 @@ thread_local! {
 /// byte where the last it asked said nothing of its size. Either way
 /// what the bytes say of themselves sizes nothing that cannot be refused
 /// ([`inflate_back`]).
-fn request_of(data: &Bytes, frame: &Frame, shape: crate::batch::Shape, most: &Most, held: &mut Together) -> Result<(Bytes, u64), &'static str> {
+fn request_of(data: &Bytes, frame: &Frame, shape: crate::batch::Shape, most: &Most, held: &mut Together) -> Result<(Bytes, u64), Unread> {
     if !frame.found {
         return match inflate_back(frame.encoding, data.slice(frame.body.clone()), RECOVER_LIMIT) {
-            Ok(payload) => shape.count_rows(&payload).map(|rows| (payload, rows)).map_err(|_| "its rows cannot be counted"),
-            Err(_) => Err("it does not decompress"),
+            Ok(payload) => rows_of(&payload, shape).map(|rows| (payload, rows)),
+            Err(_) => Err("it does not decompress".into()),
         };
     }
     if held.full {
-        return Err(TOGETHER);
+        return Err(TOGETHER.into());
     }
     #[cfg(test)]
     FOUND_ASKED.with(|asked| {
@@ -1305,26 +1333,26 @@ fn request_of(data: &Bytes, frame: &Frame, shape: crate::batch::Shape, most: &Mo
     #[cfg(test)]
     FOUND_ASKED.with(|asked| asked.borrow_mut().1 += made);
     match asked {
-        Ok(payload) => match shape.count_rows(&payload) {
-            Ok(rows) if rows > most.rows => Err("it has more rows than any request a server takes"),
+        Ok(payload) => match rows_of(&payload, shape) {
+            Ok(rows) if rows > most.rows => Err(Unread { why: "it has more rows than any request a server takes", rows }),
             Ok(rows) if held.rows.saturating_add(rows) > most.rows_together() => {
                 held.full = true;
-                Err(TOGETHER)
+                Err(TOGETHER.into())
             }
             Ok(rows) => {
                 held.rows += rows;
                 Ok((payload, rows))
             }
-            Err(_) => Err("its rows cannot be counted"),
+            Err(why) => Err(why),
         },
         // Larger than the room there is left, where that is less than
         // one request may be.
         Err(crate::wire::InflateError::TooLarge) if room < most.inflated => {
             held.full = true;
-            Err(TOGETHER)
+            Err(TOGETHER.into())
         }
-        Err(crate::wire::InflateError::TooLarge) => Err("it is larger than any request a server takes"),
-        Err(_) => Err("it does not decompress"),
+        Err(crate::wire::InflateError::TooLarge) => Err("it is larger than any request a server takes".into()),
+        Err(_) => Err("it does not decompress".into()),
     }
 }
 
@@ -1504,6 +1532,8 @@ pub struct Damage {
     pub what: Vec<String>,
     /// How many bytes that is.
     pub bytes: u64,
+    /// The rows of those requests among them that could be counted.
+    pub rows: u64,
     /// Where the file is kept as it was found, or why it could not be.
     pub kept: Result<PathBuf, String>,
     /// The file could not be kept and held no request that reads back: it
@@ -1528,8 +1558,9 @@ impl Damage {
                 root.join(DAMAGED_DIR).display()
             ),
         };
+        let rows = if self.rows > 0 { format!(", with {} rows that could be counted,", self.rows) } else { String::new() };
         format!(
-            "the log is damaged in {}: {}. Those {} bytes were left out and every request of the file that can be read was replayed: a request in them may have been acknowledged, and is not in the table. {kept}. (A server told --wal-stop-at-damage stops at such a file.)",
+            "the log is damaged in {}: {}. Those {} bytes{rows} were left out and every request of the file that can be read was replayed: a request in them may have been acknowledged, and is not in the table. {kept}. (A server told --wal-stop-at-damage stops at such a file.)",
             self.path.display(),
             self.what.join("; "),
             self.bytes
@@ -1993,28 +2024,33 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Resu
     // are, and their bytes in the file.
     let mut unread_each = 0usize;
     let mut unread_more: Vec<(&'static str, usize, u64, u64)> = Vec::new();
+    let mut left_out_rows = 0u64;
     for frame in &read.frames {
         let whole = request_of(&data, frame, shape, &at.most, &mut held);
         let begins = frame.body.start - FRAME_HEADER;
         let takes = (FRAME_HEADER + frame.body.len() + frame.key.map_or(0, |key| key.len())) as u64;
-        let unread = || format!("the request at byte {begins} is whole by its checksum and does not read back as a request");
+        let unread = |rows: u64| {
+            let rows = if rows > 0 { format!(", has {rows} rows") } else { String::new() };
+            format!("the request at byte {begins} is whole by its checksum{rows} and does not read back as a request")
+        };
         match whole {
-            Ok((payload, n)) => {
-                records += n;
+            Ok((payload, rows)) => {
+                records += rows;
                 bytes += payload.len();
                 payloads.push(payload);
                 keys.extend(frame.key);
             }
-            Err(why) if at.stop => return Err(Damaged(format!("the log is damaged in {}: {} ({why}), which no torn write leaves. {}", path.display(), unread(), go_on())).into()),
-            Err(why) if why == TOGETHER => {
+            Err(Unread { why, rows }) if at.stop => return Err(Damaged(format!("the log is damaged in {}: {} ({why}), which no torn write leaves. {}", path.display(), unread(rows), go_on())).into()),
+            Err(Unread { why, .. }) if why == TOGETHER => {
                 let (first, many, of) = over.unwrap_or((begins, 0, 0));
                 over = Some((first, many + 1, of + takes));
                 left_out += takes;
             }
-            Err(why) => {
+            Err(Unread { why, rows }) => {
+                left_out_rows += rows;
                 if unread_each < SAID_EACH {
                     unread_each += 1;
-                    what.push(format!("{} ({why})", unread()));
+                    what.push(format!("{} ({why})", unread(rows)));
                 } else if let Some(more) = unread_more.iter_mut().find(|more| more.0 == why) {
                     (more.2, more.3) = (more.2 + 1, more.3 + takes);
                 } else {
@@ -2055,7 +2091,7 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Resu
     // committed, and the log lets go of the file then.
     let damage = (!what.is_empty()).then(|| {
         let kept = kept.unwrap_or_else(keep);
-        Damage { path: path.to_path_buf(), what, bytes: left_out, stays: kept.is_err() && payloads.is_empty(), kept }
+        Damage { path: path.to_path_buf(), what, bytes: left_out, rows: left_out_rows, stays: kept.is_err() && payloads.is_empty(), kept }
     });
     if payloads.is_empty() {
         // Nothing to replay, so no commit would let go of the file: it is
@@ -2724,6 +2760,26 @@ mod tests {
         let read = read_back(&path, shape, &going_on(&path)).unwrap();
         assert_eq!((read.torn, past(&read), read.deleted), (30, fb.len() as u64, false));
         assert_eq!(read.segment.unwrap().payloads, vec![a.clone(), c.clone()]);
+        // A request that an earlier release took and none stores, its rows
+        // being more than a table takes of one: what is said is of it, and
+        // the requests on both sides of it are replayed.
+        let vast = frame_of(&crate::room::tests::request(shape, 140 << 10, 1 << 20, &[]), Encoding::Identity, Some([5; 16]));
+        put(&path, [&fa[..], &vast[..], &fc[..]].concat());
+        let err = format!("{:#}", read_back(&path, shape, &stopping(&path)).err().expect("a start told to stop"));
+        assert!(err.contains("its rows are larger than a table takes of one request"), "{err}");
+        let read = read_back(&path, shape, &going_on(&path)).unwrap();
+        assert_eq!((read.torn, past(&read), read.deleted), (0, vast.len() as u64, false));
+        assert!(read.damage.as_ref().unwrap().what[0].contains(", has 1048576 rows and does not read back as a request (its rows are larger than a table takes of one request)"), "{:?}", read.damage.as_ref().unwrap().what);
+        assert!(read.damage.as_ref().unwrap().said(&dir).contains(&format!("Those {} bytes, with 1048576 rows that could be counted, were left out", vast.len())));
+        std::fs::remove_file(read.damage.as_ref().unwrap().kept.as_ref().unwrap()).unwrap();
+        let segment = read.segment.unwrap();
+        assert_eq!((segment.payloads, segment.keys), (vec![a.clone(), c.clone()], vec![[7; 16], [9; 16]]));
+        // One that only its count says may be more is replayed.
+        let large = crate::room::tests::only_counted_large(shape);
+        put(&path, [&fa[..], &frame_of(&large, Encoding::Identity, Some([5; 16]))[..]].concat());
+        let read = read_back(&path, shape, &stopping(&path)).unwrap();
+        assert!(read.damage.is_none());
+        assert_eq!(read.segment.unwrap().payloads, vec![a.clone(), large.into()]);
         // Two places, each said.
         put(&path, [&spoiled[..], &fa[..], &[0xffu8; 7][..], &fc[..]].concat());
         refused(&path, 0, fb.len());

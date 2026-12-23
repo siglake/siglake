@@ -51,7 +51,7 @@ use crate::batch::{col, Shape, DAY_NS, THIN_PREFIX};
 use crate::iceberg::{ColumnStats, DataFile, IndexFile};
 use crate::index::{self, IndexSet};
 use crate::merge::{fetch_footer, footer_of, key_of, scratch, span_of, MergeSource, Merged, Window, FOOTER_READ};
-use crate::parquet_out::{encode, in_order, writer_properties_builder, ParquetOptions};
+use crate::parquet_out::{encode, in_order, kept_again, writer_properties_builder, ParquetOptions};
 use crate::sink::{put_multipart, Store};
 
 /// How the rows of a table are written again: what a worker of the table
@@ -207,6 +207,8 @@ fn put_by(mut from: mpsc::Receiver<Read>, shape: Shape, dir: Option<&Path>, size
     while let Some(Read { reader, group, window, path }) = from.blocking_recv() {
         let said = reader.metadata().row_group(group);
         let read_rows = sizes.read_rows_of(said.num_rows(), said.total_byte_size());
+        // Those bytes are of strings that are stored once for many rows.
+        let read_rows = crate::room::rows_at_once(reader.metadata(), group, |_| true, read_rows);
         let batches = ParquetRecordBatchReaderBuilder::new_with_metadata(window, reader).with_row_groups(vec![group]).with_batch_size(read_rows).build().with_context(|| format!("read row group {group} of {path}"))?;
         for batch in batches {
             let batch = batch.with_context(|| format!("read row group {group} of {path}"))?;
@@ -321,6 +323,7 @@ async fn fold_as(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_
     let (to, from) = mpsc::channel::<Read>(2);
     let putting = tokio::task::spawn_blocking(move || put_by(from, shape, scratch(), sizes));
     let mut compression: Option<Compression> = None;
+    let mut footers: Vec<Arc<ParquetMetaData>> = Vec::with_capacity(count);
     'sources: for source in &sources {
         let path: Arc<str> = Arc::from(source.file.path.as_str());
         let footer = match &source.kept {
@@ -332,6 +335,7 @@ async fn fold_as(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_
             compression = footer.row_groups().first().and_then(|group| group.columns().first()).map(|column| column.compression());
         }
         let footer = Arc::new(footer);
+        footers.push(footer.clone());
         let reader = ArrowReaderMetadata::try_new(footer.clone(), ArrowReaderOptions::new()).with_context(|| format!("read the columns of {path}"))?;
         let key = key_of(store, &path)?;
         for group in 0..footer.num_row_groups() {
@@ -357,7 +361,8 @@ async fn fold_as(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_
     if let Some(compression) = compression {
         properties = properties.set_compression(compression);
     }
-    let properties = properties.build();
+    let properties = kept_again(properties, footers.iter().flat_map(|footer| (0..footer.num_row_groups()).map(move |group| (&**footer, group)))).build();
+    drop(footers);
     let (to, mut from) = mpsc::channel::<Built>(1);
     let building = tokio::task::spawn_blocking({
         let how = how.clone();
@@ -559,6 +564,44 @@ mod tests {
         let (min_ts_ns, max_ts_ns) = (*ts.iter().min().unwrap(), *ts.iter().max().unwrap());
         let file = DataFile { path: store.url_for(&data_path), size: data.len() as u64, rows: back.num_rows() as u64, min_ts_ns, max_ts_ns, sorted: false, day: None, stats: None, index, index_blob: None };
         (file, back, (data, sidecar))
+    }
+
+    /// What a file has once for many rows is read as each row's own, and so
+    /// as few rows of it at a time as can be held.
+    #[test]
+    fn rows_that_say_long_things_once_are_read_a_few_at_a_time() {
+        const LONG: usize = 200_000;
+        let data = written_of(&crate::room::tests::said_by_resources(Shape::Otel, b"a", LONG, 1_000), &how(), Shape::Otel).0;
+        assert!(data.len() < LONG, "{} bytes", data.len());
+        let reader = ArrowReaderMetadata::try_new(Arc::new(footer_of(&data, "a source").unwrap()), ArrowReaderOptions::new()).unwrap();
+        let (to, from) = mpsc::channel::<Read>(1);
+        assert!(to.try_send(Read { reader, group: 0, window: Window::whole(data), path: Arc::from("a source") }).is_ok());
+        drop(to);
+        let days = put_by(from, Shape::Otel, None, Sizes::default()).unwrap();
+        let rows: Vec<usize> = days.into_iter().flat_map(|(_, spill)| spill.read().unwrap()).map(|batch| batch.unwrap().num_rows()).collect();
+        assert_eq!((rows.iter().sum::<usize>(), rows.iter().max()), (1_000, Some(&335)));
+    }
+
+    /// And it is once in the files a fold makes of such, though its values
+    /// together are more than a dictionary is let be.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_the_sources_say_once_a_fold_says_once() {
+        let (dir, store) = a_store();
+        let mut how = how();
+        how.parquet.dictionary_page_bytes = 100_000;
+        let mut sources = Vec::new();
+        for (n, letters) in [b"abcde", b"fghij"].into_iter().enumerate() {
+            let (file, ..) = stored_file(&store, &how, &format!("late-ab12-{n:02}-000000"), &crate::room::tests::said_by_resources(Shape::Otel, letters, 20_000, 100)).await;
+            let file = LiveFile { path: file.path, rows: file.rows, size: file.size, min_ts_ns: file.min_ts_ns, max_ts_ns: file.max_ts_ns, sorted: false, day: None, index: file.index };
+            sources.push(MergeSource { file, kept: None });
+        }
+        let files = fold_files(&store, sources, Shape::Otel, true, &how).await.unwrap();
+        let footer = footer_of(&stored(&store, &files[0].file.path).await, "the fold's").unwrap();
+        assert_eq!((files.len(), footer.file_metadata().num_rows()), (1, 1_000));
+        // Of 20 MB as they are read.
+        let unpacked: i64 = footer.row_groups().iter().map(|group| group.total_byte_size()).sum();
+        assert!(unpacked < 400_000, "{unpacked} bytes");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Two files as a worker writes them, each of rows of three days: the
