@@ -13,6 +13,7 @@ import os
 import queue
 import random
 import re
+import shutil
 import sqlite3
 import sys
 import threading
@@ -31,6 +32,8 @@ TABLES = {
     "many": dict(requests=8, rows=25000, long=0, most=0, values=8, fresh=1500, flags=["--merge-factor", "3", "--merge-min-level-rows", "1000"]),
     # every group has rows in many files, of which each is read by itself; a few rows are long
     "scattered": dict(requests=64, rows=2000, long=5003, most=3 << 20, values=24, pool=30_000, flags=["--merge=false"]),
+    # the same of fewer groups, which most limits and offsets asked for come near the end of
+    "shared": dict(requests=64, rows=2000, long=5003, most=3 << 20, values=24, pool=5000, flags=["--merge=false"]),
     "values": dict(requests=12, rows=5000, long=0, most=0, values=1200, flags=["--merge-factor", "3", "--merge-min-level-rows", "1000"]),
 }
 
@@ -103,7 +106,8 @@ LIMITS = [0, 1, 1, 2, 5, 10, 10, 100, 1000, 1001, 8191, 8192, 8193, 20000, 65536
 class Made:
     """One question, as each of the two is asked it."""
 
-    def __init__(self, rng, sample, most=2 ** 63, best=0.0, other=False):
+    def __init__(self, rng, sample, most=2 ** 63, best=0.0, other=False, groups=0):
+        self.groups = groups  # how many the key of most groups has, where questions are to come near that many
         self.rng, self.sample, self.limits, self.best, self.other = rng, sample, [n for n in LIMITS if n <= most], best, other
         self.kind, self.ours, self.theirs = self.shape()
 
@@ -196,6 +200,10 @@ class Made:
     def some(self):
         """How many of the best are asked for, and from which on: about where another way is taken as often as not."""
         rng = self.rng
+        if self.groups and rng.random() < 0.85:  # a window that ends, or begins, among the last of them or in their middle
+            end = max(1, int(self.groups * rng.choice((0.2, 0.5, 0.6, 0.75, 0.9, 0.98, 1, 1.02, 1.5, 1.9))) + rng.choice((-1, 0, 1)))
+            offset = rng.choice((0, 0, 0, 1, end // 3, end // 2, max(0, end - 10)))
+            return f" limit {max(1, end - offset)}" + (f" offset {offset}" if offset else "")
         limit = rng.choice((1, 3, 10, 100, 1000, 2500, 3000, 3700, 5000, 9000, 9999, 10_000, 10_001, 12_000, 40_000, 10 ** 6))
         offset = rng.choice((0, 0, 0, 1, 10, 999, 1000, 5000, 9000, 9999, 10_000, 15_000, 29_990, 10 ** 6, 10 ** 12))
         offset = rng.choice((offset, max(0, 10_000 - limit))) if limit < 10_000 else offset
@@ -204,8 +212,8 @@ class Made:
     def best_of(self, name="logs"):
         """The best groups by one thing no two of them share, or the first of what is different: (the question, the twin's, its columns)."""
         rng = self.rng
-        w = self.where(0.5)
-        c = rng.choice(("u", "u", "u", "u", "rest", "or", "c", "part", "m", "sev"))
+        w = self.where(0.2 if self.groups else 0.5)
+        c = rng.choice(("u", "u", "u", "u", *("u",) * (12 if self.groups else 0), "rest", "or", "c", "part", "m", "sev"))
         ours, theirs, _ = COLUMNS[c]
         nulls = lambda: rng.choice(("", " nulls first", " nulls last")) if c not in ("m", "or", "c") else rng.choice((" nulls first", " nulls last"))
         tail = self.some()
@@ -232,8 +240,10 @@ class Made:
         name = "other" if way.startswith("other") else "logs"
         b, w = self.best_of(name), self.where(0.6)
         u = COLUMNS["u"]
+        # what tells one set of groups from another where the groups themselves are not shown
+        sign = ", sum(v % 1000003) as s" if "v" in a[2] else ", sum(length(cast(k as varchar))) as s"
         if way == "grouped again":
-            return "best " + way, *two(lambda i: f"select substr(cast(k as varchar), 1, 1) as p, count(*) as n, max(k) as x from ({a[i]}) z group by 1 order by p nulls first")
+            return "best " + way, *two(lambda i: f"select substr(cast(k as varchar), 1, 1) as p, count(*) as n, max(k) as x{sign} from ({a[i]}) z group by 1 order by p nulls first")
         if way == "best again":
             col = rng.choice(a[2])
             tail = self.some()
@@ -251,8 +261,8 @@ class Made:
             return "best " + way, *two(lambda i: f"select (select count(*) from ({a[i]}) x) as p, (select max(k) from ({b[i]}) y) as q, count(*) as n, max(length(body)) as l from {name}{w[i]}")
         if way == "windowed":
             col = a[2][-1]
-            return "best " + way, *two(lambda i: f"select max(p) as p, count(*) as n, min(k) as k from (select k, row_number() over (order by {col} nulls last, k nulls last) as p from ({a[i]}) x) z")
-        return "best " + way, *two(lambda i: f"select count(*) as n, count(distinct k) as d, max(k) as x, min(k) as y from ({a[i]}) z")
+            return "best " + way, *two(lambda i: f"select max(p) as p, count(*) as n, min(k) as k{sign} from (select {', '.join(a[2])}, row_number() over (order by {col} nulls last, k nulls last) as p from ({a[i]}) x) z")
+        return "best " + way, *two(lambda i: f"select count(*) as n, count(distinct k) as d, max(k) as x, min(k) as y{sign} from ({a[i]}) z")
 
     def shape(self):
         rng = self.rng
@@ -360,7 +370,7 @@ def asks(k, args, tables, readers, found, count, lock, end, shared):
     mine = {}
     while time.time() < end:
         t = rng.choice(names)
-        q = Made(rng, samples[t], args.most_limit, args.best, bool(others[t]))
+        q = Made(rng, samples[t], args.most_limit, args.best, bool(others[t]), TABLES[t].get("pool", 0) if t == "shared" else 0)
         if args.only and q.kind not in args.only.split(","):
             continue
         stop = time.time() + 20
@@ -405,6 +415,30 @@ def base_resident(reader):
     return reader.program.peak()
 
 
+def altered(twin, how):
+    """A copy of a twin with one row (of `edge`, two) not as it was sent. `edge`: a group just outside the best 3,000 (or three quarters of the groups) by its latest number is
+    just inside, and changes places with one there; `value`: the latest time of a group is a nanosecond later, which moves it past no other; `count`: a group
+    of several files has a row less, which is neither its first nor its last."""
+    copy = f"{twin}.{how}"
+    shutil.copy(twin, copy)
+    c = sqlite3.connect(copy)
+    ranked = c.execute("select u, max(n), max(ts), count(*) from logs group by u having count(*) > 2 order by 2 desc").fetchall()
+    if how == "edge":
+        (u, a), (_, b) = (c.execute("select u, max(n) from logs group by u order by 2 desc limit 1 offset ?", (at,)).fetchone() for at in ((3010, 2990) if len(ranked) > 9000 else (int(len(ranked) * 0.75) + 5, int(len(ranked) * 0.75) - 5)))
+        c.execute("update logs set n = case n when ? then ? else ? end where n in (?, ?)", (a, b, a, a, b))  # the numbers stay as they were: only whose they are
+    elif how == "value":
+        u, _, ts, _ = ranked[len(ranked) // 3]
+        c.execute("update logs set ts = ts + 1 where u = ? and ts = ?", (u, ts))
+    else:
+        u, last, _, _ = ranked[len(ranked) // 3]
+        n = c.execute("select n from logs where u = ? order by n limit 1 offset 1", (u,)).fetchone()[0]
+        c.execute("delete from logs where n = ?", (n,))
+    c.commit()
+    print(json.dumps({"altered": how, "group": u[:20], "rows changed": c.total_changes}), flush=True)
+    c.close()
+    return copy
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("programs")
@@ -422,6 +456,7 @@ def main():
     p.add_argument("--made", help="the label of a run before this one, whose tables are asked again")
     p.add_argument("--only")
     p.add_argument("--best", type=float, default=0.0, help="the share of the questions that keep the best groups of many, alone or within another question")
+    p.add_argument("--altered", choices=["edge", "value", "count"], help="alter one row of the twins, to see that the comparison notices")
     p.add_argument("--other", help="one of the tables, to stand beside each of the others")
     p.add_argument("--allowed")
     args = p.parse_args()
@@ -429,6 +464,8 @@ def main():
     readers = {os.path.basename(x.rstrip("/")): x for x in args.programs.split(",")}
     os.makedirs(args.out, exist_ok=True)
     tables = {t: (f"file://{base.place(args.made + '-' + t)}/t/logs", f"{base.place(args.made + '-' + t)}/twin.db") for t in args.tables.split(",")} if args.made else {t: make(args.writer or args.programs.split(",")[0], t, args.port + 900, args.seed, args.label) for t in args.tables.split(",")}
+    if args.altered:
+        tables = {t: (url, altered(twin, args.altered)) for t, (url, twin) in tables.items()}
     print(json.dumps({"tables": tables}), flush=True)
     found, count, lock = base.Found(args.out, "answers", base.allowed(args.allowed) if args.allowed else None), {}, threading.Lock()
     shared = {}, {}, threading.Lock()  # the readers all ask, how often each was started, and who may start one

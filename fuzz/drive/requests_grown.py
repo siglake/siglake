@@ -168,6 +168,26 @@ def request(sig, above, rows, count):
     return inner
 
 
+def framed_to(sig, above, inner, start, end):
+    """What is encoded in `inner` within a message of each level from `start` up to `end`, which say what `above` has for them."""
+    at, path = levels(sig), SIGNALS[sig][1]
+    for level in range(start, end - 1, -1):
+        whole = encoded(at[level], above.get(level, {})) + inner
+        inner = framed(field(at[level - 1], path[level - 1])["number"], whole) if level else whole
+    return inner
+
+
+def side_by_side(sig, above, plain, own, rows, split, parts):
+    """Rows under what `above` says and rows under nothing said, in one request: they part at the level `split`. `parts` says
+    in which order they come: `l` for all of the first, a number for so many of the others."""
+    at = levels(sig)
+    number, last, out = field(at[-2], SIGNALS[sig][1][-1])["number"], len(at) - 2, []
+    for part in parts:
+        n, said = (rows, above) if part == "l" else (part, plain)
+        out.append(framed_to(sig, said, b"".join(framed(number, own(i)) for i in range(n)) if n <= 100_000 else framed(number, own(0)) * n, last, split))
+    return framed_to(sig, plain, b"".join(out), split - 1, 0)
+
+
 def row(sig, i=None, more=None):
     """A row with a time of its own, or an empty one."""
     message = levels(sig)[-1]
@@ -214,6 +234,11 @@ class Case:
                     n = max(1, int(size * share))
                     above[level] = merged(above.get(level, {}), said_at(at[level], path, fill * n))
                 yield request(sig, above, own, rows), rows
+            elif kind == "part":  # a value said once over a part of the rows, beside rows it is not said of
+                plain = dict(above)
+                for level, path, share in w["said"]:
+                    above[level] = merged(above.get(level, {}), said_at(at[level], path, fill * max(1, int(size * share))))
+                yield side_by_side(sig, above, plain, (lambda i, first=first: row(sig, first + i)), rows, w["split"], w["parts"]), rows + sum(p for p in w["parts"] if p != "l")
             elif kind == "many":
                 level, path = w["said"][0][:2]
                 last = at[level]
@@ -273,7 +298,7 @@ class Case:
     def name(self):
         w = self.what
         said = " and ".join(f"{levels(w['signal'])[s[0]]}.{'.'.join(s[1])}" for s in w["said"])
-        return f"{w['kind']} {w['signal']} {said}" + (f" of {w['of']}" if w.get("of") else "") + (f" = {w['value']}" if "value" in w else "") + f", {w.get('size', 1)} x {w.get('rows', 1)} rows x {w.get('times', 1)}"
+        return f"{w['kind']} {w['signal']} {said}" + (f" of {w['of']}" if w.get("of") else "") + (f" = {w['value']}" if "value" in w else "") + f", {w.get('size', 1)} x {w.get('rows', 1)} rows x {w.get('times', 1)}" + (f", parted at {w['split']} {w['parts']}" if "parts" in w else "")
 
     def group(self):
         w = self.what
@@ -391,13 +416,13 @@ def read_back(programs, name, port, table, case, want, limit, seen):
             if low and low[0]["n"]:
                 faults.append("a time stored as one it is not")
                 seen["asked"] = col
-    if w["kind"] == "once":
+    if w["kind"] in ("once", "part"):
         for level, path, share in w["said"]:
             col = longest(sig, level, path)
             if col:
                 got = ask(f"select max(octet_length({col})) as n, min(octet_length({col})) as m from logs")
                 size = max(1, int(w["size"] * share))
-                if got and (got[0]["n"] != size or got[0]["m"] != size):
+                if got and (got[0]["n"] != size or got[0]["m"] != size and w["kind"] == "once"):
                     faults.append("a value is not as long as it was sent")
                     seen["asked"], seen["got"] = col, got[0]
     reader.stop()
@@ -424,6 +449,9 @@ def plan(rng):
             for path in paths:
                 for i, (size, rows, times) in enumerate(CELLS):
                     out[min(19, first + 2 * i)].append(Case(kind="once", signal=sig, said=[[level, path, 1]], size=size, rows=rows, times=times))
+            for path in paths:  # and over a part of the rows, whichever comes first, at each level where the two may part
+                for i, (size, rows, parts) in enumerate(((1 << 20, 50_000, [900_000, "l"]), (1 << 16, 200_000, ["l", 10]), (4096, 500_000, [1, "l", 500_000]), (9 << 20, 3000, [100_000, "l", 100_000]))):
+                    out[min(19, first + 1 + 2 * i)].append(Case(kind="part", signal=sig, said=[[level, path, 1]], size=size, rows=rows, split=1 + (i + len(path)) % level, parts=parts))
             for path in [p for p in repeats(at[level]) if p[0] != skip and p[0] not in ("gauge", "sum", "histogram", "exponential_histogram", "summary")]:
                 for i, (size, rows, distinct) in enumerate(((1000, 10_000, True), (100_000, 100, True), (100_000, 1000, False), (30, 1 << 20, True), (1_000_000, 1, True))):
                     out[min(19, first + 1 + 3 * i)].append(Case(kind="many", signal=sig, said=[[level, path]], size=size, rows=rows, own=distinct))
@@ -551,6 +579,8 @@ def written(programs, name, port, limit):
                 break
             time.sleep(0.02)
         total += have
+        if b"taken before" in said:  # the same rows in another writing: known again, said, and stored once
+            rows = have
         fault = None
         if not server.program.alive():
             fault = "server ended " + server.program.how()
@@ -627,8 +657,12 @@ def smaller(args, what, fault, most=9):
     return what
 
 
+# A build before 1.0.2 has to be told what a table of events can have; one that knows it by itself is asked with its defaults.
+EVENTS = [] if os.environ.get("SIGLAKE_FUZZ_EVENTS") == "defaults" else ["--order", "time", "--index", "none"]
+
+
 def flags_of(sig, times=1):
-    return ["--commit-interval-secs", "0.1", "--max-batch-age-secs", "0.5"] + (["--merge-factor", "2"] if times > 1 else []) + (["--order", "time", "--index", "none"] if sig == "events" else [])
+    return ["--commit-interval-secs", "0.1", "--max-batch-age-secs", "0.5"] + (["--merge-factor", "2"] if times > 1 else []) + (EVENTS if sig == "events" else [])
 
 
 def counted(programs, name, port, table, sig):
@@ -739,6 +773,7 @@ def main():
     p.add_argument("--allowed")
     p.add_argument("--again")
     p.add_argument("--only")
+    p.add_argument("--signals", help="these alone, with commas between")
     p.add_argument("--wait", type=float, default=60, help="seconds the rows of --again may take to be stored")
     p.add_argument("--each-worker", type=int)
     p.add_argument("--waves", type=int, default=1)
@@ -763,7 +798,7 @@ def main():
             tally["written"] = tally.get("written", 0) + 1
             if fault:
                 found.add(f"written: {way}: {fault}", len(body), {"name": way, **seen}, body)
-    cases = [c for c in plan(rng) if not args.only or c.what["kind"] in args.only.split(",")]
+    cases = [c for c in plan(rng) if (not args.only or c.what["kind"] in args.only.split(",")) and (not args.signals or c.what["signal"] in args.signals.split(","))]
     print(json.dumps({"cases": len(cases), "seconds": round(time.time() - started)}), flush=True)
     context = multiprocessing.get_context("fork")
     todo, done = context.Queue(), context.Queue()
@@ -773,7 +808,7 @@ def main():
     more, extra, out, end, bad, slowest = iter(cases), drawn(rng), 0, started + args.minutes * 60 * 0.9, {}, []
     while True:
         while out < args.lanes + 2 and time.time() < end:
-            case = next(more, None) or (next(extra) if not args.only else None)
+            case = next(more, None) or (next(extra) if not args.only and not args.signals else None)
             if case is None:
                 break
             if bad.get(case.group(), 0) >= 2:

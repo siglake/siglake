@@ -190,7 +190,8 @@ Answer = collections.namedtuple("Answer", "status seconds cpu peak body")
 class Reader:
     """`siglake-query serve` over the tables given, asked one question at a time."""
 
-    def __init__(self, programs, name, port, tables, limit="4G", flags=(), log=None):
+    def __init__(self, programs, name, port, tables, limit="4G", flags=(), log=None, env=None):
+        self.env = env
         self.args = (programs, name, port, tables, limit, tuple(flags), log)
         self.starts = 0
         self.start()
@@ -202,7 +203,7 @@ class Reader:
         self.link = None
         if not free(port):
             raise RuntimeError(f"something listens at port {port} already")
-        self.program = Capped(f"{name}-{self.starts}", [f"{programs}/siglake-query", "serve", "--listen", f"127.0.0.1:{port}", *[w for t, url in tables.items() for w in ("--table", f"{t}={url}")], *flags], limit, log or f"{ROOT}/{name}.log")
+        self.program = Capped(f"{name}-{self.starts}", [f"{programs}/siglake-query", "serve", "--listen", f"127.0.0.1:{port}", *[w for t, url in tables.items() for w in ("--table", f"{t}={url}")], *flags], limit, log or f"{ROOT}/{name}.log", self.env)
         if not up(self.program, port, "/metrics"):
             raise RuntimeError(f"the reader did not start: {self.program.said()}")
 
@@ -270,7 +271,8 @@ class Reader:
 class Server:
     """`siglake ingest` with a table of its own on the disk."""
 
-    def __init__(self, programs, name, port, run, limit="3G", flags=(), workers=1, shape=None):
+    def __init__(self, programs, name, port, run, limit="3G", flags=(), workers=1, shape=None, env=None, within=()):
+        self.env, self.within = env, list(within)  # a command that ends by running what follows it, in the same process
         self.args = (programs, name, port, run, limit, tuple(flags), workers, shape)
         self.table = f"file://{run}/t/logs"
         self.port = port
@@ -281,7 +283,7 @@ class Server:
         self.starts += 1
         if not free(port):
             raise RuntimeError(f"something listens at port {port} already")
-        self.program = Capped(f"{name}-{self.starts}", [f"{programs}/siglake", "ingest", "--sink", self.table, "--wal-dir", f"{run}/wal", "--listen", f"127.0.0.1:{port}", "--workers", str(workers), "--ingest-threads", str(workers), *(["--shape", shape] if shape else []), *flags], limit, f"{run}/server.log")
+        self.program = Capped(f"{name}-{self.starts}", [*self.within, f"{programs}/siglake", "ingest", "--sink", self.table, "--wal-dir", f"{run}/wal", "--listen", f"127.0.0.1:{port}", "--workers", str(workers), "--ingest-threads", str(workers), *(["--shape", shape] if shape else []), *flags], limit, f"{run}/server.log", self.env)
         return up(self.program, port, "/healthz", most)
 
     def send(self, body, headers=None, path="/v1/logs", timeout=60, chunks=None):
