@@ -998,7 +998,7 @@ mod tests {
             // Its times were read; its plan may read more than the mark; and it keeps a few, so it is
             // not long by its plan. (It may become long by what it reads, as any question may: that
             // is told while it runs, and no plan is made again for it.)
-            assert!(of("row_groups_read_for_times") > 0 && answer.batches.iter().map(|batch| batch.num_rows()).sum::<usize>() == 5, "{stats}");
+            assert!(of("row_groups_read_for_times") > 0 && answer.rows() == 5, "{stats}");
             assert!(stats["planned"]["bytes_at_most"].as_u64().unwrap() > LONG_FROM && stats["planned"]["keeps_few"] == true, "{stats}");
             assert!(stats["long_by"] != "bytes", "{stats}");
             read.push((of("row_groups_read_for_times"), of("rows_read_for_times")));

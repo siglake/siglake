@@ -279,7 +279,10 @@ fn described(schema: &arrow::datatypes::Schema) -> datafusion::error::Result<Rec
 
 /// One query's result and what it cost.
 pub struct Answer {
-    pub batches: Vec<RecordBatch>,
+    /// Its rows, as a list of JSON objects: written as they were read
+    /// ([`gathered`]), in pieces that follow one another.
+    written: Vec<Vec<u8>>,
+    rows: usize,
     pub columns: Vec<String>,
     /// The answer has more rows than the question might have
     /// ([`Within::rows`]): these are its first.
@@ -328,6 +331,10 @@ pub struct Within {
     /// says so. The rows are not read: the question ends at the last it
     /// may have.
     pub rows: Option<usize>,
+    /// The most bytes of its rows where they are gathered to be sent
+    /// whole, as they are written: an answer of more is
+    /// [`Unanswered::Size`].
+    pub bytes: Option<usize>,
     /// The workspaces whose tables it may read, as its asker's token names
     /// them: none said, every one's. Its plan is held to them once it is
     /// made and before anything is read for it, whatever its words were
@@ -386,6 +393,10 @@ pub enum Unanswered {
     /// It needed more than the questions under way may hold together
     /// ([`Options::questions_memory_bytes`]).
     Memory(anyhow::Error),
+    /// Its answer, which was to be sent whole, is of more bytes than the
+    /// reader holds of such an answer ([`Within::bytes`]), which are these.
+    /// Told as [`Unanswered::Memory`] is.
+    Size(usize),
     /// The answering failed: the reader itself.
     Failed(anyhow::Error),
     /// The store did not give what was read from it, after as many tries
@@ -411,6 +422,7 @@ impl std::fmt::Display for Unanswered {
         match self {
             Unanswered::Question(why) | Unanswered::Table(why) | Unanswered::Failed(why) | Unanswered::Store(why) | Unanswered::Memory(why) | Unanswered::Away(why) | Unanswered::Busy(why) => write!(f, "{why:#}"),
             Unanswered::Time(limit) => write!(f, "the question was given up after {} ms, as long as it might take", limit.as_millis()),
+            Unanswered::Size(most) => write!(f, "the answer is of more than {most} bytes of rows, the most the reader holds of one that it sends whole: ask for fewer rows or columns. One sent as its rows are read (Accept: application/x-ndjson) may be of any length, and the reader holds about four batches of it, of up to 8192 rows each, until they are taken"),
             Unanswered::NotFor => f.write_str(NOT_FOR),
         }
     }
@@ -652,6 +664,7 @@ impl Unanswered {
             Unanswered::Store(_) => Unanswered::Store(said()),
             Unanswered::Away(_) => Unanswered::Away(said()),
             Unanswered::Time(limit) => Unanswered::Time(*limit),
+            Unanswered::Size(most) => Unanswered::Size(*most),
             Unanswered::NotFor => Unanswered::NotFor,
             // With when to ask again, which is told with it.
             Unanswered::Busy(full) => Unanswered::Busy(match full.downcast_ref::<lanes::Full>() {
@@ -665,7 +678,7 @@ impl Unanswered {
     fn said(self) -> anyhow::Error {
         match self {
             Unanswered::Question(err) | Unanswered::Table(err) | Unanswered::Failed(err) | Unanswered::Store(err) | Unanswered::Memory(err) | Unanswered::Away(err) | Unanswered::Busy(err) => err,
-            why @ (Unanswered::Time(_) | Unanswered::NotFor) => anyhow::anyhow!("{why}"),
+            why @ (Unanswered::Time(_) | Unanswered::Size(_) | Unanswered::NotFor) => anyhow::anyhow!("{why}"),
         }
     }
 
@@ -835,52 +848,143 @@ impl Rows {
     }
 }
 
-/// The batches of `stream`, and whether they were cut at `rows`.
-async fn gathered(mut stream: datafusion::execution::SendableRecordBatchStream, rows: Option<usize>) -> datafusion::error::Result<(Vec<RecordBatch>, bool)> {
-    use futures::{StreamExt, TryStreamExt};
-    let Some(most) = rows else { return Ok((stream.try_collect().await?, false)) };
-    let (mut batches, mut have) = (Vec::new(), 0usize);
-    while let Some(batch) = stream.next().await {
-        let batch = batch?;
-        if have + batch.num_rows() > most {
-            // Letting the stream go ends the reading for it.
-            if most > have {
-                batches.push(batch.slice(0, most - have));
+/// The rows of an answer as they are written, and no more of them than
+/// `most` bytes: what would go past that is not taken, and `past` is set.
+/// In pieces, since one text that grows is held twice each time it moves,
+/// and at that while the rows are being read.
+struct Text {
+    written: Vec<Vec<u8>>,
+    bytes: usize,
+    most: usize,
+    past: bool,
+}
+
+impl Text {
+    /// How many bytes more there may be.
+    fn room(&self) -> usize {
+        self.most - self.bytes
+    }
+}
+
+impl std::io::Write for Text {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.past |= bytes.len() > self.room();
+        if self.past {
+            return Err(std::io::Error::other("more than an answer may be"));
+        }
+        if self.written.last().is_none_or(|last| last.capacity() - last.len() < bytes.len()) {
+            self.written.push(Vec::with_capacity(bytes.len().max(self.bytes.min(1 << 20))));
+        }
+        self.written.last_mut().expect("there is one now").extend_from_slice(bytes);
+        self.bytes += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `column` as JSON is of no fewer bytes than this: its texts, what stands
+/// in lists, structs and maps among them, and one for each value of a list.
+/// A text that is held once and stands in many places is as many.
+fn texts(column: &dyn arrow::array::Array) -> usize {
+    use arrow::array::AsArray;
+    use arrow::datatypes::DataType;
+    fn of<'a>(texts: impl Iterator<Item = Option<&'a (impl AsRef<[u8]> + ?Sized + 'a)>>) -> usize {
+        texts.flatten().map(|text| text.as_ref().len()).sum()
+    }
+    fn from_to<O: arrow::array::OffsetSizeTrait>(values: &arrow::array::ArrayRef, offsets: &[O]) -> arrow::array::ArrayRef {
+        let (from, to) = (offsets[0].as_usize(), offsets[offsets.len() - 1].as_usize());
+        values.slice(from, to - from)
+    }
+    let list = |values: &dyn arrow::array::Array| values.len() + texts(values);
+    // What a null has under it is not written.
+    if let Some(nulls) = column.nulls().filter(|nulls| nulls.null_count() > 0 && column.data_type().is_nested()) {
+        return nulls.valid_slices().map(|(from, to)| texts(&column.slice(from, to - from))).sum();
+    }
+    match column.data_type() {
+        DataType::Utf8 => of(column.as_string::<i32>().iter()),
+        DataType::LargeUtf8 => of(column.as_string::<i64>().iter()),
+        DataType::Utf8View => of(column.as_string_view().iter()),
+        DataType::Binary => of(column.as_binary::<i32>().iter()),
+        DataType::LargeBinary => of(column.as_binary::<i64>().iter()),
+        DataType::BinaryView => of(column.as_binary_view().iter()),
+        DataType::Dictionary(..) => {
+            let kept = column.as_any_dictionary();
+            if kept.values().is_empty() {
+                return 0;
             }
-            return Ok((batches, true));
+            kept.normalized_keys().into_iter().enumerate().filter(|(row, _)| column.is_valid(*row)).map(|(_, key)| texts(&kept.values().slice(key, 1))).sum()
+        }
+        DataType::Struct(fields) => fields.iter().zip(column.as_struct().columns()).map(|(field, values)| (values.len() - values.logical_null_count()) * field.name().len() + texts(values)).sum(),
+        DataType::List(_) => list(&from_to(column.as_list::<i32>().values(), column.as_list::<i32>().value_offsets())),
+        DataType::LargeList(_) => list(&from_to(column.as_list::<i64>().values(), column.as_list::<i64>().value_offsets())),
+        DataType::Map(..) => [column.as_map().keys(), column.as_map().values()].map(|of| texts(&from_to(of, column.as_map().value_offsets()))).iter().sum(),
+        DataType::FixedSizeList(..) => list(column.as_fixed_size_list().values()),
+        DataType::ListView(_) => (0..column.len()).map(|row| list(&column.as_list_view::<i32>().value(row))).sum(),
+        DataType::LargeListView(_) => (0..column.len()).map(|row| list(&column.as_list_view::<i64>().value(row))).sum(),
+        _ => 0,
+    }
+}
+
+/// The rows of `stream` written as a list of JSON objects, how many they
+/// are, and whether they were cut at the most of them: no more than are
+/// `within` what the question may take, which it `began` to.
+///
+/// Each batch is written when it has been read, and let go of: an answer is
+/// held as its text and nowhere beside it. The text is what is counted,
+/// since nothing else says how long the answer is: a value kept once for
+/// many rows is written in each of them, and so is every column's name.
+/// Where it would be more than it may the reading ends, and what was
+/// written is let go of.
+async fn gathered(stream: datafusion::execution::SendableRecordBatchStream, within: &Within, began: Instant) -> Result<(Vec<Vec<u8>>, usize, bool), Unanswered> {
+    use futures::StreamExt;
+    let most = within.bytes.unwrap_or(usize::MAX);
+    let mut writer = arrow::json::ArrayWriter::new(Text { written: Vec::new(), bytes: 0, most, past: false });
+    let unwritten = |past: bool, err: arrow::error::ArrowError| if past { Unanswered::Size(most) } else { Unanswered::Failed(err.into()) };
+    let (mut stream, mut have, mut truncated) = (Some(stream), 0usize, false);
+    while let Some(reading) = &mut stream {
+        let Some(batch) = reading.next().await else { break };
+        let mut batch = batch.map_err(Unanswered::of)?;
+        if let Some(most) = within.rows.filter(|most| have + batch.num_rows() > *most) {
+            batch = batch.slice(0, most - have);
+            // Letting the stream go ends the reading for it.
+            (stream, truncated) = (None, true);
         }
         have += batch.num_rows();
-        batches.push(batch);
+        // Rows whose texts alone are too many bytes are not begun with: the
+        // writer makes a row whole before it gives any of it. A look at the
+        // batch's own memory says of nearly every batch that it is none. But
+        // a list of one text many times over takes little, however long.
+        let room = writer.get_ref().room();
+        if (batch.get_array_memory_size() > room || batch.columns().iter().any(|column| column.data_type().is_nested())) && batch.columns().iter().map(|column| texts(column)).sum::<usize>() > room {
+            return Err(Unanswered::Size(most));
+        }
+        writer.write(&batch).map_err(|err| unwritten(writer.get_ref().past, err))?;
+        // Writing takes time, which is the question's, and rows that are
+        // ready are given without anyone looking at the clock.
+        if let Some(limit) = within.time.filter(|limit| began.elapsed() > *limit) {
+            return Err(Unanswered::Time(limit));
+        }
     }
-    Ok((batches, false))
+    writer.finish().map_err(|err| unwritten(writer.get_ref().past, err))?;
+    Ok((writer.into_inner().written, have, truncated))
 }
 
 impl Answer {
     pub fn rows(&self) -> usize {
-        self.batches.iter().map(RecordBatch::num_rows).sum()
+        self.rows
     }
 
     /// The reply the HTTP endpoint gives.
     pub fn to_json(&self) -> Result<String> {
-        Ok(self.to_json_while(|| true)?.expect("written to its end"))
-    }
-
-    /// [`Answer::to_json`] for as long as `goes_on` says, which is asked
-    /// before each batch of rows is written: nothing once it says no. An
-    /// answer of many rows takes time to write out, and that time is its
-    /// question's.
-    pub fn to_json_while(&self, mut goes_on: impl FnMut() -> bool) -> Result<Option<String>> {
-        let mut writer = arrow::json::ArrayWriter::new(Vec::new());
-        for batch in &self.batches {
-            if !goes_on() {
-                return Ok(None);
-            }
-            writer.write(batch)?;
-        }
-        writer.finish()?;
-        let rows = String::from_utf8(writer.into_inner())?;
-        let rows = if rows.is_empty() { "[]".to_string() } else { rows };
-        Ok(Some(format!(r#"{{"columns":{},"row_count":{},"truncated":{},"stats":{},"rows":{}}}"#, json!(self.columns), self.rows(), self.truncated, self.stats, rows)))
+        let before = format!(r#"{{"columns":{},"row_count":{},"truncated":{},"stats":{},"rows":"#, json!(self.columns), self.rows, self.truncated, self.stats);
+        let mut reply = Vec::with_capacity(before.len() + self.written.iter().map(Vec::len).sum::<usize>() + 1);
+        reply.extend_from_slice(before.as_bytes());
+        self.written.iter().for_each(|piece| reply.extend_from_slice(piece));
+        reply.push(b'}');
+        Ok(String::from_utf8(reply)?)
     }
 }
 
@@ -2102,7 +2206,7 @@ impl Engine {
     }
 
     async fn answer(&self, sql: &str, within: &Within, mine: &mut held::Mine) -> Result<Answer, Unanswered> {
-        let (rows, may) = (within.rows, within.workspaces.as_deref());
+        let may = within.workspaces.as_deref();
         let mut begun = self.begin(within);
         let started = begun.started;
         self.load_named(sql).await.map_err(Unanswered::failed)?;
@@ -2113,7 +2217,7 @@ impl Engine {
         // the moment it lets go of the work ([`held::reads_for`]).
         held::reads_for(&share, self.scan_room.as_ref());
         let question = self.lanes.question_of(share.clone());
-        let (columns, batches, truncated) = loop {
+        let (columns, (written, rows, truncated)) = loop {
             // A plan made again is counted alone: what the one before it
             // was planned to read is not read.
             share.plans_again();
@@ -2125,8 +2229,8 @@ impl Engine {
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
                 let (plan, context) = parquet_io::PLANNED_FOR.scope(share.clone(), self.planned_for(frame, &question, mine)).await?;
                 let planned = started.elapsed();
-                let (batches, truncated) = gathered(self.rows_of(plan, context, &question).map_err(Unanswered::of)?, rows).await.map_err(Unanswered::of)?;
-                Ok::<_, Unanswered>((columns, batches, truncated, framed, planned))
+                let gathered = gathered(self.rows_of(plan, context, &question).map_err(Unanswered::of)?, within, started).await?;
+                Ok::<_, Unanswered>((columns, gathered, framed, planned))
             }
             .await;
             // A table read for the first time may have been read a commit
@@ -2140,11 +2244,11 @@ impl Engine {
                 moved |= table.settle().await.map_err(Unanswered::failed)?;
             }
             if !moved {
-                let (columns, batches, truncated, framed, planned) = answer?;
+                let (columns, gathered, framed, planned) = answer?;
                 (begun.framed, begun.planned) = (framed, planned);
                 begun.to_read = scanned.iter().map(|(_, table)| share.planned(Some(table.planned_as()))).collect();
                 begun.scanned = scanned.into_iter().map(|(name, _)| name).collect();
-                break (columns, batches, truncated);
+                break (columns, gathered);
             }
             begun.again += 1;
             // Begun again with a count of its own, once what the reading
@@ -2161,7 +2265,7 @@ impl Engine {
             *mine = self.mine();
         };
         begun.question = Some(question);
-        Ok(Answer { batches, columns, truncated, stats: self.stats(&begun) })
+        Ok(Answer { written, rows, columns, truncated, stats: self.stats(&begun) })
     }
 
     /// The answer to `sql` a batch at a time, within what a question may
@@ -2384,5 +2488,65 @@ impl Engine {
             }
         }
         Value::Object(stats)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whatever holds a text, and however often: an answer is of no fewer
+    /// bytes than are counted before it is written, and of few more where
+    /// text is all there is.
+    #[tokio::test]
+    async fn what_is_counted_of_an_answer_is_in_it() {
+        let ctx = datafusion::prelude::SessionContext::new();
+        let text = "repeat('x', 1000 + value)";
+        let view = format!("arrow_cast({text}, 'Utf8View')");
+        let mut asked = Vec::new();
+        for (column, near) in [
+            (text.to_string(), true),
+            (view.clone(), true),
+            (format!("arrow_cast({text}, 'LargeUtf8')"), true),
+            (format!("arrow_cast({text}, 'Dictionary(Int32, Utf8)')"), true),
+            (format!("arrow_cast({text}, 'Binary')"), false),
+            (format!("case when value % 2 = 0 then {text} end"), true),
+            (format!("array_repeat({view}, 9)"), true),
+            (format!("array_repeat(array_repeat({view}, 3), 9)"), true),
+            (format!("arrow_cast(array_repeat({text}, 9), 'LargeList(Utf8)')"), true),
+            (format!("arrow_cast([{text}, 'a'], 'FixedSizeList(2, Utf8)')"), true),
+            (format!("arrow_cast([{text}, 'a'], 'ListView(Utf8)')"), true),
+            (format!("case when value % 2 = 0 then array_repeat({view}, value) end"), true),
+            (format!("[{text}, null, 'a']"), true),
+            (format!("named_struct('a', {text}, 'b', null, 'c', array_repeat({view}, 3))"), true),
+            (format!("case when value % 3 = 0 then named_struct('a', {text}) end"), true),
+            (format!("array_repeat(named_struct('{}', value), 5)", "n".repeat(1_000)), true),
+            (format!("map(['k', 'l'], [{text}, 'a'])"), true),
+            (format!("map([{text}], [array_repeat({view}, 3)])"), true),
+            ("array_repeat(null, 1000)".to_string(), false),
+            ("array_repeat(value, 1000)".to_string(), false),
+            ("value".to_string(), false),
+        ] {
+            let batches = ctx.sql(&format!("select {column} as c from range(0, 20)")).await.unwrap().collect().await.unwrap();
+            asked.push((column, near, arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()));
+        }
+        // What a null has under it is not written, and may be there.
+        let under = Arc::new(arrow::array::StringArray::from(vec!["x".repeat(1_000); 20]));
+        let nulls = || Some(arrow::buffer::NullBuffer::from_iter((0..20).map(|row| row % 4 == 0)));
+        let field = arrow::datatypes::Field::new("item", arrow::datatypes::DataType::Utf8, true);
+        let list = arrow::array::ListArray::new(Arc::new(field.clone()), arrow::buffer::OffsetBuffer::from_lengths([1; 20]), under.clone(), nulls());
+        let made = arrow::array::StructArray::new(vec![field].into(), vec![under], nulls());
+        for (what, column) in [("a null list", Arc::new(list) as arrow::array::ArrayRef), ("a null struct", Arc::new(made))] {
+            asked.push((what.into(), true, arrow::array::RecordBatch::try_from_iter([("c", column)]).unwrap()));
+        }
+        for (column, near, batch) in asked {
+            for batch in [batch.clone(), batch.slice(3, 11), batch.slice(4, 1), batch.slice(0, 0)] {
+                let mut writer = arrow::json::ArrayWriter::new(Vec::new());
+                writer.write(&batch).unwrap();
+                writer.finish().unwrap();
+                let (counted, written) = (texts(batch.column(0)), writer.into_inner().len());
+                assert!(counted <= written && (!near || counted * 10 >= written.saturating_sub(2 + 20 * batch.num_rows()) * 9), "{column}: {counted} of {written}");
+            }
+        }
     }
 }

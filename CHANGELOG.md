@@ -44,6 +44,11 @@
   host:4318/heap/collect`), where 1.0.1 took a GET. It is there, as
   before, only of a server started to be looked into
   (`SIGLAKE_HEAP_COUNT`, `SIGLAKE_HEAP_SITES`). Why is under Fixed.
+- **An answer sent whole of more than 512 MiB of rows is refused** (507,
+  kind `memory`), where 1.0.1 sent it if it had the memory: ask for fewer
+  rows or columns, or for a form sent as its rows are read (`Accept:
+  application/x-ndjson`), or start the reader with a higher
+  `--max-answer-bytes`. Why is under Fixed.
 - **A question that is very large once it is planned is refused** (400,
   kind `question`), where 1.0.1 planned it for a minute or for as long as
   the memory lasted: a column doubled in more than 20 `with`s one upon
@@ -2620,6 +2625,31 @@
   of them in a count than there are. Every word counts now, however many they
   are. A question of 64 words or fewer is answered as it was and costs what
   it did.
+- **An answer sent whole has a most in bytes.** Sent as one JSON object, it
+  was bounded in its rows (100,000) and not in its bytes. In 1.0.0 and 1.0.1
+  anyone who might ask could end a reader so, and every other asker's
+  question with it: `select repeat('x', 200000) as s from range(0, 100000)`
+  had it hold 62 GiB, the whole of its machine, and the kernel ended it. Such
+  an answer is now refused with 507 (kind `memory`) where its rows are more
+  than 512 MiB as they are sent (`--max-answer-bytes`): that one within a
+  tenth of a second, the reader at 1.7 GB, which is the first 8,192 of its
+  rows. The rows are written as they are read, where they were gathered first
+  and written after, so an answer is held once and not in two forms, and no
+  more of a longer one is held than the most. An answer within the most is
+  the same to the byte and as soon: 100,000 log records of an ordinary kind
+  with every column are 76 MB, a seventh of it. Text in lists, structs and
+  maps is counted as any is, before the row that holds it is written: a
+  million texts that `array_agg` put in one row are refused at what the list
+  itself takes. **One question can still take a reader's memory in two
+  ways.** Rows are counted once a batch of them is made, and nothing bounds
+  the first: ten such columns had a reader hold 15.8 GB before the question
+  was refused, and one list of a constant, which is worked out while the
+  question is planned, 12.6 GB. That is the next release's to mend. And a
+  form sent as its rows are read (lines of JSON, an Arrow stream, CSV, a
+  Parquet file) has no most: the reader holds about four batches of it for as
+  long as its asker takes them slowly, 8.7 GB of that one column. Of a
+  table's rows either is little. docs/sql-endpoint.md says what to give a
+  reader whose askers are not trusted.
 
 ### Not in it yet
 

@@ -19,7 +19,7 @@ if pgrep -x siglake-query > /dev/null; then echo "a reader runs here already"; e
 A=127.0.0.1:7293; B=127.0.0.1:7294; C=127.0.0.1:7295
 "$S" query --table "logs=$T" --listen "$A" > "$R/sqlc.$L.a.log" 2>&1 &
 PA=$!
-"$S" query --table "logs=$T" --listen "$B" --max-rows 0 --max-questions 2 --max-seconds 20 --questions-memory-mib 0 > "$R/sqlc.$L.b.log" 2>&1 &
+"$S" query --table "logs=$T" --listen "$B" --max-rows 0 --max-answer-bytes 0 --max-questions 2 --max-seconds 20 --questions-memory-mib 0 > "$R/sqlc.$L.b.log" 2>&1 &
 PB=$!
 "$S" query --table "logs=$T" --listen "$C" --questions-memory-mib 4096 > "$R/sqlc.$L.c.log" 2>&1 &
 PC=$!

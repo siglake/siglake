@@ -246,7 +246,7 @@ impl Served {
     fn count(&self, why: &Unanswered) {
         match why {
             Unanswered::Time(_) => self.out_of_time.fetch_add(1, Relaxed),
-            Unanswered::Memory(_) => self.out_of_memory.fetch_add(1, Relaxed),
+            Unanswered::Memory(_) | Unanswered::Size(_) => self.out_of_memory.fetch_add(1, Relaxed),
             Unanswered::Question(_) | Unanswered::Table(_) | Unanswered::Failed(_) | Unanswered::Store(_) | Unanswered::Away(_) | Unanswered::NotFor | Unanswered::Busy(_) => 0,
         };
     }
@@ -639,7 +639,8 @@ fn told(why: &Unanswered) -> (StatusCode, &'static str) {
         Unanswered::Question(_) => (StatusCode::BAD_REQUEST, "question"),
         Unanswered::Table(_) => (StatusCode::NOT_FOUND, "table"),
         Unanswered::Time(_) => (StatusCode::GATEWAY_TIMEOUT, "time"),
-        Unanswered::Memory(_) => (StatusCode::INSUFFICIENT_STORAGE, "memory"),
+        // Not the 413 of a question that is too long: what was sent is not.
+        Unanswered::Memory(_) | Unanswered::Size(_) => (StatusCode::INSUFFICIENT_STORAGE, "memory"),
         Unanswered::Failed(_) => (StatusCode::INTERNAL_SERVER_ERROR, "failed"),
         Unanswered::Store(_) => (StatusCode::SERVICE_UNAVAILABLE, "store"),
         Unanswered::Away(_) => (StatusCode::SERVICE_UNAVAILABLE, "catalog"),
@@ -750,6 +751,9 @@ pub struct Limits {
     /// before it sends it. A question may ask for fewer (`max_rows`). An
     /// answer sent a line at a time has no most but the question's own.
     pub rows: Option<usize>,
+    /// The most bytes of such an answer's rows, as they are written: a
+    /// longer one is refused ([`Unanswered::Size`]).
+    pub answer_bytes: Option<usize>,
     /// The most questions answered at once: one more is told to come back.
     pub at_once: Option<u64>,
     /// How long after a question's time is over its asker has to take what
@@ -757,9 +761,18 @@ pub struct Limits {
     pub taken: Duration,
 }
 
+/// The most bytes of an answer's rows where it is sent whole and no other
+/// most is told: 5 KiB for each of the 100,000 rows it may have, several
+/// times what a row of logs or a span with all of its attributes is. Past
+/// it an asker does better with a form sent as its rows are read: Chrome
+/// and Node hold no longer a text than this. The reader holds an answer
+/// twice while it makes the reply of it, so this is a gigabyte of its
+/// memory.
+pub const ANSWER_BYTES: usize = 512 << 20;
+
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { question_bytes: 1 << 20, time: Some(Duration::from_secs(300)), rows: Some(100_000), at_once: None, taken: TAKEN }
+        Limits { question_bytes: 1 << 20, time: Some(Duration::from_secs(300)), rows: Some(100_000), answer_bytes: Some(ANSWER_BYTES), at_once: None, taken: TAKEN }
     }
 }
 
@@ -795,7 +808,8 @@ fn asked(body: &[u8], limits: &Limits, streamed: bool) -> Result<Asked, String> 
         (Some(ours), Some(theirs)) => Some(ours.min(theirs)),
         (one, other) => one.or(other),
     };
-    Ok(Asked { query, within: Within { time, rows: least(if streamed { None } else { limits.rows }, rows), workspaces: None } })
+    let (most_rows, bytes) = if streamed { (None, None) } else { (limits.rows, limits.answer_bytes) };
+    Ok(Asked { query, within: Within { time, rows: least(most_rows, rows), bytes, workspaces: None } })
 }
 
 /// The most that is taken of a refused body to throw it away, and how long
@@ -1856,8 +1870,8 @@ where
                 let answer = crate::lanes::ASIDE.scope(question.stands_aside(), engine.run_known(&asked.query, asked.within, &|why| knowing.tell(&counted, why))).await;
                 #[cfg(test)]
                 std::thread::sleep(writing_takes.0);
-                let answer = answer.and_then(|answer| match answer.to_json_while(|| in_time(&question)) {
-                    Ok(Some(written)) if in_time(&question) => Ok(written),
+                let answer = answer.and_then(|answer| match answer.to_json() {
+                    Ok(written) if in_time(&question) => Ok(written),
                     Ok(_) => Err(Unanswered::Time(limit.unwrap_or_default())),
                     Err(err) => Err(Unanswered::Failed(err)),
                 });
@@ -2169,6 +2183,52 @@ mod tests {
         let endpoint = super::tests::endpoint(Limits { rows: None, ..Limits::default() });
         let (status, reply) = whole(&endpoint, &numbers(120_000, "")).await;
         assert_eq!(asked(status, &reply), (StatusCode::OK, 120_000, 120_000, false));
+    }
+
+    /// An answer sent whole is counted as it is sent, to the byte, and one
+    /// of more is refused: whether its rows are long, or are short and say
+    /// long names. Sent as its rows are read it has no most.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_sent_whole_of_more_bytes_than_it_may_be_is_refused() {
+        // A hundred rows of 1,008 bytes, what stands between them, and the list's own two.
+        const MOST: usize = 100 * 1_008 + 99 + 2;
+        let endpoint = endpoint(Limits { rows: None, answer_bytes: Some(MOST), ..Limits::default() });
+        let texts = |rows: usize| format!(r#"{{"query": "select repeat('x', 1000) as s from generate_series(1, {rows})"}}"#);
+        let names = |rows: usize| format!(r#"{{"query": "select 1 as {} from generate_series(1, {rows})"}}"#, "n".repeat(1_002));
+        for asks in [&texts as &dyn Fn(usize) -> String, &names] {
+            let (status, reply) = whole(&endpoint, &asks(100)).await;
+            assert_eq!((status, reply["row_count"].as_u64(), serde_json::to_string(&reply["rows"]).unwrap().len()), (StatusCode::OK, Some(100), MOST));
+            for more in [101, 20_000] {
+                let (status, reply) = whole(&endpoint, &asks(more)).await;
+                assert_eq!((status, reply["kind"].as_str()), (StatusCode::INSUFFICIENT_STORAGE, Some("memory")), "{more} rows");
+                let said = reply["error"].as_str().unwrap();
+                assert!(said.contains(&format!("{MOST} bytes")) && said.contains("application/x-ndjson"), "{said}");
+            }
+            // The rows it may have are counted first: one cut at them is within its bytes.
+            let (status, reply) = whole(&endpoint, &asks(20_000).replace("\"}", "\", \"max_rows\": 100}")).await;
+            assert_eq!((status, reply["row_count"].as_u64(), reply["truncated"].as_bool()), (StatusCode::OK, Some(100), Some(true)));
+            let (status, said) = lines(&endpoint, &asks(20_000)).await;
+            assert_eq!((status, said.last().unwrap()["row_count"].as_u64()), (StatusCode::OK, Some(20_000)));
+        }
+        settled(&endpoint).await;
+        assert_eq!((metric(&endpoint, "siglake_query_questions"), metric(&endpoint, "siglake_query_questions_failed"), metric(&endpoint, "siglake_query_questions_out_of_memory")), (10, 4, 4));
+        // The reading for a refused one has ended.
+        given_back(&endpoint).await;
+        // What is counted is all of an answer, which is read in batches of
+        // 8,192 rows: three that are each less than it may be, and just as
+        // much together, and with one row more.
+        const THREE: usize = 20_000 * 1_008 + 19_999 + 2;
+        let endpoint = super::tests::endpoint(Limits { rows: None, answer_bytes: Some(THREE), ..Limits::default() });
+        for asks in [&texts as &dyn Fn(usize) -> String, &names] {
+            let (status, reply) = whole(&endpoint, &asks(20_000)).await;
+            assert_eq!((status, reply["row_count"].as_u64(), serde_json::to_string(&reply["rows"]).unwrap().len()), (StatusCode::OK, Some(20_000), THREE));
+            let (status, reply) = whole(&endpoint, &asks(20_001)).await;
+            assert_eq!((status, reply["kind"].as_str()), (StatusCode::INSUFFICIENT_STORAGE, Some("memory")), "{reply}");
+        }
+        // With no most of the server's there is none.
+        let endpoint = super::tests::endpoint(Limits { answer_bytes: None, ..Limits::default() });
+        let (status, reply) = whole(&endpoint, &texts(20_000)).await;
+        assert_eq!((status, reply["row_count"].as_u64()), (StatusCode::OK, Some(20_000)));
     }
 
     #[tokio::test(flavor = "multi_thread")]

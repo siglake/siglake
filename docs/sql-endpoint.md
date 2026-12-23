@@ -119,9 +119,10 @@ questions and is never one itself.
   up, before it reads or lets go of anything for it. What comes before
   that is not in it (the taking of the request, and the wait for a
   thread to answer it on), nor is the reckoning of these `stats` at the
-  end, nor, of an answer sent whole, the writing of it out after that,
+  end, nor, of an answer sent whole, the making of the reply after that,
   which [what a question may take](#what-a-question-may-take) does
-  hold. `begin_ms` is the part of it that
+  hold. (Before 1.0.2 the writing of such an answer's rows was not in it
+  either; they are written as they are read.) `begin_ms` is the part of it that
   passed before the question's own work began (what a reader told to
   keep nothing between questions lets go of there), `load_ms` the
   reading of the tables' versions after that, which the first question
@@ -313,6 +314,7 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 | levels of a type that is given as text (`arrow_cast`) | nothing | 1,000 | 400, kind `question` |
 | time, to the last row | `--max-seconds`, `timeout_ms` | 300 s | 504, kind `time`; the reading for it ends, the making of its plan does not |
 | rows of an answer sent whole | `--max-rows`, `max_rows` | 100,000 | the answer is cut and says `truncated` |
+| bytes of the rows of an answer sent whole | `--max-answer-bytes` | 512 MiB | 507, kind `memory` |
 | questions answered at once | `--max-questions` | four for each thread the reader answers with | 503, kind `busy`, `Retry-After: 1` |
 | questions of one workspace answered at once | `questions_at_once` in the file of limits (`--limits`) | no most | 429, kind `busy`, `Retry-After: 1` |
 | long questions answered at once | `--long-questions`, where `--long-mib` or `--long-rows` says what a long question is | no most, and no question is long | 503, kind `long`, `Retry-After` of 3 to 8 seconds, after waiting `--long-wait-ms` for a place |
@@ -379,6 +381,34 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   join the one before with itself, and that nothing names, in 3.4 s and 5 GB.
   A list of very many values has no bound but the question's length: 50,000
   took 12 s, and the time grows with the square of them.
+- **An answer sent whole** is held whole, twice over while the reply is made
+  of it, so it has a most in bytes as in rows. What is counted is the text of
+  `rows` as it is sent, what lists, structs and maps hold among it. The text
+  is written as the rows are read, and at the first piece past the most the
+  reading ends, what was written is let go of and the asker is told (507, as
+  of the reader's other limits on memory; 413 is said of a question that is
+  too long). It is refused and not cut: an asker who keeps to the rows there
+  may be does not look for a cut. The default is 5 KiB for each of 100,000
+  rows, and is as long a text as JavaScript holds in Chrome or in Node. Three
+  things it does not bound:
+  - *The rows on their way.* They are made a batch at a time, of up to 8,192
+    rows, and counted after. That is little of a table's rows. Of a function
+    that makes each of megabytes it is not: ten columns of `repeat('x',
+    200000)` had a reader hold 15.8 GB before the first batch was counted and
+    the question refused. Nor of what a question makes of its own constants,
+    which is worked out while it is planned: a list of 3,000 times one text
+    of a million letters took 12.6 GB.
+  - *An answer sent as its rows are read* (`application/x-ndjson`, an Arrow
+    stream, CSV, a Parquet file). It may be of any length, and the reader
+    holds about four batches of it for as long as its asker is slow to take
+    them, up to the question's time. Of a table's rows that is some tens of
+    megabytes; one column of `repeat('x', 200000)` was 8.7 GB.
+  - *Many at once.* So many answers asked for whole are so many times that
+    memory, and are not in what `--questions-memory-mib` counts.
+
+  A reader with less to spare, or whose askers are not all trusted, is given
+  a lower `--max-answer-bytes` and fewer questions at once
+  (`--max-questions`).
 - **Time** is counted from when the reader begins on the question to its
   last row. An answer sent whole is written out within it. An answer sent
   as its rows are read waits for its asker, two parts of it ahead and no
@@ -733,7 +763,7 @@ change.
 | 503 | `catalog` | the catalog could not be reached to find or read a table the question names; ask again (`Retry-After: 1`). Tables the reader has read are answered for meanwhile, from the last version it saw |
 | 503 | `store` | a read from the store failed, after as many tries as the store's client makes; nothing is wrong with the question: ask again (`Retry-After: 1`) |
 | 504 | `time` | the question ran as long as it may |
-| 507 | `memory` | the question needs more than questions may hold |
+| 507 | `memory` | the question needs more than questions may hold; or its answer, asked for whole, is of more bytes than the reader holds of one (`--max-answer-bytes`): ask for fewer rows or columns. The words say which |
 | 500 | `failed` | the reader itself failed |
 
 A body that says it is too long (`Content-Length`) is refused before it is

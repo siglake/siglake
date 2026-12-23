@@ -447,6 +447,30 @@ fn every_thread_that_reads_a_question_has_the_stack_for_it() {
     assert_eq!(seen.iter().map(String::as_str).collect::<Vec<_>>(), ["siglake-http", "siglake-long", "tokio-rt-worker"]);
 }
 
+/// An answer sent whole is held whole, so one that is too long is refused
+/// before the memory for it is taken: 1.0.1 took what there was, and the
+/// system ended it. The first here would be 2 GB, twice over while the reply
+/// is made of it; the others are one row, which is written whole or not, and
+/// the last two hold one text in many places.
+#[test]
+fn an_answer_too_long_to_be_sent_whole_is_refused_before_its_memory_is_taken() {
+    // One thread: each makes a batch of the rows, whatever becomes of them.
+    let reader = started("long", &["--listen", "127.0.0.1:0", "--threads", "1", "--max-answer-bytes", "50000000"], &[]);
+    let of = |sql: &str| asked(reader.at, "POST /api/v1/sql HTTP/1.1", &["host: localhost", "content-type: application/json"], &format!("{{\"query\": \"{sql}\"}}"));
+    let ask = |letters: u64, rows: u64| of(&format!("select repeat('x', {letters} + value % 2) as s from range(0, {rows})"));
+    let one = "arrow_cast(repeat('x', 1000000 + value), 'Utf8View')";
+    for reply in [ask(20_000, 100_000), ask(300_000_000, 1), of(&format!("select array_repeat({one}, 3000) as s from range(0, 1)")), of(&format!("select map(['k'], [array_repeat(named_struct('a', {one}), 3000)]) as s from range(0, 1)"))] {
+        assert!(status(&reply) == "507" && reply.contains("50000000 bytes"), "{} bytes: {}", reply.len(), &reply[..reply.len().min(1000)]);
+    }
+    // The most the process has held, as Linux says it.
+    if let Ok(said) = std::fs::read_to_string(format!("/proc/{}/status", reader.child.as_ref().unwrap().id())) {
+        let most: u64 = said.lines().find_map(|line| line.strip_prefix("VmHWM:")?.split_whitespace().next()?.parse().ok()).unwrap();
+        assert!(most < 900 << 10, "the reader has held {most} KiB");
+    }
+    let reply = ask(20_000, 1_000);
+    assert!(status(&reply) == "200" && reply.len() > 20_000_000, "{} bytes: {}", reply.len(), &reply[..reply.len().min(1000)]);
+}
+
 /// The seconds of a processor that the process `pid` has had since it
 /// began, for itself and the system for it, every thread of it: Linux
 /// says them in `/proc/<pid>/stat`, in hundredths of a second. `None`

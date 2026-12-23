@@ -460,6 +460,13 @@ enum Command {
         /// but the question's own. 0: no most.
         #[arg(long, default_value_t = 100_000)]
         max_rows: usize,
+        /// The most bytes of an answer's rows where it is sent whole, as
+        /// they are sent: an answer of more is refused (507) once that many
+        /// were made. The reader holds such an answer twice over while it
+        /// makes the reply, and as many of them as are asked for at once.
+        /// An answer sent as its rows are read has no most. 0: no most.
+        #[arg(long, default_value_t = siglake_query::server::ANSWER_BYTES)]
+        max_answer_bytes: usize,
         /// The most questions answered at once: one more is told to come
         /// back in a second (503). Told nothing: four for each thread the
         /// reader answers with, past which the answers a second fall and
@@ -638,11 +645,12 @@ fn main() -> Result<()> {
         }
     }
     match cli.command {
-        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow } => {
+        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow } => {
             let mut limits = siglake_query::server::Limits {
                 question_bytes: max_question_bytes,
                 time: (max_seconds > 0.0).then(|| std::time::Duration::from_secs_f64(max_seconds)),
                 rows: (max_rows > 0).then_some(max_rows),
+                answer_bytes: (max_answer_bytes > 0).then_some(max_answer_bytes),
                 at_once: None,
                 taken: siglake_query::server::TAKEN,
             };

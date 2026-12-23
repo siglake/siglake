@@ -1274,6 +1274,7 @@ For `siglake query`:
 | `--follow-ms` | 1000 | How often a newer version of each table is looked for. |
 | `--max-seconds` | 300 | The longest a question may run (504). Its asker is told within a tenth of a second of its being over, whatever the question is doing, and the reading of rows for it ends. It does not end the making of a plan, which goes on to its end on one processor, about half a minute at the most of what the reader takes; how soon processors are given back is under "What a question may take" in [sql-endpoint.md](sql-endpoint.md). |
 | `--max-rows` | 100,000 | The most rows of an answer sent whole; a longer one is cut and says so. An answer sent as its rows are read (lines of JSON, an Arrow stream, CSV, a Parquet file) is not cut. |
+| `--max-answer-bytes` | 512 MiB | The most bytes of the rows of an answer sent whole, as they are sent; a longer one is refused (507), and the reader holds no more of its text than this. It holds an answer twice over while it makes the reply: lower it for a reader of little memory. The rows on their way, up to 8,192 at a time, are not in it, and an answer sent as its rows are read has no most ([what a question may take](sql-endpoint.md#what-a-question-may-take)). 0: no most, and one question's answer can take all the memory there is. |
 | `--max-question-bytes` | 1 MiB | The longest question (413). |
 | `--no-mcp` | off | Do not answer the Model Context Protocol at `/mcp`: the address is then none of the reader's (404). Unasked, answering it costs its code in the program, ten lines in a scrape and a line at the start; asked, a call that reads rows is a question, and its answer is held whole until it is sent. |
 | `--allow` | `SIGLAKE_ALLOW`, or none | An origin whose pages may ask the reader and read what they are answered (`https://app.example.com`, with its scheme), or a name the reader may be asked under (`reader.internal`, or `.internal` for every name under it); may be given more than once, and where it is given the environment's list is left out whole. What has no scheme is a name, whatever was meant. A reader without tokens refuses (403) a request that bears an `Origin` not listed, and, where it listens on loopback only or once any name is listed, one under a name that is neither `localhost`, an address in figures nor listed. A reader with tokens refuses no origin but at `/mcp`, and holds a request to its name once a name is listed ([what a web page is refused](#what-a-web-page-is-refused)). |
@@ -2824,6 +2825,17 @@ To see what holds a server's or a reader's memory:
   asked for and each step of putting them together, and the set chosen
   for as long as the file is read by it. A question for which there is no
   room is given up (507) and the others go on.
+- **The first rows of what a question makes**, which has no most in this
+  release. Rows are made up to 8,192 at a time and counted after, by
+  `--questions-memory-mib` where they are sorted or grouped and by
+  `--max-answer-bytes` where they are the answer. Of a table's rows that is
+  little. Of a function that makes much of little it is not: ten columns of
+  `repeat('x', 200000)` held some 15 GB before the question was refused, one
+  row of `array_repeat` 5.5 GB, and a list of a constant worked out while
+  its question was planned 12.6 GB; four of the first at once are more than
+  a machine of 64 GiB has, and end the reader. One whose askers are not all
+  trusted is given fewer questions at once (`--max-questions`) and a limit
+  on memory of its own, so that it ends alone and is started again.
 - **What its scans are reading**, which has a room for all of them together
   (`--scans-memory-mib`: a quarter of what the reader's memory leaves
   beside what it keeps, 1,484 MiB of 8 GiB). A row group is read when there

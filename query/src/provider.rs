@@ -5261,7 +5261,7 @@ mod tests {
         async fn rows_of(engine: &Engine, sql: &str, as_they_come: bool) -> usize {
             if !as_they_come {
                 let answer = engine.run_within(sql, Within::default()).await.unwrap_or_else(|why| panic!("{sql}: {why}"));
-                return answer.batches.iter().map(|batch| batch.num_rows()).sum();
+                return answer.rows();
             }
             let mut rows = engine.rows_within(sql, Within::default()).await.unwrap_or_else(|why| panic!("{sql}: {why}"));
             let mut came = 0;

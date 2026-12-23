@@ -235,7 +235,8 @@ failure has been written.
 sent to the reader as the question's `max_rows`, so the reader stops reading
 there. `--max-rows all` sends none. An answer as one JSON object (`--format
 json`) is held whole by the reader and cut at the reader's own `--max-rows`
-whatever is asked; the other forms have no such most.
+whatever is asked, and one of more bytes than its `--max-answer-bytes` is
+refused; the other forms have no such most.
 
 **An answer that was cut says so** on standard error, and the exit code is
 still 0: the rows are the answer's first.
@@ -338,7 +339,7 @@ each wherever they go.
 | 6 | `size` | the question is longer than the reader takes |
 | 7 | `time` | the question ran as long as it may, or no reply came within the time the client waits |
 | 8 | `busy` | as many questions are under way as may be: ask again |
-| 9 | `memory` | the question needs more memory than questions may hold |
+| 9 | `memory` | the question needs more memory than questions may hold, or its answer as one JSON object (`--format json`) is longer than the reader holds of one |
 | 10 | `catalog` | the reader could not reach its catalog: ask again |
 | 11 | `store` | a read from the reader's store failed: ask again |
 | 12 | `connect` | the reader could not be reached, or its certificate is not trusted |
