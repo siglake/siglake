@@ -170,6 +170,11 @@ const COMPARED: f64 = 1_000.0;
 /// and again, and is told by the names of all that is in it.
 pub(crate) const RECALLED: f64 = 0.4;
 
+/// What `map([k], [v])` counts for, and twice as much for each that it stands
+/// in: the planner asks what it is of twice, each time through all that is in
+/// it, and 21 in one another took it 24 s.
+const MAP: f64 = 9.0;
+
 /// The most values that one of a type may have where the type says how many
 /// there are: a null of `FixedSizeList(2, FixedSizeList(2, Int64))` is four,
 /// and room is taken for them while the question is planned.
@@ -801,6 +806,8 @@ struct Put {
     parts: f64,
     called: f64,
     recalled: f64,
+    /// What its `map`s count for ([`MAP`]).
+    mapped: f64,
     /// Its `||`s.
     joined: usize,
 }
@@ -1194,6 +1201,9 @@ impl Visitor for Asked<'_> {
                 let name = function.name.0.last().and_then(|name| name.as_ident()).map(|name| name.value.as_str()).unwrap_or_default();
                 put.long = 10.0 + put.long * if (self.another)(name) { 2.0 } else { 1.0 };
                 put.called(put.parts);
+                if name.eq_ignore_ascii_case("map") {
+                    put.mapped = 2.0 * put.mapped + MAP;
+                }
             }
             Expr::AtTimeZone { .. } | Expr::Extract { .. } | Expr::Ceil { .. } | Expr::Floor { .. } | Expr::Position { .. } | Expr::Substring { .. } | Expr::Trim { .. } | Expr::Overlay { .. } => put.called(put.parts),
             // Each of `a[1][2]` is one of what is before it.
@@ -1214,12 +1224,13 @@ impl Visitor for Asked<'_> {
                 over.parts += times * put.parts;
                 over.called += times * put.called;
                 over.recalled += times * put.recalled;
+                over.mapped += times * put.mapped;
                 over.joined += put.joined;
             }
             None => {
                 self.longest += put.long;
                 self.joined = self.joined.max(put.joined);
-                self.part().made.size += put.recalled * RECALLED;
+                self.part().made.size += put.recalled * RECALLED + put.mapped;
             }
         }
         ControlFlow::Continue(())
@@ -2043,6 +2054,15 @@ mod tests {
             measured(&statement, Room::default(), true, &HashMap::from([("wide".to_string(), 3_000)]), &|name| name == "length").map_err(|err| err.to_string())
         });
         asked.unwrap().join().unwrap()
+    }
+
+    #[test]
+    fn a_map_in_a_map_is_counted_twice_for_each_that_it_stands_in() {
+        let nested = |n: usize| comes_to(&format!("select {}severity_number{} as n from logs", "map(['a'], [".repeat(n), "])['a']".repeat(n)));
+        assert!(nested(19).is_ok());
+        assert!(nested(21).unwrap_err().contains("too large to be planned"));
+        // Beside one another they are as many as they are.
+        assert!(comes_to(&format!("select {} from logs", (0..500).map(|i| format!("map(['a'], [{i}])['a'] as m{i}")).collect::<Vec<_>>().join(", "))).is_ok());
     }
 
     /// `n` of `one` with `between` them, and `around` where `{}` stands.

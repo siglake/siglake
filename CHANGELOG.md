@@ -51,13 +51,24 @@
   `--max-answer-bytes`. Why is under Fixed.
 - **A question that would take long to plan is refused** (400, kind
   `question`), where 1.0.1 planned it for a minute or for as long as the
-  memory lasted: a column cleaned by a `case` in more than 15 `with`s one
-  upon another and then filtered by is one, and it is refused at 16, which
-  1.0.1 answered in 14 s with 1.7 GiB. How much is planned for one question
-  is `--max-planning-seconds`, 10 unless told: a reader started with more
-  answers more of them, and with 0 all that 1.0.1 did but what is too deep.
-  The bounds are in "What a question may take" in docs/sql-endpoint.md, and
-  why is under Fixed.
+  memory lasted. The one an ordinary asker may meet is a column cleaned by a
+  `case` in each of several `with`s one upon another and then filtered by. Six
+  such steps pass, whatever the `case` says, and it is refused at 8 or 9, or at
+  7 where the `case` names the column in two branches or has two `when`s. 1.0.1
+  answered those in under a second over a small table of 44 files, with 0.5 to
+  1.6 GiB; one step more of the second kind ended it, at 8 GiB, and two or
+  three more of the first. Write the rules as one `case` of more `when`s. So it
+  is whatever the filter asks of the column: a comparison, a list, `like`, a
+  join, and what is made one of these, as `starts_with(a, 'x')`, `regexp_like`,
+  `array_has`, `a = any([...])`, `coalesce(a = 'x', false)` and `(a = 'x') is
+  true` are. Another is a funnel each of whose steps asks the one before for
+  its count in a `select` of its own, at 22 steps: join the step before (`cross
+  join step1`), or put the steps under one another and take the one before with
+  `lag(a) over (order by step)`. How much is planned for one question is
+  `--max-planning-seconds`, 10 unless told: a reader started with more answers
+  more of them, and with 0 all that 1.0.1 did but what is too deep. The bounds
+  are in "What a question may take" in docs/sql-endpoint.md, and why is under
+  Fixed.
 - **A gzip body with bytes after its end is refused** (400, or 413 where
   the last four of them say a size that is too large), where 1.0.1 passed
   over them: a new line that a script put after the compressed bytes, for
@@ -2577,8 +2588,9 @@
   column does more than 4,000 times. Those five are moved together by
   `--max-planning-seconds`, and lifted by 0. A refusal says what was too much,
   what to ask instead and which setting it is. What they let through was
-  planned in twelve seconds at the most on an AWS m9gd.4xlarge and held no
-  more than some 1.4 GiB over a table of few files. A plan holds some 2 kB
+  planned in twelve seconds at the most on an AWS m9gd.4xlarge, or some
+  fourteen over a table of more files than it has threads, and held no more
+  than some 1.4 GiB over one of few files. A plan holds some 2 kB
   beside that for each row group of each scan in it, as in 1.0.1, and no bound
   here counts them: 500 `select`s over a table of 5,000 row groups hold 5 GiB,
   and the mark of the reader's memory is what refuses them (507).
@@ -2591,9 +2603,17 @@
   of 2,100 `when`s, 1,990 `not like`s and 1,500 pairs (`(a = 'x' and b = 'y')
   or ...`). What 1.0.1 answered and this refuses unless it is told to plan
   longer, each at the first size refused, and what 1.0.1 took for it:
-  - asked for by a filter, with a `with` for each step: 20 that double a
-    number (13.7 s), 16 that clean a column by a `case` (13.5 s and 1.7 GiB),
-    15 by `coalesce(a, b)` (7.7 s and 1.3 GiB), 10 by
+  - asked for by a filter on one column of the table, with a `with` for each
+    step, over 44 files: 8 that each clean it by a `case` (0.1 s and 0.5 GiB;
+    ten, 1.8 s and 4.4 GiB), 7 by a `case` that names it in two branches or has
+    two `when`s (0.8 s and 1.1 to 1.6 GiB; eight ended a reader of 8 GiB), 8 by
+    `coalesce(nullif(a, 'x'), 'none')` (0.6 s) and 17 that double a number (3.4
+    s). For each file, and each group of rows in one, the filter is written out
+    in full to say that nothing known of the file answers it, on every thread
+    at once, and what is in a `case` twice;
+  - asked for by a filter on attributes or on two columns, with a `with` for
+    each step: 16 that clean an attribute by a `case` (13.5 s and 1.7 GiB), 15
+    by `coalesce(a, b)` (7.7 s and 1.3 GiB), 10 by
     `coalesce(nullif(trim(a), ''), b)` (9.7 s), 14 by a `case` of `trim` (26
     s); a `max`, or an `order by` with a `limit`, of 22 that double (4.8 s and
     13 s, 1.6 and 2.1 GiB) or of 16 that clean by a `case` (9.7 s and 1.5
@@ -2614,13 +2634,14 @@
     `order by` (7.8 s), 236 with a key after them (7.3 s), 324 in a window's
     (6.9 s) and 217 in a `partition by` (6.5 s); where two columns beside it
     are known to be equal, or one is another and one more (`select a, a + 1 as
-    b from t order by a + a + ...`), 144 in an `order by` (11.4 s, and 26 s
+    b from t order by a + a + ...`), 145 in an `order by` (some 11 s, and 26 s
     for 192), 121 that are each multiplied (11 s), 161 in a window's (7.0 s),
     140 in a `partition by` (6.7 s) and 270 in a `group by` (7.5 s); and where
     a window numbers rows by such a sum, 386 with `where n = 1` over it (9.3
     s), 374 with a join (6.3 s) and 542 with a `select` that makes a column of
     another (7.3 s);
-  - a list that rows are filtered by, `a in (1, 2, ...)`, of 35,400 numbers (6
+  - rows in the order of 8,300 attributes, one after another (10 s);
+  - a list that rows are filtered by, `a in (1, 2, ...)`, of 35,300 numbers (6
     s) or texts (7.6 s), or of 25,000 asked of an attribute (11 s), which
     grows with the square of them: `a in (select * from (values (1), (2),
     ...))` has no such bound;
@@ -2628,16 +2649,22 @@
     (0.1 s) and 15 that are selected (5.1 s), or 14 that are grouped by (22
     s); a text put to itself 12 times (9 ms of one letter, and 4,096 times the
     text there is of any);
-  - in one expression: `coalesce`s in one another, 10 where each holds a
+  - a step that asks the one before it for a value, `100.0 * count(*) / (select
+    a from step1)`, 22 or 23 one upon another (15.8 and 15.4 s), which is
+    planned twice for each: join the step before, or take it with `lag(a) over
+    (order by step)`;
+  - in one expression: 15 `case`s in one another under a filter on one column
+    (0.2 s and 0.8 GiB; 18, 1.2 s and 3.9 GiB), 11 of `x = any (select ...)` or
+    `x >= all (select ...)` (2.2 GiB, and no answer in 25 s), 21 of `map(['a'],
+    [...])['a']` (18 s); `coalesce`s in one another, 10 where each holds a
     `nullif` (16 s), 14 that are each the first argument of the next (19 s of
     attributes that are selected; 13 under a `where`, 4.8 s), and 20 that are
     each the last argument of the one before, or as many `case`s each in the
     `else` of another (7.6 s and 1.2 GiB; 45 ended it), while one `coalesce(a,
-    b, c, ...)` or one `case` may be as long as a question is; 18 `between`s
-    (5 s), 19 casts to a text whose `length` is taken (0.1 s, and 2.2 s and
-    3.8 GiB for 23), 21 comparisons each cast to a number (2.6 s, and 10.6 s
-    for 23), 410 lists joined by `||` (9.8 s) and 353 slices of slices (5.2
-    s).
+    b, c, ...)` or one `case` may be as long as a question is; 18 `between`s (5
+    s), 19 casts to a text whose `length` is taken (0.1 s, and 2.2 s and 3.8
+    GiB for 23), 21 comparisons each cast to a number (2.6 s, and 10.6 s for
+    23), 410 lists joined by `||` (9.8 s) and 353 slices of slices (5.2 s).
 
   The columns of a `select` are no chain and have no such bound, nor have
   the `when`s of a `case` that says anything but true or false, or whose
@@ -2752,8 +2779,20 @@
   again from the first: 128 aggregates or windows over all rows over one
   another, which are refused above 120 now, but also as many `group by`s over
   one row or a few, or as many `with`s each cross joined with one row, which
-  are not. In 1.0.1 too such a question holds a thread until `--max-seconds`
-  or its `timeout_ms` ends it (504).
+  are not. `--max-seconds` or its `timeout_ms` ends such a question (504), and
+  until then it holds processors: of the `group by`s over 1,000 rows, every
+  one there is. In 1.0.1 the `group by`s did the same, and 120 such joins
+  ended the reader.
+- **A filter on a column that is cleaned many times over takes long on a file
+  of thousands of groups of rows.** The bound on such a question (above, under
+  Fixed) keeps what it holds to about a GiB and is a floor over the cause,
+  which is there still: for each group of rows a filter is asked of what is
+  known of it, and where that cannot answer, the whole of the filter is written
+  out to say so, which nobody reads. Over one file of 200,000 rows in 4,000
+  groups six steps, each a `case` of two `when`s, take 14 s, and 50 s where the
+  filter is a list of three values, at 0.8 GiB. A file is one group of rows
+  unless `--row-group-rows` says less, and merges put small ones together. It
+  ends when its time is over.
 - **What a log has committed, once it made no commit for more than
   thirty days.** A table keeps a log's entry for thirty days after the
   log's last commit, and the next commit of another log takes it out

@@ -339,7 +339,7 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   which is flat, and for pairs of them with a list of pairs, `(a, b) in ((1,
   2), (3, 4))`: of `(a = 1 and b = 2) or (a = 3 and b = 4) or ...` some 1,790
   are the most, and 1,460 where both are asked of attributes. A list that rows
-  are filtered by may have some 35,000 values, or 25,000 where it is asked of
+  are filtered by may have some 35,200 values, or 24,900 where it is asked of
   an attribute (`log_attributes['k']`) or of what a `select` under it made:
   each is looked for among those before it. `a in (select * from (values (1),
   (2), ...))` looks for none and has no such bound, nor has `not in`, or a
@@ -377,21 +377,49 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 
   | each `with` | asked of the last | passes |
   |---|---|---|
-  | `a + a as a` | under a `where`; in a `max`, or an `order by` with a `limit` | 19; 21 |
-  | `case when a = '' then null else a end as a` | under a `where` or a `max` | 15 |
-  | `coalesce(a, b) as a` | under a `where` | 14 |
-  | `coalesce(nullif(trim(a), ''), b) as a` | under a `where` | 9 |
+  | `a + a as a` | under a `where`; in a `max`, or an `order by` with a `limit` | 16; 21 |
+  | `case when a = '' then null else a end as a`, of a table's column | under a `where`; in a `max` | 7; 15 |
+  | the same, with `a` in two branches or in two `when`s | under a `where` | 6 |
+  | `coalesce(nullif(a, 'x'), 'none') as a`, of a table's column | under a `where` | 7 |
+  | either, of an attribute (`log_attributes['k']`) | under a `where` | 15; 9 |
+  | `coalesce(a, b) as a`, of two columns | under a `where` | 14 |
+  | `coalesce(nullif(trim(a), ''), b) as a`, of two columns | under a `where` | 9 |
   | the one before united with itself | `count(*)` | 15 |
   | the one before joined with itself (1,023 joins) | anything | 10 |
   | a share of a total, `a / (select sum(a) from ...)` | anything | 13 |
   | a struct of one column twice | `count(*)`; the struct | 16; 14 |
   | a `with` that stands in the one before | anything | 16 |
+  | a value of the one before, `(select a from ...)`, in its list or its filter | anything | 21 or 22 |
 
   And in one expression: of `coalesce(a, coalesce(b, ...))` and `case when ...
   else case when ... end end`, of different columns, 19 in one another pass;
   of `coalesce(coalesce(a, b), c)`, each the first argument of the next, 13
-  that are selected and 12 under a `where`; and of `coalesce(nullif(..., ''),
-  'x')` 9.
+  that are selected and 12 under a `where`; of `coalesce(nullif(..., ''),
+  'x')` 9; of `x = any (select ...)` and `x >= all (select ...)`, each of
+  which is planned as two selects with all of `x` in both, 10; and of
+  `map(['a'], [...])['a']` 20.
+
+  **A column that is cleaned and then filtered by** is what an ordinary
+  question meets first. Where a filter compares what is made of one column of
+  the table with a value (`where a = 'x'`, `a in (...)`, `a like ...`,
+  `starts_with(a, 'x')`), or rows are joined by it, the reader asks of each
+  file, and of each group of rows in it, whether what is known of it answers
+  the filter, and writes the whole of the filter out to say that it does not,
+  on every thread at once. What is in a `case` is written so twice. Six steps
+  that each clean the column of the one before with a `case` or a `coalesce`
+  pass whatever they say, and four where the filter is a list of 20 values; of
+  `case`s in one another with no `with` between them some 13 do. Write the
+  rules as one `case` of more `when`s, which may be thousands, or filter by the
+  column as the table has it. What is only selected, summed, grouped or put in
+  order is not written out so, nor is what is made of an attribute or of two
+  columns.
+
+  **A step that asks the one before it for a value**, `100.0 * count(*) /
+  (select a from step1)`, is planned twice as often for each such step: a
+  funnel of 21 takes 8 s. Join the step before instead (`cross join step1`),
+  which takes 0.2 s for 50 steps, or put the steps under one another with
+  `union all` and take the one before with `lag(a) over (order by step)`, which
+  takes 0.03 s for 100.
 
   A funnel of 55 steps, each joined to the one before it and each counted, is
   answered, and a `cube` of 13 columns: its 8,192 sets are each a group of
@@ -419,8 +447,9 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   through once more for each step that rows in that order are taken through:
   where a window numbers them by such a sum, `where n = 1` over it lets some
   380 columns pass, a join as many, and a `select` that makes a column of
-  another 540. A row told from others by all its columns put into one
-  text (`row_number() over (partition by service_name, coalesce(cast(a as
+  another 540. Rows may be put in the order of some 8,200 attributes or other
+  functions, one after another. A row told from others by all its columns put
+  into one text (`row_number() over (partition by service_name, coalesce(cast(a as
   varchar), '') || '-' || ... order by timestamp_ns desc)`) has some 85 of
   them. Make such an expression a column in a `select` of its own, with none
   of the columns it is made of beside it:
@@ -430,10 +459,11 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   question is refused before it is planned where that would take long, by
   what the reader reckons of it: at `--max-planning-seconds 10`, which is
   what it does unless it is told, what the table lets through was planned in
-  twelve seconds at the most on an m9gd.4xlarge, and most of what comes near
-  a bound in two to nine. A plan held some 1.4 GiB at the most of all that
-  was tried, and most of them less than 0.6, over a table of few files and
-  with the allocator's huge pages off as the Kubernetes manifest has them
+  twelve seconds at the most on an m9gd.4xlarge, or some fourteen over a table
+  of more files than it has threads, and most of what comes near a bound in
+  two to nine. A plan held some 1.4 GiB at the most of all that was tried, and
+  most of them less than 0.6, over a table of few files and with the
+  allocator's huge pages off as the Kubernetes manifest has them
   (`MIMALLOC_ALLOW_THP=0`). **A plan also holds some 2 kB for each row group
   of each scan in it**, which none of these bounds counts: a question that
   reads a table of 5,000 row groups in 500 places (a `union all` of 500
