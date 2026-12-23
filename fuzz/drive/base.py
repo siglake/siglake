@@ -66,6 +66,8 @@ class Capped:
         self.group = f"/sys/fs/cgroup/system.slice/{self.unit}"
         self.log = log
         keep = [f"--setenv={k}={v}" for k, v in (env or {}).items()]
+        if os.environ.get("SIGLAKE_FUZZ_WRITE_MB"):  # a slower disk: no more than so many megabytes a second written by the group
+            keep += ["-p", f"IOWriteBandwidthMax={os.environ.get('SIGLAKE_FUZZ_WRITE_ON', ROOT)} {os.environ['SIGLAKE_FUZZ_WRITE_MB']}M"]
         with open(log, "ab") as out:
             self.process = subprocess.Popen(
                 ["sudo", "-n", "systemd-run", "--scope", "--quiet", "--collect", f"--unit={self.unit}", "-p", f"MemoryMax={limit}", "-p", "MemorySwapMax=0", f"--uid={os.getuid()}", *keep, *command],

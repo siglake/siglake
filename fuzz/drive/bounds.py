@@ -2,6 +2,7 @@
 
     python3 bounds.py PROGRAMS OUT --table URL edges [--only WORDS]       each family of questions grown until it is refused, then halved in on
     python3 bounds.py PROGRAMS OUT --table URL folder DIR [DIR ...]       each file asked once: refused at once, or answered in time, and nothing left busy
+    python3 bounds.py PROGRAMS OUT --table URL against LOG [LOG ...]      the smallest refused of a log of `edges`, asked of another build
     python3 bounds.py PROGRAMS OUT --table URL words                      comments, literals and quoted names that look like a question move no count
 
 While a question is planned `/readyz` is asked all the time; what a question let through took is told with it.
@@ -139,6 +140,22 @@ def edges(args, asker):
     print(json.dumps({"kinds of fault": sorted(found.groups)}), flush=True)
 
 
+def against(args, asker):
+    """Each smallest question refused in a log of `edges`, asked of another build: what of it was answered before."""
+    lost = []
+    for path in args.dirs:
+        for line in open(path):
+            d = json.loads(line)
+            if not d.get("said") or not refused(d["said"]):
+                continue
+            f, n = FAMILIES[d["family"]], d["refused"]
+            plan, whole = asker.ask("explain " + f(n) if d["family"] != "pipes" else f(n)), asker.ask(f(n))
+            if whole["status"] == 200:
+                lost.append(d["family"])
+            print(json.dumps({"family": d["family"], "refused": n, "bytes": len(f(n)), "planned": plan, "answered": whole}), flush=True)
+    print(json.dumps({"answered by this build": lost}), flush=True)
+
+
 def folder(args, asker):
     found, tally = base.Found(args.out, "folder"), collections.Counter()
     for where in args.dirs:
@@ -197,7 +214,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("programs")
     p.add_argument("out")
-    p.add_argument("what", choices=["edges", "folder", "words"])
+    p.add_argument("what", choices=["edges", "folder", "words", "against"])
     p.add_argument("dirs", nargs="*")
     p.add_argument("--table", required=True)
     p.add_argument("--limit", default="8G")
@@ -209,7 +226,7 @@ def main():
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)
     asker = Asker(args)
-    {"edges": edges, "folder": folder, "words": words}[args.what](args, asker)
+    {"edges": edges, "folder": folder, "words": words, "against": against}[args.what](args, asker)
     asker.stop()
 
 

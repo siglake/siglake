@@ -210,6 +210,17 @@ def ask(url, sql):
     return subprocess.run(["psql", "-X", "-At", url, "-c", sql], capture_output=True, text=True)
 
 
+HARMED = ("store", "disk", "untrue")  # what is not of the catalog: rights taken away, a full scratch disk, a store that does not tell the truth
+
+
+def bad_store():
+    """`badstore.c`, built once beside the runs."""
+    to = f"{base.ROOT}/badstore.so"
+    subprocess.run(["cc", "-shared", "-fPIC", "-O1", "-o", f"{to}.{os.getpid()}", f"{os.path.dirname(os.path.abspath(__file__))}/badstore.c", "-ldl"], check=True)
+    os.replace(f"{to}.{os.getpid()}", to)
+    return to
+
+
 class Case:
     def __init__(self, args, name, port, w):
         self.args, self.name, self.port, self.w = args, name, port, w
@@ -222,7 +233,7 @@ class Case:
         w = self.w
         if self.cuts >= w.get("most", 1) or self.args_over:
             return None
-        if w["cut"] in ("store", "disk"):
+        if w["cut"] in HARMED:
             return None
         if w["cut"] == "random":
             if self.rng.random() >= w["often"]:
@@ -249,7 +260,11 @@ class Case:
             flags += ["--merge-read-ahead-mib", str(w["merge_mib"])]
         if w.get("shape") == "events":
             flags += r.EVENTS
-        s = base.Server(self.args.programs, f"{self.name}-s", self.port, self.run, limit=self.args.limit, workers=w["workers"], flags=late.known(self.args.programs, flags), within=within, shape=w.get("shape"), env={"SIGLAKE_CATALOG": f"{self.args.user}@127.0.0.1:{self.port + 2}/{self.db}"} if self.catalog else None)
+        env = {"SIGLAKE_CATALOG": f"{self.args.user}@127.0.0.1:{self.port + 2}/{self.db}"} if self.catalog else {}
+        if w["cut"] == "untrue":
+            self.rates(0, 0, 0)
+            env.update(LD_PRELOAD=bad_store(), BADSTORE_UNDER=f"{self.run}/t/logs/", BADSTORE_RATES=f"{self.run}/rates")
+        s = base.Server(self.args.programs, f"{self.name}-s", self.port, self.run, limit=self.args.limit, workers=w["workers"], flags=late.known(self.args.programs, flags), within=within, shape=w.get("shape"), env=env or None)
         s.quiet = 1
         return s
 
@@ -264,6 +279,11 @@ class Case:
             status, _ = self.server.send(body, {"content-encoding": "gzip"}, timeout=60)
             self.sent[k][0] = status
             time.sleep(self.rng.random() * 0.1)
+
+    def rates(self, *of):
+        with open(f"{self.run}/rates.new", "w") as f:
+            f.write("%d %d %d\n" % of)
+        os.replace(f"{self.run}/rates.new", f"{self.run}/rates")
 
     def harm(self):
         """Take from the server, for a moment, what a fold or a merge needs: at random, or once it is seen to put rows by."""
@@ -286,6 +306,12 @@ class Case:
                     os.unlink(f"/proc/{pid}/root{self.run}/scratch/ballast")
                 except OSError:
                     continue
+            elif w["cut"] == "untrue":
+                of = rng.choice(((300, 0, 0), (0, 300, 0), (0, 0, 600), (100, 100, 300), (1000, 0, 0), (0, 1000, 0)))
+                self.rates(*of)
+                did = "of a thousand %d refused, %d said to have failed, %d slow" % of
+                time.sleep(rng.choice((0.2, 1, 3, 6)))
+                self.rates(0, 0, 0)
             else:
                 which = rng.choice((["data"], ["data"], ["index"], ["metadata"], ["data", "index", "metadata"]))
                 rights = rng.choice((0o555, 0o555, 0))
@@ -368,7 +394,7 @@ class Case:
             if not self.server.start(60):
                 raise RuntimeError(f"the server did not start: {self.server.program.said()}")
             harming = threading.Thread(target=self.harm, daemon=True)
-            if w["cut"] in ("store", "disk"):
+            if w["cut"] in HARMED:
                 harming.start()
             for wave in range(w["waves"]):
                 until = time.time() + w["wave"]
@@ -395,7 +421,7 @@ class Case:
                     if not self.start_again("after the kill"):
                         return
                     self.rest()
-                if how == "never" and w["cut"] not in ("store", "disk"):  # those take what they take until the end
+                if how == "never" and w["cut"] not in HARMED:  # those take what they take until the end
                     self.faults.append("not at rest 60 s after the last request")
             self.args_over = True
             if harming.is_alive():
@@ -405,8 +431,10 @@ class Case:
                 self.killed.clear()
                 if not self.start_again("after the kill"):
                     return
-            if self.rest() == "never":
-                self.faults.append("not at rest 60 s after all was well again")
+            well = time.time()
+            if self.rest(w.get("rest", 60)) == "never":
+                self.faults.append(f"not at rest {w.get('rest', 60)} s after all was well again")
+            self.seen["at rest after"] = round(time.time() - well, 1)
             self.look("at rest")
             self.server.stop()
             if self.start_again("at the end"):
@@ -440,12 +468,14 @@ class Case:
     def exists(self):
         return os.path.isdir(f"{self.run}/t/logs/metadata") if not self.catalog else bool(ask(f"{self.args.user}@127.0.0.1:{self.args.pg}/{self.db}", "select metadata_location from iceberg_tables").stdout.strip())
 
-    def rest(self):
-        end = time.time() + 60
+    def rest(self, most=60):
+        end = time.time() + most
         while time.time() < end:
             if self.killed.is_set() or not self.server.program.alive():
                 return "ended"
-            how = late.at_rest(self.server, "all", 20)
+            how = late.at_rest(self.server, "all", most / 3)
+            if how == "never":
+                continue
             waits = sum(n for s, c in self.sent.values() if s == 200 for n in c.values()) - self.before
             if how != "rest" or (self.server.metric("siglake_rows_committed") or 0) >= waits:
                 return how
@@ -474,7 +504,7 @@ def plan(rng, only):
                 for away in (0, 3):
                     out.append({"cut": cut, "how": how, "kill": kill, "away": away, "nth": rng.choice((1, 2)), "most": rng.choice((1, 1, 3)), "after": 0.2 if how == "midway" else rng.choice((1, 12)), "all": rng.random() < 0.5})
     rng.shuffle(out)
-    while only in ("store", "disk"):
+    while only in HARMED:
         yield {"cut": only, "catalog": rng.random() < 0.5, "every": rng.choice((0.3, 1, 3)), "kills": rng.choice((0, 0, 0.1)), "room": rng.choice((1, 4, 16, 64)), "merge_mib": rng.choice((None, 1)), "commits": rng.choice((0.1, 0.5)), "workers": rng.choice((1, 2)), "waves": 5, "wave": 4, "seed": rng.randrange(1 << 30)}
     first = {"landed": ("landed", "unsaid"), "before": ("before",)}.get(only)
     while True:
@@ -509,7 +539,7 @@ def main():
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--port", type=int, default=28000)
     p.add_argument("--label", default="catalog")
-    p.add_argument("--only", choices=["landed", "before", "random", "store", "disk"])
+    p.add_argument("--only", choices=["landed", "before", "random", *HARMED])
     p.add_argument("--keep", action="store_true", help="keep the directory of a case with a fault")
     p.add_argument("--shape", choices=["events"])
     p.add_argument("--again")

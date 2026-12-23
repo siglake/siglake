@@ -80,7 +80,7 @@ def forms(args, tables):
             print(json.dumps({"form": name, "limit": limit, "faults": faults, "status": a.status, "seconds": round(took, 2), "cpu": a.cpu and round(a.cpu, 2), "gib": peak, "said": said if a.status != 200 else ""}), flush=True)
             for x in faults:
                 found.add(f"{name.split(', ')[0]}: {x}", len(sql), {"name": name, "limit": limit, "status": a.status, "gib": peak, "seconds": round(took, 2), "said": said}, sql)
-            if a.status in ("ENDED", "CUT", "TIMEOUT") or (peak or 0) > 1.5:
+            if args.fresh or a.status in ("ENDED", "CUT", "TIMEOUT") or (peak or 0) > 1.5:
                 reader.again()
             elif reader.ask("select 1 as x").status != 200:
                 print(json.dumps({"form": name, "faults": ["the reader does not answer after it"]}), flush=True)
@@ -305,6 +305,7 @@ def main():
     p.add_argument("--label", default="told")
     p.add_argument("--only")
     p.add_argument("--flags", default="", help="more for the reader of `forms`, with blanks between")
+    p.add_argument("--fresh", action="store_true", help="`forms`: a reader of its own for each")
     p.add_argument("--beside")
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)

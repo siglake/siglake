@@ -104,7 +104,8 @@ def put_by(pid):
         for fd in os.listdir(f"/proc/{pid}/fd"):
             try:
                 if "(deleted)" in os.readlink(f"/proc/{pid}/fd/{fd}"):
-                    total += os.stat(f"/proc/{pid}/fd/{fd}").st_blocks * 512
+                    s = os.stat(f"/proc/{pid}/fd/{fd}")
+                    total += min(s.st_size, s.st_blocks * 512)  # a file system may set aside far more than was written, and give it back
             except OSError:
                 pass
     except OSError:
@@ -116,7 +117,11 @@ def known(programs, flags):
     """The flags a build knows: one before it may not have heard of the later."""
     if programs not in KNOWN:
         KNOWN[programs] = subprocess.run([f"{programs}/siglake", "ingest", "--help"], capture_output=True, text=True).stdout
-    return [f for i, f in enumerate(flags) if f in KNOWN[programs] or not f.startswith("--") and flags[i - 1] in KNOWN[programs]]
+    known, out = set(re.findall(r"--[a-z][a-z0-9-]*", KNOWN[programs])), []
+    for i, f in enumerate(flags):
+        if (f if f.startswith("--") else flags[i - 1]).split("=")[0] in known:
+            out.append(f)
+    return out
 
 
 KNOWN = {}
@@ -155,10 +160,13 @@ def at_rest(server, folds, most):
             return "folding"
         cpu = server.program.cpu() or 0
         now = (server.metric("siglake_folds"), server.metric("siglake_folds_left"), server.metric("siglake_merge_commits"))
-        if now != last or cpu - before > 0.02:
+        behind = getattr(server, "want", 0) and (server.metric("siglake_rows_committed") or 0) < server.want
+        if behind and time.time() - since > 1:
+            server.idle = max(getattr(server, "idle", 0), time.time() - since)  # nothing done, and rows that are in no file
+        if now != last or cpu - before > 0.02 or behind and time.time() - since > 30:
             last, since = now, time.time()
         before = cpu
-        if time.time() - since > server.quiet + 3:
+        if time.time() - since > server.quiet + 3 and not behind:
             return "rest"
         time.sleep(0.02 if folds == "begun" else 0.1)
     return "never"
@@ -253,8 +261,11 @@ def attempt(args, name, port, w):
             what["taken"], what["sending"] = got.count(200), round(time.time() - at, 1)
             for status in {s for s in got if s not in (200, 413, 429, 503)}:
                 faults.append(f"{status} for a request")
+            server.want = 0 if old else total  # until it is killed, what its own count has to come to
             how = at_rest(server, "begun" if part == "killed" else "all", args.wait)
             what["then"] = how
+            if getattr(server, "idle", 0) > 5:
+                what["idle with rows in no file"] = round(server.idle, 1)
             if part == "left alone" and watch.first:
                 took = watch.last - watch.first
                 what["a fold took"] = round(took, 2)
@@ -262,6 +273,7 @@ def attempt(args, name, port, w):
             while part == "killed" and how == "folding" and kills < args.kills:
                 time.sleep(rng.random() * max(took, 0.2) * 1.1)
                 kills += 1
+                server.want = 0
                 server.stop()  # SIGKILL
                 have, _ = rows_by_day(args, f"{name}-r", port + 1, server.table, w, longs=False)
                 if have != want:
