@@ -69,7 +69,7 @@ use crate::metrics::{spawn_reporter, unix_ms, Metrics};
 use crate::pipeline::{Segment, SegmentSender};
 use crate::tokens::{Denied, Right, Tokens};
 use crate::wal::{NotListed, WalSync, WalThread, WalWriter};
-use crate::wire::{encoding_named, inflate, Encoding, InflateError};
+use crate::wire::{encoding_named, inflate_asking, Encoding, InflateError};
 
 
 /// The MiB of requests held as they arrived before requests wait
@@ -2574,11 +2574,17 @@ async fn read_body(req: Request<Incoming>, limit: usize) -> Result<Bytes, Refusa
     Ok(first.unwrap_or_else(|| Bytes::from(buf)))
 }
 
-fn decompress(encoding: Encoding, body: Bytes, limit: usize) -> Result<Bytes, Refusal> {
-    inflate(encoding, body, limit).map_err(|err| match err {
+/// A request's body decompressed, and the encoding the log may keep it in
+/// as it arrived ([`take_sent`]). A gzip body of several members is none:
+/// 1.0.1 and earlier took the first and logged the whole, and what reads a
+/// log back tells such a body by its members ([`crate::wal`]).
+fn decompress(encoding: Encoding, body: Bytes, limit: usize) -> Result<(Bytes, Encoding), Refusal> {
+    let mut several = false;
+    let payload = inflate_asking(encoding, body, limit, &mut several).map_err(|err| match err {
         InflateError::Corrupt => Refusal(StatusCode::BAD_REQUEST, "request body does not decompress"),
         InflateError::TooLarge => Refusal(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
-    })
+    })?;
+    Ok((payload, if several { Encoding::Identity } else { encoding }))
 }
 
 fn encoding_of(name: Option<&str>) -> Result<Encoding, Refusal> {
@@ -2647,8 +2653,9 @@ fn for_the_log(shard: &Shard, payload: &Bytes) -> (Bytes, Encoding) {
 }
 
 /// Take a request that arrived as protobuf. One its sender compressed is
-/// kept in the log as it arrived. One sent plain is compressed for the log
-/// by this thread ([`for_the_log`]) and counted by the bytes that arrived.
+/// kept in the log as it arrived. One sent plain, or in a writing the log
+/// does not keep ([`decompress`]), is compressed for the log by this thread
+/// ([`for_the_log`]) and counted by the bytes that arrived.
 async fn take_sent(shard: &Shard, to: Addressed<'_>, wire: Bytes, encoding: Encoding, payload: Bytes) -> Result<Took, Refusal> {
     if encoding != Encoding::Identity {
         return take(shard, to, wire, encoding, payload).await;
@@ -2790,7 +2797,7 @@ async fn ingest_http(req: Request<Incoming>, shard: &Shard, sender: &Sender, sig
         shard.metrics.rejected.fetch_add(1, Relaxed);
         return Ok(refused_limit(json, over));
     }
-    let payload = decompress(encoding, body.clone(), shard.limits.decompressed)?;
+    let (payload, encoding) = decompress(encoding, body.clone(), shard.limits.decompressed)?;
     let untold = sender.untold(&named, signal);
     if json {
         // JSON is taken as the protobuf it says: that is what the log
@@ -2891,7 +2898,7 @@ async fn ingest_grpc(req: Request<Incoming>, shard: &Shard, sender: &Sender, sig
         let message = body.slice(5..);
         // A set flag with no usable grpc-encoding cannot be decoded.
         let encoding = if compressed { encoding_of(encoding.as_deref().or(Some("unknown")))? } else { Encoding::Identity };
-        let payload = decompress(encoding, message.clone(), shard.limits.grpc_message)?;
+        let (payload, encoding) = decompress(encoding, message.clone(), shard.limits.grpc_message)?;
         take_sent(shard, named.addressed(signal).telling(&untold), message, encoding, payload).await
     }
     .await;
@@ -4203,7 +4210,7 @@ mod tests {
         let (wire, kept) = for_the_log(&shard, &payload);
         assert_eq!(kept, Encoding::Zstd);
         assert!(wire.len() * 3 < payload.len(), "{} of {}", wire.len(), payload.len());
-        assert_eq!(inflate(kept, wire.clone(), payload.len()).unwrap(), payload);
+        assert_eq!(crate::wire::inflate(kept, wire.clone(), payload.len()).unwrap(), payload);
         // Again by the same thread, which has its compressor by now.
         assert_eq!(for_the_log(&shard, &payload).0, wire);
         // Nothing is gained on a few bytes that do not compress: as they are.
@@ -6237,6 +6244,62 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A gzip body of several members is a request like another: all its
+    /// rows are taken and stored, and read back from the log by a server
+    /// told that a request has fewer. What follows the last and is no member
+    /// refuses the body.
+    #[test]
+    fn a_body_of_several_members_is_taken_whole_and_read_back_whole() {
+        let dir = scratch("several-members");
+        let (wal, left) = (dir.join("wal"), dir.join("left"));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let zip = |part: &[u8]| crate::bench::compress(Encoding::Gzip, part).unwrap();
+        // Its log is one segment, until it is told to be done with it.
+        let (metrics, engine, _, shard) = begun(&["--sink", "null", "--wal-dir", wal.to_str().unwrap(), "--max-request-rows", "2000000", "--segment-mb", "64", "--max-segment-age-secs", "3600"]);
+        // More rows than a server takes of one request unless told, a
+        // member with less than that.
+        let many = [logs(3).to_vec(), crate::room::tests::request(crate::batch::Shape::Otel, 4, 600_000, &[]), crate::room::tests::request(crate::batch::Shape::Otel, 5, 600_000, &[])];
+        let body = Bytes::from(many.iter().flat_map(|part| zip(part)).collect::<Vec<_>>());
+        let gzip = [("content-type", "application/x-protobuf"), ("content-encoding", "gzip")];
+        let sent = |body: &[u8]| rt.block_on(posted(&shard, false, "/v1/logs", &gzip, Bytes::copy_from_slice(body))).0;
+        assert_eq!(sent(&body), StatusCode::OK);
+        assert_eq!((metrics.records_in.load(Relaxed), metrics.wire_bytes_in.load(Relaxed)), (1_200_003, body.len() as u64));
+        // As one, and compressed by the server.
+        let (wire, kept) = for_the_log(&shard, &Bytes::from(many.concat()));
+        assert_eq!((kept, metrics.wal_bytes.load(Relaxed)), (Encoding::Zstd, (crate::wal::FRAME_HEADER + wire.len()) as u64));
+        // By gRPC as well.
+        let two = [zip(&logs(4)), zip(&logs(5))].concat();
+        let framed = |message: &[u8]| Bytes::from([&[1][..], &(message.len() as u32).to_be_bytes(), message].concat());
+        let grpc = |message: &[u8]| rt.block_on(posted(&shard, true, Signal::Logs.routes().1, &[("content-type", "application/grpc"), ("te", "trailers"), ("grpc-encoding", "gzip")], framed(message))).3;
+        assert_eq!(grpc(&two).as_deref(), Some("0"));
+        // What is no member after one, and after two; and bytes that say, as
+        // a member's last four do, that it is more than a request may be.
+        for after in [&b"\n"[..], b"\r\n", &[0; 600], b"\xff\xff\xff\x7f"] {
+            let refused = if after.ends_with(b"\x7f") { StatusCode::PAYLOAD_TOO_LARGE } else { StatusCode::BAD_REQUEST };
+            assert_eq!((sent(&[&zip(&logs(2)), after].concat()), sent(&[&two, after].concat())), (refused, refused), "{after:?}");
+            assert_ne!(grpc(&[&two, after].concat()).as_deref(), Some("0"), "{after:?}");
+        }
+        assert_eq!(metrics.records_in.load(Relaxed), 1_200_012);
+        // What a kill would leave: all of it acknowledged, and in no commit.
+        for file in walkdir(&wal) {
+            let to = left.join(file.strip_prefix(&wal).unwrap());
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(&file, &to).unwrap();
+        }
+        assert_eq!(metrics.segments.load(Relaxed), 0);
+        rt.block_on(shard.seal_now());
+        drop(rt);
+        drop(shard);
+        engine.shutdown().unwrap();
+        let table = format!("file://{}", dir.join("table").display());
+        let (metrics, engine, _, shard) = begun(&["--sink", &table, "--wal-dir", left.to_str().unwrap()]);
+        assert_eq!(metrics.records_in.load(Relaxed), 1_200_012);
+        drop(shard);
+        engine.shutdown().unwrap();
+        assert_eq!(rows_at(&dir.join("table")), Some(1_200_012));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_request_taken_under_a_larger_limit_is_read_back_by_a_server_told_a_smaller_one() {
         let dir = scratch("limit-between");
@@ -6244,7 +6307,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         // As a request that arrives compressed is decompressed and taken.
         let send = |shard: &Arc<Shard>, wire: &Bytes| -> Result<(), StatusCode> {
-            let payload = decompress(Encoding::Zstd, wire.clone(), shard.limits.decompressed).map_err(|Refusal(status, _)| status)?;
+            let payload = decompress(Encoding::Zstd, wire.clone(), shard.limits.decompressed).map_err(|Refusal(status, _)| status)?.0;
             rt.block_on(take(shard, Addressed::logs(None), wire.clone(), Encoding::Zstd, payload)).map(|_| ()).map_err(|Refusal(status, _)| status)
         };
         // A hundred thousand rows: more than two mebibytes decompressed.

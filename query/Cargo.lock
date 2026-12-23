@@ -3267,6 +3267,7 @@ dependencies = [
  "hyper-util",
  "itoa",
  "libc",
+ "libdeflate-sys",
  "libdeflater",
  "memmap2",
  "mimalloc",

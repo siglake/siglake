@@ -13,8 +13,51 @@ pub enum InflateError {
     TooLarge,
 }
 
+/// libdeflate's decompressor of gzip members, by its own interface: the
+/// crate `libdeflater` does not say how much of a body a member was, and a
+/// body may be several.
+struct Gunzip(std::ptr::NonNull<libdeflate_sys::libdeflate_decompressor>);
+
+/// Why a gzip member was not decompressed.
+enum Unread {
+    Corrupt,
+    /// It holds more than there was room for.
+    NoRoom,
+}
+
+impl Gunzip {
+    fn new() -> Gunzip {
+        // SAFETY: it takes nothing, and gives null where there is no memory.
+        Gunzip(std::ptr::NonNull::new(unsafe { libdeflate_sys::libdeflate_alloc_decompressor() }).expect("a gzip decompressor"))
+    }
+
+    /// Decompress the member that `body` begins with into the front of
+    /// `out`: the bytes of the body it is, and the bytes it holds.
+    fn member(&mut self, body: &[u8], out: &mut [u8]) -> Result<(usize, usize), Unread> {
+        let (mut read, mut wrote) = (0, 0);
+        // SAFETY: the decompressor is this value's own until it is dropped,
+        // and each pointer is of a slice, or a number, that outlives the
+        // call and is as long as is said.
+        let came = unsafe {
+            libdeflate_sys::libdeflate_gzip_decompress_ex(self.0.as_ptr(), body.as_ptr().cast(), body.len(), out.as_mut_ptr().cast(), out.len(), &mut read, &mut wrote)
+        };
+        match came {
+            libdeflate_sys::libdeflate_result_LIBDEFLATE_SUCCESS => Ok((read, wrote)),
+            libdeflate_sys::libdeflate_result_LIBDEFLATE_INSUFFICIENT_SPACE => Err(Unread::NoRoom),
+            _ => Err(Unread::Corrupt),
+        }
+    }
+}
+
+impl Drop for Gunzip {
+    fn drop(&mut self) {
+        // SAFETY: it was allocated by `new`, and nothing uses it after this.
+        unsafe { libdeflate_sys::libdeflate_free_decompressor(self.0.as_ptr()) }
+    }
+}
+
 thread_local! {
-    static INFLATE: RefCell<libdeflater::Decompressor> = RefCell::new(libdeflater::Decompressor::new());
+    static INFLATE: RefCell<Gunzip> = RefCell::new(Gunzip::new());
     static UNZSTD: RefCell<zstd::bulk::Decompressor<'static>> =
         RefCell::new(zstd::bulk::Decompressor::new().expect("zstd context"));
 }
@@ -32,11 +75,18 @@ pub fn encoding_named(name: Option<&str>) -> Option<Encoding> {
 /// Decompress one request body, refusing anything that would exceed `limit`
 /// bytes. An identity body is returned as it is.
 pub fn inflate(encoding: Encoding, body: Bytes, limit: usize) -> Result<Bytes, InflateError> {
+    inflate_asking(encoding, body, limit, &mut false)
+}
+
+/// [`inflate`], which says whether the body was `several` gzip members.
+pub fn inflate_asking(encoding: Encoding, body: Bytes, limit: usize, several: &mut bool) -> Result<Bytes, InflateError> {
     match encoding {
         Encoding::Identity => Ok(body),
         Encoding::Gzip => {
             // A gzip member ends with its uncompressed size, so the output can
-            // be allocated exactly and inflated in one call.
+            // be allocated exactly and inflated in one call. A body may be
+            // several members one after another, as `cat a.gz b.gz` is: then
+            // this is the size of the last.
             if body.len() < 18 {
                 return Err(InflateError::Corrupt);
             }
@@ -45,16 +95,24 @@ pub fn inflate(encoding: Encoding, body: Bytes, limit: usize) -> Result<Bytes, I
                 return Err(InflateError::TooLarge);
             }
             let mut out = vec![0u8; size];
-            let n = INFLATE
-                .with(|d| d.borrow_mut().gzip_decompress(&body, &mut out))
-                .map_err(|_| InflateError::Corrupt)?;
-            out.truncate(n);
-            Ok(Bytes::from(out))
+            match INFLATE.with(|d| d.borrow_mut().member(&body, &mut out)) {
+                Ok((read, wrote)) if read == body.len() => {
+                    out.truncate(wrote);
+                    Ok(Bytes::from(out))
+                }
+                Err(Unread::Corrupt) => Err(InflateError::Corrupt),
+                _ => {
+                    drop(out);
+                    *several = true;
+                    gunzip_members(&body, limit, Members::Every, &mut 0)
+                }
+            }
         }
         Encoding::Zstd => {
             let size = match zstd::zstd_safe::get_frame_content_size(&body) {
-                Ok(Some(size)) => usize::try_from(size).map_err(|_| InflateError::TooLarge)?,
-                // A streamed frame carries no size.
+                Ok(Some(size)) if !several_frames(&body) => usize::try_from(size).map_err(|_| InflateError::TooLarge)?,
+                // A streamed frame carries no size, and the first of
+                // several says its own.
                 _ => return unzstd_stream(&body, limit),
             };
             if size > limit {
@@ -74,11 +132,17 @@ pub fn inflate(encoding: Encoding, body: Bytes, limit: usize) -> Result<Bytes, I
 /// stream of the body's length can grow to (1032 times its length, and no
 /// further); the room a zstd frame's header asks for is asked of the
 /// allocator in a way that can be refused, and is touched only as far as
-/// the frame decompresses; and a zstd frame that says nothing of its size
-/// grows piece by piece, each asked for in the same way
-/// ([`unzstd_stream_back`]).
+/// the frame decompresses; and a zstd frame that says nothing of its size,
+/// or several one after another, grow piece by piece, each asked for in the
+/// same way ([`unzstd_stream_back`]), as several gzip members do
+/// ([`gunzip_members`]).
+///
+/// Where what follows a gzip member is none, the members before it are the
+/// body, and the bytes from there on are given beside it where they begin as
+/// a member does: 1.0.1 and earlier passed over what followed the first, and
+/// answered for it. A sender's body is refused for such bytes ([`inflate`]).
 pub fn inflate_back(encoding: Encoding, body: Bytes, limit: usize) -> Result<Bytes, InflateError> {
-    inflate_back_made(encoding, body, limit, &mut 0)
+    inflate_back_made(encoding, body, limit, &mut 0).map(|(out, _)| out)
 }
 
 /// [`inflate_back`], which adds to `made` the bytes it made of the body in
@@ -96,39 +160,56 @@ pub fn inflate_back(encoding: Encoding, body: Bytes, limit: usize) -> Result<Byt
 /// say how far it got: the beginning of a zstd frame that says 1 GiB,
 /// with nothing behind it, adds 1 GiB, and nothing was made of it. (The
 /// room for a gzip member is filled before it is decompressed into; a
-/// zstd frame's is asked for and touched as far as the frame goes.)
-pub fn inflate_back_made(encoding: Encoding, body: Bytes, limit: usize, made: &mut usize) -> Result<Bytes, InflateError> {
+/// zstd frame's is asked for and touched as far as the frame goes.) And a
+/// body of several gzip members adds the room they were given
+/// ([`gunzip_members`]).
+pub fn inflate_back_made(encoding: Encoding, body: Bytes, limit: usize, made: &mut usize) -> Result<(Bytes, usize), InflateError> {
+    let members = |made: &mut usize| {
+        let mut taken = 0;
+        let out = gunzip(&body, limit, Members::Before, made, &mut taken)?;
+        Ok((out, if body[taken..].starts_with(&[0x1f, 0x8b]) { body.len() - taken } else { 0 }))
+    };
     match encoding {
         Encoding::Identity => {
             if body.len() > limit {
                 return Err(InflateError::TooLarge);
             }
             *made += body.len();
-            Ok(body)
+            Ok((body, 0))
         }
         Encoding::Gzip => {
             if body.len() < 18 {
                 return Err(InflateError::Corrupt);
             }
             let size = u32::from_le_bytes(body[body.len() - 4..].try_into().unwrap()) as usize;
+            // More than its bytes could hold: they end in something else.
+            if size > held_at_most(&body) {
+                return members(made);
+            }
             if size > limit {
                 return Err(InflateError::TooLarge);
-            }
-            if size > body.len().saturating_mul(1032).saturating_add(64) {
-                return Err(InflateError::Corrupt);
             }
             let mut out: Vec<u8> = Vec::new();
             out.try_reserve_exact(size).map_err(|_| InflateError::TooLarge)?;
             *made += size;
             out.resize(size, 0);
-            let n = INFLATE.with(|d| d.borrow_mut().gzip_decompress(&body, &mut out)).map_err(|_| InflateError::Corrupt)?;
-            out.truncate(n);
-            Ok(Bytes::from(out))
+            match INFLATE.with(|d| d.borrow_mut().member(&body, &mut out)) {
+                Ok((read, wrote)) if read == body.len() => {
+                    out.truncate(wrote);
+                    Ok((Bytes::from(out), 0))
+                }
+                Err(Unread::Corrupt) => Err(InflateError::Corrupt),
+                _ => {
+                    drop(out);
+                    *made -= size;
+                    members(made)
+                }
+            }
         }
         Encoding::Zstd => {
             let size = match zstd::zstd_safe::get_frame_content_size(&body) {
-                Ok(Some(size)) => usize::try_from(size).map_err(|_| InflateError::TooLarge)?,
-                _ => return unzstd_stream_back(&body, limit, made),
+                Ok(Some(size)) if !several_frames(&body) => usize::try_from(size).map_err(|_| InflateError::TooLarge)?,
+                _ => return unzstd_stream_back(&body, limit, made).map(|out| (out, 0)),
             };
             if size > limit {
                 return Err(InflateError::TooLarge);
@@ -137,9 +218,80 @@ pub fn inflate_back_made(encoding: Encoding, body: Bytes, limit: usize, made: &m
             out.try_reserve_exact(size).map_err(|_| InflateError::TooLarge)?;
             *made += size;
             UNZSTD.with(|d| d.borrow_mut().decompress_to_buffer(&body[..], &mut out)).map_err(|_| InflateError::Corrupt)?;
-            Ok(Bytes::from(out))
+            Ok((Bytes::from(out), 0))
         }
     }
+}
+
+/// What is taken of a gzip body that may be several members.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Members {
+    /// All of it: bytes that are no member refuse it.
+    Every,
+    /// The members before the first bytes that are none.
+    Before,
+    /// The first.
+    First,
+}
+
+/// The most a gzip body can hold: a deflate stream grows to 1032 times its
+/// length and no further.
+fn held_at_most(body: &[u8]) -> usize {
+    body.len().saturating_mul(1032).saturating_add(64)
+}
+
+/// The first gzip member of `body`, where more follows it: what 1.0.1 and
+/// earlier took of a body of several, and answered for; and how many bytes of
+/// the body come after it. `None` where the body is no gzip, one member and nothing else, or begins with none.
+/// `limit` and `made` as in [`inflate_back_made`].
+pub fn first_member_back(encoding: Encoding, body: &Bytes, limit: usize, made: &mut usize) -> Option<(Bytes, usize)> {
+    if encoding != Encoding::Gzip {
+        return None;
+    }
+    let mut taken = 0;
+    let first = gunzip(body, limit.min(held_at_most(body)), Members::First, made, &mut taken).ok()?;
+    (taken < body.len()).then_some((first, body.len() - taken))
+}
+
+/// Decompress the gzip members of `body` one after another, as whoever
+/// reads a gzip file does, as many as `members` says. How much a member
+/// holds is known when it has been decompressed, so one there is no room for
+/// is decompressed again into twice as much, up to `limit` bytes for all of
+/// them. The room is asked of the allocator in a way that can be refused,
+/// and is what `made` is told: `limit` at the most, and where they hold less
+/// no more than twice that, or four times the body.
+fn gunzip_members(body: &[u8], limit: usize, members: Members, made: &mut usize) -> Result<Bytes, InflateError> {
+    gunzip(body, limit, members, made, &mut 0)
+}
+
+/// [`gunzip_members`], which says how many bytes of the body it took.
+fn gunzip(body: &[u8], limit: usize, members: Members, made: &mut usize, taken: &mut usize) -> Result<Bytes, InflateError> {
+    let (mut out, mut held): (Vec<u8>, usize) = (Vec::new(), 0);
+    while *taken < body.len() && !(members == Members::First && *taken > 0) {
+        match INFLATE.with(|d| d.borrow_mut().member(&body[*taken..], &mut out[held..])) {
+            Ok((read, wrote)) => (held, *taken) = (held + wrote, *taken + read),
+            Err(Unread::Corrupt) if members == Members::Before && *taken > 0 => break,
+            Err(Unread::Corrupt) => return Err(InflateError::Corrupt),
+            Err(Unread::NoRoom) => {
+                let more = out.len().max(4 * body.len()).min(limit - out.len());
+                if more == 0 {
+                    return Err(InflateError::TooLarge);
+                }
+                out.try_reserve_exact(more).map_err(|_| InflateError::TooLarge)?;
+                *made += more;
+                out.resize(out.len() + more, 0);
+            }
+        }
+    }
+    out.truncate(held);
+    Ok(Bytes::from(out))
+}
+
+/// Whether more follows the zstd frame `body` begins with. Such a body is
+/// decompressed as one that says nothing of its size, which takes every
+/// frame. Known by the lengths of the first frame's blocks.
+fn several_frames(body: &[u8]) -> bool {
+    zstd::zstd_safe::find_frame_compressed_size(body).is_ok_and(|first| first < body.len())
 }
 
 /// Decode a zstd frame of unknown size in pieces, stopping at `limit`, so the
@@ -212,6 +364,75 @@ mod tests {
         assert_eq!(inflate(Encoding::Gzip, Bytes::from(vec![0u8; 24]), 100), Err(InflateError::Corrupt));
     }
 
+    /// A body may be several gzip members or zstd frames, one after another
+    /// (RFC 1952, 2.2; RFC 8878, 3.1): what it holds is what all of them
+    /// hold. And a body is taken whole or refused: never the front of it.
+    #[test]
+    fn a_body_of_several_members_is_all_of_them() {
+        let raw: Vec<u8> = (0..50_000u32).flat_map(|i| (i % 251).to_le_bytes()).collect();
+        let both = |encoding: Encoding, body: &Bytes, limit: usize| {
+            let (came, mut made) = (inflate(encoding, body.clone(), limit), 0);
+            let back = inflate_back_made(encoding, body.clone(), limit, &mut made).map(|(out, _)| out);
+            assert!(back == came || came.is_err() && encoding == Encoding::Gzip, "read back from the log, it is what was taken");
+            if let Ok(out) = &came {
+                assert!((out.len()..=2 * out.len().max(4 * body.len())).contains(&made), "{made} bytes made of {}", out.len());
+            }
+            assert!(made <= limit.saturating_add(1), "{made} bytes made under a limit of {limit}");
+            came
+        };
+        for encoding in [Encoding::Gzip, Encoding::Zstd] {
+            // The first the smaller, of a size with the second, and the
+            // larger; one that holds nothing before, between and after.
+            for at in [vec![0, 10, 200_000], vec![0, 100_000, 200_000], vec![0, 199_990, 200_000], vec![0, 0, 60_000, 60_000, 60_001, 200_000, 200_000]] {
+                let parts: Vec<Vec<u8>> = at.windows(2).map(|ends| compress(encoding, &raw[ends[0]..ends[1]]).unwrap()).collect();
+                let body = Bytes::from(parts.concat());
+                assert_eq!(both(encoding, &body, raw.len()).unwrap(), raw, "{encoding:?} cut at {at:?}");
+                assert_eq!(both(encoding, &body, 1 << 30).unwrap(), raw);
+                assert_eq!(both(encoding, &body, raw.len() - 1), Err(InflateError::TooLarge), "{encoding:?} cut at {at:?}");
+                // Cut short anywhere in the last, or with something after it
+                // that is no member.
+                let last = parts.last().unwrap().len();
+                for end in [1, last / 2, last - 1] {
+                    let short = both(encoding, &body.slice(..body.len() - end), raw.len());
+                    assert!(short.is_err(), "{encoding:?} without its last {end} of {last} bytes");
+                }
+                for after in [&b"x"[..], &[0; 30], &parts[0][..parts[0].len() - 1], b"{\"resourceLogs\":[]}"] {
+                    assert!(both(encoding, &Bytes::from([&body[..], after].concat()), raw.len()).is_err(), "{encoding:?} with {} bytes after it", after.len());
+                }
+            }
+            // One member with bytes after it, which are not left out in
+            // silence.
+            let one = compress(encoding, &raw).unwrap();
+            for after in [&b"x"[..], &[0; 30], &one[..one.len() - 1]] {
+                assert!(both(encoding, &Bytes::from([&one[..], after].concat()), 1 << 20).is_err(), "{encoding:?} with {} bytes after it", after.len());
+            }
+            // Read back from the log they are left out, which 1.0.1 did when
+            // it took the body.
+            if encoding == Encoding::Gzip {
+                for after in [&b"\n"[..], b"\r\n", &[0; 30], b"{\"resourceLogs\": []}", &one[..one.len() - 1]] {
+                    for members in [1, 2] {
+                        let body = Bytes::from([&one.repeat(members)[..], after].concat());
+                        assert_eq!(inflate_back(encoding, body.clone(), 1 << 30).unwrap(), raw.repeat(members));
+                        assert_eq!(first_member_back(encoding, &body, 1 << 30, &mut 0).unwrap().0, raw);
+                        assert_eq!(first_member_back(encoding, &body, raw.len() - 1, &mut 0), None);
+                    }
+                }
+            }
+            assert_eq!(first_member_back(encoding, &Bytes::from(one.clone()), 1 << 30, &mut 0), None, "it is all there is");
+            // Many small ones.
+            let body = Bytes::from(raw.chunks(100).flat_map(|chunk| compress(encoding, chunk).unwrap()).collect::<Vec<u8>>());
+            assert_eq!(both(encoding, &body, raw.len()).unwrap(), raw);
+        }
+        // A zstd frame that says its size before one that does not, and after.
+        use std::io::Write;
+        let mut streamed = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        streamed.write_all(&raw).unwrap();
+        let (sized, streamed) = (compress(Encoding::Zstd, &raw).unwrap(), streamed.finish().unwrap());
+        for body in [[&sized[..], &streamed[..]].concat(), [&streamed[..], &sized[..]].concat()] {
+            assert_eq!(both(Encoding::Zstd, &Bytes::from(body), 1 << 20).unwrap(), [&raw[..], &raw[..]].concat());
+        }
+    }
+
     /// A zstd frame's header and nothing after it, which says the frame
     /// holds `size` bytes.
     pub(crate) fn zstd_that_says(size: u64) -> Vec<u8> {
@@ -241,7 +462,8 @@ mod tests {
         let mut gzip = compress(Encoding::Gzip, &raw[..2_000]).unwrap();
         let end = gzip.len();
         gzip[end - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(inflate_back(Encoding::Gzip, Bytes::from(gzip), usize::MAX >> 1), Err(InflateError::Corrupt));
+        assert_eq!(inflate_back(Encoding::Gzip, Bytes::from(gzip.clone()), usize::MAX >> 1), Err(InflateError::Corrupt));
+        assert_eq!(first_member_back(Encoding::Gzip, &Bytes::from(gzip), usize::MAX >> 1, &mut 0), None);
     }
 
     #[test]
@@ -269,7 +491,7 @@ mod tests {
         let raw: Vec<u8> = (0..50_000u32).flat_map(|i| (i % 251).to_le_bytes()).collect();
         let made_of = |encoding: Encoding, wire: &Bytes, limit: usize| {
             let mut made = 0;
-            (inflate_back_made(encoding, wire.clone(), limit, &mut made).map(|out| out.len()), made)
+            (inflate_back_made(encoding, wire.clone(), limit, &mut made).map(|(out, _)| out.len()), made)
         };
         for encoding in [Encoding::Identity, Encoding::Gzip, Encoding::Zstd] {
             let wire = Bytes::from(compress(encoding, &raw).unwrap());

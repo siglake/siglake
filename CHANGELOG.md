@@ -49,6 +49,15 @@
   the memory lasted: a column doubled in more than 20 `with`s one upon
   another and then filtered by is one. The bounds are in "What a question
   may take" in docs/sql-endpoint.md, and why is under Fixed.
+- **A gzip body with bytes after its end is refused** (400, or 413 where
+  the last four of them say a size that is too large), where 1.0.1 passed
+  over them: a new line that a script put after the compressed bytes, for
+  one. Send the compressed bytes alone. Why is under Fixed. A body of
+  several members that 1.0.1 or 1.0.0 answered and left in its log is
+  replayed with all of them, which is more rows than that release would have
+  stored of it, or, where all of them are no request this server takes, with
+  its first alone, as that release would have: the start then says so in its
+  log, with the bytes and the rows that are left out.
 - **A server holds its `--wal-dir`**, by a lock on the directory and on a
   file `held` that it makes there. A server of 1.0.1 or 1.0.0 on the same
   directory takes no hold and is not stopped by one: do not run the two
@@ -2573,6 +2582,34 @@
   compare a column with a value of their own. None of some 5,700 questions of
   the documentation, the tests and the benchmarks comes near a bound, and
   looking at one takes 0.05 ms as a rule.
+- **A gzip body of several members is taken whole.** A gzip body may be
+  several members one after another, which is what appending to a compressed
+  file makes, and what it holds is what all of them hold. In 1.0.0 and 1.0.1
+  a sender of such a body lost rows and was told they were stored: a server
+  read the first member and answered 200, the rows of the others were in no
+  table, and nothing said so. That was where the last member held as many
+  bytes as the first or more; where it held fewer the request was refused
+  (400). Now every member is read, and a body with bytes after its members
+  that are no member is refused (400, or 413 where the last four of them,
+  which say how long a member is decompressed, say more than a request may
+  be): a request is taken whole or not at all. Such bytes were passed over
+  before where the last four of them did not say a size that was too large,
+  so a body with a new line after it was taken, all of it, and is not now. A
+  zstd body of several frames was never taken in part, but one whose first
+  frame said its size was refused where the others held anything; it is taken
+  now. The log keeps a compressed request as it arrived, but for one of
+  several members, which it keeps as one, so that a later start with lower
+  limits reads all of it or says that it does not. What an earlier release
+  answered and had not committed is replayed with every member, where
+  together they are a request within this start's limits: more than that
+  release would have stored of it, and what its sender was told was stored.
+  Where they are not (a later member that is no request, or more bytes or
+  rows than a request may have) the first is replayed alone, which is what
+  that release would have stored, and the start says so, with how many bytes
+  come after it and how many rows they hold, where those could be counted; so
+  it says of a member that is cut short, after the others are replayed. A
+  body of one member costs what it did: the same call says how much of the
+  body it read.
 
 ### Not in it yet
 

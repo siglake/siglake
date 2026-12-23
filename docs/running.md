@@ -3813,7 +3813,14 @@ more than a damaged file held. So the start
   dot and ends in `.copying`: the file it was a copy of is in the log
   still, and is kept again);
 - replays every request of the file that it can read, those after the
-  damage too;
+  damage too. (Of a gzip body of several members 1.0.1 and 1.0.0 stored the
+  first and answered for all, and it is in their log whole. Every member is
+  replayed where all of them are a request within this server's limits,
+  which is more than that release would have stored of it. Where they are not
+  the first is replayed alone, and the start says so, with the bytes left
+  out and their rows where they could be counted. It is no damage, and
+  the file is not kept for it: whoever sent such bodies looks for that
+  line);
 - says, for each file, which bytes it left out, that a request in them may
   have been acknowledged and is not in the table, and where the file is
   kept; and counts it where a scrape sees it: `siglake_wal_damaged_files`

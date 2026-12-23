@@ -27,6 +27,7 @@ hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2", "server"] }
 itoa = "1"
 libdeflater = "1"
+libdeflate-sys = "1"
 memmap2 = "0.9"
 mimalloc = { version = "0.1", default-features = false }
 object_store = { version = "0.14", features = ["aws", "gcp"] }

@@ -48,6 +48,15 @@ anything else of it is looked at (415, as plain HTTP): the address
 alone does not say that a sender speaks gRPC, and a web page can have a
 browser post plain bytes to any address.
 
+A compressed body may be several gzip members or zstd frames one after
+another, as compressed files put end to end are: what it holds is what all
+of them hold, one after another, which as protobuf is one request of all
+their rows. (The log keeps such a body as one member, compressed by the
+server.) A body with bytes after its last member that are no member, a new
+line among them, is refused: with 400, or with 413 where the last four
+bytes, which in a gzip body say how long it is decompressed, say more than
+`--max-decompressed-mb`.
+
 A sender that can compress should. A request its sender compressed goes
 into the write-ahead log as it arrived; one sent plain is compressed for
 the log (zstd) by the thread that takes it, since plain protobuf is seven to

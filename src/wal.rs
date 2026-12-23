@@ -61,7 +61,7 @@ use tokio::sync::watch;
 use crate::metrics::Metrics;
 use crate::pipeline::Segment;
 use crate::seen::Key;
-use crate::wire::{inflate_back, inflate_back_made, Encoding};
+use crate::wire::{first_member_back, inflate_back_made, Encoding, InflateError};
 
 /// When a request may be acknowledged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,14 +146,17 @@ const KEYED: u8 = 0x80;
 /// may have been more than this server is told: a request that was
 /// acknowledged is not left out for its size. This is only more than any
 /// machine holds. A frame that was found after bytes that are none has
-/// no such claim, and is held to [`Most`].
+/// no such claim, and is held to [`Most`]; and so is a gzip body of several
+/// members, of which an earlier release looked at the first and no further
+/// ([`request_of`]).
 ///
 /// What bounds the memory of reading one back is the request itself, and
 /// what its bytes say of themselves is believed only as far as it can be
-/// refused ([`inflate_back`]). A body that says how many bytes it
-/// decompresses to is given that many, and fails if it holds more: a gzip
+/// refused ([`crate::wire::inflate_back`]). A body that says how many bytes
+/// it decompresses to is given that many, and fails if it holds more: a gzip
 /// member says so in its last four bytes, so under 4 GiB, and no more than
-/// a deflate stream of its length can hold; a zstd frame in its header,
+/// a deflate stream of its length can hold (the first of several is given
+/// room as it asks for it, to the same end); a zstd frame in its header,
 /// and where no machine has what the header names the request does not
 /// read back, and the start goes on. A zstd frame that does not say grows
 /// as it is decompressed, to what it holds and no further, with a window
@@ -1262,6 +1265,33 @@ impl From<&'static str> for Unread {
     }
 }
 
+/// A request read back.
+struct Request {
+    payload: Bytes,
+    rows: u64,
+    /// It is the first gzip member of a body whose whole is no request, or
+    /// those before one that is broken, and this is left out.
+    after: Option<After>,
+}
+
+impl Request {
+    /// It is the first member of a body with so many `rows` in all: nought
+    /// where they could not be counted.
+    fn alone(mut self, rows: u64) -> Request {
+        if let Some(after) = &mut self.after {
+            after.rows = rows.checked_sub(self.rows).filter(|rows| *rows > 0);
+        }
+        self
+    }
+}
+
+/// What stands in a body after what is replayed of it: its bytes, and its
+/// rows where they could be counted.
+struct After {
+    bytes: usize,
+    rows: Option<u64>,
+}
+
 /// The rows of a request read back, as `shape` counts them; or why it is
 /// not replayed. One whose rows are more than a table takes of one request
 /// ([`crate::room::too_large`]) is in no log this release writes, and one an
@@ -1282,9 +1312,19 @@ fn rows_of(payload: &[u8], shape: crate::batch::Shape) -> Result<u64, Unread> {
 /// it was written whole, by a server that had counted its rows: one that
 /// does not read back is no torn write.
 ///
+/// A gzip body may be several members, of which 1.0.1 and earlier took the
+/// first, and told the sender that all of it was stored. This release takes
+/// all of them and logs them as one, or refuses the body: so several in a log
+/// are an earlier release's. Where the whole is a request as this server
+/// takes one, within `most`, every member is replayed, which is more than
+/// that release would have stored of it and what its sender was told. Where
+/// it is none the first member is replayed alone, as that release would have,
+/// and what comes after it is counted and said ([`After`]). So is a member
+/// that is broken, after the others are replayed.
+///
 /// A frame reached frame after frame from the file's first byte is the
-/// server's own writing, and is read back with no bound of this start's
-/// ([`RECOVER_LIMIT`]). One that was found after bytes that are none
+/// server's own writing, and is otherwise read back with no bound of this
+/// start's ([`RECOVER_LIMIT`]). One that was found after bytes that are none
 /// ([`Frame::found`]) may lie in bytes a sender chose, and is held to what
 /// a server holds a sender to (`most`), in its bytes decompressed and in
 /// its rows: a request no server took is none to replay. And the found
@@ -1307,12 +1347,28 @@ fn rows_of(payload: &[u8], shape: crate::batch::Shape) -> Result<u64, Unread> {
 /// found requests of one file no more than [`Most::together`], and a
 /// byte where the last it asked said nothing of its size. Either way
 /// what the bytes say of themselves sizes nothing that cannot be refused
-/// ([`inflate_back`]).
-fn request_of(data: &Bytes, frame: &Frame, shape: crate::batch::Shape, most: &Most, held: &mut Together) -> Result<(Bytes, u64), Unread> {
+/// ([`crate::wire::inflate_back`]).
+fn request_of(data: &Bytes, frame: &Frame, shape: crate::batch::Shape, most: &Most, held: &mut Together) -> Result<Request, Unread> {
+    let body = data.slice(frame.body.clone());
     if !frame.found {
-        return match inflate_back(frame.encoding, data.slice(frame.body.clone()), RECOVER_LIMIT) {
-            Ok(payload) => rows_of(&payload, shape).map(|rows| (payload, rows)),
-            Err(_) => Err("it does not decompress".into()),
+        let read = |(payload, bytes): (Bytes, usize)| rows_of(&payload, shape).map(|rows| Request { payload, rows, after: (bytes > 0).then_some(After { bytes, rows: None }) });
+        return match inflate_back_made(frame.encoding, body.clone(), most.inflated, &mut 0) {
+            Ok(members) => {
+                let whole = read(members);
+                let rows = whole.as_ref().map_or_else(|unread| unread.rows, |whole| whole.rows);
+                if whole.is_err() || rows > most.rows {
+                    if let Some(first) = first_member_back(frame.encoding, &body, RECOVER_LIMIT, &mut 0) {
+                        return read(first).map(|first| first.alone(rows));
+                    }
+                }
+                // Within what this server takes, or all there is of it,
+                // which one that was told more took.
+                whole
+            }
+            Err(_) => match first_member_back(frame.encoding, &body, RECOVER_LIMIT, &mut 0) {
+                Some(first) => read(first),
+                None => read(inflate_back_made(frame.encoding, body, RECOVER_LIMIT, &mut 0).map_err(|_| "it does not decompress")?),
+            },
         };
     }
     if held.full {
@@ -1328,32 +1384,39 @@ fn request_of(data: &Bytes, frame: &Frame, shape: crate::batch::Shape, most: &Mo
     // What is made of this one is taken of the file's room before
     // anything else is asked of it: whatever comes of it.
     let mut made = 0;
-    let asked = inflate_back_made(frame.encoding, data.slice(frame.body.clone()), most.inflated.min(room), &mut made);
+    let asked = inflate_back_made(frame.encoding, body.clone(), most.inflated.min(room), &mut made);
+    let request = |(payload, bytes): (Bytes, usize)| match rows_of(&payload, shape) {
+        Ok(rows) if rows > most.rows => Err(Unread { why: "it has more rows than any request a server takes", rows }),
+        Ok(rows) => Ok(Request { payload, rows, after: (bytes > 0).then_some(After { bytes, rows: None }) }),
+        Err(why) => Err(why),
+    };
+    let whole = match asked {
+        Ok(members) => request(members),
+        Err(InflateError::TooLarge) if room < most.inflated => Err(TOGETHER.into()),
+        Err(InflateError::TooLarge) => Err("it is larger than any request a server takes".into()),
+        Err(_) => Err("it does not decompress".into()),
+    };
+    let read = match whole {
+        // Of one that said it was no more than a request may be.
+        Err(ref unread) if made > 0 => match first_member_back(frame.encoding, &body, most.inflated.min(room.saturating_sub(made)), &mut made) {
+            Some(first) => request(first).map(|first| first.alone(unread.rows)),
+            None => whole,
+        },
+        _ => whole,
+    };
+    // Larger than the room there is left, where that is less than one
+    // request may be.
+    held.full = read.as_ref().is_err_and(|unread| unread.why == TOGETHER);
     held.bytes = held.bytes.saturating_add(made);
     #[cfg(test)]
     FOUND_ASKED.with(|asked| asked.borrow_mut().1 += made);
-    match asked {
-        Ok(payload) => match rows_of(&payload, shape) {
-            Ok(rows) if rows > most.rows => Err(Unread { why: "it has more rows than any request a server takes", rows }),
-            Ok(rows) if held.rows.saturating_add(rows) > most.rows_together() => {
-                held.full = true;
-                Err(TOGETHER.into())
-            }
-            Ok(rows) => {
-                held.rows += rows;
-                Ok((payload, rows))
-            }
-            Err(why) => Err(why),
-        },
-        // Larger than the room there is left, where that is less than
-        // one request may be.
-        Err(crate::wire::InflateError::TooLarge) if room < most.inflated => {
-            held.full = true;
-            Err(TOGETHER.into())
-        }
-        Err(crate::wire::InflateError::TooLarge) => Err("it is larger than any request a server takes".into()),
-        Err(_) => Err("it does not decompress".into()),
+    let read = read?;
+    if held.rows.saturating_add(read.rows) > most.rows_together() {
+        held.full = true;
+        return Err(TOGETHER.into());
     }
+    held.rows += read.rows;
+    Ok(read)
 }
 
 /// The file at `path` and its bytes as they read, with how far its file
@@ -2034,7 +2097,11 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Resu
             format!("the request at byte {begins} is whole by its checksum{rows} and does not read back as a request")
         };
         match whole {
-            Ok((payload, rows)) => {
+            Ok(Request { payload, rows, after }) => {
+                if let Some(After { bytes, rows: others }) = after {
+                    let others = others.map_or("whose rows could not be counted".to_string(), |rows| format!("with {rows} rows"));
+                    eprintln!("the request at byte {begins} of {} is a gzip body of several members, of which 1.0.1 and earlier took the first and answered for all: all of them are no request this server takes. What it begins with is replayed, {rows} rows, and the {bytes} bytes after that, {others}, are left out", path.display());
+                }
                 records += rows;
                 bytes += payload.len();
                 payloads.push(payload);
@@ -3014,6 +3081,80 @@ mod tests {
         let segment = read.segment.unwrap();
         assert_eq!((segment.payloads.len(), segment.records, segment.keys), (3, 51, vec![[3; 16]]));
         assert_eq!(segment.payloads[1].len(), bytes);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A body is what all of its gzip members or zstd frames hold, taken as
+    /// read back: of a request that was logged as it arrived, the rows
+    /// counted when it was answered are those that are replayed.
+    #[test]
+    fn a_body_of_several_members_is_read_back_as_it_was_taken() {
+        let shape = crate::batch::Shape::Otel;
+        for encoding in [Encoding::Gzip, Encoding::Zstd] {
+            let (a, b, c) = (request(20), request(3), request(30));
+            let body = [&a, &b, &c].map(|part| crate::bench::compress(encoding, part).unwrap()).concat();
+            let taken = crate::wire::inflate(encoding, Bytes::from(body.clone()), 1 << 20).unwrap();
+            assert_eq!(shape.count_rows(&taken).unwrap(), 53);
+            let (dir, path) = file_of("members", &[&frame_of(&body, encoding, Some([1; 16])), &frame_of(&b, Encoding::Identity, None)]);
+            let read = read_back(&path, shape, &stopping(&path)).unwrap();
+            assert_eq!((read.torn, past(&read), read.deleted), (0, 0, false));
+            let segment = read.segment.unwrap();
+            assert_eq!((segment.payloads, segment.records), (vec![taken, b.clone()], 56));
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// 1.0.1 and earlier took of a gzip body its first member, counted that
+    /// and answered for it, whatever came after. Its log holds such bodies:
+    /// what was acknowledged is replayed.
+    #[test]
+    fn a_body_that_was_taken_by_its_first_member_is_replayed_for_no_less() {
+        let shape = crate::batch::Shape::Otel;
+        let zip = |part: &[u8]| crate::bench::compress(Encoding::Gzip, part).unwrap();
+        let (a, b, after) = (request(3), request(2), request(4));
+        // A mebibyte of nothing, and three of rows.
+        let nothing = zip(&vec![0; 1 << 20]);
+        let empties = zip(&crate::room::tests::request(shape, 10, 90_000, &[]));
+        let most = Most { inflated: 8 << 20, rows: 200_000, together: 64 << 20, ..Most::written_down() };
+        let both = Bytes::from([&a[..], &b[..]].concat());
+        for (body, rows, replayed, others, what) in [
+            (zip(&a), 3, &a, None, "one member"),
+            ([zip(&a), zip(&b)].concat(), 5, &both, None, "two that are requests"),
+            ([zip(&a), b"\n".to_vec()].concat(), 3, &a, None, "a new line after it"),
+            ([zip(&a), b"\r\n".to_vec()].concat(), 3, &a, None, "the same of two bytes"),
+            ([zip(&a), vec![0; 600]].concat(), 3, &a, None, "bytes to a block's end"),
+            ([zip(&a), b"{\"resourceLogs\": []}".to_vec()].concat(), 3, &a, None, "text after it"),
+            ([zip(&a), zip(&b), b"\n".to_vec()].concat(), 5, &both, None, "a new line after two"),
+            ([zip(&a), zip(&b), zip(&b)[..20].to_vec()].concat(), 5, &both, Some(None), "a third that is cut short"),
+            ([zip(&a), zip(b"no request at all")].concat(), 3, &a, Some(None), "a second that is no request"),
+            ([zip(&a), nothing.repeat(9)].concat(), 3, &a, Some(None), "more bytes than a request may be"),
+            ([zip(&a), empties.repeat(3)].concat(), 3, &a, Some(Some(270_000)), "more rows than a request may have"),
+        ] {
+            // Followed from the file's beginning, and found after damage.
+            for damaged in [&[][..], &[0xff; 9]] {
+                let (dir, path) = file_of("first-member", &[damaged, &frame_of(&body, Encoding::Gzip, Some([1; 16])), &frame_of(&after, Encoding::Identity, None)]);
+                let at = AtDamage { most, ..if damaged.is_empty() { stopping(&path) } else { going_on(&path) } };
+                let read = read_back(&path, shape, &at).unwrap();
+                assert_eq!((read.torn, past(&read)), (0, damaged.len() as u64), "{what}");
+                let segment = read.segment.unwrap();
+                assert!(segment.payloads == [replayed.clone(), after.clone()], "{what}: {:?}", segment.payloads.iter().map(Bytes::len).collect::<Vec<_>>());
+                assert_eq!((segment.records, segment.keys.len()), (rows + 4, 1), "{what}");
+                // Where that is the first alone, what is left out is known,
+                // for the start to say.
+                let data = Bytes::from([damaged, &frame_of(&body, Encoding::Gzip, None)].concat());
+                let read = request_of(&data, &read_through(&data).frames[0], shape, &most, &mut Together::default()).ok().unwrap();
+                let kept = zip(&a).len() + if rows > 3 { zip(&b).len() } else { 0 };
+                let left = others.map(|rows: Option<u64>| (body.len() - kept, rows));
+                assert_eq!(read.after.map(|after| (after.bytes, after.rows)), left, "{what}");
+                std::fs::remove_dir_all(&dir).ok();
+            }
+        }
+        // One member is what was taken, however much a server was told it
+        // may hold: only what was found is held to what this one is told.
+        let most = Most { inflated: 1 << 10, rows: 10, ..most };
+        let one = zip(&crate::room::tests::request(shape, 10, 90_000, &[]));
+        let (dir, path) = file_of("one-member", &[&frame_of(&one, Encoding::Gzip, None)]);
+        assert_eq!(read_back(&path, shape, &AtDamage { most, ..stopping(&path) }).unwrap().segment.unwrap().records, 90_000);
         std::fs::remove_dir_all(&dir).ok();
     }
 
