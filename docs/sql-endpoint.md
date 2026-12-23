@@ -746,7 +746,8 @@ Parquet file, and curl and `http.client` both said the reply ended short.
     the different ones of 600 values of 3 MB end one of 8 GiB;
   - several questions at once for whole rows of a table that an earlier
     release wrote, with rows of megabytes close together: four over 480 rows
-    of 8 MB among 1.8 million end one of 8 GiB, and one at a time is answered;
+    of 8 MB among 1.8 million end one of 8 GiB, two are mostly refused, and
+    one at a time is answered;
   - a grouping by keys of kilobytes on a small reader: what it kept is
     written out and copied in one step at its end;
   - long answers sent as their rows are read, to many askers slow to take

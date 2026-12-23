@@ -62,7 +62,7 @@
   - `select count(distinct body)` over 180,000 different texts of 100 KB, 18
     GB of them, on a reader of 48 GiB: answered in 5 of 9 runs, at 29 to 31
     GiB, and by 1.0.1 in 3 of 3, at 40 to 43. Over 30,000 prompts of 64 KB,
-    1.9 GB of them, on one of 8 GiB: in 3 of 8, and by 1.0.1 in 7 of 8. The
+    1.9 GB of them, on one of 8 GiB: in 4 of 16, and by 1.0.1 in 15 of 16. The
     same count of 6,000 values of 3 MB on one of 48 GiB: in none of 6, and by
     1.0.1 in 1 of 3.
   - `select distinct v ... order by v limit 1000` over 1,000 values of 3 MB on
@@ -70,9 +70,6 @@
     memory in hand, and answered by 1.0.1 in 5 of 10, with nearly all of it.
     Over 1,500 of them on one of 32 GiB: answered in 4 of 6, and by 1.0.1 in 5
     of 5.
-  - Each user's latest prompt by `row_number()` over seven tenths of those
-    30,000 prompts, on a reader of 8 GiB: in none of 8, and by 1.0.1 in 2 of
-    8. Over six tenths both answered every time.
   - The first or last long text of each group, over a table of few files
     ("Many long rows are read and put together by the text they hold", under
     Fixed, has the setting that answers it).
@@ -2801,8 +2798,10 @@
   - Several questions at once for whole rows of a table that an earlier
     release wrote, with rows of megabytes close together. Of one with 480 rows
     of 8 MB among 1.8 million, four askers of one user's rows each end a
-    reader of 8 GiB, and 1.0.1 with them; one at a time is answered. A higher
-    `--questions-memory-mib` does not help.
+    reader of 8 GiB, and 1.0.1 with them; one at a time is answered. Two at
+    once end none and are mostly refused: 3 answers and 85 refusals in 12 s,
+    or 5 and 22 with `--memory-high-mib` at the value of `--memory-full-mib`.
+    A higher `--questions-memory-mib` does not help.
   - A grouping by long keys on a small reader. Where one key in eleven is of
     39,000 bytes and those come first in order, one question for the first
     1,000 ended a reader of 4 GiB in 11 of 268 runs, and 1.0.1 in 10 of 10; it
@@ -2831,17 +2830,22 @@
 - **A reader past `--memory-high-mib` that serves everyone.** Asked more heavy
   questions than it has memory for, it reads one row group at a time and
   answers next to nobody for as long as that lasts, a question of 5 ms after
-  up to 43 s; so it is in 1.0.0 and 1.0.1. With `--memory-high-mib` at the
+  up to a minute; so it is in 1.0.0 and 1.0.1. With `--memory-high-mib` at the
   value of `--memory-full-mib` questions are refused instead of all waiting,
-  and others are answered; 1.0.1 set so refused thousands meanwhile.
-  `siglake_query_scans_waiting_row_groups` shows it ([what a reader
+  and others are answered. A reader that is ended without it is ended with it.
+  1.0.1 can be set so too: with 24 askers of a funnel over many steps and 15
+  of short questions it answered the short ones 3,600 to 3,700 times in 110 s
+  where it had 250, and the funnels no more often (5 and 6 times). No other
+  load was run on a 1.0.1 set so. `siglake_query_scans_waiting_row_groups`
+  shows where a reader stands still ([what a reader
   holds](docs/running.md#what-a-reader-holds)).
 - **A grouping by names of megabytes, counted as what they are.** `select
   service_name, cast(date_trunc('hour', timestamp) as bigint), count(*) from
   logs group by 1, 2` was refused (507) by a reader of 6 GiB with nobody else
   asking, over 40,000 rows in 3 files, merged, with two service names of 2
-  MiB. It was seen once and not looked into. It is as if a text that a file
-  has once were counted for every row that has it.
+  MiB. It was seen four times, only where a service's name is megabytes long.
+  It is as if a text that a file has once were counted for every row that has
+  it.
 - **A reader that is asked about many workspaces and stays as quick.** What
   every question costs grows with the workspaces the reader was asked about
   since it started, whatever the size of the catalog. One asker's `select 1`

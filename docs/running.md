@@ -2905,18 +2905,22 @@ too. One row group at a time is read in the whole reader, and every other
 waits for its turn: with 24 askers of a funnel over many steps and 15 of short
 questions, a reader of 8 GiB gave no more than five answers to the first in
 110 s and 2 to 4 a second to the others, one of which waited 43 s for what
-takes 5 ms. It is so in every release. `siglake_query_scans_waiting_row_groups`
-in the thousands, with most of the processors idle, is that. More memory or
-more readers are what it wants, and fewer questions at once (`--max-questions`,
-[holding long questions apart](#holding-long-questions-apart)) keep it off.
+takes 5 ms; 55 s has been seen. It is so in every release.
+`siglake_query_scans_waiting_row_groups` in the thousands, with most of the
+processors idle, is that. More memory or more readers are what it wants, and
+fewer questions at once (`--max-questions`, [holding long questions
+apart](#holding-long-questions-apart)) keep it off.
 
 Where that is seen, `--memory-high-mib` at the value of `--memory-full-mib`
 (7680 on a reader of 8 GiB) has questions refused instead of all waiting:
 under the same load a reader gave 47 answers to the funnels and 5,400 to the
 others in 110 s, for 3 and 349, and no ordinary question was seen to wait
-longer than 2 s. No reader was ended by it in the thirteen loads that were
-tried. That is of this release: 1.0.1 set so refused thousands of questions
-meanwhile.
+longer than 2 s. It ends no reader that lived without it in the loads that
+were tried, and it saves none: 48 counts at once of 600 values of 3 MB ended a
+reader of 8 GiB with it (4 of 5) as without (5 of 5). A reader of 1.0.1 can be
+set so too: under the same load it answered the others 3,600 to 3,700 times
+where it had 250, and the funnels no more often (5 and 6 times). No other load
+was run on a 1.0.1 set so.
 
 What a question gives back is the allocator's before it is the system's
 again. The allocator has no clock of its own. What is freed waits in
