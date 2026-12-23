@@ -812,7 +812,8 @@ impl Written {
         // A `case` is held twice, and made twice, for the columns it names
         // are numbered anew within it ([`Cases`]).
         let cased = size.arms * if kept { 280.0 } else { 240.0 };
-        self.held += branches * (1.75 * size.parts + (each * (size.calls - size.fetched) + fetched * size.fetched).max(cased));
+        let planned = branches * (1.75 * size.parts + (each * (size.calls - size.fetched) + fetched * size.fetched).max(cased));
+        self.held += planned.max(OPENED_AT_ONCE * size.parts);
     }
 
     /// One side of a comparison, said so many `times`.
@@ -1763,6 +1764,14 @@ fn asked_of(expr: &Expr, within: &[(f64, f64)]) -> (f64, f64) {
     }
 }
 
+/// What each part of what is taken down holds in the files that are read at
+/// once, reckoned as [`Written::held`] is: it is made anew for each file as that
+/// is opened, whole and not shared, on every thread of a reader. This is of
+/// sixteen threads, whatever a reader has, so that no reader refuses what
+/// another answers. `a + a` in each of 18 `with`s and then a `max` holds 1.1 GiB
+/// over 44 files, and in each of 21 held 7.4.
+const OPENED_AT_ONCE: f64 = 14.0;
+
 /// The most parts of what a scan's filter compares that are said as they are, a
 /// `case` counted twice. Few comparisons as they are typed have as many.
 const SAID_WHOLE: f64 = 1_000.0;
@@ -1994,14 +2003,17 @@ mod tests {
     fn what_passes_is_what_is_said_to_pass() {
         for (step, asks, most) in [
             (TWICE, &["select a from LAST where a = 8"][..], 16),
-            (TWICE, &["select max(a) from LAST", "select a from LAST order by a limit 5"], 21),
+            (TWICE, &["select max(a) from LAST", "select a from LAST order by a limit 5", "select count(*) from (select a = 8 as f from LAST) where f"], 18),
+            // Made whole for each file that is read, on every thread at once.
+            ("select cast(a between a - 1 and a + 1 as int) as a, b from PREV", &["select max(a) from LAST", "select count(*) from (select a = 8 as f from LAST) where f"], 8),
+            ("select a * a - a as a, b from PREV", &["select max(a) from LAST", "select a from LAST order by a limit 5"], 11),
             ("select case when a = '' then null else a end as a, b from PREV", &["select max(a) from LAST", "select count(*) from LAST where a is null"], 15),
             // One more than of attributes, each of which is a function's.
             ("select coalesce(a, b) as a, b from PREV", &["select count(*) from LAST where a = 'x'"], 15),
             ("select coalesce(nullif(trim(a), ''), b) as a, b from PREV", &["select count(*) from LAST where a = 'x'"], 9),
         ] {
             for last in asks {
-                let ask = |n: usize| said(&withs(n, step, last).replacen("select value as a, value + 1 as b from range(0, 2)", if step == TWICE { "select column1 as a, 1 as b from (values (1), (null))" } else { "select column1 as a, column2 as b from (values ('x', 'y'), (null, null))" }, 1));
+                let ask = |n: usize| said(&withs(n, step, last).replacen("select value as a, value + 1 as b from range(0, 2)", if step.contains("a + a") || step.contains("a - ") || step.contains("- a") { "select column1 as a, 1 as b from (values (1), (null))" } else { "select column1 as a, column2 as b from (values ('x', 'y'), (null, null))" }, 1));
                 assert_eq!(ask(most), "", "{step}, {last}, {most}");
                 assert!(ask(most + 1).contains("too large to be planned"), "{step}, {last}, {}", most + 1);
             }
@@ -2163,8 +2175,8 @@ mod tests {
         }
         assert!(said(&format!("explain {}", withs(40, TWICE, "select max(a) from LAST"))).contains("too large to be planned"));
         // Where that is what may be: sixteen of them under a `where`, and
-        // more under what less is worked out of.
-        for (last, most) in [("select count(*) from LAST where a > 5", 16), ("select count(*) from LAST where a > 5 or b = 1", 16), ("select max(a) from LAST", 21), ("select a from LAST order by a limit 3", 21), ("select count(*) from range(0, 9) y join LAST x on x.a = y.value", 16)] {
+        // two more under what less is worked out of.
+        for (last, most) in [("select count(*) from LAST where a > 5", 16), ("select count(*) from LAST where a > 5 or b = 1", 16), ("select max(a) from LAST", 18), ("select a from LAST order by a limit 3", 18), ("select count(*) from range(0, 9) y join LAST x on x.a = y.value", 16)] {
             assert_eq!(said(&withs(most, TWICE, last)), "", "{last}");
             assert!(said(&withs(most + 2, TWICE, last)).contains("too large to be planned"), "{last}");
         }
