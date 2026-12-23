@@ -1272,7 +1272,7 @@ For `siglake query`:
 | `--dictionary-cache-mb` | 256 | Dictionary blocks of the word index kept between questions. |
 | `--keep-no-data` | off | Keep nothing of the files' contents between questions: what the published warm figures are measured with. |
 | `--follow-ms` | 1000 | How often a newer version of each table is looked for. |
-| `--max-seconds` | 300 | The longest a question may run (504). Its asker is told within a tenth of a second of its being over, whatever the question is doing, and the reading of rows for it ends. It does not end the making of a plan, which goes on to its end on one processor, about half a minute at the most of what the reader takes; how soon processors are given back is under "What a question may take" in [sql-endpoint.md](sql-endpoint.md). |
+| `--max-seconds` | 300 | The longest a question may run (504). Its asker is told within a tenth of a second of its being over, whatever the question is doing, and the reading of rows for it ends. It does not end the making of a plan, which goes on to its end on one processor; how soon processors are given back is under "What a question may take" in [sql-endpoint.md](sql-endpoint.md). |
 | `--max-rows` | 100,000 | The most rows of an answer sent whole; a longer one is cut and says so. An answer sent as its rows are read (lines of JSON, an Arrow stream, CSV, a Parquet file) is not cut. |
 | `--max-answer-bytes` | 512 MiB | The most bytes of the rows of an answer sent whole, as they are sent; a longer one is refused (507), and the reader holds no more of its text than this. It holds an answer twice over while it makes the reply: lower it for a reader of little memory. The rows on their way, up to 8,192 at a time, are not in it, and an answer sent as its rows are read has no most ([what a question may take](sql-endpoint.md#what-a-question-may-take)). 0: no most, and one question's answer can take all the memory there is. |
 | `--max-question-bytes` | 1 MiB | The longest question (413). |
@@ -1293,7 +1293,11 @@ For `siglake query`:
 | `--questions-memory-mib` | half of the reader's memory beside what it keeps | What all questions under way may hold together (507 past it): unless told, half of what the machine's memory, or the limit of the container the reader runs in, leaves beside what the reader keeps between questions (the three caches: 2,968 MiB of 8 GiB). The sets of rows a file's index puts together for a question are counted in it. 0 is no most, and a question that needs more than the machine has then ends the reader: with none on a reader of 61 GiB, two questions that count distinct texts over ten billion rows held 23 to 28 GiB after four seconds. |
 | `--scans-memory-mib` | a quarter of the reader's memory beside what it keeps | What the scans of all questions may hold of the row groups they are reading (1,484 MiB of 8 GiB). A row group for which there is no room waits, and those that wait take turns by question ([long questions beside short ones](#long-questions-beside-short-ones)). 0 is no most: 48 askers of questions that read every row then end a reader of 8 GiB. |
 | `--memory-high-mib` | four fifths of the reader's memory | The memory the reader holds past which no row group is started while another is being read. 0: no such mark. |
-| `--memory-full-mib` | fifteen sixteenths of the reader's memory | The memory the reader holds past which a question that asks for more is given up (507), and past which the reader has its allocator hand back what was freed whole before a question is told that it failed: the reply waits for that, not past the question's own time, and the allocator is not asked within a second of the last asking, nor for an asker who has gone. 0: no such mark, and a reader that holds more than it counts is killed at its limit. |
+| `--memory-full-mib` | fifteen sixteenths of the reader's memory | The memory the reader holds past which a question that asks for more is given up (507), and the one that holds the most whether it asks or not, and past which the reader has its allocator hand back what was freed whole before a question is told that it failed: the reply waits for that, not past the question's own time, and the allocator is not asked within a second of the last asking, nor for an asker who has gone. 0: no such mark, and a reader that holds more than it counts is killed at its limit. |
+| `--no-memory-watch` | off | Past that mark give up only a question that asks for more, and not the one that holds the most ([what a reader holds](#what-a-reader-holds)). |
+| `--memory-ahead-ms` | 0 | Go by what the reader would hold in so long at the pace it grows, once it holds half the mark, and not by what it holds. A question that is given up stops a moment later and takes more until then: with 150 a reader of 8 GiB outlived 48 askers at once of a count that ends it at 0. The price is that large questions are given up that would have fitted, one asked alone among them. |
+| `--best-groups` | 10,000 | The most groups that a question with a grouping, an order and a limit (`select distinct v ... order by v limit 100`) keeps alone. What they may take is asked for before the first row, on every thread, whether there are as many or not. One with a higher limit and offset keeps every group there is and is counted what they take, which is slower, and refused where they are more than there is room for. 0: every such question does. |
+| `--batch-text-mib` | 32 | MiB of text that a batch of long rows is to hold where a question reads many: rows of 100 KB are read and put together some 300 at a time, and not by the 8,192 that others are. Of a batch no count is kept, and each thread has some. Less holds less and is slower. |
 
 ## Long questions beside short ones
 
@@ -1985,7 +1989,10 @@ does not take a reader out for one asker's question.
   and `_eased_s` (those that waited for the reader to hold less than
   `siglake_query_memory_high_bytes`), and
   `siglake_query_memory_full_refusals` (times a question asked for more
-  past `siglake_query_memory_full_bytes`). A reader whose scans wait for
+  past `siglake_query_memory_full_bytes`), with
+  `siglake_query_memory_full_given_up` (questions given up there for holding
+  the most) and `siglake_query_memory_full_let_go` (times what the reader
+  keeps was let go of for it). A reader whose scans wait for
   long, or that gives questions up for memory, wants more memory or more
   readers beside it.
 
@@ -2826,14 +2833,16 @@ To see what holds a server's or a reader's memory:
   for as long as the file is read by it. A question for which there is no
   room is given up (507) and the others go on.
 - **The first rows of what a question makes**, which has no most in this
-  release. Rows are made up to 8,192 at a time and counted after, by
+  release. Rows are made up to 8,192 at a time, fewer where they are long
+  (`--batch-text-mib`), and counted after, by
   `--questions-memory-mib` where they are sorted or grouped and by
   `--max-answer-bytes` where they are the answer. Of a table's rows that is
   little. Of a function that makes much of little it is not: ten columns of
   `repeat('x', 200000)` held some 15 GB before the question was refused, one
   row of `array_repeat` 5.5 GB, and a list of a constant worked out while
   its question was planned 12.6 GB; four of the first at once are more than
-  a machine of 64 GiB has, and end the reader. One whose askers are not all
+  a machine of 64 GiB has, and end the reader, and one of them ends a reader
+  of 8 GiB, before the watch below can stop it. One whose askers are not all
   trusted is given fewer questions at once (`--max-questions`) and a limit
   on memory of its own, so that it ends alone and is started again.
 - **What its scans are reading**, which has a room for all of them together
@@ -2847,16 +2856,28 @@ To see what holds a server's or a reader's memory:
   ([long questions beside short ones](#long-questions-beside-short-ones)).
   A question whose answer is read slowly keeps the room of the row
   groups it has open until it ends or runs out of time (`--max-seconds`).
+- **An entry for each table it was ever asked about**, where it finds its
+  tables through the catalog: it lets go of none until it ends, and every
+  question reads the counters of all of them as it begins and as it ends. One
+  asker's `select 1` took 0.14 ms after one workspace, 42 ms after 1,000, 0.2
+  s after 4,000 and 1.0 s after 16,380, with the three tables of each asked
+  once, and the reader held 96 MiB, 376 MiB, 1.1 GiB and 4.0 GiB: some 21
+  microseconds a question and 82 KiB for a table. 1.0.1 and earlier have it
+  too. No setting removes it and a new reader starts empty: start one that
+  serves many workspaces anew from time to time, or give each reader of a
+  fleet a bounded set of them. The next release is to mend it.
 - **What is not counted**: what is fetched from the store for an index and
   has not yet become sets of rows, what each stream of each question has
   set up, an answer being sent, and what the allocator holds beyond what is
-  in use. It is not little: asked one at a time, each of a reader just
-  started that keeps nothing, the hard corpus's 57 questions had their
-  readers hold 13.4 GiB more than before the question, summed, where 4.8
-  GiB were counted for them (a part of the difference is what a reader
+  in use. Nor all that the steps take: long texts that a scan has read and
+  copied out are some 2.3 GiB in a reader of 8 GiB, a third of it beyond what
+  its scans' room counts. It is not little: asked one at a time, each of a
+  reader just started that keeps nothing, the hard corpus's 57 questions had
+  their readers hold 13.4 GiB more than before the question, summed, where
+  4.8 GiB were counted for them (a part of the difference is what a reader
   reads once of a table).
 
-So two rules go by the memory the process holds (its resident memory, as
+So three rules go by the memory the process holds (its resident memory, as
 the system says it), whatever is counted:
 
 - Past four fifths of the reader's memory (`--memory-high-mib`) no row
@@ -2865,6 +2886,29 @@ the system says it), whatever is counted:
 - Past fifteen sixteenths (`--memory-full-mib`) no question is counted
   more: the one that asks for more is given up (507), and what it held is
   given back.
+- Past it the question that holds the most is given up as well, whether it
+  asks or not (`--no-memory-watch` does without). A thread of the reader's
+  own looks every 10 ms while questions are under way, every 2 ms past three
+  quarters of the mark. Which question holds the most the allocator tells: it
+  counts what each one's tasks take and give back, whatever step they are in.
+  What a question held is taken to be on its way back for up to 0.4 s before
+  another is given up. Where the memory is not the questions', what the
+  reader keeps between them is let go of instead. `/metrics` counts both
+  (`siglake_query_memory_full_given_up`, `siglake_query_memory_full_let_go`),
+  and the refusal says what the question held. It is the last line: a step
+  is not stopped in the middle, and [what can still end a
+  reader](sql-endpoint.md#what-a-question-may-take) is told there.
+
+A reader past the first mark that is asked more heavy questions than it has
+memory for answers next to nobody for as long as that lasts, short questions
+too. One row group at a time is read in the whole reader, and every other
+waits for its turn: with 24 askers of a funnel over many steps and 15 of short
+questions, a reader of 8 GiB gave no more than five answers to the first in
+110 s and 2 to 4 a second to the others, one of which waited 43 s for what
+takes 5 ms. It is so in every release. `siglake_query_scans_waiting_row_groups`
+in the thousands, with most of the processors idle, is that. More memory or
+more readers are what it wants, and fewer questions at once (`--max-questions`,
+[holding long questions apart](#holding-long-questions-apart)) keep it off.
 
 What a question gives back is the allocator's before it is the system's
 again. The allocator has no clock of its own. What is freed waits in
@@ -3034,16 +3078,16 @@ all that is read kept (Hippodrome 20.2 and 20.9 ms against 20.1 and 20.5,
 the hard corpus 18.8 and 21.3 against 21.2 and 19.7).
 
 The group's count is more than the process's own memory by the transparent
-huge pages the allocator has given back in part: a huge page is counted
-whole until all of it is given back. With `MIMALLOC_ALLOW_THP=0` in the
-reader's environment the two are the same, and the manifests set it for
-the reader pods. It costs the benchmarks' questions nothing cold or under
-the warm rule, and a twentieth with all that is read kept. The allocator
-gives memory back to the system a second after it is free
-(`MIMALLOC_PURGE_DELAY`, in milliseconds). A quarter of a second costs
-nothing that was measured (the 57 from 48 askers at 59.1 and 58.6 answers
-a second against 60.4 and 58.3, one asker's times the same) and is not
-set; at once (0) cost more than a fifth of the answers a second (45.5
+huge pages the allocator has given back in part: a huge page is counted whole
+until all of it is given back. With `MIMALLOC_ALLOW_THP=0` in the reader's
+environment the two are the same, and the manifests set it for the reader
+pods: set it for any reader that is given a limit. It costs the benchmarks'
+questions nothing cold or under the warm rule, and a twentieth with all that
+is read kept. The allocator gives memory back to the system a second after it
+is free (`MIMALLOC_PURGE_DELAY`, in milliseconds). A quarter of a second
+costs nothing that was measured (the 57 from 48 askers at 59.1 and 58.6
+answers a second against 60.4 and 58.3, one asker's times the same) and is
+not set; at once (0) cost more than a fifth of the answers a second (45.5
 against 58.9).
 
 How it came to this. Before 0.1.0-test.8 what an index holds was counted
@@ -3063,8 +3107,8 @@ seconds. That release counted it, and its readers were killed still:
   without, in the same time (3.5 and 3.6 s against 3.7 and 3.5). It is
   off.
 - With all that, the mix of both loads still ended a reader of 8 GiB,
-  which then held far more than it counted. Hence the two rules that go
-  by what the process holds, and the rule of a MiB.
+  which then held far more than it counted. Hence the first two rules that
+  go by what the process holds, and the rule of a MiB. The third is 1.0.2's.
 
 ## Kubernetes
 

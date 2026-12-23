@@ -54,6 +54,18 @@
   the memory lasted: a column doubled in more than 20 `with`s one upon
   another and then filtered by is one. The bounds are in "What a question
   may take" in docs/sql-endpoint.md, and why is under Fixed.
+- **A question that takes nearly all of a reader's memory may be refused**
+  (507, kind `memory`), where 1.0.1 answered it or was ended by it: more of
+  what questions take is counted, and the one that holds the most is given up
+  where the reader comes near the end of its memory. `select count(distinct
+  body)` over 180,000 different texts of 100 KB, 18 GB of them, is one on a
+  reader of 48 GiB: it was answered before these changes, and held 36 to 41
+  GiB. A sort asks for about twice what it holds, so some are refused with
+  less in hand: `select distinct v ... order by v limit 1000` over 1,500
+  values of 3 MB on a reader of 32 GiB, and over 1,000 of them on one of 16
+  GiB, which were answered at 21 and 14 GiB. Ask for fewer rows or a lower
+  `limit`, or give the reader more memory (`--questions-memory-mib` where it
+  has it). Why is under Fixed.
 - **A gzip body with bytes after its end is refused** (400, or 413 where
   the last four of them say a size that is too large), where 1.0.1 passed
   over them: a new line that a script put after the compressed bytes, for
@@ -2511,7 +2523,7 @@
   without them has the row groups it had. What is left: an answer's rows in
   one order are put together once they are found, and where those hold more
   than 2 GiB of one column (the latest 300 with 7 MB each) the question is
-  told `Offset overflow error`.
+  refused for memory (507), in words that say what to ask for instead.
 - **A long attribute of each of many pods is in a file once.** A file kept
   the different values of a column up to 8 MiB in a row group and wrote the
   rest in every row, in 1.0.0 and 1.0.1 as well. Fleets whose pods say what
@@ -2533,6 +2545,9 @@
   each, as they are with no limit at all, where they were 35 and 52; what is
   merged is half to four fifths of its files; and the two of random bytes are
   0.1 GB and end nothing. Where rows say it fewer times the file is as it was.
+  A reader has such values in memory whole before the first row of a row
+  group, some 200 MB for a fleet of many such pods, and counts them to what
+  its scans hold.
 - **A question that is a long chain is answered or refused, and no longer
   ends the reader.** In 1.0.0 and 1.0.1 anyone who might ask at all could end
   a reader with one question of 2 KB, and every other asker's question with
@@ -2669,9 +2684,136 @@
   (507, kind `memory`) where they are more than it may hold. A question given
   up is planned to its end still, which here is a few tenths of a second: the
   twelve held 2.7 GiB at the most.
+- **What a large limit or offset takes is counted before it is taken.** A
+  question for the first groups in an order (`select distinct v ... order by v
+  limit n`, `select v, max(t) ... group by v order by 2 desc limit n`) keeps
+  those alone, in a step that makes room for all of them, an offset's too, on
+  each of its streams before the first row, 550 bytes each, and counts none of
+  it. In 1.0.0 and 1.0.1 anyone who might ask could end a reader with one such
+  question, whatever the table: a limit of a hundred million, or an offset of
+  10^12, did it every time over a table of one file with ten rows, and an
+  offset of a million over one of many files. Sixteen askers at once of the
+  first 10,000 of six million values did it to a reader of 8 GiB in a tenth of
+  a second. What the best groups may take, with twice the length of their
+  texts, is asked of the question's memory now before the first row, and they
+  are kept on fewer streams. Where there is no room for that, or where limit
+  and offset are more than 10,000 (`--best-groups`), every group is kept and
+  counted, as for any grouping, and the question answered or refused in order.
+  The sixteen are answered at 2.6 GiB, and sixty at 4.7; the offset of a
+  million at 1.5 GiB in a second. **What it costs** is with long keys and a
+  large limit: each such question asks for 576 bytes and twice the key's
+  length for each group of its limit, on seven streams for every eight
+  threads. Of keys of 1,000 bytes and a limit of 10,000 a reader of 8 GiB on
+  16 processors has room for eight at once, and of sixteen asked together
+  between two and all were answered.
+- **The question that holds the most is given up before the system ends the
+  reader for it.** Some steps of a question take memory that they do not
+  count. In 1.0.0 and 1.0.1 one question at such a step (`array_agg` of long
+  texts) could have a reader of 8 GiB ended by the kernel within seconds, and
+  every other asker's question with it. A thread of the reader's own looks at
+  the memory it holds now, and past `--memory-full-mib` the question that
+  holds the most, as the allocator tells it, is given up: 507, kind `memory`,
+  with what it held. The others go on. It is the last line and no bound ("Not
+  in it yet"): `array_agg` of 180,000 texts of 100 KB was given up on 8
+  readers of 8 GiB and ended 3. `--no-memory-watch` does without it,
+  `--memory-ahead-ms` has it look ahead, and `/metrics` counts what it does
+  (`siglake_query_memory_full_given_up`, `siglake_query_memory_full_let_go`).
+- **Many long rows are read and put together by the text they hold.** A
+  question read 8,192 rows at a time however long they were, in 1.0.0 and
+  1.0.1 as well: rows of 8 MB, 960 of them among a million, had one question
+  for all that one user's rows say hold 6 GiB, and four askers of it ended a
+  reader of 8 GiB. As many rows are read and put together now as hold 32 MiB
+  of long text (`--batch-text-mib`), by what the file says of the pages that
+  are read, and as many as ever where long texts are few. And a batch is
+  counted as what it holds: Parquet's reader makes room for one by the average
+  of the page, so that short rows before long ones in their page were counted
+  as if they were long, and one such question over 480 rows of 8 MB among 1.8
+  million was refused or answered by where in a page they began. It is counted
+  at half of what it was, and holds what it held. **What it costs** is on a
+  table whose row groups hold over a gibibyte of one column in rows of
+  megabytes. Whole rows chosen from every page of it take 2.4 to 3.9 s where
+  they took 0.4 to 1.0, at 0.5 to 0.7 GiB where they held 2.5 to 6; sixteen
+  such askers were all answered, of files this release wrote. The time goes to
+  the number of batches: 125,000 of 8 rows over 29 columns where there were
+  124. And the latest few rows, where the newest pages hold such rows, take
+  0.7 s where they took a hundredth. A table of ordinary records with one of a
+  megabyte here and there is read as it was.
+- **More text than a column can hold is refused as memory.** A step that came
+  to more than 2 GiB of text in one column of one batch, as `array_agg` of
+  long texts or `a || b` does, had its question refused as the asker's fault
+  (400) or as a failure of the reader's (500), by which step it was. It is
+  507 now, kind `memory`, and says what to ask for instead.
 
 ### Not in it yet
 
+- **A bound on all that questions take.** What can still end a reader that is
+  given a limit by its container, in 1.0.0 and 1.0.1 as well:
+  - One call that makes one huge value, or a long one for each row: `range`,
+    `generate_series`, `repeat`, `lpad`, `rpad`, `array_resize`,
+    `array_repeat`, and what is built of them. `select range(0, 2147483647)`
+    and `select max(length(repeat(body, 200000))) from logs` each end a reader
+    of 8 GiB within four seconds. That is one step, in which nothing is counted
+    and nothing can be stopped, so giving up the question that holds the most
+    does not help. A reader whose askers are not all trusted is given a limit
+    of its own, so that it ends alone and is started again.
+  - Another step that takes gigabytes in one go. `a.b || c.b` of texts of 60
+    KB over a cross join takes a gigabyte on each thread and ends one of 8
+    GiB, and `array_agg` or `string_agg` of more long texts than the reader
+    has memory for can end one.
+  - What is made while a question is planned, which can be given up and does
+    not stop for it.
+  - Many questions at once that take much as they begin: 48 that each count
+    the different ones of 600 values of 3 MB end one of 8 GiB.
+    `--memory-ahead-ms 150` saved it, and gives up large questions that would
+    have fitted.
+  - Several questions at once for whole rows of a table that an earlier
+    release wrote, with rows of megabytes close together. Of one with 480 rows
+    of 8 MB among 1.8 million, four askers of one user's rows each end a
+    reader of 8 GiB, and 1.0.1 with them; one at a time is answered. A higher
+    `--questions-memory-mib` does not help.
+  - A grouping by long keys on a small reader. Where one key in eleven is of
+    39,000 bytes and those come first in order, one question for the first
+    1,000 ended a reader of 4 GiB in 10 of 220 runs, and 1.0.1 in 10 of 10; it
+    is given up in the others. What the grouping kept is written out and
+    copied in one step at its end, a gigabyte in a tenth of a second, after
+    the reader was past its mark. So it is where there is no room for the best
+    groups and every group is kept. Of values of 3,900 bytes, sixteen askers
+    at once of the first 10,000 ended a reader of 8 GiB in 1 of 13 runs, and
+    this release's program before these changes in 3 of 3. A reader of 4 GiB
+    that serves groupings over long keys can set `--memory-full-mib` to three
+    quarters of its memory (3072): the question that could end it was then
+    refused in order in 80 of 80 runs. With 16 heavy questions at once, one of
+    them may be refused that would have been answered. No other size was
+    measured.
+
+  "What a question may take" in docs/sql-endpoint.md says what to give such a
+  reader.
+- **A place in line for questions that find no room.** One that needs more
+  than is free is refused at once and does not wait for the others to end. So
+  of many groupings at once with long keys and a large limit fewer are
+  answered than there is time for, and at times none: one that finds no room
+  for its best groups keeps every group and fills the room for the others.
+  Sixteen askers of the first 10,000 of keys of 250 bytes on a reader of 4 GiB
+  had 7 answers in one run and none in two others.
+- **A reader past `--memory-high-mib` that serves everyone.** Asked more heavy
+  questions than it has memory for, it reads one row group at a time and
+  answers next to nobody for as long as that lasts, a question of 5 ms after
+  up to 43 s; so it is in 1.0.0 and 1.0.1.
+  `siglake_query_scans_waiting_row_groups` shows it ([what a reader
+  holds](docs/running.md#what-a-reader-holds)).
+- **A reader that is asked about many workspaces and stays as quick.** What
+  every question costs grows with the workspaces the reader was asked about
+  since it started, whatever the size of the catalog. One asker's `select 1`
+  took 0.14 ms after one workspace, 42 ms after 1,000, 0.2 s after 4,000 and
+  1.0 s after 16,380, with the three tables of each asked once, and the reader
+  held 96 MiB, 376 MiB, 1.1 GiB and 4.0 GiB. 1.0.1 has it too: 36 ms, 184 ms
+  and 959 ms, and 4.0 GiB at the last. That is some 21 microseconds a question
+  and 82 KiB for a table. A reader keeps an entry for each table it has found
+  and reads the counters of all of them as a question begins and again as it
+  ends, for the few that the question's `stats` say. No setting removes it,
+  and a new reader starts empty: start one that serves many workspaces anew
+  from time to time, or give each reader of a fleet a bounded set of them. It
+  is for the next release to mend.
 - **A live tail, and a query language for metrics.** 1.0.0's list
   planned both for 1.0.2. Neither is in it, and no release is named for
   either: metrics are asked in SQL, and rows that came since a question

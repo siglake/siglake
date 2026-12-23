@@ -319,7 +319,7 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 | questions of one workspace answered at once | `questions_at_once` in the file of limits (`--limits`) | no most | 429, kind `busy`, `Retry-After: 1` |
 | long questions answered at once | `--long-questions`, where `--long-mib` or `--long-rows` says what a long question is | no most, and no question is long | 503, kind `long`, `Retry-After` of 3 to 8 seconds, after waiting `--long-wait-ms` for a place |
 | memory the questions under way hold together | `--questions-memory-mib` | half of the reader's memory beside what it keeps | 507, kind `memory` |
-| memory the reader holds, whatever is counted | `--memory-full-mib` | fifteen sixteenths of the reader's memory | 507, kind `memory`, for a question that asks for more past it |
+| memory the reader holds, whatever is counted | `--memory-full-mib` | fifteen sixteenths of the reader's memory | 507, kind `memory`, for a question that asks for more past it, and for the one that holds the most |
 
 0 for any of the reader's own means no most.
 
@@ -392,12 +392,13 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   rows, and is as long a text as JavaScript holds in Chrome or in Node. Three
   things it does not bound:
   - *The rows on their way.* They are made a batch at a time, of up to 8,192
-    rows, and counted after. That is little of a table's rows. Of a function
+    rows, and counted after. That is little of a table's rows, and where they
+    are long fewer are read at a time (`--batch-text-mib`). Of a function
     that makes each of megabytes it is not: ten columns of `repeat('x',
     200000)` had a reader hold 15.8 GB before the first batch was counted and
     the question refused. Nor of what a question makes of its own constants,
     which is worked out while it is planned: a list of 3,000 times one text
-    of a million letters took 12.6 GB.
+    of a million letters took 12.6 GB. Either ends a reader that has less.
   - *An answer sent as its rows are read* (`application/x-ndjson`, an Arrow
     stream, CSV, a Parquet file). It may be of any length, and the reader
     holds about four batches of it for as long as its asker is slow to take
@@ -532,7 +533,9 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   And since a reader holds more than it
   counts, a question that asks for more while the reader holds nearly all
   its memory (`--memory-full-mib`) is given up the same way, whatever the
-  counts say ([what a reader holds](running.md#what-a-reader-holds)).
+  counts say, and so is the one that holds the most, whether it asks or not
+  ([what a reader holds](running.md#what-a-reader-holds)). Not every step
+  counts what it takes: "What can still end a reader", below.
   The most is for all of them together, so a question may be given up
   for what others hold. What a question held is given back as its tasks
   end, which is after the reader has let go of it and not at once: with
@@ -554,7 +557,7 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   or one whose earlier steps have all ended. What the steps it builds
   then ask for is refused, and on a reader with a most
   (`--questions-memory-mib`, as it has unless told otherwise) nothing
-  more can happen: every step asks before it first takes. A sort asks
+  more can happen: every step that counts asks before it first takes. A sort asks
   for its first rows and ends at the refusal with nothing in hand (it
   takes without asking only for rows it was given room for before, as it
   writes them out). The nested loop join whose left side loads after
@@ -718,6 +721,47 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   machine has ends the reader. The reader says at `/metrics` the most its
   questions may hold and the most they have held since it started, which
   is what to set another figure from.
+- **What can still end a reader.** Some steps take memory that nothing counts,
+  and the giving up of the question that holds the most is the last line and
+  no bound: the reader looks every few milliseconds, a step cannot be stopped
+  in the middle, and what a question held takes a moment to come back. A
+  reader that is given a limit by its container can be ended by these, in
+  1.0.0 and 1.0.1 as well:
+  - a call that makes one huge value, or a long one for each row, of a short
+    question: `range`, `generate_series`, `repeat`, `lpad`, `rpad`,
+    `array_resize`, `array_repeat` and what is built of them. `select range(0,
+    2147483647)` and `select max(length(repeat(body, 200000))) from logs`
+    each end one of 8 GiB within four seconds;
+  - another step that takes gigabytes in one go: `a.b || c.b` of texts of 60
+    KB over a cross join, a gigabyte on each thread, ends one of 8 GiB, and
+    `array_agg` or `string_agg` of more long texts than the reader has memory
+    for can end one;
+  - what is made while a question is planned, which can be marked as given up
+    and is not stopped by it: calls of a function in one another through many
+    `with`s;
+  - many questions at once that take much as they begin: 48 that each count
+    the different ones of 600 values of 3 MB end one of 8 GiB;
+  - several questions at once for whole rows of a table that an earlier
+    release wrote, with rows of megabytes close together: four over 480 rows
+    of 8 MB among 1.8 million end one of 8 GiB, and one at a time is answered;
+  - a grouping by keys of kilobytes on a small reader: what it kept is
+    written out and copied in one step at its end;
+  - long answers sent as their rows are read, to many askers slow to take
+    them, and many long ones sent whole.
+
+  A reader whose askers are not all trusted is given a limit of its own, so
+  that it ends alone and is started again, and fewer questions at once
+  (`--max-questions`). One that serves many heavy ones is given a lower
+  `--memory-full-mib`, which refuses more of them and sooner: sixteen askers
+  at once of the first 10,000 of two million values of 3,900 bytes had a
+  reader of 8 GiB hold 7.5 GiB at the most at 7,168, with 11 of 80 answered,
+  and up to 7.9 GiB at its default, with 42 of 160. A reader of 4 GiB that
+  serves groupings over long keys can set it to three quarters of its memory
+  (3072): the question that could end it (the first 1,000 of two million keys,
+  one in eleven of them of 39,000 bytes and those first in order) was then
+  refused in order in 80 of 80 runs, against 10 readers ended in 220 at the
+  default. With 16 heavy questions at once, one of them may be refused that
+  would have been answered. No other size was measured.
 - **Questions at once** is four for each thread the reader answers with
   unless told (64 on 16 processors; 0 is no most). Measured on 16
   processors with the 57 questions of a benchmark asked without pause of a
