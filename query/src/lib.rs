@@ -654,7 +654,15 @@ impl Unanswered {
             }
             return Unanswered::Memory(said);
         }
-        if matches!(err.find_root(), E::ArrowError(arrow, _) if too_much_text(arrow)) {
+        let too_much = match err.find_root() {
+            E::ArrowError(arrow, _) => too_much_text(arrow),
+            // One column of a row group, of a file that does not say which of its rows are the long ones.
+            E::ParquetError(parquet) => parquet.to_string().contains(TOO_MUCH_READ),
+            // As some functions say it that put text together.
+            E::Execution(said) => said.ends_with("offset overflow"),
+            _ => false,
+        };
+        if too_much {
             return Unanswered::Memory(anyhow::Error::msg(format!("{TOO_MUCH_TEXT} ({said})")));
         }
         if no_such_table(&err) {
@@ -671,6 +679,10 @@ impl Unanswered {
 /// column of a batch than its 2 GiB ([`too_much_text`]).
 const TOO_MUCH_TEXT: &str = "a step of the question had more than 2 GiB of text to hold in one column at one time, which is more than it can: ask for fewer rows, or for less of each";
 
+/// What Parquet's reader says where the rows it reads at one time hold more
+/// of a column than that.
+const TOO_MUCH_READ: &str = "index overflow decoding byte array";
+
 /// Whether `why` is that a column of a batch came to more text than its
 /// offsets can tell apart, 2 GiB.
 ///
@@ -685,6 +697,8 @@ fn too_much_text(why: &arrow::error::ArrowError) -> bool {
     use arrow::error::ArrowError;
     match why {
         ArrowError::OffsetOverflowError(_) => true,
+        ArrowError::ArithmeticOverflow(said) => said.ends_with("offset overflow"),
+        ArrowError::ParquetError(said) => said.contains(TOO_MUCH_READ),
         ArrowError::ComputeError(said) => said.starts_with("Failed to concatenate column") && said.contains("ffset overflow"),
         _ => false,
     }
@@ -2589,6 +2603,11 @@ mod tests {
         for why in [ArrowError::OffsetOverflowError(2_240_440_400), ArrowError::ComputeError("Failed to concatenate column 'array_agg(t.body)': Offset overflow error: 2240440400".into())] {
             let said = of(why);
             assert!(matches!(said, Unanswered::Memory(_)) && said.to_string().starts_with(TOO_MUCH_TEXT) && said.to_string().contains("2240440400"), "{said:?}");
+        }
+        let read = || parquet::errors::ParquetError::General("index overflow decoding byte array".into());
+        for why in [DataFusionError::from(ArrowError::ArithmeticOverflow("byte array offset overflow".into())), DataFusionError::from(ArrowError::from(read())), DataFusionError::from(read()), DataFusionError::Execution("byte array offset overflow".into())] {
+            let said = Unanswered::of(why);
+            assert!(matches!(said, Unanswered::Memory(_)) && said.to_string().starts_with(TOO_MUCH_TEXT), "{said:?}");
         }
         for why in [ArrowError::ComputeError("Failed to concatenate column 'b': Dictionary key bigger than the key type".into()), ArrowError::ComputeError("Offset overflow error".into()), ArrowError::DivideByZero] {
             assert!(matches!(of(why), Unanswered::Question(_)));
