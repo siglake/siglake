@@ -338,6 +338,7 @@ fn done(metrics: &Metrics) -> serde_json::Map<String, serde_json::Value> {
         ("folds", count(&metrics.folds)),
         ("fold_rows", count(&metrics.fold_rows)),
         ("fold_files", count(&metrics.fold_files)),
+        ("folds_left", count(&metrics.folds_left)),
     ];
     all.into_iter().map(|(name, value)| (name.to_string(), value)).collect()
 }
@@ -711,6 +712,7 @@ async fn compact_table(
                 ..Default::default()
             },
             day_rows: args.fold_day_rows,
+            room: crate::fold::room(),
         }),
     };
     eprintln!(

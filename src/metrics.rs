@@ -401,6 +401,11 @@ counters! {
     folds,
     fold_rows,
     fold_files,
+    /// Folds not made because their rows, with every value written out, are
+    /// more than there is room for ([`crate::fold::Room`]), and those rows,
+    /// which stay in the files they were in: since this server started.
+    folds_left,
+    fold_rows_left,
     /// Bytes appended to the write-ahead log.
     wal_bytes,
     /// Write-ahead log sync calls.

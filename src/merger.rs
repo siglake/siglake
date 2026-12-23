@@ -31,7 +31,8 @@ use tokio::sync::Semaphore;
 
 use crate::batch::Shape;
 use crate::iceberg::{DataFile, LiveFile, ManifestRef, Table};
-use crate::merge::{late_rows_a_day, left_writers, merge_within, newest_ns, of_writer, plan_but, settled, Commit, MergeSource, Merged, PastPositions, Policy, Task, Waiting};
+use crate::fold::TooLong;
+use crate::merge::{fold_of, late_rows_a_day, left_writers, merge_within, newest_ns, of_writer, plan_but, settled, Commit, MergeSource, Merged, PastPositions, Policy, Task, Waiting};
 use crate::metrics::Metrics;
 use crate::sink::{Store, StoredFile};
 
@@ -156,6 +157,11 @@ pub(crate) struct Merger {
     bound_for_positions: u64,
     /// The fewest such a refusal holds them to: [`POSITIONS_BOUND_LEAST`].
     pub(crate) least_for_positions: u64,
+    /// What the rows of a commit are with every value written out, of the
+    /// commits of folds refused for that ([`crate::fold::TooLong`]), and of
+    /// one that was refused by itself more than there is: no fold takes it
+    /// again while this server runs.
+    in_full: HashMap<String, u64>,
     /// What the log was told of each failure, for the tests.
     #[cfg(test)]
     pub(crate) told: Vec<String>,
@@ -450,7 +456,7 @@ impl Merger {
         let least_for_positions = POSITIONS_BOUND_LEAST;
         #[cfg(test)]
         let least_for_positions = BOUND_LEAST_HERE.get();
-        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, stops: false, changed: false, scope: Scope::Own, rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), under_way: 0, old_under_way: 0, old_slot, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), need_said: Default::default(), slots, done_tx, done_rx, after: HashMap::new(), failed: 0, bound_for_positions: 0, least_for_positions, #[cfg(test)] told: Vec::new(), leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0 }
+        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, stops: false, changed: false, scope: Scope::Own, rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), under_way: 0, old_under_way: 0, old_slot, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), need_said: Default::default(), slots, done_tx, done_rx, after: HashMap::new(), failed: 0, bound_for_positions: 0, least_for_positions, in_full: HashMap::new(), #[cfg(test)] told: Vec::new(), leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0 }
     }
 
     /// Take the places for merged files being built, and for merges of old
@@ -702,6 +708,49 @@ impl Merger {
         true
     }
 
+    /// Whether a fold was refused for what its rows are with every value
+    /// written out. One of several commits is planned again as folds of no
+    /// more of them than there is room for ([`Merger::fitting`]), and one of
+    /// a single commit is not made: its rows stay in the files they are in.
+    fn leave_long(&mut self, task: &Task, err: &anyhow::Error) -> bool {
+        let Some(long) = err.downcast_ref::<TooLong>() else { return false };
+        let by_path: HashMap<&str, u64> = long.in_full.iter().map(|(path, bytes)| (path.as_str(), *bytes)).collect();
+        for (manifest, files) in &task.manifests {
+            let bytes = files.iter().map(|file| by_path.get(file.path.as_str()).copied().unwrap_or(0)).sum();
+            self.in_full.insert(manifest.path.clone(), if task.manifests.len() == 1 { u64::MAX } else { bytes });
+        }
+        if task.manifests.len() == 1 {
+            let Tried { files, rows, first, .. } = Tried::of(task);
+            self.metrics.folds_left.fetch_add(1, Relaxed);
+            self.metrics.fold_rows_left.fetch_add(rows, Relaxed);
+            let said = format!("{rows} late rows are not folded into their days ({files} files, the first {first}): {err}. They stay in the files they are in, which a question about any of their days opens. Give this process more room, on a disk that has it, and start it again to have them folded");
+            eprintln!("{said}");
+            #[cfg(test)]
+            self.told.push(said);
+        }
+        true
+    }
+
+    /// A fold as the folds to make of it: of no more commits each than come
+    /// to what there is room for, of those it is known of what they come to.
+    fn fitting(&self, task: Task) -> Vec<Task> {
+        let most = self.cfg.fold.as_ref().map_or(u64::MAX, |fold| fold.room.most());
+        if !task.fold || !task.manifests.iter().any(|(manifest, _)| self.in_full.contains_key(&manifest.path)) {
+            return vec![task];
+        }
+        let (mut folds, mut held) = (vec![Vec::new()], 0u64);
+        for (manifest, files) in task.manifests {
+            let bytes = self.in_full.get(&manifest.path).copied().unwrap_or(0);
+            held = held.saturating_add(bytes);
+            if held > most && !folds[folds.len() - 1].is_empty() {
+                folds.push(Vec::new());
+                held = bytes;
+            }
+            folds.last_mut().unwrap().push((manifest, files));
+        }
+        folds.into_iter().map(fold_of).collect()
+    }
+
     /// The stored bytes the merges of this table are held to for one
     /// word's positions ([`Merger::hold`]), where they are.
     pub(crate) fn bound_for_positions(&self) -> Option<u64> {
@@ -715,12 +764,14 @@ impl Merger {
         self.keeps || self.scope == Scope::Own
     }
 
-    /// The commits no merge may take now: those a merge is reading, and
-    /// those of a merge that failed whose wait is not over.
+    /// The commits no merge may take now: those a merge is reading, those of
+    /// a merge that failed whose wait is not over, and those whose rows are
+    /// more in full than a fold has room for ([`Merger::leave_long`]).
     fn held_out(&self) -> HashSet<String> {
         let now = Instant::now();
         let mut held = self.busy.clone();
         held.extend(self.after.iter().filter(|(_, failed)| failed.not_before > now).map(|(path, _)| path.clone()));
+        held.extend(self.in_full.iter().filter(|(_, bytes)| **bytes == u64::MAX).map(|(path, _)| path.clone()));
         held
     }
 
@@ -799,9 +850,10 @@ impl Merger {
         };
         let commits: Vec<Commit> = table.manifests().iter().cloned().zip(listed).collect();
         // What the table no longer names waits for nothing.
-        if !self.after.is_empty() {
+        if !self.after.is_empty() || !self.in_full.is_empty() {
             let named: HashSet<&str> = commits.iter().map(|(manifest, _)| manifest.path.as_str()).collect();
             self.after.retain(|path, _| named.contains(path.as_str()));
+            self.in_full.retain(|path, _| named.contains(path.as_str()));
         }
         // What is old is old beside the table's newest row, whoever wrote it.
         let newest = newest_ns(&commits);
@@ -863,7 +915,8 @@ impl Merger {
             // over: until then its commits are kept out of the plan as
             // those being read are, and the table's other merges go on.
             let held = self.held_out();
-            for task in plan_but(of_writer(commits.clone(), writer.as_deref()), &policy, waiting, newest, now_ms, &held) {
+            let tasks = plan_but(of_writer(commits.clone(), writer.as_deref()), &policy, waiting, newest, now_ms, &held);
+            for task in tasks.into_iter().flat_map(|task| self.fitting(task)).collect::<Vec<_>>() {
                 // Of the plan of every writer's commits such a compactor
                 // takes the merges of old files, and of one writer's the
                 // others.
@@ -1082,6 +1135,7 @@ impl Merger {
                 // the table's merges are held to fewer bytes, and the plan
                 // that follows takes these commits within them.
                 Err(err) if self.hold(&Tried::of(&task), &err) => {}
+                Err(err) if self.leave_long(&task, &err) => {}
                 Err(err) => {
                     // Its commits are free again, and a plan takes them
                     // once its wait is over.

@@ -36,6 +36,16 @@ struct Cli {
     /// was written in. 0 copies every row group.
     #[arg(long, global = true, value_name = "ROWS")]
     merge_small_group_rows: Option<usize>,
+    /// The mebibytes the folds of late rows of this process may have put by
+    /// at one time where merges put by what they cannot send yet
+    /// (`--scratch-dir`). Late rows wait there with every value written out,
+    /// and what a request says once for all of its rows is there once for
+    /// each. A fold that comes to more is not made: those late rows stay in
+    /// the files they are in, which hold several days, and the log says so.
+    /// 8192, or an eighth of the memory this process may use where that is
+    /// less and the place is held in memory.
+    #[arg(long, global = true, value_name = "MIB", value_parser = clap::value_parser!(u64).range(1..))]
+    merge_fold_room_mib: Option<u64>,
     #[command(subcommand)]
     command: Command,
 }
@@ -283,6 +293,9 @@ fn served() -> Result<ExitCode> {
     siglake::merge::set_held(cli.merge_read_ahead_mib.map(|mib| mib << 20), cli.merge_uploads);
     if let Some(rows) = cli.merge_small_group_rows {
         siglake::merge::set_small_group_rows(rows);
+    }
+    if let Some(mib) = cli.merge_fold_room_mib {
+        siglake::fold::set_room(mib << 20);
     }
     match cli.command {
         // Told something of this program's own before a command of the client's: it is run all the same,

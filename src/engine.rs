@@ -659,7 +659,7 @@ impl Engine {
                     left_after: (args.merge_left_secs > 0.0 && !args.compactor).then(|| Duration::from_secs_f64(args.merge_left_secs)),
                     quiet: (args.merge_quiet_secs > 0.0).then(|| Duration::from_secs_f64(args.merge_quiet_secs)),
                     runtime: rt.runtime().handle().clone(),
-                    fold: Some(crate::fold::Fold { index, parquet: ParquetOptions { order: args.row_order(), ..args.parquet_options(&index) }, day_rows: args.merge_fold_day_rows }),
+                    fold: Some(crate::fold::Fold { index, parquet: ParquetOptions { order: args.row_order(), ..args.parquet_options(&index) }, day_rows: args.merge_fold_day_rows, room: crate::fold::room() }),
                 }),
                 upkeep: (args.upkeep && store.is_some() && !args.no_catalog).then(|| UpkeepConfig {
                     keep: Duration::from_secs_f64(args.upkeep_keep_secs),

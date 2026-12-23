@@ -546,11 +546,7 @@ fn plan_mixed(commits: Vec<Commit>, policy: &Policy, what: Waiting, newest_ns: i
     let mut tasks = plan_alike(waiting, policy, what, newest_ns, busy, &[]);
     fold.retain(|(manifest, _)| !busy.contains(&manifest.path));
     fold.sort_by_key(|(manifest, files)| (files.iter().map(|f| f.min_ts_ns).min(), manifest.path.clone()));
-    let task = |run: Vec<Commit>| {
-        let mut files: Vec<LiveFile> = run.iter().flat_map(|(_, files)| files.iter().cloned()).collect();
-        files.sort_by(|a, b| (a.min_ts_ns, &a.path).cmp(&(b.min_ts_ns, &b.path)));
-        Task { manifests: run.into_iter().map(|(manifest, files)| (manifest, files.as_ref().clone())).collect(), outputs: vec![files], old: true, fold: true, bound: false }
-    };
+    let task = |run: Vec<Commit>| fold_of(run.into_iter().map(|(manifest, files)| (manifest, files.as_ref().clone())).collect());
     let (mut run, mut rows): (Vec<Commit>, u64) = (Vec::new(), 0);
     for commit in fold {
         rows += rows_of(&commit);
@@ -564,6 +560,13 @@ fn plan_mixed(commits: Vec<Commit>, policy: &Policy, what: Waiting, newest_ns: i
         tasks.push(task(run));
     }
     tasks
+}
+
+/// The fold of these commits' files.
+pub(crate) fn fold_of(manifests: Vec<(ManifestRef, Vec<LiveFile>)>) -> Task {
+    let mut files: Vec<LiveFile> = manifests.iter().flat_map(|(_, files)| files.iter().cloned()).collect();
+    files.sort_by(|a, b| (a.min_ts_ns, &a.path).cmp(&(b.min_ts_ns, &b.path)));
+    Task { manifests, outputs: vec![files], old: true, fold: true, bound: false }
 }
 
 /// A file of a gathered manifest, to the merges of old files: where it
@@ -1392,7 +1395,7 @@ fn usable(dir: std::path::PathBuf) -> Option<std::path::PathBuf> {
 
 /// Whether `dir` is on a file system the kernel keeps in memory, as far as
 /// can be told: what is written there is not on a disk at all.
-fn in_memory(dir: &std::path::Path) -> bool {
+pub(crate) fn in_memory(dir: &std::path::Path) -> bool {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::ffi::OsStrExt;

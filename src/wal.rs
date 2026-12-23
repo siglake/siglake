@@ -612,10 +612,15 @@ fn writer_loop(rx: flume::Receiver<Msg>, durable: watch::Sender<u64>, sync: WalS
 /// The size of the disk the log in `wal_dir` is on, where it can be told:
 /// what the log may hold of rows not yet committed is a share of it.
 pub fn disk_bytes(wal_dir: &Path) -> Option<u64> {
+    disk(wal_dir).map(|(bytes, _)| bytes)
+}
+
+/// The size of the disk `dir` is on, and what is free of it.
+pub(crate) fn disk(dir: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     // The directory may not be made yet: the disk is that of the nearest
     // one above it that is there.
-    let there = wal_dir.ancestors().find(|dir| dir.exists())?;
+    let there = dir.ancestors().find(|dir| dir.exists())?;
     let path = std::ffi::CString::new(there.as_os_str().as_bytes()).ok()?;
     // SAFETY: `path` is a C string, and `of` is a statvfs for the call to
     // fill, read only when the call says it did.
@@ -623,7 +628,8 @@ pub fn disk_bytes(wal_dir: &Path) -> Option<u64> {
     if unsafe { libc::statvfs(path.as_ptr(), &mut of) } != 0 {
         return None;
     }
-    Some(of.f_blocks as u64 * of.f_frsize as u64).filter(|&bytes| bytes > 0)
+    let bytes = |blocks: libc::fsblkcnt_t| blocks as u64 * of.f_frsize as u64;
+    Some((bytes(of.f_blocks), bytes(of.f_bavail))).filter(|&(whole, _)| whole > 0)
 }
 
 /// The name a write-ahead log goes by in the table its rows are committed
