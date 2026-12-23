@@ -45,6 +45,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use arrow::array::RecordBatch;
 use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use object_store::ObjectStore;
 use serde_json::{json, Value};
@@ -1205,17 +1206,18 @@ impl Engine {
                 _ => env.with_disk_manager_builder(DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled)),
             };
             // As `SessionContext::new_with_config_rt` makes it, with rules of
-            // the reader's own. After DataFusion's own, one that tells each scan
+            // the reader's own. Those that put a question's conditions into
+            // its scans say them in a few words where they are long
+            // ([`written::SaidShort`]). After DataFusion's, one that tells each scan
             // which maps of attributes it reads by key alone
             // ([`short::ByKey`]), and one by which a sort that keeps a few
             // rows is handed them as they are found ([`soon::KeptSoon`]).
-            // Then what a scan's filter compares is said in a few words
-            // where it is long ([`written::SaidShort`]), and the last a plan
-            // is made by: joins give their thread back, and what hands on
-            // rows it holds is counted ([`paced`]).
+            // Then the last a plan is made by: joins give their thread
+            // back, and what hands on rows it holds is counted ([`paced`]).
             let state = datafusion::execution::SessionStateBuilder::new()
                 .with_config(config)
                 .with_runtime_env(env.build_arc()?)
+                .with_physical_optimizer_rules(written::SaidShort::of(PhysicalOptimizer::new().rules))
                 .with_default_features();
             // Not by a reader told to read no copies: no scan is then told
             // what it reads by key, and every map is read from the map.
@@ -1223,7 +1225,7 @@ impl Engine {
                 true => state.with_physical_optimizer_rule(Arc::new(short::ByKey)),
                 false => state,
             };
-            let state = state.with_physical_optimizer_rule(Arc::new(soon::KeptSoon)).with_physical_optimizer_rule(Arc::new(written::SaidShort)).with_physical_optimizer_rule(Arc::new(bound::SaidOfTheTimes)).with_physical_optimizer_rule(Arc::new(paced::PacedJoins)).build();
+            let state = state.with_physical_optimizer_rule(Arc::new(soon::KeptSoon)).with_physical_optimizer_rule(Arc::new(bound::SaidOfTheTimes)).with_physical_optimizer_rule(Arc::new(paced::PacedJoins)).build();
             SessionContext::new_with_state(state)
         };
         for function in udf::all() {

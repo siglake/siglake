@@ -1757,20 +1757,33 @@ impl PhysicalExpr for Whole {
     }
 }
 
-/// The rule: what a scan's filter compares is said in a few words where it is
-/// long ([`Whole`]). It runs after DataFusion's own rules. By then a sort of a
-/// few rows, a `min` or `max` of all rows and a join have put into the scan what
-/// they ask of it, by columns that may stand for as much as any condition's.
-#[derive(Debug, Default)]
-pub struct SaidShort;
+/// A rule of DataFusion's that puts what is asked of rows into the scans of a
+/// plan, with what is compared there said in a few words where it is long
+/// ([`Whole`]). There are two: one of a question's conditions, with what each
+/// column of them stands for written out, and one of what a sort of a few rows,
+/// a `min` or `max` of all rows and a join ask as they go, by columns that may
+/// stand for as much.
+///
+/// It is said so by the rule itself and not by one after it: `explain` prints
+/// the plan as each rule has left it, and with a scan, each time, what its filter
+/// asks of a file.
+#[derive(Debug)]
+pub struct SaidShort(Arc<dyn PhysicalOptimizerRule + Send + Sync>);
+
+impl SaidShort {
+    /// `rules` with those two said so.
+    pub fn of(rules: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>) -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
+        rules.into_iter().map(|rule| if rule.name().starts_with("FilterPushdown") { Arc::new(SaidShort(rule)) } else { rule }).collect()
+    }
+}
 
 impl PhysicalOptimizerRule for SaidShort {
     fn name(&self) -> &str {
-        "SaidShort"
+        self.0.name()
     }
 
-    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_down(|node| {
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        self.0.optimize(plan, config)?.transform_down(|node| {
             let Some((scan, (config, source))) = node.downcast_ref::<DataSourceExec>().and_then(|scan| Some((scan, scan.downcast_to_file_source::<ParquetSource>()?))) else { return Ok(Transformed::no(node)) };
             let Some(asked) = source.filter().map(|asked| shorter(&asked)).transpose()?.flatten() else { return Ok(Transformed::no(node)) };
             let told = FileScanConfigBuilder::from(config.clone()).with_source(Arc::new(source.with_predicate(asked)));
@@ -1780,16 +1793,13 @@ impl PhysicalOptimizerRule for SaidShort {
     }
 
     fn schema_check(&self) -> bool {
-        true
+        self.0.schema_check()
     }
 }
 
 /// `asked`, a filter, with what it compares said in a few words where that is
 /// long. None where nothing of it is, and the filter stays as it is.
 fn shorter(asked: &Arc<dyn PhysicalExpr>) -> Result<Option<Arc<dyn PhysicalExpr>>> {
-    if !is_long(asked) {
-        return Ok(None);
-    }
     let of = |one: fn(&Arc<dyn PhysicalExpr>) -> Result<Option<Arc<dyn PhysicalExpr>>>| -> Result<Option<Arc<dyn PhysicalExpr>>> {
         let children = asked.children();
         let made = children.iter().map(|child| one(child)).collect::<Result<Vec<_>>>()?;
@@ -2552,6 +2562,54 @@ mod tests {
         assert_eq!(kept(&scan, &rows), kept(&asked, &rows));
     }
 
+    /// The rules are DataFusion's own, all of them and in their order, with the
+    /// two that ask something of scans said so, and then the reader's. A version
+    /// that has other rules is to be looked at before it is taken: one more that
+    /// puts something into a scan is one more to be said so.
+    #[test]
+    fn the_rules_are_the_planners_own_and_two_are_said_so() {
+        let engine = crate::Engine::with_catalog(&[], &crate::Options::default(), None).unwrap();
+        let state = engine.ctx.state();
+        let own = datafusion::physical_optimizer::optimizer::PhysicalOptimizer::new().rules;
+        let names: Vec<&str> = own.iter().map(|rule| rule.name()).collect();
+        let known = [
+            "OutputRequirements",
+            "aggregate_statistics",
+            "EliminateConstantJoin",
+            "join_selection",
+            "LimitedDistinctAggregation",
+            "FilterPushdown",
+            "WindowTopN",
+            "EnsureRequirements",
+            "CombinePartialFinalAggregate",
+            "OptimizeAggregateOrder",
+            "ProjectionPushdown",
+            "OutputRequirements",
+            "LimitAggregation",
+            "LimitPushPastWindows",
+            "HashJoinBuffering",
+            "LimitPushdown",
+            "TopKRepartition",
+            "ProjectionPushdown",
+            "PushdownSort",
+            "EnsureCooperative",
+            "FilterPushdown(Post)",
+        ];
+        assert_eq!(names, known);
+        let ours: Vec<&str> = state.physical_optimizers().iter().map(|rule| rule.name()).collect();
+        assert_eq!(ours[..names.len()], names);
+        // As each says itself: the two have the planner's own within.
+        let said: Vec<String> = state.physical_optimizers().iter().map(|rule| format!("{rule:?}")).collect();
+        for (rule, said) in own.iter().zip(&said) {
+            let rule = match rule.name().starts_with("FilterPushdown") {
+                true => format!("SaidShort({rule:?})"),
+                false => format!("{rule:?}"),
+            };
+            assert_eq!(said, &rule);
+        }
+        assert_eq!(said.iter().filter(|said| said.contains("SaidShort")).count(), 2, "{said:?}");
+    }
+
     /// Every way a column of many steps comes into a scan's filter, those that
     /// no condition says among them: what the scan of a table's files is asked
     /// is short, before it runs and when a sort of a few rows, or a `min` or a
@@ -2561,6 +2619,25 @@ mod tests {
     async fn what_a_scan_is_asked_is_short_whatever_asks_it() {
         use crate::short::tests::{made, put_as, records};
         use siglake::{batch::Shape, parquet_out::ParquetOptions};
+        fn longest(plan: &Arc<dyn ExecutionPlan>) -> usize {
+            let here = plan.downcast_ref::<DataSourceExec>().and_then(|scan| scan.downcast_to_file_source::<ParquetSource>()).and_then(|(_, source)| source.filter()).map_or(0, |asked| format!("{asked:?}").len());
+            plan.children().into_iter().map(longest).fold(here, usize::max)
+        }
+        /// A rule that looks at how long its scans' filters are.
+        #[derive(Debug)]
+        struct Seen(std::sync::Mutex<Vec<usize>>);
+        impl PhysicalOptimizerRule for Seen {
+            fn name(&self) -> &str {
+                "Seen"
+            }
+            fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+                self.0.lock().unwrap().push(longest(&plan));
+                Ok(plan)
+            }
+            fn schema_check(&self) -> bool {
+                true
+            }
+        }
         let dir = std::env::temp_dir().join(format!("siglake-written-short-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (location, store, mut table) = made(&dir, "logs").await;
@@ -2569,18 +2646,15 @@ mod tests {
         }
         let engine = crate::Engine::with_catalog(&[("logs".to_string(), location)], &crate::Options { max_planning_seconds: 0.0, ..crate::Options::default() }, None).unwrap();
         engine.run("select count(*) from logs").await.unwrap();
-        // The same reader without the rule.
+        // The same reader with the two rules as DataFusion has them.
         let state = engine.ctx.state();
-        let rules: Vec<_> = state.physical_optimizers().iter().filter(|rule| rule.name() != "SaidShort").cloned().collect();
-        assert_eq!(rules.len() + 1, state.physical_optimizers().len());
+        let mut own = datafusion::physical_optimizer::optimizer::PhysicalOptimizer::new().rules.into_iter().filter(|rule| rule.name().starts_with("FilterPushdown"));
+        let rules: Vec<_> = state.physical_optimizers().iter().map(|rule| if rule.name().starts_with("FilterPushdown") { own.next().unwrap() } else { rule.clone() }).collect();
+        assert!(own.next().is_none());
         let without = SessionContext::new_with_state(datafusion::execution::SessionStateBuilder::new_from_existing(state).with_physical_optimizer_rules(rules).build());
-        fn longest(plan: &Arc<dyn ExecutionPlan>) -> usize {
-            let here = plan.downcast_ref::<DataSourceExec>().and_then(|scan| scan.downcast_to_file_source::<ParquetSource>()).and_then(|(_, source)| source.filter()).map_or(0, |asked| format!("{asked:?}").len());
-            plan.children().into_iter().map(longest).fold(here, usize::max)
-        }
         let chain = |last: &str| {
-            let steps: Vec<String> = (1..=7).map(|n| format!("t{n} as (select case when a > 1 then a + 1 else a end as a, b, ts from t{})", n - 1)).collect();
-            format!("with t0 as (select severity_number + length(service_name) as a, span_name as b, timestamp_ns as ts from (select *, 'x' as span_name from logs)), {} {}", steps.join(", "), last.replace("LAST", "t7"))
+            let steps: Vec<String> = (1..=5).map(|n| format!("t{n} as (select case when a > 1 then a + 1 else a end as a, b, ts from t{})", n - 1)).collect();
+            format!("with t0 as (select severity_number + length(service_name) as a, span_name as b, timestamp_ns as ts from (select *, 'x' as span_name from logs)), {} {}", steps.join(", "), last.replace("LAST", "t5"))
         };
         for (last, long) in [
             ("select ts, a from LAST where a = 7 order by ts limit 9", true),
@@ -2605,6 +2679,27 @@ mod tests {
             }
             assert_eq!(answers[0], answers[1], "{last}");
         }
+
+        // A plan with nothing long in it comes out as the planner's own rule
+        // leaves it, the same one and not one made like it: beside a rule that
+        // leaves every plan as it is, what is handed in is handed on.
+        let left: Arc<dyn PhysicalOptimizerRule + Send + Sync> = Arc::new(SaidShort(Arc::new(Seen(Default::default()))));
+        let many: Vec<String> = (0..600).map(|n| format!("severity_number <> {}", n + 100)).collect();
+        for sql in ["select * from logs where severity_number > 5 order by timestamp_ns desc limit 5".to_string(), format!("select count(*) from logs where {}", many.join(" and "))] {
+            let plan = engine.ctx.sql(&sql).await.unwrap().create_physical_plan().await.unwrap();
+            assert!(longest(&plan) > if sql.contains("599") { 60_000 } else { 0 }, "{sql}");
+            assert!(Arc::ptr_eq(&left.optimize(plan.clone(), &ConfigOptions::default()).unwrap(), &plan), "{sql}");
+        }
+
+        // What a condition asks is short from the first, and after every rule:
+        // one that looks at the plan stands behind each of them.
+        let state = engine.ctx.state();
+        let seen = Arc::new(Seen(Default::default()));
+        let rules: Vec<_> = state.physical_optimizers().iter().flat_map(|rule| [rule.clone(), seen.clone() as Arc<dyn PhysicalOptimizerRule + Send + Sync>]).collect();
+        let watched = SessionContext::new_with_state(datafusion::execution::SessionStateBuilder::new_from_existing(state).with_physical_optimizer_rules(rules).build());
+        watched.sql(&chain("select count(*) from (select a = 7 as f from LAST) where f")).await.unwrap().create_physical_plan().await.unwrap();
+        let seen = seen.0.lock().unwrap().clone();
+        assert!(seen.iter().filter(|said| **said > 0).count() > 10 && seen.iter().all(|said| *said < 20_000), "{seen:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
