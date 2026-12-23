@@ -1,5 +1,70 @@
 # Changelog
 
+## 1.0.3, not yet released
+
+### New
+
+- **A reader tells which attributes a table has, and which values stand
+  under one**, without a question in SQL over the rows: `POST
+  /api/v1/attributes` and `POST /api/v1/attributes/values`. A menu or a
+  completion of a front end was filled by a question in SQL that reads
+  every row of its range (`select distinct
+  unnest(map_keys(log_attributes)) from acme.logs`). These read the
+  dictionaries the data files keep of each column, the files' indexes and
+  the rows of a few row groups. What is asked is of a table and a range of
+  time, and may be of those that begin with or contain a text, up to a
+  `limit`. A key comes with what it is a key of (the record, its resource,
+  its scope), the type its values were sent as and the column that holds
+  it; the table's own columns that a menu lists (`service_name`,
+  `span_name`, `metric_name` and eleven more) are listed and asked of as
+  keys are.
+
+  On a machine of 16 cores, asked again and again (and, in brackets, read
+  for the first time). The keys in SQL are by the statement above, which
+  reads one map of a table's twelve; of all twelve they took 4.7 s and
+  45 s:
+
+  | | this | in SQL |
+  |---|---|---|
+  | every key of a day of 100 million log records, on a local disk | 6 ms (47 ms) | 2.5 s (4.9 s) |
+  | every key of a billion log records in an object store | 20 ms (0.6 to 1.4 s) | 10 s (10 s) |
+  | the values under one key there, of the latest 16 row groups of 1,983 | 158 ms (0.9 s) | 8.2 s (8.7 s), of all |
+  | the same of every row group, asked for with `row_groups` | 7.8 s (8.3 s) | 8.2 s (8.7 s) |
+  | the 1,000 first of a key's very many values there, of every row group | 22 s (21 s) | 0.9 s (1.2 s) for any 1,000 |
+  | the 1,000 first values of a column of the table's own there | 194 ms (0.7 s) | 23 ms (0.3 s) for any 1,000 |
+
+  So the keys are this address's to tell, and the values under one of the
+  latest row groups. A column's values over a whole table, which SQL has
+  from the indexes, any thousand of a key's very many, and a list of keys
+  that are themselves millions are quicker in SQL.
+
+  A list that may lack something says so: `complete` is false, and
+  `incomplete` says by what, for a program to read. Asking to have more
+  looked at (`row_groups`) is a field of the same request. The keys, and
+  the values of the table's own columns, are whole as a rule; the values
+  under a key are those of the rows of the latest 16 row groups that hold
+  it, and of more where those are small, up to a million rows or 64 MiB of
+  attributes, and before those what the indexes list, which leave out a
+  value that fewer than 16 rows of a row group hold. A list is of whole row
+  groups, so one for a short range may hold what only a row outside of it
+  has, long before it in a table of few rows: `first_time` and `last_time`
+  say what time the list is from. Attributes of a span's events and links
+  and of exemplars are not told. Files written by every release are asked
+  ("Which attributes a table has" in docs/sql-endpoint.md).
+- **An agent's tool for the same, `find_attributes`**, of `siglake mcp` and
+  of a reader's `/mcp`, beside the four there were. Of a reader before
+  this release it fails, and says what to ask in SQL instead.
+
+### Changed
+
+- **A token of some workspaces is refused a plan that reads what the reader
+  does not know.** What a question reads is looked at by name and again in
+  its plan. A source of rows in the plan that was neither a table of the
+  reader's nor one that reads nothing of anyone's was let through; it is
+  refused now (403). No question was found that has one: what SQL can name
+  beside the reader's tables is `generate_series` and `range`, `VALUES`
+  and a question's own parts, which are answered as before.
+
 ## 1.0.2, not yet released
 
 ### Moving from 1.0.1
