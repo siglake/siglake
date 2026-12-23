@@ -40,6 +40,18 @@ pub fn merge_keep_for(may_count_on: u64) -> u64 {
     }
 }
 
+/// How many merges run at once where nobody said (`--merge-jobs`): three, two
+/// where the process may count on less than 8 GiB and one under 6. A merge
+/// holds up to 4 MiB of each section of each of its sources' indexes, and rows
+/// that do not compress have indexes of about their own size: one of 55 such
+/// files is a gigabyte, whatever the memory.
+fn merge_jobs_for(may_count_on: u64) -> usize {
+    match may_count_on >> 20 {
+        0 => 3,
+        mib => (mib as usize * 3 / 8192).clamp(1, 3),
+    }
+}
+
 /// The MiB of requests that a worker's batch ends at where nobody said
 /// (`--batch-mb`): one of long rows is held four times over while it is
 /// written, as its rows, those in order, their index and their file, and the
@@ -331,8 +343,9 @@ pub struct EngineArgs {
     #[arg(long, default_value_t = 1800.0)]
     pub merge_left_secs: f64,
     /// Merged files being built at once: each takes a processor while its
-    /// index is merged.
-    #[arg(long, default_value_t = 3)]
+    /// index is merged. The default is 3, or 2 where the process may use
+    /// less than 8 GiB of memory and 1 under 6.
+    #[arg(long, default_value_t = merge_jobs_for(crate::metrics::memory_bytes()))]
     pub merge_jobs: usize,
     /// Threads for the merges' object-store I/O.
     #[arg(long, default_value_t = 2)]
@@ -888,6 +901,19 @@ mod tests {
         assert_eq!([(1, 3), (2, 6), (16, 48), (1, 2), (8, 8), (16, 1)].map(|(workers, gib)| batch_mb_for(workers, gib << 30)), [438, 438, 438, 292, 146, 64]);
         // 16 workers of a machine of 64 GiB, which counts 61.6 of them.
         assert_eq!([(16, 63_099 << 20), (1, 7 << 29), (2, 7 << 30), (16, 0)].map(|(workers, bytes)| batch_mb_for(workers, bytes)), [512; 4]);
+    }
+
+    #[test]
+    fn a_small_server_makes_fewer_merges_at_once() {
+        assert_eq!([1, 3, 4, 5, 6, 7, 8, 48].map(|gib| merge_jobs_for(gib << 30)), [1, 1, 1, 1, 2, 2, 3, 3]);
+        assert_eq!(merge_jobs_for(0), 3);
+        #[derive(clap::Parser)]
+        struct Program {
+            #[command(flatten)]
+            engine: EngineArgs,
+        }
+        let jobs = |args: &[&str]| <Program as clap::Parser>::try_parse_from([&["siglake"], args].concat()).unwrap().engine.merge_jobs;
+        assert_eq!((jobs(&[]), jobs(&["--merge-jobs", "5"])), (merge_jobs_for(crate::metrics::memory_bytes()), 5));
     }
 
     /// `--max-file-terms` as a server is started with it: no bound at 0,
