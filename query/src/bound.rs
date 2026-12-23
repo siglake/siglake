@@ -1644,9 +1644,11 @@ mod tests {
             assert!(turns < 10_000_000, "four row groups' times were to wait for room, and {} do", room.free_and_waiting().1);
         }
         assert_eq!(counted(), (4 * 50 * 16, 4 * 50 * 16));
-        // The room goes to the four in line, and after them to this test, which came behind them.
+        // The room goes to the four in line, and after them to this test, which comes behind them.
+        let mut next = Box::pin(room.all());
+        assert!(futures::poll!(next.as_mut()).is_pending());
         drop(all);
-        let all = room.all().await;
+        let all = next.await;
         let mut turns = 0;
         while room.free_and_waiting().1 < 1 {
             assert!(!planned.is_finished(), "a plan made with no room to read the second round's times in");
