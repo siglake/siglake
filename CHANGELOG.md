@@ -2650,6 +2650,25 @@
   long as its asker takes them slowly, 8.7 GB of that one column. Of a
   table's rows either is little. docs/sql-endpoint.md says what to give a
   reader whose askers are not trusted.
+- **What a scan is told to read grows with the row groups it reads, and not
+  with their square.** For each row group it was to read a scan was given a
+  list as long as all the row groups of that file, and nothing counted the
+  lists. So it was in 1.0.0 and 1.0.1: anyone who might ask a table that has
+  files of thousands of row groups could end its reader with a question or
+  two that read them whole. A file is one row group unless
+  `--row-group-rows` says less, and merges put small ones together, so it
+  took such a setting to have them. This release's program before the change
+  held 4.2 GiB for a `select distinct` of an attribute over one file of
+  12,000 row groups of a row each, and 24.4 GiB for one over six such files,
+  where the same 72,000 rows in ordinary row groups took 0.06; twelve such
+  questions, each given up after 200 ms, had it hold more than the 48 GiB it
+  was given, because what a question had begun to plan was planned to its end
+  behind it. Now each row group read whole takes at most three entries, whatever
+  its file has: 0.5 GiB and 2.4 GiB, planned in 0.1 s and 0.3 s where it took
+  0.3 s and 2 s or more. They are counted to the question, which is refused
+  (507, kind `memory`) where they are more than it may hold. A question given
+  up is planned to its end still, which here is a few tenths of a second: the
+  twelve held 2.7 GiB at the most.
 
 ### Not in it yet
 

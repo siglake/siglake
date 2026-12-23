@@ -48,7 +48,7 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, Tr
 use datafusion::common::{DFSchema, ScalarValue, Statistics};
 use datafusion::common::stats::Precision;
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::parquet::{ParquetAccessPlan, RowGroupAccess};
+use datafusion::datasource::physical_plan::parquet::{ParquetRowSelection, RowGroupAccess};
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::TableType;
@@ -79,7 +79,7 @@ use siglake::sink::Store;
 use crate::bound::{Counted, Said, TimesRead, TimesUnread};
 use crate::index::{Bitmap, Indexes, Matched, Node};
 use crate::pack::{Overlays, PackAt, Packs, Tallied};
-use crate::parquet_io::{Factory, Footers, RoomShare};
+use crate::parquet_io::{Factory, Footers, Reads, RoomShare};
 use crate::text::{Indexed, Text, ATTRIBUTE, FUNCTIONS};
 use crate::udf::literal_string;
 
@@ -787,7 +787,7 @@ impl LogsTable {
             // Unit `i` is read by task `i % streams`, each task's in their order: its scan, and its part of the count.
             let mut scans: Vec<(u64, Arc<dyn ExecutionPlan>, datafusion::execution::memory_pool::MemoryReservation)> = Vec::new();
             for unit in units.iter().skip(stream).step_by(streams) {
-                let scan = self.parquet_of(vec![unit.clone()], Some(vec![time]), None, None, None, None, false)?;
+                let scan = self.parquet_of(vec![unit.clone()], Some(vec![time]), None, None, None, None, None)?;
                 scans.push((unit.rows, scan, counted.split(held_reading(unit.rows, newest.rows))));
             }
             let context = task.clone();
@@ -1116,10 +1116,11 @@ impl LogsTable {
                     let file = Arc::new(file);
                     let mut outside = 0u64;
                     let mut units: Vec<(Place, Unit)> = Vec::new();
+                    let begin: Vec<u64> = sizes.iter().scan(0u64, |next, rows| Some(std::mem::replace(next, *next + rows))).collect();
                     for (row_group, (access, rows)) in accesses.into_iter().enumerate().filter(|(row_group, (_, rows))| *rows > 0 && held.as_ref().is_none_or(|held| held[*row_group])) {
                         match places[row_group] {
                             Place::Outside => outside += 1,
-                            place => units.push((place, Unit { file: file.clone(), row_groups: sizes.len(), row_group, access, rows, times: times[row_group], footer: Some(footer.clone()) })),
+                            place => units.push((place, Unit { file: file.clone(), row_group, begins: begin[row_group], access, rows, times: times[row_group], footer: Some(footer.clone()) })),
                         }
                     }
                     anyhow::Ok((units, outside))
@@ -1181,18 +1182,21 @@ impl LogsTable {
     /// index chose. `known` is what is known of the rows it gives without
     /// reading them ([`known`]), for a scan of every row of its files. Any
     /// other scan says how many rows it gives at the most ([`at_most`]).
-    fn parquet(&self, units: Vec<Unit>, projection: Option<Vec<usize>>, predicate: Option<Arc<dyn PhysicalExpr>>, limit: Option<usize>, known: Option<Statistics>) -> Result<Arc<dyn ExecutionPlan>> {
-        self.parquet_of(units, projection, predicate, limit, known, None, true)
+    fn parquet(&self, state: &dyn Session, units: Vec<Unit>, projection: Option<Vec<usize>>, predicate: Option<Arc<dyn PhysicalExpr>>, limit: Option<usize>, known: Option<Statistics>) -> Result<Arc<dyn ExecutionPlan>> {
+        self.parquet_of(units, projection, predicate, limit, known, None, Some(state))
     }
 
     /// [`LogsTable::parquet`], with what `times` says beside each row group:
     /// what was read when the rows to read of `units` were found by reading
     /// their times ([`LogsTable::found_by_reading`]), or what would be,
-    /// for a plan that is not run. And whether the scan is `of_the_plan`:
-    /// one that reads rows' times while the plan is made is not, and what
-    /// it reads is not counted to what the plan is planned to read.
+    /// for a plan that is not run. And the session the scan is
+    /// `of_the_plan` of: one that reads rows' times while the plan is made
+    /// is of none, and what it reads is not counted to what the plan is
+    /// planned to read. What the scan holds to say what it is to read
+    /// ([`Unit::held`]) is counted to the question for as long as the plan
+    /// is held, and a question it is too much for is refused here.
     #[allow(clippy::too_many_arguments)]
-    fn parquet_of(&self, units: Vec<Unit>, projection: Option<Vec<usize>>, predicate: Option<Arc<dyn PhysicalExpr>>, limit: Option<usize>, known: Option<Statistics>, times: Option<Said>, of_the_plan: bool) -> Result<Arc<dyn ExecutionPlan>> {
+    fn parquet_of(&self, units: Vec<Unit>, projection: Option<Vec<usize>>, predicate: Option<Arc<dyn PhysicalExpr>>, limit: Option<usize>, known: Option<Statistics>, times: Option<Said>, of_the_plan: Option<&dyn Session>) -> Result<Arc<dyn ExecutionPlan>> {
         let n_groups = self.streams().clamp(1, units.len().max(1));
         let mut groups: Vec<Vec<PartitionedFile>> = vec![Vec::new(); n_groups];
         let said = known.unwrap_or_else(|| at_most(&self.schema, units.iter().map(|unit| unit.rows).sum()));
@@ -1207,18 +1211,28 @@ impl LogsTable {
         });
         // What the question is planned to read, said before a row is read:
         // the bytes as they are reckoned, and at the most.
-        if of_the_plan {
+        if of_the_plan.is_some() {
             let (bytes, most) = units.iter().map(|unit| unit.bytes(columns.as_ref())).fold((0u64, 0u64), |sum, each| (sum.0 + each.0, sum.1 + each.1));
             self.plans([0, 0, 0, bytes, most]);
         }
         let at_once = units.iter().map(|unit| unit.at_once(columns.as_ref())).min().unwrap_or(READ_ROWS);
+        let held = match of_the_plan.and_then(|state| crate::held::own_of(state.config())) {
+            Some(own) => {
+                let held = datafusion::execution::memory_pool::MemoryConsumer::new("what a scan is to read").register(&(own as Arc<dyn datafusion::execution::memory_pool::MemoryPool>));
+                held.try_grow(units.iter().map(Unit::held).sum())?;
+                Some(held)
+            }
+            None => None,
+        };
         // Dealt in turn, so the streams begin with the newest row groups and
         // a file's row groups are read side by side.
         for (i, unit) in units.into_iter().enumerate() {
             let meta = ObjectMeta { location: unit.file.key.clone(), last_modified: Default::default(), size: unit.file.size, e_tag: None, version: None };
-            let mut plan = ParquetAccessPlan::new_none(unit.row_groups);
-            plan.set(unit.row_group, unit.access);
-            let file = PartitionedFile::new_from_meta(meta).with_extension(plan);
+            let chosen = match &unit.access {
+                RowGroupAccess::Selection(rows) => Some(rows.row_count() as u64),
+                _ => None,
+            };
+            let file = PartitionedFile::new_from_meta(meta).with_extension(ParquetRowSelection::new(unit.selection()?)).with_extension(Reads { row_group: unit.row_group, chosen });
             let file = match times {
                 Some(Said::Read(read)) => file.with_extension(read),
                 Some(Said::Unread(unread)) => file.with_extension(unread),
@@ -1232,7 +1246,7 @@ impl LogsTable {
                 None => file,
             });
         }
-        let factory = Arc::new(Factory::new(self.asking(), self.footers.clone()).waiting_for(self.options.room.clone(), columns));
+        let factory = Arc::new(Factory::new(self.asking(), self.footers.clone()).waiting_for(self.options.room.clone(), columns).holding(held));
         let mut source = ParquetSource::new(self.schema.clone()).with_parquet_file_reader_factory(factory).with_pushdown_filters(true).with_enable_page_index(true);
         if let Some(bytes) = self.options.predicate_cache {
             let mut told = source.table_parquet_options().clone();
@@ -1452,7 +1466,7 @@ impl LogsTable {
                 }
             }
         }
-        let scan = self.parquet(units, Some(read.clone()), physical(state, column_filters, &table_schema)?, None, None)?;
+        let scan = self.parquet(state, units, Some(read.clone()), physical(state, column_filters, &table_schema)?, None, None)?;
         let read_schema = DFSchema::try_from(Arc::new(self.schema.project(&read)?))?;
         let Some(holds) = physical(state, filters, &read_schema)? else { return Ok(scan) };
         let filter = FilterExecBuilder::new(holds, scan).apply_projection(Some((0..wanted.len()).collect()))?.build()?;
@@ -1464,7 +1478,7 @@ impl LogsTable {
         self.plans([0, units.len() as u64, units.iter().map(|unit| unit.rows).sum::<u64>(), 0, 0]);
         let table_schema = DFSchema::try_from(self.schema.clone())?;
         if time_filters.is_empty() {
-            return self.parquet(units, Some(wanted), physical(state, column_filters, &table_schema)?, None, None);
+            return self.parquet(state, units, Some(wanted), physical(state, column_filters, &table_schema)?, None, None);
         }
         let ts = self.column_index(col::TIMESTAMP);
         let mut read = wanted.clone();
@@ -1488,7 +1502,7 @@ impl LogsTable {
         // The test of two rows in one microsecond, in `soon`, holds this
         // from the question to the answer.
         let both: Vec<Expr> = time_filters.iter().chain(column_filters).cloned().collect();
-        let scan = self.parquet(units, Some(read.clone()), physical(state, &both, &table_schema)?, None, None)?;
+        let scan = self.parquet(state, units, Some(read.clone()), physical(state, &both, &table_schema)?, None, None)?;
         let read_schema = DFSchema::try_from(Arc::new(self.schema.project(&read)?))?;
         let in_range = physical(state, time_filters, &read_schema)?.expect("there are time filters");
         let filter = FilterExecBuilder::new(in_range, scan).apply_projection(Some((0..wanted.len()).collect()))?.build()?;
@@ -1843,9 +1857,9 @@ pub(crate) struct Times {
 #[derive(Debug, Clone)]
 struct Unit {
     file: Arc<File>,
-    /// How many row groups the file has.
-    row_groups: usize,
     row_group: usize,
+    /// The row of its file it begins at.
+    begins: u64,
     access: RowGroupAccess,
     /// How many rows that reads.
     rows: u64,
@@ -1858,6 +1872,39 @@ struct Unit {
 }
 
 impl Unit {
+    /// What of its file reading it reads, as its scan is told: the rows
+    /// before it passed over, its own as they are chosen, and those after
+    /// it passed over. The reader makes of it what it does with each row
+    /// group of the file, once the file is opened. Said here a row group at
+    /// a time, as it was, every row group of a file of thousands carried an
+    /// entry for each of the others: of 12,000, a question that read them
+    /// all held gigabytes before it read a row.
+    fn selection(&self) -> Result<RowSelection> {
+        let footer = self.footer.as_ref().ok_or_else(|| DataFusionError::Internal("a row group without its file's footer".to_string()))?;
+        let rows = footer.row_group(self.row_group).num_rows() as usize;
+        let mut told = vec![RowSelector::skip(self.begins as usize)];
+        match &self.access {
+            RowGroupAccess::Skip => told.push(RowSelector::skip(rows)),
+            RowGroupAccess::Scan => told.push(RowSelector::select(rows)),
+            RowGroupAccess::Selection(chosen) => told.extend(chosen.iter().copied()),
+        }
+        let so_far: usize = told.iter().map(|selector| selector.row_count).sum();
+        told.push(RowSelector::skip((footer.file_metadata().num_rows() as usize).saturating_sub(so_far)));
+        Ok(RowSelection::from(told))
+    }
+
+    /// The bytes a scan holds, about, to say that it is to read this
+    /// ([`LogsTable::parquet_of`]): the file as it is named there and its
+    /// name, and what is said beside it, a table of some hundreds of bytes
+    /// with the rows chosen in it.
+    fn held(&self) -> usize {
+        let chosen = match &self.access {
+            RowGroupAccess::Selection(chosen) => chosen.iter().count(),
+            _ => 1,
+        };
+        std::mem::size_of::<PartitionedFile>() + self.file.key.as_ref().len() + 512 + (chosen + 2) * std::mem::size_of::<RowSelector>()
+    }
+
     /// The bytes the chunks of `columns` take in this row group, every
     /// column without a list, by what the file's footer says of them: two
     /// figures. The second is the chunks whole, the most that reading
@@ -3662,7 +3709,7 @@ impl LogsTable {
                 });
                 // The comparisons of other columns let the reader skip pages
                 // and rows; DataFusion checks them again above the scan.
-                plans.push(self.parquet_of(units, projection.map(<[usize]>::to_vec), physical(state, &column_filters, &table_schema)?, limit, said, times_said, true)?);
+                plans.push(self.parquet_of(units, projection.map(<[usize]>::to_vec), physical(state, &column_filters, &table_schema)?, limit, said, times_said, Some(state))?);
             }
         }
         if !checked.is_empty() && !filled {
@@ -4089,7 +4136,7 @@ mod tests {
         let (select, skip) = (RowSelector::select, RowSelector::skip);
         let selection = |selectors: Vec<RowSelector>| RowGroupAccess::Selection(RowSelection::from(selectors));
         let file = Arc::new(File { key: Path::from("f"), size: 1, rows: 30, min_ts_ns: 0, max_ts_ns: 1, index: None });
-        let unit = |row_group, access, rows| Unit { file: file.clone(), row_groups: 3, row_group, access, rows, times: None, footer: None };
+        let unit = |row_group, access, rows| Unit { file: file.clone(), row_group, begins: 0, access, rows, times: None, footer: None };
         let units = || vec![unit(0, selection(vec![skip(2), select(3), skip(1), select(4)]), 7), unit(1, RowGroupAccess::Scan, 10), unit(2, RowGroupAccess::Scan, 10)];
         let read = |units: &[Unit]| units.iter().map(|u| (u.row_group, u.access.clone(), u.rows)).collect::<Vec<_>>();
         assert_eq!(read(&first_rows(units(), 4)), vec![(0, selection(vec![skip(2), select(3), skip(1), select(1), skip(3)]), 4)]);
@@ -4107,7 +4154,7 @@ mod tests {
             for &(place, time) in rows {
                 held.read(place, time);
             }
-            (Unit { file: file.clone(), row_groups: 4, row_group, access: RowGroupAccess::Scan, rows: rows.len() as u64, times: None, footer: None }, held.done())
+            (Unit { file: file.clone(), row_group, begins: 0, access: RowGroupAccess::Scan, rows: rows.len() as u64, times: None, footer: None }, held.done())
         };
         let held = |read: &[(Unit, Counted)]| read.iter().map(|(_, kept)| kept.rows().to_vec()).collect::<Vec<_>>();
         // Five rows kept, the latest, and the bound at 7. Two rows are past it, so three of the six at it are wanted:
@@ -4217,7 +4264,7 @@ mod tests {
     fn at_the_end_of_time_nothing_goes_past_a_bound() {
         let file = Arc::new(File { key: Path::from("f"), size: 0, rows: 0, min_ts_ns: 0, max_ts_ns: 0, index: None });
         let three = |times: [(i64, i64); 3]| -> Vec<(Unit, Option<Pages>)> {
-            times.iter().enumerate().map(|(row_group, &times)| (Unit { file: file.clone(), row_groups: 3, row_group, access: RowGroupAccess::Scan, rows: 40, times: Some(times), footer: None }, None)).collect()
+            times.iter().enumerate().map(|(row_group, &times)| (Unit { file: file.clone(), row_group, begins: 0, access: RowGroupAccess::Scan, rows: 40, times: Some(times), footer: None }, None)).collect()
         };
         let which = |units: Vec<Unit>| units.iter().map(|unit| unit.row_group).collect::<Vec<_>>();
         let both = |(read, unread): (Vec<Unit>, Vec<Unit>)| (which(read), which(unread));
@@ -4252,7 +4299,7 @@ mod tests {
     #[test]
     fn no_times_are_read_first_where_a_row_may_be_without_a_time() {
         let file = Arc::new(File { key: Path::from("f"), size: 0, rows: 0, min_ts_ns: 0, max_ts_ns: 0, index: None });
-        let units: Vec<Unit> = (0..6).map(|row_group| Unit { file: file.clone(), row_groups: 6, row_group, access: RowGroupAccess::Scan, rows: 40, times: Some((0, 10 * row_group as i64)), footer: None }).collect();
+        let units: Vec<Unit> = (0..6).map(|row_group| Unit { file: file.clone(), row_group, begins: 0, access: RowGroupAccess::Scan, rows: 40, times: Some((0, 10 * row_group as i64)), footer: None }).collect();
         let time = |may_be_missing: bool| arrow::datatypes::Field::new(col::TIMESTAMP, DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), may_be_missing);
         let latest = Newest { rows: 5, latest: true, finer: false };
         assert_eq!(first_read_of(&time(false), &units, latest), Some((vec![5, 4, 3, 2, 1, 0], 4)));
@@ -4274,7 +4321,7 @@ mod tests {
     #[test]
     fn the_row_groups_read_first_for_their_times_are_those_that_end_latest() {
         let file = Arc::new(File { key: Path::from("f"), size: 0, rows: 0, min_ts_ns: 0, max_ts_ns: 0, index: None });
-        let unit = |row_group: usize, times: Option<(i64, i64)>, rows: u64| Unit { file: file.clone(), row_groups: 6, row_group, access: RowGroupAccess::Scan, rows, times, footer: None };
+        let unit = |row_group: usize, times: Option<(i64, i64)>, rows: u64| Unit { file: file.clone(), row_group, begins: 0, access: RowGroupAccess::Scan, rows, times, footer: None };
         let (latest, earliest) = (|rows| Newest { rows, latest: true, finer: false }, |rows| Newest { rows, latest: false, finer: false });
         // Six row groups that span one another, ten rows each, as a table gives them.
         let six = || vec![unit(0, Some((0, 95)), 10), unit(1, Some((5, 99)), 10), unit(2, Some((2, 90)), 10), unit(3, Some((9, 97)), 10), unit(4, Some((1, 99)), 10), unit(5, Some((7, 60)), 10)];
@@ -4310,7 +4357,7 @@ mod tests {
     #[test]
     fn the_newest_rows_need_only_the_row_groups_that_reach_them() {
         let file = Arc::new(File { key: Path::from("f"), size: 0, rows: 0, min_ts_ns: 0, max_ts_ns: 0, index: None });
-        let unit = |row_group: usize, times: Option<(i64, i64)>, rows: u64| Unit { file: file.clone(), row_groups: 4, row_group, access: RowGroupAccess::Scan, rows, times, footer: None };
+        let unit = |row_group: usize, times: Option<(i64, i64)>, rows: u64| Unit { file: file.clone(), row_group, begins: 0, access: RowGroupAccess::Scan, rows, times, footer: None };
         let kept = |units: Vec<Unit>, newest: Newest| within_reach(units, Vec::new(), newest).0.iter().map(|unit| unit.row_group).collect::<Vec<usize>>();
         let (latest, earliest) = (|rows| Newest { rows, latest: true, finer: false }, |rows| Newest { rows, latest: false, finer: false });
         // Four row groups whose times overlap, as the files of one commit do.
@@ -4351,7 +4398,7 @@ mod tests {
         // Row groups of four pages of ten rows, in the order of some other
         // column: every page spans most of the row group's time.
         let pages = |times: [(i64, i64); 4]| Pages { pages: times.iter().enumerate().map(|(i, &times)| PageTimes { first_row: i as u64 * 10, rows: 10, times }).collect(), group_rows: 40 };
-        let unit = |row_group: usize, access: RowGroupAccess, rows: u64| Unit { file: file.clone(), row_groups: 2, row_group, access, rows, times: Some((0, 100)), footer: None };
+        let unit = |row_group: usize, access: RowGroupAccess, rows: u64| Unit { file: file.clone(), row_group, begins: 0, access, rows, times: Some((0, 100)), footer: None };
         let two = || vec![(unit(0, RowGroupAccess::Scan, 40), Some(pages([(0, 100), (5, 90), (10, 95), (20, 99)]))), (unit(1, RowGroupAccess::Scan, 40), Some(pages([(1, 98), (2, 97), (3, 50), (4, 96)])))];
         let (latest, earliest) = (|rows| Newest { rows, latest: true, finer: false }, |rows| Newest { rows, latest: false, finer: false });
         let selectors = |unit: &Unit| match &unit.access {
@@ -4679,6 +4726,61 @@ mod tests {
         assert!(!range.overlaps(&file(2000, 5000)));
         assert!(!range.overlaps(&file(0, 999)));
         assert_eq!(TimeRange::ALL.and(range), range);
+    }
+
+    /// What a plan holds to say what it is to read of a file of thousands
+    /// of row groups, all of them read, grows with the row groups and not
+    /// with their square, and is counted to its question: three stretches
+    /// of the file's rows at the most for each row group, 2 KiB of the
+    /// count, and none of it left once the plan is let go of. A question
+    /// that may not hold so much is told so, and one that may is answered
+    /// with every row.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plan_over_a_file_of_thousands_of_row_groups_holds_no_more_than_so_much_for_each() {
+        use crate::short::tests::{made, put_as, records};
+        use crate::{Engine, Options, Unanswered};
+        use datafusion::datasource::physical_plan::FileScanConfig;
+        const GROUPS: usize = 3_000;
+        let dir = std::env::temp_dir().join(format!("siglake-provider-many-groups-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (location, store, mut table) = made(&dir, "logs").await;
+        let how = siglake::parquet_out::ParquetOptions { row_group_rows: 1, ..Default::default() };
+        put_as(&store, &mut table, "f0", &records(0, GROUPS, "prompt"), Shape::Otel, true, &how).await;
+        let reader = |questions_memory_bytes: usize| Engine::with_catalog(&[("logs".to_string(), location.clone())], &Options { questions_memory_bytes, ..Options::default() }, None).unwrap();
+
+        let engine = reader(0);
+        engine.run("select count(*) from logs").await.unwrap();
+        let mine = engine.mine();
+        let (state, question) = Engine::of_question(engine.asked("select body from logs", None).await.unwrap(), &mine).into_parts();
+        let plan = state.create_physical_plan(&question).await.unwrap();
+        let (mut read, mut stretches) = (Vec::new(), 0);
+        datafusion::common::tree_node::TreeNode::apply(&plan, |node| {
+            if let Some(config) = node.downcast_ref::<DataSourceExec>().and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>()) {
+                for file in config.file_groups.iter().flat_map(|group| group.iter()) {
+                    let said = file.extension::<ParquetRowSelection>().expect("the rows it reads");
+                    let most = said.selection().iter().count();
+                    assert!(most <= 3, "{most} stretches for one row group");
+                    stretches += most;
+                    read.push(file.extension::<Reads>().expect("the row group it reads").row_group);
+                }
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        read.sort_unstable();
+        assert_eq!(read, (0..GROUPS).collect::<Vec<_>>());
+        let held = mine.own().held();
+        assert!((GROUPS * std::mem::size_of::<PartitionedFile>()..=GROUPS * (2 << 10)).contains(&held), "{held} bytes counted for {stretches} stretches");
+        drop(plan);
+        assert_eq!(mine.own().held(), 0);
+
+        // Read, they are the file's rows, every one once.
+        let answer = |engine: Engine| async move { engine.run_within("select count(distinct body) as rows, count(body) as with_one from logs", crate::Within::default()).await };
+        let reply: serde_json::Value = serde_json::from_str(&answer(engine).await.unwrap().to_json().unwrap()).unwrap();
+        assert_eq!(reply["rows"], serde_json::json!([{"rows": GROUPS, "with_one": GROUPS}]));
+        let refused = answer(reader(1 << 20)).await.err();
+        assert!(matches!(&refused, Some(Unanswered::Memory(why)) if format!("{why:#}").contains("what a scan is to read")), "{refused:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What the tests of the joins' sides read: `few`, 600 log records in

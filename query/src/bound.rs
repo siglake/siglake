@@ -1620,7 +1620,9 @@ mod tests {
     /// rows here, so that the second round, of one row group, is counted
     /// beside those and not beside the first round's two hundred: the most
     /// that was counted at once is the first round's with its gathered
-    /// times. When the rows to read are found nothing is counted.
+    /// times. When the rows to read are found none of it is counted: what
+    /// is then is what the scan holds to say which rows it is to read, for
+    /// as long as the plan is there.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_times_held_while_a_plan_is_made_are_counted_to_its_question() {
         let (_dir, at) = logs("counted", 50, spread).await;
@@ -1642,12 +1644,26 @@ mod tests {
             assert!(turns < 10_000_000, "four row groups' times were to wait for room, and {} do", room.free_and_waiting().1);
         }
         assert_eq!(counted(), (4 * 50 * 16, 4 * 50 * 16));
+        // The room goes to the four in line, and after them to this test, which came behind them.
+        drop(all);
+        let all = room.all().await;
+        let mut turns = 0;
+        while room.free_and_waiting().1 < 1 {
+            assert!(!planned.is_finished(), "a plan made with no room to read the second round's times in");
+            tokio::task::yield_now().await;
+            turns += 1;
+            assert!(turns < 10_000_000, "the row group of the second round was to wait for room");
+        }
+        assert_eq!(engine.questions_memory_peak(), 4 * 50 * 16 + 4 * 5 * 8);
         drop(all);
         let plan = planned.await.unwrap().unwrap();
         let text = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
         let line = format!("TimesReadExec: read when planned: the times of rows=250 in row_groups=5, rounds=2; the scan reads the rows at or after {} us", said(495));
         assert_eq!(lines(&text), [line.as_str()], "{text}");
-        assert_eq!((counted(), engine.questions_memory_peak()), ((0, 0), 4 * 50 * 16 + 4 * 5 * 8));
+        let told = counted();
+        assert!(told.0 == told.1 && told.0 > 0 && told.0 <= 5 * 1024, "{told:?} bytes to say five row groups are to be read");
+        drop(plan);
+        assert_eq!(counted(), (0, 0));
     }
 
     /// The count of what a reading of the times holds is given back when

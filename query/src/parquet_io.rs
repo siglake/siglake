@@ -26,7 +26,7 @@ use arrow::datatypes::{DataType, Schema};
 use tokio::sync::OnceCell;
 
 use bytes::Bytes;
-use datafusion::datasource::physical_plan::parquet::{ParquetAccessPlan, ParquetFileReaderFactory, RowGroupAccess};
+use datafusion::datasource::physical_plan::parquet::{ParquetFileReaderFactory, RowGroupAccess};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use futures::future::BoxFuture;
@@ -1427,11 +1427,23 @@ pub struct Factory {
     share: Arc<RoomShare>,
     /// The reading the scan is of.
     reading: Arc<Reading>,
+    /// What the scan's plan is counted to hold, given back with it.
+    #[allow(dead_code)]
+    held: Option<datafusion::execution::memory_pool::MemoryReservation>,
+}
+
+/// Beside each file a scan is given, the row group of it that is read: the
+/// scan's reader waits for the room of that one, and of as many of its rows
+/// as are `chosen` where not all are.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Reads {
+    pub row_group: usize,
+    pub chosen: Option<u64>,
 }
 
 impl Factory {
     pub fn new(store: Arc<dyn ObjectStore>, footers: Arc<Footers>) -> Self {
-        Factory { store, footers, room: None, columns: None, share: Arc::default(), reading: Arc::default() }
+        Factory { store, footers, room: None, columns: None, share: Arc::default(), reading: Arc::default(), held: None }
     }
 
     /// The same, reading a row group when `room` has room for what reading
@@ -1441,10 +1453,15 @@ impl Factory {
     /// the store are of that plan's reading ([`Reading`]): let go of, they
     /// have no turn.
     pub fn waiting_for(self, room: Option<Arc<ScanRoom>>, columns: Option<HashSet<String>>) -> Self {
-        let Factory { store, footers, .. } = self;
+        let Factory { store, footers, held, .. } = self;
         let share = RoomShare::of_the_plan();
         let reading = share.reading();
-        Factory { store: Arc::new(crate::store::Scanning::new(store, reading.clone())), footers, room, columns: columns.map(Arc::new), share, reading }
+        Factory { store: Arc::new(crate::store::Scanning::new(store, reading.clone())), footers, room, columns: columns.map(Arc::new), share, reading, held }
+    }
+
+    /// The same, with what its scan's plan is counted to hold.
+    pub(crate) fn holding(self, held: Option<datafusion::execution::memory_pool::MemoryReservation>) -> Self {
+        Factory { held, ..self }
     }
 }
 
@@ -1461,14 +1478,7 @@ impl ParquetFileReaderFactory for Factory {
             share: self.share.clone(),
             reading: self.reading.clone(),
             columns: self.columns.clone(),
-            reads: file.extension::<ParquetAccessPlan>().map(|plan| {
-                let read = plan.inner().iter().enumerate().filter_map(|(row_group, access)| match access {
-                    RowGroupAccess::Skip => None,
-                    RowGroupAccess::Scan => Some((row_group, None)),
-                    RowGroupAccess::Selection(rows) => Some((row_group, Some(rows.row_count() as u64))),
-                });
-                read.collect()
-            }),
+            reads: file.extension::<Reads>().map(|reads| vec![(reads.row_group, reads.chosen)]),
             taken: None,
         });
         // What the scan reads of its maps of attributes by key alone,

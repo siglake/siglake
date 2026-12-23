@@ -1873,6 +1873,9 @@ impl Engine {
         self.lanes.seat(question, why).await.map_err(|full| Unanswered::Busy(anyhow::Error::new(full)))?;
         let Some(frame) = again else { return Ok((plan, task)) };
         let (mut state, logical) = frame.into_parts();
+        // What the first plan is counted to hold goes back before the second
+        // is made, and not after.
+        drop(plan);
         if settings.partitions > 0 {
             state.config_mut().options_mut().execution.target_partitions = settings.partitions;
         }
@@ -2318,12 +2321,11 @@ impl Engine {
                 begun.again += 1;
                 // With a count of its own, once what the reading before
                 // held is back, as in [`Engine::answer`]. The plan made
-                // before is alive through this wait. A plan that is made
-                // and not run registers no step, so the wait is for what
-                // its making read and nothing else; were anything to
-                // register a step when a plan is made and keep it while
-                // the plan lives, every beginning again would wait here
-                // for as long as a wait may be.
+                // before is let go of first: what its scans hold to say
+                // what they are to read is counted to the question while
+                // the plan lives, and would be waited for here for as long
+                // as a wait may be.
+                drop((plan, context));
                 mine.back_before_again().await;
                 mine = self.mine();
             };
