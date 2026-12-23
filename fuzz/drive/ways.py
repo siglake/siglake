@@ -62,6 +62,13 @@ def drawn(rng):
     return {"steps": steps, "last": rng.choice(LAST), "shut": rng.choice(SHUT), "plain": rng.random() < 0.1}
 
 
+def grid(part, of):
+    """Every form that may double under each of the last selects that put it into a scan another way; the `part`th of `of` parts."""
+    lasts = ["select a from @ order by a limit 5", "select max(a) as n from @", "select count(*) as n from (select a = 1 as f from @) q where f", "select count(*) as n from (select named_struct('x', a) as s from @) q where s['x'] = 1", "select count(distinct a) as n from @ where a is not null"]
+    every = [{"steps": [f"select {form} as a, b from @"], "last": last, "shut": "a = 1", "plain": False} for form in SEVERAL + TEXTS + ONCE for last in lasts]
+    return every[part::of]
+
+
 def question(w, n):
     parts = ["t0 as (select severity_number as a, severity_number + 1 as b from logs)" if not w["plain"] else "t0 as (select 1 as a, 2 as b)"]
     parts += [f"t{i + 1} as (" + w["steps"][i % len(w["steps"])].replace("@", f"t{i}") + ")" for i in range(n)]
@@ -81,11 +88,13 @@ def main():
     p.add_argument("--flags", default="", help="more for the reader, with blanks between")
     p.add_argument("--port", type=int, default=27800)
     p.add_argument("--label", default="ways")
+    p.add_argument("--seconds", type=float, default=30, help="how long a question may take before it is given up")
+    p.add_argument("--grid", help="0/4: not drawn, but the first of four parts of every form under each of five last selects")
     p.add_argument("--again", help="a file of cases, one a line, to ask instead of drawn ones")
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)
     asker, found, rng = bounds.Asker(args), base.Found(args.out, "ways"), random.Random(args.seed)
-    given = [json.loads(line) for line in open(args.again)] if args.again else None
+    given = [json.loads(line) for line in open(args.again)] if args.again else grid(*map(int, args.grid.split("/"))) if args.grid else None
     end, kinds, slow, count, held, never = time.time() + args.minutes * 60, {}, [], 0, 0, 0
     while time.time() < end:
         w = drawn(rng) if given is None else given.pop(0) if given else None
@@ -101,7 +110,7 @@ def main():
             if n is None or n == good:
                 break
             sql = question(w, n)
-            a = asker.ask(sql, seconds=30)
+            a = asker.ask(sql, seconds=args.seconds)
             seen.append([n, a["status"], a["seconds"], a["cpu"], a["gib"], *([f"idle after {a['idle after']} s"] if "idle after" in a else [])])
             held = max(held, a["gib"] or 0)
             if a["status"] != 200:

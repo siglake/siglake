@@ -232,7 +232,10 @@ def sums(args, what):
     """Every file of the table by its size and what is in it, the largest first, but for its name: to be set beside another build's of the same start."""
     def one(path):
         with open(path, "rb") as f:
-            return os.path.getsize(path), hashlib.file_digest(f, "sha256").hexdigest()
+            said = hashlib.sha256()
+            while part := f.read(1 << 22):
+                said.update(part)
+        return os.path.getsize(path), said.hexdigest()
 
     paths = [os.path.join(d, n) for of in ("data", "index") for d, _, names in os.walk(f"{what['table']}/t/logs/{of}") for n in names]
     with ThreadPoolExecutor(8) as pool, open(args.sums, "w") as f:

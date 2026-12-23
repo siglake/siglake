@@ -13,6 +13,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import threading
 import time
 
 GIB = 1 << 30
@@ -165,6 +166,16 @@ def get(port, path, timeout=3):
 def stop_all():
     for program in list(Capped.running):
         program.stop()
+
+
+def told_to_end(number, _):
+    """A driver that is told to end stops what it started: a reader left behind by one keeps its port, and may plan a question for days."""
+    stop_all()  # a worker process of a driver runs nothing at its exit
+    raise SystemExit(128 + number)
+
+
+if threading.current_thread() is threading.main_thread():
+    signal.signal(signal.SIGTERM, told_to_end)
 
 
 def free(port):
