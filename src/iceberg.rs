@@ -2228,6 +2228,23 @@ impl Table {
         Ok(outcome.is_some())
     }
 
+    /// Say anew what the indexes hold of an events table that is to hold them
+    /// by field and has no snapshot yet. 1.0.0 and 1.0.1 made it so where they
+    /// were told no list, and ended at its first file. `false` for any other.
+    pub async fn index_anew(&mut self, index: crate::index::IndexSet) -> Result<bool> {
+        let outcome = self
+            .set_properties(|doc| {
+                let empty = doc["snapshots"].as_array().is_none_or(|snapshots| snapshots.is_empty());
+                if !empty || doc["properties"][INDEX_FIELDS_PROPERTY].is_null() {
+                    return Ok(Vec::new());
+                }
+                let positions = index.positions.then(|| "true".to_string());
+                Ok(vec![(INDEX_FIELDS_PROPERTY.to_string(), None), (INDEX_POSITIONS_PROPERTY.to_string(), positions), (INDEX_LIST_PROPERTY.to_string(), Some(index.to_string()))])
+            })
+            .await?;
+        Ok(outcome.is_some())
+    }
+
     /// Name `packs` as the table's term packs, in a commit of its own that
     /// adds no snapshot: the same files under a new version, as
     /// [`Table::expire`] makes. `None` when the table names them already.

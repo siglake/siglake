@@ -799,10 +799,20 @@ mod tests {
             #[command(flatten)]
             engine: EngineArgs,
         }
-        let began = |more: &[&str]| {
+        // With the list the table there was made with, before.
+        let began_on = |list: Option<&str>, rows: u64, more: &[&str]| {
             let dir = std::env::temp_dir().join(format!("siglake-engine-events-{}", uuid::Uuid::now_v7().simple()));
             let (sink, metrics) = (format!("file://{}", dir.display()), Arc::new(Metrics::default()));
             let args = <Program as clap::Parser>::try_parse_from(["siglake", "--shape", "events", "--sink", &sink, "--merge=false"].into_iter().chain(more.iter().copied())).unwrap().engine;
+            if let Some(list) = list {
+                let made = EngineArgs { index: Some(list.parse().unwrap()), ..args.clone() };
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                let mut table = rt.block_on(crate::iceberg::Table::open_or_create(made.table_store().unwrap().unwrap(), made.table_options())).unwrap();
+                if rows > 0 {
+                    let file = crate::iceberg::DataFile { path: format!("{sink}/data/a.parquet"), size: 1_000, rows, min_ts_ns: 0, max_ts_ns: 1, sorted: false, day: None, stats: None, index: None, index_blob: None };
+                    rt.block_on(table.append(&[file], None)).unwrap();
+                }
+            }
             let engine = Engine::start(&args, metrics.clone()).map_err(|err| format!("{err:#}"))?;
             let payload = crate::room::tests::request(Shape::Events, 10, 3, &[]);
             let segment = crate::pipeline::Segment { from: Vec::new(), keys: Vec::new(), bytes: payload.len(), records: 3, payloads: vec![payload.into()], created: std::time::Instant::now(), wal_path: None, logged: 0, permit: None, synced: None };
@@ -811,7 +821,15 @@ mod tests {
             std::fs::remove_dir_all(&dir).ok();
             Ok::<_, String>(metrics.rows_committed.load(Relaxed))
         };
+        let began = |more: &[&str]| began_on(None, 0, more);
         assert_eq!(began(&[]), Ok(3));
+        // Such a table without a row is there where 1.0.1 was told no list. One
+        // with rows is as its files are.
+        for more in [&[][..], &["--index", "none"]] {
+            assert_eq!(began_on(Some(DEFAULT_INDEX), 0, more), Ok(3));
+            assert!(began_on(Some(DEFAULT_INDEX), 7, more).unwrap_err().contains("in its indexes"));
+        }
+        assert!(began_on(Some("seg3,any-script"), 0, &[]).unwrap_err().contains("positions in its indexes"));
         for word in ["fields", "minutes", "attributes", "resource-attributes"] {
             let said = began(&["--index", &format!("seg3,{word}")]).unwrap_err();
             assert!(said.contains(word) && said.contains("--shape events") && said.contains(DEFAULT_EVENTS_INDEX), "{said}");
