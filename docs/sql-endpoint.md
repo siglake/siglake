@@ -1222,6 +1222,179 @@ table that is not there. (In 1.0.0 `public.logs` was the `logs` the reader
 was started with, by DataFusion's own name for where a session's tables
 are, and `default.logs` only ever the catalog's.)
 
+## Which attributes a table has
+
+What a front end fills its menus with, and what an agent asks of a table
+it does not know: which keys there are, and which values stand under one.
+SQL answers both by reading the rows
+(`select distinct unnest(map_keys(log_attributes)) from acme.logs`), and
+its cost is the range's. These two addresses read what the files say of
+themselves, and little of the rows.
+
+```
+POST /api/v1/attributes
+{"table": "acme.logs", "from": "2026-01-31T12:00:00Z", "to": "2026-01-31T13:00:00Z", "prefix": "http."}
+
+{"keys": [
+   {"key": "http.route", "of": "record", "type": "string", "column": "log_attributes"},
+   {"key": "http.status_code", "of": "record", "type": "int", "column": "log_attributes_int"}],
+ "truncated": false, "complete": true, "incomplete": [],
+ "first_time": "2026-01-31T11:57:12.409130Z", "last_time": "2026-01-31T13:01:40.118Z", "stats": {...}}
+
+POST /api/v1/attributes/values
+{"table": "acme.logs", "key": "http.status_code", "from": "2026-01-31T12:00:00Z"}
+
+{"values": [{"value": 200, "type": "int"}, {"value": 404, "type": "int"}],
+ "truncated": false, "complete": true, "incomplete": [],
+ "first_time": "2026-01-31T11:57:12.409130Z", "last_time": "2026-01-31T18:20:05.992100Z", "stats": {...}}
+```
+
+| field | | |
+|---|---|---|
+| `table` | text, required | as a question in SQL names it: `acme.logs`, which is the name `/api/v1/tables` gives, and `"acme"."logs"` or `ACME.Logs` is the same table |
+| `from`, `to` | a time | from the first, up to but not at the second. A whole number of nanoseconds since 1970, as `timestamp_ns` is, or that as text, or text as `timestamp` is written. Without `from`, from the first row there is; without `to`, to the last. The latest is read first, up to the bounds below |
+| `prefix`, `contains` | text, 256 bytes at most | only the keys, or the values, that begin with the one and contain the other, letter for letter. A number or a boolean is compared as the answer writes it: `1e+21`, `0.5`, `true` |
+| `limit` | 1 to 10,000 | the most that are given: 1,000 where it is not said |
+| `row_groups` | 0 to 65,536 | how far to look (below) |
+| `timeout_ms` | whole number above 0 | as a question in SQL has it |
+| `key` | text, 256 bytes at most | of values: the key they stand under. Required there |
+| `of` | `record`, `resource`, `scope` or `column` | of values: what the key is a key of. Whichever, where it is not said |
+| `type` | `string`, `int`, `double` or `bool` | of values: the type they were sent as. Whichever, where it is not said |
+
+A field that is not known is refused, and so is a number past its most.
+So are the values of a column (`"of": "column"`) that is not among the
+fourteen below, or that the table has not: 400, with the names of those it
+has.
+
+**A key** comes with what it is a key of: the record itself (a log record,
+a span or a data point), its resource or its scope; with the type its
+values were sent as; and with the column that holds it, so that
+`column['key']` is how a question in SQL reads it. A key sent as two types
+is listed twice, and one that stands in two places is too. Beside the
+attributes stand the table's own columns that a menu lists, with `of`
+`column`, whatever the rows hold: `service_name`, `scope_name` and
+`scope_version` of every table; `severity_text`, `severity_number` and
+`event_name` of logs; `span_name`, `span_kind`, `status_code` and
+`status_message` of spans; `metric_name`, `metric_type`, `metric_unit` and
+`aggregation_temporality` of data points. In a question in SQL they are
+named alone. A column has a value in every row: the empty text is one, for
+the rows that were sent none. The attributes of a span's events and links
+and of a data point's exemplars are not listed: they are in no map of the
+table's.
+
+**A value** is an object, `{"value": ..., "type": ...}`: a string, a
+number or a boolean of JSON (`NaN`, `inf` and `-inf` are strings, being no
+numbers of JSON's). A program that reads JSON's numbers as doubles reads a
+whole number past 2^53 wrong, here as in rows.
+
+**The order** is that of the text's bytes. Keys are listed by name, then by
+what they are of (`record`, `resource`, `scope`, `column`), then by type.
+Of values the strings are first, then the whole numbers from the least,
+the decimals, and `false` before `true`. `limit` keeps the first of the
+list as it would be whole, `prefix` and `contains` having been looked at
+before; `truncated` says that there were more. So the next of a long list
+are found by a longer `prefix`.
+
+**What may be missing is said.** `complete` is false whenever anything of
+the range could be missing from the list, and `incomplete` has a line for
+each thing that made it so:
+
+| `why` | what it says |
+|---|---|
+| `limit` | there are more than the `limit` asked for |
+| `rows` | of values: the rows of `row_groups` row groups were read, the latest of the `of_row_groups` that hold the key |
+| `index` | of values: for `row_groups` of the others the files' indexes were asked, and an index does not list a value that few rows hold |
+| `range` | `row_groups` row groups were looked at, of `files` files, and the range has `of_files` files and more row groups |
+| `dictionary` | of keys: in `row_groups` row groups there are so many different keys that the file does not list them all in one place |
+| `long` | about `left_out` different keys or values, of those `prefix` and `contains` ask for, are longer than `bytes` (256) bytes, and left out |
+
+`complete_since` is there when a time bounds what is missing: nothing from
+that time to the range's end is missing, but for what `limit` and `long`
+say. A front end may show that time, or send it back as `from`. The same
+question of a table that has not changed has the same list.
+
+**A list is of whole row groups**, and so may hold a key or a value that
+only a row outside of the range has: never one that no row has. A data file
+keeps its rows in row groups, of 1,048,576 rows at the most unless ingest
+was told otherwise, and a row group is looked at when any of its rows may be
+in the range. How far outside of it the others are is the table's: seconds
+or minutes where many rows arrive, and a month in a table of one row an
+hour, whose keys of the last hour are then those of the month.
+`first_time` and `last_time` say it: the times of the first and of the last
+row of the row groups the list is from, as their `timestamp` is written.
+Those are, of the keys and of a column's values, all that were looked at;
+of the values under a key, the ones that hold it and whose rows or index
+were read. An index answers for more than was asked of it where a merge
+wrote it: a merge that copies row groups as they are writes one part of the
+index over as many of them as have 1,048,576 rows together. The values
+listed are then those of all of these, and so are the two times. They are
+left out where the list is from none. A question in SQL with the same range
+in its `where` is of the range's rows alone.
+
+**How far it looks.** The keys, and the values of the table's own columns,
+are read from the dictionary each row group's part of a column begins with,
+which holds every key once in a few hundred bytes: those of the latest
+4,096 row groups of the range. The values under a key have no such list.
+Of those row groups the rows are read of the latest 16 that hold the key,
+and of more where those are small, since the newest rows of a table are in
+many small files until a merge has taken them: until 1,048,576 rows are
+read, or 64 MiB as they are unpacked. (Log records whose attributes take 64
+bytes come to both at once, and of those that take 280 some 240,000 are
+read.) Of rows that are long it is fewer than 16 row groups, once they have
+come to 256 MiB as they are stored. What is read, and counted, is the map
+the key is in, or the file's copy of the map's short values ("Long values",
+above) where the key has no long one. A `prefix` makes the list shorter, and
+not the reading of rows: which row groups hold a value that begins so is not
+known before they are read. For the row groups before those the files'
+indexes are asked, where they hold the attribute ([`--index`](running.md#settings-that-matter)): the
+resource's and the scope's in a table of logs or of spans made with the
+default list, and every attribute's in one of metrics. The latest are asked
+first, up to 64 MiB of them. **An index lists a value only if at least 16
+rows of a row group hold it** (or as many as `siglake ingest
+--attribute-term-rows` said when the file was written), and only if it is
+256 bytes or shorter. So where the index alone was asked a value of a few
+rows is not in the list, and `incomplete` says `index`.
+
+`row_groups` asks for more, or for less: for keys, how many row groups'
+dictionaries to read; for values, the rows of how many row groups that hold
+the key, however many bytes those are. With 65,536, the most, it is every
+row of a table of no more row groups than that, and the answer is complete
+if nothing is too long and `limit` is not met; of a larger table the latest
+65,536 are looked at, `range` says so, and a list of all of it is SQL's to
+make, or that of several ranges. With 0 no row is read: the values are
+those the indexes list, and the keys the table's own columns.
+
+**What it holds.** What is kept of the dictionaries, of the indexes and of
+the rows is counted to the memory the reader's questions share, and so is
+what says which rows are to be read, as it is of a question in SQL. That is
+told by the row groups read, and hardly by how many others their files have:
+a look at 4,096 row groups held 33 MiB where the files had 1,000 row groups
+each, of a row, and 42 MiB where they had 12,000.
+
+**Where SQL is quicker.** The keys are found sooner here, and in a small
+part of the time where the range is long. So are the values under a key
+over a long range, where a look at the latest row groups is enough. Not so
+everywhere: of very many different keys the first 10,000 in order took 206
+ms here and 116 ms in SQL (5.2 million, in as many records), and any
+10,000 took SQL 13 ms; the values of one of the table's own columns
+over all of a table are SQL's to give out of the indexes (`select distinct
+service_name from acme.logs`, 23 ms where this took 194 in a table of a
+billion records), and a key of very many values, of which any thousand will
+do, is asked in SQL with a `limit` and no order, which ends at the first
+thousand it meets (0.9 s there, and 22 s here with every row group asked
+for, since these are the first in their order).
+
+**A question like any other.** It bears a token as a question in SQL does
+and is refused alike (403 for a table of a workspace the token is not for,
+whether it is there or not), it takes one of the places the reader and the
+workspace have for questions, and it is held to the same
+[bounds](#what-a-question-may-take): the bytes of its body, the size of its
+plan, the time it may run, the memory questions may hold and the reader
+itself, and the bytes of an answer sent whole. A refusal has the same
+[kinds](#when-there-is-no-answer). The most it lists is its `limit`,
+whatever the reader's `--max-rows`. `stats` is what it cost, as of an
+answer in SQL. The answer is JSON whatever `Accept` says, and comes whole.
+
 ## Values in rows
 
 CSV has the same text without JSON's quotes, a map as its JSON, and

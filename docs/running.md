@@ -471,11 +471,16 @@ curl -s host:7280/api/v1/sql -H 'content-type: application/json' -d '{
   "query": "select timestamp, service_name, body from acme.logs where word_terms(body, '\''timeout'\'') order by timestamp_ns desc limit 20"}'
 curl -s host:7280/api/v1/sql -H 'content-type: application/json' -d '{"query": "describe acme.traces"}'
 curl -s host:7280/api/v1/tables
+curl -s host:7280/api/v1/attributes -d '{"table": "acme.traces", "from": "2026-01-31T12:00:00Z"}'
+curl -s host:7280/api/v1/attributes/values -d '{"table": "acme.traces", "key": "http.route"}'
 curl -s host:7280/api/v1/sql -H 'accept: text/csv' -d '{"query": "select timestamp, service_name, body from acme.logs limit 1000"}' > rows.csv
 ```
 
-The last lists the tables a question may name: with tokens, those of the
-workspaces the request's token may ask of.
+`/api/v1/tables` lists the tables a question may name: with tokens, those of
+the workspaces the request's token may ask of. `/api/v1/attributes` lists the
+keys of a table's attributes, and `/api/v1/attributes/values` the values under
+one, for menus and completion, without reading the rows for the keys
+([which attributes a table has](sql-endpoint.md#which-attributes-a-table-has)).
 
 A reader looks for a newer version of each table every second
 (`--follow-ms`), so rows can be asked a few seconds after they were
@@ -1790,7 +1795,18 @@ What this does not do:
   with every place taken, and `siglake_query_long_questions_under_way`
   can stand above `--long-questions` by them.
 - A question answered while its plan is made, such as a count by a column
-  that the index answers, has no scan left and is not long by its plan.
+  that the index answers, has no scan left and is not long by its plan. Nor
+  is a question which attributes a table has
+  ([`/api/v1/attributes`](sql-endpoint.md#which-attributes-a-table-has)):
+  what it reads of the files' dictionaries it reads as its plan is made. It
+  is never told to come back for a place, and becomes long only as it
+  runs. (One for the values under a key reads rows, and is held as a
+  question in SQL is.) It takes from the same room for memory as every
+  question does: with 256 MiB for questions (`--questions-memory-mib`) and
+  24 such questions at once of a table made to be a nuisance, of four
+  million different keys, about one in ten of the short questions beside
+  them that read rows was given up (507: 123 of 1,301), and none of those
+  that an index answers or that read nothing.
 - The plan's bytes are the most its scans may read: the columns whole of
   every row group left, though an index chose a few of its rows, and
   though the reader holds some of it already. A question can be counted
@@ -2129,7 +2145,8 @@ The log tells of the first of them, and no more than once a minute of another:
 when it was asked, its length in bytes, the workspaces it names, and the first
 twelve digits of the SHA-256 of its text. The text is not said, since it holds
 what its asker looked for. Whoever may have asked it can reckon the same of
-the `query` they sent:
+the `query` they sent, or of the whole body of a request to
+`/api/v1/attributes`:
 
 ```bash
 printf %s "$query" | sha256sum | cut -c1-12

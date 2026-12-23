@@ -199,7 +199,11 @@ time ([docs/mcp.md](docs/mcp.md)).
    reads every row in range.
 5. **Read attribute values by their type.** A number sent as a number is in
    `span_attributes_int['http.response.status_code']`, not in
-   `span_attributes[...]`. When the type is unknown,
+   `span_attributes[...]`. `POST /api/v1/attributes` with
+   `{"table": "acme.traces", "prefix": "http."}` lists the keys there are,
+   each with its type and its column, for a small part of what finding them
+   in the rows takes, and `/api/v1/attributes/values` with a `key` the
+   values under it in the latest rows. When the type is unknown,
    `attribute(span_attributes, 'http.response.status_code')` reads the key
    from whichever map holds it, as text.
 6. **Check cost before a large question.** `POST /api/v1/explain` takes the
