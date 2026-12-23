@@ -315,7 +315,7 @@ async fn plan_in(state: &mut datafusion::execution::session_state::SessionState,
         state.config_mut().set_extension(Arc::new(bound::NotRun));
     }
     let plan = state.optimize(plan)?;
-    written::arranged(&plan)?;
+    written::arranged(&plan, chains::Room::of(state))?;
     state.query_planner().create_physical_plan(&plan, state).await
 }
 
@@ -347,16 +347,10 @@ pub struct Within {
 /// reads rows.
 pub const PLAN_OF_A_QUERY: &str = "EXPLAIN is of a question that reads rows (a SELECT), and of nothing else: not of SHOW, of DESCRIBE or of another EXPLAIN";
 
-/// What a statement asks, as far as it decides whether a plan is made of
-/// it ([`Engine::asks_what`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Asks {
-    /// The plan (EXPLAIN) of what is not a question that reads rows.
-    PlanOfAnother,
-    /// Anything else: rows, the plan of a question that reads rows, a
-    /// table's columns.
-    Another,
-}
+/// What is said of a statement that would say what tables there are. It would
+/// say those of every workspace this reader has read to whoever asked, or name
+/// a table where [`Engine::workspaces_asked`] does not look for one.
+pub const SHOW_IS_OFF: &str = "SHOW is off: GET /api/v1/tables lists the tables there are, and DESCRIBE <table> gives a table's columns";
 
 /// What is said of a question when a task that worked on it ended without
 /// its result, as one that panicked does: why is in the reader's log.
@@ -1699,67 +1693,52 @@ impl Engine {
         }
     }
 
-    /// What kind of statement `sql` is, where that decides what may be
-    /// asked of it; `None` of one that does not parse.
-    fn asks_what(&self, sql: &str) -> Option<Asks> {
-        use datafusion::sql::parser::Statement;
-        use datafusion::sql::sqlparser::ast::Statement as Sql;
-        let state = self.ctx.state();
-        let query = |statement: &Statement| matches!(statement, Statement::Statement(read) if matches!(read.as_ref(), Sql::Query { .. }));
-        Some(match chains::read(&state, sql).ok()? {
-            Statement::Explain(explain) if !query(explain.statement.as_ref()) => Asks::PlanOfAnother,
-            _ => Asks::Another,
-        })
-    }
-
     /// A question as DataFusion holds it. A question reads: one that would
     /// make, change or set anything is refused. So is one whose plan reads
     /// a table of a workspace that is not among `may`, when that is given:
     /// the plan decides what is read, and not the words it was made of.
     /// Nothing has been read of a table's rows or indexes by then.
     async fn asked(&self, sql: &str, may: Option<&[String]>) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
+        let state = self.ctx.state();
+        let statement = chains::read(&state, sql)?;
+        // Refused by what is read of it, before a plan is made: a statement
+        // that does not read, and EXPLAIN of one that is no question (of
+        // SHOW, of DESCRIBE, of another EXPLAIN), whose plan has no scan of
+        // the table it names for a token to be held to.
+        chains::asks(&statement)?;
+        let functions = |name: &str| state.table_functions().contains_key(name);
+        let options = state.config_options();
+        let lowered = options.sql_parser.enable_ident_normalization;
+        let room = chains::Room::of(&state);
+        let mut columns = std::collections::HashMap::new();
+        let another = |name: &str| {
+            let name = name.to_ascii_lowercase();
+            let own = state.scalar_functions().get(&name).map(|function| function.name()).or_else(|| state.higher_order_functions().get(&name).map(|function| function.name()));
+            own.is_some_and(|own| own != name)
+        };
+        if chains::measured(&statement, room, lowered, &columns, &another)? > chains::KNOWN_PAST {
+            for table in state.resolve_table_references(&statement)? {
+                if let Ok(known) = self.ctx.table_provider(table.clone()).await {
+                    let most = columns.entry(table.table().to_string()).or_default();
+                    *most = known.schema().fields().len().max(*most);
+                }
+            }
+            chains::measured(&statement, room, lowered, &columns, &another)?;
+        }
         // While it is planned, the names it only calls for rows are known
         // to the schemas the planner asks for them.
-        let state = self.ctx.state();
-        chains::held_to(&state, sql)?;
-        let called = match chains::read(&state, sql) {
-            Ok(statement) => {
-                let functions = |name: &str| state.table_functions().contains_key(name);
-                let options = state.config_options();
-                let lowered = options.sql_parser.enable_ident_normalization;
-                let mut columns = std::collections::HashMap::new();
-                if chains::measured(&statement, lowered, &columns)? > chains::KNOWN_PAST {
-                    for table in state.resolve_table_references(&statement)? {
-                        if let Ok(known) = self.ctx.table_provider(table.clone()).await {
-                            let most = columns.entry(table.table().to_string()).or_default();
-                            *most = known.schema().fields().len().max(*most);
-                        }
-                    }
-                    chains::measured(&statement, lowered, &columns)?;
-                }
-                only_called_for_rows(&statement, options.sql_parser.enable_ident_normalization, &functions, &options.catalog.default_catalog, &options.catalog.default_schema)
-            }
-            Err(_) => Default::default(),
-        };
-        ONLY_CALLED.scope(called, self.framed(sql, may)).await
+        let called = only_called_for_rows(&statement, lowered, &functions, &options.catalog.default_catalog, &options.catalog.default_schema);
+        ONLY_CALLED.scope(called, self.framed(sql, state, statement, may)).await
     }
 
     /// [`Engine::asked`], with the names the statement only calls for rows
     /// known to this task.
-    async fn framed(&self, sql: &str, may: Option<&[String]>) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
-        // A plan is of a question that reads rows. EXPLAIN of anything
-        // else (of SHOW, which is off when it is asked itself, of
-        // DESCRIBE, of another EXPLAIN) is refused as the asker's, and
-        // before a plan is made of it: that needs no more than the
-        // statement, and the plan of `EXPLAIN DESCRIBE <table>` has no scan
-        // of the table for a token to be held to, though making it looks
-        // for the table, reads it, and says whether it is there.
-        if self.asks_what(sql) == Some(Asks::PlanOfAnother) {
-            return Err(datafusion::error::DataFusionError::Plan(PLAN_OF_A_QUERY.to_string()));
-        }
+    async fn framed(&self, sql: &str, state: datafusion::execution::session_state::SessionState, statement: datafusion::sql::parser::Statement, may: Option<&[String]>) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
         let reads = datafusion::execution::context::SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
-        let frame = self.ctx.sql_with_options(sql, reads).await?;
-        written::held(frame.logical_plan())?;
+        let plan = state.statement_to_plan(statement).await?;
+        reads.verify_plan(&plan)?;
+        written::held(&plan, chains::Room::of(&state))?;
+        let frame = datafusion::dataframe::DataFrame::new(state, plan);
         #[cfg(test)]
         let may = may.filter(|_| !self.plan_unread.load(std::sync::atomic::Ordering::Relaxed));
         if let Some(may) = may {
@@ -1768,10 +1747,7 @@ impl Engine {
             }
         }
         // DESCRIBE, of a table or of a question, says a column's type as
-        // a question meets it. Nothing else of SHOW's kind is answered:
-        // SHOW TABLES would say the tables of every workspace this reader
-        // has read to whoever asked, and the others name a table where
-        // `workspaces_asked` does not look for one.
+        // a question meets it. Nothing else of SHOW's kind is answered.
         use datafusion::logical_expr::logical_plan::information_schema::ColumnsDetail;
         use datafusion::logical_expr::{LogicalPlan, Show, ShowKind};
         let said = match frame.logical_plan() {
@@ -1779,11 +1755,7 @@ impl Engine {
             LogicalPlan::Show(Show { kind: ShowKind::Columns { table_ref, detail: ColumnsDetail::Describe }, .. }) => {
                 Some(described(&self.ctx.table_provider(table_ref.clone()).await?.schema())?)
             }
-            LogicalPlan::Show(_) => {
-                return Err(datafusion::error::DataFusionError::Plan(
-                    "SHOW is off: GET /api/v1/tables lists the tables there are, and DESCRIBE <table> gives a table's columns".to_string(),
-                ));
-            }
+            LogicalPlan::Show(_) => return Err(datafusion::error::DataFusionError::Plan(SHOW_IS_OFF.to_string())),
             _ => None,
         };
         match said {
