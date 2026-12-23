@@ -1372,3 +1372,1075 @@ fn written(ns: i64) -> String {
     let time = arrow::array::TimestampNanosecondArray::from(vec![ns]).with_timezone("UTC");
     arrow::util::display::array_value_to_string(&time, 0).unwrap_or_else(|_| ns.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use object_store::ObjectStoreExt;
+    use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
+    use siglake::batch::LogBatchBuilder;
+    use siglake::iceberg::TableOptions;
+    use siglake::parquet_out::ParquetOptions;
+
+    use super::*;
+    use crate::short::tests::{made_as, put_file, put_with};
+    use crate::{Engine, Options, Within};
+
+    const FIRST: i64 = 1_700_000_000_000_000_000;
+    const SECOND: i64 = 1_000_000_000;
+    /// What a file's index holds here: the attributes of the records' own
+    /// beside those of what sent them, or none.
+    const EVERY_MAP: &str = "seg3,positions,fields,attributes";
+    const NO_MAP: &str = "seg3,positions";
+
+    /// Log records `rows`, a second apart, each with the attributes `of`
+    /// gives its number: its own, its resource's and its scope's, a value
+    /// of the type JSON has it in.
+    fn records(rows: Range<usize>, of: impl Fn(usize) -> [Value; 3]) -> RecordBatch {
+        let mut b = LogBatchBuilder::new();
+        for i in rows {
+            b.push_timestamp(FIRST + i as i64 * SECOND);
+            b.observed_ns.push(0);
+            b.trace_id.push(&[1; 16]);
+            b.span_id.push(&[]);
+            b.flags.push(0);
+            b.sev_text.push(if i % 2 == 0 { b"INFO" } else { b"WARN" });
+            b.sev_num.push(9 + 4 * (i % 2) as i32);
+            b.body.push(b"done");
+            for column in [&mut b.res_schema_url, &mut b.scope_schema_url, &mut b.scope_name, &mut b.scope_version, &mut b.event_name] {
+                column.push(b"");
+            }
+            let of = of(i);
+            b.service.push(of[1]["service.name"].as_str().unwrap_or("svc").as_bytes());
+            for (attributes, (texts, typed)) in of.iter().zip([(&mut b.log_attrs, &mut b.log_typed), (&mut b.res_attrs, &mut b.res_typed), (&mut b.scope_attrs, &mut b.scope_typed)]) {
+                for (key, value) in attributes.as_object().unwrap() {
+                    let key = key.as_bytes();
+                    match value {
+                        Value::String(text) => {
+                            texts.keys().push(key);
+                            texts.values().push(text.as_bytes());
+                        }
+                        Value::Bool(value) => typed.bools.push(key, *value),
+                        value => match value.as_i64() {
+                            Some(value) => typed.ints.push(key, value),
+                            None => typed.doubles.push(key, value.as_f64().unwrap()),
+                        },
+                    }
+                }
+                texts.end_row();
+                typed.end_row();
+            }
+        }
+        b.finish().0
+    }
+
+    /// A reader of the table `logs` of `files`, each of row groups of
+    /// `rows` and with an index of `set`, new in `dir`.
+    async fn reader_of(dir: &std::path::Path, files: &[RecordBatch], how: &ParquetOptions, set: &str) -> Engine {
+        let (location, store, mut table) = made_as(dir, "logs", TableOptions::default()).await;
+        for (n, rows) in files.iter().enumerate() {
+            put_with(&store, &mut table, &format!("f{n}"), rows, Shape::Otel, false, how, set).await;
+        }
+        Engine::with_catalog(&[("logs".to_string(), location)], &Options::default(), None).unwrap()
+    }
+
+    fn groups_of(rows: usize) -> ParquetOptions {
+        ParquetOptions { row_group_rows: rows, ..ParquetOptions::default() }
+    }
+
+    /// A directory of the test's own.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("siglake-attributes-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// The answer to `body` of the table `logs`: of values where it names
+    /// a key, and of keys where it does not.
+    async fn answer(engine: &Engine, body: Value) -> Value {
+        let mut body = body;
+        body.as_object_mut().unwrap().entry("table").or_insert(json!("logs"));
+        let (asked, _) = Asked::read(body.to_string().as_bytes(), body.get("key").is_some()).unwrap();
+        let told = engine.attributes_within(&Arc::new(asked), Within::default()).await.unwrap_or_else(|why| panic!("{body}: {why:?}"));
+        serde_json::from_str(&told).unwrap()
+    }
+
+    /// The names of the keys of an answer, and the values of one.
+    fn keys(answer: &Value) -> Vec<&str> {
+        answer["keys"].as_array().unwrap().iter().map(|key| key["key"].as_str().unwrap()).collect()
+    }
+
+    fn values(answer: &Value) -> Vec<Value> {
+        answer["values"].as_array().unwrap().iter().map(|value| value["value"].clone()).collect()
+    }
+
+    /// The rows of the answer to `sql`, each one value.
+    async fn by_sql(engine: &Engine, sql: &str) -> BTreeSet<String> {
+        let told: Value = serde_json::from_str(&engine.run(sql).await.unwrap_or_else(|why| panic!("{sql}: {why:#}")).to_json().unwrap()).unwrap();
+        told["rows"].as_array().unwrap().iter().map(|row| row.as_object().unwrap().values().next().unwrap().to_string()).collect()
+    }
+
+    /// Of every type and in every place, a key with values of two types, a
+    /// key a part of the rows has and one that one row has.
+    fn varied(i: usize) -> [Value; 3] {
+        let mut own = json!({"route": format!("/r{}", i % 4), "ratio": 0.5 * (i % 6) as f64 - 1.25, "hit": i % 2 == 0, "seq": i.to_string(), format!("part{}", i / 1000): "x"});
+        own["code"] = if i % 3 == 0 { json!(format!("E{}", i % 2)) } else { json!(i % 5) };
+        if i == 4_321 {
+            own["once"] = json!("only");
+        }
+        [own, json!({"service.name": format!("svc-{}", i / 2_500), "pod": format!("pod-{}", i / 500), "replicas": 3}), json!({"build": "b1", "route": 7})]
+    }
+
+    /// What is told of a table is what SQL finds by reading its rows: each
+    /// key with where it stands and its type, a key once for each; and the
+    /// values under one, in their order. Of spans and points as of logs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_keys_and_the_values_told_are_those_the_rows_hold() {
+        let dir = scratch("told");
+        let files = [0..3000, 3000..6000, 6000..7500].map(|rows| records(rows, varied));
+        let engine = reader_of(&dir, &files, &groups_of(1000), EVERY_MAP).await;
+        let maps_of = |shape: Shape| places(shape, &read_schema(shape)).into_iter().filter(|place| place.of != Of::Column);
+        async fn held(engine: &Engine, table: &str, places: impl Iterator<Item = Place>) -> BTreeSet<(String, String)> {
+            let mut held = BTreeSet::new();
+            for place in places {
+                let of_map = by_sql(engine, &format!("select distinct unnest(map_keys({})) from {table}", place.column)).await;
+                held.extend(of_map.into_iter().map(|key| (key, place.column.clone())));
+            }
+            held
+        }
+        let told = answer(&engine, json!({})).await;
+        assert_eq!((told["complete"].as_bool(), told["truncated"].as_bool(), &told["incomplete"]), (Some(true), Some(false), &json!([])), "{told}");
+        let (columns, in_maps): (Vec<&Value>, Vec<&Value>) = told["keys"].as_array().unwrap().iter().partition(|key| key["of"] == "column");
+        let in_maps: BTreeSet<(String, String)> = in_maps.iter().map(|key| (key["key"].to_string(), key["column"].as_str().unwrap().to_string())).collect();
+        assert_eq!(in_maps, held(&engine, "logs", maps_of(Shape::Otel)).await);
+        assert_eq!(columns.iter().map(|key| key["key"].as_str().unwrap()).collect::<Vec<_>>(), ["event_name", "scope_name", "scope_version", "service_name", "severity_number", "severity_text"]);
+        // By name, and one name by where it stands and its type.
+        assert!(keys(&told).is_sorted());
+        let named = |name: &str| -> Vec<Value> { told["keys"].as_array().unwrap().iter().filter(|key| key["key"] == name).cloned().collect() };
+        assert_eq!(named("code"), [json!({"key": "code", "of": "record", "type": "string", "column": "log_attributes"}), json!({"key": "code", "of": "record", "type": "int", "column": "log_attributes_int"})]);
+        assert_eq!(named("route"), [json!({"key": "route", "of": "record", "type": "string", "column": "log_attributes"}), json!({"key": "route", "of": "scope", "type": "int", "column": "scope_attributes_int"})]);
+
+        // Every key's values, and those of a column.
+        for key in told["keys"].as_array().unwrap() {
+            let (name, column) = (key["key"].as_str().unwrap(), key["column"].as_str().unwrap());
+            let value = if key["of"] == "column" { column.to_string() } else { format!("{column}['{name}']") };
+            let told = answer(&engine, json!({"key": name, "of": key["of"], "type": key["type"], "limit": 10_000})).await;
+            assert_eq!(told["complete"], true, "{key}: {told}");
+            assert!(told["values"].as_array().unwrap().iter().all(|value| value["type"] == key["type"]), "{key}: {told}");
+            let told: BTreeSet<String> = values(&told).iter().map(Value::to_string).collect();
+            assert_eq!(told, by_sql(&engine, &format!("select distinct {value} from logs where {value} is not null")).await, "{key}");
+        }
+        // Wherever a key stands and as whatever it was sent: the texts, and
+        // then the numbers.
+        assert_eq!(values(&answer(&engine, json!({"key": "code"})).await), [json!("E0"), json!("E1"), json!(0), json!(1), json!(2), json!(3), json!(4)]);
+        assert_eq!(values(&answer(&engine, json!({"key": "ratio"})).await), [json!(-1.25), json!(-0.75), json!(-0.25), json!(0.25), json!(0.75), json!(1.25)]);
+        assert_eq!(values(&answer(&engine, json!({"key": "route", "of": "scope"})).await), [json!(7)]);
+
+        // Of a table of spans and of one of points.
+        for (shape, table, batch) in [(Shape::Traces, "spans", siglake::spangen::generated(3_000, 5)), (Shape::Metrics, "points", siglake::pointgen::generated(3_000, 3).0)] {
+            let (location, store, mut made) = made_as(&dir, table, TableOptions { shape, ..TableOptions::default() }).await;
+            put_with(&store, &mut made, "f0", &batch, shape, false, &groups_of(1000), NO_MAP).await;
+            let named = |of: Shape| if shape == of { vec![table.to_string()] } else { Vec::new() };
+            let options = Options { traces_tables: named(Shape::Traces), metrics_tables: named(Shape::Metrics), ..Options::default() };
+            let engine = Engine::with_catalog(&[(table.to_string(), location)], &options, None).unwrap();
+            let told = answer(&engine, json!({"table": table, "limit": 10_000})).await;
+            assert_eq!(told["complete"], true, "{told}");
+            let in_maps: BTreeSet<(String, String)> = told["keys"].as_array().unwrap().iter().filter(|key| key["of"] != "column").map(|key| (key["key"].to_string(), key["column"].as_str().unwrap().to_string())).collect();
+            assert!(!in_maps.is_empty());
+            assert_eq!(in_maps, held(&engine, table, maps_of(shape)).await);
+            for column in told["keys"].as_array().unwrap().iter().filter(|key| key["of"] == "column") {
+                let name = column["key"].as_str().unwrap();
+                let told = answer(&engine, json!({"table": table, "key": name, "of": "column"})).await;
+                assert_eq!(told["complete"], true, "{name}: {told}");
+                let told: BTreeSet<String> = values(&told).iter().map(Value::to_string).collect();
+                assert_eq!(told, by_sql(&engine, &format!("select distinct {name} from {table}")).await, "{name}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What is asked for is what comes: a range of time, to the row group;
+    /// what begins with a text or contains one; and the first of them in
+    /// their order, with a word where there are more.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_is_of_a_range_and_a_text_and_has_a_limit() {
+        let dir = scratch("asked");
+        let files = [records(0..3000, varied), records(3000..6000, varied)];
+        let engine = reader_of(&dir, &files, &groups_of(1000), NO_MAP).await;
+        let parts = |from: usize, to: usize| json!({"from": FIRST + from as i64 * SECOND, "to": FIRST + to as i64 * SECOND, "prefix": "part"});
+        assert_eq!(keys(&answer(&engine, parts(1000, 2000)).await), ["part1"]);
+        assert_eq!(keys(&answer(&engine, parts(1500, 3001)).await), ["part1", "part2", "part3"]);
+        // The end is not of the range, nor is a time no row has.
+        assert_eq!(keys(&answer(&engine, parts(0, 3000)).await), ["part0", "part1", "part2"]);
+        assert_eq!(answer(&engine, json!({"from": FIRST + 6000 * SECOND})).await["incomplete"], json!([]));
+        // The same as text, and of the values under a key.
+        let told = answer(&engine, json!({"from": "2023-11-14T22:30:00Z", "to": "2023-11-14T22:46:40Z", "key": "seq", "limit": 10_000})).await;
+        assert_eq!((told["complete"].as_bool(), values(&told).len()), (Some(true), 1000));
+
+        assert_eq!(keys(&answer(&engine, json!({"prefix": "part", "contains": "4"})).await), ["part4"]);
+        assert_eq!(keys(&answer(&engine, json!({"contains": "ver"})).await), ["scope_version", "severity_number", "severity_text"]);
+        assert_eq!(values(&answer(&engine, json!({"key": "seq", "contains": "00", "prefix": "1"})).await), ["100", "1000", "1001", "1002", "1003", "1004", "1005", "1006", "1007", "1008", "1009", "1100", "1200", "1300", "1400", "1500", "1600", "1700", "1800", "1900"]);
+        // A number begins and contains as it is written.
+        assert_eq!(values(&answer(&engine, json!({"key": "ratio", "prefix": "-"})).await), [json!(-1.25), json!(-0.75), json!(-0.25)]);
+        assert_eq!(values(&answer(&engine, json!({"key": "severity_number", "contains": "3"})).await), [json!(13)]);
+        // And a decimal as the answer writes it, where SQL has another way.
+        let decimals = [1e21, -1.5e-7, 0.5, 2.0];
+        let of_decimals = reader_of(&dir.join("decimals"), &[records(0..4, |i| [json!({"d": decimals[i]}), json!({}), json!({})])], &groups_of(10), NO_MAP).await;
+        for value in values(&answer(&of_decimals, json!({"key": "d"})).await) {
+            assert_eq!(values(&answer(&of_decimals, json!({"key": "d", "prefix": value.to_string()})).await), [value]);
+        }
+        assert_eq!(values(&answer(&of_decimals, json!({"key": "d", "contains": "e+2"})).await), [json!(1e21)]);
+        assert_eq!(values(&answer(&of_decimals, json!({"key": "d", "contains": "e2"})).await), Vec::<Value>::new());
+
+        // The first of a list are the first of it whole.
+        for body in [json!({}), json!({"key": "seq"}), json!({"key": "code"}), json!({"key": "service_name"})] {
+            let list = if body.get("key").is_some() { "values" } else { "keys" };
+            let mut whole = body.clone();
+            whole["limit"] = json!(10_000);
+            let whole = answer(&engine, whole).await;
+            let all = whole[list].as_array().unwrap();
+            assert_eq!((whole["complete"].as_bool(), whole["truncated"].as_bool()), (Some(true), Some(false)));
+            for limit in [1, 2, all.len() - 1, all.len()] {
+                let mut first = body.clone();
+                first["limit"] = json!(limit);
+                let first = answer(&engine, first).await;
+                let more = limit < all.len();
+                assert_eq!((first[list].as_array().unwrap().as_slice(), first["truncated"].as_bool(), first["complete"].as_bool()), (&all[..limit], Some(more), Some(!more)), "{body}, {limit}");
+                assert_eq!(first["incomplete"], if more { json!([{"why": "limit", "limit": limit}]) } else { json!([]) });
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An answer says what bound or gap may have kept something from it,
+    /// how much was looked at, and since when nothing is missing; and one
+    /// that asks for more has it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_that_may_lack_something_says_by_what() {
+        let dir = scratch("lacks");
+        // Twenty row groups of a hundred rows: under `kind`, one value in
+        // the latest sixteen, and in the four before two others: one of
+        // all but ten rows of them, and one of the ten.
+        let kinds = |i: usize| [json!({"kind": if i >= 400 { "new" } else if i < 10 { "few" } else { "many" }}), json!({}), json!({})];
+        let since = |row: i64| json!(written(FIRST + row * SECOND + 1_000));
+        let indexed = reader_of(&dir.join("indexed"), &[records(0..2000, kinds)], &groups_of(100), EVERY_MAP).await;
+        let plain = reader_of(&dir.join("plain"), &[records(0..2000, kinds)], &groups_of(100), NO_MAP).await;
+
+        let told = answer(&indexed, json!({"key": "kind", "row_groups": 16})).await;
+        assert_eq!((values(&told), &told["complete"]), (vec![json!("many"), json!("new")], &json!(false)));
+        assert_eq!(told["incomplete"], json!([{"why": "rows", "row_groups": 16, "of_row_groups": 20}, {"why": "index", "row_groups": 4}]));
+        assert_eq!(told["complete_since"], since(399));
+        let told = answer(&plain, json!({"key": "kind", "row_groups": 16})).await;
+        assert_eq!((values(&told), &told["incomplete"], &told["complete_since"]), (vec![json!("new")], &json!([{"why": "rows", "row_groups": 16, "of_row_groups": 20}]), &since(399)));
+        // From that time on it is whole, and says so.
+        let told = answer(&plain, json!({"key": "kind", "from": told["complete_since"]})).await;
+        assert_eq!((values(&told), &told["complete"], told.get("complete_since")), (vec![json!("new")], &json!(true), None));
+        // Of none of the rows: what the index lists, and nothing without one.
+        let told = answer(&indexed, json!({"key": "kind", "row_groups": 0})).await;
+        assert_eq!((values(&told), &told["incomplete"]), (vec![json!("many"), json!("new")], &json!([{"why": "rows", "row_groups": 0, "of_row_groups": 20}, {"why": "index", "row_groups": 20}])));
+        // No time of the range is one from which that is whole.
+        let told = answer(&plain, json!({"key": "kind", "row_groups": 0, "to": FIRST + 250 * SECOND})).await;
+        assert_eq!((values(&told), told.get("complete_since"), &told["complete"]), (vec![], None, &json!(false)));
+        // And of all of them, which are few rows and are read unasked.
+        for body in [json!({"key": "kind", "row_groups": 20}), json!({"key": "kind"})] {
+            for engine in [&indexed, &plain] {
+                let told = answer(engine, body.clone()).await;
+                assert_eq!((values(&told), &told["complete"]), (vec![json!("few"), json!("many"), json!("new")], &json!(true)));
+            }
+        }
+        // An index is asked of the row groups of the range: what it holds of others alone is not told.
+        for (from, to, row_groups, value) in [(450, 2000, 16, "new"), (150, 250, 2, "many")] {
+            let told = answer(&indexed, json!({"key": "kind", "row_groups": 0, "from": FIRST + from * SECOND, "to": FIRST + to * SECOND})).await;
+            assert_eq!((values(&told), &told["incomplete"][1]), (vec![json!(value)], &json!({"why": "index", "row_groups": row_groups})));
+        }
+        // No index lists a key with a zero byte, and what it lists of another is not taken for it.
+        let zero = reader_of(&dir.join("zero"), &[records(0..100, |_| [json!({"a": "b\0c", "a\0b": "d"}), json!({}), json!({})])], &groups_of(100), EVERY_MAP).await;
+        let told = answer(&zero, json!({"key": "a\0b", "row_groups": 0})).await;
+        assert_eq!((values(&told), &told["incomplete"]), (vec![], &json!([{"why": "rows", "row_groups": 0, "of_row_groups": 1}])));
+        // An index of the resources' alone does not answer for the row groups whose records have the key too.
+        let resources = reader_of(&dir.join("resources"), &[records(0..200, |i| [if i < 100 { json!({"k": "own"}) } else { json!({}) }, json!({"k": "sent"}), json!({})])], &groups_of(100), "seg3,positions,fields,resource-attributes").await;
+        let told = answer(&resources, json!({"key": "k", "row_groups": 0})).await;
+        assert_eq!((values(&told), &told["incomplete"]), (vec![json!("sent")], &json!([{"why": "rows", "row_groups": 0, "of_row_groups": 2}, {"why": "index", "row_groups": 1}])));
+        // Of the keys of some row groups.
+        let told = answer(&plain, json!({"row_groups": 5})).await;
+        assert_eq!((&told["incomplete"], &told["complete_since"]), (&json!([{"why": "range", "row_groups": 5, "files": 1, "of_files": 1}]), &since(1499)));
+        // Of the table's own columns alone, without a look at a file.
+        let told = answer(&plain, json!({"row_groups": 0, "contains": "se"})).await;
+        assert_eq!((keys(&told), &told["incomplete"], told.get("first_time")), (vec!["service_name", "severity_number", "severity_text"], &json!([{"why": "range", "row_groups": 0, "files": 0, "of_files": 1}]), None));
+        // Of three files the latest is looked at first, and as many as it
+        // takes, however many footers are read at once.
+        let engine = reader_of(&dir.join("three"), &[0, 1, 2].map(|n| records(n * 200..(n + 1) * 200, kinds)), &groups_of(100), NO_MAP).await;
+        let location = format!("file://{}", dir.join("three/logs").display());
+        let one_by_one = Engine::with_catalog(&[("logs".to_string(), location)], &Options { lookups: 1, ..Options::default() }, None).unwrap();
+        for (row_groups, files, before) in [(1, 1, 499), (2, 1, 399), (3, 2, 299), (5, 3, 99)] {
+            let told = answer(&engine, json!({"row_groups": row_groups})).await;
+            assert_eq!((&told["incomplete"], &told["complete_since"]), (&json!([{"why": "range", "row_groups": row_groups, "files": files, "of_files": 3}]), &since(before)));
+            let one_by_one = answer(&one_by_one, json!({"row_groups": row_groups})).await;
+            assert_eq!((&one_by_one["incomplete"], &one_by_one["last_time"]), (&told["incomplete"], &json!(written(FIRST + 599 * SECOND))));
+        }
+        // A file outside of the range is not of its files.
+        for (from, of_files) in [(200, 2), (400, 1)] {
+            let told = answer(&engine, json!({"row_groups": 1, "from": FIRST + from * SECOND})).await;
+            assert_eq!(told["incomplete"], json!([{"why": "range", "row_groups": 1, "files": 1, "of_files": of_files}]));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Of large row groups a few are read, and of small ones as many as have
+    /// [`VALUES_ROWS`] rows; no more than were asked for, nor of the store
+    /// than the first row group takes and [`VALUES_BYTES`]; and of small
+    /// ones only while all that is read is [`VALUES_OPENED`] opened.
+    #[test]
+    fn how_many_row_groups_are_read_for_values() {
+        let read = |asked: Option<usize>, rows: u64, bytes: u64, opened: u64| (0..KEYS_IN as u64).take_while(|&n| goes_on(asked, n as usize, n * rows, (n + 1) * bytes, (n + 1) * opened)).count();
+        assert_eq!([VALUES_ROWS * 4, VALUES_ROWS, VALUES_ROWS / 16, VALUES_ROWS / 32, 1].map(|rows| read(None, rows, 1, 1)), [16, 16, 16, 32, KEYS_IN]);
+        assert_eq!([VALUES_BYTES / 4, VALUES_BYTES / 400, VALUES_BYTES * 2].map(|bytes| read(None, 1, bytes, 1)), [4, 400, 1]);
+        assert_eq!([VALUES_OPENED * 2, VALUES_OPENED / 16, VALUES_OPENED / 40].map(|opened| read(None, 1, 1, opened)), [16, 16, 40]);
+        assert_eq!([read(Some(0), 1, 1, 1), read(Some(3), VALUES_ROWS, VALUES_BYTES * 2, VALUES_OPENED * 2), read(Some(40), 1, 1, VALUES_OPENED)], [0, 3, 40]);
+    }
+
+    /// What is counted to those bytes is what the rows are read from: the
+    /// columns the key may stand in and no other, and of a map the copy its
+    /// file has of the short values, where the key has no other.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_bytes_counted_are_those_the_rows_are_read_from() {
+        let dir = scratch("counted-bytes");
+        let read = |told: &Value| told["stats"]["planned"]["row_groups"].as_u64().unwrap();
+        // Eight row groups, each with 300 KB and more in the map of the resource.
+        let of = |i: usize| [json!({"k": "v"}), json!({"large": noise(i, 12_000)}), json!({})];
+        let engine = reader_of(&dir.join("beside"), &[records(0..400, of)], &groups_of(50), NO_MAP).await;
+        let told = answer(&engine, json!({"key": "k"})).await;
+        assert_eq!((read(&told), &told["complete"]), (8, &json!(true)));
+        let told = answer(&engine, json!({"key": "large"})).await;
+        assert!((1..8).contains(&read(&told)), "{}", told["stats"]);
+        assert_eq!(told["incomplete"][0], json!({"why": "rows", "row_groups": read(&told), "of_row_groups": 8}));
+
+        // Forty row groups of a row whose text takes little stored and much opened.
+        let of = |i: usize| [json!({"k": format!("v{i}"), "text": "x".repeat(100_000)}), json!({}), json!({})];
+        for (copies, by_default) in [(false, VALUES_IN), (true, 40)] {
+            let (location, store, mut table) = made_as(&dir.join(format!("within-{copies}")), "logs", TableOptions::default()).await;
+            put_with(&store, &mut table, "f0", &records(0..40, of), Shape::Otel, copies, &groups_of(1), NO_MAP).await;
+            let engine = Engine::with_catalog(&[("logs".to_string(), location)], &Options::default(), None).unwrap();
+            let told = answer(&engine, json!({"key": "k"})).await;
+            assert_eq!((read(&told), values(&told).len(), &told["complete"]), (by_default as u64, by_default, &json!(copies)));
+            let told = answer(&engine, json!({"key": "text"})).await;
+            assert_eq!((read(&told), &told["incomplete"][1]["why"]), (VALUES_IN as u64, &json!("long")));
+            // As many as were asked for are read, whatever they take.
+            assert_eq!(read(&answer(&engine, json!({"key": "text", "row_groups": 40})).await), 40);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A text longer than is given is left out, and counted: a key, a value
+    /// of a row, and a value of a column, which its dictionary has.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_long_text_is_left_out_and_counted() {
+        let dir = scratch("long");
+        let (fits, long) = (|c: &str| c.repeat(LONGEST), |c: &str| c.repeat(LONGEST + 1));
+        let rows = |i: usize| match i % 4 {
+            0 => [json!({"k": fits("v"), fits("a"): "x"}), json!({"service.name": fits("s")}), json!({})],
+            1 => [json!({"k": long("v"), long("a"): "x"}), json!({"service.name": long("s")}), json!({})],
+            2 => [json!({"k": long("w"), long("b"): 1}), json!({"service.name": "short"}), json!({})],
+            _ => [json!({"k": long("x")}), json!({}), json!({})],
+        };
+        let engine = reader_of(&dir, &[records(0..2000, rows)], &groups_of(1000), EVERY_MAP).await;
+        let left_out = |told: &Value, many: u64| assert_eq!((&told["incomplete"], &told["complete"]), (&json!([{"why": "long", "bytes": 256, "left_out": many}]), &json!(false)));
+        let told = answer(&engine, json!({})).await;
+        left_out(&told, 2);
+        assert!(keys(&told).contains(&fits("a").as_str()) && !keys(&told).iter().any(|key| key.len() > LONGEST));
+        let told = answer(&engine, json!({"key": "k"})).await;
+        left_out(&told, 3);
+        assert_eq!(values(&told), [json!(fits("v"))]);
+        // One that is not asked for is not missing, by its beginning or by what it contains.
+        for (body, many) in [(json!({"prefix": "sev"}), 0), (json!({"contains": "a"}), 1), (json!({"prefix": "aa"}), 1), (json!({"key": "k", "prefix": "vv"}), 1), (json!({"key": "k", "contains": "y"}), 0), (json!({"key": "service_name", "contains": "rt"}), 0), (json!({"key": "service_name", "prefix": "s"}), 1)] {
+            let told = answer(&engine, body.clone()).await;
+            match many {
+                0 => assert_eq!((&told["incomplete"], &told["complete"]), (&json!([]), &json!(true)), "{body}"),
+                many => left_out(&told, many),
+            }
+        }
+        // Of a column whose dictionary was given up its rows are read too,
+        // which say so again of the one it has, the first row's.
+        let given_up = reader_of(&dir.join("given-up"), &[records(0..2000, |i| rows(i + 1))], &ParquetOptions { dictionary_page_bytes: 1, ..groups_of(2000) }, NO_MAP).await;
+        for engine in [&engine, &given_up] {
+            let told = answer(engine, json!({"key": "service_name"})).await;
+            left_out(&told, 1);
+            assert_eq!(values(&told), [json!("short"), json!(fits("s")), json!("svc")]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The values under a key no value is long under are read from the copy
+    /// a file has of its short attributes, as a question in SQL reads them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_values_under_a_short_key_are_read_from_the_copy() {
+        let dir = scratch("copied");
+        let rows = crate::short::tests::records(0, 3000, "prompt");
+        let mut read = Vec::new();
+        for copies in [true, false] {
+            let (location, store, mut table) = made_as(&dir.join(copies.to_string()), "logs", TableOptions::default()).await;
+            put_with(&store, &mut table, "f0", &rows, Shape::Otel, copies, &groups_of(1000), NO_MAP).await;
+            let engine = Engine::with_catalog(&[("logs".to_string(), location)], &Options::default(), None).unwrap();
+            let told = answer(&engine, json!({"key": "model", "row_groups": 3})).await;
+            assert_eq!((values(&told), &told["complete"]), (vec![json!("m0"), json!("m1"), json!("m2")], &json!(true)));
+            read.push(told["stats"]["bytes"].as_u64().unwrap());
+        }
+        assert!(read[0] * 10 < read[1], "{read:?} bytes with a copy and without");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dictionary its writer gave up holds a part of what the column
+    /// does, and is not taken for all of it: the keys are said to lack
+    /// some, and for the values the rows are read. So it is of a file whose
+    /// footer says which dictionaries those are, of a footer held packed,
+    /// and of a file that a merge copied the row groups into, whose footer
+    /// does not say.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dictionary_that_was_given_up_is_not_taken_for_all_there_is() {
+        let dir = scratch("given-up");
+        // Row groups a merge copies as they are, the last rows of the
+        // second with a key, a service and a severity the rest have not.
+        let rows = 66_000;
+        let of = |i: usize| match i >= 2 * rows - 100 {
+            true => [json!({"k": "v", "late": "x"}), json!({"service.name": "late"}), json!({})],
+            false => [json!({"k": "v"}), json!({"service.name": "early"}), json!({})],
+        };
+        let (location, store, mut table) = made_as(&dir, "logs", TableOptions::default()).await;
+        let given_up = ParquetOptions { dictionary_page_bytes: 1, ..ParquetOptions::default() };
+        for (n, how) in [ParquetOptions::default(), given_up].iter().enumerate() {
+            let of_file = n * rows..(n + 1) * rows;
+            let batch = records(of_file.clone(), of);
+            let severities = of_file.map(|i| if i >= 2 * rows - 100 { 21 } else { 9 });
+            let mut columns = batch.columns().to_vec();
+            columns[batch.schema().index_of("severity_number").unwrap()] = Arc::new(arrow::array::Int32Array::from_iter_values(severities));
+            let batch = RecordBatch::try_new(batch.schema(), columns).unwrap();
+            put_with(&store, &mut table, &format!("f{n}"), &batch, Shape::Otel, false, how, NO_MAP).await;
+        }
+        let reader = || Engine::with_catalog(&[("logs".to_string(), location.clone())], &Options::default(), None).unwrap();
+        async fn is_told(engine: &Engine) {
+            let told = answer(engine, json!({"prefix": "la"})).await;
+            assert_eq!((keys(&told), &told["incomplete"]), (vec![], &json!([{"why": "dictionary", "row_groups": 1}])));
+            for (key, wanted) in [("late", vec![json!("x")]), ("k", vec![json!("v")]), ("service_name", vec![json!("early"), json!("late")]), ("severity_number", vec![json!(9), json!(21)])] {
+                let told = answer(engine, json!({"key": key})).await;
+                assert_eq!((values(&told), &told["complete"]), (wanted, &json!(true)), "{key}: {told}");
+            }
+        }
+        let engine = reader();
+        is_told(&engine).await;
+        let table = &engine.tables()[0].1;
+        for file in &table.loaded().await.unwrap().files {
+            table.footers.pack_lands(&file.key);
+        }
+        drop(table.footers.hold_packed(|_| true));
+        is_told(&engine).await;
+        assert_eq!(table.footers.unpacked.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        #[derive(clap::Parser)]
+        struct Merge {
+            #[command(flatten)]
+            args: siglake::merge::MergeArgs,
+        }
+        let args = <Merge as clap::Parser>::parse_from(["merge", "--table", &location, "--target-rows", "1000000"]).args;
+        let report = siglake::merge::merge_table(store.clone(), &args).await.unwrap();
+        assert_eq!((report["files_before"].as_u64(), report["files"].as_u64()), (Some(2), Some(1)), "{report}");
+        let engine = reader();
+        is_told(&engine).await;
+        // It was asked of a file that says nothing: else this asks no more
+        // than was asked above.
+        let files = &engine.tables()[0].1.loaded().await.unwrap().files;
+        let merged = store.store.get(&files[0].key).await.unwrap().bytes().await.unwrap();
+        let footer = ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Optional).parse_and_finish(&merged).unwrap();
+        assert_eq!(footer.num_row_groups(), 2);
+        let keys = footer.file_metadata().schema_descr().columns().iter().position(|leaf| leaf.path().string() == "log_attributes.key_value.key").expect("the keys' leaf");
+        assert!(footer.row_groups().iter().all(|group| group.column(keys).dictionary_page_offset().is_some() && group.column(keys).page_encoding_stats_mask().is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Of keys, a dictionary given up is all that is said to be missing,
+    /// however many are: no rows are read for them, nor said to be.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keys_are_told_from_dictionaries_alone() {
+        let dir = scratch("dictionaries");
+        let of = |_| [json!({"k": "v"}), json!({}), json!({})];
+        let (location, store, mut table) = made_as(&dir.join("given-up"), "logs", TableOptions::default()).await;
+        let given_up = ParquetOptions { dictionary_page_bytes: 1, ..groups_of(1_200) };
+        for (name, rows, how) in [("f0", 0..24_000, &given_up), ("f1", 24_000..24_100, &groups_of(1_200))] {
+            put_with(&store, &mut table, name, &records(rows, of), Shape::Otel, false, how, NO_MAP).await;
+        }
+        let engine = Engine::with_catalog(&[("logs".to_string(), location)], &Options::default(), None).unwrap();
+        let told = answer(&engine, json!({"contains": "k"})).await;
+        assert_eq!((keys(&told)[0], &told["incomplete"]), ("k", &json!([{"why": "dictionary", "row_groups": 20}])));
+        // No row says more of the keys, and none is read.
+        assert_eq!(told["stats"]["planned"]["rows"], 0);
+        assert_eq!(told["complete_since"], json!(written(FIRST + 23_999 * SECOND + 1_000)));
+
+        // A file with no dictionary at all, which this release writes none of, says nothing: its rows do.
+        let rows = records(0..100, of);
+        let index = siglake::index::build(&rows, Shape::Otel, &NO_MAP.parse().unwrap(), 100, &mut Default::default()).unwrap().sidecar.unwrap();
+        let how = siglake::parquet_out::writer_properties_builder(&groups_of(100), Shape::Otel).unwrap().set_dictionary_enabled(false).build();
+        let mut file = Vec::new();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(&mut file, rows.schema(), Some(how)).unwrap();
+        writer.write(&rows).unwrap();
+        let footer = writer.close().unwrap();
+        let (location, store, mut table) = made_as(&dir.join("plain"), "logs", TableOptions::default()).await;
+        put_file(&store, &mut table, "f", file.into(), &footer, index, Shape::Otel, vec![FIRST, FIRST + 99 * SECOND]).await;
+        let engine = Engine::with_catalog(&[("logs".to_string(), location)], &Options::default(), None).unwrap();
+        let told = answer(&engine, json!({"contains": "k"})).await;
+        assert_eq!((keys(&told).contains(&"k"), &told["incomplete"]), (false, &json!([{"why": "dictionary", "row_groups": 1}])));
+        let told = answer(&engine, json!({"key": "k"})).await;
+        assert_eq!((values(&told), &told["complete"]), (vec![json!("v")], &json!(true)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dictionary opened and the keys kept of many are the question's
+    /// memory: one that takes more of either than there is is refused, and
+    /// one that takes less is answered of the same rows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_look_holds_is_its_questions_memory() {
+        let dir = scratch("held");
+        // Six megabytes of keys, none twice.
+        let rows = records(0..30_000, |i| [json!({format!("{i:05}{}", "k".repeat(195)): "v"}), json!({}), json!({})]);
+        for (each, limit, answered) in [(30_000, 1, false), (300, 1, true), (300, LIMIT_MOST, false)] {
+            let (location, store, mut table) = made_as(&dir.join(format!("{each}-{limit}")), "logs", TableOptions::default()).await;
+            put_with(&store, &mut table, "f0", &rows, Shape::Otel, false, &groups_of(each), NO_MAP).await;
+            let engine = Engine::with_catalog(&[("logs".to_string(), location)], &Options { questions_memory_bytes: 4 << 20, ..Options::default() }, None).unwrap();
+            let asked = Asked::read(json!({"table": "logs", "limit": limit}).to_string().as_bytes(), false).unwrap().0;
+            let told = engine.attributes_within(&Arc::new(asked), Within::default()).await;
+            assert!(matches!((&told, answered), (Ok(_), true) | (Err(crate::Unanswered::Memory(_)), false)), "{limit} of row groups of {each}: {:?}", told.map(|told| told.len()));
+        }
+        // And so are the values kept of the rows.
+        let rows = records(0..30_000, |i| [json!({"k": format!("{i:05}{}", "v".repeat(195))}), json!({}), json!({})]);
+        let (location, store, mut table) = made_as(&dir.join("values"), "logs", TableOptions::default()).await;
+        put_with(&store, &mut table, "f0", &rows, Shape::Otel, false, &groups_of(3_000), NO_MAP).await;
+        let engine = Engine::with_catalog(&[("logs".to_string(), location)], &Options { questions_memory_bytes: 4 << 20, target_partitions: 1, ..Options::default() }, None).unwrap();
+        for (limit, answered) in [(1, true), (LIMIT_MOST, false)] {
+            let asked = Asked::read(json!({"table": "logs", "key": "k", "limit": limit}).to_string().as_bytes(), true).unwrap().0;
+            let told = engine.attributes_within(&Arc::new(asked), Within::default()).await;
+            assert!(matches!((&told, answered), (Ok(_), true) | (Err(crate::Unanswered::Memory(_)), false)), "{limit} values: {:?}", told.map(|told| told.len()));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A look is held to every bound a question in SQL is held to: what
+    /// planning it takes, the bytes of an answer sent whole, what its scan
+    /// holds to say what it is to read, and what the reader's process holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_look_is_bound_as_any_question_is() {
+        let dir = scratch("bound");
+        // A row group a row, so that what is to be read is long to say and little to read.
+        let rows = records(0..3_000, |i| [json!({"k": format!("v{}", i % 100)}), json!({}), json!({})]);
+        let (location, store, mut table) = made_as(&dir, "logs", TableOptions::default()).await;
+        put_with(&store, &mut table, "f0", &rows, Shape::Otel, false, &groups_of(1), NO_MAP).await;
+        let engine_of = |options: Options| Engine::with_catalog(&[("logs".to_string(), location.clone())], &options, None).unwrap();
+        let look = |of: Value| Arc::new(Asked::read(of.to_string().as_bytes(), of.get("key").is_some()).unwrap().0);
+        let (keys, values) = (look(json!({"table": "logs"})), look(json!({"table": "logs", "key": "k"})));
+
+        let engine = engine_of(Options { max_planning_seconds: 1e-7, ..Options::default() });
+        let of_sql = engine.run_within("select body from logs where body = 'a'", Within::default()).await.map(|_| ());
+        for told in [of_sql, engine.attributes_within(&keys, Within::default()).await.map(|_| ()), engine.attributes_within(&values, Within::default()).await.map(|_| ())] {
+            assert!(matches!(&told, Err(crate::Unanswered::Question(why)) if format!("{why:#}").contains("--max-planning-seconds")), "{told:?}");
+        }
+
+        let engine = engine_of(Options::default());
+        for (bytes, answered) in [(100, false), (100_000, true)] {
+            let told = engine.attributes_within(&values, Within { bytes: Some(bytes), ..Within::default() }).await;
+            match &told {
+                Err(crate::Unanswered::Memory(why)) => assert!(!answered && why.to_string().starts_with(&format!("what was found is of more than {bytes} bytes")), "{why}"),
+                told => assert!(answered && told.is_ok(), "{told:?}"),
+            }
+        }
+        assert_eq!(engine.questions_memory(), 0);
+
+        // The values are a few hundred bytes; what says which rows to read is not.
+        let few = look(json!({"table": "logs", "key": "k", "row_groups": 1}));
+        let engine = engine_of(Options { questions_memory_bytes: 512 << 10, target_partitions: 1, ..Options::default() });
+        assert!(engine.attributes_within(&few, Within::default()).await.is_ok());
+        let told = engine.attributes_within(&values, Within::default()).await;
+        assert!(matches!(&told, Err(crate::Unanswered::Memory(why)) if format!("{why:#}").contains("what a scan is to read")), "{told:?}");
+        assert_eq!(engine.questions_memory(), 0);
+
+        // Past its mark from the first look the reader takes at what it holds. A look at the
+        // table may be over before that, and is asked again.
+        let engine = engine_of(Options { memory_full_bytes: 1, ..Options::default() });
+        let mut told = Ok(String::new());
+        for _ in 0..200 {
+            told = engine.attributes_within(&values, Within::default()).await;
+            if told.is_err() {
+                break;
+            }
+        }
+        assert!(matches!(&told, Err(crate::Unanswered::Memory(_))), "{told:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What is kept of an index's terms is the question's memory while they
+    /// are read, before it is put to what the others found.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_is_kept_of_an_index_is_its_questions_memory() {
+        let dir = scratch("held-of-an-index");
+        // A few KB as they are stored: values that differ by their number.
+        let rows = records(0..32_000, |i| [json!({"k": format!("{}{:05}", "v".repeat(195), i / 16)}), json!({}), json!({})]);
+        let (location, store, mut table) = made_as(&dir, "logs", TableOptions::default()).await;
+        put_with(&store, &mut table, "f0", &rows, Shape::Otel, false, &groups_of(32_000), EVERY_MAP).await;
+        let engine = Engine::with_catalog(&[("logs".to_string(), location)], &Options { questions_memory_bytes: 256 << 10, ..Options::default() }, None).unwrap();
+        for (limit, answered) in [(1, true), (LIMIT_MOST, false)] {
+            let asked = Asked::read(json!({"table": "logs", "key": "k", "row_groups": 0, "limit": limit}).to_string().as_bytes(), true).unwrap().0;
+            match engine.attributes_within(&Arc::new(asked), Within::default()).await {
+                Ok(told) => assert!(answered, "{told}"),
+                Err(why) => assert!(!answered && matches!(&why, crate::Unanswered::Memory(_)) && why.to_string().contains("index/f0.puffin has no room"), "{limit}: {why:?}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A look at a short key reads little of rows whose other values are
+    /// long, says so, and is no long question by the bytes it leaves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_look_is_long_by_what_it_reads() {
+        let dir = scratch("long-by");
+        // Forty row groups of a row, of 50 KB and more each as they are stored.
+        let rows = records(0..40, |i| [json!({"k": format!("v{i}"), "text": noise(i, 100_000)}), json!({}), json!({})]);
+        let (location, store, mut table) = made_as(&dir, "logs", TableOptions::default()).await;
+        put_with(&store, &mut table, "f0", &rows, Shape::Otel, true, &groups_of(1), NO_MAP).await;
+        let options = Options { lanes: crate::lanes::Settings { long_bytes: 1 << 20, ..Default::default() }, ..Options::default() };
+        let engine = Engine::with_catalog(&[("logs".to_string(), location)], &options, None).unwrap();
+        let planned = |told: &Value| (told["stats"]["planned"]["row_groups"].as_u64().unwrap(), told["stats"]["planned"]["bytes_at_most"].as_u64().unwrap());
+        let told = answer(&engine, json!({"key": "k"})).await;
+        assert!(matches!(planned(&told), (40, 1..100_000)) && told["complete"] == true && told["stats"]["long_by"].is_null(), "{}", told["stats"]);
+        let told = answer(&engine, json!({"key": "text", "row_groups": 40})).await;
+        assert!(matches!(planned(&told), (40, 2_000_000..)) && told["stats"]["long_by"] == "bytes", "{}", told["stats"]);
+        // One that ends by the bytes says those of the row groups it reads, and not of the one it ended at.
+        let told = answer(&engine, json!({"key": "text"})).await;
+        assert!(matches!(planned(&told), (1..40, 1..=VALUES_BYTES)) && told["stats"]["long_by"].is_null(), "{}", told["stats"]);
+        let from = FIRST + (40 - planned(&told).0 as i64) * SECOND;
+        let alone = answer(&engine, json!({"key": "text", "row_groups": 40, "from": from})).await;
+        assert_eq!((planned(&told), &alone["complete_since"]), (planned(&alone), &Value::Null));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Text that is no other's, of `length` bytes that do not compress to
+    /// less than half.
+    fn noise(of: usize, length: usize) -> String {
+        let mut x = of as u64 + 1;
+        let mut text = String::with_capacity(length + 16);
+        while text.len() < length {
+            x = x.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (x >> 29);
+            text.push_str(&format!("{x:016x}"));
+        }
+        text.truncate(length);
+        text
+    }
+
+    /// The dictionaries of many row groups are not all in memory at once,
+    /// neither as they are stored nor opened: a question that may hold
+    /// little is answered of row groups that together have many times it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn the_dictionaries_of_a_look_are_read_a_few_at_a_time() {
+        let dir = scratch("at-once");
+        // A hundred megabytes that take half of it stored, in many row
+        // groups; and as much that takes next to nothing, in a few.
+        let stored = |i: usize| [json!({noise(i, 4 << 10): "v"}), json!({}), json!({})];
+        let opened = |i: usize| [json!({format!("{i:08}{}", "k".repeat(4 << 10)): "v"}), json!({}), json!({})];
+        for (name, rows, each) in [("stored", records(0..25_600, stored), 128), ("opened", records(0..25_600, opened), 1_600)] {
+            let how = ParquetOptions { dictionary_page_bytes: 16 << 20, ..groups_of(each) };
+            let (location, store, mut table) = made_as(&dir.join(name), "logs", TableOptions::default()).await;
+            put_with(&store, &mut table, "f0", &rows, Shape::Otel, false, &how, NO_MAP).await;
+            // Of either no more than AT_ONCE, and something for the rest.
+            let options = Options { questions_memory_bytes: 2 * AT_ONCE + (4 << 20), ..Options::default() };
+            let engine = Engine::with_catalog(&[("logs".to_string(), location)], &options, None).unwrap();
+            let told = answer(&engine, json!({"contains": "k"})).await;
+            assert_eq!(told["incomplete"][0]["why"], if name == "opened" { json!("long") } else { Value::Null }, "{name}: {told}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that does not answer: a pipe in its place, which nobody writes
+    /// to, so that to open it is to wait.
+    #[cfg(unix)]
+    struct Silent(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Silent {
+        fn instead_of(file: std::path::PathBuf) -> Silent {
+            std::fs::remove_file(&file).unwrap();
+            assert!(std::process::Command::new("mkfifo").arg(&file).status().unwrap().success());
+            Silent(file)
+        }
+    }
+
+    /// Whoever waits at it goes on and finds nothing, and nobody comes
+    /// after: a test that failed would never end else. It stays open as long
+    /// as the program runs, for a read that had found the file's name before
+    /// it went and opens it only now.
+    #[cfg(unix)]
+    impl Drop for Silent {
+        fn drop(&mut self) {
+            std::mem::forget(std::fs::OpenOptions::new().read(true).write(true).open(&self.0));
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// A look that waits for the store ends with its question's time. One
+    /// that the store failed says what was not read and why, and is not
+    /// kept from saying so by the reads beside it that have no answer yet:
+    /// they end with it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_look_does_not_wait_for_a_store_that_does_not_answer() {
+        let dir = scratch("waits");
+        let of = |_| [json!({"k": "v"}), json!({}), json!({})];
+        let (location, store, mut table) = made_as(&dir, "logs", TableOptions::default()).await;
+        for n in 0..2 {
+            put_with(&store, &mut table, &format!("f{n}"), &records(n * 100..(n + 1) * 100, of), Shape::Otel, false, &groups_of(100), EVERY_MAP).await;
+        }
+        let engine = Engine::with_catalog(&[("logs".to_string(), location.clone())], &Options { keep_data: false, ..Options::default() }, None).unwrap();
+        // The files' footers and their indexes' directories are held from here on, and nothing else of them.
+        assert_eq!(answer(&engine, json!({"key": "k", "row_groups": 0})).await["incomplete"][1], json!({"why": "index", "row_groups": 2}));
+        let at = std::path::Path::new(location.strip_prefix("file://").unwrap());
+        let files = engine.tables()[0].1.current().unwrap().files.clone();
+        let within = |ms| Within { time: Some(Duration::from_millis(ms)), ..Within::default() };
+        let asked = |body: Value| Arc::new(Asked::read(body.to_string().as_bytes(), body.get("key").is_some()).unwrap().0);
+
+        // What is read of an index is held for its question, and counted as
+        // that question's for as long as the read goes on after it.
+        let silent = Silent::instead_of(at.join(files[1].index.as_ref().unwrap().0.as_ref()));
+        let of_the_index = asked(json!({"table": "logs", "key": "k", "row_groups": 0}));
+        let mut time = 1;
+        while engine.questions_memory_returning() == 0 {
+            time *= 2;
+            let told = engine.attributes_within(&of_the_index, within(time)).await;
+            assert!(matches!(told, Err(crate::Unanswered::Time(_))) && time < 10_000, "{told:?} after {time} ms");
+        }
+        drop(silent);
+        while engine.questions_memory_returning() > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let [gone, silent] = [0, 1].map(|n| at.join(files[n].key.as_ref()));
+        let silent = Silent::instead_of(silent);
+        // A dictionary has its room before it is read.
+        let of_the_silent = asked(json!({"table": "logs", "to": FIRST + 50 * SECOND}));
+        let counted = async {
+            while engine.questions_memory() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            told = engine.attributes_within(&of_the_silent, within(10_000)) => panic!("nothing is held for what is read: {told:?}"),
+            () = counted => {}
+        }
+        for body in [json!({"table": "logs"}), json!({"table": "logs", "key": "k"})] {
+            let asked = asked(body.clone());
+            let began = std::time::Instant::now();
+            let told = engine.attributes_within(&asked, within(200)).await;
+            assert!(matches!(told, Err(crate::Unanswered::Time(_))) && began.elapsed() < Duration::from_secs(5), "{body}: {told:?} after {:?}", began.elapsed());
+            let moved = gone.with_extension("moved");
+            std::fs::rename(&gone, &moved).unwrap();
+            let began = std::time::Instant::now();
+            let told = engine.attributes_within(&asked, Within::default()).await.unwrap_err();
+            let said = told.to_string();
+            assert!(matches!(told, crate::Unanswered::Store(_)) && said.contains("read the dictionaries of row group 0 of") && said.contains("No such file"), "{body}: {told:?}");
+            assert!(began.elapsed() < crate::held::BACK_WITHIN / 3, "{body}: {:?}", began.elapsed());
+            std::fs::rename(&moved, &gone).unwrap();
+        }
+        drop(silent);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Of a great many long texts the first ten thousand are told apart,
+    /// and of a key with a great many values an index is not read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_is_counted_and_read_of_a_great_many_is_bounded() {
+        let dir = scratch("many");
+        let engine = reader_of(&dir.join("long"), &[records(0..TOLD_APART + 100, |i| [json!({format!("{i:0>300}"): "v"}), json!({}), json!({})])], &groups_of(2_000), NO_MAP).await;
+        assert_eq!(answer(&engine, json!({})).await["incomplete"], json!([{"why": "long", "bytes": LONGEST, "left_out": TOLD_APART}]));
+        // Sixteen rows of each value, which makes each a term: of one key more than TERMS_BYTES of them, stored.
+        let of = |i: usize| [json!({"many": noise(i / 16, 200), "few": (i % 10).to_string()}), json!({}), json!({})];
+        let engine = reader_of(&dir.join("terms"), &[records(0..16_000, of)], &groups_of(16_000), EVERY_MAP).await;
+        let rows = json!({"why": "rows", "row_groups": 0, "of_row_groups": 1});
+        let told = answer(&engine, json!({"key": "few", "row_groups": 0})).await;
+        assert_eq!((values(&told).len(), &told["incomplete"]), (10, &json!([rows, {"why": "index", "row_groups": 1}])));
+        let told = answer(&engine, json!({"key": "many", "row_groups": 0})).await;
+        assert_eq!((values(&told).len(), &told["incomplete"]), (0, &json!([rows])));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The files the programs of published releases wrote are asked as
+    /// today's are: one as a server left it, and one of two put together
+    /// by a merge that copied their row groups.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_files_of_published_releases_are_asked() {
+        let at = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files");
+        let mut releases: Vec<_> = std::fs::read_dir(&at).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.is_dir()).collect();
+        releases.sort();
+        assert!(releases.len() >= 2, "{releases:?}");
+        for release in &releases {
+            let dir = scratch(&format!("published-{}", release.file_name().unwrap().to_string_lossy()));
+            for (name, batches) in [("a", vec!["a"]), ("merged", vec!["a", "b"])] {
+                let what = format!("{name} of {}", release.display());
+                let [data, index] = ["parquet", "puffin"].map(|ending| Bytes::from(std::fs::read(release.join(format!("{name}.{ending}"))).unwrap()));
+                let footer = ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Optional).parse_and_finish(&data).unwrap();
+                assert_eq!(footer.num_row_groups(), batches.len(), "{what}");
+                assert!(footer.file_metadata().created_by().unwrap().ends_with(&*release.file_name().unwrap().to_string_lossy()), "{what}");
+                let (location, store, mut table) = made_as(&dir.join(name), "logs", TableOptions::default()).await;
+                let first = 1_767_225_600 * SECOND;
+                let times = vec![first, first + (batches.len() as i64 - 1) * 3_600 * SECOND + 399 * SECOND];
+                put_file(&store, &mut table, name, data, &footer, index, Shape::Otel, times).await;
+                let engine = Engine::with_catalog(&[("logs".to_string(), location)], &Options::default(), None).unwrap();
+
+                let told = answer(&engine, json!({})).await;
+                assert_eq!(told["complete"], true, "{what}: {told}");
+                let found: Vec<(&str, &str, &str)> = told["keys"].as_array().unwrap().iter().filter(|key| key["of"] != "column").map(|key| (key["key"].as_str().unwrap(), key["of"].as_str().unwrap(), key["type"].as_str().unwrap())).collect();
+                let mut wanted = vec![("build", "scope", "string"), ("cache.hit", "record", "bool"), ("code", "record", "string"), ("code", "record", "int"), ("http.route", "record", "string"), ("http.status_code", "record", "int"), ("k8s.pod.name", "resource", "string"), ("latency", "record", "double"), ("one.time", "record", "string")];
+                wanted.extend(batches.iter().map(|batch| (if *batch == "a" { "only.a" } else { "only.b" }, "record", "string")));
+                wanted.extend([("replicas", "resource", "int"), ("service.name", "resource", "string")]);
+                assert_eq!(found, wanted, "{what}");
+
+                let pods: Vec<Value> = batches.iter().map(|batch| json!(format!("pod-{batch}"))).collect();
+                let routes: Vec<Value> = batches.iter().flat_map(|batch| (0..4).map(move |n| json!(format!("/{batch}/{n}")))).collect();
+                let services: Vec<Value> = batches.iter().map(|batch| json!(format!("svc-{batch}"))).collect();
+                for (key, wanted) in [("k8s.pod.name", pods.clone()), ("http.route", routes), ("service_name", services), ("http.status_code", vec![json!(200), json!(201), json!(202)]), ("latency", vec![json!(0.0), json!(0.5), json!(1.0), json!(1.5), json!(2.0)]), ("cache.hit", vec![json!(false), json!(true)]), ("one.time", vec![json!("once")])] {
+                    let told = answer(&engine, json!({"key": key})).await;
+                    assert_eq!((values(&told), &told["complete"]), (wanted, &json!(true)), "{what}: {key}");
+                }
+                // Its index is asked where its rows are not.
+                let told = answer(&engine, json!({"key": "k8s.pod.name", "row_groups": 0})).await;
+                assert_eq!((values(&told), &told["incomplete"][1]), (pods, &json!({"why": "index", "row_groups": batches.len()})), "{what}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// An answer says from when to when the row groups are that it is told
+    /// from: a range of a minute may be told of a month. Of the values under
+    /// a key those are the row groups that hold it and whose rows or index
+    /// were read; of a column's, all that were looked at.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_says_what_time_its_row_groups_are_of() {
+        let dir = scratch("times");
+        // Ten row groups of a hundred seconds, a key in the fourth to the eighth.
+        let of = |i: usize| [if (300..800).contains(&i) { json!({"k": "v"}) } else { json!({"other": 1}) }, json!({"service.name": "s"}), json!({})];
+        let times = |told: &Value| (told["first_time"].clone(), told["last_time"].clone());
+        let at = |row: i64| json!(written(FIRST + row * SECOND));
+        for set in [NO_MAP, EVERY_MAP] {
+            let engine = reader_of(&dir.join(set), &[records(0..500, of), records(500..1000, of)], &groups_of(100), set).await;
+            assert_eq!(times(&answer(&engine, json!({})).await), (at(0), at(999)));
+            let minute = json!({"from": FIRST + 430 * SECOND, "to": FIRST + 490 * SECOND});
+            assert_eq!(times(&answer(&engine, minute).await), (at(400), at(499)));
+            assert_eq!(times(&answer(&engine, json!({"key": "k"})).await), (at(300), at(799)));
+            // Of the latest two its rows are read, and of the rest the index asked, where it holds the key.
+            let told = answer(&engine, json!({"key": "k", "row_groups": 2})).await;
+            assert_eq!(times(&told), (at(if set == EVERY_MAP { 300 } else { 600 }), at(799)));
+            assert_eq!(times(&answer(&engine, json!({"key": "service_name", "row_groups": 2})).await), (at(0), at(999)));
+            let told = answer(&engine, json!({"key": "nowhere"})).await;
+            assert_eq!((told.get("first_time"), told.get("last_time"), &told["complete"]), (None, None, &json!(true)));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A row group of an index that a merge wrote is over many of the
+    /// file's. It tells the values of all of them, asked of one, and the
+    /// times said are those of all of them: of no other of the file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_times_are_of_all_that_an_index_tells_of() {
+        let dir = scratch("over");
+        // Ten row groups of a hundred seconds, each with a value of its own, and an index over four, four and two of them.
+        let rows = records(0..1_000, |i| [json!({"k": format!("v{}", i / 100)}), json!({}), json!({})]);
+        let built = siglake::index::build(&rows, Shape::Otel, &EVERY_MAP.parse().unwrap(), 400, &mut Default::default()).unwrap();
+        let how = siglake::parquet_out::writer_properties(&groups_of(100), Shape::Otel).unwrap();
+        let file = siglake::parquet_out::encode_as(&rows, &how, 0, built.footer, false).unwrap();
+        let (location, store, mut table) = made_as(&dir, "logs", TableOptions::default()).await;
+        put_file(&store, &mut table, "merged", file.bytes.clone(), &file.metadata, built.sidecar.unwrap(), Shape::Otel, (0..1_000).map(|i| FIRST + i * SECOND).collect()).await;
+        let engine = Engine::with_catalog(&[("logs".to_string(), location)], &Options::default(), None).unwrap();
+        let at = |second: i64| written(FIRST + second * SECOND);
+        for (from, to, row_groups, first, last) in [(950, 1_000, 0, 800, 999), (450, 500, 0, 400, 799), (750, 900, 0, 400, 999), (0, 1_000, 0, 0, 999), (850, 1_000, 1, 800, 999), (950, 1_000, 1, 900, 999), (50, 150, 1, 0, 399)] {
+            let told = answer(&engine, json!({"key": "k", "row_groups": row_groups, "from": FIRST + from * SECOND, "to": FIRST + to * SECOND})).await;
+            let asked = format!("{row_groups} row groups from {from} to {to}: {told}");
+            assert_eq!((&told["first_time"], &told["last_time"]), (&json!(at(first)), &json!(at(last))), "{asked}");
+            // And it tells what the rows between the two times hold.
+            let held = by_sql(&engine, &format!("select distinct log_attributes['k'] from logs where timestamp >= '{}' and timestamp <= '{}'", at(first), at(last))).await;
+            assert_eq!(values(&told).iter().map(Value::to_string).collect::<BTreeSet<_>>(), held, "{asked}");
+            assert_eq!(told["complete"], json!(first == 900), "{asked}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Of indexes that take more together than a question reads of them
+    /// the latest files' are read, as many as fit, whichever is opened
+    /// first: what is asked again is told again alike, by a reader that has
+    /// opened them and by one that has not. And of what they list side by
+    /// side the first there are is told, in order.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_the_indexes_tell_is_the_same_each_time() {
+        let dir = scratch("alike");
+        // Six files alike, whose indexes take more than TERMS_BYTES together and none alone.
+        const ROWS: usize = 1_600;
+        let (location, store, mut table) = made_as(&dir, "logs", TableOptions::default()).await;
+        for n in 0..6 {
+            let rows = records(n * ROWS..(n + 1) * ROWS, |i| [json!({"k": noise(i / 16, 200)}), json!({}), json!({})]);
+            put_with(&store, &mut table, &format!("f{n}"), &rows, Shape::Otel, false, &groups_of(ROWS), EVERY_MAP).await;
+        }
+        let reader = || Engine::with_catalog(&[("logs".to_string(), location.clone())], &Options::default(), None).unwrap();
+        let mut engine = reader();
+        for n in 0..60 {
+            if n % 3 == 0 {
+                engine = reader();
+            }
+            let limit = [10, 10_000][n % 2];
+            let told = answer(&engine, json!({"key": "k", "row_groups": 0, "limit": limit})).await;
+            let read = told["incomplete"][1]["row_groups"].as_u64().unwrap() as usize;
+            assert!((2..6).contains(&read), "{}", told["incomplete"]);
+            let (first, last) = (FIRST + ((6 - read) * ROWS) as i64 * SECOND, FIRST + (6 * ROWS - 1) as i64 * SECOND);
+            assert_eq!((&told["first_time"], &told["last_time"]), (&json!(written(first)), &json!(written(last))));
+            let held = by_sql(&engine, &format!("select distinct log_attributes['k'] k from logs where timestamp_ns >= {first} order by k limit {limit}")).await;
+            assert_eq!(values(&told).iter().map(Value::to_string).collect::<Vec<_>>(), held.into_iter().collect::<Vec<_>>(), "ask {n}, of the latest {read}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An index that takes more alone than a question reads of them is left
+    /// out, and those before it and after it are read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_index_too_large_to_read_is_no_others_loss() {
+        let dir = scratch("too-large");
+        let (location, store, mut table) = made_as(&dir, "logs", TableOptions::default()).await;
+        // The one in the middle has a thousand values of 200 bytes.
+        for (n, rows) in [0..100, 100..16_100, 16_100..16_200].into_iter().enumerate() {
+            let of = |i: usize| [json!({"k": if n == 1 { noise(i / 16, 200) } else { format!("v{n}") }}), json!({}), json!({})];
+            put_with(&store, &mut table, &format!("f{n}"), &records(rows, of), Shape::Otel, false, &groups_of(16_000), EVERY_MAP).await;
+        }
+        let engine = Engine::with_catalog(&[("logs".to_string(), location)], &Options::default(), None).unwrap();
+        let told = answer(&engine, json!({"key": "k", "row_groups": 0})).await;
+        assert_eq!((values(&told), &told["incomplete"]), (vec![json!("v0"), json!("v2")], &json!([{"why": "rows", "row_groups": 0, "of_row_groups": 3}, {"why": "index", "row_groups": 2}])));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first time from which on nothing is missing is one after the
+    /// last of what is. After the last time a row may have there is none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_is_complete_since_the_end_of_time() {
+        let dir = scratch("end");
+        for (last, since) in [(i64::MAX, None), (i64::MAX - 10_000, Some(i64::MAX - 10_000 - (i64::MAX - 10_000) % 1_000 + 1_000))] {
+            let (location, store, mut table) = made_as(&dir.join(last.to_string()), "logs", TableOptions::default()).await;
+            put_with(&store, &mut table, "f0", &crate::short::tests::records_at(0, 1, "prompt", |_| last), Shape::Otel, false, &groups_of(1), NO_MAP).await;
+            let engine = Engine::with_catalog(&[("logs".to_string(), location)], &Options::default(), None).unwrap();
+            let told = answer(&engine, json!({"key": "model", "row_groups": 0})).await;
+            assert_eq!((&told["incomplete"][0]["why"], told.get("complete_since")), (&json!("rows"), since.map(|since| json!(written(since))).as_ref()), "{told}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The columns whose values are told are those the list of keys has: of
+    /// another, or of none, it is said which those are.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_column_whose_values_are_not_told_is_refused() {
+        let dir = scratch("columns");
+        let engine = reader_of(&dir, &[records(0..10, |_| [json!({"body": "an attribute"}), json!({}), json!({})])], &groups_of(10), NO_MAP).await;
+        for key in ["body", "trace_flags", "timestamp", "span_name", "no_such_column", ""] {
+            let asked = Asked::read(json!({"table": "logs", "key": key, "of": "column"}).to_string().as_bytes(), true).unwrap().0;
+            let told = engine.attributes_within(&Arc::new(asked), Within::default()).await;
+            assert!(matches!(&told, Err(why @ crate::Unanswered::Question(_)) if why.to_string().contains("those are event_name, scope_name, scope_version, service_name, severity_number, severity_text")), "{key}: {told:?}");
+        }
+        // One that is told, asked for as another type than it has; and what is no column's.
+        let told = answer(&engine, json!({"key": "service_name", "of": "column", "type": "int"})).await;
+        assert_eq!((values(&told), &told["complete"]), (vec![], &json!(true)));
+        assert_eq!(values(&answer(&engine, json!({"key": "body"})).await), [json!("an attribute")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The rows read for a key that stands in several places are planned,
+    /// and make a question long, as those of a question in SQL are: a row
+    /// group is one. Of each place only the row groups are read that hold
+    /// the key there, and none for a column whose dictionaries say it all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_is_read_for_a_key_in_several_places_is_counted_once() {
+        let dir = scratch("counted");
+        // In every row group of a file as a text and as a number, and in one of them of the resource too.
+        let of = |i: usize| [if i % 2 == 0 { json!({"k": "text"}) } else { json!({"k": 7}) }, if i < 100 { json!({"k": format!("pod-{i}")}) } else { json!({}) }, json!({})];
+        let (location, store, mut table) = made_as(&dir, "logs", TableOptions::default()).await;
+        for n in 0..3 {
+            put_with(&store, &mut table, &format!("f{n}"), &records(n * 200..(n + 1) * 200, of), Shape::Otel, false, &groups_of(100), NO_MAP).await;
+        }
+        let lanes = crate::lanes::Settings { long_rows: 900, ..Default::default() };
+        let engine = Engine::with_catalog(&[("logs".to_string(), location)], &Options { lanes, ..Options::default() }, None).unwrap();
+        let planned = |told: &Value| ["files", "row_groups", "rows", "bytes"].map(|name| told["stats"]["planned"][name].as_u64().unwrap());
+        let told = answer(&engine, json!({"key": "k"})).await;
+        assert_eq!((&planned(&told)[..3], told["stats"].get("long_by"), values(&told).len()), (&[3, 6, 600][..], None, 102));
+        let of_each = [answer(&engine, json!({"key": "k", "of": "record"})).await, answer(&engine, json!({"key": "k", "of": "resource"})).await];
+        assert_eq!(of_each.each_ref().map(|told| planned(told)[1]), [6, 1]);
+        assert_eq!(planned(&told)[3], of_each.iter().map(|told| planned(told)[3]).sum::<u64>());
+        // And a place is read where it holds the key alone: of the record twice in each row group, of the resource in one.
+        let reads = |told: &Value| told["stats"]["scan_reads"].as_u64().unwrap();
+        assert_eq!((reads(&told), of_each.each_ref().map(reads)), (13, [12, 1]));
+        let by_sql: Value = serde_json::from_str(&engine.run("select count(log_attributes['k']), count(log_attributes_int['k']), count(resource_attributes['k']) from logs").await.unwrap().to_json().unwrap()).unwrap();
+        assert_eq!(planned(&by_sql)[..3], [3, 6, 600]);
+        for column in ["service_name", "severity_number"] {
+            assert_eq!(planned(&answer(&engine, json!({"key": column})).await)[..3], [0, 0, 0], "{column}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The least of what is offered are kept, whatever their order and
+    /// number, and no more are held than twice as many as are asked for.
+    #[test]
+    fn the_least_of_many_are_kept_in_little() {
+        for most in [1usize, 2, 7, 100] {
+            let mut least = Least::of(most);
+            let mut all = BTreeSet::new();
+            let mut x = 88_172_645_463_325_252u64;
+            for _ in 0..5_000 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let one = x % 1_009;
+                least.offer(&one, |one| *one);
+                all.insert(one);
+                assert!(least.kept.len() <= 2 * most);
+            }
+            assert_eq!(least.sorted(), all.into_iter().take(most).collect::<Vec<_>>());
+        }
+        // Whatever a NaN's bits are it is told once.
+        assert_eq!(Decimal::of(f64::from_bits(f64::NAN.to_bits() | 1)), Decimal::of(-f64::NAN));
+        let decimals = [f64::NEG_INFINITY, -2.5, -0.0, 0.0, 1e-300, 1.0, f64::INFINITY, f64::NAN];
+        assert!(decimals.map(Decimal::of).is_sorted());
+        assert!(decimals.iter().zip(decimals.map(|decimal| Decimal::of(decimal).value())).all(|(decimal, again)| decimal.to_bits() == again.to_bits()));
+    }
+
+    /// A body that asks for what is not there to ask is refused, with a
+    /// word on what is; and nothing past the most is cut down to it.
+    #[test]
+    fn a_body_says_what_it_asks_or_is_refused() {
+        let read = |body: Value, values: bool| Asked::read(body.to_string().as_bytes(), values);
+        let long = "k".repeat(LONGEST + 1);
+        for (values, body, why) in [
+            (false, json!([]), "the body must be"),
+            (false, json!({}), "the body must be"),
+            (true, json!({"table": "logs"}), "the body must be"),
+            (false, json!({"table": "logs", "key": "k"}), "not known"),
+            (false, json!({"table": "logs", "of": "record"}), "not known"),
+            (false, json!({"table": "logs", "Limit": 1}), "not known"),
+            (false, json!({"table": 7}), "must be text"),
+            (false, json!({"table": "l".repeat(4 * LONGEST + 1)}), "bytes at most"),
+            (false, json!({"table": "lo\0gs"}), "no table's name"),
+            (false, json!({"table": "logs", "prefix": long}), "bytes at most"),
+            (false, json!({"table": "logs", "contains": long}), "bytes at most"),
+            (true, json!({"table": "logs", "key": long}), "bytes at most"),
+            (false, json!({"table": "logs", "limit": 0}), "from 1 to 10000"),
+            (false, json!({"table": "logs", "limit": 10_001}), "from 1 to 10000"),
+            (false, json!({"table": "logs", "limit": "10"}), "from 1 to 10000"),
+            (false, json!({"table": "logs", "row_groups": 65_537}), "from 0 to 65536"),
+            (true, json!({"table": "logs", "key": "k", "row_groups": 65_537}), "from 0 to 65536"),
+            (false, json!({"table": "logs", "timeout_ms": 0}), "above 0"),
+            (true, json!({"table": "logs", "key": "k", "of": "span"}), "\"of\" must be"),
+            (true, json!({"table": "logs", "key": "k", "type": "text"}), "\"type\" must be"),
+            (false, json!({"table": "logs", "from": "yesterday"}), "must be a time"),
+            (false, json!({"table": "logs", "to": 1.5}), "must be a time"),
+            (false, json!({"table": "logs", "from": 5, "to": 5}), "before"),
+        ] {
+            let told = read(body.clone(), values).expect_err(&body.to_string());
+            assert!(told.contains(why), "{body}: {told}");
+        }
+        let (asked, time) = read(json!({"table": "acme.logs", "key": "", "of": "scope", "type": "bool", "from": "1700000000000000001", "to": "2023-11-14T22:13:21+00:00", "limit": 10_000, "row_groups": 0, "timeout_ms": 5}), true).unwrap();
+        assert_eq!((asked.reference().to_string().as_str(), asked.from, asked.to, asked.limit, asked.row_groups, time), ("acme.logs", Some(FIRST + 1), Some(FIRST + SECOND), 10_000, Some(0), Some(Duration::from_millis(5))));
+        assert_eq!(asked.values_of, Some(ValuesOf { key: String::new(), of: Some(Of::Scope), kind: Some(Kind::Bool) }));
+    }
+}

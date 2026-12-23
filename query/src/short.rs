@@ -582,20 +582,27 @@ pub(crate) mod tests {
         let props = writer_properties(how, shape).unwrap();
         let file = encode_as(rows, &props, 0, built.footer, copies).unwrap();
         assert_eq!(siglake::parquet_out::short_footer(&file.metadata).is_some(), copies);
-        let (data, index) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
-        store.store.put(&store.key(&data), file.bytes.clone().into()).await.unwrap();
-        let sidecar = built.sidecar.expect("an index file");
-        store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
         let times = rows.column_by_name(col::TIMESTAMP_NS).unwrap().as_primitive::<arrow::datatypes::Int64Type>().values().to_vec();
+        put_file(store, table, name, file.bytes.clone(), &file.metadata, built.sidecar.expect("an index file"), shape, times).await
+    }
+
+    /// Commit a data file and its index to the table, whoever wrote them,
+    /// whose rows are at `times`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn put_file(store: &Store, table: &mut Table, name: &str, bytes: bytes::Bytes, footer: &parquet::file::metadata::ParquetMetaData, sidecar: bytes::Bytes, shape: Shape, times: Vec<i64>) {
+        let (data, index) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
+        let size = bytes.len() as u64;
+        store.store.put(&store.key(&data), bytes.into()).await.unwrap();
+        store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
         let file = DataFile {
             path: store.url_for(&data),
-            size: file.bytes.len() as u64,
-            rows: rows.num_rows() as u64,
+            size,
+            rows: footer.file_metadata().num_rows() as u64,
             min_ts_ns: *times.iter().min().unwrap(),
             max_ts_ns: *times.iter().max().unwrap(),
             sorted: shape == Shape::Otel,
             day: None,
-            stats: Some(ColumnStats::from_footer(&file.metadata)),
+            stats: Some(ColumnStats::from_footer(footer)),
             index: Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: siglake::index::index_tail(&sidecar) }),
             index_blob: None,
         };

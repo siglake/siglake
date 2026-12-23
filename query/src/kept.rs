@@ -894,10 +894,22 @@ pub(crate) mod tests {
                 batch.unwrap_or_else(|why| panic!("{sql}: {why}"));
             }
         }
+        let attributes = |table: &str, key: Option<&str>| {
+            let body = key.map_or(serde_json::json!({"table": table}), |key| serde_json::json!({"table": table, "key": key}));
+            Arc::new(crate::provider::attributes::Asked::read(body.to_string().as_bytes(), key.is_some()).unwrap().0)
+        };
+        engine.attributes_within(&attributes("acme.logs", None), within(&["acme"])).await.unwrap();
         // The question that reads the table is the one told, once: the next finds nothing left to wait for.
         let why = engine.run_within("select count(*) from other.logs", within(&["other"])).await.err().expect("the look failed");
         assert!(matches!(why, Unanswered::Failed(_)) && why.to_string().contains(WHY), "{why}");
         engine.run_within("select count(*) from other.logs", within(&["other"])).await.unwrap();
+        // And so is one of its attributes, which reads it in no scan of its own.
+        for key in [None, Some("service_name")] {
+            other.look_failed(WHY);
+            let why = engine.attributes_within(&attributes("other.logs", key), within(&["other"])).await.err().expect("the look failed");
+            assert!(matches!(why, Unanswered::Failed(_)) && why.to_string().contains(WHY), "{why}");
+            engine.attributes_within(&attributes("other.logs", key), within(&["other"])).await.unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1059,6 +1071,52 @@ pub(crate) mod tests {
             assert!(matches!(why, Unanswered::NotFor), "{sql}: {why}");
             engine.run_within(sql, Within::default()).await.unwrap_or_else(|why| panic!("{sql}: {why}"));
         }
+    }
+
+    /// What is asked of a table's attributes is planned over tables made
+    /// for it, which are of the workspace of the one they read. The words
+    /// of such a question are looked at first ([`Engine::run_within`]): here
+    /// its plan alone is what is asked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_look_at_a_tables_attributes_is_of_the_tables_workspace() {
+        use crate::provider::attributes::{plan, Asked};
+        let dir = scratch("attributes-within");
+        let catalog = Catalog::memory();
+        for name in ["acme.logs", "other.logs"] {
+            made(Some(&catalog), &dir, name, siglake::batch::Shape::Otel).await;
+        }
+        let engine = Engine::with_catalog(&[], &Options::default(), Some(catalog)).unwrap();
+        for name in ["acme.logs", "other.logs"] {
+            count(&engine, name).await.unwrap();
+            let table = engine.tables().into_iter().find(|(named, _)| named == name).unwrap().1;
+            for (body, values) in [(format!(r#"{{"table": "{name}"}}"#), false), (format!(r#"{{"table": "{name}", "key": "k"}}"#), true)] {
+                let plan = plan(table.clone(), Arc::new(Asked::read(body.as_bytes(), values).unwrap().0)).unwrap();
+                for (may, held) in [("acme", name == "acme.logs"), ("other", name == "other.logs"), ("*", true)] {
+                    assert_eq!(engine.reads_within("", &plan, &[may.to_string()]).await.unwrap(), held, "{body} for {may}");
+                }
+            }
+        }
+        // A table that is not there is said to be so to none but who may ask of its workspace.
+        let acme = || Within { workspaces: Some(vec!["acme".to_string()].into()), ..Within::default() };
+        for (name, there) in [("acme.logs", true), ("acme.nothing", true), ("other.logs", false), ("other.nothing", false)] {
+            let asked = Arc::new(Asked::read(format!(r#"{{"table": "{name}"}}"#).as_bytes(), false).unwrap().0);
+            let why = engine.attributes_within(&asked, acme()).await.err();
+            assert_eq!(matches!(why, Some(Unanswered::NotFor)), !there, "{name}: {why:?}");
+        }
+        // And one whose name says another workspace than it is of, which no
+        // catalog of the reader's gives, is refused by the plan that reads it.
+        let lent = Arc::new(datafusion::catalog::MemorySchemaProvider::new());
+        datafusion::catalog::SchemaProvider::register_table(lent.as_ref(), "logs".into(), engine.tables().into_iter().find(|(named, _)| named == "other.logs").unwrap().1).unwrap();
+        let odd = Arc::new(datafusion::catalog::MemoryCatalogProvider::new());
+        datafusion::catalog::CatalogProvider::register_schema(odd.as_ref(), "acme", lent).unwrap();
+        engine.ctx.register_catalog("odd", odd);
+        for (body, values) in [(r#"{"table": "odd.acme.logs"}"#, false), (r#"{"table": "odd.acme.logs", "key": "k"}"#, true)] {
+            let asked = Arc::new(Asked::read(body.as_bytes(), values).unwrap().0);
+            engine.attributes_within(&asked, Within::default()).await.unwrap_or_else(|why| panic!("{body}: {why}"));
+            let why = engine.attributes_within(&asked, acme()).await.err();
+            assert!(matches!(why, Some(Unanswered::NotFor)), "{body}: {why:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
