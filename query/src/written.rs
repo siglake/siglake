@@ -27,7 +27,7 @@ use datafusion::logical_expr::utils::grouping_set_to_exprlist;
 use datafusion::logical_expr::{ColumnarValue, Distinct, Expr, LogicalPlan, Operator, SortExpr, Subquery};
 use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, DynamicFilterPhysicalExpr, InListExpr, LikeExpr};
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_optimizer::{PhysicalOptimizerContext, PhysicalOptimizerRule};
 use datafusion::physical_plan::ExecutionPlan;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -1857,6 +1857,18 @@ impl SaidShort {
     pub fn of(rules: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>) -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
         rules.into_iter().map(|rule| if rule.name().starts_with("FilterPushdown") { Arc::new(SaidShort(rule)) } else { rule }).collect()
     }
+
+    /// `plan`, as the rule has left it, with what its scans' filters compare
+    /// said so.
+    fn said(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+        plan.transform_down(|node| {
+            let Some((scan, (config, source))) = node.downcast_ref::<DataSourceExec>().and_then(|scan| Some((scan, scan.downcast_to_file_source::<ParquetSource>()?))) else { return Ok(Transformed::no(node)) };
+            let Some(asked) = source.filter().map(|asked| shorter(&asked)).transpose()?.flatten() else { return Ok(Transformed::no(node)) };
+            let told = FileScanConfigBuilder::from(config.clone()).with_source(Arc::new(source.with_predicate(asked)));
+            Ok(Transformed::yes(Arc::new(scan.clone().with_data_source(Arc::new(told.build())))))
+        })
+        .data()
+    }
 }
 
 impl PhysicalOptimizerRule for SaidShort {
@@ -1865,13 +1877,16 @@ impl PhysicalOptimizerRule for SaidShort {
     }
 
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        self.0.optimize(plan, config)?.transform_down(|node| {
-            let Some((scan, (config, source))) = node.downcast_ref::<DataSourceExec>().and_then(|scan| Some((scan, scan.downcast_to_file_source::<ParquetSource>()?))) else { return Ok(Transformed::no(node)) };
-            let Some(asked) = source.filter().map(|asked| shorter(&asked)).transpose()?.flatten() else { return Ok(Transformed::no(node)) };
-            let told = FileScanConfigBuilder::from(config.clone()).with_source(Arc::new(source.with_predicate(asked)));
-            Ok(Transformed::yes(Arc::new(scan.clone().with_data_source(Arc::new(told.build())))))
-        })
-        .data()
+        Self::said(self.0.optimize(plan, config)?)
+    }
+
+    // What the planner calls. Neither of the two rules has one of its own in
+    // DataFusion 56, and one that comes to have it is asked by it from then on.
+    // Whatever else a later release adds to `PhysicalOptimizerRule` with a
+    // default is to be handed on here as well: what is not is lost and nothing
+    // says so.
+    fn optimize_with_context(&self, plan: Arc<dyn ExecutionPlan>, context: &dyn PhysicalOptimizerContext) -> Result<Arc<dyn ExecutionPlan>> {
+        Self::said(self.0.optimize_with_context(plan, context)?)
     }
 
     fn schema_check(&self) -> bool {
@@ -2731,6 +2746,30 @@ mod tests {
             assert_eq!(said, &rule);
         }
         assert_eq!(said.iter().filter(|said| said.contains("SaidShort")).count(), 2, "{said:?}");
+
+        // A rule with an `optimize_with_context` of its own is asked by that.
+        #[derive(Debug)]
+        struct Asked;
+        impl PhysicalOptimizerRule for Asked {
+            fn name(&self) -> &str {
+                "FilterPushdown"
+            }
+            fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+                Ok(plan)
+            }
+            fn optimize_with_context(&self, _plan: Arc<dyn ExecutionPlan>, _context: &dyn PhysicalOptimizerContext) -> Result<Arc<dyn ExecutionPlan>> {
+                datafusion::common::plan_err!("asked with what the planner knows")
+            }
+            fn schema_check(&self) -> bool {
+                false
+            }
+        }
+        let asked = SaidShort::of(vec![Arc::new(Asked)]);
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(datafusion::physical_plan::empty::EmptyExec::new(Arc::new(Schema::empty())));
+        let config = ConfigOptions::default();
+        let err = asked[0].optimize_with_context(plan.clone(), &datafusion::physical_optimizer::ConfigOnlyContext::new(&config)).unwrap_err();
+        assert!(err.to_string().contains("asked with what the planner knows"), "{err}");
+        assert!(Arc::ptr_eq(&asked[0].optimize(plan.clone(), &config).unwrap(), &plan) && !asked[0].schema_check());
     }
 
     /// Every way a column of many steps comes into a scan's filter, those that
