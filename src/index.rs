@@ -681,6 +681,16 @@ impl<'a> Strings<'a> {
         &self.bytes[self.ends[i] as usize..self.ends[i + 1] as usize]
     }
 
+    /// What tells the string from the others: its number, where each is kept
+    /// once, and else itself.
+    #[inline]
+    fn told(&self, i: usize) -> (i32, &'a [u8]) {
+        match self.numbers {
+            Some(numbers) => (numbers[i], &[]),
+            None => (0, self.get(i)),
+        }
+    }
+
     /// A hash of the `n` strings from `first`, the same for the same
     /// strings.
     fn hash(&self, hasher: &ahash::RandomState, first: usize, n: usize) -> u64 {
@@ -751,15 +761,53 @@ impl<'a> Pairs<'a> {
     }
 }
 
+/// Tells the first entry under each key of a row from the later ones: a
+/// row's value under a key is the one its first entry gives. Rows are asked
+/// about one after another, and the entries of each in their order.
+///
+/// A row has a few entries, and each is set beside those before it. Where it
+/// has many the keys met are kept: a resource of 30,000 keys took a worker a
+/// minute with each set beside every other, and every row that came to it
+/// meanwhile waited as long.
+#[derive(Default)]
+struct Firsts<'a> {
+    from: usize,
+    to: usize,
+    met: ahash::AHashSet<(i32, &'a [u8])>,
+}
+
+impl<'a> Firsts<'a> {
+    const FEW: usize = 32;
+
+    /// Whether `entry` is the first under its key of those `from` there on.
+    #[inline]
+    fn is_first(&mut self, keys: &Strings<'a>, from: usize, entry: usize) -> bool {
+        if entry - from >= Self::FEW {
+            return self.is_new(keys, from, entry);
+        }
+        let key = keys.told(entry);
+        !(from..entry).any(|earlier| keys.told(earlier) == key)
+    }
+
+    #[cold]
+    fn is_new(&mut self, keys: &Strings<'a>, from: usize, entry: usize) -> bool {
+        if self.from != from || self.to <= from {
+            *self = Firsts { from, to: from, met: Default::default() };
+        }
+        self.met.extend((self.to..entry).map(|earlier| keys.told(earlier)));
+        self.to = entry + 1;
+        self.met.insert(keys.told(entry))
+    }
+}
+
 /// The entries of one row that are its attributes: the first under each key,
 /// when the key is one the index knows of and the entry has a value.
 #[inline]
 fn attributes_of<'a>(keys: Strings<'a>, values: Strings<'a>, nulls: Option<&'a arrow::buffer::NullBuffer>, entries: std::ops::Range<usize>) -> impl Iterator<Item = Pair<'a>> + 'a {
-    let first = entries.start;
+    let (first, mut firsts) = (entries.start, Firsts::default());
     entries.filter_map(move |entry| {
         let key = keys.get(entry);
-        // A row's value under a key is the one its first entry gives.
-        if (first..entry).any(|earlier| keys.get(earlier) == key) || !attribute_key(key) || nulls.is_some_and(|nulls| nulls.is_null(entry)) {
+        if !firsts.is_first(&keys, first, entry) || !attribute_key(key) || nulls.is_some_and(|nulls| nulls.is_null(entry)) {
             return None;
         }
         Some(Pair { key, value: values.get(entry) })
@@ -1028,6 +1076,7 @@ fn list_entries<'a>(
     // of this one's, and where the value is the same too nothing is hashed.
     let mut before: Vec<Known<'a>> = Vec::new();
     let mut seeds: AHashMap<&'a [u8], u64> = AHashMap::new();
+    let mut firsts = Firsts::default();
     for i in rows.clone() {
         let (from, to) = (offsets[i] as usize, offsets[i + 1] as usize);
         let mut alike = true;
@@ -1036,8 +1085,7 @@ fn list_entries<'a>(
             let place = entry - from;
             if !(alike && before.get(place).is_some_and(|known| known.key == key)) {
                 alike = false;
-                // A row's value under a key is the one its first entry gives.
-                let counts = attribute_key(key) && !(from..entry).any(|earlier| keys.get(earlier) == key);
+                let counts = attribute_key(key) && firsts.is_first(&keys, from, entry);
                 let seed = *seeds.entry(key).or_insert_with(|| attribute_seed(name, key));
                 let known = Known { key, seed, counts, value: None, hash: 0 };
                 match before.get_mut(place) {
@@ -1356,12 +1404,7 @@ pub fn typed_attribute_terms(typed: &[(String, &MapArray)], rows: std::ops::Rang
             bail!("the values of {name} are {}, and neither numbers nor booleans", map.values().data_type());
         };
         let nulls = map.values().nulls().filter(|nulls| nulls.null_count() > 0);
-        // Two entries' keys are told apart by their numbers, where the map
-        // keeps each key once.
-        let same_key = |a: usize, b: usize| match keys_of.numbers {
-            Some(numbers) => numbers[a] == numbers[b],
-            None => keys_of.get(a) == keys_of.get(b),
-        };
+        let mut firsts = Firsts::default();
         // Each attribute met: its key's number and what tells its value
         // from another, with an entry that holds it and the place of its
         // rows. The number is the map's own for the key where it keeps
@@ -1382,13 +1425,12 @@ pub fn typed_attribute_terms(typed: &[(String, &MapArray)], rows: std::ops::Rang
                 // The entry of the row before at this place, where it is
                 // the same attribute: nothing of it is looked at again.
                 let bits = values.bits(entry);
-                if last.0 != NONE && values.bits(last.0) == bits && same_key(last.0, entry) && nulls.is_none() && !(from..entry).any(|earlier| same_key(earlier, entry)) {
+                if last.0 != NONE && values.bits(last.0) == bits && keys_of.told(last.0) == keys_of.told(entry) && nulls.is_none() && firsts.is_first(&keys_of, from, entry) {
                     held[last.1 as usize].push((i - rows.start) as u32);
                     continue;
                 }
                 let key = keys_of.get(entry);
-                // A row's value under a key is the one its first entry gives.
-                if !attribute_key(key) || key_nulls.is_some_and(|nulls| nulls.is_null(entry)) || nulls.is_some_and(|nulls| nulls.is_null(entry)) || (from..entry).any(|earlier| same_key(earlier, entry)) {
+                if !attribute_key(key) || key_nulls.is_some_and(|nulls| nulls.is_null(entry)) || nulls.is_some_and(|nulls| nulls.is_null(entry)) || !firsts.is_first(&keys_of, from, entry) {
                     last.0 = NONE;
                     continue;
                 }
@@ -6639,5 +6681,36 @@ mod tests {
                 assert_eq!((of_run.dict, of_run.postings, of_run.positions), (block.dict, block.postings, block.positions), "block {b} of run {m}");
             }
         }
+    }
+
+    /// A row's value under a key is the one its first entry gives, however
+    /// many entries it has: found in no time, where each was set beside every
+    /// one before it. A resource's, a scope's and a record's, as text and as
+    /// numbers, with what a resource says kept once and written in each row.
+    #[test]
+    fn the_first_under_each_of_many_keys_is_found_in_no_time() {
+        use crate::room::tests::{attribute, message, saying, text};
+        const KEYS: usize = 150_000;
+        let entries = |field: u32| -> Vec<u8> {
+            let entry = |key: usize, value: &[u8]| message(&[(field, &attribute(format!("k{key}").as_bytes(), value))]);
+            let first = (0..KEYS).flat_map(|key| [entry(key, &text(b"first")), entry(key, &[3 << 3, 7])].concat());
+            first.chain((0..KEYS).step_by(1_000).flat_map(|key| [entry(key, &text(b"again")), entry(key, &[3 << 3, 8])].concat())).collect()
+        };
+        let body = saying(Shape::Otel, &[&[], &message(&[(1, &entries(1))]), &message(&[(1, &entries(3))]), &[]], 1, &entries(6));
+        let began = std::time::Instant::now();
+        for once in [false, true] {
+            let mut rows = crate::otlp::Rows::new(Shape::Otel);
+            if once {
+                rows.note_sources();
+            }
+            rows.decode(&body);
+            let (batch, maps) = (rows.finish().0, Attributes::All.maps(Shape::Otel));
+            let (mut keys, mut counts) = (KeysBuilder::with_capacity(0), AttributeCounts::default());
+            let mut terms = attribute_terms(&attribute_maps(&batch, maps).unwrap(), 0..1, 1, &mut keys, &mut counts).unwrap();
+            typed_attribute_terms(&typed_attribute_maps(&batch, maps).unwrap(), 0..1, 1, &mut keys, &mut counts, &mut terms).unwrap();
+            assert_eq!((maps.len(), counts.terms, terms.len()), (3, 6 * KEYS as u64, 6 * KEYS));
+            assert!(terms.iter().all(|term| term.term.ends_with(b"first") || term.term.ends_with(b"7")));
+        }
+        assert!(began.elapsed().as_secs() < 20, "{:?}", began.elapsed());
     }
 }
