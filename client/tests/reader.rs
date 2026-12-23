@@ -255,10 +255,12 @@ fn a_reader_that_says_to_ask_again_is_asked_again() {
 #[test]
 fn nothing_there_and_something_that_is_not_http() {
     run(async {
-        // A port nothing listens on.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
+        // A port nothing listens on, held until it was asked: let go of, it
+        // is given to the reader another test starts beside this one, which
+        // answers here and has this test's request for its own.
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = held.local_addr().unwrap();
         let resolved = Resolved { endpoint: format!("http://{addr}"), token: None, ca_file: None, said_by: "a test".into(), token_withheld: None, connect_timeout: Duration::from_secs(2) };
         let failure = ask::tables(&Client::new(&resolved).unwrap(), 0).await.unwrap_err();
         assert_eq!((failure.kind, failure.kind.code()), (Kind::Connect, 12));
