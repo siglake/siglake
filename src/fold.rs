@@ -88,6 +88,9 @@ pub struct Fold {
 pub struct Room {
     most: u64,
     left: Semaphore,
+    /// What a test says is free where rows are put by.
+    #[cfg(test)]
+    pub(crate) free: AtomicU64,
 }
 
 /// The most a process's folds put by on a disk where it is not told otherwise:
@@ -102,14 +105,28 @@ impl Room {
     /// Room for `most` bytes, or more by less than a mebibyte.
     pub fn of(most: u64) -> Room {
         let mib = most.div_ceil(1 << 20).clamp(1, u32::MAX as u64);
-        Room { most: mib << 20, left: Semaphore::new(mib as usize) }
+        Room {
+            most: mib << 20,
+            left: Semaphore::new(mib as usize),
+            #[cfg(test)]
+            free: AtomicU64::new(u64::MAX),
+        }
     }
 
-    /// Room where nothing was said of it: on a disk [`ROOM`], and an eighth
-    /// of what the process may use of memory, if that is less, where what is
-    /// put by is held there.
-    fn unsaid(in_memory: bool, memory: u64) -> Room {
-        Room::of(if in_memory { ROOM.min(memory / 8) } else { ROOM })
+    /// Room where nothing was said of it: [`ROOM`], or half of the disk where
+    /// that is less, and an eighth of what the process may use of memory where
+    /// what is put by is held there.
+    fn unsaid(disk: Option<u64>, in_memory: bool, memory: u64) -> Room {
+        Room::of(ROOM.min(disk.map_or(u64::MAX, |bytes| bytes / 2)).min(if in_memory { memory / 8 } else { u64::MAX }))
+    }
+
+    /// What is free now where rows are put by, as far as can be told.
+    fn free(&self) -> u64 {
+        #[cfg(test)]
+        if self.free.load(Relaxed) < u64::MAX {
+            return self.free.load(Relaxed);
+        }
+        scratch().and_then(crate::wal::disk).map_or(u64::MAX, |(_, free)| free)
     }
 
     /// All of it.
@@ -133,7 +150,7 @@ pub fn set_room(bytes: u64) {
 
 /// The room this process's folds share.
 pub(crate) fn room() -> Arc<Room> {
-    ROOM_SAID.get_or_init(|| Arc::new(Room::unsaid(scratch().is_none_or(in_memory), crate::metrics::memory_bytes()))).clone()
+    ROOM_SAID.get_or_init(|| Arc::new(Room::unsaid(scratch().and_then(crate::wal::disk).map(|(bytes, _)| bytes), scratch().is_none_or(in_memory), crate::metrics::memory_bytes()))).clone()
 }
 
 /// What a fold is refused with whose rows are more, put by in full, than all
@@ -148,11 +165,27 @@ pub(crate) struct TooLong {
 impl std::fmt::Display for TooLong {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-        write!(f, "its rows are {:.1} GiB with every value written out, and put by for a fold that is more than the {:.1} GiB there is room for (--merge-fold-room-mib, and half of what is free in --scratch-dir)", gib(self.in_full.iter().map(|(_, bytes)| bytes).sum()), gib(self.most))
+        write!(f, "its rows are {:.1} GiB with every value written out, and put by for a fold that is more than the {:.1} GiB there is room for (--merge-fold-room-mib)", gib(self.in_full.iter().map(|(_, bytes)| bytes).sum()), gib(self.most))
     }
 }
 
 impl std::error::Error for TooLong {}
+
+/// What a fold is put off with for which there is room, on a disk that is
+/// too full to have it: nothing was read, and it is made once there is.
+#[derive(Debug)]
+pub(crate) struct Crowded {
+    wanted: u64,
+    free: u64,
+}
+
+impl std::fmt::Display for Crowded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "its rows may be {} MiB, put by, and that is more than three quarters of the {} MiB that are free where they would be (--scratch-dir)", self.wanted >> 20, self.free >> 20)
+    }
+}
+
+impl std::error::Error for Crowded {}
 
 /// What putting rows by ends with where they are more than was reckoned.
 #[derive(Debug)]
@@ -454,16 +487,24 @@ fn build(spills: Vec<(Option<i64>, Spill)>, shape: Shape, how: &Fold, properties
 /// ([`Room`]): a third of what its rows are in full, which is what ordinary
 /// ones come to at the most, and where these are more, all there is. Where
 /// they are more than that too it is refused ([`TooLong`]), and what is
-/// surely more is before a row is read.
+/// surely more is before a row is read. Where the disk is too full for its
+/// part it is put off ([`Crowded`]).
 pub(crate) async fn fold_files(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool, how: &Fold) -> Result<Vec<Merged>> {
     let footers = footers_of(store, &sources).await?;
     let in_full: Vec<(String, u64)> = sources.iter().zip(&footers).map(|(source, footer)| (source.file.path.clone(), in_full(footer))).collect();
-    // Of a disk that others fill too, no more than half of what is free.
-    let free = scratch().and_then(crate::wal::disk).map_or(u64::MAX, |(_, free)| free / 2);
-    let (whole, most) = (in_full.iter().map(|(_, bytes)| bytes).sum::<u64>(), how.room.most.min(free));
-    let mut put_by = if whole / PACKED > most { 0 } else { (whole / 3).max(1 << 20).min(most) };
+    let (whole, most) = (in_full.iter().map(|(_, bytes)| bytes).sum::<u64>(), how.room.most);
+    let first = (whole / 3).clamp(1 << 20, most);
+    let mut put_by = if whole / PACKED > most { 0 } else { first };
     while put_by > 0 {
         let _room = how.room.take(put_by).await?;
+        // Others fill the disk too: some of what is free is left to them.
+        let free = how.room.free();
+        if put_by > free / 4 * 3 {
+            if put_by == first {
+                return Err(Crowded { wanted: put_by, free }.into());
+            }
+            break;
+        }
         match fold_as(store, &sources, &footers, shape, column_stats, how, Sizes { put_by, ..Sizes::default() }).await {
             Err(err) if err.is::<Past>() => put_by = if put_by < most { most } else { 0 },
             done => return done,
@@ -823,7 +864,9 @@ mod tests {
             assert_eq!((put.is_ok(), put.err().is_none_or(|err| err.is::<Past>())), (made, true));
         }
         // Said of nothing, it is a part of the memory where it is held there.
-        assert_eq!([(false, 3 << 30), (true, 3 << 30), (true, 1 << 40)].map(|(in_memory, memory)| Room::unsaid(in_memory, memory).most), [8 << 30, 384 << 20, 8 << 30]);
+        // And no more than half of the disk.
+        let unsaid = [(Some(1 << 40), false, 3 << 30), (Some(1 << 40), true, 3 << 30), (None, true, 1 << 40), (Some(1 << 30), false, 1 << 40)];
+        assert_eq!(unsaid.map(|(disk, in_memory, memory)| Room::unsaid(disk, in_memory, memory).most), [8 << 30, 384 << 20, 8 << 30, 512 << 20]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -862,6 +905,43 @@ mod tests {
             assert_eq!(files.iter().map(|(_, rows)| rows).sum::<u64>(), 2_320);
             assert_eq!(files.iter().filter(|(lane, _)| *lane == Lane::Mixed).collect::<Vec<_>>(), [&(Lane::Mixed, 300)]);
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A scratch disk that is too full for a fold has it wait, and it is made
+    /// once there is room. It is told of once however often it is looked at.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fold_waits_for_a_disk_that_is_too_full_and_is_told_of_once() {
+        let (dir, store) = a_store();
+        let how = how();
+        let mut table = Table::open_or_create(store.clone(), TableOptions { index: Some(how.index), ..TableOptions::default() }).await.unwrap();
+        for n in 0..2 {
+            let file = stored_file(&store, &how, &format!("late-ab12-{n:02}-000000"), &batch(n * 1_010, 1_010)).await.0;
+            table.append(&[file], None).await.unwrap();
+        }
+        let policy = Policy { target_rows: 2_000, old_after_ns: 3_600_000_000_000, old_target_rows: 1_000_000, fold_late: true, ..Policy::default() };
+        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: Some(how.clone()) };
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+        // A mebibyte is the least a fold asks for, and three quarters of this
+        // are less.
+        how.room.free.store(1_300_000, Relaxed);
+        let mut begun = 0;
+        for _ in 0..50 {
+            merger.plan(&mut table).await;
+            begun += usize::from(!merger.idle());
+            merger.drain_all(&mut table).await;
+        }
+        assert!((1..10).contains(&begun), "{begun}");
+        assert_eq!((metrics.folds.load(Relaxed), metrics.folds_left.load(Relaxed), late_files(&mut table).await.len()), (0, 0, 2));
+        assert!(matches!(merger.told.as_slice(), [told] if told.contains("1 MiB that are free where they would be")), "{:?}", merger.told);
+        how.room.free.store(3 << 20, Relaxed);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        for _ in 0..2 {
+            merger.plan(&mut table).await;
+            merger.drain_all(&mut table).await;
+        }
+        assert_eq!((metrics.fold_rows.load(Relaxed), merger.told.len()), (2_020, 1));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

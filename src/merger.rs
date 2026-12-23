@@ -31,7 +31,7 @@ use tokio::sync::Semaphore;
 
 use crate::batch::Shape;
 use crate::iceberg::{DataFile, LiveFile, ManifestRef, Table};
-use crate::fold::TooLong;
+use crate::fold::{Crowded, TooLong};
 use crate::merge::{fold_of, late_rows_a_day, left_writers, merge_within, newest_ns, of_writer, plan_but, settled, Commit, MergeSource, Merged, PastPositions, Policy, Task, Waiting};
 use crate::metrics::Metrics;
 use crate::sink::{Store, StoredFile};
@@ -213,6 +213,9 @@ const END_WITHIN: Duration = Duration::from_secs(20);
 /// first fails, twice as long after each time more, and this at the most.
 const AFTER_FAILURE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 500 });
 pub(crate) const AFTER_FAILURES_MOST: Duration = Duration::from_secs(300);
+
+/// And one put off because the scratch disk is too full ([`Crowded`]).
+const CROWDED: Duration = if cfg!(test) { Duration::from_millis(100) } else { AFTER_FAILURES_MOST };
 
 /// After how many failures in the same way, one after another, the log
 /// says of a merge that it will not go through by itself.
@@ -601,7 +604,10 @@ impl Merger {
             Some(failed) if failed.way == way => failed.alike.saturating_add(1),
             _ => 1,
         };
-        let wait = wait_after(failures);
+        // A disk that is too full is looked at again in as long as any merge
+        // waits at the most, and told of once.
+        let crowded = err.is::<Crowded>();
+        let wait = if crowded { CROWDED } else { wait_after(failures) };
         self.failed += 1;
         let failed = Failed { merge: self.failed, failures, alike, way, not_before: Instant::now() + wait, what: tried.what, first: tried.first.clone() };
         // A merge begun while this merger kept the table may be settled
@@ -632,9 +638,11 @@ impl Merger {
             Some(bound) => format!("{said}. `--merge-max-file-gib {}` ({bound} bytes) was reckoned for this merge, under the least a table's bound is lowered to by itself: given that or less by hand, these commits are planned within it, and a file of half as much or more is left as it is", bound as f64 / (1u64 << 30) as f64),
             None => said,
         };
-        eprintln!("{said}");
-        #[cfg(test)]
-        self.told.push(said);
+        if !(crowded && alike > 1) {
+            eprintln!("{said}");
+            #[cfg(test)]
+            self.told.push(said);
+        }
         if owed {
             for path in &tried.manifests {
                 self.after.insert(path.clone(), failed.clone());
@@ -710,13 +718,16 @@ impl Merger {
 
     /// Whether a fold was refused for what its rows are with every value
     /// written out. One of several commits is planned again as folds of no
-    /// more of them than there is room for ([`Merger::fitting`]), and one of
-    /// a single commit is not made: its rows stay in the files they are in.
+    /// more of them than there is room for ([`Merger::fitting`]), of one each
+    /// where all of them were reckoned to have it; and one of a single commit
+    /// is not made: its rows stay in the files they are in.
     fn leave_long(&mut self, task: &Task, err: &anyhow::Error) -> bool {
         let Some(long) = err.downcast_ref::<TooLong>() else { return false };
+        let fitted = long.in_full.iter().map(|(_, bytes)| bytes).sum::<u64>() <= self.fold_room();
         let by_path: HashMap<&str, u64> = long.in_full.iter().map(|(path, bytes)| (path.as_str(), *bytes)).collect();
         for (manifest, files) in &task.manifests {
             let bytes = files.iter().map(|file| by_path.get(file.path.as_str()).copied().unwrap_or(0)).sum();
+            let bytes = if fitted { self.fold_room() } else { bytes };
             self.in_full.insert(manifest.path.clone(), if task.manifests.len() == 1 { u64::MAX } else { bytes });
         }
         if task.manifests.len() == 1 {
@@ -731,10 +742,15 @@ impl Merger {
         true
     }
 
+    /// What the folds of this process may have put by.
+    fn fold_room(&self) -> u64 {
+        self.cfg.fold.as_ref().map_or(u64::MAX, |fold| fold.room.most())
+    }
+
     /// A fold as the folds to make of it: of no more commits each than come
     /// to what there is room for, of those it is known of what they come to.
     fn fitting(&self, task: Task) -> Vec<Task> {
-        let most = self.cfg.fold.as_ref().map_or(u64::MAX, |fold| fold.room.most());
+        let most = self.fold_room();
         if !task.fold || !task.manifests.iter().any(|(manifest, _)| self.in_full.contains_key(&manifest.path)) {
             return vec![task];
         }
