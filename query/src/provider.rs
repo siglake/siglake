@@ -2252,15 +2252,16 @@ fn each_by_its_own(step: Arc<dyn ExecutionPlan>, how: &How) -> Result<(Arc<dyn E
     if kept == 0 {
         return Ok((step, under));
     }
-    let step = on_fewer(step, kept, how.threads)?;
-    let streams = step.output_partitioning().partition_count();
-    let bytes = worth_keeping(kept, streams, under.rows, &under.batches).filter(|_| kept <= how.best_groups).map(|bytes| bytes.saturating_add(short_of(&step, kept as u64 * streams as u64, &under.texts)));
-    if let Some(bytes) = bytes {
+    if kept <= how.best_groups {
+        let best = on_fewer(step.clone(), kept, how.threads)?;
+        let streams = best.output_partitioning().partition_count();
+        let bytes = worth_keeping(kept, streams, under.rows, &under.batches).map(|bytes| bytes.saturating_add(short_of(&best, kept as u64 * streams as u64, &under.texts)));
         let count = MemoryConsumer::new("the best groups of a grouping").register(how.room);
-        if count.try_grow(bytes).is_ok() {
-            return Ok((Arc::new(BestGroups { grouping: step, count: Arc::new(count) }), under));
+        if bytes.is_some_and(|bytes| count.try_grow(bytes).is_ok()) {
+            return Ok((Arc::new(BestGroups { grouping: best, count: Arc::new(count) }), under));
         }
     }
+    // Every group, and as it was planned: its streams are for the rows there are.
     let Some(groups) = step.downcast_ref::<AggregateExec>() else { return Ok((step, under)) };
     #[allow(deprecated)]
     let every = groups.with_new_limit_options(None);
@@ -5372,7 +5373,8 @@ mod tests {
         for file in 0..4 {
             put_as(&store, &mut table, &format!("f{file}"), &with_bodies(&records(0, 1_000, "prompt"), |i| format!("{:06}", i * 4 + file)), Shape::Otel, true, &how).await;
         }
-        let engine = crate::Engine::with_catalog(&[("many".to_string(), location)], &crate::Options { target_partitions: 4, questions_memory_bytes: 1 << 30, ..crate::Options::default() }, None).unwrap();
+        let at = [("many".to_string(), location)];
+        let engine = crate::Engine::with_catalog(&at, &crate::Options { target_partitions: 4, questions_memory_bytes: 1 << 30, ..crate::Options::default() }, None).unwrap();
         let first = "select distinct body as v from many order by v limit";
         for (few, streams, last, gathered) in [(4_000, 3, 4, true), (100, 40, 4, false)] {
             let mine = engine.mine();
@@ -5387,6 +5389,26 @@ mod tests {
             let (held, most) = (engine.questions_memory() - before, of(streams) + of(last));
             assert!((most..most + (1 << 20)).contains(&held), "{held} bytes: {steps}");
             assert_eq!(steps.contains("RoundRobinBatch(3), input_partitions=40"), gathered, "{steps}");
+        }
+        // Where every group is kept, for their number or for want of room, it is on the streams it was planned for.
+        let small = crate::Engine::with_catalog(&at, &crate::Options { target_partitions: 4, questions_memory_bytes: 1 << 20, ..crate::Options::default() }, None).unwrap();
+        for (engine, few) in [(&engine, 10_001), (&small, 4_000)] {
+            let mine = engine.mine();
+            let (state, question) = crate::Engine::of_question(engine.asked(&format!("{first} {few}"), None).await.unwrap(), &mine).into_parts();
+            let plan = state.create_physical_plan(&question).await.unwrap();
+            let streams = |plan: &Arc<dyn ExecutionPlan>| {
+                let mut each = Vec::new();
+                plan.apply(|step| {
+                    each.extend(step.is::<AggregateExec>().then(|| step.output_partitioning().partition_count()));
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .unwrap();
+                each
+            };
+            let planned = streams(&plan);
+            let (plan, _) = few_at_once(plan, crate::held::task_of(&state), 10_000).unwrap();
+            let steps = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
+            assert!(streams(&plan) == planned && planned.contains(&40) && !steps.contains("BestGroups") && !steps.contains("RoundRobin"), "{few}: {planned:?}: {steps}");
         }
         let said = engine.run(&format!("select count(*) as n, min(v) as l, max(v) as m from ({first} 3900)")).await.unwrap().to_json().unwrap();
         assert!(said.contains(r#"[{"n":3900,"l":"000000","m":"003899"}]"#), "{said}");
