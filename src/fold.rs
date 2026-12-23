@@ -1559,10 +1559,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A table's merger folds its files of late rows of several days once
-    /// they are not small, puts what is small of a day together with that
-    /// day's and no other's, a worker's file of one day's late rows among
-    /// them, and leaves every row in the table once.
     /// Where the process has one place for all its merges ([`crate::merger::Places::one`])
     /// a fold waits while a merge of fresh commits has it, and both are made.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1592,6 +1588,62 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// And a server has that one place where it is given little memory,
+    /// started for one table as for many.
+    #[test]
+    fn a_small_server_of_one_table_has_a_fold_and_a_merge_take_turns() {
+        #[derive(clap::Parser)]
+        struct Program {
+            #[command(flatten)]
+            engine: crate::engine::EngineArgs,
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for (gib, together) in [(3u64, false), (48, true)] {
+            let (dir, store) = a_store();
+            let (how, sink) = (how(), format!("file://{}", dir.display()));
+            let args = ["siglake", "--sink", &sink, "--index", &how.index.to_string(), "--merge-jobs", "1", "--merge-target-rows", "16000", "--merge-quiet-secs", "1", "--merge-fold-day-rows", "0", "--workers", "1"];
+            let args = <Program as clap::Parser>::try_parse_from(args).unwrap().engine;
+            rt.block_on(async {
+                let mut table = Table::open_or_create(store.clone(), args.table_options()).await.unwrap();
+                table.write_as(args.writer_name().as_deref());
+                for (name, rows) in [("late-ab12-01-000000", 10_100), ("ab12-02-000000", 101), ("ab12-03-000000", 101)] {
+                    let (file, ..) = stored_file(&store, &how, name, &batch(0, rows)).await;
+                    table.append(&[file], None).await.unwrap();
+                }
+            });
+            let metrics = Arc::new(crate::metrics::Metrics::default());
+            // As if a merge of fresh files had its place.
+            (crate::metrics::MEMORY_HERE.set(gib << 30), crate::engine::PLACE_HELD.set(true));
+            let engine = crate::engine::Engine::start(&args, metrics.clone());
+            (crate::metrics::MEMORY_HERE.set(0), crate::engine::PLACE_HELD.set(false));
+            let engine = engine.unwrap();
+            let until = |what: &str, done: &dyn Fn() -> bool| {
+                let began = Instant::now();
+                while !done() {
+                    assert!(began.elapsed().as_secs() < 30, "{what}, {gib} GiB");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            };
+            until("no fold is planned", &|| metrics.old_merges_in_flight.load(Relaxed) + metrics.folds.load(Relaxed) > 0);
+            if together {
+                until("the fold waits for the merge's place", &|| metrics.folds.load(Relaxed) == 1);
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                assert_eq!((metrics.folds.load(Relaxed), rt.block_on(how_many(&store))), (0, 3));
+            }
+            assert_eq!(metrics.merges.load(Relaxed), 0);
+            engine.places.give_back();
+            until("not both are made", &|| (metrics.folds.load(Relaxed), metrics.merges.load(Relaxed)) == (1, 1));
+            engine.shutdown().unwrap();
+            assert_eq!(metrics.merge_failures.load(Relaxed), 0);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// A table's merger folds its files of late rows of several days once
+    /// they are not small, puts what is small of a day together with that
+    /// day's and no other's, a worker's file of one day's late rows among
+    /// them, and leaves every row in the table once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_folds_its_late_rows_into_their_days_and_merges_a_day_with_itself() {
         let (dir, store) = a_store();

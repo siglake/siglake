@@ -1345,6 +1345,18 @@ impl Places {
         self.jobs.clone().acquire_owned().await.expect("the places")
     }
 
+    /// One place of the fresh files' merges, had by a test until it is given
+    /// back, whoever comes before.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) {
+        self.jobs.try_acquire().expect("a place").forget();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn give_back(&self) {
+        self.jobs.add_permits(1);
+    }
+
     /// A place for a merge of old files, taken by a test.
     #[cfg(test)]
     pub(crate) async fn old_taken(&self) -> tokio::sync::OwnedSemaphorePermit {

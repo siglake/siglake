@@ -549,6 +549,15 @@ pub struct Engine {
     pub store: Option<Store>,
     /// The runtime merges behind ingest run on, when there are any.
     merge_rt: Option<Arc<Threads>>,
+    #[cfg(test)]
+    pub(crate) places: crate::merger::Places,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether an engine a test starts on its thread has a place for a merge
+    /// of fresh files taken from the first, for the test to give back.
+    pub(crate) static PLACE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The threads of a runtime, which one engine has to itself or the tables
@@ -603,15 +612,21 @@ pub struct Shared {
     merge: Arc<Threads>,
 }
 
+/// The places a server's merges and folds take, of every table of it: one for
+/// all where one merge is made at once and the memory is for one.
+fn merge_places(args: &EngineArgs) -> crate::merger::Places {
+    match args.merge_jobs {
+        1 if merge_jobs_for(crate::metrics::memory_bytes()) == 1 => crate::merger::Places::one(),
+        jobs => crate::merger::Places::new(jobs, args.merge_old_jobs),
+    }
+}
+
 impl Shared {
     /// For a server whose tables are all written as `args` say.
     pub fn new(args: &EngineArgs) -> Result<Shared> {
         Ok(Shared {
             busy: crate::pipeline::Busy::new(args.workers),
-            merge_places: match args.merge_jobs {
-                1 if merge_jobs_for(crate::metrics::memory_bytes()) == 1 => crate::merger::Places::one(),
-                jobs => crate::merger::Places::new(jobs, args.merge_old_jobs),
-            },
+            merge_places: merge_places(args),
             waiting: crate::sink::Waiting::new(args.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB), args.merge_keep_mb << 20, args.max_uploads_mb),
             io: Threads::new(args.io_threads, "io")?,
             merge: Threads::new(args.merge_threads, "merge")?,
@@ -688,6 +703,11 @@ impl Engine {
                 |shared| shared.waiting.clone(),
             ),
         ));
+        let places = shared.map_or_else(|| merge_places(args), |shared| shared.merge_places.clone());
+        #[cfg(test)]
+        if PLACE_HELD.get() {
+            places.hold();
+        }
         let committer = spawn_committer(
             io.runtime().handle(),
             CommitConfig {
@@ -723,7 +743,7 @@ impl Engine {
                 compactor: args.compactor,
                 writer: args.writer_name(),
                 log,
-                merge_places: shared.map(|shared| shared.merge_places.clone()),
+                merge_places: Some(places.clone()),
             },
             store.clone(),
             done_rx,
@@ -754,7 +774,16 @@ impl Engine {
             uploader,
             metrics.clone(),
         )?;
-        Ok(Engine { metrics, io, pipeline, committer, store, merge_rt })
+        Ok(Engine {
+            metrics,
+            io,
+            pipeline,
+            committer,
+            store,
+            merge_rt,
+            #[cfg(test)]
+            places,
+        })
     }
 
     pub fn sender(&self) -> SegmentSender {

@@ -456,10 +456,20 @@ pub fn cpu_seconds() -> (f64, f64) {
     (ticks(11) / 100.0, ticks(12) / 100.0)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What [`memory_bytes`] says on a test's thread, if it is not zero.
+    pub(crate) static MEMORY_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The memory this process may count on: the machine's, or the limit of the
 /// control group it runs in where that is less, which is what a container
 /// is given under Kubernetes. As good as none where neither can be read.
 pub fn memory_bytes() -> u64 {
+    #[cfg(test)]
+    if MEMORY_HERE.get() > 0 {
+        return MEMORY_HERE.get();
+    }
     let machine = std::fs::read_to_string("/proc/meminfo").ok().and_then(|info| machine_bytes(&info)).unwrap_or(0);
     lesser(machine, group_limit())
 }
