@@ -8,6 +8,7 @@ the rows, over one request and over several; and one request written in every wa
 A fault is a server that ends, and one that ends again at its start on the same log; rows acknowledged and not there, or there twice; a column that cannot be
 read, or whose longest value is not the one sent; a 5xx; and a reader that ends. The server has one worker and the memory `--limit` says."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import http.client
 import json
@@ -247,6 +248,10 @@ class Case:
             elif kind == "each":  # a value within every row
                 path = w["said"][0][1]
                 yield request(sig, above, lambda i: row(sig, first + i, said_at(at[-1], path, fill * size)), rows), rows
+            elif kind == "fresh":  # every row with keys no other row has
+                def one(i):
+                    return row(sig, first + i, {"attributes": [{"key": b"key-%d-%d" % (first + i, j), "value": {"int_value": i} if w.get("of") == "numbers" else {"string_value": b"v"}} for j in range(size)]})
+                yield request(sig, above, one, rows), rows
             elif kind == "deep":
                 value = b"\x18\x01"
                 wrap = (lambda b: framed(5, framed(1, b))) if w["of"] == "array" else (lambda b: framed(6, framed(1, framed(1, b"k") + framed(2, b))))
@@ -276,17 +281,12 @@ class Case:
         return f"{w['kind']} {w['signal']} {levels(w['signal'])[s[0]]}.{'.'.join(s[1])}"
 
 
-def attempt(programs, name, port, case, limit, reader_limit="6G", say=None):
+def attempt(programs, name, port, case, limit, reader_limit="6G", wait=60):
     """Send a case to a server of its own, wait for its rows, ask for them. The faults, by name, and what was seen."""
     w = case.what
     sig = w["signal"]
     run = base.make(name)
-    flags = ["--commit-interval-secs", "0.1", "--max-batch-age-secs", "0.5"]
-    if w.get("times", 1) > 1:
-        flags += ["--merge-factor", "2"]
-    if sig == "events":  # a table without the columns the other orders and the indexes are of
-        flags += ["--order", "time", "--index", "none"]
-    server = base.Server(programs, f"{name}-s", port, run, limit=limit, flags=flags, shape=SIGNALS[sig][2])
+    server = base.Server(programs, f"{name}-s", port, run, limit=limit, flags=flags_of(sig, w.get("times", 1)), shape=SIGNALS[sig][2])
     faults, seen = [], {}
     if not server.start():
         raise RuntimeError(f"the server did not start: {server.program.said()}")
@@ -310,7 +310,9 @@ def attempt(programs, name, port, case, limit, reader_limit="6G", say=None):
         if w.get("times", 1) > 1:
             server.committed(want, 20)
     seen.update({"status": statuses, "sent": sent, "rows": want})
-    done = server.committed(want, 60)
+    at = time.time()
+    done = server.committed(want, wait)
+    seen["committed after"], seen["cpu"] = round(time.time() - at, 1), server.program.alive() and round(server.program.cpu() or 0, 1)
     if done is not None and w.get("times", 1) > 1 and want:
         end = time.time() + 15
         while time.time() < end and server.program.alive() and not (server.metric("siglake_merge_commits") or 0):
@@ -435,6 +437,9 @@ def plan(rng):
         for path in repeats(at[-1]):
             for i, (size, rows, distinct) in enumerate(((2, 1 << 20, False), (30, 1 << 20, False), (100_000, 20, True), (1_000_000, 1, True), (2_000, 2_000, True))):
                 out[min(19, first + 1 + 2 * i)].append(Case(kind="many", signal=sig, said=[[len(at) - 1, path]], size=size, rows=rows, own=distinct))
+        for i, (size, rows) in enumerate(((1, 10_000), (1, 100_000), (100, 1000), (1, 1 << 20))):
+            for of in ("texts", "numbers"):
+                out[min(19, first + 1 + 2 * i)].append(Case(kind="fresh", signal=sig, of=of, said=[[len(at) - 1, ["attributes"]]], size=size, rows=rows))
         for i, depth in enumerate((30, 90, 200, 2000, 20_000)):
             for of in ("array", "list of keys"):
                 for level in (1, len(at) - 1):
@@ -622,44 +627,103 @@ def smaller(args, what, fault, most=9):
     return what
 
 
-def each_worker(args):
-    """One request to each worker at once: what one server of many workers holds, and its start on the log of it."""
-    load()
-    name = f"{args.label}-each"
-    run = base.make(name)
-    server = base.Server(args.programs, f"{name}-s", args.port, run, limit=args.limit, workers=args.each_worker, flags=["--commit-interval-secs", "0.5"])
-    server.start()
-    body = request("logs", {1: {"resource": {"attributes": [{"key": b"service.name", "value": {"string_value": b"s" * 4096}}]}}}, row("logs"), MOST_ROWS)
-    got = []
-    people = [threading.Thread(target=lambda: got.append(server.send(body, timeout=120)[0])) for _ in range(args.each_worker * args.waves)]
-    for t in people:
-        t.start()
-    for t in people:
-        t.join()
-    want = got.count(200) * MOST_ROWS
-    done = server.committed(want, 180)
-    out = {"workers": args.each_worker, "limit": args.limit, "requests": len(got), "taken": got.count(200), "other": sorted({str(g) for g in got if g != 200}), "rows": want, "committed": done, "gib": server.program.alive() and round((server.program.peak() or 0) / base.GIB, 1)}
-    if server.program.alive():
-        # the start again on a log that still holds them: a server killed before it has stored them
-        server.stop()
+def flags_of(sig, times=1):
+    return ["--commit-interval-secs", "0.1", "--max-batch-age-secs", "0.5"] + (["--merge-factor", "2"] if times > 1 else []) + (["--order", "time", "--index", "none"] if sig == "events" else [])
+
+
+def counted(programs, name, port, table, sig):
+    """The rows a reader finds. None for a table it does not read."""
+    if sig == "events":
+        return None
+    kind = {"traces": "--traces-table", "metrics": "--metrics-table"}.get(SIGNALS[sig][2])
+    reader = base.Reader(programs, name, port, {} if kind else {"logs": table}, limit="6G", flags=[kind, f"logs={table}"] if kind else [])
+    a = reader.ask("select count(*) as n from logs", seconds=60, whole=True)
+    reader.stop()
+    return json.loads(a.body)["rows"][0]["n"] if a.status == 200 else f"status {a.status}"
+
+
+def at_each_worker(programs, name, port, case, workers, limit, waves=1):
+    """A case sent `workers` times at once to one server of as many workers: once to be stored, and once more to a server killed
+    after its last answer and started again on its log. The faults, and what was seen."""
+    sig = case.what["signal"]
+    body, rows = next(case.bodies())
+    big = len(body) > MOST_BODY
+    # A mark in each, for the same request sent again is stored once: a resource without a row.
+    marks = [framed(1, framed(1, encoded(levels(sig)[1] and field(levels(sig)[1], "resource")["type"], {"attributes": [{"key": b"copy", "value": {"int_value": k + 1}}]}))) for k in range(workers * waves)]
+    with ThreadPoolExecutor(8) as pool:
+        bodies = list(pool.map(lambda m: gzip.compress(body + m, 1) if big else body + m, marks))
+    faults, seen = [], {}
+    for part in ("stored", "started again"):
         run = base.make(name)
-        server.start()
-        people = [threading.Thread(target=lambda: server.send(body, timeout=120)) for _ in range(args.each_worker * args.waves)]
+        server = base.Server(programs, f"{name}-s", port, run, limit=limit, workers=workers, flags=flags_of(sig), shape=SIGNALS[sig][2])
+        if not server.start():
+            raise RuntimeError(f"the server did not start: {server.program.said()}")
+        got = []
+        people = [threading.Thread(target=lambda z=z: got.append(server.send(z, {"content-encoding": "gzip"} if big else None, SIGNALS[sig][3], timeout=240)[0])) for z in bodies]
         for t in people:
             t.start()
         for t in people:
             t.join()
+        want = got.count(200) * rows
+        twice = server.metric("siglake_sent_twice")
+        what = seen[part] = {**({"taken for one sent before": twice} if twice else {}), "taken": got.count(200), "other": sorted({str(g) for g in got if g != 200}), "rows": want}
+        if part == "started again":
+            if not server.program.alive():
+                what["ended before it was killed"] = True
+            server.stop()
+            if not server.start(120):
+                faults.append(f"server ended {server.program.how()} at its start again" if not server.program.alive() else "server not up 120 s after its start")
+        have, at, began, there = None, time.time(), time.time(), None
+        while server.program.alive() and time.time() - began < 400:  # until all is there, or nothing more has come for a while
+            now = server.metric("siglake_rows_committed")
+            if now != have:
+                have, at = now, time.time()
+            if have and have >= want:
+                break
+            if part == "started again" and time.time() - at > 4:  # what was stored before the kill is not counted again
+                there = counted(programs, f"{name}-r", port + 1, server.table, sig)
+                if there == want:
+                    break
+            if time.time() - at > (90 if have else 180) or there is None and part == "started again" and time.time() - at > 20:
+                break
+            time.sleep(0.1)
+        what["committed"], what["seconds"] = have, round(time.time() - began, 1)
+        what["gib"] = server.program.alive() and round((server.program.peak() or 0) / base.GIB, 1)
+        if not server.program.alive():
+            faults.append(f"server ended {server.program.how()} ({part})")
+        else:
+            there = counted(programs, f"{name}-r", port + 1, server.table, sig)
+            if there is None:  # a table no reader takes: what the server finds in it when it starts
+                server.program.signal(15)
+                server.program.process.wait(120)
+                server.stop()
+                if server.start(120):
+                    with open(f"{run}/server.log", errors="replace") as f:
+                        there = int(re.findall(r"at metadata version \d+, (\d+) rows", f.read())[-1])
+            what["there"] = there
+            if there != want:
+                faults.append(f"{there} rows there of {want} acknowledged ({part})")
         server.stop()
-        out["killed after the last answer"] = True
-    else:
-        out["ended"] = server.program.how()
-    up = server.start(60)
-    server.committed(MOST_ROWS * args.each_worker, 120)
-    out["started again"] = "up" if up and server.program.alive() else f"ended {server.program.how()}"
-    out["gib at the start"] = server.program.alive() and round((server.program.peak() or 0) / base.GIB, 1)
-    server.stop()
     base.remove(name)
-    print(json.dumps(out))
+    return sorted(set(faults)), seen
+
+
+def each_worker(args):
+    load()
+    if args.again:
+        with open(args.again) as f:
+            whats = [json.loads(line) for line in f if line.strip()]
+    else:
+        whats = [dict(kind="once", signal="logs", said=[[1, ["resource", "attributes", "value", "string_value"], 1]], size=4096, rows=MOST_ROWS)]
+    bad = 0
+    for what in whats:
+        try:
+            faults, seen = at_each_worker(args.programs, f"{args.label}-each", args.port, Case(**what), args.each_worker, args.limit, args.waves)
+        except Exception as e:
+            faults, seen = ["DRIVER " + repr(e)[:300]], {}
+        bad += bool(faults)
+        print(json.dumps({"case": Case(**what).name(), "workers": args.each_worker, "limit": args.limit, "faults": faults, **seen}), flush=True)
+    print(json.dumps({"cases": len(whats), "with a fault": bad}), flush=True)
 
 
 def main():
@@ -675,6 +739,7 @@ def main():
     p.add_argument("--allowed")
     p.add_argument("--again")
     p.add_argument("--only")
+    p.add_argument("--wait", type=float, default=60, help="seconds the rows of --again may take to be stored")
     p.add_argument("--each-worker", type=int)
     p.add_argument("--waves", type=int, default=1)
     args = p.parse_args()
@@ -682,11 +747,12 @@ def main():
     if args.each_worker:
         return each_worker(args)
     load()
-    if args.again:
+    if args.again:  # a case, or one on each line
         with open(args.again) as f:
-            what = json.load(f)
-        faults, seen = attempt(args.programs, f"{args.label}-again", args.port, Case(**what), args.limit)
-        print(json.dumps({"case": Case(**what).name(), "limit": args.limit, "faults": faults, **seen}))
+            whats = [json.loads(line) for line in f if line.strip()]
+        for what in whats:
+            faults, seen = attempt(args.programs, f"{args.label}-again", args.port, Case(**what), args.limit, wait=args.wait)
+            print(json.dumps({"case": Case(**what).name(), "limit": args.limit, "faults": faults, **seen}), flush=True)
         return
     started = time.time()
     rng = random.Random(args.seed)
