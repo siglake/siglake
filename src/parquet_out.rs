@@ -1133,7 +1133,14 @@ mod tests {
         // Nor of short ones, however often they are said.
         assert_eq!(cut(100_000, 500, 1_000_000, &|row| row / 10), None);
         assert!(cut(100_000, 512, 1_000_000, &|row| row / 10).is_some());
-        // Said once or twice each they are written as any others.
+        // Of 698 strings in four rows each a row group would have 2,792: it
+        // has twice as many.
+        assert_eq!(cut(5_000, 12_000, 20_000, &|row| row / 4), Some(vec![5_588, 11_176, 16_764, 20_000]));
+        // Said once or twice each they are written as any others, however
+        // long one of them is.
+        let lengths: Vec<i32> = (0..=20_000).map(|i| i * 1_000 + if i > 9 { 1 << 20 } else { 0 }).collect();
+        let each: Vec<i32> = (0..=20_000).collect();
+        assert_eq!(Said { of_rows: &each, numbers: &each[..20_000], lengths: &lengths }.cut(LIMIT, 1 << 20), None);
         assert_eq!(cut(20_000, 8_000, 20_000, &|row| row * 7_919 % 20_000), None);
         assert_eq!(cut(5_000, 8_000, 10_000, &|row| row / 2), None);
         // One after another and round again: a thousand rows would be a
