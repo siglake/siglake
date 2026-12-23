@@ -14,16 +14,26 @@
 //! that are selected, summed or made distinct are answered.
 
 use crate::chains::{past, told, too_large, Room, ASKS, JOIN, RECALLED, SIZE, STEP};
-use datafusion::arrow::datatypes::{DataType, FieldRef};
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::arrow::array::{BooleanArray, RecordBatch};
+use datafusion::arrow::datatypes::{DataType, FieldRef, Schema};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::config::ConfigOptions;
+use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource, ParquetSource};
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::source_as_provider;
 use datafusion::functions_table::generate_series::GenerateSeriesTable;
 use datafusion::common::{Column, DFSchema, DFSchemaRef, DataFusionError, JoinType, Result, ScalarValue, TableReference};
 use datafusion::logical_expr::utils::grouping_set_to_exprlist;
-use datafusion::logical_expr::{Distinct, Expr, LogicalPlan, Operator, SortExpr, Subquery};
-use std::collections::{HashMap, HashSet};
+use datafusion::logical_expr::{ColumnarValue, Distinct, Expr, LogicalPlan, Operator, SortExpr, Subquery};
+use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, DynamicFilterPhysicalExpr, InListExpr, LikeExpr};
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::ExecutionPlan;
 use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// The most levels an expression may have once its columns are written out:
 /// as many as it may have as it is written.
@@ -1671,6 +1681,152 @@ fn may_be_null(expr: &Expr) -> (f64, f64) {
     }
 }
 
+/// The most parts of what a scan's filter compares that are said as they are, a
+/// `case` counted twice. Few comparisons as they are typed have as many.
+const SAID_WHOLE: f64 = 1_000.0;
+
+/// What a scan's filter compares, where it is long: the same expression, which
+/// gives the same values of the same columns, but its `Debug` is a few words.
+///
+/// For each file and each group of rows in it, DataFusion asks of a filter
+/// whether what is known of the least and the most there leaves any row for it.
+/// That can be asked of a column. Of anything else it is given up, with an error
+/// that is dropped where it is caught and has the whole expression in it by
+/// `Debug`, in which a `case` is written twice: gigabytes, on each thread at
+/// once, for one that eight steps of a `with` make. So nothing is lost by saying
+/// less.
+#[derive(Eq)]
+struct Whole(Arc<dyn PhysicalExpr>);
+
+impl PartialEq for Whole {
+    fn eq(&self, other: &Whole) -> bool {
+        self.0.eq(&other.0)
+    }
+}
+
+impl Hash for Whole {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl std::fmt::Debug for Whole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("(more than there is use in saying)")
+    }
+}
+
+impl std::fmt::Display for Whole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl PhysicalExpr for Whole {
+    fn data_type(&self, schema: &Schema) -> Result<DataType> {
+        self.0.data_type(schema)
+    }
+
+    fn nullable(&self, schema: &Schema) -> Result<bool> {
+        self.0.nullable(schema)
+    }
+
+    fn return_field(&self, schema: &Schema) -> Result<FieldRef> {
+        self.0.return_field(schema)
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        self.0.evaluate(batch)
+    }
+
+    fn evaluate_selection(&self, batch: &RecordBatch, selection: &BooleanArray) -> Result<ColumnarValue> {
+        self.0.evaluate_selection(batch, selection)
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+        vec![&self.0]
+    }
+
+    fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn PhysicalExpr>>) -> Result<Arc<dyn PhysicalExpr>> {
+        let mut children = children;
+        Ok(children.pop().map_or(self as Arc<dyn PhysicalExpr>, |of| Arc::new(Whole(of))))
+    }
+
+    fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt_sql(f)
+    }
+}
+
+/// The rule: what a scan's filter compares is said in a few words where it is
+/// long ([`Whole`]). It runs after DataFusion's own rules. By then a sort of a
+/// few rows, a `min` or `max` of all rows and a join have put into the scan what
+/// they ask of it, by columns that may stand for as much as any condition's.
+#[derive(Debug, Default)]
+pub struct SaidShort;
+
+impl PhysicalOptimizerRule for SaidShort {
+    fn name(&self) -> &str {
+        "SaidShort"
+    }
+
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        plan.transform_down(|node| {
+            let Some((scan, (config, source))) = node.downcast_ref::<DataSourceExec>().and_then(|scan| Some((scan, scan.downcast_to_file_source::<ParquetSource>()?))) else { return Ok(Transformed::no(node)) };
+            let Some(asked) = source.filter().map(|asked| shorter(&asked)).transpose()?.flatten() else { return Ok(Transformed::no(node)) };
+            let told = FileScanConfigBuilder::from(config.clone()).with_source(Arc::new(source.with_predicate(asked)));
+            Ok(Transformed::yes(Arc::new(scan.clone().with_data_source(Arc::new(told.build())))))
+        })
+        .data()
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+/// `asked`, a filter, with what it compares said in a few words where that is
+/// long. None where nothing of it is, and the filter stays as it is.
+fn shorter(asked: &Arc<dyn PhysicalExpr>) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+    if !is_long(asked) {
+        return Ok(None);
+    }
+    let of = |one: fn(&Arc<dyn PhysicalExpr>) -> Result<Option<Arc<dyn PhysicalExpr>>>| -> Result<Option<Arc<dyn PhysicalExpr>>> {
+        let children = asked.children();
+        let made = children.iter().map(|child| one(child)).collect::<Result<Vec<_>>>()?;
+        if made.iter().all(Option::is_none) {
+            return Ok(None);
+        }
+        let children = made.into_iter().zip(children).map(|(made, child)| made.unwrap_or_else(|| child.clone())).collect();
+        asked.clone().with_new_children(children).map(Some)
+    };
+    match asked.downcast_ref::<BinaryExpr>().map(BinaryExpr::op) {
+        Some(Operator::And | Operator::Or) => of(shorter),
+        Some(_) => of(whole),
+        None if asked.is::<LikeExpr>() || asked.is::<InListExpr>() || asked.is::<DynamicFilterPhysicalExpr>() => of(whole),
+        // Each branch of one that says true or false is a filter of its own.
+        None if asked.is::<CaseExpr>() => of(shorter),
+        // Of any other a file is asked nothing.
+        None => Ok(None),
+    }
+}
+
+/// The same of what a filter compares. Nothing is asked of a file by one that is
+/// long: what is asked of is a column, or a cast of one, and that is short.
+fn whole(expr: &Arc<dyn PhysicalExpr>) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+    Ok((!expr.is::<Whole>() && is_long(expr)).then(|| Arc::new(Whole(expr.clone())) as Arc<dyn PhysicalExpr>))
+}
+
+/// Whether there is more than [`SAID_WHOLE`] in `expr` as it is said. It looks no
+/// further than that.
+fn is_long(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    fn over(expr: &Arc<dyn PhysicalExpr>, times: f64, left: &mut f64) -> bool {
+        *left -= times;
+        let times = if expr.is::<CaseExpr>() { 2.0 * times } else { times };
+        *left < 0.0 || expr.children().into_iter().any(|child| over(child, times, left))
+    }
+    over(expr, 1.0, &mut SAID_WHOLE.clone())
+}
+
 fn larger(one: Size, other: Size) -> Size {
     Size {
         parts: one.parts.max(other.parts),
@@ -1698,6 +1854,9 @@ fn larger(one: Size, other: Size) -> Size {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array};
+    use datafusion::arrow::datatypes::Field;
+    use datafusion::physical_expr::expressions::{case, col, lit};
     use datafusion::prelude::SessionContext;
 
     /// What [`held`] says of the plan of `sql`, on a thread with the stack a
@@ -2274,5 +2433,178 @@ mod tests {
         assert!(said(&format!("{} select * from w t0 {}", wide(200), joins(60))).contains("too large to be planned"));
         assert_eq!(said(&format!("{} {}", wide(1_000), vec!["select * from w"; 20].join(" union all "))), "");
         assert!(said(&format!("{} {}", wide(1_000), vec!["select * from w"; 200].join(" union all "))).contains("too large to be planned"));
+    }
+
+    /// `a` after `steps` steps of one that adds one to what is over one.
+    fn cleaned(steps: usize, schema: &Schema) -> Arc<dyn PhysicalExpr> {
+        let number = |n: i64| lit(n);
+        (0..steps).fold(col("a", schema).unwrap(), |a, _| {
+            let more: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(a.clone(), Operator::Plus, number(1)));
+            case(None, vec![(Arc::new(BinaryExpr::new(a.clone(), Operator::Gt, number(1))), more)], Some(a)).unwrap()
+        })
+    }
+
+    fn of_two(left: Arc<dyn PhysicalExpr>, op: Operator, right: Arc<dyn PhysicalExpr>) -> Arc<dyn PhysicalExpr> {
+        Arc::new(BinaryExpr::new(left, op, right))
+    }
+
+    /// Which rows of `rows` a filter keeps.
+    fn kept(asked: &Arc<dyn PhysicalExpr>, rows: &RecordBatch) -> Vec<Option<bool>> {
+        asked.evaluate(rows).unwrap().into_array(rows.num_rows()).unwrap().as_boolean().iter().collect()
+    }
+
+    /// What a filter compares is said in a few words where it is long, and only
+    /// that: every other comparison beside it is left as it was, however many
+    /// there are, and the same rows are kept.
+    #[test]
+    fn what_a_filter_compares_is_said_in_a_few_words_where_it_is_long() {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int64, true), Field::new("b", DataType::Int64, true)]);
+        let rows = RecordBatch::try_new(Arc::new(schema.clone()), vec![Arc::new(Int64Array::from(vec![Some(0), Some(1), Some(2), Some(9), None])) as ArrayRef, Arc::new(Int64Array::from(vec![3, 4, 5, 6, 7]))]).unwrap();
+        let (a, b) = (|steps| cleaned(steps, &schema), || col("b", &schema).unwrap());
+        let said = |asked: &Arc<dyn PhysicalExpr>| format!("{asked:?}").len();
+
+        // As they are said, and without a word more than they were: a filter
+        // of six hundred comparisons, and one of a few steps.
+        let many = (0..600).fold(of_two(b(), Operator::Gt, lit(4i64)), |asked, n| of_two(asked, Operator::And, of_two(b(), Operator::NotEq, lit(100 + n as i64))));
+        for asked in [many.clone(), of_two(a(3), Operator::Eq, lit(6i64)), b()] {
+            assert!(shorter(&asked).unwrap().is_none(), "{asked}");
+        }
+
+        // Seven steps are millions of letters: each is the one before it six
+        // times over.
+        let long = of_two(a(7), Operator::Eq, lit(9i64));
+        assert!(said(&long) > 1_000_000, "{}", said(&long));
+        let within: Vec<Arc<dyn PhysicalExpr>> = vec![
+            long.clone(),
+            of_two(lit(9i64), Operator::Eq, a(7)),
+            of_two(of_two(b(), Operator::Gt, lit(4i64)), Operator::And, long.clone()),
+            of_two(long.clone(), Operator::Or, of_two(b(), Operator::Gt, lit(6i64))),
+            Arc::new(InListExpr::try_new(a(7), vec![lit(9i64), lit(16i64)], false, &schema).unwrap()),
+            case(None, vec![(of_two(b(), Operator::Gt, lit(4i64)), long.clone())], Some(lit(false))).unwrap(),
+        ];
+        for asked in &within {
+            let told = shorter(asked).unwrap().unwrap_or_else(|| panic!("as long as it was: {asked}"));
+            assert!(said(&told) < 4_000, "{}", said(&told));
+            assert_eq!(kept(&told, &rows), kept(asked, &rows), "{asked}");
+            assert_eq!(told.to_string(), asked.to_string());
+            assert!(shorter(&told).unwrap().is_none(), "said twice: {told:?}");
+        }
+        assert_eq!(kept(&long, &rows), [Some(false), Some(false), Some(true), Some(false), None]);
+
+        // Beside six hundred others only the long one is, before them or after.
+        for asked in [of_two(many.clone(), Operator::And, long.clone()), of_two(long.clone(), Operator::And, many.clone())] {
+            let told = shorter(&asked).unwrap().unwrap();
+            let told = told.downcast_ref::<BinaryExpr>().unwrap();
+            let (short, others) = if format!("{:?}", told.left()).contains("there is use in saying") { (told.left(), told.right()) } else { (told.right(), told.left()) };
+            assert!(said(short) < 1_000);
+            assert_eq!(others, &many);
+        }
+    }
+
+    /// What is said shortly is what it was in all else: two of the same are
+    /// equal and of one hash, and two of others are not; its columns are put
+    /// where a file has them; and what a sort asks for as it goes is asked of
+    /// it.
+    #[test]
+    fn what_is_said_shortly_is_what_it_was() {
+        use datafusion::physical_expr::utils::collect_columns;
+        use datafusion::physical_expr_adapter::{DefaultPhysicalExprAdapterFactory, PhysicalExprAdapterFactory};
+        let table = Arc::new(Schema::new(vec![Field::new("late", DataType::Int64, true), Field::new("a", DataType::Int64, true)]));
+        let told = |steps: usize| whole(&cleaned(steps, &table)).unwrap().unwrap();
+        let hash = |of: &Arc<dyn PhysicalExpr>| {
+            let mut state = std::hash::DefaultHasher::new();
+            of.hash(&mut state);
+            state.finish()
+        };
+        assert_eq!(&told(7), &told(7));
+        assert_eq!(hash(&told(7)), hash(&told(7)));
+        assert_ne!(&told(7), &told(8));
+        assert_ne!(&told(7), &cleaned(7, &table));
+        assert_eq!((told(7).data_type(&table).unwrap(), told(7).nullable(&table).unwrap()), (DataType::Int64, true));
+        assert_eq!(collect_columns(&told(7)), collect_columns(&cleaned(7, &table)));
+
+        // A file written before the table had `late`, whose `a` is the second
+        // of its own columns and a narrower number.
+        let file = Arc::new(Schema::new(vec![Field::new("other", DataType::Int64, true), Field::new("a", DataType::Int32, true)]));
+        let file_first = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        let numbers = [0i64, 1, 2, 9];
+        for (schema, columns) in [
+            (file, vec![Arc::new(Int64Array::from(vec![5; 4])) as ArrayRef, Arc::new(datafusion::arrow::array::Int32Array::from(numbers.map(|n| n as i32).to_vec()))]),
+            (file_first, vec![Arc::new(Int64Array::from(numbers.to_vec())) as ArrayRef]),
+        ] {
+            let rows = RecordBatch::try_new(schema.clone(), columns).unwrap();
+            let put = DefaultPhysicalExprAdapterFactory.create(table.clone(), schema).unwrap().rewrite(told(7)).unwrap();
+            assert!(put.is::<Whole>() && format!("{put:?}").len() < 100, "{put:?}");
+            assert_eq!(put.evaluate(&rows).unwrap().into_array(4).unwrap().as_primitive::<datafusion::arrow::datatypes::Int64Type>().values(), &[0, 1, 9, 16]);
+        }
+
+        // A sort of a few rows says which are still asked for once it has
+        // some, by the columns it was made of.
+        let (a, late) = (cleaned(7, &table), col("late", &table).unwrap());
+        let sort = Arc::new(DynamicFilterPhysicalExpr::new(vec![a.clone(), late.clone()], lit(true)));
+        let asked: Arc<dyn PhysicalExpr> = sort.clone();
+        let scan = shorter(&asked).unwrap().unwrap();
+        sort.update(of_two(of_two(a, Operator::Lt, lit(9i64)), Operator::And, of_two(late, Operator::Gt, lit(1i64)))).unwrap();
+        let now = scan.downcast_ref::<DynamicFilterPhysicalExpr>().unwrap().current().unwrap();
+        assert!(format!("{now:?}").len() < 2_000);
+        let rows = RecordBatch::try_new(table.clone(), vec![Arc::new(Int64Array::from(vec![2, 1, 2, 2])) as ArrayRef, Arc::new(Int64Array::from(numbers.to_vec()))]).unwrap();
+        assert_eq!(kept(&scan, &rows), [true, false, false, false].map(Some));
+        assert_eq!(kept(&scan, &rows), kept(&asked, &rows));
+    }
+
+    /// Every way a column of many steps comes into a scan's filter, those that
+    /// no condition says among them: what the scan of a table's files is asked
+    /// is short, before it runs and when a sort of a few rows, or a `min` or a
+    /// `max`, has said what it still asks for; and each is answered as it is
+    /// where nothing is said shortly. A plain filter is left as it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_scan_is_asked_is_short_whatever_asks_it() {
+        use crate::short::tests::{made, put_as, records};
+        use siglake::{batch::Shape, parquet_out::ParquetOptions};
+        let dir = std::env::temp_dir().join(format!("siglake-written-short-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (location, store, mut table) = made(&dir, "logs").await;
+        for file in 0..3 {
+            put_as(&store, &mut table, &format!("f{file}"), &records(file * 100, 100, "prompt"), Shape::Otel, true, &ParquetOptions::default()).await;
+        }
+        let engine = crate::Engine::with_catalog(&[("logs".to_string(), location)], &crate::Options { max_planning_seconds: 0.0, ..crate::Options::default() }, None).unwrap();
+        engine.run("select count(*) from logs").await.unwrap();
+        // The same reader without the rule.
+        let state = engine.ctx.state();
+        let rules: Vec<_> = state.physical_optimizers().iter().filter(|rule| rule.name() != "SaidShort").cloned().collect();
+        assert_eq!(rules.len() + 1, state.physical_optimizers().len());
+        let without = SessionContext::new_with_state(datafusion::execution::SessionStateBuilder::new_from_existing(state).with_physical_optimizer_rules(rules).build());
+        fn longest(plan: &Arc<dyn ExecutionPlan>) -> usize {
+            let here = plan.downcast_ref::<DataSourceExec>().and_then(|scan| scan.downcast_to_file_source::<ParquetSource>()).and_then(|(_, source)| source.filter()).map_or(0, |asked| format!("{asked:?}").len());
+            plan.children().into_iter().map(longest).fold(here, usize::max)
+        }
+        let chain = |last: &str| {
+            let steps: Vec<String> = (1..=7).map(|n| format!("t{n} as (select case when a > 1 then a + 1 else a end as a, b, ts from t{})", n - 1)).collect();
+            format!("with t0 as (select severity_number + length(service_name) as a, span_name as b, timestamp_ns as ts from (select *, 'x' as span_name from logs)), {} {}", steps.join(", "), last.replace("LAST", "t7"))
+        };
+        for (last, long) in [
+            ("select ts, a from LAST where a = 7 order by ts limit 9", true),
+            ("select count(*) from (select a = 7 as f from LAST) where not f", true),
+            ("select count(*) from (select a > 7 as f from LAST) where f is true", true),
+            ("select a from LAST order by a limit 5", true),
+            ("select a from LAST order by a desc limit 5", true),
+            ("select a from LAST order by b, a + 1 limit 5", true),
+            ("select min(a), max(a) from LAST", true),
+            ("select count(*) from (select named_struct('x', a) as s from LAST) where s['x'] > 7", true),
+            ("select count(*) from LAST where ts > 5", false),
+        ] {
+            let sql = chain(last);
+            let mut answers = Vec::new();
+            for (ctx, short) in [(&engine.ctx, true), (&without, false)] {
+                let plan = ctx.sql(&sql).await.unwrap_or_else(|err| panic!("{last}: {err}")).create_physical_plan().await.unwrap_or_else(|err| panic!("{last}: {err}"));
+                let before = longest(&plan);
+                let rows = datafusion::physical_plan::collect(plan.clone(), ctx.task_ctx()).await.unwrap_or_else(|err| panic!("{last}: {err}"));
+                let said = before.max(longest(&plan));
+                assert_eq!(said > 20_000, long && !short, "{last}: {said} letters, short {short}");
+                answers.push(datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string());
+            }
+            assert_eq!(answers[0], answers[1], "{last}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

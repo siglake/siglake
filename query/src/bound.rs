@@ -1429,9 +1429,9 @@ mod tests {
         let engine = Engine::with_catalog(&[("logs".to_string(), at)], &always(), None).unwrap();
         let state = engine.ctx.state();
         let names: Vec<&str> = state.physical_optimizers().iter().map(|rule| rule.name()).collect();
-        let ours = [crate::soon::KeptSoon.name(), SaidOfTheTimes.name(), crate::paced::PacedJoins.name()];
+        let ours = [crate::soon::KeptSoon.name(), crate::written::SaidShort.name(), SaidOfTheTimes.name(), crate::paced::PacedJoins.name()];
         assert!(names.ends_with(&ours), "{names:?}");
-        assert_eq!(ours.map(|name| names.iter().filter(|rule| **rule == name).count()), [1, 1, 1], "{names:?}");
+        assert_eq!(ours.map(|name| names.iter().filter(|rule| **rule == name).count()), [1, 1, 1, 1], "{names:?}");
     }
 
     /// A question let go of while the times are read for it reads no more.

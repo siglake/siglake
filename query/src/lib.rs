@@ -1204,13 +1204,15 @@ impl Engine {
                 0 => env,
                 _ => env.with_disk_manager_builder(DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled)),
             };
-            // As `SessionContext::new_with_config_rt` makes it, with three
-            // rules more. After DataFusion's own, one that tells each scan
+            // As `SessionContext::new_with_config_rt` makes it, with rules of
+            // the reader's own. After DataFusion's own, one that tells each scan
             // which maps of attributes it reads by key alone
             // ([`short::ByKey`]), and one by which a sort that keeps a few
             // rows is handed them as they are found ([`soon::KeptSoon`]).
-            // Then the last a plan is made by: joins give their thread
-            // back, and what hands on rows it holds is counted ([`paced`]).
+            // Then what a scan's filter compares is said in a few words
+            // where it is long ([`written::SaidShort`]), and the last a plan
+            // is made by: joins give their thread back, and what hands on
+            // rows it holds is counted ([`paced`]).
             let state = datafusion::execution::SessionStateBuilder::new()
                 .with_config(config)
                 .with_runtime_env(env.build_arc()?)
@@ -1221,7 +1223,7 @@ impl Engine {
                 true => state.with_physical_optimizer_rule(Arc::new(short::ByKey)),
                 false => state,
             };
-            let state = state.with_physical_optimizer_rule(Arc::new(soon::KeptSoon)).with_physical_optimizer_rule(Arc::new(bound::SaidOfTheTimes)).with_physical_optimizer_rule(Arc::new(paced::PacedJoins)).build();
+            let state = state.with_physical_optimizer_rule(Arc::new(soon::KeptSoon)).with_physical_optimizer_rule(Arc::new(written::SaidShort)).with_physical_optimizer_rule(Arc::new(bound::SaidOfTheTimes)).with_physical_optimizer_rule(Arc::new(paced::PacedJoins)).build();
             SessionContext::new_with_state(state)
         };
         for function in udf::all() {
