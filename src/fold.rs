@@ -179,6 +179,8 @@ pub(crate) fn room() -> Arc<Room> {
 pub(crate) struct TooLong {
     /// What the rows of each of its files are in full, by the files' paths.
     pub in_full: Vec<(String, u64)>,
+    /// And what the files are.
+    stored: u64,
     most: u64,
     one: bool,
 }
@@ -188,7 +190,10 @@ impl std::fmt::Display for TooLong {
         let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
         let whole = gib(self.in_full.iter().map(|(_, bytes)| bytes).sum());
         match self.one {
-            false => write!(f, "its rows are {whole:.1} GiB with every value written out, and a fold writes no more than {:.1} GiB again ({PACKED} times --merge-fold-room-mib, {} GiB at the least)", gib(self.most), FULL >> 30),
+            false => {
+                let (stored, most) = (gib(self.stored), gib(self.most));
+                write!(f, "its rows are {whole:.1} GiB with every value written out, and {:.0} times what they are stored ({stored:.3} GiB): a fold writes again what comes to no more than {most:.1} GiB ({PACKED} times --merge-fold-room-mib, {} GiB at the least), or to no more than {UNPACKED} times what it is stored", whole / stored, FULL >> 30)
+            }
             true => write!(f, "one of its rows is more than the {:.1} GiB there is room for (--merge-fold-room-mib)", gib(self.most)),
         }
     }
@@ -603,8 +608,9 @@ pub(crate) async fn fold_files(store: &Store, sources: Vec<MergeSource>, shape: 
     let footers = footers_of(store, &sources).await?;
     let in_full: Vec<(String, u64)> = sources.iter().zip(&footers).map(|(source, footer)| (source.file.path.clone(), in_full(footer))).collect();
     let whole = in_full.iter().map(|(_, bytes)| bytes).sum::<u64>();
-    if whole > how.room.full.max(UNPACKED * sources.iter().map(|source| source.file.size).sum::<u64>()) {
-        return Err(TooLong { in_full, most: how.room.full, one: false }.into());
+    let stored = sources.iter().map(|source| source.file.size).sum::<u64>();
+    if whole > how.room.full.max(UNPACKED * stored) {
+        return Err(TooLong { in_full, stored, most: how.room.full, one: false }.into());
     }
     // What says where they are comes to little beside them, but of few.
     let wanted = (whole / 3).max((whole + whole / 32 + (1 << 20)).min(PART)).min(how.room.most);
@@ -617,7 +623,7 @@ pub(crate) async fn fold_files(store: &Store, sources: Vec<MergeSource>, shape: 
     }
     let read_bytes = Sizes::default().read_bytes.min(put_by as usize / 8);
     match fold_as(store, &sources, &footers, shape, column_stats, how, Sizes { put_by, read_bytes, ..Sizes::default() }).await {
-        Err(err) if err.is::<Past>() => Err(TooLong { in_full, most: put_by, one: true }.into()),
+        Err(err) if err.is::<Past>() => Err(TooLong { in_full, stored, most: put_by, one: true }.into()),
         done => done,
     }
 }
@@ -1063,7 +1069,7 @@ mod tests {
             assert!(merger.idle());
             assert_eq!([&metrics.folds, &metrics.fold_rows, &metrics.folds_left, &metrics.fold_rows_left, &metrics.merge_failures].map(|count| count.load(Relaxed)), [folds, 1_010 * folds, 1, 300, 0]);
             assert_eq!(merger.told.len(), 1);
-            assert!(merger.told[0].contains("300 late rows are not folded into their days (1 files") && merger.told[0].contains("--merge-fold-room-mib"), "{}", merger.told[0]);
+            assert!(merger.told[0].contains("300 late rows are not folded into their days (1 files") && merger.told[0].contains("--merge-fold-room-mib") && merger.told[0].contains("than 64 times what it is stored"), "{}", merger.told[0]);
             let files = late_files(&mut table).await;
             assert_eq!(files.iter().map(|(_, rows)| rows).sum::<u64>(), 2_320);
             assert_eq!(files.iter().filter(|(lane, _)| *lane == Lane::Mixed).collect::<Vec<_>>(), [&(Lane::Mixed, 300)]);

@@ -217,6 +217,9 @@ pub struct CompactArgs {
     pub upkeep_interval_secs: f64,
     /// Files no version of the table names are deleted once they are this
     /// many seconds older than the oldest version kept. Zero leaves them.
+    /// It is to be longer than any merge or fold takes, whose files are
+    /// stored before the commit that names them: one that took longer would
+    /// put files in the table that are gone.
     #[arg(long, default_value_t = 86_400.0)]
     pub upkeep_orphan_secs: f64,
     /// Seconds the table keeps a row, by the row's own time. Zero keeps
