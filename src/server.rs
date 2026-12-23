@@ -92,6 +92,12 @@ fn requests_budget_mib(threads: usize, workers: usize, segment_mb: usize, told: 
     budget.min(u32::MAX as usize >> 4)
 }
 
+/// The MiB a server keeps for merges at the most, if it merges: its own
+/// table's, or those that requests name, whose engines are not begun yet.
+fn kept_for_merges(args: &ServeArgs, own: bool) -> Option<u64> {
+    (own || (args.tables_root.is_some() && args.engine.merge)).then_some(args.engine.merge_keep_mb)
+}
+
 /// What a server says at its start of the memory it may use and of the two
 /// things it holds by a default that follows it. `merge_keep_mb` is `None`
 /// for a server that merges nothing, which keeps no file whatever the flag
@@ -3077,7 +3083,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
     // A permit a MiB of what the segments hold.
     let budget = requests_budget_mib(threads, args.engine.workers, args.segment_mb, args.max_segments, may_use);
     let permits = Arc::new(Semaphore::new(budget));
-    eprintln!("{}", memory_line(may_use, of_a_group, engine.merges().then_some(args.engine.merge_keep_mb), budget));
+    eprintln!("{}", memory_line(may_use, of_a_group, kept_for_merges(args, engine.merges()), budget));
 
     // Replay what an earlier run acknowledged but did not commit, before
     // taking new traffic.
@@ -3643,6 +3649,12 @@ mod tests {
             "memory: the process may use 8192 MiB (its control group's limit); no files are kept for merges, since this server merges none, and requests wait when 384 MiB of them are held (--max-segments)"
         );
         assert!(memory_line(8 << 30, true, Some(0), 384).contains("; no files are kept for the merges (--merge-keep-mb), and requests wait"));
+        // A server of the tables that requests name has none of its own, and
+        // merges those.
+        use clap::Parser;
+        let kept = |flags: &[&str], own| kept_for_merges(&Asked::parse_from(["serve", "--merge-keep-mb", "7"].iter().chain(flags).copied()).serve, own);
+        assert_eq!([kept(&[], true), kept(&[], false)], [Some(7), None]);
+        assert_eq!([kept(&["--tables-root", "file:///tmp/t"], false), kept(&["--tables-root", "file:///tmp/t", "--merge=false"], false)], [Some(7), None]);
     }
 
     /// A server bounds the stored bytes a merged file has sources of as
