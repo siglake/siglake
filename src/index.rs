@@ -6686,7 +6686,8 @@ mod tests {
     /// A row's value under a key is the one its first entry gives, however
     /// many entries it has: found in no time, where each was set beside every
     /// one before it. A resource's, a scope's and a record's, as text and as
-    /// numbers, with what a resource says kept once and written in each row.
+    /// numbers, with what a resource says kept once and written in each row;
+    /// and those of one row are none of the next.
     #[test]
     fn the_first_under_each_of_many_keys_is_found_in_no_time() {
         use crate::room::tests::{attribute, message, saying, text};
@@ -6696,7 +6697,7 @@ mod tests {
             let first = (0..KEYS).flat_map(|key| [entry(key, &text(b"first")), entry(key, &[3 << 3, 7])].concat());
             first.chain((0..KEYS).step_by(1_000).flat_map(|key| [entry(key, &text(b"again")), entry(key, &[3 << 3, 8])].concat())).collect()
         };
-        let body = saying(Shape::Otel, &[&[], &message(&[(1, &entries(1))]), &message(&[(1, &entries(3))]), &[]], 1, &entries(6));
+        let body = saying(Shape::Otel, &[&[], &message(&[(1, &entries(1))]), &message(&[(1, &entries(3))]), &[]], 2, &entries(6));
         let began = std::time::Instant::now();
         for once in [false, true] {
             let mut rows = crate::otlp::Rows::new(Shape::Otel);
@@ -6706,10 +6707,10 @@ mod tests {
             rows.decode(&body);
             let (batch, maps) = (rows.finish().0, Attributes::All.maps(Shape::Otel));
             let (mut keys, mut counts) = (KeysBuilder::with_capacity(0), AttributeCounts::default());
-            let mut terms = attribute_terms(&attribute_maps(&batch, maps).unwrap(), 0..1, 1, &mut keys, &mut counts).unwrap();
-            typed_attribute_terms(&typed_attribute_maps(&batch, maps).unwrap(), 0..1, 1, &mut keys, &mut counts, &mut terms).unwrap();
+            let mut terms = attribute_terms(&attribute_maps(&batch, maps).unwrap(), 0..2, 1, &mut keys, &mut counts).unwrap();
+            typed_attribute_terms(&typed_attribute_maps(&batch, maps).unwrap(), 0..2, 1, &mut keys, &mut counts, &mut terms).unwrap();
             assert_eq!((maps.len(), counts.terms, terms.len()), (3, 6 * KEYS as u64, 6 * KEYS));
-            assert!(terms.iter().all(|term| term.term.ends_with(b"first") || term.term.ends_with(b"7")));
+            assert!(terms.iter().all(|term| term.count == 2 && (term.term.ends_with(b"first") || term.term.ends_with(b"7"))));
         }
         assert!(began.elapsed().as_secs() < 20, "{:?}", began.elapsed());
     }
