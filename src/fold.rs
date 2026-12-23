@@ -95,6 +95,9 @@ pub struct Room {
     /// What a test says is free where rows are put by.
     #[cfg(test)]
     pub(crate) free: AtomicU64,
+    /// The files its folds have stored.
+    #[cfg(test)]
+    stored: AtomicU64,
 }
 
 /// The most a process's folds put by on a disk where it is not told otherwise:
@@ -125,6 +128,8 @@ impl Room {
             left: Semaphore::new(mib as usize),
             #[cfg(test)]
             free: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            stored: AtomicU64::new(0),
         }
     }
 
@@ -676,6 +681,8 @@ async fn fold_as(store: &Store, sources: &[MergeSource], footers: &[Arc<ParquetM
         drop(to);
         Ok(())
     };
+    // What of it the store may have, for where the fold fails.
+    let stored: std::sync::Mutex<Vec<String>> = Default::default();
     let storing = async {
         let mut files: Vec<Merged> = Vec::new();
         while let Some(built) = files_built.recv().await {
@@ -685,6 +692,9 @@ async fn fold_as(store: &Store, sources: &[MergeSource], footers: &[Arc<ParquetM
             let size = built.data.len() as u64;
             let stats = column_stats.then(|| ColumnStats::from_footer(&built.metadata));
             let (data_key, index_key) = (store.key(&data_path), store.key(&index_path));
+            stored.lock().expect("nothing panics that holds it").extend([data_path.clone(), index_path.clone()]);
+            #[cfg(test)]
+            how.room.stored.fetch_add(1, Relaxed);
             let (index, index_bytes) = match built.sidecar {
                 Some(sidecar) => {
                     let (index_bytes, tail) = (sidecar.len() as u64, index::index_tail(&sidecar));
@@ -715,15 +725,24 @@ async fn fold_as(store: &Store, sources: &[MergeSource], footers: &[Arc<ParquetM
         }
         anyhow::Ok(files)
     };
-    let ((), mut files) = tokio::try_join!(fetching, storing)?;
-    let (put_by, fetch_ns) = working.await.context("the fold stopped")??;
-    ensure!(put_by == rows, "the fold read {put_by} rows of its sources and the table says {rows}");
-    if let Some(first) = files.first_mut() {
-        first.fetch_ns = fetch_ns;
+    let folded = async {
+        let ((), mut files) = tokio::try_join!(fetching, storing)?;
+        let (put_by, fetch_ns) = working.await.context("the fold stopped")??;
+        ensure!(put_by == rows, "the fold read {put_by} rows of its sources and the table says {rows}");
+        if let Some(first) = files.first_mut() {
+            first.fetch_ns = fetch_ns;
+        }
+        let written: u64 = files.iter().map(|file| file.file.rows).sum();
+        ensure!(written == rows, "the fold wrote {written} rows and its sources hold {rows}");
+        Ok(files)
     }
-    let written: u64 = files.iter().map(|file| file.file.rows).sum();
-    ensure!(written == rows, "the fold wrote {written} rows and its sources hold {rows}");
-    Ok(files)
+    .await;
+    if folded.is_err() {
+        // It is tried again, and may fail again as late: what no table names
+        // of each try would wait a day for upkeep's look.
+        crate::upkeep::delete(store, stored.into_inner().expect("nothing panics that holds it")).await;
+    }
+    folded
 }
 
 #[cfg(test)]
@@ -972,6 +991,10 @@ mod tests {
                 assert_eq!(files.iter().filter(|(lane, _)| *lane == Lane::Day(day)).map(|(_, rows)| rows).sum::<u64>(), 100);
             }
         }
+        // What is free of the disk is as little room, and it is no refusal.
+        let little = Room::of(64 << 20);
+        little.free.store(100 << 20, Relaxed);
+        assert_eq!(fold(little).await.unwrap().iter().map(|(_, rows)| rows).sum::<u64>(), 200);
         for (full, one, room) in [(in_full, false, 64), (in_full - 1, true, 64)] {
             let folded = fold(Room { full, ..Room::of(room << 20) }).await;
             let long = folded.as_ref().err().map(|err| err.downcast_ref::<TooLong>().unwrap());
@@ -1045,6 +1068,45 @@ mod tests {
             assert_eq!(files.iter().map(|(_, rows)| rows).sum::<u64>(), 2_320);
             assert_eq!(files.iter().filter(|(lane, _)| *lane == Lane::Mixed).collect::<Vec<_>>(), [&(Lane::Mixed, 300)]);
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A fold that fails after it has stored files of some days has changed
+    /// nothing of the table: it names its sources, each row once, and none
+    /// of what was stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fold_that_fails_after_it_stored_files_leaves_the_table_as_it_was() {
+        let (dir, store) = a_store();
+        let how = Fold { room: Arc::new(Room::of(2 << 20)), ..how() };
+        let mut table = Table::open_or_create(store.clone(), TableOptions { index: Some(how.index), ..TableOptions::default() }).await.unwrap();
+        // Folded together, in the order of their days: of the second's rows
+        // each is more than all the room.
+        for (n, days, rows, long) in [(0, [DAY0, DAY0 + 1], 60, 100_000), (1, [DAY0 + 1, DAY0 + 2], 50, 3_000_000)] {
+            table.append(&[long_late(&store, &how, n, &days, rows, long).await], None).await.unwrap();
+        }
+        let before = late_files(&mut table).await;
+        assert_eq!(before, [(Lane::Mixed, 100), (Lane::Mixed, 120)]);
+        // And it has taken from the store what it had put there.
+        let left = || ["data", "index"].map(|under| std::fs::read_dir(dir.join(under)).unwrap().filter(|entry| entry.as_ref().unwrap().file_name().to_str().unwrap().starts_with("late-f-")).count());
+        let policy = Policy { target_rows: 200, old_after_ns: 3_600_000_000_000, old_target_rows: 1_000_000, fold_late: true, ..Policy::default() };
+        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: Some(how.clone()) };
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+        merger.plan(&mut table).await;
+        merger.drain_all(&mut table).await;
+        let stored = how.room.stored.load(Relaxed);
+        assert!(stored > 2, "{stored}");
+        assert_eq!(left(), [0, 0]);
+        let mut again = Table::open(store.clone(), TableOptions { index: Some(how.index), ..TableOptions::default() }).await.unwrap().unwrap();
+        assert_eq!((late_files(&mut again).await, metrics.folds.load(Relaxed)), (before, 0));
+        // Each by itself then: the rows there is room for are folded.
+        for _ in 0..4 {
+            merger.plan(&mut table).await;
+            merger.drain_all(&mut table).await;
+        }
+        let files = late_files(&mut table).await;
+        assert_eq!([Lane::Day(DAY0), Lane::Day(DAY0 + 1), Lane::Mixed].map(|of| files.iter().filter(|(lane, _)| *lane == of).map(|(_, rows)| rows).sum::<u64>()), [60, 60, 100]);
+        assert_eq!([&metrics.folds, &metrics.folds_left, &metrics.fold_rows_left, &metrics.merge_failures].map(|count| count.load(Relaxed)), [1, 1, 100, 0]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
