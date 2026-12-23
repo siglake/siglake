@@ -2178,7 +2178,8 @@ struct Under {
 /// within the question has another scan beside it, that one's steps go by
 /// their own rows ([`BatchesOf`]), and the steps over both by the rows of
 /// both. Three hundred values of 3 MB had ten million rows of another table
-/// numbered eleven at a time.
+/// numbered eleven at a time. What such a scan hands on has no room left
+/// over for texts it does not hold ([`Fitted`]).
 ///
 /// And where a grouping is to keep only its best groups, as in `select
 /// distinct v ... order by v limit k` and `select v, max(t) ... group by v
@@ -2233,6 +2234,10 @@ fn each_by_its_own(step: Arc<dyn ExecutionPlan>, how: &How) -> Result<(Arc<dyn E
         };
         let batches = long.as_ref().map_or(Batches::default(), |long| long.batches);
         let texts = vec![reads_of(&step).map(|reads| reads.texts.clone())];
+        let step = match &long {
+            Some(long) => Arc::new(Fitted { input: step, most: usize::try_from(long.batch_text).unwrap_or(usize::MAX) }) as Arc<dyn ExecutionPlan>,
+            None => step,
+        };
         return Ok((step, Under { rows, long: long.into_iter().collect(), texts, batches }));
     }
     let under = match below.as_slice() {
@@ -2426,6 +2431,39 @@ impl BatchesOf {
 }
 
 as_its_input!(BatchesOf, input, |this, input| BatchesOf { input, rows: this.rows });
+
+/// A scan with long rows, whose batches of more than `most` bytes give back
+/// the room they have no text in before a step over it counts them.
+///
+/// Parquet's reader makes room for the texts of a batch before it reads
+/// them, for as many bytes as are left of the page on the average. Four
+/// hundred and eighty rows of 8 MB in the pages of 355,000 short ones had
+/// batches without a long one take up to 700 MB each, all of it empty, and a
+/// step that counts what it is given (`RepartitionExec`) was refused memory
+/// that nobody held.
+#[derive(Debug)]
+struct Fitted {
+    input: Arc<dyn ExecutionPlan>,
+    most: usize,
+}
+
+impl Fitted {
+    fn run(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        let (read, most) = (self.input.execute(partition, context)?, self.most);
+        Ok(Box::pin(RecordBatchStreamAdapter::new(read.schema(), read.map(move |batch| {
+            let batch = batch?;
+            if batch.get_array_memory_size() <= most {
+                return Ok(batch);
+            }
+            let rows = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+            let (schema, mut columns, _) = batch.into_parts();
+            columns.iter_mut().for_each(arrow::array::Array::shrink_to_fit);
+            Ok(RecordBatch::try_new_with_options(schema, columns, &rows)?)
+        }))))
+    }
+}
+
+as_its_input!(Fitted, input, |this, input| Fitted { input, most: this.most });
 
 /// A grouping that keeps its best groups alone, with what they may take
 /// counted until the plan is let go of: see [`few_at_once`].
@@ -5461,6 +5499,38 @@ mod tests {
         let all = (300 * 40_006 + 2_700 * 6) as u64;
         assert!(of(None).0 == all && of(None).1 == of(Some(vec![RowSelector::select(ROWS)])).1);
         assert_eq!(of(Some(vec![RowSelector::skip(ROWS)])), (0, vec![]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A batch of a scan with long rows is counted as what it holds, also
+    /// one of the short rows before them in their page.
+    #[tokio::test]
+    async fn a_batch_has_no_room_for_long_texts_that_are_not_in_it() {
+        use crate::short::tests::{made, put_as, records};
+        const ROWS: usize = 3_000;
+        let dir = std::env::temp_dir().join(format!("siglake-fitted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (location, store, mut table) = made(&dir, "t").await;
+        // In the midst of a page, and each written in full.
+        let rows = with_bodies(&records(0, ROWS, "prompt"), |i| if (1_400..1_700).contains(&i) { format!("{i:06}{}", "x".repeat(40_000)) } else { format!("{i:06}") });
+        let how = siglake::parquet_out::ParquetOptions { page_rows: ROWS, map_page_rows: ROWS, dictionary_page_bytes: 1, ..Default::default() };
+        put_as(&store, &mut table, "f0", &rows, Shape::Otel, true, &how).await;
+        let engine = crate::Engine::with_catalog(&[("t".to_string(), location)], &crate::Options { target_partitions: 4, batch_text_bytes: 1 << 20, ..crate::Options::default() }, None).unwrap();
+        let mine = engine.mine();
+        let (state, question) = crate::Engine::of_question(engine.asked("select * from t", None).await.unwrap(), &mine).into_parts();
+        let (plan, task) = few_at_once(state.create_physical_plan(&question).await.unwrap(), crate::held::task_of(&state), 10_000).unwrap();
+        let (mut all, mut text) = (0, 0);
+        for partition in 0..plan.output_partitioning().partition_count() {
+            let mut read = plan.execute(partition, task.clone()).unwrap();
+            while let Some(batch) = read.next().await {
+                let batch = batch.unwrap();
+                let its = batch.column_by_name(col::BODY).unwrap().as_string::<i32>().value_data().len();
+                let counted = batch.get_array_memory_size();
+                assert!(counted <= (1 << 20) || counted < its + (1 << 20), "{} rows: {counted} counted, {its} of text", batch.num_rows());
+                (all, text) = (all + batch.num_rows(), text + its);
+            }
+        }
+        assert_eq!((all, text), (ROWS, 300 * 40_006 + 2_700 * 6));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
