@@ -37,6 +37,7 @@
 //! a server asks the same of every connection and answers what is under
 //! way on them before it writes out what it holds.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -443,7 +444,7 @@ fn table_named(value: &[u8]) -> Result<TableName, Refusal> {
         Some((namespace, table)) => Some(TableName { namespace: name_part(namespace)?, table: name_part(table)? }),
         None => Some(TableName { namespace: DEFAULT_WORKSPACE.to_string(), table: name_part(value)? }),
     });
-    named.ok_or(Refusal(StatusCode::BAD_REQUEST, "siglake-table is [namespace.]name, of lower-case letters, digits and _"))
+    named.ok_or(Refusal(StatusCode::BAD_REQUEST, "siglake-table is [namespace.]name, of lower-case letters, digits and _".into()))
 }
 
 /// One part of a table's name, if it is one.
@@ -464,7 +465,7 @@ pub const DEFAULT_WORKSPACE: &str = "default";
 
 fn workspace_named(value: &[u8]) -> Result<String, Refusal> {
     let named = std::str::from_utf8(value).ok().and_then(name_part);
-    named.ok_or(Refusal(StatusCode::BAD_REQUEST, "siglake-workspace is a name of lower-case letters, digits and _"))
+    named.ok_or(Refusal(StatusCode::BAD_REQUEST, "siglake-workspace is a name of lower-case letters, digits and _".into()))
 }
 
 /// What a request says of where its rows go: the kind of telemetry its
@@ -624,8 +625,8 @@ impl Named {
 fn allowed(shard: &Shard, authorization: Option<&HeaderValue>, named: &Named, signal: Signal) -> Result<(), Refusal> {
     let Some(tokens) = &shard.tokens else { return Ok(()) };
     tokens.check(authorization.map(HeaderValue::as_bytes), Right::Send, named.workspace(shard.home(signal))).map_err(|denied| match denied {
-        Denied::NoToken => Refusal(StatusCode::UNAUTHORIZED, "a token is needed: Authorization: Bearer <token>"),
-        Denied::NotFor => Refusal(StatusCode::FORBIDDEN, "the token is not for sending to this workspace"),
+        Denied::NoToken => Refusal(StatusCode::UNAUTHORIZED, "a token is needed: Authorization: Bearer <token>".into()),
+        Denied::NotFor => Refusal(StatusCode::FORBIDDEN, "the token is not for sending to this workspace".into()),
     })
 }
 
@@ -1550,7 +1551,7 @@ impl Tables {
     /// The lane of the ingest thread `shard` for the table `name`, which a
     /// request of the kind `signal` asks for.
     async fn lane(self: &Arc<Self>, name: &TableName, signal: Signal, shard: usize) -> Result<Arc<Lane>, Refusal> {
-        const UNOPENED: Refusal = Refusal(StatusCode::SERVICE_UNAVAILABLE, "the table could not be opened");
+        const UNOPENED: Refusal = Refusal(StatusCode::SERVICE_UNAVAILABLE, Cow::Borrowed("the table could not be opened"));
         let key = name.to_string();
         loop {
             let found = {
@@ -1581,14 +1582,14 @@ impl Tables {
                     // Not opened again, nor its log read again, for each
                     // request that names it.
                     if self.damaged.lock().expect("the logs found damaged").contains_key(&key) {
-                        return Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, "this table's log is damaged, and the server, told to stop at damage (--wal-stop-at-damage), has not opened the table: the server's log says where"));
+                        return Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, "this table's log is damaged, and the server, told to stop at damage (--wal-stop-at-damage), has not opened the table: the server's log says where".into()));
                     }
                     // Before any table gives way to it: a name that is
                     // no table's takes no table's place.
                     if !self.make {
                         match self.known(name, &key).await {
                             Ok(true) => {}
-                            Ok(false) => return Err(Refusal(StatusCode::NOT_FOUND, "no table of that name: create it with siglake create-table, or start the server with --new-tables")),
+                            Ok(false) => return Err(Refusal(StatusCode::NOT_FOUND, "no table of that name: create it with siglake create-table, or start the server with --new-tables".into())),
                             Err(err) => {
                                 eprintln!("whether there is a table {key} could not be asked: {err:#}");
                                 return Err(UNOPENED);
@@ -1605,7 +1606,7 @@ impl Tables {
                         // if it has been without one for long enough:
                         // the sender is told to send again.
                         self.tell(|told| told.room_wanted = true);
-                        return Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, "this server has as many tables open as it may: send again"));
+                        return Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, "this server has as many tables open as it may: send again".into()));
                     }
                     let (done, opening) = watch::channel(false);
                     open.insert(key.clone(), Slot::Opening(opening));
@@ -2227,7 +2228,7 @@ impl Shard {
             (None, None) if !self.own_nowhere && self.own.shape.signal() == to.signal => return Ok(self.own.clone()),
             (None, None) => (b'w', DEFAULT_WORKSPACE.as_bytes()),
         };
-        let Some(tables) = &self.tables else { return Err(Refusal(StatusCode::NOT_FOUND, "this server writes one table, and takes no request that names one")) };
+        let Some(tables) = &self.tables else { return Err(Refusal(StatusCode::NOT_FOUND, "this server writes one table, and takes no request that names one".into())) };
         // By the kind as well: a workspace is three tables.
         let key = [&[to.signal as u8, which][..], value].concat();
         let known = self.named.lock().expect("a thread's lanes").get(&key).and_then(Weak::upgrade);
@@ -2241,7 +2242,7 @@ impl Shard {
         };
         let lane = tables.lane(&name, to.signal, self.id).await?;
         if lane.shape.signal() != to.signal {
-            return Err(Refusal(StatusCode::BAD_REQUEST, "the table named holds another kind of telemetry than this endpoint takes"));
+            return Err(Refusal(StatusCode::BAD_REQUEST, "the table named holds another kind of telemetry than this endpoint takes".into()));
         }
         self.named.lock().expect("a thread's lanes").insert(key, Arc::downgrade(&lane));
         Ok(lane)
@@ -2461,7 +2462,7 @@ fn respond(status: StatusCode, content_type: &'static str, body: impl Into<Bytes
     resp
 }
 
-fn text(status: StatusCode, msg: &'static str) -> Response<RespBody> {
+fn text(status: StatusCode, msg: impl Into<Bytes>) -> Response<RespBody> {
     let mut resp = respond(status, "text/plain", msg);
     if status == StatusCode::UNAUTHORIZED {
         resp.headers_mut().insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
@@ -2470,7 +2471,7 @@ fn text(status: StatusCode, msg: &'static str) -> Response<RespBody> {
 }
 
 /// A refused request: the status to send and why.
-struct Refusal(StatusCode, &'static str);
+struct Refusal(StatusCode, Cow<'static, str>);
 
 /// Whether a refusal is only for now, so that its sender is told when to
 /// send again. There are two: 503 from a server that cannot take the
@@ -2483,7 +2484,7 @@ fn for_now(status: StatusCode) -> bool {
 }
 
 /// What a request that is not taken is answered over HTTP.
-pub(crate) fn refused(status: StatusCode, why: &'static str) -> Response<RespBody> {
+pub(crate) fn refused(status: StatusCode, why: impl Into<Bytes>) -> Response<RespBody> {
     let mut resp = text(status, why);
     if for_now(status) {
         resp.headers_mut().insert("retry-after", HeaderValue::from_static("1"));
@@ -2552,7 +2553,7 @@ async fn read_body(req: Request<Incoming>, limit: usize) -> Result<Bytes, Refusa
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
     if hint > limit {
-        return Err(Refusal(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"));
+        return Err(Refusal(StatusCode::PAYLOAD_TOO_LARGE, "request body too large".into()));
     }
     let mut body = req.into_body();
     // A body that arrives in one piece is used as it is; only a body split
@@ -2561,11 +2562,11 @@ async fn read_body(req: Request<Incoming>, limit: usize) -> Result<Bytes, Refusa
     let mut buf: Vec<u8> = Vec::new();
     let mut total = 0usize;
     while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|_| Refusal(StatusCode::BAD_REQUEST, "error reading request body"))?;
+        let frame = frame.map_err(|_| Refusal(StatusCode::BAD_REQUEST, "error reading request body".into()))?;
         let Ok(data) = frame.into_data() else { continue };
         total += data.len();
         if total > limit {
-            return Err(Refusal(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"));
+            return Err(Refusal(StatusCode::PAYLOAD_TOO_LARGE, "request body too large".into()));
         }
         if buf.is_empty() {
             match first.take() {
@@ -2591,14 +2592,14 @@ async fn read_body(req: Request<Incoming>, limit: usize) -> Result<Bytes, Refusa
 fn decompress(encoding: Encoding, body: Bytes, limit: usize) -> Result<(Bytes, Encoding), Refusal> {
     let mut several = false;
     let payload = inflate_asking(encoding, body, limit, &mut several).map_err(|err| match err {
-        InflateError::Corrupt => Refusal(StatusCode::BAD_REQUEST, "request body does not decompress"),
-        InflateError::TooLarge => Refusal(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
+        InflateError::Corrupt => Refusal(StatusCode::BAD_REQUEST, "request body does not decompress".into()),
+        InflateError::TooLarge => Refusal(StatusCode::PAYLOAD_TOO_LARGE, "request body too large".into()),
     })?;
     Ok((payload, if several { Encoding::Identity } else { encoding }))
 }
 
 fn encoding_of(name: Option<&str>) -> Result<Encoding, Refusal> {
-    encoding_named(name).ok_or(Refusal(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported content-encoding"))
+    encoding_named(name).ok_or(Refusal(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported content-encoding".into()))
 }
 
 /// Take one export request for the table its header names, or for the
@@ -2621,7 +2622,7 @@ async fn take_arrived(shard: &Shard, to: Addressed<'_>, wire: Bytes, encoding: E
             return Ok(took);
         }
     }
-    Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, "the table could not be opened"))
+    Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, "the table could not be opened".into()))
 }
 
 thread_local! {
@@ -2688,13 +2689,15 @@ async fn take_sent(shard: &Shard, to: Addressed<'_>, wire: Bytes, encoding: Enco
 /// like any other.
 #[allow(clippy::too_many_arguments)]
 async fn accept(shard: &Shard, lane: &Lane, wire: Bytes, encoding: Encoding, payload: Bytes, arrived: u64, untold: Option<&Arc<crate::repairs::Untold>>, said: Option<&[u8]>) -> Result<Option<Took>, Refusal> {
-    let sent = lane.shape.count(&payload).map_err(|_| Refusal(StatusCode::BAD_REQUEST, "malformed export request"))?;
+    let sent = lane.shape.count(&payload).map_err(|_| Refusal(StatusCode::BAD_REQUEST, "malformed export request".into()))?;
     let records = sent.rows;
     if records > shard.limits.rows {
-        return Err(Refusal(StatusCode::PAYLOAD_TOO_LARGE, "more rows than a request may hold"));
+        return Err(Refusal(StatusCode::PAYLOAD_TOO_LARGE, "more rows than a request may hold".into()));
     }
-    if !crate::room::plain(lane.shape, &sent, shard.limits.row) && looked_at(shard, lane.shape, payload.clone()).await? {
-        return Err(Refusal(StatusCode::PAYLOAD_TOO_LARGE, TOO_LARGE_STORED));
+    if !crate::room::plain(lane.shape, &sent, shard.limits.row) {
+        if let Some(large) = looked_at(shard, lane.shape, payload.clone()).await? {
+            return Err(Refusal(StatusCode::PAYLOAD_TOO_LARGE, large.to_string().into()));
+        }
     }
     let m = &shard.metrics;
     let len = payload.len() as u64;
@@ -2703,7 +2706,7 @@ async fn accept(shard: &Shard, lane: &Lane, wire: Bytes, encoding: Encoding, pay
         let key = shard.seen.as_ref().map(|_| crate::seen::key(lane.seed, &payload, said));
         let appended = shard.append(lane, payload, records, wire, encoding, arrived, untold.cloned(), key).await.map_err(|err| match err.is::<NoRoom>() {
             true => no_room(m),
-            false => Refusal(StatusCode::SERVICE_UNAVAILABLE, "ingest is unavailable"),
+            false => Refusal(StatusCode::SERVICE_UNAVAILABLE, "ingest is unavailable".into()),
         })?;
         match appended {
             Appended::Taken => {}
@@ -2715,8 +2718,8 @@ async fn accept(shard: &Shard, lane: &Lane, wire: Bytes, encoding: Encoding, pay
                     Ok(Ok(())) => {}
                     // The first is not yet where an answer could be given
                     // for it: the sender sends again, and is answered then.
-                    Ok(Err(crate::seen::NotYet::BeingTaken)) | Err(NoRoom) => return Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, "the same request is being taken: send again")),
-                    Ok(Err(crate::seen::NotYet::Stopped)) => return Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, "ingest is unavailable")),
+                    Ok(Err(crate::seen::NotYet::BeingTaken)) | Err(NoRoom) => return Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, "the same request is being taken: send again".into())),
+                    Ok(Err(crate::seen::NotYet::Stopped)) => return Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, "ingest is unavailable".into())),
                 }
                 m.sent_twice.fetch_add(1, Relaxed);
                 m.sent_twice_rows.fetch_add(records, Relaxed);
@@ -2739,7 +2742,7 @@ async fn accept(shard: &Shard, lane: &Lane, wire: Bytes, encoding: Encoding, pay
 /// that cannot take a request answers 503.
 fn no_room(m: &Metrics) -> Refusal {
     m.refused_full.fetch_add(1, Relaxed);
-    Refusal(StatusCode::TOO_MANY_REQUESTS, "this server has no room for the request: send again")
+    Refusal(StatusCode::TOO_MANY_REQUESTS, "this server has no room for the request: send again".into())
 }
 
 /// The requests looked at at once, whoever sends them: a look may hold a row
@@ -2752,7 +2755,7 @@ const LARGE_LOOK: usize = 16 << 20;
 /// thread of its own, since this one takes other senders' requests and the
 /// look may be as long as decoding the request. One that has to wait for
 /// those before it waits as long as it may wait for room.
-async fn looked_at(shard: &Shard, shape: crate::batch::Shape, payload: Bytes) -> Result<bool, Refusal> {
+async fn looked_at(shard: &Shard, shape: crate::batch::Shape, payload: Bytes) -> Result<Option<crate::room::TooLarge>, Refusal> {
     let (until, most_of_one) = (shard.max_wait.map(|most| tokio::time::Instant::now() + most), shard.limits.row);
     let look = within(until, LOOKS.acquire_many(if payload.len() > LARGE_LOOK { 2 } else { 1 })).await.map_err(|NoRoom| no_room(&shard.metrics))?.expect("never closed");
     tokio::task::spawn_blocking(move || {
@@ -2761,12 +2764,8 @@ async fn looked_at(shard: &Shard, shape: crate::batch::Shape, payload: Bytes) ->
         crate::room::too_large(shape, &payload, most_of_one)
     })
     .await
-    .map_err(|_| Refusal(StatusCode::SERVICE_UNAVAILABLE, "ingest is unavailable"))
+    .map_err(|_| Refusal(StatusCode::SERVICE_UNAVAILABLE, "ingest is unavailable".into()))
 }
-
-/// What a sender is told of a request that is short and whose rows are not
-/// ([`crate::room::too_large`]).
-const TOO_LARGE_STORED: &str = "the request's rows are larger than a table takes of one request: what a resource, a scope or a metric says is written in every row under it, and comes to more than 128 GiB, or one row comes to more than a row may here (--max-row-mb), all its columns together";
 
 /// What became of a request given to [`Shard::append`].
 enum Appended {
@@ -2798,7 +2797,7 @@ async fn ingest_http(req: Request<Incoming>, shard: &Shard, sender: &Sender, sig
     // whichever it was sent as.
     let json = is_json(content_type);
     if !json && !content_type.starts_with("application/x-protobuf") {
-        return Err(Refusal(StatusCode::UNSUPPORTED_MEDIA_TYPE, "send application/x-protobuf or application/json"));
+        return Err(Refusal(StatusCode::UNSUPPORTED_MEDIA_TYPE, "send application/x-protobuf or application/json".into()));
     }
     let encoding = encoding_of(req.headers().get(CONTENT_ENCODING).and_then(|v| v.to_str().ok()))?;
     let named = Named::of(req.headers());
@@ -2866,11 +2865,11 @@ fn says_grpc(headers: &HeaderMap) -> bool {
 
 /// A unary call's answer: the response message `said`, which for an export
 /// response with nothing to say is no bytes, and the status in trailers.
-fn grpc_answer(status: u32, message: &'static str, said: &[u8]) -> Response<RespBody> {
+fn grpc_answer(status: u32, message: &str, said: &[u8]) -> Response<RespBody> {
     let mut trailers = HeaderMap::new();
     trailers.insert("grpc-status", HeaderValue::from(status));
-    if !message.is_empty() {
-        trailers.insert("grpc-message", HeaderValue::from_static(message));
+    if let (false, Ok(message)) = (message.is_empty(), HeaderValue::from_str(message)) {
+        trailers.insert("grpc-message", message);
     }
     // One length-prefixed response message, then the status trailers.
     let mut framed = Vec::with_capacity(5 + said.len());
@@ -2898,14 +2897,14 @@ async fn ingest_grpc(req: Request<Incoming>, shard: &Shard, sender: &Sender, sig
         may?;
         // The message plus its five-byte prefix.
         let body = read_body(req, shard.limits.grpc_message + 5).await?;
-        may_send(shard, &named, signal).map_err(|_| Refusal(StatusCode::TOO_MANY_REQUESTS, SENT_WHAT_IT_MAY))?;
+        may_send(shard, &named, signal).map_err(|_| Refusal(StatusCode::TOO_MANY_REQUESTS, SENT_WHAT_IT_MAY.into()))?;
         if body.len() < 5 {
-            return Err(Refusal(StatusCode::BAD_REQUEST, "missing gRPC message"));
+            return Err(Refusal(StatusCode::BAD_REQUEST, "missing gRPC message".into()));
         }
         let compressed = body[0] == 1;
         let len = u32::from_be_bytes(body[1..5].try_into().unwrap()) as usize;
         if body.len() != 5 + len {
-            return Err(Refusal(StatusCode::BAD_REQUEST, "gRPC message length mismatch"));
+            return Err(Refusal(StatusCode::BAD_REQUEST, "gRPC message length mismatch".into()));
         }
         let message = body.slice(5..);
         // A set flag with no usable grpc-encoding cannot be decoded.
@@ -2923,7 +2922,7 @@ async fn ingest_grpc(req: Request<Incoming>, shard: &Shard, sender: &Sender, sig
         },
         Err(Refusal(status, why)) => {
             shard.metrics.rejected.fetch_add(1, Relaxed);
-            grpc_response(grpc_status(status), why)
+            grpc_answer(grpc_status(status), &why, &[])
         }
     }
 }
@@ -2942,8 +2941,8 @@ async fn handle(req: Request<Incoming>, shard: Arc<Shard>, sender: Arc<Sender>) 
                 Err(Refusal(status, why)) => {
                     shard.metrics.rejected.fetch_add(1, Relaxed);
                     match json {
-                        true => refused_json(status, why),
-                        false => refused(status, why),
+                        true => refused_json(status, &why),
+                        false => refused(status, why.into_owned()),
                     }
                 }
             }
@@ -6365,22 +6364,31 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let send = |shard: &Arc<Shard>, body: Vec<u8>| {
             let body = Bytes::from(body);
-            rt.block_on(take(shard, Addressed::logs(None), body.clone(), Encoding::Identity, body)).map(|_| ()).map_err(|Refusal(status, said)| (status, said))
+            rt.block_on(take(shard, Addressed::logs(None), body.clone(), Encoding::Identity, body)).map(|_| ()).map_err(|Refusal(status, said)| (status, said.into_owned()))
         };
         const MIB: usize = 1 << 20;
         let resource = |bytes: usize| message(&[(1, &message(&[(1, &attribute(b"k", &text(&b"v".repeat(bytes))))]))]);
         let with = |bytes: usize, around: usize| saying(crate::batch::Shape::Otel, &[&[], &resource(around), &[], &[]], 1, &message(&[(5, &text(&b"t".repeat(bytes)))]));
         let among = |large: Vec<u8>| [logs(3).to_vec(), large, logs(4).to_vec()].concat();
-        let refused = Err((StatusCode::PAYLOAD_TOO_LARGE, TOO_LARGE_STORED));
+        // Its sender is told which it is, however many stand before it.
+        let refused = |resource: usize, sent: usize, most: usize| {
+            Err((StatusCode::PAYLOAD_TOO_LARGE, format!("log record 1 of resource {resource}, scope 1, each counted from 1 in the request, is larger than a row may be here: it was sent as {sent} bytes, and its columns with what stands around it come to more than {most} MiB (--max-row-mb). Nothing of the request was taken")))
+        };
+        // Its time, and around its text the tags and lengths of two messages.
+        let varint = |n: usize| (n.max(1).ilog2() / 7 + 1) as usize;
+        let sent = |bytes: usize| {
+            let text = 1 + varint(bytes) + bytes;
+            9 + 1 + varint(text) + text
+        };
 
         let (metrics, engine, _, shard) = begun(&["--sink", "null", "--wal-dir", wal.to_str().unwrap(), "--max-row-mb", "2"]);
         assert_eq!(send(&shard, among(with(2 * MIB - 4_096, 0))), Ok(()));
         assert_eq!(metrics.records_in.load(Relaxed), 8);
-        assert_eq!(send(&shard, among(with(2 * MIB, 0))), refused);
+        assert_eq!(send(&shard, among(with(2 * MIB, 0))), refused(2, sent(2 * MIB), 2));
         // By what stands around it alone, and with that, where neither is too
         // much by itself.
-        assert_eq!(send(&shard, among(with(0, 2 * MIB))), refused);
-        assert_eq!((send(&shard, among(with(MIB, MIB))), metrics.records_in.load(Relaxed)), (refused, 8));
+        assert_eq!(send(&shard, among(with(0, 2 * MIB))), refused(2, sent(0), 2));
+        assert_eq!((send(&shard, among(with(MIB, MIB))), metrics.records_in.load(Relaxed)), (refused(2, sent(MIB), 2), 8));
         assert_eq!((send(&shard, with(MIB, 0)), send(&shard, with(0, MIB))), (Ok(()), Ok(())));
         // What a kill would leave now.
         for file in walkdir(&wal) {
@@ -6392,7 +6400,7 @@ mod tests {
         drop(shard);
         engine.shutdown().unwrap();
         let (metrics, engine, _, shard) = begun(&["--sink", "null", "--wal-dir", left.to_str().unwrap(), "--max-row-mb", "1"]);
-        assert_eq!((metrics.records_in.load(Relaxed), send(&shard, with(MIB, 0))), (10, refused));
+        assert_eq!((metrics.records_in.load(Relaxed), send(&shard, with(MIB, 0))), (10, refused(1, sent(MIB), 1)));
         rt.block_on(shard.seal_now());
         drop(shard);
         engine.shutdown().unwrap();
@@ -6479,7 +6487,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let send = |body: Vec<u8>| {
             let body = Bytes::from(body);
-            rt.block_on(take(&shard, Addressed::logs(None), body.clone(), Encoding::Identity, body)).map(|_| ()).map_err(|Refusal(status, said)| (status, said))
+            rt.block_on(take(&shard, Addressed::logs(None), body.clone(), Encoding::Identity, body)).map(|_| ()).map_err(|Refusal(status, said)| (status, said.into_owned()))
         };
         let request = |name, rows| crate::room::tests::request(crate::batch::Shape::Otel, name, rows, &[]);
         let logged = || -> u64 {
@@ -6489,9 +6497,10 @@ mod tests {
             under(&dir)
         };
         let before = logged();
-        assert_eq!(send(request(140 << 10, 1 << 20)), Err((StatusCode::PAYLOAD_TOO_LARGE, TOO_LARGE_STORED)));
+        let (status, said) = send(request(140 << 10, 1 << 20)).unwrap_err();
+        assert!(status == StatusCode::PAYLOAD_TOO_LARGE && said.starts_with("the request's rows come to more than 128 GiB together"), "{status}: {said}");
         // One that has more rows than it may is told that, and not looked at.
-        assert_eq!(send(request(140 << 10, (1 << 20) + 1)), Err((StatusCode::PAYLOAD_TOO_LARGE, "more rows than a request may hold")));
+        assert_eq!(send(request(140 << 10, (1 << 20) + 1)), Err((StatusCode::PAYLOAD_TOO_LARGE, "more rows than a request may hold".to_string())));
         assert_eq!((metrics.requests.load(Relaxed), metrics.records_in.load(Relaxed), logged()), (0, 0, before));
         // As much said once and fewer rows, and as many rows under less.
         assert_eq!((send(request(17 << 10, 100)), send(request(17, 200_000))), (Ok(()), Ok(())));
@@ -6521,8 +6530,8 @@ mod tests {
             Bytes::from(request)
         };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let send = |body: Bytes| rt.block_on(take(&shard, Addressed::logs(None), body.clone(), Encoding::Identity, body)).map(|_| ()).map_err(|Refusal(status, said)| (status, said));
-        assert_eq!(send(nothing(1001)), Err((StatusCode::PAYLOAD_TOO_LARGE, "more rows than a request may hold")));
+        let send = |body: Bytes| rt.block_on(take(&shard, Addressed::logs(None), body.clone(), Encoding::Identity, body)).map(|_| ()).map_err(|Refusal(status, said)| (status, said.into_owned()));
+        assert_eq!(send(nothing(1001)), Err((StatusCode::PAYLOAD_TOO_LARGE, "more rows than a request may hold".to_string())));
         assert_eq!((metrics.requests.load(Relaxed), metrics.records_in.load(Relaxed)), (0, 0));
         // As many as one may hold are taken, though they say nothing.
         assert_eq!(send(nothing(1000)), Ok(()));

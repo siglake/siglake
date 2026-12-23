@@ -1306,7 +1306,7 @@ struct After {
 /// keeps the file, and every other request is replayed.
 fn rows_of(payload: &[u8], shape: crate::batch::Shape) -> Result<u64, Unread> {
     let counted = shape.count(payload).map_err(|_| "its rows cannot be counted")?;
-    match !crate::room::plain(shape, &counted, crate::room::ROW_BYTES) && crate::room::too_large(shape, payload, crate::room::ROW_BYTES) {
+    match !crate::room::plain(shape, &counted, crate::room::ROW_BYTES) && crate::room::too_large(shape, payload, crate::room::ROW_BYTES).is_some() {
         true => Err(Unread { why: "its rows are larger than a table takes of one request", rows: counted.rows }),
         false => Ok(counted.rows),
     }

@@ -243,15 +243,50 @@ pub fn plain(shape: Shape, counted: &Counted, most_of_one: usize) -> bool {
 /// A sender's row may be as much as the server is told (`--max-row-mb`), and
 /// one that is in the log, which was taken, as much as a table takes
 /// ([`ROW_BYTES`]).
-pub fn too_large(shape: Shape, payload: &[u8], most_of_one: usize) -> bool {
+///
+/// Says what is too large and where it stands, for its sender to find it.
+pub fn too_large(shape: Shape, payload: &[u8], most_of_one: usize) -> Option<TooLarge> {
     past(shape, payload, MOST_REPEATED, most_of_one)
 }
 
+/// What of a request is more than a table takes of one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TooLarge {
+    /// All that its rows repeat.
+    Repeated,
+    /// One row: which of each message around it that has rows, from 1, down
+    /// to its own place, and the bytes it was sent as, what stands around it
+    /// not counted.
+    Row { shape: Shape, at: [usize; 5], sent: usize, most: usize },
+}
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let TooLarge::Row { shape, at, sent, most } = *self else {
+            return write!(f, "the request's rows come to more than {} GiB together, which is more than a table takes of one: what a resource, a scope or a metric says is written in every row under it", MOST_REPEATED >> 30);
+        };
+        let row = match shape {
+            Shape::Traces => "span",
+            Shape::Metrics => "data point",
+            Shape::Otel | Shape::Events => "log record",
+        };
+        let (metric, row_at) = if shape == Shape::Metrics { (format!(", metric {}", at[2]), at[4]) } else { (String::new(), at[2]) };
+        write!(f, "{row} {row_at} of resource {}, scope {}{metric}, each counted from 1 in the request, is larger than a row may be here: it was sent as {sent} bytes, and its columns with what stands around it come to more than {} MiB (--max-row-mb). Nothing of the request was taken", at[0], at[1], most >> 20)
+    }
+}
+
 /// [`too_large`], with what the rows may repeat and what one may be.
-fn past(shape: Shape, payload: &[u8], most_repeated: u64, most_of_one: usize) -> bool {
+fn past(shape: Shape, payload: &[u8], most_repeated: u64, most_of_one: usize) -> Option<TooLarge> {
     // A value is written as far as it takes to know that it is too long, with
     // what the batch it is measured in may hold before it.
-    let past = !with_most(most_of_one + 2 * MEASURED_BYTES, || Look::new(shape, most_repeated, most_of_one).takes(payload));
+    let past = with_most(most_of_one + 2 * MEASURED_BYTES, || {
+        let mut look = Look::new(shape, most_repeated, most_of_one);
+        let takes = look.takes(payload);
+        (!takes).then(|| match look.repeated > most_repeated {
+            true => TooLarge::Repeated,
+            false => TooLarge::Row { shape, at: look.at, sent: look.sent, most: most_of_one },
+        })
+    });
     // Told and counted when the rows are decoded to be written.
     crate::repairs::take();
     past
@@ -304,6 +339,9 @@ struct Look<'a> {
     around: Vec<Around<'a>>,
     /// What the rows so far repeat.
     repeated: u64,
+    /// Which of each level's messages it is at, and the bytes of the row.
+    at: [usize; 5],
+    sent: usize,
 }
 
 /// One level of a request, with rows under it or none.
@@ -332,19 +370,22 @@ struct Adds<'a> {
 
 impl<'a> Look<'a> {
     fn new(shape: Shape, most_repeated: u64, most_of_one: usize) -> Look<'a> {
-        Look { shape, most_repeated, most_of_one, levels: levels(shape), batches: [None, None], around: Vec::new(), repeated: 0 }
+        Look { shape, most_repeated, most_of_one, levels: levels(shape), batches: [None, None], around: Vec::new(), repeated: 0, at: [0; 5], sent: 0 }
     }
 
     /// Whether a table takes what is in `message`, which stands under
     /// `around`.
     fn takes(&mut self, message: &'a [u8]) -> bool {
         let Some(down) = self.levels.get(self.around.len()) else { return self.takes_row(message) };
+        let level = self.around.len();
         self.around.push(Around { message, down: down[0], adds: None });
+        self.at[level] = 0;
         let mut r = Reader::new(message);
         let mut takes = true;
         while let (true, Ok(Some((f, v)))) = (takes, r.next()) {
             if let (Value::Bytes(bytes), true) = (v, down.contains(&f)) {
                 self.around.last_mut().expect("pushed above").down = f;
+                self.at[level] += 1;
                 takes = self.takes(bytes);
             }
         }
@@ -353,6 +394,7 @@ impl<'a> Look<'a> {
     }
 
     fn takes_row(&mut self, row: &'a [u8]) -> bool {
+        self.sent = row.len();
         // Those above one that has been asked have been too.
         if self.around.last().is_some_and(|around| around.adds.is_none()) {
             for level in 0..self.around.len() {
@@ -1040,6 +1082,37 @@ pub(crate) mod tests {
     use crate::pb::{put_bytes, put_fixed64};
 
     pub(crate) const SHAPES: [Shape; 4] = [Shape::Otel, Shape::Events, Shape::Traces, Shape::Metrics];
+
+    /// Whether a request is too large, whatever of it is.
+    fn past(shape: Shape, payload: &[u8], most_repeated: u64, most_of_one: usize) -> bool {
+        super::past(shape, payload, most_repeated, most_of_one).is_some()
+    }
+
+    fn too_large(shape: Shape, payload: &[u8], most_of_one: usize) -> bool {
+        super::too_large(shape, payload, most_of_one).is_some()
+    }
+
+    /// The sender of a request that is too large is told which row it is.
+    #[test]
+    fn a_row_that_is_too_large_is_named_by_its_place() {
+        const MOST: usize = 2 << 20;
+        let long = |shape| {
+            let value = attribute(b"k", &text(&b"a".repeat(MOST)));
+            message(&[(attributes(shape), &value)])
+        };
+        for (shape, named) in [(Shape::Otel, "log record 4 of resource 3, scope 1, "), (Shape::Events, "log record 4 of resource 3, scope 1, "), (Shape::Traces, "span 4 of resource 3, scope 1, "), (Shape::Metrics, "data point 1 of resource 3, scope 1, metric 2, ")] {
+            let row = long(shape);
+            // Two resources of three rows each, and one with the row after three.
+            let few = saying(shape, &[&[], &[], &[], &[]], 3, &[]);
+            let body = [few.clone(), few.clone(), joined(2, &few, &saying(shape, &[&[], &[], &[], &[]], 1, &row))].concat();
+            let said = super::past(shape, &body, u64::MAX, MOST).unwrap();
+            assert!(matches!(said, TooLarge::Row { sent, most: MOST, .. } if sent == row.len() + 9), "{said:?}");
+            let said = said.to_string();
+            assert!(said.starts_with(named) && said.contains(&format!("sent as {} bytes", row.len() + 9)) && said.contains("more than 2 MiB (--max-row-mb)"), "{said}");
+        }
+        let once = message(&[(1, &message(&[(1, &attribute(b"k", &text(&b"a".repeat(100_000))))]))]);
+        assert_eq!(super::past(Shape::Otel, &saying(Shape::Otel, &[&[], &once, &[], &[]], 100, &[]), 1_000_000, MOST), Some(TooLarge::Repeated));
+    }
 
     /// The most any column of `batch` has offsets for: bytes of strings,
     /// entries of a map or a list.
