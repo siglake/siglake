@@ -142,7 +142,7 @@ impl std::error::Error for NoRoom {}
 /// and what it says of every question's together begins. The second is of
 /// every asker's questions, of whatever workspace: an asker whose token is
 /// not for every workspace is told the first alone ([`of_its_own`]).
-const OF_ALL: &str = ": of every question's, ";
+pub(crate) const OF_ALL: &str = ": of every question's, ";
 
 /// What a question is told when the questions under way may hold no more
 /// together: what it asked for and for which of its steps, what that step

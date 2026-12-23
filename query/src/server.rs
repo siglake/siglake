@@ -490,6 +490,9 @@ fn prometheus(engine: &Engine, served: &Served, tables: bool) -> String {
     let (full, refused) = engine.memory_full();
     let _ = writeln!(text, "siglake_query_memory_full_bytes {full}");
     let _ = writeln!(text, "siglake_query_memory_full_refusals {refused}");
+    let (given_up, let_go) = engine.given_up();
+    let _ = writeln!(text, "siglake_query_memory_full_given_up {given_up}");
+    let _ = writeln!(text, "siglake_query_memory_full_let_go {let_go}");
     if let Some(scans) = engine.scans_memory() {
         let _ = writeln!(text, "siglake_query_scans_memory_bytes {}", scans.held);
         let _ = writeln!(text, "siglake_query_scans_memory_limit_bytes {}", scans.most);

@@ -16,6 +16,7 @@ pub mod bound;
 pub mod chains;
 pub mod counts;
 pub mod forms;
+mod given_up;
 mod giving;
 pub mod held;
 pub mod index;
@@ -36,7 +37,13 @@ pub mod soon;
 pub mod store;
 pub mod text;
 pub mod udf;
+pub mod whose;
 mod written;
+
+/// The tests' own: as the program's, over the system's allocator.
+#[cfg(test)]
+#[global_allocator]
+static GLOBAL: whose::Apart<std::alloc::System> = whose::Apart(std::alloc::System);
 
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -111,6 +118,12 @@ pub struct Options {
     /// every question it has under way. 0: no such mark. The program gives
     /// a share of its memory unless told ([`held::full_for`]).
     pub memory_full_bytes: u64,
+    /// Give a question up once the reader is past that mark, the one that
+    /// holds the most, whether it asks for more or not ([`given_up`]).
+    pub memory_watch: bool,
+    /// How many milliseconds ahead the reader's memory is reckoned for it,
+    /// at the pace it grows. 0: as it is.
+    pub memory_ahead_ms: u64,
     /// The bytes a row group's reader may keep of the columns a pushed
     /// filter looked at, so as not to read them a second time for the
     /// answer. `None`: the Parquet reader's own, 100 MB a row group being
@@ -240,7 +253,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default() }
+        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, memory_watch: true, memory_ahead_ms: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default() }
     }
 }
 
@@ -775,6 +788,8 @@ pub struct Rows {
     pub schema: arrow::datatypes::SchemaRef,
     /// Let go once the answer has ended, been cut or failed.
     stream: Option<datafusion::execution::SendableRecordBatchStream>,
+    /// The question as it is watched: its rows are read as its work.
+    watched: Arc<given_up::Question>,
     /// The rows it may still give, when there is a most.
     left: Option<usize>,
     /// When it is given up, and how long that was from its beginning.
@@ -812,31 +827,26 @@ impl Rows {
             let next = match self.until {
                 // Rows that are ready are given without the clock being
                 // looked at by the wait for them: so it is looked at here.
-                Some((at, limit)) if tokio::time::Instant::now() >= at => {
-                    self.stream = None;
-                    return Some(Err(Unanswered::Time(limit)));
-                }
-                Some((at, limit)) => match tokio::time::timeout_at(at, stream.next()).await {
-                    Ok(next) => next,
-                    Err(_) => {
-                        self.stream = None;
-                        return Some(Err(Unanswered::Time(limit)));
-                    }
-                },
-                None => stream.next().await,
+                Some((at, limit)) if tokio::time::Instant::now() >= at => Err(Unanswered::Time(limit)),
+                Some((at, limit)) => tokio::time::timeout_at(at, self.watched.or_over(async { Ok(stream.next().await) })).await.unwrap_or(Err(Unanswered::Time(limit))),
+                None => self.watched.or_over(async { Ok(stream.next().await) }).await,
             };
-            let batch = match next {
-                Some(Ok(batch)) => batch,
-                Some(Err(err)) => {
+            let batch = match next.and_then(|next| next.transpose().map_err(Unanswered::of)) {
+                Ok(Some(batch)) => batch,
+                Err(why @ Unanswered::Time(_)) => {
                     self.stream = None;
-                    let why = Unanswered::of(err).to_its_asker(self.begun.whole);
+                    return Some(Err(why));
+                }
+                Err(why) => {
+                    self.stream = None;
+                    let why = why.to_its_asker(self.begun.whole);
                     if let Some(told) = &self.told {
                         told(&why);
                     }
                     self.failed = Some(why);
                     continue;
                 }
-                None => {
+                Ok(None) => {
                     self.stream = None;
                     return None;
                 }
@@ -1070,6 +1080,9 @@ pub struct Engine {
     held: Arc<held::Watched>,
     /// The questions let go of that hold something of it still.
     gone: Arc<held::Gone>,
+    /// What gives questions up as the process comes near the most memory it
+    /// may hold, whatever was counted ([`given_up`]).
+    watch: Arc<given_up::Watch>,
     /// The room the scans have for the row groups they are reading, where
     /// it is bounded.
     scan_room: Option<Arc<parquet_io::ScanRoom>>,
@@ -1322,8 +1335,20 @@ impl Engine {
         if options.newest_first {
             ctx.add_optimizer_rule(Arc::new(NewestFirst::over(registry.clone())));
         }
+        let watch = {
+            let (registry, slices) = (registry.clone(), slices.clone());
+            given_up::Watch::new(if options.memory_watch { options.memory_full_bytes } else { 0 }, Duration::from_millis(options.memory_ahead_ms), siglake::metrics::rss_bytes, move |kept| {
+                if kept {
+                    for (_, table) in &registry.all() {
+                        drop((table.packs.forget(), table.indexes.retain(|_| false), table.footers.retain(|_| false)));
+                    }
+                    slices.iter().for_each(|slices| slices.let_go());
+                }
+                siglake::heap::collect(siglake::heap::Give::All);
+            })
+        };
         let settling = settle::Settling::of(registry.clone(), options.keep_data, options.metadata_cache_bytes, giving::Giving::new());
-        Ok(Engine { lanes, scan_room, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, settling, tables_read: Default::default(), io, held, gone: Arc::new(held::Gone::past(options.memory_full_bytes)), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] slow_to_begin: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default() })
+        Ok(Engine { lanes, scan_room, watch, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, settling, tables_read: Default::default(), io, held, gone: Arc::new(held::Gone::past(options.memory_full_bytes)), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] slow_to_begin: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default() })
     }
 
     /// See that each table's store can be reached, [`LogsTable::reach`],
@@ -1854,6 +1879,13 @@ impl Engine {
         self.held.full()
     }
 
+    /// How many questions were given up for what the process held, whatever
+    /// was counted, and how many times what the reader keeps was let go of
+    /// for it ([`given_up`]).
+    pub fn given_up(&self) -> (u64, u64) {
+        self.watch.counted()
+    }
+
     /// What the scans hold of the row groups they are reading, and how
     /// they have waited. `None` where their room is not bounded
     /// ([`Options::scans_memory_bytes`]).
@@ -2043,6 +2075,12 @@ impl Engine {
     /// a workspace not among them is refused as the question would be
     /// ([`Within::workspaces`]).
     pub async fn explained(&self, sql: &str, may: Option<&[String]>) -> Result<String, Unanswered> {
+        let (question, mine) = (self.watch.begin(), self.mine());
+        question.counts(&mine.own());
+        question.or_over(self.plan_told(sql, may)).await
+    }
+
+    async fn plan_told(&self, sql: &str, may: Option<&[String]>) -> Result<String, Unanswered> {
         #[cfg(test)]
         self.fault();
         // Making a plan reads of the files' metadata as a question does,
@@ -2123,11 +2161,14 @@ impl Engine {
         self.fault();
         let until = within.time.and_then(|limit| tokio::time::Instant::now().checked_add(limit));
         let mut mine = self.mine();
+        let question = self.watch.begin();
+        question.counts(&mine.own());
+        let answer = question.or_over(self.answer(sql, &within, &mut mine));
         let answer = match within.time {
             // Letting the question go ends the reading for it; what it has
             // asked of a file's index by then is answered and kept or let go.
-            Some(limit) => tokio::time::timeout(limit, self.answer(sql, &within, &mut mine)).await.unwrap_or(Err(Unanswered::Time(limit))),
-            None => self.answer(sql, &within, &mut mine).await,
+            Some(limit) => tokio::time::timeout(limit, answer).await.unwrap_or(Err(Unanswered::Time(limit))),
+            None => answer.await,
         };
         // A question refused or failed, for whatever reason but its time:
         // the reading for it is let go of, and what it held is given back
@@ -2156,6 +2197,10 @@ impl Engine {
     /// together.
     pub(crate) fn mine(&self) -> held::Mine {
         let mine = held::Mine::of(self.held.clone(), &self.ctx.runtime_env(), self.gone.clone());
+        // Of a question begun again.
+        if let Some(question) = whose::here() {
+            question.counts(&mine.own());
+        }
         #[cfg(test)]
         {
             let held_after = *self.held_after.lock().expect("a test's memory");
@@ -2312,7 +2357,9 @@ impl Engine {
         let until = within.time.map(|limit| (tokio::time::Instant::now() + limit, limit));
         let whole = within.of_every_workspace();
         let mut mine = self.mine();
-        let begin = async {
+        let watched = self.watch.begin();
+        watched.counts(&mine.own());
+        let begin = watched.or_over(async {
             let mut begun = self.begin(&within);
             let started = begun.started;
             self.load_named(sql).await.map_err(Unanswered::failed)?;
@@ -2358,13 +2405,13 @@ impl Engine {
             let stream = self.rows_of(plan, context, &question).map_err(Unanswered::of)?;
             begun.question = Some(question);
             Ok((columns, stream, begun))
-        };
+        });
         let begun = match until {
             Some((at, limit)) => tokio::time::timeout_at(at, begin).await.unwrap_or(Err(Unanswered::Time(limit))),
             None => begin.await,
         };
         match begun {
-            Ok((columns, stream, begun)) => Ok(Rows { columns, schema: stream.schema(), stream: Some(stream), left: within.rows, until, truncated: false, rows: 0, begun, mine, failed: None, told }),
+            Ok((columns, stream, begun)) => Ok(Rows { columns, schema: stream.schema(), stream: Some(stream), watched, left: within.rows, until, truncated: false, rows: 0, begun, mine, failed: None, told }),
             // As a question answered whole is told ([`Engine::run_within`]).
             Err(why) => {
                 let why = why.to_its_asker(whole);

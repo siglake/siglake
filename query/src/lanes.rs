@@ -449,7 +449,7 @@ impl Lanes {
     fn read_on(threads: &tokio::runtime::Handle, schema: arrow::datatypes::SchemaRef, begun: impl FnOnce() -> datafusion::error::Result<SendableRecordBatchStream> + Send + 'static) -> SendableRecordBatchStream {
         use futures::StreamExt;
         let (send, rows) = tokio::sync::mpsc::channel(2);
-        let reading = threads.spawn(async move {
+        let reading = threads.spawn(crate::whose::done_for_this(async move {
             let mut stream = match begun() {
                 Ok(stream) => stream,
                 Err(err) => {
@@ -462,7 +462,7 @@ impl Lanes {
                     break;
                 }
             }
-        });
+        }));
         let rows = futures::stream::unfold((rows, Some(Ended(reading))), |(mut rows, mut reading)| async move {
             if let Some(next) = rows.recv().await {
                 return Some((next, (rows, reading)));

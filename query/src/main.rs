@@ -6,7 +6,7 @@ use clap::{Args, Parser, Subcommand};
 use siglake_query::{Engine, Options};
 
 #[global_allocator]
-static GLOBAL: siglake::heap::Counted = siglake::heap::Counted::new();
+static GLOBAL: siglake_query::whose::Apart<siglake::heap::Counted> = siglake_query::whose::Apart(siglake::heap::Counted::new());
 
 #[derive(Parser)]
 #[command(name = "siglake-query", version = siglake::version::version(), about = "SQL over the tables siglake writes")]
@@ -129,6 +129,20 @@ struct Common {
     /// such mark.
     #[arg(long)]
     memory_full_mib: Option<usize>,
+    /// Do not give a question up once the reader is past that mark. Without
+    /// this the question that holds the most is (507, kind `memory`), as the
+    /// allocator tells it, whether it asks for more or not: some steps take
+    /// memory that they do not count, and the system ends a reader that
+    /// goes past its limit, with every question it is answering. With this
+    /// only a question that asks for more is refused past the mark.
+    #[arg(long)]
+    no_memory_watch: bool,
+    /// Milliseconds ahead that the reader's memory is reckoned for that, at
+    /// the pace it grows, once it holds half the mark: a question that is
+    /// given up stops a moment later, and takes more until then. With more
+    /// than 0 questions are given up that would have fitted.
+    #[arg(long, default_value_t = 0)]
+    memory_ahead_ms: u64,
     /// MiB a row group's reader may keep of the columns a filter looked
     /// at, so as not to read them again for the answer. It is kept for
     /// each row group being read and counted nowhere; measured, a question
@@ -576,6 +590,8 @@ fn engine(common: &Common) -> Result<(Engine, usize)> {
         ),
         memory_high_bytes: siglake_query::held::high_for(common.memory_high_mib, siglake::metrics::memory_bytes()),
         memory_full_bytes: siglake_query::held::full_for(common.memory_full_mib, siglake::metrics::memory_bytes()),
+        memory_watch: !common.no_memory_watch,
+        memory_ahead_ms: common.memory_ahead_ms,
         predicate_cache_bytes: Some(common.predicate_cache_mib << 20),
         addresses_kept_ms: common.addresses_kept_ms,
         idle_connections: common.idle_connections,

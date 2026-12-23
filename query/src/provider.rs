@@ -792,14 +792,14 @@ impl LogsTable {
                 scans.push((unit.rows, scan, counted.split(held_reading(unit.rows, newest.rows))));
             }
             let context = task.clone();
-            reading.spawn(async move {
+            reading.spawn(crate::whose::done_for_this(async move {
                 let mut found: Vec<Counted> = Vec::with_capacity(scans.len());
                 for (rows, scan, count) in scans {
                     let kept = Counted::reading(newest.rows, newest.latest, rows, count);
                     found.push(read_times(scan.execute(0, context.clone())?, rows, newest, floor, kept).await?);
                 }
                 Ok::<_, DataFusionError>((stream, found))
-            });
+            }));
         }
         let mut found: Vec<Option<Counted>> = units.iter().map(|_| None).collect();
         while let Some(read) = reading.join_next().await {
@@ -1703,14 +1703,14 @@ impl LogsTable {
             }
             let mut counting = tokio::task::JoinSet::new();
             for streams in dealt {
-                counting.spawn(async move {
+                counting.spawn(crate::whose::done_for_this(async move {
                     let mut tally = T::default();
                     let mut rows = futures::stream::select_all(streams);
                     while let Some(batch) = rows.next().await {
                         tally.add(&batch?)?;
                     }
                     Ok::<_, DataFusionError>(tally)
-                });
+                }));
             }
             while let Some(tally) = counting.join_next().await {
                 tally.map_err(spawned)??.into_totals(&mut totals)?;

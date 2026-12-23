@@ -299,6 +299,11 @@ impl ExecutionPlan for TurnExec {
     }
 
     fn execute(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        // A join takes room as it is asked for its stream, on each thread, and many joins one after another
+        // with no stop between them.
+        if crate::whose::is_over() {
+            return Err(datafusion::error::DataFusionError::ResourcesExhausted("the question was given up".to_string()));
+        }
         // Made before the join is asked for its stream, which asks for the stream of the rows it probes with.
         let pace = Arc::new(Mutex::new(Pace::new(true)));
         held(&self.paces.0).insert(partition, pace.clone());
