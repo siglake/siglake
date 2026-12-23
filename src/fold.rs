@@ -1266,6 +1266,13 @@ mod tests {
         (sources, rows)
     }
 
+    /// The data files in the store, named by the table or not.
+    async fn how_many(store: &Store) -> usize {
+        use futures_util::TryStreamExt;
+        let listed: Vec<_> = store.store.list(Some(&store.key("data"))).try_collect().await.unwrap();
+        listed.len()
+    }
+
     async fn stored(store: &Store, url: &str) -> Bytes {
         store.store.get(&key_of(store, url).unwrap()).await.unwrap().bytes().await.unwrap()
     }
@@ -1556,6 +1563,35 @@ mod tests {
     /// they are not small, puts what is small of a day together with that
     /// day's and no other's, a worker's file of one day's late rows among
     /// them, and leaves every row in the table once.
+    /// Where the process has one place for all its merges ([`crate::merger::Places::one`])
+    /// a fold waits while a merge of fresh commits has it, and both are made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fold_and_a_merge_take_turns_where_there_is_one_place() {
+        let (dir, store) = a_store();
+        let how = how();
+        let mut table = Table::open_or_create(store.clone(), TableOptions { index: Some(how.index), ..TableOptions::default() }).await.unwrap();
+        for (name, rows) in [("late-ab12-01-000000", 10_100), ("ab12-02-000000", 101), ("ab12-03-000000", 101)] {
+            let (file, ..) = stored_file(&store, &how, name, &batch(0, rows)).await;
+            table.append(&[file], None).await.unwrap();
+        }
+        let policy = Policy { target_rows: 16_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 1_000_000, old_after_ns: 3_600_000_000_000, fold_late: true, max_file_bytes: 0 };
+        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: Some(how) };
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+        let places = crate::merger::Places::one();
+        merger.share(&places);
+        let place = places.taken().await;
+        merger.plan_quiet(&mut table).await;
+        assert_eq!((metrics.merges_in_flight.load(Relaxed), metrics.old_merges_in_flight.load(Relaxed)), (1, 1));
+        // The place is a merge's: the fold is not begun.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!((metrics.old_rows_waiting.load(Relaxed), how_many(&store).await), (10_100, 3));
+        drop(place);
+        tokio::time::timeout(std::time::Duration::from_secs(30), merger.drain_all(&mut table)).await.expect("one waits for the other");
+        assert_eq!((metrics.folds.load(Relaxed), metrics.merges.load(Relaxed), metrics.merge_failures.load(Relaxed), table.total_rows()), (1, 1, 0, 10_302));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_folds_its_late_rows_into_their_days_and_merges_a_day_with_itself() {
         let (dir, store) = a_store();

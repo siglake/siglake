@@ -344,7 +344,8 @@ pub struct EngineArgs {
     pub merge_left_secs: f64,
     /// Merged files being built at once: each takes a processor while its
     /// index is merged. The default is 3, or 2 where the process may use
-    /// less than 8 GiB of memory and 1 under 6.
+    /// less than 8 GiB of memory and 1 under 6, where the merges of old files
+    /// and the folds of late rows take turns with it as well.
     #[arg(long, default_value_t = merge_jobs_for(crate::metrics::memory_bytes()))]
     pub merge_jobs: usize,
     /// Threads for the merges' object-store I/O.
@@ -607,7 +608,10 @@ impl Shared {
     pub fn new(args: &EngineArgs) -> Result<Shared> {
         Ok(Shared {
             busy: crate::pipeline::Busy::new(args.workers),
-            merge_places: crate::merger::Places::new(args.merge_jobs, args.merge_old_jobs),
+            merge_places: match args.merge_jobs {
+                1 if merge_jobs_for(crate::metrics::memory_bytes()) == 1 => crate::merger::Places::one(),
+                jobs => crate::merger::Places::new(jobs, args.merge_old_jobs),
+            },
             waiting: crate::sink::Waiting::new(args.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB), args.merge_keep_mb << 20, args.max_uploads_mb),
             io: Threads::new(args.io_threads, "io")?,
             merge: Threads::new(args.merge_threads, "merge")?,

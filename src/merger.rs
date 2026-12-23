@@ -1330,6 +1330,15 @@ impl Places {
         Places { jobs: Arc::new(Semaphore::new(jobs.max(1))), old_jobs: Arc::new(Semaphore::new(old_jobs.max(1))), old_need: Arc::new(AtomicU64::new(0)) }
     }
 
+    /// One place for all of it, where there is no memory for a merge of fresh
+    /// commits beside a merge of old files or a fold: they take turns, in the
+    /// order they came. A merge has one place and waits for no other while it
+    /// has it.
+    pub fn one() -> Places {
+        let place = Arc::new(Semaphore::new(1));
+        Places { jobs: place.clone(), old_jobs: place, old_need: Arc::new(AtomicU64::new(0)) }
+    }
+
     /// A place for a merged file being built, taken by a test.
     #[cfg(test)]
     pub(crate) async fn taken(&self) -> tokio::sync::OwnedSemaphorePermit {
