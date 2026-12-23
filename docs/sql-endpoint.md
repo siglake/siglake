@@ -310,7 +310,11 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 | bytes of the body | `--max-question-bytes` | 1 MiB | 413, kind `size` |
 | operators over one another in one expression, as it is written and with its columns written out | nothing | 2,000 | 400, kind `question` |
 | `select`s, joins, listed tables, windows and set operations over one another | nothing | 500 | 400, kind `question` |
-| parts of the question as it is planned | nothing | 30,000,000 | 400, kind `question` |
+| parts of the question as it is planned, which is what planning it takes | `--max-planning-seconds` | 15,000,000, for 10 s | 400, kind `question` |
+| joins it runs, each wherever the `with` it is in is named | `--max-planning-seconds` | 1,500 | 400, kind `question` |
+| fields within the structs, lists and maps it makes | `--max-planning-seconds` | 3,000,000, and 300,000 in what it still asks for at its end | 400, kind `question` |
+| times a text or a list holds what its column does (`a \|\| a` twice) | `--max-planning-seconds` | 4,000 | 400, kind `question` |
+| `with`s, and those that stand in one another | nothing | 5,000, and 16 | 400, kind `question` |
 | levels of a type that is given as text (`arrow_cast`) | nothing | 1,000 | 400, kind `question` |
 | time, to the last row | `--max-seconds`, `timeout_ms` | 300 s | 504, kind `time`; the reading for it ends, the making of its plan does not |
 | rows of an answer sent whole | `--max-rows`, `max_rows` | 100,000 | the answer is cut and says `truncated` |
@@ -346,16 +350,33 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   = 8`, and each such `with` doubles it. So is what a join is made by, what
   an `order by` with a `limit` orders by, and a `min` or `max` of everything;
   what is only selected, summed, grouped or made distinct is not. `x between
-  1 and 2`, `x in (1, 2, 3)` of no more than three values, `coalesce(x, 0)`
-  and `date_part` say their first argument twice or more. The reader counts
-  the parts of all that before it writes any of it out: each operator, column
-  and value once for every level it stands under, and what else planning goes
-  over (columns through joins and unions, a filter in each branch of a
-  `union`) at what it takes beside that. The words of a refusal say which was
-  too much and what to ask instead. Of a doubled column, 20 `with`s are
-  answered under a `where` and 22 under a `max` or an `order by` with a
-  `limit`. Of some 5,700 questions of this documentation, the tests and the
-  benchmarks the largest comes to 3,655 parts.
+  1 and 2`, `x in (1, 2, 3)` of no more than three values, `coalesce(x, 0)`,
+  `date_part` and `x > all([...])` say their first argument twice or more,
+  and a `case` that tests a column and gives it says it twice. The reader
+  counts the parts of all that before it makes a plan of the question, and
+  again before it writes any of it out: each operator, column and value once
+  for every level it stands under, and what else planning goes over (columns
+  through joins and unions, a filter in each branch of a `union`) at what it
+  takes beside that. The words of a refusal say which was too much and what
+  to ask instead. What passes, of `with`s one upon another:
+
+  | each `with` | asked of the last | passes |
+  |---|---|---|
+  | `a + a as a` | under a `where`; in a `max`, or an `order by` with a `limit` | 19; 21 |
+  | `case when a = '' then null else a end as a` | under a `where` or a `max` | 15 |
+  | `coalesce(a, b) as a` | under a `where` | 14 |
+  | `coalesce(nullif(trim(a), ''), b) as a` | under a `where` | 9 |
+  | the one before united with itself | `count(*)` | 15 |
+  | the one before joined with itself (1,023 joins) | anything | 10 |
+  | a share of a total, `a / (select sum(a) from ...)` | anything | 13 |
+  | a struct of one column twice | `count(*)`; the struct | 16; 14 |
+  | a `with` that stands in the one before | anything | 16 |
+
+  A funnel of 55 steps, each joined to the one before it and each counted, is
+  answered, and a `cube` of 20 columns. Filter and clean a column once, in
+  the first `with` that reads the table, and none of these is met. Of some
+  4,800 questions of this documentation, the tests and the benchmarks the
+  largest comes to 3,029 parts.
 - **A long expression that rows are sorted or grouped by** (`order by a + b +
   a + ...`, `partition by`, `group by`, `distinct on`, a join's `on`) is
   planned in no time where it is the first key and nothing is known of the
@@ -363,24 +384,33 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   each of its operators, where something is: where two columns are the same
   one or one is made of another (`select a, a + 1 as b`), where one it names
   has one value (`where a = 7`), and where two it names each lead an order, as
-  the numbers a window gives the rows do. Then some 170 columns added up are
-  the most there may be of a sort or a window, 240 of a `group by` and 870 of
-  what is selected; and about three quarters as many comparisons joined by
-  `or`; and of a `partition by` some 700 of these whatever is known. After
-  another key (`order by b, a + b + ...`) it is gone through so too, whatever
-  is known: some 330 columns added up are the most of a sort there, 270 where
-  a key comes after it or a window orders by it, and 170 of a `partition by`;
-  and a third fewer where each is cast. Make such an expression a column in a
-  `select` of its own, with none of the columns it is made of beside it:
+  the numbers a window gives the rows do. Then some 190 columns added up are
+  the most there may be of an `order by`, 175 of what a window orders by, 150
+  of a `partition by` and 290 of a `group by`. After another key (`order by
+  b, a + b + ...`) it is gone through so too, whatever is known: some 300
+  columns added up are the most of a sort there, 260 where a key comes after
+  it, 360 of what a window orders by and 210 of a `partition by`; and fewer
+  where each is cast. A row told from others by all its columns put into one
+  text (`row_number() over (partition by service_name, coalesce(cast(a as
+  varchar), '') || '-' || ... order by timestamp_ns desc)`) has some 85 of
+  them. Make such an expression a column in a `select` of its own, with none
+  of the columns it is made of beside it:
   `select x from (select a + b + ... as x from t) order by x`.
 - **Planning** is not ended when the question's time is over, though its asker
-  is told then, and holds one processor to its end. What the table lets
-  through was planned in about half a minute at the most on an m9gd.4xlarge (a
-  join by four sums of 1,300 terms, 29 s); one column of 1,980 additions in 3
-  s; the 20 doubled `with`s in 13.5 s and 0.9 GB of memory, and 20 that each
-  join the one before with itself, and that nothing names, in 3.4 s and 5 GB.
-  A list of very many values has no bound but the question's length: 50,000
-  took 12 s, and the time grows with the square of them.
+  is told then, and holds one processor and its memory to its end. So a
+  question is refused before it is planned where that would take long, by
+  what the reader reckons of it: at `--max-planning-seconds 10`, which is
+  what it does unless it is told, what the table lets through was planned in
+  eleven seconds at the most on an m9gd.4xlarge, and most of what comes near
+  a bound in two to nine. A plan held some 1.4 GiB at the most of all that
+  was tried, and most of them less than 0.6, with the allocator's huge pages
+  off as the Kubernetes manifest has them (`MIMALLOC_ALLOW_THP=0`). Rows are
+  not in that: a `cube` of 20 columns held 2 GiB while it was grouped, and a
+  funnel of 40 steps over 200,000 rows 3.2 GiB, as in 1.0.1. Looking at a
+  question takes some 0.01 ms. A list of very many values has no bound but
+  the question's length: 50,000 of them asked of a column (`service_name in
+  (...)`) took 0.3 s, and of an attribute (`log_attributes['k'] in (...)`)
+  49 s, and that grows with the square of them.
 - **An answer sent whole** is held whole, twice over while the reply is made
   of it, so it has a most in bytes as in rows. What is counted is the text of
   `rows` as it is sent, what lists, structs and maps hold among it. The text
