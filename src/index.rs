@@ -4708,11 +4708,25 @@ impl Seg2Writer {
         self.out
     }
 
+    /// No fewer bytes than the directory and the trailer take, and few more.
+    /// Where the terms are long the directory of ten million rows is most of
+    /// a gigabyte, and a buffer that grew as it was written would hold it
+    /// twice.
+    fn tail_most(&self) -> usize {
+        // Beside its first term a block has thirteen numbers, three
+        // checksums and what characters it holds, and its run four numbers.
+        let of = |group: &Seg2Group| {
+            let runs = group.blocks.iter().step_by(crate::seg2::RUN_BLOCKS).map(|block| block.first_term.len() + 40).sum::<usize>();
+            group.blocks.iter().map(|block| block.first_term.len() + 170).sum::<usize>() + runs + group.own.len() + 2 * group.last_term.len() + 400
+        };
+        self.groups.iter().map(of).sum::<usize>() + 200
+    }
+
     /// The directory and the trailer of an index whose row groups end at
     /// byte `dir_offset`.
     fn tail(&self, dir_offset: u64) -> Vec<u8> {
         let (v3, v4) = (self.version >= 3, self.version >= 4);
-        let mut dir = Vec::new();
+        let mut dir = Vec::with_capacity(self.tail_most());
         put_uvarint(&mut dir, u64::from(self.next_row));
         put_uvarint(&mut dir, self.groups.len() as u64);
         // The directory's first level, which a reader can take without the
@@ -6566,6 +6580,25 @@ mod tests {
         assert_eq!(zstd::decode_all(&file[offset..offset + length]).unwrap(), payload);
     }
 
+    /// A directory of long first terms is made in a buffer of its size.
+    #[test]
+    fn a_directory_of_long_terms_is_held_once() {
+        const ROWS: u32 = 3000;
+        for letters in [1, 900, 20_000] {
+            let mut builder = Seg3Builder::new(ROWS, true).unwrap();
+            for row in 0..ROWS {
+                let (term, mut rows) = (format!("{row:05}{}", "x".repeat(letters)), Vec::new());
+                put_uvarint(&mut rows, u64::from(row));
+                builder.term(term.as_bytes(), 1, &rows, Some(Positions::Raw(&[1]))).unwrap();
+            }
+            builder.writer.push_built(builder.group).unwrap();
+            let most = builder.writer.tail_most();
+            let tail = builder.writer.tail(0);
+            assert!(tail.len() <= most && tail.capacity() == most, "{} bytes in a buffer of {}, {most} asked for", tail.len(), tail.capacity());
+            assert!(letters < 900 || most < tail.len() * 5 / 4, "{} bytes in a buffer of {most}", tail.len());
+        }
+    }
+
     /// The one row group of a merged file holds the dictionary blocks of
     /// all its terms, and past 4 GiB of them a block's place no longer fits
     /// 32 bits. Here a group's dictionary section is begun past 4 GiB with
@@ -6627,7 +6660,9 @@ mod tests {
             let less = if range.start >= hole { BEFORE } else { 0 };
             &out[(range.start - less) as usize..(range.end - less) as usize]
         };
+        let most = writer.tail_most();
         let tail = writer.tail(end);
+        assert!(tail.len() <= most && tail.capacity() == most);
         let trailer = Trailer::parse(&tail).unwrap();
         let dir = &tail[..tail.len() - TRAILER_LEN];
         assert_eq!((trailer.dir_offset, trailer.dir_len), (end, dir.len() as u64));

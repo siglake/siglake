@@ -2177,10 +2177,10 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
     let (of_store, runtime, index_upload_bytes, step, scratch) = (store.clone(), tokio::runtime::Handle::current(), how.index_upload_bytes, how.index_step_bytes, how.scratch);
     let indexing = tokio::task::spawn_blocking(move || -> Result<(Option<SentFile>, u64)> {
         let t = Instant::now();
-        let sent = match &indexes {
-            Some(indexes) => {
-                let heads = indexes.iter().map(|(at, rows)| Head::of(at, *rows, &of_store, &runtime, step)).collect::<Result<Vec<_>>>()?;
-                Some(send_merged_index(&heads, shape, Box::new(Stopping { to: Ending(PartSink::new(index_upload_bytes, index_tx, of_index)), stopped: index_stopped }), scratch)?)
+        let sent = match indexes {
+            Some(mut indexes) => {
+                let heads = indexes.iter_mut().map(|(at, rows)| Head::of(at, *rows, &of_store, &runtime, step)).collect::<Result<Vec<_>>>()?;
+                Some(send_merged_index(heads, shape, Box::new(Stopping { to: Ending(PartSink::new(index_upload_bytes, index_tx, of_index)), stopped: index_stopped }), scratch)?)
             }
             None => None,
         };
@@ -2449,17 +2449,26 @@ struct SentFile {
     pour_ns: u64,
 }
 
+/// Directories of so many bytes, a merge's sources' together, are long ones
+/// ([`send_merged_index`]): those of ten million rows of ordinary words are
+/// a few of them.
+const GIVE_BACK_BYTES: usize = 64 << 20;
+
 /// [`merged_index`] of sources that need not be at hand, written to `out`
 /// as it is made: the same file, byte for byte, of which the merge holds
 /// what it is reading and what it is sending. `out` is flushed once, when
-/// the file is whole.
+/// the file is whole. The sources' directories are let go once their terms
+/// are walked: in them, and in the merged one written after, stands the
+/// first term of every block, which is a gigabyte of ten million rows that
+/// are each one word of a thousand letters.
 ///
 /// The file's keys, if its sources have keys, are merged first, since their
 /// buckets lie before the index in the file. They are not held either: the
 /// sources' buckets are read as they are walked, what the walk makes of
 /// them is put by in `scratch`, and the buckets are sent from there
 /// ([`crate::keys::merge_by_parts`]).
-fn send_merged_index(heads: &[Head<'_>], shape: Shape, mut out: Box<dyn Write + Send>, scratch: Option<&std::path::Path>) -> Result<SentFile> {
+fn send_merged_index(sources: Vec<Head<'_>>, shape: Shape, mut out: Box<dyn Write + Send>, scratch: Option<&std::path::Path>) -> Result<SentFile> {
+    let heads = sources.as_slice();
     let named = Named::of(heads, shape)?;
     let positions = with_positions(heads)?;
     out.write_all(b"PFA1").context("send an index")?;
@@ -2480,6 +2489,18 @@ fn send_merged_index(heads: &[Head<'_>], shape: Shape, mut out: Box<dyn Write + 
     let blob_at = at;
     let mut builder = Seg3Builder::sending(total_rows(heads)?, positions, out, scratch)?;
     merge_terms(heads, &mut builder, CARRIED_POSITIONS_BYTES)?;
+    let wait_ns: u64 = heads.iter().map(|head| if let HeadFrom::Store(of) = &head.from { of.waited.load(std::sync::atomic::Ordering::Relaxed) } else { 0 }).sum();
+    // What long directories were held in goes back to the system at once:
+    // the allocator keeps it until a thread gives it occasion, and the next
+    // merge or fold is begun before that.
+    let long = heads.iter().map(|head| head.directory.resident_bytes()).sum::<usize>() >= GIVE_BACK_BYTES;
+    let give_back = || {
+        if long {
+            crate::heap::collect(crate::heap::Give::All);
+        }
+    };
+    drop(sources);
+    give_back();
     let pouring = Instant::now();
     let sent = builder.finish_sent()?;
     let mut out = sent.out;
@@ -2496,7 +2517,7 @@ fn send_merged_index(heads: &[Head<'_>], shape: Shape, mut out: Box<dyn Write + 
     out.write_all(&footer).context("send an index")?;
     at += footer.len() as u64;
     out.flush().context("send an index")?;
-    let wait_ns = heads.iter().map(|head| if let HeadFrom::Store(of) = &head.from { of.waited.load(std::sync::atomic::Ordering::Relaxed) } else { 0 }).sum();
+    give_back();
     Ok(SentFile { size: at, tail: at - (blob_at + sent.dir_offset), terms: sent.terms, wait_ns, pour_ns: pouring.elapsed().as_nanos() as u64 })
 }
 
@@ -3675,13 +3696,15 @@ impl<'a> Head<'a> {
         Ok(Head { rows, meta, directory, keys, keys_of: index::puffin_keys_of(file)?, from: HeadFrom::Whole(blob) })
     }
 
-    /// Of an index as a merge was given it.
-    fn of(at: &'a IndexAt, rows: u64, store: &Store, runtime: &tokio::runtime::Handle, step: (u64, u64)) -> Result<Head<'a>> {
+    /// Of an index as a merge was given it. The end of the file is let go
+    /// as its directory is read: what it holds stands in that, and of its
+    /// keys the table is taken out.
+    fn of(at: &'a mut IndexAt, rows: u64, store: &Store, runtime: &tokio::runtime::Handle, step: (u64, u64)) -> Result<Head<'a>> {
         match at {
             IndexAt::Whole(file) => Self::of_file(file, rows),
             IndexAt::Store(remote) => {
-                let directory = Self::directory(&remote.meta, &remote.directory, &remote.trailer, rows)?;
-                let keys = remote.keys.as_ref().map(|(table, buckets)| (Taken::Read(table.clone()), KeysAt::InStore(buckets.clone())));
+                let directory = Self::directory(&remote.meta, &std::mem::take(&mut remote.directory), &remote.trailer, rows)?;
+                let keys = remote.keys.take().map(|(table, buckets)| (Taken::Read(Bytes::copy_from_slice(&table)), KeysAt::InStore(buckets)));
                 let from = HeadFrom::Store(InStore { store: store.clone(), key: remote.key.clone(), blob_at: remote.blob_at, step, runtime: runtime.clone(), waited: Default::default() });
                 Ok(Head { rows, meta: remote.meta.clone(), directory, keys, keys_of: remote.keys_of.clone(), from })
             }
@@ -6763,6 +6786,56 @@ pub(crate) mod tests {
         assert_eq!((merged.file.rows, merged.again_rows, files()), (6000, 6000, (3, 3)));
         assert!(merged.file.stats == Some(ColumnStats::from_footer(&whole.metadata)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a merge reads of the end of a source's index it lets go once the
+    /// directory in it is read, and the directories once their terms are
+    /// walked, before it writes its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_merge_lets_its_sources_directories_go() {
+        use std::sync::atomic::Ordering::Relaxed;
+        /// Notes at the end how many still hold the store.
+        struct Holders(Store, Arc<std::sync::atomic::AtomicUsize>);
+        impl Write for Holders {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.1.store(Arc::strong_count(&self.0.store), Relaxed);
+                Ok(())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("siglake-merge-heads-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        for (set, keyed) in [("time-buckets,group-counts,seg3,positions,fields,minutes,attributes", true), ("time-buckets,group-counts,seg3,positions,fields,minutes", false)] {
+            let (mut indexes, mut ends) = (Vec::new(), Vec::new());
+            for i in 0..3 {
+                let sidecar = source_of_groups(&batch(i * 3000, 3000), set, 2000).index.unwrap();
+                let index = format!("index/s{i}.puffin");
+                store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+                let at = open_index(&store, &IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: crate::index::index_tail(&sidecar) }, 0).await.unwrap();
+                let IndexAt::Store(remote) = &at else { panic!("an index read whole") };
+                assert_eq!(remote.keys.is_some(), keyed);
+                ends.push(remote.directory.clone());
+                indexes.push(at);
+            }
+            assert!(ends.iter().all(|end| !end.is_unique()));
+            let (of, runtime, holders) = (store.clone(), tokio::runtime::Handle::current(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+            let out = Box::new(Holders(store.clone(), holders.clone()));
+            let before = Arc::strong_count(&store.store);
+            tokio::task::spawn_blocking(move || {
+                let heads: Vec<Head<'_>> = indexes.iter_mut().map(|at| Head::of(at, 3000, &of, &runtime, (1, 300)).unwrap()).collect();
+                assert!(ends.iter().all(|end| end.is_unique()), "a file's end is held with the directory read from it");
+                assert_eq!(Arc::strong_count(&of.store), before + 3);
+                let sent = send_merged_index(heads, Shape::Otel, out, None).unwrap();
+                assert!(sent.terms > 0 && sent.wait_ns > 0);
+            })
+            .await
+            .unwrap();
+            assert_eq!(holders.load(Relaxed), before, "the sources were held while the directory was written");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A merge that reads its sources from the store a part at a time makes
