@@ -125,6 +125,12 @@ pub const TIME_BUCKET_BASE_NS: i64 = 60_000_000_000;
 pub const HOUR_NS: i64 = 3_600_000_000_000;
 /// Distinct values per column per file before the column is left out.
 pub const GROUP_COUNT_CAP: usize = 1024;
+/// The bytes those values may be together before the column is left out: as
+/// many names of a kilobyte. The counts stand in the file's footer, and are
+/// held for each file until its commit. A service's name of nine megabytes,
+/// said once for two thousand rows, was seventy files of one commit with a
+/// copy in each.
+const GROUP_COUNT_BYTES: usize = 1 << 20;
 /// The resource attribute counted as the host column.
 pub const HOST_ATTRIBUTE: &str = "host.name";
 pub const TRIGRAM_FPP: f64 = 0.01;
@@ -2119,7 +2125,7 @@ pub fn count_values<'a>(values: impl Iterator<Item = Option<&'a str>>, cap: usiz
 /// `count_values`, split by the hour each row falls in. `ts_ns` has one
 /// timestamp per value. The cap is on the distinct values of the whole column,
 /// as in `count_values`, so the hours always add up to a column the footer
-/// can hold.
+/// can hold; and those are no more than [`GROUP_COUNT_BYTES`] together.
 pub fn count_values_by_hour<'a>(
     values: impl Iterator<Item = Option<&'a str>>,
     ts_ns: &[i64],
@@ -2136,14 +2142,17 @@ pub fn count_values_by_hour<'a>(
     // Rows are usually in time order, so this changes a handful of times.
     let (mut lo, mut hi, mut at) = (0i64, 0i64, 0usize);
     let mut run: Option<(&'a str, u64)> = None;
-    let close = |hour: &mut Hour<'a>, distinct: &mut AHashSet<&'a str>, value: &'a str, rows: u64| -> bool {
+    let mut bytes = 0;
+    let mut close = |hour: &mut Hour<'a>, distinct: &mut AHashSet<&'a str>, value: &'a str, rows: u64| -> bool {
         if let Some(count) = hour.counts.get_mut(value) {
             *count += rows;
             return true;
         }
         hour.counts.insert(value, rows);
-        distinct.insert(value);
-        distinct.len() <= cap
+        if distinct.insert(value) {
+            bytes += value.len();
+        }
+        distinct.len() <= cap && bytes <= GROUP_COUNT_BYTES
     };
     for (value, &ts) in values.zip(ts_ns) {
         if ts < lo || ts >= hi {
@@ -5867,6 +5876,12 @@ mod tests {
         // The cap is on the distinct values of the column, not of one hour.
         assert!(count_values_by_hour(rows(), &ts, 2).is_none());
         assert!(count_values_by_hour(rows(), &ts, 3).is_some());
+        // And on their bytes, each value's once: two of half of them, over
+        // hours that hold both, and a letter more.
+        let half = ["a".repeat(GROUP_COUNT_BYTES / 2), "b".repeat(GROUP_COUNT_BYTES / 2)];
+        let long = || (0..8).map(|row| Some(half[row % 2].as_str()));
+        assert_eq!(count_values_by_hour(long(), &ts, 1024).map(|hours| sum_hours(&hours).values.into_values().collect()), Some(vec![4, 4]));
+        assert!(count_values_by_hour(long().take(7).chain([Some("c")]), &ts, 1024).is_none());
         // Times before the epoch fall in the hour that ends at it.
         let before = count_values_by_hour([Some("a")].into_iter(), &[-1], 8).unwrap();
         assert_eq!(before.keys().copied().collect::<Vec<_>>(), vec![-HOUR_NS]);
