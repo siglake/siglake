@@ -22,8 +22,15 @@
 //! measured by what the decoders make of it, each of its parts once
 //! ([`too_large`]).
 
-use parquet::basic::Type;
+use std::sync::Arc;
+
+use anyhow::{ensure, Context, Result};
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
+use parquet::basic::{Encoding, Type};
+use parquet::column::page::{Page, PageReader};
 use parquet::file::metadata::ParquetMetaData;
+use parquet::file::reader::ChunkReader;
+use parquet::file::serialized_reader::SerializedPageReader;
 
 use crate::batch::Shape;
 use crate::otlp::Rows;
@@ -621,6 +628,11 @@ const READ_UNSAID: usize = 64;
 const LONG_ROW: u64 = 64 << 10;
 const READ_LONG: u64 = 64 << 20;
 
+/// And where long rows may stand among many short ones and it is not known
+/// how long they are: no row is longer than its request, which is 256 MiB
+/// unless told otherwise, and of so many a column holds one less than eight.
+const READ_MIXED: usize = 7;
+
 /// What each column of strings of a row group holds once it is read, by its
 /// place among the columns, and whether it is one `read` names: each row's
 /// own copy of what is stored once for all of them, which is what a column
@@ -642,8 +654,10 @@ pub(crate) fn widest_read(footer: &ParquetMetaData, group: usize) -> Option<u64>
     held(footer, group, |_| true).try_fold(0, |most, (_, bytes)| Some(most.max(bytes?)))
 }
 
-/// The entry a reader puts in a footer it keeps where the file is [`wide`]:
-/// of any other a scan asks nothing more.
+/// The entry of a footer that says of each long column of a row group how
+/// many of its rows are read at one time ([`fits_of`]): in a file that has
+/// one. And a reader puts one that says nothing in a footer it keeps where
+/// the file is [`wide`]: of any other a scan asks nothing more.
 pub const WIDE_KEY: &str = "siglake.wide";
 
 /// Whether a file has a row group of which fewer rows may have to be read at
@@ -655,11 +669,19 @@ pub fn wide(footer: &ParquetMetaData) -> bool {
 
 /// How many rows of a row group to read at one time of the columns that
 /// `read` names: `most`, or as many fewer as hold no more than a batch does
-/// ([`BATCH_BYTES`]) of any of them, by what the pages hold that they may
-/// lie in. A column that is more has its offsets run out, and whoever reads
-/// it is told so and has no row of it. Of long rows ([`LONG_ROW`]) they are
-/// some [`READ_LONG`].
+/// ([`BATCH_BYTES`]) of any of them. A column that is more has its offsets
+/// run out, and whoever reads it is told so and has no row of it. Of long
+/// rows ([`LONG_ROW`]) they are some [`READ_LONG`].
+///
+/// Of a column that holds more than a batch the file says how many
+/// ([`WIDE_KEY`]). One that an earlier release wrote does not, and there it
+/// goes by what its pages hold ([`fits`]).
 pub fn rows_at_once(footer: &ParquetMetaData, group: usize, read: impl Fn(&str) -> bool, most: usize) -> usize {
+    at_once(footer, group, read, most, |at| fit_said(footer, group, at))
+}
+
+/// [`rows_at_once`], with what `fit` says of a long column by its place.
+fn at_once(footer: &ParquetMetaData, group: usize, read: impl Fn(&str) -> bool, most: usize, fit: impl Fn(usize) -> Option<usize>) -> usize {
     let index = footer.page_index_for_row_group(group);
     let rows = footer.row_group(group).num_rows().max(0) as u64;
     let mut at_once = most;
@@ -674,6 +696,10 @@ pub fn rows_at_once(footer: &ParquetMetaData, group: usize, read: impl Fn(&str) 
         if bytes <= BATCH_BYTES as u64 {
             continue;
         }
+        if let Some(fit) = fit(at) {
+            at_once = at_once.min(fit);
+            continue;
+        }
         let pages = index.offset_index(at).and_then(|pages| {
             let ends = pages.page_locations().iter().skip(1).map(|page| page.first_row_index.max(0) as u64).chain([rows]);
             let each = pages.page_locations().iter().zip(ends).map(|(page, end)| end.saturating_sub(page.first_row_index.max(0) as u64));
@@ -686,14 +712,16 @@ pub fn rows_at_once(footer: &ParquetMetaData, group: usize, read: impl Fn(&str) 
 
 /// As many rows, `most` or fewer, as hold no more than `room` bytes wherever
 /// they lie in `pages`, each so many rows and bytes. Within a page the rows
-/// may be four times as long as they are on average.
+/// may be four times as long as they are on average. And where they lie in
+/// pages that hold more than a column can, [`READ_MIXED`] at the most: those
+/// that are long may stand together there, among many that are not.
 fn fits(pages: &[(u64, u64)], most: usize, room: u64) -> usize {
     let mut at_once = most.max(1);
-    let too_many = |at_once: u64| {
+    let too_many = |at_once: u64, room: u64, whole: bool| {
         (0..pages.len()).any(|first| {
             let (mut held, mut between) = (0u64, 0u64);
             for (at, &(rows, bytes)) in pages[first..].iter().enumerate() {
-                held += if at_once < rows { bytes.min((4 * bytes as u128 * at_once as u128 / rows as u128) as u64) } else { bytes };
+                held += if at_once < rows && !whole { bytes.min((4 * bytes as u128 * at_once as u128 / rows as u128) as u64) } else { bytes };
                 // The first page may have one row of them, its last.
                 between += if at > 0 { rows } else { 1 };
                 if held > room || between >= at_once {
@@ -703,10 +731,239 @@ fn fits(pages: &[(u64, u64)], most: usize, room: u64) -> usize {
             held > room
         })
     };
-    while at_once > 1 && too_many(at_once as u64) {
+    while at_once > 1 && too_many(at_once as u64, room, false) {
         at_once /= 2;
     }
-    at_once
+    match too_many(at_once as u64, room.max(COLUMN_BYTES as u64), true) {
+        true => at_once.min(READ_MIXED),
+        false => at_once,
+    }
+}
+
+/// The long columns of a row group whose bytes are at hand, each by its path
+/// and with how many rows of it are read at one time: those that hold more
+/// than a batch does once they are read, which few files have. By its footer
+/// where that says it, and else by its pages ([`rows_that_fit`]).
+pub(crate) fn fits_of<R: ChunkReader + 'static>(from: impl Fn() -> R, footer: &ParquetMetaData, group: usize) -> Vec<(String, usize)> {
+    let long = held(footer, group, |_| true).filter(|(_, bytes)| bytes.is_some_and(|bytes| bytes > BATCH_BYTES as u64));
+    let fit = |at| fit_said(footer, group, at).or_else(|| rows_that_fit(Arc::new(from()), footer, group, at, READ_ROWS).ok());
+    long.filter_map(|(at, _)| Some((footer.row_group(group).column(at).column_path().string(), fit(at)?))).collect()
+}
+
+/// The rows of a row group of which `fits` are the long columns
+/// ([`fits_of`]), to be written again: `most` at one time, or as many fewer
+/// as [`rows_at_once`] has of all its columns.
+pub(crate) fn rows_of<R: ChunkReader + 'static>(from: R, reader: ArrowReaderMetadata, group: usize, fits: &[(String, usize)], most: usize) -> Result<ParquetRecordBatchReader> {
+    let footer = reader.metadata().clone();
+    let path = |at| footer.row_group(group).column(at).column_path().string();
+    let at_once = at_once(&footer, group, |_| true, most, |at| fits.iter().find(|fit| fit.0 == path(at)).map(|fit| fit.1));
+    Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(from, reader).with_row_groups(vec![group]).with_batch_size(at_once).build()?)
+}
+
+/// What a file says under [`WIDE_KEY`], of each row group that has long
+/// columns. None where none has.
+pub(crate) fn fits_said(fits: &[(usize, Vec<(String, usize)>)]) -> Option<String> {
+    let said: Vec<String> = fits.iter().flat_map(|(group, fits)| fits.iter().map(move |(path, rows)| format!("{group} {rows} {path}"))).collect();
+    (!said.is_empty()).then(|| said.join(","))
+}
+
+/// How many rows are read at one time of the column `at` of a row group, as
+/// the footer says it: the fewest, where several were put together in it.
+fn fit_said(footer: &ParquetMetaData, group: usize, at: usize) -> Option<usize> {
+    let said = footer.file_metadata().key_value_metadata()?.iter().filter(|said| said.key == WIDE_KEY).find_map(|said| said.value.as_deref())?;
+    let path = footer.row_group(group).column(at).column_path().string();
+    let of = |said: &str| {
+        let mut said = said.splitn(3, ' ');
+        (said.next()?.parse() == Ok(group)).then_some(())?;
+        let rows = said.next()?.parse().ok()?;
+        (said.next()? == path).then_some(rows)
+    };
+    said.split(',').filter_map(of).min().map(|rows: usize| rows.max(1))
+}
+
+/// How many rows of a row group are read at one time of its column `at`, by
+/// what each of them holds ([`fit_of`]).
+///
+/// Read from the pages of the column, of which a dictionary says how long
+/// each of its strings is and a page which of them its rows have: no string
+/// is made and none is read twice. A page at a time is held as it is
+/// unpacked, and of each row its bytes. A column of which every string is
+/// written in full, in pages that end by their bytes, is read the same way:
+/// its file may be of another writer, or of a merge that put many together.
+fn rows_that_fit<R: ChunkReader + 'static>(from: Arc<R>, footer: &ParquetMetaData, group: usize, at: usize, most: usize) -> Result<usize> {
+    let rows = footer.row_group(group).num_rows().max(0) as usize;
+    let held = lengths(from, footer, group, at)?;
+    ensure!(held.len() == rows, "{} rows in the pages of a row group of {rows}", held.len());
+    Ok(fit_of(held, most))
+}
+
+/// How many rows are read at one time that hold `held` bytes each: `most`,
+/// where so many of the longest are none of them [`LONG_ROW`] on average, and
+/// else as many of those as come to [`READ_LONG`]. So told no batch of the
+/// rows holds more, wherever the long ones stand among the others and
+/// whichever of them a question passes over.
+pub(crate) fn fit_of(mut held: Vec<u64>, most: usize) -> usize {
+    if held.len() > most {
+        held.select_nth_unstable_by(most, |a, b| b.cmp(a));
+        held.truncate(most);
+    }
+    let whole = held.iter().fold(0u64, |sum, &bytes| sum.saturating_add(bytes));
+    if whole <= held.len() as u64 * LONG_ROW {
+        return most;
+    }
+    held.sort_unstable_by(|a, b| b.cmp(a));
+    let mut sum = 0u64;
+    let fit = held.iter().take_while(|&&bytes| {
+        sum = sum.saturating_add(bytes);
+        sum <= READ_LONG
+    });
+    fit.count().max(1)
+}
+
+/// The bytes of strings each row of a column chunk holds once it is read.
+fn lengths<R: ChunkReader + 'static>(from: Arc<R>, footer: &ParquetMetaData, group: usize, at: usize) -> Result<Vec<u64>> {
+    let (rows, column) = (footer.row_group(group).num_rows().max(0) as usize, footer.row_group(group).column(at));
+    let (deepest, repeated) = (column.column_descr().max_def_level() as u32, column.column_descr().max_rep_level() as u32);
+    let mut pages = SerializedPageReader::new(from, column, rows, None)?;
+    let (mut once, mut held): (Vec<u32>, Vec<u64>) = (Vec::new(), Vec::with_capacity(rows));
+    // Of the page at hand: whether a string stands at each place, and
+    // whether a row begins there.
+    let (mut there, mut begins): (Vec<bool>, Vec<bool>) = (Vec::new(), Vec::new());
+    while let Some(page) = pages.get_next_page()? {
+        let (buf, places, encoding, levels) = match page {
+            Page::DictionaryPage { buf, num_values, .. } => {
+                once.clear();
+                once.reserve(num_values as usize);
+                let mut left = &buf[..];
+                for _ in 0..num_values {
+                    once.push(in_full(&mut left)?);
+                }
+                continue;
+            }
+            Page::DataPage { buf, num_values, encoding, def_level_encoding, rep_level_encoding, .. } => {
+                ensure!((repeated == 0 || rep_level_encoding == Encoding::RLE) && (deepest == 0 || def_level_encoding == Encoding::RLE), "levels in an encoding no writer of these files has");
+                (buf, num_values as usize, encoding, None)
+            }
+            Page::DataPageV2 { buf, num_values, encoding, def_levels_byte_len, rep_levels_byte_len, .. } => (buf, num_values as usize, encoding, Some((rep_levels_byte_len as usize, def_levels_byte_len as usize))),
+        };
+        let mut left = &buf[..];
+        for (highest, of_rows, out) in [(repeated, true, &mut begins), (deepest, false, &mut there)] {
+            out.clear();
+            if highest == 0 {
+                out.resize(places, true);
+                continue;
+            }
+            let bytes = match levels {
+                Some((rows, there)) => if of_rows { rows } else { there },
+                None => u32::from_le_bytes(cut(&mut left, 4)?.try_into()?) as usize,
+            };
+            numbers(cut(&mut left, bytes)?, u32::BITS - highest.leading_zeros(), places, |level| out.push(if of_rows { level == 0 } else { level == highest }))?;
+        }
+        let mut place = 0;
+        let mut put = |bytes: u32| -> Result<()> {
+            // The places before it that hold no string, and its own.
+            while place < places {
+                if begins[place] {
+                    held.push(0);
+                }
+                place += 1;
+                if there[place - 1] {
+                    *held.last_mut().context("a string before the first row")? += u64::from(bytes);
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("more strings than places")
+        };
+        let strings = there.iter().filter(|there| **there).count();
+        match encoding {
+            Encoding::PLAIN => {
+                for _ in 0..strings {
+                    put(in_full(&mut left)?)?;
+                }
+            }
+            #[allow(deprecated)]
+            Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY if strings > 0 => {
+                let width = u32::from(cut(&mut left, 1)?[0]);
+                let mut wrong = Ok(());
+                numbers(left, width, strings, |number| {
+                    if wrong.is_ok() {
+                        wrong = once.get(number as usize).copied().context("a number past the dictionary").and_then(&mut put);
+                    }
+                })?;
+                wrong?;
+            }
+            _ if strings == 0 => {}
+            other => anyhow::bail!("strings in the encoding {other}, which no writer of these files has"),
+        }
+        held.extend(begins[place..].iter().filter(|begins| **begins).map(|_| 0));
+    }
+    Ok(held)
+}
+
+/// The first `bytes` of what is `left`, which is then what follows them.
+fn cut<'a>(left: &mut &'a [u8], bytes: usize) -> Result<&'a [u8]> {
+    let (first, rest) = left.split_at_checked(bytes).context("a page that ends early")?;
+    *left = rest;
+    Ok(first)
+}
+
+/// The length of the string that is written in full next, which is passed.
+fn in_full(left: &mut &[u8]) -> Result<u32> {
+    let bytes = u32::from_le_bytes(cut(left, 4)?.try_into()?);
+    cut(left, bytes as usize)?;
+    Ok(bytes)
+}
+
+/// `count` numbers of `width` bits as Parquet writes levels and the numbers
+/// of a dictionary's values: runs of one number and stretches of eight at a
+/// time, packed from the lowest bit.
+fn numbers(mut from: &[u8], width: u32, count: usize, mut put: impl FnMut(u32)) -> Result<()> {
+    ensure!(width <= 32, "numbers of {width} bits");
+    let mut left = count;
+    if width == 0 {
+        (0..left).for_each(|_| put(0));
+        return Ok(());
+    }
+    while left > 0 {
+        let (mut header, mut shift) = (0u64, 0);
+        loop {
+            let byte = cut(&mut from, 1)?[0];
+            header |= u64::from(byte & 0x7f) << shift;
+            shift += 7;
+            if byte < 0x80 {
+                break;
+            }
+            ensure!(shift < 63, "a run with no end to its length");
+        }
+        if header & 1 == 0 {
+            let mut number = [0u8; 4];
+            let bytes = width.div_ceil(8) as usize;
+            number[..bytes].copy_from_slice(cut(&mut from, bytes)?);
+            let run = ((header >> 1) as usize).min(left);
+            ensure!(run > 0, "a run of nothing");
+            (0..run).for_each(|_| put(u32::from_le_bytes(number)));
+            left -= run;
+            continue;
+        }
+        let run = ((header >> 1) as usize).saturating_mul(8).min(left);
+        ensure!(run > 0, "a run of nothing");
+        // The last stretch may be cut off after the last number.
+        let packed = ((header >> 1) as usize).saturating_mul(width as usize).min(from.len());
+        let packed = cut(&mut from, packed)?;
+        ensure!(packed.len() * 8 >= run * width as usize, "a page that ends early");
+        let (mut held, mut bits, mut next) = (0u64, 0, packed.iter());
+        for _ in 0..run {
+            while bits < width {
+                held |= u64::from(*next.next().context("a page that ends early")?) << bits;
+                bits += 8;
+            }
+            put((held & ((1u64 << width) - 1)) as u32);
+            held >>= width;
+            bits -= width;
+        }
+        left -= run;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -771,6 +1028,8 @@ pub(crate) mod tests {
         // Of the columns that are read, and those alone.
         assert_eq!(rows_at_once(&long.metadata, 0, |column| column == "body", READ_ROWS), READ_ROWS);
         assert_eq!(rows_at_once(&long.metadata, 0, |column| column == "resource_attributes", READ_ROWS), 64);
+        // Of a file that does not say it: its rows may be a few long ones.
+        assert_eq!(rows_at_once(&not_said(&long.metadata), 0, |_| true, READ_ROWS), READ_MIXED);
 
         // An ordinary file asks for nothing, nor one whose rows are many
         // and not long; one whose footer does not say is read by the few.
@@ -787,23 +1046,91 @@ pub(crate) mod tests {
         assert_eq!((widest_read(&by_pages, 0), wide(&by_pages)), (Some(10_000_000), false));
     }
 
-    /// Rows are as many as hold no more than the room wherever they lie: a
-    /// few long pages among short ones count for what they are.
+    /// A footer as an earlier release writes it, without how many rows of a
+    /// long column are read at one time.
+    pub(crate) fn not_said(footer: &ParquetMetaData) -> ParquetMetaData {
+        let kept = footer.file_metadata().key_value_metadata().map(|all| all.iter().filter(|said| said.key != WIDE_KEY).cloned().collect());
+        footer.clone().into_builder().set_key_value_metadata(kept).build()
+    }
+
+    /// 400 rows under a resource that says one thing of 8 MB, between twice
+    /// 20,000 under one that does not.
+    pub(crate) fn long_among_short() -> arrow::array::RecordBatch {
+        let mut rows = Rows::new(Shape::Otel);
+        rows.note_sources();
+        for (long, count) in [(3, 20_000), (8_000_000, 400), (3, 20_000)] {
+            let resource = message(&[(1, &message(&[(1, &attribute(b"k", &text(&b"x".repeat(long))))]))]);
+            rows.decode(&saying(Shape::Otel, &[&[], &resource, &[], &[]], count, &[]));
+        }
+        rows.finish().0
+    }
+
+    /// Whoever writes rows again reads as few of them at one time: the rows
+    /// of a row group that is put together with others among them, whose
+    /// 400 megabytes fit in a column and are no less held at one time.
     #[test]
-    fn rows_fit_wherever_they_lie_among_the_pages() {
-        // A row group of any length whose rows are short enough.
-        assert_eq!(fits(&vec![(1_000, 1_000_000); 500], 8_192, 40_000_000), 8_192);
-        // Two pages of long rows side by side, among short ones.
-        let mut pages = vec![(1_000, 1_000); 100];
-        (pages[50], pages[51]) = ((1_000, 100_000_000), (1_000, 100_000_000));
-        assert_eq!(fits(&pages, 8_192, 201_000_000), 8_192);
-        assert_eq!(fits(&pages, 8_192, 199_000_000), 128);
-        // One long row of a page is let have all of it, as far as four
-        // times the page's own.
-        assert_eq!(fits(&[(1_000, 100_000_000)], 8_192, 100_000_000), 8_192);
-        assert_eq!(fits(&[(1_000, 100_000_000)], 8_192, 99_000_000), 128);
-        // And there is always one.
-        assert_eq!(fits(&[(10, 100_000_000)], 8_192, 1), 1);
+    fn rows_to_be_written_again_are_read_as_few_at_one_time() {
+        use parquet::arrow::arrow_reader::ArrowReaderOptions;
+        for (batch, most) in [(said_by_resources(Shape::Otel, b"a", 1 << 20, 400), 64), (long_among_short(), 8), (said_by_resources(Shape::Otel, b"a", 10, 400), 400)] {
+            let file = crate::parquet_out::encode(&batch, &crate::parquet_out::writer_properties(&Default::default(), Shape::Otel).unwrap(), 0, Vec::new()).unwrap();
+            let reader = ArrowReaderMetadata::try_new(file.metadata.clone(), ArrowReaderOptions::new()).unwrap();
+            let fits = fits_of(|| file.bytes.clone(), &file.metadata, 0);
+            let read: Vec<usize> = rows_of(file.bytes.clone(), reader, 0, &fits, READ_ROWS).unwrap().map(|batch| batch.unwrap().num_rows()).collect();
+            assert_eq!((read.iter().sum(), read.iter().max()), (batch.num_rows(), Some(&most)));
+        }
+    }
+
+    /// Long rows among short ones: how many are read at one time goes by the
+    /// longest of them, wherever they stand and whatever a question passes
+    /// over. 400 rows of 8 MB between twice 20,000 short ones are 80 KB a
+    /// row on average, and are read by a scan of all the rows and by one of
+    /// those alone, which either overflowed by the average. The file says
+    /// it; of one that does not, fewer are read.
+    #[test]
+    fn long_rows_among_short_ones_are_read_as_many_at_a_time_as_they_fit() {
+        use parquet::arrow::arrow_reader::{ParquetRecordBatchReaderBuilder, RowSelection, RowSelector};
+        let batch = long_among_short();
+        for version in [parquet::file::properties::WriterVersion::PARQUET_1_0, parquet::file::properties::WriterVersion::PARQUET_2_0] {
+            let props = crate::parquet_out::writer_properties_builder(&Default::default(), Shape::Otel).unwrap().set_writer_version(version).build();
+            let file = crate::parquet_out::encode(&batch, &props, 0, Vec::new()).unwrap();
+            let footer = &file.metadata;
+            let at_once = [footer, &not_said(footer)].map(|footer| rows_at_once(footer, 0, |_| true, READ_ROWS));
+            assert_eq!((footer.num_row_groups(), at_once), (1, [(64 << 20) / 8_000_000, READ_MIXED]));
+            let read = |at_once, chosen: Vec<RowSelector>| {
+                let reader = ParquetRecordBatchReaderBuilder::try_new(file.bytes.clone()).unwrap().with_batch_size(at_once).with_row_selection(RowSelection::from(chosen)).build().unwrap();
+                reader.into_iter().try_fold(0, |rows, batch| batch.map(|batch| rows + batch.num_rows()))
+            };
+            let alone = || vec![RowSelector::skip(20_000), RowSelector::select(400), RowSelector::skip(20_000)];
+            for at_once in at_once {
+                assert_eq!((read(at_once, vec![RowSelector::select(40_400)]).unwrap(), read(at_once, alone()).unwrap()), (40_400, 400));
+            }
+            assert!(read(400, alone()).is_err_and(|err| err.to_string().contains("overflow")));
+            // And what the pages say of each row is what it holds.
+            let at = footer.row_group(0).columns().iter().position(|column| column.column_path().string() == "resource_attributes.key_value.value").unwrap();
+            let held = lengths(Arc::new(file.bytes.clone()), footer, 0, at).unwrap();
+            assert!(held.len() == 40_400 && held.iter().enumerate().all(|(row, &bytes)| (bytes >= 8_000_000) == (20_000..20_400).contains(&row)));
+            assert_eq!(Some(held.iter().sum::<u64>()), widest_read(footer, 0));
+        }
+    }
+
+    /// What a file says of its long columns is of the row group and of the
+    /// column it names, and of several put together the fewest.
+    #[test]
+    fn a_file_says_how_many_rows_of_a_long_column_are_read_at_one_time() {
+        let of = |path: &str, rows| (path.to_string(), rows);
+        let said = fits_said(&[(0, vec![of("a.b", 70)]), (1, Vec::new()), (2, vec![of("a.b", 9), of("c", 5)]), (2, vec![of("a.b", 0)])]).unwrap();
+        assert_eq!((said.as_str(), fits_said(&[(0, Vec::new())])), ("0 70 a.b,2 9 a.b,2 5 c,2 0 a.b", None));
+        let file = crate::parquet_out::encode(&said_by_resources(Shape::Otel, b"a", 10, 10), &crate::parquet_out::writer_properties(&Default::default(), Shape::Otel).unwrap(), 0, Vec::new()).unwrap();
+        let (group, at) = (file.metadata.row_group(0).clone(), 5);
+        let path = group.column(at).column_path().string();
+        let kept = |said: &str| {
+            let named = |value: &str| parquet::file::metadata::KeyValue::new(WIDE_KEY.to_string(), Some(value.to_string()));
+            let marked = parquet::file::metadata::KeyValue::new(WIDE_KEY.to_string(), None);
+            ParquetMetaData::clone(&file.metadata).into_builder().set_row_groups(vec![group.clone(); 3]).set_key_value_metadata(Some(vec![marked, named(&said.replace("a.b", &path))])).build()
+        };
+        let footer = kept(&said);
+        assert_eq!([0, 1, 2].map(|group| fit_said(&footer, group, at)), [Some(70), None, Some(1)]);
+        assert_eq!((fit_said(&footer, 0, at - 1), fit_said(&kept("0 x a.b,what,0"), 0, at)), (None, None));
     }
 
     pub(crate) fn message(fields: &[(u32, &[u8])]) -> Vec<u8> {

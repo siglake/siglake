@@ -41,7 +41,7 @@ use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
 use arrow::ipc::CompressionType;
 use bytes::Bytes;
 use object_store::ObjectStoreExt;
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::basic::Compression;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::WriterProperties;
@@ -208,8 +208,8 @@ fn put_by(mut from: mpsc::Receiver<Read>, shape: Shape, dir: Option<&Path>, size
         let said = reader.metadata().row_group(group);
         let read_rows = sizes.read_rows_of(said.num_rows(), said.total_byte_size());
         // Those bytes are of strings that are stored once for many rows.
-        let read_rows = crate::room::rows_at_once(reader.metadata(), group, |_| true, read_rows);
-        let batches = ParquetRecordBatchReaderBuilder::new_with_metadata(window, reader).with_row_groups(vec![group]).with_batch_size(read_rows).build().with_context(|| format!("read row group {group} of {path}"))?;
+        let fits = crate::room::fits_of(|| window.view(), reader.metadata(), group);
+        let batches = crate::room::rows_of(window, reader, group, &fits, read_rows).with_context(|| format!("read row group {group} of {path}"))?;
         for batch in batches {
             let batch = batch.with_context(|| format!("read row group {group} of {path}"))?;
             if batch.num_rows() == 0 {

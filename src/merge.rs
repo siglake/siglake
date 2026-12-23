@@ -34,7 +34,7 @@ use futures_util::future::{BoxFuture, FutureExt};
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use object_store::path::Path as StorePath;
 use object_store::ObjectStoreExt;
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::arrow_writer::{compute_leaves, ArrowColumnWriter, ArrowRowGroupWriterFactory};
 use parquet::column::writer::ColumnCloseResult;
 use parquet::errors::ParquetError;
@@ -1598,7 +1598,7 @@ impl Window {
     }
 
     /// The same bytes for another to read, their room still this one's.
-    fn view(&self) -> Window {
+    pub(crate) fn view(&self) -> Window {
         Window { base: self.base, bytes: self.bytes.clone(), _room: None }
     }
 
@@ -3255,17 +3255,19 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
     let mut encoders: Option<(ArrowRowGroupWriterFactory, arrow::datatypes::SchemaRef)> = None;
     // The row group being put together: a writer a column.
     let mut open: Option<Vec<ArrowColumnWriter>> = None;
-    let (mut i, mut again_rows) = (0usize, 0u64);
+    let (mut i, mut again_rows, mut long) = (0usize, 0u64, Vec::new());
     for (s, footer) in footers.iter().enumerate() {
         let page_index = footer.page_index();
         for (g, group) in footer.row_groups().iter().enumerate() {
             let window = part(s, g)?;
+            // How many of its rows are read at one time is said of the row
+            // group it is written to.
+            let fits = room::fits_of(|| window.view(), footer, g);
             if again[i] {
                 if readers[s].is_none() {
                     readers[s] = Some(ArrowReaderMetadata::try_new(Arc::new(ParquetMetaData::clone(footer)), ArrowReaderOptions::new()).with_context(|| format!("read the columns of {}", paths[s]))?);
                 }
                 let reader = readers[s].clone().context("a source with nothing to read it by")?;
-                let at_once = room::rows_at_once(footer, g, |_| true, room::READ_ROWS);
                 if encoders.is_none() {
                     let schema = joined.as_ref().map_or(reader.schema(), |joined| &joined.arrow).clone();
                     encoders = Some((ArrowRowGroupWriterFactory::try_new(&writer, schema.clone())?, schema));
@@ -3275,7 +3277,7 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
                     open = Some(factory.create_column_writers(writer.flushed_row_groups().len())?);
                 }
                 let columns = open.as_mut().context("no row group to write rows to")?;
-                let batches = ParquetRecordBatchReaderBuilder::new_with_metadata(window.view(), reader).with_row_groups(vec![g]).with_batch_size(at_once).build()?;
+                let batches = room::rows_of(window.view(), reader, g, &fits, room::READ_ROWS)?;
                 for batch in batches {
                     let batch = batch.with_context(|| format!("read row group {g} of {}", paths[s]))?;
                     // The rows of a source without a map the file has
@@ -3298,6 +3300,7 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
                     }
                 }
                 again_rows += group.num_rows() as u64;
+                long.push((writer.flushed_row_groups().len(), fits));
                 if ends[i] {
                     let mut columns = open.take().context("no row group to end")?;
                     copies.end(schema, &mut columns)?;
@@ -3308,6 +3311,7 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
                     row_group.close()?;
                 }
             } else {
+                long.push((writer.flushed_row_groups().len(), fits));
                 let mut row_group = writer.next_row_group()?;
                 // Each column of the file from where the source has it.
                 let all: Vec<Option<usize>>;
@@ -3355,6 +3359,9 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
     };
     if let Some(arrow_schema) = arrow_schema {
         writer.append_key_value_metadata(KeyValue::new(parquet::arrow::ARROW_SCHEMA_META_KEY.to_string(), arrow_schema));
+    }
+    if let Some(said) = room::fits_said(&long) {
+        writer.append_key_value_metadata(KeyValue::new(room::WIDE_KEY.to_string(), said));
     }
     // And what each row group's copy of the short attributes is without.
     if let Some(said) = copies.footer() {
@@ -6379,6 +6386,25 @@ pub(crate) mod tests {
         for together in [few_rows_many_bytes, full_by_bytes, both] {
             let built = build_as(&sources, Shape::Otel, together).unwrap();
             assert!(rows_of(&built.data) == wanted && built.index == copied.index, "{together:?}");
+        }
+    }
+
+    /// A merged file says how many rows of a long column are read at one time
+    /// as its sources do, of the row group that it has them in; and of those
+    /// of an earlier release, which do not say it, by their pages.
+    #[test]
+    fn a_merged_file_says_how_many_rows_are_read_at_one_time() {
+        let long = source(&room::tests::long_among_short(), "");
+        let mut unsaid = long.data.to_vec();
+        let at = unsaid.windows(room::WIDE_KEY.len()).rposition(|bytes| bytes == room::WIDE_KEY.as_bytes()).unwrap();
+        unsaid[at] = b'-';
+        let short = || source(&room::tests::said_by_resources(Shape::Otel, b"a", 10, 100), "");
+        for data in [long.data, unsaid.into()] {
+            let sources = [short(), short(), Source { data, file: long.file.clone(), index: None }];
+            let built = build_as(&sources, Shape::Otel, Together::default()).unwrap();
+            let footer = &built.metadata;
+            let at_once: Vec<_> = (0..footer.num_row_groups()).map(|g| (footer.row_group(g).num_rows(), room::rows_at_once(footer, g, |_| true, room::READ_ROWS))).collect();
+            assert_eq!(at_once, [(200, room::READ_ROWS), (40_400, 8)]);
         }
     }
 

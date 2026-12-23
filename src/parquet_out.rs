@@ -742,6 +742,66 @@ fn kept_once(batch: &RecordBatch, props: &WriterProperties) -> Option<WriterProp
     made.map(WriterPropertiesBuilder::build)
 }
 
+/// The strings of a column of a map as a batch keeps them: once each, and of
+/// each row the numbers of its own.
+struct Said<'a> {
+    of_rows: &'a [i32],
+    numbers: &'a [i32],
+    lengths: &'a [i32],
+}
+
+impl<'a> Said<'a> {
+    /// Those of the maps of `batch`, each by its place in a file.
+    fn of(batch: &'a RecordBatch) -> impl Iterator<Item = (ColumnPath, Said<'a>)> {
+        let maps = batch.schema_ref().fields().iter().zip(batch.columns()).filter_map(|(field, column)| Some((field, column.as_map_opt()?)));
+        maps.flat_map(|(field, map)| [("key", map.keys()), ("value", map.values())].map(|(leaf, strings)| (field, map, leaf, strings))).filter_map(|(field, map, leaf, strings)| {
+            let strings = strings.as_dictionary_opt::<Int32Type>()?;
+            let kept = strings.values().as_string_opt::<i32>()?;
+            let path = ColumnPath::new(vec![field.name().clone(), "key_value".to_string(), leaf.to_string()]);
+            Some((path, Said { of_rows: map.value_offsets(), numbers: strings.keys().values(), lengths: kept.value_offsets() }))
+        })
+    }
+
+    /// The strings of these rows.
+    fn numbers(&self, rows: std::ops::Range<usize>) -> &'a [i32] {
+        &self.numbers[self.of_rows[rows.start] as usize..self.of_rows[rows.end] as usize]
+    }
+
+    /// A string's bytes in a dictionary's page: its own and its length's.
+    fn length(&self, number: i32) -> usize {
+        (self.lengths[number as usize + 1] - self.lengths[number as usize]) as usize + 4
+    }
+
+    /// What the strings of these rows come to, written each in its row.
+    fn in_full(&self, rows: std::ops::Range<usize>) -> usize {
+        self.numbers(rows).iter().map(|&number| self.length(number)).sum()
+    }
+}
+
+/// What a file of the rows of `batch` in row groups with these ends says of
+/// its long columns ([`crate::room::WIDE_KEY`]): of those that a row group
+/// holds more of than a batch does once it is read, how many rows are read at
+/// one time. A batch holds no more itself but of what it keeps once.
+fn long_rows(batch: &RecordBatch, ends: &[usize]) -> Vec<(usize, Vec<(String, usize)>)> {
+    let most = crate::room::BATCH_BYTES;
+    let mut long: Vec<(usize, Vec<(String, usize)>)> = Vec::new();
+    for (path, said) in Said::of(batch) {
+        // As good as no batch is asked more than this.
+        let longest = (1..said.lengths.len()).map(|number| said.length(number as i32 - 1)).max().unwrap_or(0);
+        if said.numbers.len().saturating_mul(longest) <= most {
+            continue;
+        }
+        for (group, &end) in ends.iter().enumerate() {
+            let rows = if group > 0 { ends[group - 1] } else { 0 }..end;
+            if said.in_full(rows.clone()) > most {
+                let held = rows.map(|row| (said.in_full(row..row + 1) - 4 * said.numbers(row..row + 1).len()) as u64).collect();
+                long.push((group, vec![(path.string(), crate::room::fit_of(held, crate::room::READ_ROWS))]));
+            }
+        }
+    }
+    long
+}
+
 /// `properties` for the rows of `groups`, which are read to be written again
 /// ([`crate::merge`], [`crate::fold`]): rows as they are read have no
 /// dictionary, so a column whose strings come to [`REPEATED`] times what the
@@ -826,11 +886,18 @@ pub fn encode_as(batch: &RecordBatch, props: &WriterProperties, size_hint: usize
     for (key, value) in footer {
         writer.append_key_value_metadata(KeyValue::new(key, value));
     }
+    // The row groups are counted once the last of them is ended.
+    writer.flush()?;
+    let mut ends = Vec::new();
+    for group in writer.flushed_row_groups() {
+        ends.push(ends.last().unwrap_or(&0) + group.num_rows() as usize);
+    }
+    if let Some(said) = crate::room::fits_said(&long_rows(batch, &ends)) {
+        writer.append_key_value_metadata(KeyValue::new(crate::room::WIDE_KEY.to_string(), said));
+    }
     if !long_keys.is_empty() {
         // Every row group of the file has the copy, and the footer says
-        // of each what the copy is without: the row groups are counted
-        // once the last of them is ended.
-        writer.flush()?;
+        // of each what the copy is without.
         let groups = writer.flushed_row_groups().len();
         let of = |long_keys: Vec<String>| crate::batch::ShortCopy { row_groups: vec![Some((0..long_keys.len() as u32).collect()); groups], long_keys };
         let said = crate::batch::ShortFooter { maps: long_keys.into_iter().map(|(map, keys)| (map, of(keys))).collect() };
