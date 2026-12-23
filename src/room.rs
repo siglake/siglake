@@ -643,6 +643,9 @@ impl Room {
         let above = if whom > 0 { self.around[whom - 1].most } else { 0 };
         let most = above + bytes * self.of_around;
         self.around[whom] = Said { bytes, most, ..Said::default() };
+        // Nor is what rows of others were found to add a measure of its own:
+        // those of a log or a trace stand under no metric that says so.
+        self.around[whom + 1..].fill(Said::default());
         self.each = most + EACH_ROW;
     }
 
@@ -1660,6 +1663,44 @@ pub(crate) mod tests {
                 }
             }
             assert_eq!(put, 420);
+        }
+    }
+
+    /// Rows under a scope that says nothing are no measure of those of the
+    /// next, nor a resource's of the next one's: 996,253 empty records before
+    /// 52,323 under a scope with a name of 20,000 bytes were let in with a
+    /// gigabyte of that name, and ended the server, at each start too.
+    #[test]
+    fn rows_of_others_are_no_measure_of_those_that_say_more() {
+        const MOST: usize = 2_000_000;
+        let long = vec![b'n'; 20_000];
+        let [once, second, third] = [1, 2, 3].map(|field| message(&[(field, &long[..])]));
+        let service = message(&[(1, &message(&[(1, &attribute(b"service.name", &text(&long)))]))]);
+        for shape in SHAPES {
+            // By what level it is said, and what: the resource's service and
+            // schema address, the scope's name, version and schema address,
+            // and a metric's name, description and unit.
+            let mut says = vec![(0, 1, service.clone()), (0, 1, third.clone()), (1, 2, message(&[(1, &once)])), (1, 2, message(&[(1, &second)])), (1, 2, third.clone())];
+            if shape == Shape::Metrics {
+                says.extend([&once, &second, &third].map(|says| (2, 3, says.clone())));
+            }
+            for (levels, by, said) in says {
+                let mut around: [&[u8]; 4] = [&[]; 4];
+                let few = saying(shape, &around, 5_000, &[]);
+                around[by] = &said;
+                let body = joined(levels, &few, &saying(shape, &around, 400, &[]));
+                let (mut rows, mut place, mut put) = (Rows::new(shape), Place::default(), 0);
+                loop {
+                    let (more, last) = rows.decode_from(&body, &mut place, MOST);
+                    assert!(more > 0 && rows.bytes() <= MOST, "{shape}, {by}: {more} rows of {} bytes", rows.bytes());
+                    put += more;
+                    rows.finish();
+                    if last {
+                        break;
+                    }
+                }
+                assert_eq!(put, 5_400, "{shape}, {by}");
+            }
         }
     }
 
