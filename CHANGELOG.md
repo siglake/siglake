@@ -59,13 +59,17 @@
   what questions take is counted, and the one that holds the most is given up
   where the reader comes near the end of its memory. `select count(distinct
   body)` over 180,000 different texts of 100 KB, 18 GB of them, is one on a
-  reader of 48 GiB: it was answered before these changes, and held 36 to 41
-  GiB. A sort asks for about twice what it holds, so some are refused with
-  less in hand: `select distinct v ... order by v limit 1000` over 1,500
-  values of 3 MB on a reader of 32 GiB, and over 1,000 of them on one of 16
-  GiB, which were answered at 21 and 14 GiB. Ask for fewer rows or a lower
-  `limit`, or give the reader more memory (`--questions-memory-mib` where it
-  has it). Why is under Fixed.
+  reader of 48 GiB: 1.0.1 answered it and held 40 to 43 GiB, and it is
+  answered now in 5 of 9 runs, at 29 to 31 GiB. A sort asks for about twice
+  what it holds, so one may be refused at half of the reader's memory: `select
+  distinct v ... order by v limit 1000` over 1,000 values of 3 MB on a reader
+  of 16 GiB, which 1.0.1 answered or refused with nearly all of it in hand.
+  And the 10,000 latest keys by `max`, of keys of 4,200 bytes, were refused by
+  a reader of 8 GiB in 11 of 180 runs with nobody else asking, and in none of
+  60 by one of 16 GiB. Ask for fewer rows or a lower `limit`, or give the
+  reader more memory (`--questions-memory-mib` where it has it: at three
+  quarters of the memory the first two were answered, asked alone). Why is
+  under Fixed.
 - **A gzip body with bytes after its end is refused** (400, or 413 where
   the last four of them say a size that is too large), where 1.0.1 passed
   over them: a new line that a script put after the compressed bytes, for
@@ -2773,18 +2777,18 @@
     `--questions-memory-mib` does not help.
   - A grouping by long keys on a small reader. Where one key in eleven is of
     39,000 bytes and those come first in order, one question for the first
-    1,000 ended a reader of 4 GiB in 10 of 220 runs, and 1.0.1 in 10 of 10; it
+    1,000 ended a reader of 4 GiB in 11 of 268 runs, and 1.0.1 in 10 of 10; it
     is given up in the others. What the grouping kept is written out and
     copied in one step at its end, a gigabyte in a tenth of a second, after
     the reader was past its mark. So it is where there is no room for the best
     groups and every group is kept. Of values of 3,900 bytes, sixteen askers
-    at once of the first 10,000 ended a reader of 8 GiB in 1 of 13 runs, and
-    this release's program before these changes in 3 of 3. A reader of 4 GiB
-    that serves groupings over long keys can set `--memory-full-mib` to three
-    quarters of its memory (3072): the question that could end it was then
-    refused in order in 80 of 80 runs. With 16 heavy questions at once, one of
-    them may be refused that would have been answered. No other size was
-    measured.
+    at once of the first 10,000 are mostly refused by a reader of 8 GiB, and
+    ended it in 2 of some 70 runs; this release's program before these changes
+    was ended in 3 of 3. A reader of 4 GiB that serves groupings over long
+    keys can set `--memory-full-mib` to three quarters of its memory (3072):
+    none of 92 runs of the question that could end it did so then. With 16
+    heavy questions at once, one of them may be refused that would have been
+    answered. No other size was measured.
 
   "What a question may take" in docs/sql-endpoint.md says what to give such a
   reader.

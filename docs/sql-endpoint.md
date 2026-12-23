@@ -755,11 +755,11 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   `--memory-full-mib`, which refuses more of them and sooner: sixteen askers
   at once of the first 10,000 of two million values of 3,900 bytes had a
   reader of 8 GiB hold 7.5 GiB at the most at 7,168, with 11 of 80 answered,
-  and up to 7.9 GiB at its default, with 42 of 160. A reader of 4 GiB that
-  serves groupings over long keys can set it to three quarters of its memory
-  (3072): the question that could end it (the first 1,000 of two million keys,
-  one in eleven of them of 39,000 bytes and those first in order) was then
-  refused in order in 80 of 80 runs, against 10 readers ended in 220 at the
+  and up to 7.9 GiB at its default, with 42 of 160; in some 70 such runs in
+  all two readers were ended. A reader of 4 GiB that serves groupings over
+  long keys can set it to three quarters of its memory (3072): the first 1,000
+  of two million keys, one in eleven of them of 39,000 bytes and those first
+  in order, ended it in none of 92 runs then, against 11 of 268 at the
   default. With 16 heavy questions at once, one of them may be refused that
   would have been answered. No other size was measured.
 - **Questions at once** is four for each thread the reader answers with
