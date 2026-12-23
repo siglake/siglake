@@ -3238,8 +3238,7 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
             if let Some(column) = first.row_groups().first().and_then(|g| g.columns().first()) {
                 properties = properties.set_compression(column.compression());
             }
-            let groups = footers.iter().flat_map(|f| (0..f.num_row_groups()).map(move |g| (*f, g))).zip(&again).filter_map(|(group, again)| again.then_some(group));
-            crate::parquet_out::kept_again(properties, groups).build()
+            properties.build()
         }
     };
 
@@ -6432,14 +6431,16 @@ pub(crate) mod tests {
         let sources = [Source { data: built.data.clone(), ..source(b"a", 1 << 20, 400) }, source(b"f", 1 << 20, 400)];
         assert_eq!(build_as(&sources, Shape::Otel, Together::default()).unwrap().again_rows, 800);
 
-        // Each value is once in the row group, as its source has it, though
-        // together they are more than a dictionary mostly is let be (8 MiB,
-        // whatever the sources' writer was told).
-        let ten: Vec<Source> = b"abcdefghij".iter().map(|letter| source(&[*letter], 1 << 20, 100)).collect();
-        let built = build_as(&ten, Shape::Otel, Together::default()).unwrap();
-        assert_eq!((groups(&built), read(&built.data, &built.metadata)), (vec![1_000], 1_000));
-        let unpacked = built.metadata.row_group(0).total_byte_size();
-        assert!(unpacked < 11 << 20, "{unpacked} bytes");
+        // Each value is once in the row group, as its source has it, as far as
+        // a dictionary is let be (8 MiB), and in full from there on.
+        for (letters, most) in [(b"abcdefg".as_slice(), 8 << 20), (b"abcdefghij", 1_000 << 20)] {
+            let sources: Vec<Source> = letters.iter().map(|letter| source(&[*letter], 1 << 20, 100)).collect();
+            let built = build_as(&sources, Shape::Otel, Together::default()).unwrap();
+            let rows = 100 * letters.len();
+            assert_eq!((groups(&built), read(&built.data, &built.metadata)), (vec![rows as i64], rows));
+            let unpacked = built.metadata.row_group(0).total_byte_size();
+            assert!(unpacked < most, "{unpacked} bytes");
+        }
 
         // It is the rows read at one time that are looked at, and not the
         // row group: of 9,000 rows each these are one, though they hold

@@ -27,7 +27,7 @@ use crate::batch::{date_of_day, day_runs, late_rows, BatchInfo, Partition, Shape
 use crate::index::{self, IndexSet};
 use crate::metrics::Metrics;
 use crate::otlp::Rows;
-use crate::parquet_out::{encode, late_rows_apart, sort_by_service_apart, sort_by_time_apart, sort_points_apart, sort_spans_apart, writer_properties, ParquetOptions, RowOrder};
+use crate::parquet_out::{encode_in, late_rows_apart, sort_by_service_apart, sort_by_time_apart, sort_points_apart, sort_spans_apart, writer_properties, Groups, ParquetOptions, RowOrder};
 use crate::room::Place;
 use crate::sink::{FileJob, Uploader};
 
@@ -1115,7 +1115,9 @@ impl Worker {
             // Indexes refer to rows by position, so they are built on the
             // rows in their final order.
             let t = Instant::now();
-            let (indexes, rows) = index::build_within(&batch, self.cfg.shape, &self.cfg.index, self.cfg.parquet.row_group_rows, self.cfg.max_file_terms, scratch)?;
+            let groups = Groups::of(&batch, &self.props);
+            let (indexes, rows) = index::build_within(&batch, self.cfg.shape, &self.cfg.index, &groups.ends, self.cfg.max_file_terms, scratch)?;
+            let groups = groups.first(rows);
             held = held.max(indexes.stats.table_terms);
             let (batch, info) = match rows < batch.num_rows() {
                 false => (batch, info),
@@ -1162,7 +1164,7 @@ impl Worker {
             }
 
             let t = Instant::now();
-            let file = encode(&batch, &self.props, *size_hint + *size_hint / 8, indexes.footer)?;
+            let file = encode_in(&batch, &groups, *size_hint + *size_hint / 8, indexes.footer, crate::batch::short_copies_made())?;
             drop(batch);
             m.encode_ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
             m.files_encoded.fetch_add(1, Relaxed);
@@ -1428,6 +1430,52 @@ mod tests {
         // Nine tenths of the most a batch may hold, each byte of it sent.
         let said = saying(Shape::Otel, &[&[], &[], &[], &[]], 100, &message(&[(6, &attribute(b"own", &text(&b"t".repeat(9_000))))]));
         assert_eq!(files_of(Shape::Otel, vec![said]), (vec![100], 0));
+    }
+
+    /// Where row groups end for the strings they keep once the file's index is
+    /// that of those row groups, each with its own bloom, and whoever cuts a
+    /// file at what an index may hold cuts both alike.
+    #[test]
+    fn a_file_is_indexed_by_the_row_groups_it_has() {
+        use crate::room::tests::{attribute, message, saying, text};
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let pod = |pod: usize| {
+            let says = message(&[(1, &message(&[(1, &attribute(b"pod", &text(crate::batch::noise(pod, 2_000).as_bytes())))]))]);
+            (0..40).map(|row| saying(Shape::Otel, &[&[], &says, &[], &[]], 1, &message(&[(5, &text(text_of(40 * pod + row, if pod < 300 { 3 } else { 4 }).as_bytes()))]))).collect::<Vec<_>>().concat()
+        };
+        // The second row group has more terms than that, and the first has not.
+        for most_terms in [0, 35_000] {
+            let parquet = ParquetOptions { dictionary_page_bytes: 500_000, ..ParquetOptions::default() };
+            let (mut worker, metrics, files) = worker_alone(&rt, PipelineConfig { parquet, max_file_terms: most_terms, ..PipelineConfig::default() });
+            worker.cfg.index.trigram = Some(index::Flavor::Fast);
+            let set = worker.cfg.index.clone();
+            let (tx, rx) = flume::bounded(1);
+            worker.rx = rx;
+            metrics.queue_depth.fetch_add(1, Relaxed);
+            let payload: Vec<u8> = (0..1_000).flat_map(pod).collect();
+            tx.send(Segment { from: Vec::new(), keys: Vec::new(), bytes: payload.len(), records: 40_000, payloads: vec![payload.into()], created: Instant::now(), wal_path: None, logged: 0, permit: None, synced: None }).unwrap();
+            drop(tx);
+            worker.run();
+            let files: Vec<_> = files.iter().collect();
+            assert_eq!((files.len() > 1, files.iter().map(|file| file.rows).sum::<u64>()), (most_terms > 0, 40_000));
+            for (n, file) in files.into_iter().enumerate() {
+                let (bytes, stored) = file.kept.clone().unwrap();
+                let back = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap().with_batch_size(1 << 20).build().unwrap();
+                let back: Vec<_> = back.map(|batch| batch.unwrap()).collect();
+                let back = arrow::compute::concat_batches(&back[0].schema(), &back).unwrap();
+                let mut ends = Vec::new();
+                for group in file.metadata.row_groups() {
+                    ends.push(ends.last().unwrap_or(&0) + group.num_rows() as usize);
+                }
+                assert!(ends.len() >= 2 || n > 0, "{ends:?}");
+                let said = file.metadata.file_metadata().key_value_metadata().unwrap();
+                let (again, _) = index::build_within(&back, Shape::Otel, &set, &ends, 0, &mut index::Scratch::default()).unwrap();
+                for (key, value) in &again.footer {
+                    assert_eq!(said.iter().find(|said| said.key == *key).and_then(|said| said.value.as_ref()), Some(value), "{key}");
+                }
+                assert!(again.footer.iter().any(|(key, _)| key == index::TRIGRAM_ROWGROUP_BLOOMS_KEY) && stored.is_some());
+            }
+        }
     }
 
     /// What is malformed in a resource is mended for every file that its

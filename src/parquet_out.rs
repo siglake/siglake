@@ -709,37 +709,83 @@ pub fn short_footer(footer: &ParquetMetaData) -> Option<crate::batch::ShortFoote
     crate::batch::ShortFooter::read(text, footer.num_row_groups(), |name| columns.iter().any(|column| column.name() == name))
 }
 
-/// The properties of a file of `batch` where `props` would have it write in
-/// each row a long string that the batch keeps once. A dictionary longer than
-/// its limit is given up, and the strings that come after are written each in
-/// full; and of strings that come numbered the writer asks after every 1,024
-/// how long the page has become. So a value of 50 MB that a resource says was
-/// 50 GB of memory before the first page of it ended. The dictionary of such
-/// a column is let be as long as it is, which is what the batch holds. So is
-/// that of shorter ones which in full would come to [`REPEATED`] times it: of
-/// the rows of a thousand pods with 10 KB of their own each a file was 7.5
-/// GB, and of 8 KB each, a dictionary just within its limit, 18 MB.
-fn kept_once(batch: &RecordBatch, props: &WriterProperties) -> Option<WriterProperties> {
-    let mut made: Option<WriterPropertiesBuilder> = None;
-    for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
-        let Some(map) = column.as_map_opt() else { continue };
-        for (leaf, strings) in [("key", map.keys()), ("value", map.values())] {
-            let Some(strings) = strings.as_dictionary_opt::<Int32Type>() else { continue };
-            let Some(kept) = strings.values().as_string_opt::<i32>() else { continue };
-            let path = ColumnPath::new(vec![field.name().clone(), "key_value".to_string(), leaf.to_string()]);
-            if kept.value_data().len() + 4 * kept.len() < props.column_dictionary_page_size_limit(&path) {
-                continue;
-            }
-            // Any others are written in full from there on, as they were.
-            let length = |ends: &[i32]| (ends[1] - ends[0]) as usize;
-            let long = kept.value_offsets().windows(2).any(|ends| length(ends) > crate::batch::REPEATED_BYTES);
-            let in_full = || strings.keys().values().iter().map(|&number| length(&kept.value_offsets()[number as usize..])).sum::<usize>();
-            if long || in_full() >= REPEATED * kept.value_data().len() {
+/// How the rows of a file are written: where its row groups end, and by which
+/// properties.
+#[derive(Debug, Clone)]
+pub struct Groups {
+    /// The rows before the end of each row group.
+    pub ends: Vec<usize>,
+    pub props: WriterProperties,
+}
+
+impl Groups {
+    /// Those of the file's first `rows` rows, which are a file of their own.
+    pub fn first(mut self, rows: usize) -> Groups {
+        self.ends.retain(|&end| end < rows);
+        self.ends.push(rows);
+        self
+    }
+
+    /// How the rows of `batch` are written where `props` would have a file
+    /// write in each row a long string that the batch keeps once. A
+    /// dictionary longer than its limit is given up, and the strings that
+    /// come after are written each in full; and of strings that come numbered
+    /// the writer asks after every 1,024 how long the page has become. So a
+    /// value of 50 MB that a resource says was 50 GB of memory before the
+    /// first page of it ended, and of the rows of a thousand pods with 10 KB
+    /// of their own each a file was 7.5 GB, where of 8 KB each, a dictionary
+    /// just within its limit, it was 18 MB.
+    ///
+    /// So a row group ends before the strings its rows say, each once, are
+    /// longer than that limit, and its dictionary is never given up. Whoever
+    /// reads one row of it reads the dictionary first, whole: a row group is
+    /// never let hold a longer one for being smaller on disk, but up to
+    /// [`LONGER`] times the limit, where its rows say too little again within
+    /// it. Where that is so of rows that say too little again in any case, a
+    /// column is written in full past the limit, as any other is, if its
+    /// strings are not long ([`in_full_is_little`]); of long ones as many are
+    /// kept as it takes.
+    pub fn of(batch: &RecordBatch, props: &WriterProperties) -> Groups {
+        let each = props.max_row_group_row_count().unwrap_or(usize::MAX).max(1);
+        let rows = batch.num_rows();
+        let mut ends = even(rows, each);
+        let mut made: Option<WriterPropertiesBuilder> = None;
+        for (path, said) in Said::of(batch) {
+            if let Some(cut) = said.cut(props.column_dictionary_page_size_limit(&path).max(1), each) {
                 made = Some(made.unwrap_or_else(|| props.clone().into_builder()).set_column_dictionary_page_size_limit(path, usize::MAX));
+                ends.extend(cut);
             }
         }
+        ends.sort_unstable();
+        ends.dedup();
+        Groups { ends, props: made.map_or_else(|| props.clone(), WriterPropertiesBuilder::build) }
     }
-    made.map(WriterPropertiesBuilder::build)
+}
+
+/// The ends of row groups of `each` rows.
+pub fn even(rows: usize, each: usize) -> Vec<usize> {
+    (1..=rows.div_ceil(each)).map(|group| group.saturating_mul(each).min(rows)).collect()
+}
+
+/// The bytes from which a string is long: a row group ends for a dictionary
+/// that is mostly of such. The names, versions and ids of a fleet, however many
+/// they are, are written in full past the limit as they always were: that is
+/// little, and packs well.
+const LONG: usize = 512;
+
+/// How many times the limit of a dictionary one may be, at most, where rows
+/// say again too little within the limit and enough within more.
+const LONGER: usize = 4;
+
+/// The fewest rows a row group has on average where row groups end for what a
+/// dictionary holds and could be larger if it were given up.
+const GROUP_ROWS_LEAST: usize = 4 << 10;
+
+/// Whether strings that come to `in_full` bytes written each in its row are
+/// little enough to be written so: as much as a batch holds in any case, or
+/// what rows with no long string come to.
+fn in_full_is_little(in_full: usize, rows: usize) -> bool {
+    in_full <= crate::room::BATCH_BYTES.max(rows.saturating_mul(crate::batch::REPEATED_BYTES))
 }
 
 /// The strings of a column of a map as a batch keeps them: once each, and of
@@ -762,6 +808,16 @@ impl<'a> Said<'a> {
         })
     }
 
+    /// What all the strings come to in a dictionary's page.
+    fn whole(&self) -> usize {
+        (self.lengths[self.lengths.len() - 1] - self.lengths[0]) as usize + 4 * (self.lengths.len() - 1)
+    }
+
+    /// What those come to of them that are long by themselves ([`LONG`]).
+    fn long(&self) -> usize {
+        self.lengths.windows(2).map(|ends| (ends[1] - ends[0]) as usize).filter(|&bytes| bytes >= LONG).sum()
+    }
+
     /// The strings of these rows.
     fn numbers(&self, rows: std::ops::Range<usize>) -> &'a [i32] {
         &self.numbers[self.of_rows[rows.start] as usize..self.of_rows[rows.end] as usize]
@@ -775,6 +831,62 @@ impl<'a> Said<'a> {
     /// What the strings of these rows come to, written each in its row.
     fn in_full(&self, rows: std::ops::Range<usize>) -> usize {
         self.numbers(rows).iter().map(|&number| self.length(number)).sum()
+    }
+
+    /// The ends of the row groups whose dictionaries are kept ([`Groups::of`])
+    /// where one is mostly let be `limit` bytes long. None where they are as
+    /// any column's.
+    fn cut(&self, limit: usize, each: usize) -> Option<Vec<usize>> {
+        let (rows, whole) = (self.of_rows.len() - 1, self.whole());
+        if whole < limit {
+            return None;
+        }
+        let in_full = self.in_full(0..rows);
+        let little = in_full_is_little(in_full, rows);
+        if little && self.long() < whole / 2 {
+            return None;
+        }
+        let mut most = limit;
+        loop {
+            let (cut, written) = self.once_within(most, each);
+            let pays = in_full >= REPEATED * written && (!little || cut.len() * GROUP_ROWS_LEAST <= rows.max(GROUP_ROWS_LEAST));
+            if pays || (!little && most > whole) {
+                return Some(cut);
+            }
+            if little && most >= limit.saturating_mul(LONGER) {
+                return None;
+            }
+            most = most.saturating_mul(2);
+        }
+    }
+
+    /// The ends of row groups of `each` rows at most whose strings, once
+    /// each, are no more than `most` bytes, or are one row's; and what those
+    /// of all the row groups come to.
+    fn once_within(&self, most: usize, each: usize) -> (Vec<usize>, usize) {
+        let mut met = vec![0u32; self.lengths.len() - 1];
+        let (mut ends, mut first, mut held, mut written) = (Vec::new(), 0, 0, 0);
+        let mut more = |row: usize, group: usize| {
+            let mut more = 0;
+            for &number in self.numbers(row..row + 1) {
+                if std::mem::replace(&mut met[number as usize], group as u32 + 1) != group as u32 + 1 {
+                    more += self.length(number);
+                }
+            }
+            more
+        };
+        for row in 0..self.of_rows.len() - 1 {
+            let mut its = more(row, ends.len());
+            if row - first == each || (held + its > most && held > 0) {
+                ends.push(row);
+                (first, held) = (row, 0);
+                its = more(row, ends.len());
+            }
+            held += its;
+            written += its;
+        }
+        ends.push(self.of_rows.len() - 1);
+        (ends, written)
     }
 }
 
@@ -802,31 +914,8 @@ fn long_rows(batch: &RecordBatch, ends: &[usize]) -> Vec<(usize, Vec<(String, us
     long
 }
 
-/// `properties` for the rows of `groups`, which are read to be written again
-/// ([`crate::merge`], [`crate::fold`]): rows as they are read have no
-/// dictionary, so a column whose strings come to [`REPEATED`] times what the
-/// row groups store of it, before compression, keeps the one it is given, as
-/// in [`kept_once`]. No longer than a batch, which is what the page of one
-/// may be with room to spare.
-pub(crate) fn kept_again<'a>(mut properties: WriterPropertiesBuilder, groups: impl Iterator<Item = (&'a ParquetMetaData, usize)>) -> WriterPropertiesBuilder {
-    let mut columns: std::collections::HashMap<&ColumnPath, (u64, u64)> = std::collections::HashMap::new();
-    for (footer, group) in groups {
-        for (at, in_full) in crate::room::held(footer, group, |_| true) {
-            let chunk = footer.row_group(group).column(at);
-            let column = columns.entry(chunk.column_path()).or_default();
-            *column = (column.0 + chunk.uncompressed_size().max(0) as u64, column.1 + in_full.unwrap_or(0));
-        }
-    }
-    for (path, (stored, in_full)) in columns {
-        if in_full >= REPEATED as u64 * stored {
-            properties = properties.set_column_dictionary_page_size_limit(path.clone(), crate::room::BATCH_BYTES);
-        }
-    }
-    properties
-}
-
 /// How often each string of a column is said on average where a file keeps its
-/// dictionary however long that is ([`kept_once`]).
+/// dictionary past the limit of one ([`Groups::of`]).
 const REPEATED: usize = 4;
 
 pub fn encode(batch: &RecordBatch, props: &WriterProperties, size_hint: usize, footer: Vec<(String, String)>) -> Result<EncodedFile> {
@@ -837,6 +926,12 @@ pub fn encode(batch: &RecordBatch, props: &WriterProperties, size_hint: usize, f
 /// ones where the file is to have one ([`crate::batch::short_copy`]), or,
 /// without `copies`, as a writer that makes none writes it.
 pub fn encode_as(batch: &RecordBatch, props: &WriterProperties, size_hint: usize, footer: Vec<(String, String)>, copies: bool) -> Result<EncodedFile> {
+    encode_in(batch, &Groups::of(batch, props), size_hint, footer, copies)
+}
+
+/// The same in the row groups that `groups` says, which are those of the
+/// indexes that `footer` has.
+pub fn encode_in(batch: &RecordBatch, groups: &Groups, size_hint: usize, footer: Vec<(String, String)>, copies: bool) -> Result<EncodedFile> {
     // What says where the rows of a map came from is for whoever builds an
     // index of them, and no column of the table. A map of typed values is
     // a column of the file where a row of it has an entry.
@@ -880,19 +975,18 @@ pub fn encode_as(batch: &RecordBatch, props: &WriterProperties, size_hint: usize
     // strings by their numbers, and no string is looked up twice.
     let as_written = plain_schema(&batch.schema());
     let mut buf: Vec<u8> = Vec::with_capacity(size_hint);
-    let props = kept_once(batch, props).unwrap_or_else(|| props.clone());
-    let mut writer = ArrowWriter::try_new(&mut buf, as_written, Some(props))?;
-    writer.write(batch)?;
+    let mut writer = ArrowWriter::try_new(&mut buf, as_written, Some(groups.props.clone()))?;
+    let mut start = 0;
+    for &end in &groups.ends {
+        writer.write(&batch.slice(start, end - start))?;
+        // One that is as many rows as a row group may have has ended.
+        writer.flush()?;
+        start = end;
+    }
     for (key, value) in footer {
         writer.append_key_value_metadata(KeyValue::new(key, value));
     }
-    // The row groups are counted once the last of them is ended.
-    writer.flush()?;
-    let mut ends = Vec::new();
-    for group in writer.flushed_row_groups() {
-        ends.push(ends.last().unwrap_or(&0) + group.num_rows() as usize);
-    }
-    if let Some(said) = crate::room::fits_said(&long_rows(batch, &ends)) {
+    if let Some(said) = crate::room::fits_said(&long_rows(batch, &groups.ends)) {
         writer.append_key_value_metadata(KeyValue::new(crate::room::WIDE_KEY.to_string(), said));
     }
     if !long_keys.is_empty() {
@@ -1005,15 +1099,52 @@ mod tests {
             rows.decode(&five);
             let file = encode(&rows.finish().0, &props, 0, Vec::new()).unwrap();
             assert!(file.metadata.file_metadata().num_rows() == 5 * ROWS as i64 && file.bytes.len() < 4 * LONG, "{shape}: a file of {} bytes", file.bytes.len());
-            // Many short ones, together past the limit.
-            let resource = |i: usize, each| saying(shape, &[&[], &message(&[(1, &message(&[(1, &attribute(b"k", &text(&crate::batch::noise(i, 1_000).into_bytes())))]))]), &[], &[]], each, &[]);
+            // And one among many that are said once each is none to keep
+            // them for: they are written as any other column's.
+            let resource = |i: usize, long: usize| saying(shape, &[&[], &message(&[(1, &message(&[(1, &attribute(b"k", &text(&crate::batch::noise(i, long).into_bytes())))]))]), &[], &[]], 1, &[]);
             let mut rows = crate::otlp::Rows::new(shape);
             rows.note_sources();
-            for (each, keeps) in [(3, false), (4, true)] {
-                rows.decode(&(0..200).flat_map(|i| resource(i, each)).collect::<Vec<u8>>());
-                assert_eq!(kept_once(&rows.finish().0, &props).is_some(), keeps, "{shape}: each in {each} rows");
-            }
+            rows.decode(&(0..200).flat_map(|i| resource(i, if i == 100 { 20_000 } else { 1_000 })).collect::<Vec<u8>>());
+            let groups = Groups::of(&rows.finish().0, &props);
+            let path = ColumnPath::from("resource_attributes.key_value.value");
+            assert_eq!((groups.ends, groups.props.column_dictionary_page_size_limit(&path)), (vec![200], 50_000), "{shape}");
         }
+    }
+
+    /// A dictionary is as long as one mostly is and row groups end for it,
+    /// or somewhat longer, where that is a few times less than the strings
+    /// in every row. Of long ones that come to more than a batch holds it is
+    /// as long as it takes.
+    #[test]
+    fn row_groups_end_where_the_strings_they_keep_once_are_a_dictionary_full() {
+        const LIMIT: usize = 8 << 20;
+        // `strings` of `long` bytes, the row's each time `of` says.
+        let cut = |strings: usize, long: usize, rows: usize, of: &dyn Fn(usize) -> usize| {
+            let of_rows: Vec<i32> = (0..=rows as i32).collect();
+            let numbers: Vec<i32> = (0..rows).map(|row| of(row) as i32).collect();
+            let lengths: Vec<i32> = (0..=strings).map(|i| (i * long) as i32).collect();
+            Said { of_rows: &of_rows, numbers: &numbers, lengths: &lengths }.cut(LIMIT, 1 << 20)
+        };
+        // Within the limit there is nothing to say.
+        assert_eq!(cut(1_000, 8_000, 100_000, &|row| row / 100), None);
+        // Each 1,048 are one of them: in four rows and in three.
+        assert_eq!(cut(5_000, 8_000, 500_000, &|row| row / 100), Some(vec![104_800, 209_600, 314_400, 419_200, 500_000]));
+        assert_eq!((cut(100_000, 1_000, 400_000, &|row| row / 4).map(|cut| cut.len()), cut(100_000, 1_000, 300_000, &|row| row / 3)), (Some(12), None));
+        // Nor of short ones, however often they are said.
+        assert_eq!(cut(100_000, 500, 1_000_000, &|row| row / 10), None);
+        assert!(cut(100_000, 512, 1_000_000, &|row| row / 10).is_some());
+        // Said once or twice each they are written as any others.
+        assert_eq!(cut(20_000, 8_000, 20_000, &|row| row * 7_919 % 20_000), None);
+        assert_eq!(cut(5_000, 8_000, 10_000, &|row| row / 2), None);
+        // One after another and round again: a thousand rows would be a
+        // dictionary full, with no more said again in them than that; three
+        // times as long a one says each as often as it is said.
+        assert_eq!(cut(3_000, 8_000, 100_000, &|row| row * 7_919 % 3_000), Some(vec![100_000]));
+        // Four gigabytes of long ones, said twice; and a hundred gigabytes of
+        // a hundred, one after another.
+        assert_eq!(cut(2_000, 1_000_000, 4_000, &|row| row / 2), Some(vec![4_000]));
+        assert_eq!(cut(100, 10_000_000, 10_000, &|row| row % 100), Some(vec![10_000]));
+        assert_eq!(cut(100, 10_000_000, 10_000, &|row| row / 100).map(|cut| cut.len()), Some(100));
     }
 
     fn services_of(rows: &[(&str, i64)]) -> RecordBatch {

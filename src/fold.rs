@@ -51,7 +51,7 @@ use crate::batch::{col, Shape, DAY_NS, THIN_PREFIX};
 use crate::iceberg::{ColumnStats, DataFile, IndexFile};
 use crate::index::{self, IndexSet};
 use crate::merge::{fetch_footer, footer_of, key_of, scratch, span_of, MergeSource, Merged, Window, FOOTER_READ};
-use crate::parquet_out::{encode, in_order, kept_again, writer_properties_builder, ParquetOptions};
+use crate::parquet_out::{encode, in_order, writer_properties_builder, ParquetOptions};
 use crate::sink::{put_multipart, Store};
 
 /// How the rows of a table are written again: what a worker of the table
@@ -361,7 +361,7 @@ async fn fold_as(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_
     if let Some(compression) = compression {
         properties = properties.set_compression(compression);
     }
-    let properties = kept_again(properties, footers.iter().flat_map(|footer| (0..footer.num_row_groups()).map(move |group| (&**footer, group)))).build();
+    let properties = properties.build();
     drop(footers);
     let (to, mut from) = mpsc::channel::<Built>(1);
     let building = tokio::task::spawn_blocking({
@@ -582,23 +582,23 @@ mod tests {
         assert_eq!((rows.iter().sum::<usize>(), rows.iter().max()), (1_000, Some(&335)));
     }
 
-    /// And it is once in the files a fold makes of such, though its values
-    /// together are more than a dictionary is let be.
+    /// And it is once in the files a fold makes of such, as far as a dictionary
+    /// is let be.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn what_the_sources_say_once_a_fold_says_once() {
         let (dir, store) = a_store();
         let mut how = how();
         how.parquet.dictionary_page_bytes = 100_000;
         let mut sources = Vec::new();
-        for (n, letters) in [b"abcde", b"fghij"].into_iter().enumerate() {
+        for (n, letters) in [b"ab", b"cd"].into_iter().enumerate() {
             let (file, ..) = stored_file(&store, &how, &format!("late-ab12-{n:02}-000000"), &crate::room::tests::said_by_resources(Shape::Otel, letters, 20_000, 100)).await;
             let file = LiveFile { path: file.path, rows: file.rows, size: file.size, min_ts_ns: file.min_ts_ns, max_ts_ns: file.max_ts_ns, sorted: false, day: None, index: file.index };
             sources.push(MergeSource { file, kept: None });
         }
         let files = fold_files(&store, sources, Shape::Otel, true, &how).await.unwrap();
         let footer = footer_of(&stored(&store, &files[0].file.path).await, "the fold's").unwrap();
-        assert_eq!((files.len(), footer.file_metadata().num_rows()), (1, 1_000));
-        // Of 20 MB as they are read.
+        assert_eq!((files.len(), footer.file_metadata().num_rows()), (1, 400));
+        // Of 8 MB as they are read.
         let unpacked: i64 = footer.row_groups().iter().map(|group| group.total_byte_size()).sum();
         assert!(unpacked < 400_000, "{unpacked} bytes");
         std::fs::remove_dir_all(&dir).unwrap();

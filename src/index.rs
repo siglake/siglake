@@ -41,6 +41,7 @@ use arrow::datatypes::{Int32Type, Int64Type, TimestampMicrosecondType};
 use bytes::Bytes;
 
 use crate::batch::{col, Shape};
+use crate::parquet_out::even;
 use crate::keys::{key_hash, seeded_hash, BuiltKeys, KeysBuilder, KEYS_BLOB_TYPE, KEYS_TABLE_BLOB_TYPE, KEY_ROW_BITS};
 
 pub const TIME_BUCKETS_KEY: &str = "siglake.time_buckets.v1";
@@ -1661,10 +1662,11 @@ pub struct Scratch {
 /// Build the selected structures for `batch`, whose rows are already in the
 /// order they will have in the file.
 pub fn build(batch: &RecordBatch, shape: Shape, set: &IndexSet, row_group_rows: usize, scratch: &mut Scratch) -> Result<FileIndexes> {
-    Ok(build_rows(batch, shape, set, row_group_rows, 0, scratch)?.0)
+    Ok(build_rows(batch, shape, set, &even(batch.num_rows(), row_group_rows.max(1)), 0, scratch)?.0)
 }
 
-/// [`build`] for a file whose index of terms is built from a table of no
+/// [`build`] for a file whose row groups end after the rows that `ends` says
+/// ([`crate::parquet_out::Groups`]) and whose index of terms is built from a table of no
 /// more than `most_terms` different terms: the structures of the batch's
 /// first rows, and how many rows those are. All of them, unless the text of
 /// a row group held as many terms as that with rows still unread: then the
@@ -1695,20 +1697,21 @@ pub fn build(batch: &RecordBatch, shape: Shape, set: &IndexSet, row_group_rows: 
 /// groups, and the values of attributes and of fields have tables of
 /// their own that nothing bounds. [`build`] has no bound at all, and is
 /// what the fold of late rows builds its files with ([`crate::fold`]).
-pub fn build_within(batch: &RecordBatch, shape: Shape, set: &IndexSet, row_group_rows: usize, most_terms: usize, scratch: &mut Scratch) -> Result<(FileIndexes, usize)> {
-    let (indexes, rows) = build_rows(batch, shape, set, row_group_rows, most_terms, scratch)?;
+pub fn build_within(batch: &RecordBatch, shape: Shape, set: &IndexSet, ends: &[usize], most_terms: usize, scratch: &mut Scratch) -> Result<(FileIndexes, usize)> {
+    let (indexes, rows) = build_rows(batch, shape, set, ends, most_terms, scratch)?;
     if rows == batch.num_rows() {
         return Ok((indexes, rows));
     }
     // The same rows read the same way stop nowhere sooner.
-    let (indexes, again) = build_rows(&batch.slice(0, rows), shape, set, row_group_rows, most_terms, scratch)?;
+    let ends: Vec<usize> = ends.iter().copied().filter(|&end| end < rows).chain([rows]).collect();
+    let (indexes, again) = build_rows(&batch.slice(0, rows), shape, set, &ends, most_terms, scratch)?;
     anyhow::ensure!(again == rows, "the {rows} rows a table of {most_terms} terms holds were cut again, at {again}");
     Ok((indexes, rows))
 }
 
 /// What [`build_within`] does, once: the structures and the batch's rows,
 /// or nothing of use and the row at which the table of terms was full.
-fn build_rows(batch: &RecordBatch, shape: Shape, set: &IndexSet, row_group_rows: usize, most_terms: usize, scratch: &mut Scratch) -> Result<(FileIndexes, usize)> {
+fn build_rows(batch: &RecordBatch, shape: Shape, set: &IndexSet, ends: &[usize], most_terms: usize, scratch: &mut Scratch) -> Result<(FileIndexes, usize)> {
     let mut out = FileIndexes::default();
     if !set.any() || batch.num_rows() == 0 {
         return Ok((out, batch.num_rows()));
@@ -1765,8 +1768,8 @@ fn build_rows(batch: &RecordBatch, shape: Shape, set: &IndexSet, row_group_rows:
         let t = Instant::now();
         let mut scan_ns = 0u64;
         let (file_bloom, group_blooms, distinct) = match flavor {
-            Flavor::Fast => trigram_blooms(Text::of(body), row_group_rows.max(1), scratch, &mut scan_ns),
-            Flavor::Reference => reference::trigram_blooms(body, row_group_rows.max(1)),
+            Flavor::Fast => trigram_blooms(Text::of(body), ends, scratch, &mut scan_ns),
+            Flavor::Reference => reference::trigram_blooms(body, ends),
         };
         if let Some(bloom) = file_bloom {
             out.footer.push((TRIGRAM_BLOOM_KEY.to_string(), hex(&bloom.to_bytes())));
@@ -1866,12 +1869,9 @@ fn build_rows(batch: &RecordBatch, shape: Shape, set: &IndexSet, row_group_rows:
             (true, false) => Seg2Writer::new_v3(SEG3_BLOCK_BYTES)?,
             _ => Seg2Writer::new()?,
         };
-        let group_rows = row_group_rows.max(1);
-        let one_group = body.len() <= group_rows;
         let mut bloom_ns = 0;
         let mut start = 0;
-        while start < body.len() {
-            let end = (start + group_rows).min(body.len());
+        for &end in ends {
             let pass = Instant::now();
             let read = match set.positions {
                 true => read_words_within(text, start..end, most_terms, s),
@@ -1916,7 +1916,7 @@ fn build_rows(batch: &RecordBatch, shape: Shape, set: &IndexSet, row_group_rows:
                 out.stats.attributes_ns += pass.elapsed().as_nanos() as u64;
             }
             writer.push_group(end - start, s, &fields)?;
-            if set.term_bloom && one_group {
+            if set.term_bloom && ends.len() == 1 {
                 // The group's terms are the file's.
                 add_term_bloom(&mut out, s);
                 bloom_ns = out.stats.term_bloom_ns;
@@ -2594,7 +2594,7 @@ impl TrigramBits {
 /// count, from one pass over the bodies.
 fn trigram_blooms(
     text: Text<'_>,
-    row_group_rows: usize,
+    ends: &[usize],
     scratch: &mut Scratch,
     scan_ns: &mut u64,
 ) -> (Option<TokenBloom>, Vec<TokenBloom>, usize) {
@@ -2609,7 +2609,7 @@ fn trigram_blooms(
         }
         *scan_ns += t.elapsed().as_nanos() as u64;
     };
-    if rows <= row_group_rows {
+    if ends.len() <= 1 {
         scan(group, 0, rows);
         let bloom = group.bloom();
         return (bloom.clone(), bloom.into_iter().collect(), group.len());
@@ -2618,8 +2618,7 @@ fn trigram_blooms(
     file.clear();
     let mut blooms = Vec::new();
     let mut start = 0;
-    while start < rows {
-        let end = (start + row_group_rows).min(rows);
+    for &end in ends {
         scan(group, start, end);
         // A row group with no trigrams still needs its slot in the list.
         blooms.push(group.bloom().unwrap_or_else(|| TokenBloom::with_capacity(1, TRIGRAM_FPP)));
@@ -5387,15 +5386,14 @@ pub mod reference {
 
     /// One pass for the file's bloom and another for the row groups', as the
     /// original does in two separate places.
-    pub fn trigram_blooms(body: &StringArray, row_group_rows: usize) -> (Option<TokenBloom>, Vec<TokenBloom>, usize) {
+    pub fn trigram_blooms(body: &StringArray, ends: &[usize]) -> (Option<TokenBloom>, Vec<TokenBloom>, usize) {
         let mut file = TrigramSet::default();
         for i in 0..body.len() {
             file.add(body.value(i));
         }
         let mut blooms = Vec::new();
         let mut start = 0;
-        while start < body.len() {
-            let end = (start + row_group_rows).min(body.len());
+        for &end in ends {
             let mut group = TrigramSet::default();
             for i in start..end {
                 group.add(body.value(i));
@@ -5619,7 +5617,7 @@ mod tests {
             let set: IndexSet = names.parse().unwrap();
             let batch = rows_with_words_of_their_own(1000, |_| 16);
             let mut scratch = Scratch::default();
-            let build_within = |batch: &RecordBatch, most: usize, scratch: &mut Scratch| build_within(batch, Shape::Otel, &set, 1 << 20, most, scratch).unwrap();
+            let build_within = |batch: &RecordBatch, most: usize, scratch: &mut Scratch| build_within(batch, Shape::Otel, &set, &even(batch.num_rows(), 1 << 20), most, scratch).unwrap();
             let alone = |batch: &RecordBatch| build(batch, Shape::Otel, &set, 1 << 20, &mut Scratch::default()).unwrap();
             // Without a bound, and under one the rows do not reach: the index
             // of every row, as it is built with no word of a bound.
@@ -5661,7 +5659,7 @@ mod tests {
             // few terms and the second's many: the file ends in the second,
             // with the first whole.
             let batch = rows_with_words_of_their_own(400, |row| if row < 150 { 0 } else { 16 });
-            let grouped = |batch: &RecordBatch, most: usize| crate::index::build_within(batch, Shape::Otel, &set, 100, most, &mut Scratch::default()).unwrap();
+            let grouped = |batch: &RecordBatch, most: usize| crate::index::build_within(batch, Shape::Otel, &set, &even(batch.num_rows(), 100), most, &mut Scratch::default()).unwrap();
             let (head, rows) = grouped(&batch, 500);
             assert!((175..=185).contains(&rows), "{names}: {rows}");
             assert!(same(&head, &grouped(&batch.slice(0, rows), 0).0), "{names}");
@@ -5683,7 +5681,7 @@ mod tests {
         // ASCII by a road of their own in each.
         for names in [crate::engine::DEFAULT_INDEX, "time-buckets,group-counts,seg3,fields,minutes,keys,any-script"] {
             let set: IndexSet = names.parse().unwrap();
-            let within = |batch: &RecordBatch, most: usize| build_within(batch, Shape::Otel, &set, 1 << 20, most, &mut Scratch::default()).unwrap();
+            let within = |batch: &RecordBatch, most: usize| build_within(batch, Shape::Otel, &set, &even(batch.num_rows(), 1 << 20), most, &mut Scratch::default()).unwrap();
             // Sixteen words of its own a row and a bound of 4,000 terms:
             // the rows of the first file, and what its table held as the
             // bound counts it.
@@ -5725,7 +5723,7 @@ mod tests {
             let mut scratch = Scratch::default();
             // The places of the table after a file of all of `batch`'s rows.
             let mut places = |batch: &RecordBatch, most: usize| {
-                let (_, rows) = build_within(batch, Shape::Otel, &set, 1 << 20, most, &mut scratch).unwrap();
+                let (_, rows) = build_within(batch, Shape::Otel, &set, &even(batch.num_rows(), 1 << 20), most, &mut scratch).unwrap();
                 assert_eq!(rows, batch.num_rows(), "{names}: {most}");
                 scratch.inverted.slots.len()
             };
@@ -5758,7 +5756,7 @@ mod tests {
         let same = |a: &FileIndexes, b: &FileIndexes| a.sidecar == b.sidecar && a.footer == b.footer && a.summary == b.summary;
         for names in [crate::engine::DEFAULT_INDEX, "time-buckets,group-counts,seg3,fields,minutes,keys,any-script"] {
             let set: IndexSet = names.parse().unwrap();
-            let grouped = |batch: &RecordBatch, most: usize| build_within(batch, Shape::Otel, &set, 100, most, &mut Scratch::default()).unwrap();
+            let grouped = |batch: &RecordBatch, most: usize| build_within(batch, Shape::Otel, &set, &even(batch.num_rows(), 100), most, &mut Scratch::default()).unwrap();
             // 400 rows in groups of 100: no word of its own in the first
             // 150, sixteen in each of the others, of 16 bytes and of 26.
             let own = |row: usize| if row < 150 { 0 } else { 16 };
@@ -5933,8 +5931,8 @@ mod tests {
         for row_group_rows in [1 << 20, 4, 1] {
             let array = body(ROWS);
             let mut scratch = Scratch::default();
-            let fast = trigram_blooms(Text::of(&array), row_group_rows, &mut scratch, &mut 0);
-            let slow = reference::trigram_blooms(&array, row_group_rows);
+            let fast = trigram_blooms(Text::of(&array), &even(array.len(), row_group_rows), &mut scratch, &mut 0);
+            let slow = reference::trigram_blooms(&array, &even(array.len(), row_group_rows));
             assert_eq!(fast.2, slow.2, "distinct trigrams");
             assert_eq!(fast.0, slow.0, "file bloom, groups of {row_group_rows}");
             assert_eq!(fast.1, slow.1, "row group blooms, groups of {row_group_rows}");
@@ -5942,8 +5940,8 @@ mod tests {
         }
         // A second file through the same scratch must not see the first.
         let mut scratch = Scratch::default();
-        trigram_blooms(Text::of(&body(ROWS)), 1 << 20, &mut scratch, &mut 0);
-        let again = trigram_blooms(Text::of(&body(&["xyz"])), 1 << 20, &mut scratch, &mut 0);
+        trigram_blooms(Text::of(&body(ROWS)), &[ROWS.len()], &mut scratch, &mut 0);
+        let again = trigram_blooms(Text::of(&body(&["xyz"])), &[1], &mut scratch, &mut 0);
         assert_eq!(again.2, 1);
     }
 
@@ -5952,7 +5950,7 @@ mod tests {
         let mut scratch = Scratch::default();
         let rows: Vec<String> = (0..2000).map(|i| format!("request {i} completed in {}ms for user-{}", i * 7 % 311, i % 97)).collect();
         let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
-        let (bloom, groups, distinct) = trigram_blooms(Text::of(&body(&refs)), 1 << 20, &mut scratch, &mut 0);
+        let (bloom, groups, distinct) = trigram_blooms(Text::of(&body(&refs)), &[refs.len()], &mut scratch, &mut 0);
         let bloom = bloom.unwrap();
         assert_eq!(groups, vec![bloom.clone()]);
         assert!(distinct > 500);
@@ -6040,8 +6038,8 @@ mod tests {
 
             for row_group_rows in [1 << 20, 97] {
                 let mut scratch = Scratch::default();
-                let fast = trigram_blooms(Text::of(&array), row_group_rows, &mut scratch, &mut 0);
-                let slow = reference::trigram_blooms(&array, row_group_rows);
+                let fast = trigram_blooms(Text::of(&array), &even(array.len(), row_group_rows), &mut scratch, &mut 0);
+                let slow = reference::trigram_blooms(&array, &even(array.len(), row_group_rows));
                 assert_eq!(fast.2, slow.2, "distinct trigrams, seed {seed}");
                 assert!(fast.0 == slow.0 && fast.1 == slow.1, "trigram blooms differ, seed {seed}");
             }
