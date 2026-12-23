@@ -74,6 +74,17 @@ pub enum RowOrder {
     ServiceScopeSeverity,
 }
 
+impl RowOrder {
+    /// The order of a table of `shape` where nobody said one. The events
+    /// table has no column for a service.
+    pub fn unsaid(shape: Shape) -> RowOrder {
+        match shape {
+            Shape::Events => RowOrder::Time,
+            _ => RowOrder::ServiceSeverityBody,
+        }
+    }
+}
+
 impl FromStr for RowOrder {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self> {

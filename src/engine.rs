@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use clap::Args;
 
 use crate::batch::{Partition, Shape};
@@ -97,15 +97,17 @@ pub struct EngineArgs {
     /// identifiers, time) or service-scope-severity (service name, scope
     /// name, severity number, severity text, time).
     ///
-    /// The default puts the rows of one service and severity together, and
-    /// within them the rows whose text begins alike, in time order: rows
-    /// written from one pattern hold the same words, so the rows of a common
-    /// word are a few long runs. The index is a third smaller than with the
-    /// rows of a service and severity in time order (service-severity-text,
-    /// the default before), the table a twentieth smaller, and a question
-    /// reads less; sorting by the text costs ingest about 8%.
-    #[arg(long, default_value = "service-severity-body", overrides_with = "order")]
-    pub order: RowOrder,
+    /// The default is service-severity-body; and time for `--shape events`,
+    /// which has no column for a service. It puts the rows of one service and
+    /// severity together, and within them the rows whose text begins alike,
+    /// in time order: rows written from one pattern hold the same words, so
+    /// the rows of a common word are a few long runs. The index is a third
+    /// smaller than with the rows of a service and severity in time order
+    /// (service-severity-text, the default before), the table a twentieth
+    /// smaller, and a question reads less; sorting by the text costs ingest
+    /// about 8%.
+    #[arg(long, overrides_with = "order")]
+    pub order: Option<RowOrder>,
     /// Parquet compression: zstd[:level], snappy, lz4 or none.
     #[arg(long, default_value = "zstd")]
     pub codec: Codec,
@@ -404,6 +406,9 @@ pub const MERGE_QUIET_SECS: f64 = 30.0;
 
 pub const DEFAULT_INDEX: &str = "time-buckets,group-counts,seg3,positions,fields,minutes,keys,any-script";
 
+/// The same of a table of `--shape events`, which has no column for a field.
+pub const DEFAULT_EVENTS_INDEX: &str = "time-buckets,group-counts,seg3,positions,keys,any-script";
+
 impl EngineArgs {
     /// What the server's merges are planned by, as these settings say.
     pub(crate) fn merge_policy(&self) -> Policy {
@@ -452,7 +457,7 @@ impl EngineArgs {
             let list = match self.shape {
                 Shape::Metrics => format!("{DEFAULT_INDEX},attributes"),
                 Shape::Otel | Shape::Traces => format!("{DEFAULT_INDEX},resource-attributes"),
-                Shape::Events => DEFAULT_INDEX.to_string(),
+                Shape::Events => DEFAULT_EVENTS_INDEX.to_string(),
             };
             list.parse().expect("the default list of indexes parses")
         })
@@ -463,7 +468,7 @@ impl EngineArgs {
         if self.no_sort {
             RowOrder::Arrival
         } else {
-            self.order
+            self.order.unwrap_or(RowOrder::unsaid(self.shape))
         }
     }
 
@@ -603,6 +608,15 @@ impl Engine {
     ) -> Result<Engine> {
         crate::index::ATTRIBUTE_TERM_ROWS.store(args.attribute_term_rows, std::sync::atomic::Ordering::Relaxed);
         let index = args.index_set();
+        // Said here and not of the first file: its rows are acknowledged by
+        // then, and the server ends of it at every start.
+        if args.shape == Shape::Events {
+            ensure!(
+                !(index.fields || index.minutes || index.attributes),
+                "--index {index}: a table of --shape events has no column for each field, and cannot have the indexes fields, minutes, attributes and resource-attributes. Leave them out, or leave out --index for {DEFAULT_EVENTS_INDEX}"
+            );
+            ensure!(matches!(args.row_order(), RowOrder::Time | RowOrder::Arrival), "--order: a table of --shape events has no column for a service. Its rows are in order of time or arrival");
+        }
         let io = match shared {
             Some(shared) => shared.io.clone(),
             None => Threads::new(args.io_threads, "io")?,
@@ -771,6 +785,38 @@ async fn closed(store: Option<&Store>, committer: CommitterHandle) -> (Result<()
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering::Relaxed;
+
+    /// The events table has no column for each field, and an index of those is
+    /// refused before a server listens: a worker met it with its first file,
+    /// whose rows were acknowledged, and ended the server at every start.
+    #[test]
+    fn an_events_table_is_written_by_default_and_refuses_what_it_cannot_index() {
+        #[derive(clap::Parser)]
+        struct Program {
+            #[command(flatten)]
+            engine: EngineArgs,
+        }
+        let began = |more: &[&str]| {
+            let dir = std::env::temp_dir().join(format!("siglake-engine-events-{}", uuid::Uuid::now_v7().simple()));
+            let (sink, metrics) = (format!("file://{}", dir.display()), Arc::new(Metrics::default()));
+            let args = <Program as clap::Parser>::try_parse_from(["siglake", "--shape", "events", "--sink", &sink, "--merge=false"].into_iter().chain(more.iter().copied())).unwrap().engine;
+            let engine = Engine::start(&args, metrics.clone()).map_err(|err| format!("{err:#}"))?;
+            let payload = crate::room::tests::request(Shape::Events, 10, 3, &[]);
+            let segment = crate::pipeline::Segment { from: Vec::new(), keys: Vec::new(), bytes: payload.len(), records: 3, payloads: vec![payload.into()], created: std::time::Instant::now(), wal_path: None, logged: 0, permit: None, synced: None };
+            assert!(engine.sender().send(segment));
+            engine.shutdown().map_err(|err| format!("{err:#}"))?;
+            std::fs::remove_dir_all(&dir).ok();
+            Ok::<_, String>(metrics.rows_committed.load(Relaxed))
+        };
+        assert_eq!(began(&[]), Ok(3));
+        for word in ["fields", "minutes", "attributes", "resource-attributes"] {
+            let said = began(&["--index", &format!("seg3,{word}")]).unwrap_err();
+            assert!(said.contains(word) && said.contains("--shape events") && said.contains(DEFAULT_EVENTS_INDEX), "{said}");
+        }
+        assert_eq!(began(&["--order", "arrival"]), Ok(3));
+        let said = began(&["--order", "service-severity-body"]).unwrap_err();
+        assert!(said.contains("--order") && said.contains("--shape events"), "{said}");
+    }
 
     #[test]
     fn what_is_kept_for_merges_follows_the_memory_only_under_32_gib() {
