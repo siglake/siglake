@@ -678,7 +678,7 @@ fn main() -> Result<()> {
             if !no_mcp {
                 eprintln!("the Model Context Protocol is answered at /mcp, to whoever a question is answered");
             }
-            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build()?;
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).thread_stack_size(siglake_query::chains::STACK_BYTES).enable_all().build()?;
             let served = runtime.block_on(async {
                 if store_check {
                     let (took, said) = engine.reach_stores().await;
@@ -704,8 +704,10 @@ fn main() -> Result<()> {
         }
         Command::Sql { common, repeat, explain, query } => {
             let (engine, threads) = engine(&common)?;
-            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build()?;
-            runtime.block_on(async {
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).thread_stack_size(siglake_query::chains::STACK_BYTES).enable_all().build()?;
+            // On a thread of the runtime's, which has the stack a question
+            // may need, and not on this one, which has the system's.
+            runtime.block_on(runtime.spawn(async move {
                 if explain {
                     println!("{}", engine.explain(&query).await?);
                     return Ok(());
@@ -714,7 +716,7 @@ fn main() -> Result<()> {
                     println!("{}", engine.run(&query).await?.to_json()?);
                 }
                 Ok(())
-            })
+            }))?
         }
         Command::Probe { location, region, file, pause_ms, streams, reads, bytes } => {
             use object_store::ObjectStoreExt;

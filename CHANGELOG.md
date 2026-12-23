@@ -44,6 +44,11 @@
   host:4318/heap/collect`), where 1.0.1 took a GET. It is there, as
   before, only of a server started to be looked into
   (`SIGLAKE_HEAP_COUNT`, `SIGLAKE_HEAP_SITES`). Why is under Fixed.
+- **A question that is very large once it is planned is refused** (400,
+  kind `question`), where 1.0.1 planned it for a minute or for as long as
+  the memory lasted: a column doubled in more than 20 `with`s one upon
+  another and then filtered by is one. The bounds are in "What a question
+  may take" in docs/sql-endpoint.md, and why is under Fixed.
 - **A server holds its `--wal-dir`**, by a lock on the directory and on a
   file `held` that it makes there. A server of 1.0.1 or 1.0.0 on the same
   directory takes no hold and is not stopped by one: do not run the two
@@ -2514,6 +2519,60 @@
   each, as they are with no limit at all, where they were 35 and 52; what is
   merged is half to four fifths of its files; and the two of random bytes are
   0.1 GB and end nothing. Where rows say it fewer times the file is as it was.
+- **A question that is a long chain is answered or refused, and no longer
+  ends the reader.** In 1.0.0 and 1.0.1 anyone who might ask at all could end
+  a reader with one question of 2 KB, and every other asker's question with
+  it. `select 1+1+...+1` of a thousand terms, a thousand comparisons joined
+  by `or`, seven hundred by `and`, or some hundreds of `union`s, joins or
+  `with`s one upon another are a tree as deep as they are long, and the
+  parser and the planner go down it by calling themselves: a thread's stack
+  ended there, and the process with it. The same was so of a type nested in
+  the text given to `arrow_cast`, of 20,000 `explain`s one after another, and
+  of the command line's `siglake-query sql`. In both releases a short
+  question could also hold a processor for minutes or for hours, or take all
+  the memory there was: some twenty `with`s that each say the column of the
+  one before twice, and a filter on the last, which is planned with every
+  column written out as what it stands for; `position(` in `position(` forty
+  times, which the parser reads twice as often for each; and a long
+  expression that rows are sorted or grouped by where one column beside it is
+  known to be made of another, which is gone through again for each of its
+  operators: a `group by` of 300 columns added up took 25 s, and ten times
+  that for twice as many. A question is now looked at four times: before it
+  is parsed, before a plan is made of it, before the plan is optimized and
+  after. More than 2,000 operators over one another in one expression, as it
+  is written or once its columns are written out, 500 `select`s, joins,
+  listed tables, windows and set operations over one another, or 30,000,000
+  parts in all is refused (400, kind `question`), and the refusal says which
+  and what to ask instead; so is an `explain` of an `explain`, and what has
+  some 17 `position(` in one another. The bounds are the same on every
+  machine. What they let through was planned in about half a minute at the
+  most on an AWS m9gd.4xlarge, of all that was tried but one: a list of very
+  many values (`a in (1, 2, ...)`) has no bound but the question's length,
+  50,000 of them took 12 s, and as many as 1 MiB holds may take two minutes.
+  Every thread that parses, plans or answers has a stack of 64 MiB, of which
+  it holds in memory only what it has used. Of each kind of chain that was
+  tried, whatever its terms are (`a = 1`, `t.a = 1`, `m['k'] = 'v'`), as many
+  are answered as 1.0.1 answered before it ended, or more, but where the next
+  lines say less. What 1.0.1 answered and this refuses, and what that took:
+  21 doubled `with`s under a `where` (14 s, and 56 s for 22); 16 `with`s that
+  are each the one before united with itself (4 s), or 20 of them that
+  nothing names (3 s and 4 GB); 20 `coalesce`s one in another under a `where`
+  (1.7 GB); a `cube` of 19 columns (2.4 s and 1 GB); where two columns beside
+  it are known to be equal, an `order by` of more than some 170 columns added
+  up (32 s for 200), a `group by` of more than some 240 (25 s for 300) and a
+  column of more than some 690 comparisons joined by `or` (19 s for 640); a
+  `partition by` of as many comparisons whatever is known (18 s for 640);
+  after another key, whatever is known, more than some 330 columns added up
+  in an `order by` (10 s for 300), 270 in a window's or with a key after them
+  (23 s and 21 s for 300) and 170 in a `partition by` (40 s for 200); 17
+  `with`s that each put the column of the one before twice into a struct (18
+  s for 16); and a `case` that says true or false of more than 2,000 `when`s
+  which each compare two columns and ask one thing more (`a = b and a <> 5`,
+  0.2 s). The columns of a `select` are no chain and have no such bound, nor
+  have the `when`s of a `case` that says anything else, or whose `when`s each
+  compare a column with a value of their own. None of some 5,700 questions of
+  the documentation, the tests and the benchmarks comes near a bound, and
+  looking at one takes 0.05 ms as a rule.
 
 ### Not in it yet
 

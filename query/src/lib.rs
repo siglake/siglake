@@ -13,6 +13,7 @@
 #![recursion_limit = "256"]
 
 pub mod bound;
+pub mod chains;
 pub mod counts;
 pub mod forms;
 mod giving;
@@ -35,6 +36,7 @@ pub mod soon;
 pub mod store;
 pub mod text;
 pub mod udf;
+mod written;
 
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -309,7 +311,9 @@ async fn plan_in(state: &mut datafusion::execution::session_state::SessionState,
     if !run || matches!(plan, datafusion::logical_expr::LogicalPlan::Explain(_)) {
         state.config_mut().set_extension(Arc::new(bound::NotRun));
     }
-    state.create_physical_plan(plan).await
+    let plan = state.optimize(plan)?;
+    written::arranged(&plan)?;
+    state.query_planner().create_physical_plan(&plan, state).await
 }
 
 /// Why a reader does not start with a table named `<workspace>.<table>`.
@@ -1514,7 +1518,7 @@ impl Engine {
             return Ok(Vec::new());
         }
         let state = self.ctx.state();
-        let statement = state.sql_to_statement(sql, &state.config_options().sql_parser.dialect)?;
+        let statement = chains::read(&state, sql)?;
         let functions = |name: &str| state.table_functions().contains_key(name);
         let made = called_for_rows(&statement, state.config_options().sql_parser.enable_ident_normalization, &functions)?;
         let named = state.resolve_table_references(&statement)?;
@@ -1532,7 +1536,7 @@ impl Engine {
         use datafusion::sql::parser::Statement;
         use datafusion::sql::sqlparser::ast::Statement as Sql;
         let state = self.ctx.state();
-        let reads = match state.sql_to_statement(sql, &state.config_options().sql_parser.dialect) {
+        let reads = match chains::read(&state, sql) {
             Ok(Statement::Statement(statement)) => matches!(statement.as_ref(), Sql::Query { .. } | Sql::Explain { .. } | Sql::ExplainTable { .. }),
             Ok(Statement::Explain(_)) => true,
             _ => false,
@@ -1583,7 +1587,7 @@ impl Engine {
             // they are of, which is made once more here.
             LogicalPlan::Show(Show { kind: ShowKind::Describe { .. }, .. }) => {
                 let state = self.ctx.state();
-                let Statement::Statement(statement) = state.sql_to_statement(sql, &state.config_options().sql_parser.dialect)? else { return Ok(false) };
+                let Statement::Statement(statement) = chains::read(&state, sql)? else { return Ok(false) };
                 let Sql::Explain { statement: described, .. } = *statement else { return Ok(false) };
                 scans_allowed(&state.statement_to_plan(Statement::Statement(described)).await?)
             }
@@ -1598,7 +1602,7 @@ impl Engine {
         use datafusion::sql::sqlparser::ast::Statement as Sql;
         let state = self.ctx.state();
         let query = |statement: &Statement| matches!(statement, Statement::Statement(read) if matches!(read.as_ref(), Sql::Query { .. }));
-        Some(match state.sql_to_statement(sql, &state.config_options().sql_parser.dialect).ok()? {
+        Some(match chains::read(&state, sql).ok()? {
             Statement::Explain(explain) if !query(explain.statement.as_ref()) => Asks::PlanOfAnother,
             _ => Asks::Another,
         })
@@ -1613,10 +1617,22 @@ impl Engine {
         // While it is planned, the names it only calls for rows are known
         // to the schemas the planner asks for them.
         let state = self.ctx.state();
-        let called = match state.sql_to_statement(sql, &state.config_options().sql_parser.dialect) {
+        chains::held_to(&state, sql)?;
+        let called = match chains::read(&state, sql) {
             Ok(statement) => {
                 let functions = |name: &str| state.table_functions().contains_key(name);
                 let options = state.config_options();
+                let lowered = options.sql_parser.enable_ident_normalization;
+                let mut columns = std::collections::HashMap::new();
+                if chains::measured(&statement, lowered, &columns)? > chains::KNOWN_PAST {
+                    for table in state.resolve_table_references(&statement)? {
+                        if let Ok(known) = self.ctx.table_provider(table.clone()).await {
+                            let most = columns.entry(table.table().to_string()).or_default();
+                            *most = known.schema().fields().len().max(*most);
+                        }
+                    }
+                    chains::measured(&statement, lowered, &columns)?;
+                }
                 only_called_for_rows(&statement, options.sql_parser.enable_ident_normalization, &functions, &options.catalog.default_catalog, &options.catalog.default_schema)
             }
             Err(_) => Default::default(),
@@ -1639,6 +1655,7 @@ impl Engine {
         }
         let reads = datafusion::execution::context::SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
         let frame = self.ctx.sql_with_options(sql, reads).await?;
+        written::held(frame.logical_plan())?;
         #[cfg(test)]
         let may = may.filter(|_| !self.plan_unread.load(std::sync::atomic::Ordering::Relaxed));
         if let Some(may) = may {
@@ -1853,7 +1870,7 @@ impl Engine {
     /// so when it is planned.
     async fn load_named(&self, sql: &str) -> Result<()> {
         let state = self.ctx.state();
-        let Ok(statement) = state.sql_to_statement(sql, &state.config_options().sql_parser.dialect) else { return Ok(()) };
+        let Ok(statement) = chains::read(&state, sql) else { return Ok(()) };
         let Ok(named) = state.resolve_table_references(&statement) else { return Ok(()) };
         // A name the question only calls for rows (`range(1, 5)`) is SQL's
         // own, and no table: one of the reader's of that name is not read

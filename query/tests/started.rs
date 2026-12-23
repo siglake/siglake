@@ -294,6 +294,159 @@ fn told_nothing_on_loopback_the_program_holds_a_request_to_its_name_and_has_no_s
     assert!(!said.iter().any(|line| line.contains("no token is asked for") || line.contains("listed (--allow)")), "{said:#?}");
 }
 
+/// `n` of `one`, with `between` them.
+fn chain(n: usize, one: &dyn Fn(usize) -> String, between: &str) -> String {
+    (0..n).map(one).collect::<Vec<_>>().join(between)
+}
+
+/// `last` asked of `n` `with`s, each `step` of the one before it (`PREV`).
+fn withs(n: usize, step: &str, last: &str) -> String {
+    let each = chain(n, &|i| format!("t{} as ({})", i + 1, step.replace("PREV", &format!("t{i}"))), ", ");
+    format!("with t0 as (select value as a from range(0, 2)), {each} {}", last.replace("LAST", &format!("t{n}")))
+}
+
+/// A question asked of `reader`: its status, and its rows or what it says.
+fn ask(reader: &Started, lines: &[&str], sql: &str) -> (String, String) {
+    let sql = sql.replace('"', "\\\"");
+    let lines: Vec<&str> = ["host: localhost", "accept: text/csv", "content-type: application/json"].iter().chain(lines).copied().collect();
+    let reply = asked(reader.at, "POST /api/v1/sql HTTP/1.1", &lines, &format!("{{\"query\": \"{sql}\"}}"));
+    (status(&reply).to_string(), if status(&reply) == "200" { in_parts(&reply) } else { reply })
+}
+
+/// A chain is a tree as deep as it is long, and a thread that goes down one
+/// deeper than its stack ends the process, not the question: in 1.0.0 and
+/// 1.0.1 a sum of 1,000 terms did. One that is too long is refused, and the
+/// longest there may be are answered, by one program that goes on. With
+/// tokens a question is parsed on the threads that take connections, to see
+/// what it asks of before it waits for its turn.
+#[test]
+fn a_long_chain_is_refused_or_answered_and_the_program_goes_on() {
+    let tokens = directory("chains-tokens");
+    let file = tokens.join("tokens.json");
+    std::fs::write(&file, r#"{"tokens": [{"name": "operators", "token": "all of it", "ask": ["*"]}]}"#).unwrap();
+    let open = started("chains", &["--listen", "127.0.0.1:0", "--long-threads", "1"], &[]);
+    let held = started("chains-held", &["--listen", "127.0.0.1:0", "--long-threads", "1", "--tokens", file.to_str().unwrap()], &[]);
+    let few = "from range(0, 10)";
+    for (reader, bearer) in [(&open, &[] as &[&str]), (&held, &["authorization: Bearer all of it"])] {
+        let ask = |sql: &str| ask(reader, bearer, sql);
+        for (sql, most, answer) in [
+            (&(|n| format!("select {} as n", chain(n, &|_| "1".into(), "+"))) as &dyn Fn(usize) -> String, 1_990, "1990"),
+            (&|n| format!("select count(*) as n {few} where {}", chain(n, &|i| format!("value = {i}"), " or ")), 1_990, "10"),
+            (&|n| format!("select count(*) as n {few} as t where {}", chain(n, &|i| format!("t.value = {i}"), " or ")), 1_990, "10"),
+            (&|n| format!("select count(*) as n {few} where {}", chain(n, &|i| format!("map(['k'], [value])['k'] = {i}"), " or ")), 990, "10"),
+            (&|n| format!("select count(*) as n {few} where {}", chain(n, &|i| format!("value <> {}", i + 9), " and ")), 1_990, "9"),
+            (&|n| format!("select length({}) as n from range(0, 1)", chain(n, &|_| "cast(value as varchar)".into(), "||")), 1_990, "1990"),
+            (&|n| format!("select 7{} as n", chain(n, &|i| if i % 2 == 0 { "::int" } else { "::bigint" }.into(), "")), 1_990, "7"),
+            (&|n| format!("select max(a) as n from ({})", chain(n, &|i| format!("select {i} as a"), " union all ")), 498, "497"),
+            (&|n| format!("select max(a) as n from ({})", chain(n, &|i| format!("select {i} as a"), " except ")), 498, "0"),
+            (&|n| withs(n, "select a + 1 as a from PREV", "select max(a) as n from LAST"), 490, "491"),
+            (&|n| withs(n, "from PREV", "select count(*) as n from LAST"), 490, "2"),
+            (&|n| format!("select count(*) as n from range(0, 10) t {}", chain(n, &|i| format!("join range(0, 10) t{i} on t{i}.value = t.value"), " ")), 490, "10"),
+        ] {
+            // As long as one may be: what is a little under the bounds is
+            // answered, and the answer is right.
+            assert_eq!(ask(&sql(most)), ("200".to_string(), format!("n\n{answer}\n")));
+            // Read, and gone through, and refused after that.
+            let (status, said) = ask(&sql(2 * most + 100));
+            assert!(status == "400" && said.contains("the question is too long a chain"), "{}: {said}", 2 * most + 100);
+            let (status, said) = ask(&sql(20_000));
+            assert!(status == "400" && said.contains("the question is too long a chain"), "20,000: {said}");
+        }
+    }
+    drop(held.ended());
+    let _ = std::fs::remove_dir_all(&tokens);
+    // What is short and comes to much, or is deep where a count of its
+    // words does not see it: a few hundred bytes each but for the last.
+    let twice = "select a + a as a from PREV";
+    let ask = |sql: &str| ask(&open, &[], sql);
+    for (sql, says) in [
+        (withs(40, twice, "select count(*) as n from LAST where a = 1"), "too large to be planned"),
+        (withs(40, twice, "select max(a) as n from LAST"), "too large to be planned"),
+        (withs(2, &format!("select a{} as a from PREV", " + 1".repeat(1_990)), "select count(*) as n from LAST where a = 1"), "too long a chain"),
+        (withs(40, "select a from PREV union all select a from PREV", "select count(*) as n from LAST"), "too large to be planned"),
+        (format!("select value between 0 and 1{} as n {few}", " between false and true".repeat(40)), "too large to be planned"),
+        (format!("select {}value{} as n {few}", "coalesce(".repeat(40), ", 0)".repeat(40)), "too large to be planned"),
+        (format!("select count(*) as n {few} group by cube ({})", chain(40, &|i| format!("value + {i}"), ", ")), "too large to be planned"),
+        (format!("select count(*) as n from (select value as a, value + 1 as b {few}) group by {}", chain(400, &|_| "a + b".into(), "+")), "sorted, grouped or matched by"),
+        (format!("select case {} end as n from (select value = 1 as b {few})", chain(20_000, &|_| "when b then true".into(), " ")), "too long a chain"),
+        // What nothing asks, and what the parser goes down or over by itself.
+        (withs(40, "select a from PREV union all select a from PREV", "select 1 as n"), "too large to be planned"),
+        (withs(18, "select named_struct('x', a, 'y', a) as a from PREV", "select a as n from LAST"), "too large to be planned"),
+        (format!("select {}'a'{} as n", "position(".repeat(40), ")".repeat(40)), "too many `position(` in one another"),
+        ("explain ".repeat(100_000) + "select 1", "of another EXPLAIN"),
+        (format!("select arrow_cast(null, '{}Int32{}') as n", "List(".repeat(100_000), ")".repeat(100_000)), "100000 levels"),
+    ] {
+        let (status, said) = ask(&sql);
+        assert!(status == "400" && said.contains(says), "{}: {said}", &sql[..80]);
+    }
+    // Forty that are not filtered by are answered, and so is the program:
+    // it is the one that was started.
+    assert_eq!(ask(&withs(40, twice, "select a as n from LAST order by a")), ("200".to_string(), format!("n\n0\n{}\n", 1u64 << 40)));
+    // A type of nearly as many levels as one may have.
+    assert_eq!(ask(&format!("select arrow_cast(null, '{}Int32{}') is null as n", "List(".repeat(990), ")".repeat(990))), ("200".to_string(), "n\ntrue\n".to_string()));
+    assert_eq!(ask("select 1 as n"), ("200".to_string(), "n\n1\n".to_string()));
+}
+
+/// The command line asks on a thread like the server's, and not on the one
+/// the program begins on: its stack is the system's, and a question of 1,990
+/// casts ended the program there.
+#[test]
+fn a_question_asked_from_the_command_line_has_the_same_stack() {
+    let dir = directory("command");
+    let run = |sql: String| {
+        let table = format!("logs=file://{}", dir.display());
+        let ran = Command::new(env!("CARGO_BIN_EXE_siglake-query")).args(["sql", "--table", &table]).arg(sql).stdin(Stdio::null()).output().unwrap();
+        (ran.status.code(), String::from_utf8_lossy(&ran.stdout).into_owned() + &String::from_utf8_lossy(&ran.stderr))
+    };
+    for one in ["::int", "::bigint::int", " is null"] {
+        let of = |n: usize| format!("select 1{} as n", one.repeat(n / one.matches("::").count().max(1)));
+        let (code, said) = run(of(1_990));
+        assert!(code == Some(0) && said.contains("\"n\":"), "{one}: {code:?}: {said}");
+        let (code, said) = run(of(10_000));
+        assert!(code == Some(1) && said.contains("the question is too long a chain"), "{one}: {code:?}: {said}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every thread that may parse a question, or walk or plan or answer one,
+/// has the stack the bounds were measured with: read of the started program,
+/// as Linux says where each thread stands and what is mapped around it.
+#[cfg(target_os = "linux")]
+#[test]
+fn every_thread_that_reads_a_question_has_the_stack_for_it() {
+    let reader = started("stacks", &["--listen", "127.0.0.1:0", "--long-threads", "1"], &[]);
+    assert_eq!(ask(&reader, &[], "select count(*) as n from range(0, 10)").0, "200");
+    let process = format!("/proc/{}", reader.child.as_ref().unwrap().id());
+    let mut seen = std::collections::BTreeSet::new();
+    for thread in std::fs::read_dir(format!("{process}/task")).unwrap() {
+        let thread = thread.unwrap().path();
+        let name = std::fs::read_to_string(thread.join("comm")).unwrap().trim().to_string();
+        if !["siglake-http", "siglake-long", "tokio-rt-worker"].contains(&name.as_str()) {
+            continue;
+        }
+        // The call it waits in, its arguments, and its stack's end; or that
+        // it runs, which is over in a moment.
+        let at = (0..1_000).find_map(|_| {
+            let call = std::fs::read_to_string(thread.join("syscall")).ok()?;
+            let at = call.split_whitespace().nth(7).and_then(|at| u64::from_str_radix(at.trim_start_matches("0x"), 16).ok());
+            if at.is_none() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            at
+        });
+        let at = at.unwrap_or_else(|| panic!("{name} never waits"));
+        let maps = std::fs::read_to_string(format!("{process}/maps")).unwrap();
+        let mapped = maps.lines().find_map(|line| {
+            let (from, to) = line.split_whitespace().next()?.split_once('-')?;
+            let (from, to) = (u64::from_str_radix(from, 16).ok()?, u64::from_str_radix(to, 16).ok()?);
+            (from..to).contains(&at).then_some(to - from)
+        });
+        assert!(mapped.unwrap() >= 60 << 20, "{name} has {} KiB", mapped.unwrap() >> 10);
+        seen.insert(name);
+    }
+    assert_eq!(seen.iter().map(String::as_str).collect::<Vec<_>>(), ["siglake-http", "siglake-long", "tokio-rt-worker"]);
+}
+
 /// The seconds of a processor that the process `pid` has had since it
 /// began, for itself and the system for it, every thread of it: Linux
 /// says them in `/proc/<pid>/stat`, in hundredths of a second. `None`

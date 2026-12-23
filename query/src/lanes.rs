@@ -326,7 +326,7 @@ impl Lanes {
             threads => {
                 let nice = settings.nice;
                 let mut builder = tokio::runtime::Builder::new_multi_thread();
-                builder.worker_threads(threads).thread_name("siglake-long").enable_all();
+                builder.worker_threads(threads).thread_name("siglake-long").thread_stack_size(crate::chains::STACK_BYTES).enable_all();
                 if nice != 0 {
                     builder.on_thread_start(move || {
                         // Of this thread alone; a refusal leaves it as it was.

@@ -250,7 +250,8 @@ kind (`"notice":"stats"`) with the reader's count of the rows and its own
 figures for the question.
 
 **`--timeout`** is sent as the question's `timeout_ms`: the reader gives the
-question up then and says so (exit 7). The client waits five seconds more
+question up then and says so (exit 7), but for a plan it is still making,
+which it makes to its end. The client waits five seconds more
 for that and then gives up itself, with the same kind.
 
 Without it nothing is sent and the reader's own most applies (its

@@ -386,12 +386,13 @@ the protocol's own words around the SQL.
 
 A call is told that its time is over when a question at `/api/v1/sql`
 is, within a tenth of a second of it, whatever the threads questions are
-answered on are doing: its time is kept where requests are taken. That
-is so of each call of a request that holds several: each is asked, and
-what the reader first says of it is read, where requests are taken, and
-the message after it is begun there; and their answers wait no more than
-a tenth of a second for those threads before they are put together where
-requests are taken.
+answered on are doing: its time is kept where requests are taken. (A
+plan that is being made then is made to its end all the same, on one
+processor.) That is so of each call of a request that holds several: each
+is asked, and what the reader first says of it is read, where requests are
+taken, and the message after it is begun there; and their answers wait no
+more than a tenth of a second for those threads before they are put
+together where requests are taken.
 
 A call that finds every place taken asks again as `siglake mcp` does,
 twice, each time after the second the reader tells it to wait

@@ -1272,7 +1272,7 @@ For `siglake query`:
 | `--dictionary-cache-mb` | 256 | Dictionary blocks of the word index kept between questions. |
 | `--keep-no-data` | off | Keep nothing of the files' contents between questions: what the published warm figures are measured with. |
 | `--follow-ms` | 1000 | How often a newer version of each table is looked for. |
-| `--max-seconds` | 300 | The longest a question may run (504). It is told within a tenth of a second of being over, whatever the question is doing, and the question is ended: how soon its processors are given back is under "What a question may take" in [sql-endpoint.md](sql-endpoint.md). |
+| `--max-seconds` | 300 | The longest a question may run (504). Its asker is told within a tenth of a second of its being over, whatever the question is doing, and the reading of rows for it ends. It does not end the making of a plan, which goes on to its end on one processor, about half a minute at the most of what the reader takes; how soon processors are given back is under "What a question may take" in [sql-endpoint.md](sql-endpoint.md). |
 | `--max-rows` | 100,000 | The most rows of an answer sent whole; a longer one is cut and says so. An answer sent as its rows are read (lines of JSON, an Arrow stream, CSV, a Parquet file) is not cut. |
 | `--max-question-bytes` | 1 MiB | The longest question (413). |
 | `--no-mcp` | off | Do not answer the Model Context Protocol at `/mcp`: the address is then none of the reader's (404). Unasked, answering it costs its code in the program, ten lines in a scrape and a line at the start; asked, a call that reads rows is a question, and its answer is held whole until it is sent. |
@@ -1445,7 +1445,8 @@ from the moment the reader lets go of it. Which moment that is:
   wait for none of those.
 - **Its time is over.** Its own work says so and lets go of it. Where
   that work has not said so a tenth of a second after the time, the
-  threads that take requests do.
+  threads that take requests do. A plan that is being made then is made to
+  its end all the same, and holds a processor until it is.
 - **A tool's call at `/mcp`** is the same question, and its answer is
   read inside the reader on the threads questions are answered on. When
   its asker goes the threads that take requests take that reading back

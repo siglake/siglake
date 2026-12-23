@@ -1944,7 +1944,9 @@ async fn serve_and_say(endpoint: Arc<Endpoint>, listen: SocketAddr, bound: Optio
             }
         });
     }
-    let http = HttpSide(Some(tokio::runtime::Builder::new_multi_thread().worker_threads(HTTP_THREADS).thread_name("siglake-http").enable_all().build()?));
+    // A question is parsed here too, to see what a token may ask.
+    let http = tokio::runtime::Builder::new_multi_thread().worker_threads(HTTP_THREADS).thread_name("siglake-http").thread_stack_size(crate::chains::STACK_BYTES).enable_all().build()?;
+    let http = HttpSide(Some(http));
     let _ = endpoint.taking.set(http.0.as_ref().expect("the threads").handle().clone());
     let taking = http.0.as_ref().expect("the threads").spawn(take(endpoint, listen, bound));
     taking.await?

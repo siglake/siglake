@@ -307,7 +307,11 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 | | set with | default | past it |
 |---|---|---|---|
 | bytes of the body | `--max-question-bytes` | 1 MiB | 413, kind `size` |
-| time, to the last row | `--max-seconds`, `timeout_ms` | 300 s | 504, kind `time`; the reading for it ends |
+| operators over one another in one expression, as it is written and with its columns written out | nothing | 2,000 | 400, kind `question` |
+| `select`s, joins, listed tables, windows and set operations over one another | nothing | 500 | 400, kind `question` |
+| parts of the question as it is planned | nothing | 30,000,000 | 400, kind `question` |
+| levels of a type that is given as text (`arrow_cast`) | nothing | 1,000 | 400, kind `question` |
+| time, to the last row | `--max-seconds`, `timeout_ms` | 300 s | 504, kind `time`; the reading for it ends, the making of its plan does not |
 | rows of an answer sent whole | `--max-rows`, `max_rows` | 100,000 | the answer is cut and says `truncated` |
 | questions answered at once | `--max-questions` | four for each thread the reader answers with | 503, kind `busy`, `Retry-After: 1` |
 | questions of one workspace answered at once | `questions_at_once` in the file of limits (`--limits`) | no most | 429, kind `busy`, `Retry-After: 1` |
@@ -317,6 +321,64 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 
 0 for any of the reader's own means no most.
 
+- **A long chain** (`a = 1 or a = 2 or ...`, `1 + 1 + ...`, one `union all`
+  after another, a `with` that asks the one before it) is a plan as deep as
+  the chain is long, and is refused where it is longer than the table says,
+  before a plan is made of it or before that is optimized. An `or` of
+  comparisons is one operator over another for each of its terms, whatever
+  they compare (`a`, `t.a`, `m['k']`): some 1,990 terms are the most of that
+  and of most others. Ask for one value of many with a list, `a in (1, 2,
+  3)`, which is flat and has no such bound; nor has the number of columns.
+  The `when`s of a `case` are flat too, but for those that ask boolean
+  columns and nothing else, with `not`, `and` or `or` among them or without,
+  in a `case` that says `true` or `false` (`case when a then true when b then
+  true end`): it may be planned as a chain of `and` and `or`, and 2,000 such
+  `when`s are its most. Those that compare (`a = 1`, `a > b`, `a is null`)
+  are not counted, but where they say only what the first `when` says too, or
+  a column beside the `case`: what is said twice is made a column.
+- **A large question** is one that is short as it is asked and long as it is
+  planned. A `with` is planned where it is written, whether anything names it
+  or not, and again wherever it is named. And a column that is filtered by is
+  planned as what it stands for: of `with b as (select a + a as x from t), c
+  as (select x + x as x from b)`, `where x = 8` is planned as `a + a + a + a
+  = 8`, and each such `with` doubles it. So is what a join is made by, what
+  an `order by` with a `limit` orders by, and a `min` or `max` of everything;
+  what is only selected, summed, grouped or made distinct is not. `x between
+  1 and 2`, `x in (1, 2, 3)` of no more than three values, `coalesce(x, 0)`
+  and `date_part` say their first argument twice or more. The reader counts
+  the parts of all that before it writes any of it out: each operator, column
+  and value once for every level it stands under, and what else planning goes
+  over (columns through joins and unions, a filter in each branch of a
+  `union`) at what it takes beside that. The words of a refusal say which was
+  too much and what to ask instead. Of a doubled column, 20 `with`s are
+  answered under a `where` and 22 under a `max` or an `order by` with a
+  `limit`. Of some 5,700 questions of this documentation, the tests and the
+  benchmarks the largest comes to 3,655 parts.
+- **A long expression that rows are sorted or grouped by** (`order by a + b +
+  a + ...`, `partition by`, `group by`, `distinct on`, a join's `on`) is
+  planned in no time where it is the first key and nothing is known of the
+  columns beside it, as of a table's. It is gone through again and again, for
+  each of its operators, where something is: where two columns are the same
+  one or one is made of another (`select a, a + 1 as b`), where one it names
+  has one value (`where a = 7`), and where two it names each lead an order, as
+  the numbers a window gives the rows do. Then some 170 columns added up are
+  the most there may be of a sort or a window, 240 of a `group by` and 870 of
+  what is selected; and about three quarters as many comparisons joined by
+  `or`; and of a `partition by` some 700 of these whatever is known. After
+  another key (`order by b, a + b + ...`) it is gone through so too, whatever
+  is known: some 330 columns added up are the most of a sort there, 270 where
+  a key comes after it or a window orders by it, and 170 of a `partition by`;
+  and a third fewer where each is cast. Make such an expression a column in a
+  `select` of its own, with none of the columns it is made of beside it:
+  `select x from (select a + b + ... as x from t) order by x`.
+- **Planning** is not ended when the question's time is over, though its asker
+  is told then, and holds one processor to its end. What the table lets
+  through was planned in about half a minute at the most on an m9gd.4xlarge (a
+  join by four sums of 1,300 terms, 29 s); one column of 1,980 additions in 3
+  s; the 20 doubled `with`s in 13.5 s and 0.9 GB of memory, and 20 that each
+  join the one before with itself, and that nothing names, in 3.4 s and 5 GB.
+  A list of very many values has no bound but the question's length: 50,000
+  took 12 s, and the time grows with the square of them.
 - **Time** is counted from when the reader begins on the question to its
   last row. An answer sent whole is written out within it. An answer sent
   as its rows are read waits for its asker, two parts of it ahead and no
@@ -327,7 +389,8 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   question runs on, or failing them by the two that take requests, on
   which no question runs. It is told once, and counted as it was told. A
   question given up stops asking the store; what it had already asked for
-  is taken and let go.
+  is taken and let go. One whose plan is still being made is told of as any
+  is, and the plan is made to its end ("Planning", above).
 - **An asker that reads nothing** of an answer sent as its rows are read
   does not keep its question. The question is ended when its time is over
   as any other is, by a watch of its own that does not wait for the
