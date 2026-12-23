@@ -1960,8 +1960,9 @@ impl Unit {
 #[derive(Debug)]
 pub(crate) struct LongRows {
     /// The row groups that may have some, each with its file's footer and
-    /// how many of its rows are read, and the rows of all row groups.
-    groups: Vec<(Path, Arc<ParquetMetaData>, usize, u64)>,
+    /// which of its rows are read, where not all are; and the rows of all
+    /// row groups.
+    groups: Vec<(Path, Arc<ParquetMetaData>, usize, Option<RowSelection>)>,
     rows: u64,
     columns: Option<HashSet<String>>,
     footers: Arc<Footers>,
@@ -1973,7 +1974,11 @@ pub(crate) struct LongRows {
 impl LongRows {
     /// Of a scan of `units` for `columns`, every column without a list.
     fn of(units: &[Unit], columns: Option<&HashSet<String>>, footers: &Arc<Footers>, batch_text: u64) -> Option<Arc<LongRows>> {
-        let groups: Vec<_> = units.iter().filter_map(|unit| Some((unit.file.key.clone(), unit.long()?.clone(), unit.row_group, unit.rows))).collect();
+        let chosen = |unit: &Unit| match &unit.access {
+            RowGroupAccess::Selection(chosen) => Some(chosen.clone()),
+            _ => None,
+        };
+        let groups: Vec<_> = units.iter().filter_map(|unit| Some((unit.file.key.clone(), unit.long()?.clone(), unit.row_group, chosen(unit)))).collect();
         if groups.is_empty() {
             return None;
         }
@@ -1987,7 +1992,7 @@ impl LongRows {
         // Of each file once: that is a look at all its row groups.
         let mut seen: HashMap<&Path, Arc<ParquetMetaData>> = HashMap::new();
         let mut by_key = |file, footer: &Arc<ParquetMetaData>| seen.entry(file).or_insert_with(|| self.footers.by_key(file, footer.clone(), asked)).clone();
-        let groups = self.groups.iter().map(|(file, footer, group, rows)| (file.clone(), by_key(file, footer), *group, *rows)).collect();
+        let groups = self.groups.iter().map(|(file, footer, group, chosen)| (file.clone(), by_key(file, footer), *group, chosen.clone())).collect();
         LongRows { groups, rows: self.rows, columns: self.columns.clone(), footers: self.footers.clone(), batch_text: self.batch_text, batches: Batches::default() }.reckoned()
     }
 
@@ -1995,8 +2000,8 @@ impl LongRows {
         self.batches = Batches::of(self.rows, BATCHES, self.batch_text, self.texts());
         // The steps over the scan put no more of such rows together again
         // than it hands on: as few as it reads they cost no more than that does.
-        for (_, footer, group, _) in &self.groups {
-            if let Some(fits) = self.fits(footer, *group) {
+        for (_, footer, group, chosen) in &self.groups {
+            if let Some(fits) = self.fits(footer, *group, chosen.as_ref()) {
                 (self.batches.read, self.batches.steps) = (self.batches.read.min(fits), self.batches.steps.min(fits));
             }
         }
@@ -2005,11 +2010,13 @@ impl LongRows {
 
     /// The most rows of a row group that can be read at one time, where a
     /// column would hold more of a batch than it can. That is asked only of
-    /// one that holds a gibibyte of text, or does not say: one of less has no
-    /// batch that a column cannot hold.
-    fn fits(&self, footer: &ParquetMetaData, group: usize) -> Option<usize> {
+    /// one that holds a gibibyte of text in the pages that are read, or does
+    /// not say: one of less has no batch that a column cannot hold. The latest
+    /// five rows are in a page or two, and were looked for seven at a time for
+    /// long ones in the others.
+    fn fits(&self, footer: &ParquetMetaData, group: usize, chosen: Option<&RowSelection>) -> Option<usize> {
         let columns = self.columns.as_ref();
-        let asked = crate::parquet_io::text_of(footer, group, columns).is_none_or(|text| text > 1 << 30);
+        let asked = crate::parquet_io::text_of(footer, group, columns, chosen).is_none_or(|text| text > 1 << 30);
         asked.then(|| siglake::room::rows_at_once(footer, group, |column| columns.is_none_or(|wanted| wanted.contains(column)), READ_ROWS)).filter(|fits| *fits < READ_ROWS)
     }
 
@@ -2018,9 +2025,9 @@ impl LongRows {
     /// may lie together among many that are not, and a page says only how long
     /// they are on the average.
     fn texts(&self) -> impl Iterator<Item = Vec<(u64, u64)>> + '_ {
-        self.groups.iter().map(|(_, footer, group, _)| {
-            let its = long_texts(footer, *group, self.columns.as_ref());
-            match self.fits(footer, *group) {
+        self.groups.iter().map(|(_, footer, group, chosen)| {
+            let its = long_texts(footer, *group, self.columns.as_ref(), chosen.as_ref());
+            match self.fits(footer, *group, chosen.as_ref()) {
                 Some(fits) if !its.is_empty() => {
                     let text = its.iter().map(|(_, bytes)| bytes).sum::<u64>();
                     vec![((text / ((64 << 20) / fits as u64)).max(1), text)]
@@ -4284,6 +4291,7 @@ mod tests {
     use std::ops::Not;
 
     use datafusion::logical_expr::{col as column, lit, ScalarUDF};
+    use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 
     use super::*;
 
@@ -5413,6 +5421,96 @@ mod tests {
         let said = engine.run(&format!("select count(*) as n, min(v) as l, max(v) as m from ({first} 3900)")).await.unwrap().to_json().unwrap();
         assert!(said.contains(r#"[{"n":3900,"l":"000000","m":"003899"}]"#), "{said}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Rows are read few at a time for the long ones in the pages that are
+    /// read, and not for those in the others.
+    #[tokio::test]
+    async fn long_rows_in_pages_that_are_not_read_do_not_count() {
+        use crate::short::tests::{made, put_as, records};
+        const ROWS: usize = 3_000;
+        let dir = std::env::temp_dir().join(format!("siglake-long-elsewhere-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (location, store, mut table) = made(&dir, "t").await;
+        // The oldest 300 are long.
+        let rows = with_bodies(&records(0, ROWS, "prompt"), |i| if i < 300 { format!("{i:06}{}", "x".repeat(40_000)) } else { format!("{i:06}") });
+        let how = siglake::parquet_out::ParquetOptions { page_rows: 100, map_page_rows: 100, ..Default::default() };
+        put_as(&store, &mut table, "f0", &rows, Shape::Otel, true, &how).await;
+        let engine = crate::Engine::with_catalog(&[("t".to_string(), location)], &crate::Options { target_partitions: 4, batch_text_bytes: 1 << 20, ..crate::Options::default() }, None).unwrap();
+        for (sql, long) in [("select * from t order by timestamp_ns desc limit 5", false), ("select * from t order by timestamp_ns limit 5", true), ("select max(length(body)) as n from t", true), ("select max(length(service_name)) as n from t", false)] {
+            let mine = engine.mine();
+            let (state, question) = crate::Engine::of_question(engine.asked(sql, None).await.unwrap(), &mine).into_parts();
+            let plan = state.create_physical_plan(&question).await.unwrap();
+            let mut read = Vec::new();
+            plan.apply(|step| {
+                read.extend(step.downcast_ref::<DataSourceExec>().and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>()).map(|scan| scan.batch_size.unwrap_or(READ_ROWS)));
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+            assert!(read.len() == 1 && if long { read[0] < 100 } else { read[0] == READ_ROWS }, "{sql}: {read:?}");
+        }
+        let said = engine.run("select body from t order by timestamp_ns desc limit 2").await.unwrap().to_json().unwrap();
+        assert!(said.contains(r#"[{"body":"002999"},{"body":"002998"}]"#), "{said}");
+        // And of a row group's texts those of the pages with a row chosen.
+        let footer = engine_footer(&dir);
+        let of = |chosen: Option<Vec<RowSelector>>| {
+            let (chosen, body) = (chosen.map(RowSelection::from), HashSet::from([col::BODY.to_string()]));
+            let long: Vec<_> = long_texts(&footer, 0, Some(&body), chosen.as_ref()).iter().map(|(_, bytes)| *bytes).collect();
+            (crate::parquet_io::text_of(&footer, 0, Some(&body), chosen.as_ref()).unwrap(), long)
+        };
+        let all = (300 * 40_006 + 2_700 * 6) as u64;
+        assert!(of(None).0 == all && of(None).1 == of(Some(vec![RowSelector::select(ROWS)])).1);
+        assert_eq!(of(Some(vec![RowSelector::skip(ROWS)])), (0, vec![]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A number of rows that is made for the longest of a row group is the
+    /// most of them that are read at one time, and fewer are where the reader
+    /// is told to put less text in a batch.
+    #[test]
+    fn the_readers_own_setting_bounds_a_number_that_is_said_of_a_row_group() {
+        use arrow::array::{DictionaryArray, Int32Array};
+        use arrow::datatypes::Int32Type;
+        // Two hundred of 8 MB among forty thousand, each stored once.
+        let keys = Int32Array::from_iter_values((0..40_200).map(|row| i32::from((20_000..20_200).contains(&row))));
+        let texts = arrow::array::StringArray::from(vec!["short".to_string(), "x".repeat(8_000_000)]);
+        let big: arrow::array::ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(keys, Arc::new(texts)).unwrap());
+        let rows = RecordBatch::try_from_iter([("big", big)]).unwrap();
+        let how = parquet::file::properties::WriterProperties::builder().set_write_batch_size(10).set_data_page_row_count_limit(1_000).set_dictionary_page_size_limit(64 << 20).build();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(Vec::new(), rows.schema(), Some(how)).unwrap();
+        writer.write(&rows).unwrap();
+        let file = bytes::Bytes::from(writer.into_inner().unwrap());
+        let footer = Arc::new(ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Required).parse_and_finish(&file).unwrap());
+        let of = |chosen: Option<Vec<RowSelector>>, batch_text| {
+            let groups = vec![(Path::from("f"), footer.clone(), 0, chosen.map(RowSelection::from))];
+            LongRows { groups, rows: 40_200, columns: None, footers: Arc::new(Footers::new(1 << 20)), batch_text, batches: Batches::default() }.reckoned().map(|long| (long.batches.read, long.batches.steps))
+        };
+        let said = siglake::room::rows_at_once(&footer, 0, |_| true, READ_ROWS);
+        assert!(said < READ_ROWS);
+        assert_eq!(of(None, 1 << 30), Some((said, said)));
+        // It is of 64 MiB.
+        let [(half, steps), (least, _)] = [32 << 20, 1 << 20].map(|batch_text| of(None, batch_text).unwrap());
+        assert!((said / 2 - 1..=said / 2).contains(&half) && (half..=said).contains(&steps) && least < half / 8, "{said}: {half}, {steps}, {least}");
+        // It is for the pages that hold them: not where others alone are read,
+        assert_eq!(of(Some(vec![RowSelector::skip(30_000), RowSelector::select(10_200)]), 32 << 20), None);
+        // and those that are read of few of them go by the text of a batch.
+        let (read, _) = of(Some(vec![RowSelector::skip(20_100), RowSelector::select(50), RowSelector::skip(20_050)]), 32 << 20).unwrap();
+        assert!((1..READ_ROWS).contains(&read), "{read}");
+    }
+
+    /// The footer of the only data file under `dir`.
+    fn engine_footer(dir: &std::path::Path) -> ParquetMetaData {
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for at in std::fs::read_dir(dir).unwrap().map(|at| at.unwrap().path()) {
+                if at.is_dir() {
+                    dirs.push(at);
+                } else if at.extension().is_some_and(|kind| kind == "parquet") {
+                    return ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Required).parse_and_finish(&std::fs::File::open(at).unwrap()).unwrap();
+                }
+            }
+        }
+        panic!("no data file")
     }
 
     /// The best groups of a text are reckoned as long as the texts are, of any

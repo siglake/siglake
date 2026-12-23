@@ -36,7 +36,7 @@ use object_store::{ObjectStore, ObjectStoreExt};
 
 use crate::parted::Parted;
 use crate::store::Slices;
-use parquet::arrow::arrow_reader::ArrowReaderOptions;
+use parquet::arrow::arrow_reader::{ArrowReaderOptions, RowSelection};
 use parquet::arrow::async_reader::{AsyncFileReader, MetadataFetch};
 use parquet::errors::{ParquetError, Result};
 use parquet::file::metadata::{ColumnChunkMask, KeyValue, PageIndexPolicy, ParquetMetaData, ParquetMetaDataOptions, ParquetMetaDataReader, ParquetMetaDataWriter, ParquetStatisticsPolicy};
@@ -311,7 +311,7 @@ impl Footers {
             if siglake::room::wide(&metadata) {
                 kept.get_or_insert_default().push(KeyValue::new(siglake::room::WIDE_KEY.to_string(), None));
             }
-            if (0..metadata.num_row_groups()).any(|row_group| !long_texts(&metadata, row_group, None).is_empty()) {
+            if (0..metadata.num_row_groups()).any(|row_group| !long_texts(&metadata, row_group, None, None).is_empty()) {
                 kept.get_or_insert_default().push(KeyValue::new(LONG_KEY.to_string(), None));
             }
             self.read.fetch_add(1, Relaxed);
@@ -427,7 +427,9 @@ impl Texts {
     /// Of column `leaf` of row group `row_group`, by its pages: the files of
     /// every release say it of each. None for a column that is not of text,
     /// and where the file does not say.
-    fn of(footer: &ParquetMetaData, row_group: usize, leaf: usize) -> Option<Texts> {
+    ///
+    /// Of `chosen` rows, those of the pages that hold one of them.
+    fn of(footer: &ParquetMetaData, row_group: usize, leaf: usize, chosen: Option<&RowSelection>) -> Option<Texts> {
         let group = footer.row_group(row_group);
         let (column, rows) = (group.column(leaf), group.num_rows().max(0) as u64);
         if column.column_type() != parquet::basic::Type::BYTE_ARRAY {
@@ -446,7 +448,13 @@ impl Texts {
         match index.offset_index(leaf).and_then(|pages| Some((pages.page_locations(), pages.unencoded_byte_array_data_bytes()?))) {
             Some((pages, bytes)) => {
                 let ends = pages.iter().skip(1).map(|page| page.first_row_index.max(0) as u64).chain([rows]);
-                pages.iter().zip(ends).zip(bytes).for_each(|((page, end), bytes)| holds(end.saturating_sub(page.first_row_index.max(0) as u64), (*bytes).max(0) as u64));
+                let read = chosen.map(|chosen| chosen.scan_ranges(pages));
+                let mut read = read.as_ref().map(|read| read.iter().peekable());
+                for ((page, end), bytes) in pages.iter().zip(ends).zip(bytes) {
+                    if read.as_mut().is_none_or(|read| read.next_if(|read| read.start == page.offset as u64).is_some()) {
+                        holds(end.saturating_sub(page.first_row_index.max(0) as u64), (*bytes).max(0) as u64);
+                    }
+                }
             }
             None => holds(rows, column.unencoded_byte_array_data_bytes()?.max(0) as u64),
         }
@@ -469,9 +477,10 @@ fn leaves_of<'a>(group: &'a parquet::file::metadata::RowGroupMetaData, columns: 
 
 /// The long rows of row group `row_group` ([`Texts::long`]) and what they
 /// hold, of each column named in `columns` that has any, or of every one
-/// when there is no list.
-pub(crate) fn long_texts(footer: &ParquetMetaData, row_group: usize, columns: Option<&HashSet<String>>) -> Vec<(u64, u64)> {
-    leaves_of(footer.row_group(row_group), columns).filter_map(|leaf| Texts::of(footer, row_group, leaf)).map(|texts| texts.long).filter(|(rows, _)| *rows > 0).collect()
+/// when there is no list, in the pages with a `chosen` row, where not every
+/// row is read.
+pub(crate) fn long_texts(footer: &ParquetMetaData, row_group: usize, columns: Option<&HashSet<String>>, chosen: Option<&RowSelection>) -> Vec<(u64, u64)> {
+    leaves_of(footer.row_group(row_group), columns).filter_map(|leaf| Texts::of(footer, row_group, leaf, chosen)).map(|texts| texts.long).filter(|(rows, _)| *rows > 0).collect()
 }
 
 /// How long a text of row group `row_group` may be that is not one of its
@@ -481,7 +490,7 @@ pub(crate) fn long_texts(footer: &ParquetMetaData, row_group: usize, columns: Op
 pub(crate) fn short_texts(footer: &ParquetMetaData, row_group: usize, columns: Option<&HashSet<String>>) -> (u64, u64) {
     let group = footer.row_group(row_group);
     let texts = leaves_of(group, columns).filter(|leaf| group.column(*leaf).column_type() == parquet::basic::Type::BYTE_ARRAY);
-    let of_each = texts.map(|leaf| match Texts::of(footer, row_group, leaf) {
+    let of_each = texts.map(|leaf| match Texts::of(footer, row_group, leaf, None) {
         Some(texts) => (texts.short, texts.bytes - texts.long.1),
         None => (LONGEST_SHORT, LONGEST_SHORT * group.num_rows().max(0) as u64),
     });
@@ -489,11 +498,12 @@ pub(crate) fn short_texts(footer: &ParquetMetaData, row_group: usize, columns: O
 }
 
 /// What the columns named in `columns` hold of text in row group `row_group`,
-/// or every column when there is no list. None where one does not say.
-pub(crate) fn text_of(footer: &ParquetMetaData, row_group: usize, columns: Option<&HashSet<String>>) -> Option<u64> {
+/// or every column when there is no list, in the pages with a `chosen` row,
+/// where not every row is read. None where one does not say.
+pub(crate) fn text_of(footer: &ParquetMetaData, row_group: usize, columns: Option<&HashSet<String>>, chosen: Option<&RowSelection>) -> Option<u64> {
     let group = footer.row_group(row_group);
     let texts = leaves_of(group, columns).filter(|leaf| group.column(*leaf).column_type() == parquet::basic::Type::BYTE_ARRAY);
-    texts.map(|leaf| Texts::of(footer, row_group, leaf).map(|texts| texts.bytes)).sum()
+    texts.map(|leaf| Texts::of(footer, row_group, leaf, chosen).map(|texts| texts.bytes)).sum()
 }
 
 /// The most rows a batch can be of, up to [`BATCH_ROWS`], and hold no more
@@ -1505,7 +1515,7 @@ pub fn held_reading(footer: &ParquetMetaData, row_group: usize, chosen: Option<u
         let of_rows = plain.saturating_sub(dictionary);
         let page = if n_pages > 0 { of_rows / n_pages } else { of_rows.min(1 << 20) };
         // Each value of a text has its place among the others beside it.
-        let texts = Texts::of(footer, row_group, leaf).map_or(0, |texts| texts.most(at_once) + 4 * column.num_values().max(0) as u64 * at_once / rows);
+        let texts = Texts::of(footer, row_group, leaf, None).map_or(0, |texts| texts.most(at_once) + 4 * column.num_values().max(0) as u64 * at_once / rows);
         held += fetched + page + dictionary + texts.max((of_rows / rows).max(ROW_LEAST) * at_once);
         // The columns are read one after another: one dictionary at a time
         // is there twice.
@@ -1767,7 +1777,7 @@ mod tests {
     use arrow::datatypes::Field;
     use object_store::memory::InMemory;
     use object_store::PutPayload;
-    use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector};
+    use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelector};
     use parquet::arrow::ArrowWriter;
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
@@ -3031,7 +3041,7 @@ mod tests {
             store.put(&path, PutPayload::from(Bytes::from(out))).await.unwrap();
             let footer = Footers::new(1 << 10).get(&store, &path, size).await.unwrap();
             let (stored, kept) = (footer.row_group(0).column(0).compressed_size() as u64, dictionary_of(footer.row_group(0).column(0)));
-            assert_eq!(long_texts(&footer, 0, Some(&named)), [(ROWS as u64, (ROWS * LONG) as u64)]);
+            assert_eq!(long_texts(&footer, 0, Some(&named), None), [(ROWS as u64, (ROWS * LONG) as u64)]);
             let all = held_reading(&footer, 0, None, Some(&named), BATCH_ROWS);
             let ten = held_reading(&footer, 0, Some(10), Some(&named), BATCH_ROWS);
             let rows = |rows: usize| (rows * (LONG + 4)) as u64;
