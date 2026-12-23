@@ -368,7 +368,7 @@ fn a_long_chain_is_refused_or_answered_and_the_program_goes_on() {
         (format!("select {}value{} as n {few}", "coalesce(".repeat(40), ", 0)".repeat(40)), "write out twice or more what is in them"),
         (format!("select {}value{} as n {few}", "length(".repeat(26), "::varchar)".repeat(26)), "write out twice or more what is in them"),
         (format!("select {}value{} as n {few}", "cast(".repeat(32), " = 1 as bigint)".repeat(32)), "too large to be planned"),
-        (format!("select count(*) as n {few} group by cube ({})", chain(40, &|i| format!("value + {i}"), ", ")), "too large to be planned"),
+        (format!("select count(*) as n {few} group by cube ({})", chain(40, &|i| format!("value + {i}"), ", ")), "sets of columns, and 10000 is the most"),
         (format!("select count(*) as n from (select value as a, value + 1 as b {few}) group by {}", chain(400, &|_| "a + b".into(), "+")), "sorted, grouped or matched by"),
         (format!("select case {} end as n from (select value = 1 as b {few})", chain(20_000, &|_| "when b then true".into(), " ")), "too long a chain"),
         // What nothing asks, and what the parser goes down or over by itself.

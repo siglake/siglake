@@ -135,6 +135,12 @@ const READ_AGAIN: f64 = 1e6;
 /// in another. As much is read in a tenth of a second.
 const NAMES_AGAIN: f64 = 5e5;
 
+/// How many names of `with`s may be compared to find the tables a question
+/// names: each of them is looked for among the `with`s one by one, and once
+/// more as in [`NAMES_AGAIN`]. [`WITHS`] beside one another that each name a
+/// table are 50,000,000, and took 0.03 to 0.07 s.
+const NAMES_COMPARED: f64 = 6e7;
+
 /// The most `with`s of a question. Each table it names is looked for among
 /// them one by one, where the reader takes a request to see what it asks of:
 /// 31,000 that each name the one before took more than a second there. What
@@ -279,16 +285,16 @@ pub fn read(state: &SessionState, sql: &str) -> Result<Statement> {
 fn in_one_another(statement: &Statement) -> Result<()> {
     /// The queries that are being gone through: the `with`s of each that are
     /// still to come, how often what is in it is read, and the `with`s that
-    /// may be meant there; and what was read more than once, and the `with`s
-    /// there are.
+    /// may be meant there; and what was read more than once, the `with`s
+    /// there are, and the names that were compared.
     #[derive(Default)]
-    struct Read(Vec<(usize, f64, f64)>, f64, usize);
+    struct Read(Vec<(usize, f64, f64)>, f64, usize, f64);
     impl Read {
         fn part(&mut self, sought: bool) -> ControlFlow<()> {
             let (_, often, withs) = self.0.last().copied().unwrap_or((0, 1.0, 0.0));
-            // Fifty names are compared in the time a part is read.
-            self.1 += often - 1.0 + if sought { often * withs / 50.0 } else { 0.0 };
-            if self.1 > NAMES_AGAIN { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+            self.1 += often - 1.0;
+            self.3 += if sought { often * withs } else { 0.0 };
+            if self.1 > NAMES_AGAIN || self.3 > NAMES_COMPARED { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
         }
     }
     impl Visitor for Read {
@@ -323,6 +329,9 @@ fn in_one_another(statement: &Statement) -> Result<()> {
     match query.visit(&mut read) {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(()) if read.2 > WITHS => Err(DataFusionError::Plan(format!("the question is too long a chain: it has {} `with`s or more, and {WITHS} may at the most", read.2))),
+        ControlFlow::Break(()) if read.3 > NAMES_COMPARED => Err(DataFusionError::Plan(format!(
+            "the question names too many tables in too many `with`s: each table is looked for among all the `with`s by its name, twice as often for each `with` it stands in, and that is more than {NAMES_COMPARED:.0} names to compare. Have fewer `with`s, or name fewer tables in them"
+        ))),
         ControlFlow::Break(()) => Err(DataFusionError::Plan(
             "the question has too many `with`s in one another: what is in each is read twice for the tables it names, and so what is in all of them more often than there is time for. Write them one after another, each naming those before it".into(),
         )),
@@ -491,7 +500,7 @@ pub fn within(sql: &str, dialect: &dyn Dialect) -> Result<()> {
     let (operators, sets) = (levels[0].deepest(), levels[0].sets_deep());
     if operators > OPERATORS {
         return Err(DataFusionError::Plan(format!(
-            "the question is too long a chain: {operators} operators stand over one another in one expression, and {OPERATORS} may at the most. One value of many is asked for with a list: a in (1, 2, 3)"
+            "the question is too long a chain: {operators} operators stand over one another in one expression, and {OPERATORS} may at the most. One value of many is asked for with a list: a in (1, 2, 3), and so are pairs of them: (a, b) in ((1, 2), (3, 4))"
         )));
     }
     if again > READ_AGAIN {
@@ -545,7 +554,7 @@ fn close(levels: &mut Vec<Level>) {
 /// says what the statement comes to.
 pub fn measured(statement: &Statement, room: Room, lowered: bool, tables: &HashMap<String, usize>, another: &dyn Fn(&str) -> bool) -> Result<f64> {
     let Some(query) = asked_of(statement) else { return Ok(0.0) };
-    let mut asked = Asked { lowered, another, written: Vec::new(), longest: 0.0, again: HashMap::new(), sized: 0.0, joined: 0, known: tables, parts: vec![Part::default()], withs: Made::default(), values: HashSet::new(), typed: 0, nests: false };
+    let mut asked = Asked { lowered, another, written: Vec::new(), longest: 0.0, again: HashMap::new(), twice: HashSet::new(), sized: 0.0, joined: 0, known: tables, parts: vec![Part::default()], withs: Made::default(), values: HashSet::new(), typed: 0, nests: false, paired: 0.0, sets: 0.0, in_sets: 0.0 };
     let _ = query.visit(&mut asked);
     // A plan is made of every `with`, whether anything asks it or not.
     let made = asked.parts[0].made;
@@ -556,6 +565,29 @@ pub fn measured(statement: &Statement, room: Room, lowered: bool, tables: &HashM
     }
     if made.steps > STEPS as f64 {
         return Err(too_deep(made.steps));
+    }
+    if !room.has(asked.sets, SETS) {
+        return Err(past(format!(
+            "the question groups its rows by {} sets of columns, and {} is the most: a `cube` of n columns is 2 to the power of n of them. Ask for the sets that are needed with `grouping sets ((a, b), (a), ())`",
+            told(asked.sets),
+            room.most(SETS)
+        )));
+    }
+    if !room.has(made.size, SIZE) && 3.5 * asked.paired * asked.paired > made.size / 2.0 {
+        return Err(too_large(
+            made.size,
+            room,
+            "with each `or` counted for all that stand over it",
+            "Ask for the values of several columns with a list of them, which is flat: (a, b) in ((1, 2), (3, 4))",
+        ));
+    }
+    if !room.has(made.size, SIZE) && asked.in_sets * KEPT > made.size / 2.0 {
+        return Err(too_large(
+            made.size,
+            room,
+            "with every column that rows are grouped by counted in each of the sets of columns",
+            "Ask for fewer sets, or for sets of fewer columns among them all",
+        ));
     }
     if !room.has(made.size, SIZE) {
         return Err(too_large(
@@ -610,6 +642,51 @@ struct Made {
     /// `with`s it names come to.
     held: f64,
     named: f64,
+}
+
+/// The most sets of columns that a question groups its rows by. Every row is
+/// counted once in each, and each has groups of its own, for each of the
+/// reader's threads: by the 16,384 sets of a `cube` of 14 columns 200,000 rows
+/// held 4.5 GiB of a reader of 16 threads in 8 s, and by the 65,536 of 16
+/// columns all there was of 8 GiB.
+pub const SETS: f64 = 10_000.0;
+
+/// What a part of a column that rows are grouped by counts for in every set
+/// there is, beside one that a plan holds: each set names all there are, by a
+/// value or by a null. `explain` of 2,400 sets of one column each, all of them
+/// different, took 15 s and 8 GiB.
+const SET: f64 = 3.4;
+
+/// How many sets `by` groups rows by, and the parts of what is in them, each
+/// that is said again counted once.
+fn grouped_by(by: &[Expr]) -> (f64, f64) {
+    let mut said: HashSet<&Expr> = HashSet::new();
+    let mut sets = 1.0;
+    for by in by {
+        // Every choice of a cube's columns is a set, and each of `rollup` as
+        // many as it is long; and each set of one is put together with each
+        // of every other, and with what is no set.
+        let of = match by {
+            Expr::Cube(of) => {
+                sets *= 2f64.powf(of.len() as f64);
+                of
+            }
+            Expr::Rollup(of) => {
+                sets *= 1.0 + of.len() as f64;
+                of
+            }
+            Expr::GroupingSets(of) => {
+                sets *= of.len().max(1) as f64;
+                of
+            }
+            _ => {
+                said.insert(by);
+                continue;
+            }
+        };
+        said.extend(of.iter().flatten());
+    }
+    (sets, said.into_iter().map(|one| Asked::parts_of(one).count).sum())
 }
 
 /// The joins that the set operations of `query` are run as.
@@ -764,6 +841,8 @@ struct Asked<'a> {
     longest: f64,
     /// How often an expression is said where it stands in another.
     again: HashMap<*const Expr, f64>,
+    /// Those that are written twice, and are a part of it once until then.
+    twice: HashSet<*const Expr>,
     /// The values one of a type has by what the type says.
     sized: f64,
     /// The `||`s of the longest expression.
@@ -778,6 +857,13 @@ struct Asked<'a> {
     typed: usize,
     /// Whether anything puts more than one value into one.
     nests: bool,
+    /// The `or`s of values that more than one column has at once: `a = 1 and
+    /// b = 2 or a = 3 and b = 4`.
+    paired: f64,
+    /// The sets of columns that rows are grouped by, by [`SETS`].
+    sets: f64,
+    /// What they hold, each every column of all of them ([`SET`]).
+    in_sets: f64,
 }
 
 impl Asked<'_> {
@@ -840,9 +926,12 @@ impl Asked<'_> {
         of.1
     }
 
-    /// The most levels of a type among the texts `function` is given, and the
-    /// most values that one has by the lengths the type says.
+    /// The most levels of the type that `function` is given as text, and the
+    /// most values that one of it has by the lengths the type says.
     fn levels_of(function: &Function) -> (usize, f64) {
+        // The type is the last of them: the text of another is a value.
+        let FunctionArguments::List(list) = &function.args else { return (0, 0.0) };
+        let Some(of_type) = list.args.last() else { return (0, 0.0) };
         struct Texts(usize, f64);
         impl Visitor for Texts {
             type Break = ();
@@ -868,7 +957,7 @@ impl Asked<'_> {
             }
         }
         let mut texts = Texts(0, 0.0);
-        let _ = function.args.visit(&mut texts);
+        let _ = of_type.visit(&mut texts);
         (texts.0, texts.1)
     }
 }
@@ -933,18 +1022,13 @@ impl Visitor for Asked<'_> {
             GroupByExpr::All(_) => true,
             GroupByExpr::Expressions(by, _) => {
                 part.grouped = by.len() as f64;
-                // Every choice of a cube's columns is a set, and each of
-                // `rollup` as many as it is long; and each set of one is put
-                // together with each of every other, and with what is no set.
-                let sets = by.iter().map(|by| match by {
-                    Expr::Cube(of) => 2f64.powf(of.len() as f64),
-                    Expr::Rollup(of) => 1.0 + of.len() as f64,
-                    Expr::GroupingSets(of) => of.len().max(1) as f64,
-                    _ => 1.0,
-                });
-                let sets = sets.product::<f64>();
+                let (sets, parts) = grouped_by(by);
                 if sets > 1.0 {
-                    part.made.size += 0.6 * sets * Self::parts_of(by).count;
+                    // Each set names each of them, by a value or by a null.
+                    part.made.size += 2.0 * sets * parts;
+                    part.made.held += SET * sets * parts;
+                    self.sets += sets;
+                    self.in_sets += SET * sets * parts;
                 }
                 !by.is_empty()
             }
@@ -1035,6 +1119,8 @@ impl Visitor for Asked<'_> {
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
         self.written.push(Put::default());
         self.again.extend(compared(expr).into_iter().flatten());
+        self.twice.extend(tested(expr));
+        self.paired += f64::from(matches!(expr, Expr::BinaryOp { op: BinaryOperator::Or, right, .. } if several(right)));
         let window = match expr {
             Expr::Function(Function { over: Some(over), .. }) => match over {
                 WindowType::NamedWindow(name) => Some(Some(self.name(name))),
@@ -1106,9 +1192,7 @@ impl Visitor for Asked<'_> {
         match expr {
             Expr::Function(function) => {
                 let name = function.name.0.last().and_then(|name| name.as_ident()).map(|name| name.value.as_str()).unwrap_or_default();
-                // The planner makes a `case` of it that says its first twice.
-                let defaults = DEFAULTS.iter().any(|one| name.eq_ignore_ascii_case(one));
-                put.long = 10.0 + put.long * if (self.another)(name) { 2.0 } else { 1.0 } * if defaults { 2.0 } else { 1.0 };
+                put.long = 10.0 + put.long * if (self.another)(name) { 2.0 } else { 1.0 };
                 put.called(put.parts);
             }
             Expr::AtTimeZone { .. } | Expr::Extract { .. } | Expr::Ceil { .. } | Expr::Floor { .. } | Expr::Position { .. } | Expr::Substring { .. } | Expr::Trim { .. } | Expr::Overlay { .. } => put.called(put.parts),
@@ -1123,6 +1207,7 @@ impl Visitor for Asked<'_> {
             _ => {}
         }
         let times = self.again.remove(&std::ptr::from_ref(expr)).unwrap_or(1.0);
+        put.long *= if self.twice.remove(&std::ptr::from_ref(expr)) { 2.0 } else { 1.0 };
         match self.written.last_mut() {
             Some(over) => {
                 over.long += times * put.long;
@@ -1138,6 +1223,37 @@ impl Visitor for Asked<'_> {
             }
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// The arguments of a `coalesce` that the planner writes twice: it makes a
+/// `case` of it that asks of each whether it is null and then gives it. The
+/// last is given as it is, so that a chain of them where each stands last in
+/// the one before, a value and what to take where there is none, is as long as
+/// it is asked.
+fn tested(expr: &Expr) -> Vec<*const Expr> {
+    let Expr::Function(Function { name, args: FunctionArguments::List(list), .. }) = expr else { return Vec::new() };
+    if !name.0.last().and_then(|name| name.as_ident()).is_some_and(|name| DEFAULTS.iter().any(|one| name.value.eq_ignore_ascii_case(one))) {
+        return Vec::new();
+    }
+    let but_last = list.args.iter().rev().skip(1);
+    but_last.filter_map(|arg| match arg {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(std::ptr::from_ref(expr)),
+        _ => None,
+    }).collect()
+}
+
+/// Whether `expr` says of more than one thing what each is: `a = 1 and b = 2`.
+fn several(expr: &Expr) -> bool {
+    let is = |expr: &Expr| matches!(expr, Expr::BinaryOp { op: BinaryOperator::Eq, .. });
+    let mut expr = expr;
+    let mut ands = 0;
+    loop {
+        match expr {
+            Expr::Nested(within) => expr = within,
+            Expr::BinaryOp { left, op: BinaryOperator::And, right } if is(right) => (expr, ands) = (left, ands + 1),
+            _ => return ands > 0 && is(expr),
+        }
     }
 }
 
@@ -2082,6 +2198,8 @@ mod tests {
             // like that of a table in a schema.
             (withs(12, "select a from PREV union all select a from PREV", "select 1"), withs(40, "select a from PREV union all select a from PREV", "select 1")),
             (withs(12, "select a from PREV union all select a from PREV", "select a from LAST").replace(" t", " \"s.t").replace(" as (", "\" as (").replace("from \"s.", "from s."), withs(40, "select a from PREV union all select a from PREV", "select a from LAST").replace(" t", " \"s.t").replace(" as (", "\" as (").replace("from \"s.", "from s.")),
+            // One that nothing names is still made a plan of, and that is all.
+            (format!("with t0 as (select {} from t) select 1", many(&long, 60)), format!("with t0 as (select {} from t) select 1", many(&long, 400))),
             // By names with quotes and without, which are the same or not.
             (withs(40, "select a from \"T0\" union all select a from \"T0\"", "select a from LAST"), withs(40, "select a from PREV union all select a from PREV", "select a from LAST").replace(" from t", " from T")),
             // An expression where its name is.
@@ -2091,13 +2209,9 @@ mod tests {
             (format!("select {long} as x from t order by {}", many("x", 5_000)), format!("select {long} as x from t having greatest({}) > 0", many("x", 5_000))),
             (format!("select sum(a) over w from t window w as (order by {long})"), format!("select {} from t window w as (order by {long})", many("sum(a) over w", 5_000))),
             (format!("select sum(a) over w from t window v as (order by {long}), w as (v)"), format!("select {} from t window v as (order by {long}), w as v", many("sum(a) over w", 5_000))),
-            // The sets of a cube, and the columns that each step has.
-            (format!("select 1 from t group by cube ({})", (0..12).map(|i| format!("a{i}")).collect::<Vec<_>>().join(", ")), format!("select 1 from t group by cube ({})", (0..40).map(|i| format!("a{i}")).collect::<Vec<_>>().join(", "))),
-            (format!("select 1 from t group by rollup ({})", (0..60).map(|i| format!("a{i}")).collect::<Vec<_>>().join(", ")), format!("select 1 from t group by rollup ({})", (0..40_000).map(|i| format!("a{i}")).collect::<Vec<_>>().join(", "))),
             // Joined after a pipe as in a `from`.
             (format!("from wide t0 {}", many("|> join wide t on t.a = t0.a", 5).replace(", |>", " |>")), format!("from wide t0 {}", many("|> join wide t on t.a = t0.a", 120).replace(", |>", " |>"))),
-            // Each set of one is put together with each of the other.
-            (format!("select 1 from t group by rollup ({0}), {0}", many("a", 200)), format!("select 1 from t group by rollup ({0}), rollup ({0}), grouping sets ({0})", many("a", 200))),
+            // The columns that each step has.
             (withs(50, "select * from PREV", "select a from LAST").replace("select 1 as a", "select * from wide"), withs(300, "select * from PREV", "select a from LAST").replace("select 1 as a", "select * from wide")),
             (format!("select {long}, {long}, {long} from t"), format!("select {} from t", many(&long, 60))),
         ] {
@@ -2109,6 +2223,27 @@ mod tests {
         let all = (0..10).map(|i| format!("* exclude ({})", columns(i))).collect::<Vec<_>>().join(", ");
         let none = withs(315, &format!("select {all} from PREV"), "select count(*) from LAST").replace("select 1 as a", &format!("select {}", (0..10).map(|i| format!("{i} as c{i}")).collect::<Vec<_>>().join(", ")));
         assert!(comes_to(&none).unwrap_err().contains("is too large to be planned"), "{:?}", comes_to(&none));
+        // The sets rows are grouped by: 2 to the power of a cube's columns, and
+        // each of one put together with each of every other.
+        let sets = |by: &str| comes_to(&format!("select 1 from t group by {by}"));
+        let columns = |n: usize, each: &str| (0..n).map(|i| each.replace('#', &i.to_string())).collect::<Vec<_>>().join(", ");
+        for (few, much, said) in [
+            (format!("cube ({})", columns(13, "a#")), format!("cube ({})", columns(14, "a#")), "by 16384 sets of columns, and 10000 is the most"),
+            (format!("cube ({})", columns(13, "a + #")), format!("cube ({})", columns(40, "a + #")), "sets of columns, and 10000 is the most"),
+            (format!("rollup ({0}), {0}", columns(90, "a")), format!("rollup ({0}), rollup ({0}), grouping sets ({0})", columns(90, "a")), "sets of columns, and 10000 is the most"),
+            (format!("grouping sets ({})", columns(5_000, "(a, b)")), format!("grouping sets ({})", columns(10_001, "(a, b)")), "by 10001 sets of columns, and 10000 is the most"),
+            // Each is held by every one of them.
+            (format!("grouping sets ({})", columns(700, "(a + #)")), format!("grouping sets ({})", columns(1_000, "(a + #)")), "counted in each of the sets of columns"),
+            (format!("rollup ({})", columns(1_200, "a#")), format!("rollup ({})", columns(1_700, "a#")), "counted in each of the sets of columns"),
+        ] {
+            assert!(sets(&few).is_ok(), "{}: {:?}", &few[..60], sets(&few));
+            assert!(sets(&much).unwrap_err().contains(said), "{}: {:?}", &much[..60], sets(&much));
+        }
+        assert!(comes_to(&vec![format!("select 1 from t group by cube ({})", columns(12, "a#")); 3].join(" union all ")).unwrap_err().contains("by 12288 sets of columns"));
+        // Values of more than one column at once are asked for with a list.
+        let pairs = |n: usize| comes_to(&format!("select count(*) as n from t where {}", (0..n).map(|i| format!("(a = 'x{i}' and b = 'y{i}')")).collect::<Vec<_>>().join(" or ")));
+        assert!(pairs(1_700).is_ok());
+        assert!(pairs(1_990).unwrap_err().contains("with a list of them, which is flat: (a, b) in ((1, 2), (3, 4))"), "{:?}", pairs(1_990));
         // What is asked in earnest comes to little.
         let asked = "with slow as (select service_name, duration_ms, attribute(span_attributes, 'http.route') as route from spans where duration_ms > 500 and timestamp > now() - interval '1 hour'), \
             many as (select route, count(*) as n, approx_percentile_cont(duration_ms, 0.99) as p99 from slow group by route having count(*) > 10) \
@@ -2128,6 +2263,11 @@ mod tests {
             ("1 + ARROW_CAST((null), ($$#$$))", 100_000, true),
             ("arrow_cast(null, e'#')", 100_000, true),
             ("length('#')", 100_000, false),
+            // The type is the last it is given, and no other text is read so.
+            ("arrow_cast('#', 'LargeUtf8')", 100_000, false),
+            ("arrow_cast(m['#'], 'LargeUtf8')", 100_000, false),
+            ("arrow_try_cast(replace(a, '#', ''), 'List(Utf8)')", 100_000, false),
+            ("arrow_cast('a', 'List(Utf8)') || arrow_cast('a', '#')", 1_001, true),
         ] {
             let said = comes_to(&format!("select {} as x", around.replace('#', &of(n))));
             assert_eq!(said.as_ref().err().is_some_and(|said| said.contains(&format!("has {n} levels, one in another: 1000 is the most"))), refused, "{around} {n}: {said:?}");
@@ -2197,9 +2337,14 @@ mod tests {
             assert_eq!(said.contains("too many `with`s in one another"), refused, "{}: {said}", &sql[..60]);
             assert_eq!(said.is_empty(), !refused, "{said}");
         }
-        let beside = |n: usize| format!("with {} select 1", (0..n).map(|i| format!("w{i} as (select 1 as a)")).collect::<Vec<_>>().join(", "));
-        assert!(read_as(&beside(WITHS)).is_ok());
-        assert!(read_as(&beside(WITHS + 1)).unwrap_err().contains("too long a chain: it has 5001 `with`s or more, and 5000 may at the most"));
+        // Beside one another there may be as many whether they read a table or
+        // not, and what is said of too many is not that they are in one another.
+        let beside = |n: usize, from: &str| format!("with {} select 1", (0..n).map(|i| format!("w{i} as (select 1 as a{})", from.replace('#', &i.to_string()))).collect::<Vec<_>>().join(", "));
+        for from in ["", " from t", " from t#"] {
+            assert_eq!(read_as(&beside(WITHS, from)).err(), None, "{from}");
+        }
+        assert!(read_as(&beside(WITHS, &format!(" from {}", vec!["t#"; 9].join(", ")))).unwrap_err().contains("names too many tables in too many `with`s"));
+        assert!(read_as(&beside(WITHS + 1, " from t")).unwrap_err().contains("too long a chain: it has 5001 `with`s or more, and 5000 may at the most"));
     }
 
     #[test]
@@ -2402,6 +2547,15 @@ mod tests {
             let said = comes_to(&nested(many, around)).err().unwrap_or_else(|| panic!("{around}"));
             assert!(said.contains("that each write out twice or more what is in them"), "{around}: {said}");
         }
+        // A value, and what to take where there is none, is as long as it is
+        // written, however many follow one another.
+        for name in ["coalesce", "nvl", "ifnull"] {
+            let chain = |n: usize| (0..n).fold("z".to_string(), |rest, i| format!("{name}(m['k{i}'], {rest})"));
+            for sql in [format!("select {} as x from t", chain(45)), format!("select count(*) from t where {} = 'x'", chain(45)), format!("select {name}(a, {}, b) from t", chain(40))] {
+                assert!(comes_to(&sql).is_ok(), "{name}: {:?}", comes_to(&sql));
+            }
+        }
+        assert!(comes_to(&format!("select coalesce({}) from t", (0..5_000).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", "))).is_ok());
         // Each function in another is asked again what it gives.
         for one in [" at time zone 'UTC'", "[1:a]", "[1:a][1]"] {
             let chain = |n: usize| format!("select l{} as x from t", one.repeat(n));
@@ -2424,6 +2578,9 @@ mod tests {
         assert!(comes_to(&sized(10)).is_ok() && comes_to("select arrow_cast(a, 'FixedSizeList(1536, Float32)') from t").is_ok() && comes_to("select a::float[1536] from t").is_ok());
         for sql in [sized(32), "select arrow_cast(null, 'FixedSizeBinary(2000000000)')".into(), format!("select null::int{}", "[2]".repeat(32))] {
             assert!(comes_to(&sql).unwrap_err().contains("values in each of its own"), "{sql}: {:?}", comes_to(&sql));
+        }
+        for sql in ["select arrow_cast('FixedSizeList(5000000, Int64)', 'LargeUtf8') as x", "select arrow_cast(replace(body, 'FixedSizeBinary(2000000)', ''), 'LargeUtf8') as x from t", "select arrow_try_cast(m['FixedSizeList(5000000, Int64)'], 'LargeUtf8') as x from t"] {
+            assert!(comes_to(sql).is_ok(), "{sql}: {:?}", comes_to(sql));
         }
     }
 
