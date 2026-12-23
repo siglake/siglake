@@ -158,6 +158,9 @@ struct Size {
     /// or a struct.
     holds: (f64, f64),
     null: Null,
+    /// What it takes to tell whether it may be null, and its type, once it is
+    /// made to be run ([`may_be_null`]).
+    asked: (f64, f64),
     named: Named,
     /// The selects of its comparisons with one ([`SET`]).
     sets: f64,
@@ -267,7 +270,7 @@ impl Null {
     }
 }
 
-const COLUMN: Size = Size { parts: 1.0, levels: 1.0, stood: 1.0, tall: 1.0, alike: 1.0, listed: 0.0, numbers: true, cases: false, defaults: false, calls: 0.0, arms: 0.0, fetched: 0.0, called: 0.0, recalled: 0.0, holds: (1.0, 1.0), null: A_NULL, named: Named::Column, sets: 0.0, told: 1.0 };
+const COLUMN: Size = Size { parts: 1.0, levels: 1.0, stood: 1.0, tall: 1.0, alike: 1.0, listed: 0.0, numbers: true, cases: false, defaults: false, calls: 0.0, arms: 0.0, fetched: 0.0, called: 0.0, recalled: 0.0, holds: (1.0, 1.0), null: A_NULL, asked: ONCE, named: Named::Column, sets: 0.0, told: 1.0 };
 
 /// What a column of a step stands for.
 #[derive(Clone, Copy)]
@@ -571,6 +574,7 @@ fn size<'a>(expr: &'a Expr, of: &dyn Fn(&Column) -> Size, met: &mut Met<'a>) -> 
     let mut sets = 0.0;
     let mut nulls: Vec<Null> = Vec::new();
     let mut holds: Vec<(f64, f64)> = Vec::new();
+    let mut asked: Vec<(f64, f64)> = Vec::new();
     let _ = expr.apply_children(|child| {
         // The values of a list are looked at one by one.
         if at > 0 && matches!((expr, child), (Expr::InList(_), Expr::Literal(..))) {
@@ -597,6 +601,7 @@ fn size<'a>(expr: &'a Expr, of: &dyn Fn(&Column) -> Size, met: &mut Met<'a>) -> 
         (named, told) = (named.and(child.named), told + times * child.told);
         sets += times * child.sets;
         nulls.push(child.null);
+        asked.push(child.asked);
         holds.push(child.holds);
         Ok(TreeNodeRecursion::Continue)
     });
@@ -644,7 +649,7 @@ fn size<'a>(expr: &'a Expr, of: &dyn Fn(&Column) -> Size, met: &mut Met<'a>) -> 
     };
     let holds = held_in(expr, &holds);
     met.holds = met.holds.max(holds.0);
-    Size { parts, levels: levels + 1.0, stood, tall, alike, listed, numbers, cases, defaults, calls, arms, fetched, called, recalled, holds, null: Null::of(expr, &nulls), named, sets, told }
+    Size { parts, levels: levels + 1.0, stood, tall, alike, listed, numbers, cases, defaults, calls, arms, fetched, called, recalled, holds, null: Null::of(expr, &nulls), asked: asked_of(expr, &asked), named, sets, told }
 }
 
 /// How often a value of `expr` holds one of a column, and one in it, where
@@ -792,6 +797,9 @@ impl Written {
         let reckoned = if kept && size.numbers { size.alike / 27.0 } else { 0.0 };
         self.size += branches * (size.stood * each + reckoned + size.parts * size.parts.min(written) / 1600.0);
         self.size += if kept { branches * size.null.most * ASKED } else { 0.0 } + (branches - 1.0) * size.listed * size.listed / 140.0;
+        if kept && size.named == Named::None {
+            self.size += ASKED_OF_A_VALUE * size.asked.0;
+        }
         // A function is more to make than an operator, of a filter more than
         // of a column, and in a `case` most: whether it may be null is asked
         // of it there for every arm.
@@ -1203,6 +1211,11 @@ pub fn arranged(plan: &LogicalPlan, room: Room) -> Result<f64> {
             "Make such an expression a column in a `select` of its own, with none of the columns it is made of beside it, and sort or group by that",
         ),
         (
+            arranged.asked,
+            "with a `cast` of what is compared, upon another, asked for its type three times as often as the one in it",
+            "Make a number of a comparison by `case when a in ('1', '2') then 1 else 0 end` instead of `cast(a in ('1', '2') as int)`",
+        ),
+        (
             arranged.made * MADE_AGAIN,
             "with a `case` in another made twice for each it stands in (`coalesce` is made a `case`)",
             "Write them as one `case` of more `when`s, or one `coalesce` of more arguments",
@@ -1232,6 +1245,9 @@ struct Arranged {
     made: f64,
     /// The pairs of values in the lists that a filter asks for ([`LISTED`]).
     listed: f64,
+    /// The parts gone through to tell whether its expressions may be null
+    /// ([`may_be_null`]).
+    asked: f64,
     /// The classes of equal columns that were made.
     classes: usize,
     /// How long it is to go through what the rows of the step stand in the
@@ -1261,9 +1277,26 @@ struct Known {
     first: bool,
     /// How large the expression is that it was made as, which it is equal to.
     made: Size,
+    /// What it takes to tell whether it may be null, and its type, where the
+    /// select that makes it is made one with the one over it
+    /// ([`Arranged::merged`]).
+    asked: (f64, f64),
 }
 
-const UNKNOWN: Known = Known { class: 0, fixed: false, first: false, made: COLUMN };
+const UNKNOWN: Known = Known { class: 0, fixed: false, first: false, made: COLUMN, asked: ONCE };
+
+/// What it takes to tell the two of a column.
+const ONCE: (f64, f64) = (1.0, 1.0);
+
+/// What each part counts for that is gone through to tell whether what a scan
+/// gives may be null. That is told anew for each file, with the expression put
+/// in words for its name on the way. Twelve steps of `cast(cast(a as varchar) in
+/// ('1', '2') as int)`, sorted by to keep a few, took 25 s over 64 files.
+const ASKED_OF_SCANS: f64 = 8.0;
+
+/// And of a condition that names no column: it is worked out when it is planned,
+/// and every part of it that can be, by itself.
+const ASKED_OF_A_VALUE: f64 = 0.3;
 
 /// What each part of a `case` counts for, each time it is made: a microsecond or
 /// two, and some 280 bytes that are held.
@@ -1445,6 +1478,21 @@ impl Arranged {
         self.asked(&keys.iter().map(|key| &key.expr).collect::<Vec<_>>(), under, |levels| levels * levels * 0.034, |at, levels| 5.0 + if at == 0 { 0.0 } else { levels * levels * if at + 1 < keys.len() { 0.0047 } else { 0.0023 } });
     }
 
+    /// The selects `exprs` are made one with those under them, and in the end
+    /// with the scan, unless one that is worked out there is named more than
+    /// once: so what they are is asked of all of that.
+    fn merged(&mut self, exprs: &[Expr], input: &DFSchema, under: &Under<'_>, made: &mut [Known]) {
+        let of = |column: &Column| under.at(column).map_or(ONCE, |at| under.known[at].asked);
+        let mut uses: datafusion::common::HashMap<&Column, usize> = Default::default();
+        exprs.iter().for_each(|expr| expr.add_column_ref_counts(&mut uses));
+        let one = uses.into_iter().all(|(column, uses)| uses < 2 || of(column) == ONCE);
+        for (expr, made) in exprs.iter().zip(made) {
+            let is = |column: &Column, a: Option<&DataType>| a.is_some() && under.at(column).map(|at| input.field(at).data_type()) == a;
+            made.asked = may_be_null(expr, &|column, a| (if one { of(column) } else { ONCE }, is(column, a)));
+            self.asked += ASKED_OF_SCANS * (made.asked.0 - may_be_null(expr, &|column, a| (ONCE, is(column, a))).0);
+        }
+    }
+
     /// What is known of the columns that are made as `exprs`.
     fn made<'e>(&mut self, exprs: impl Iterator<Item = &'e Expr> + Clone, under: &Under<'_>) -> Vec<Known> {
         let column = |expr: &Expr| match unaliased(expr) {
@@ -1522,7 +1570,7 @@ impl Arranged {
         self.order = 0.0;
         let width = plan.schema().fields().len();
         plan.apply_expressions(|expr| {
-            self.size += 2.0 * may_be_null(expr).0;
+            self.asked += 2.0 * may_be_null(expr, &|_, _| (ONCE, false)).0;
             let (over, parts) = Cases::over(expr);
             if over > 1 && parts * 2f64.powi(over) > 1e5 {
                 let inputs = plan.inputs();
@@ -1546,7 +1594,9 @@ impl Arranged {
                 let under = Under::of(&[&step.input], self.step(&step.input)?);
                 step.expr.iter().filter(|expr| !matches!(unaliased(expr), Expr::Column(_))).for_each(|expr| self.asked(&[expr], &under, |levels| levels * 0.045, |_, _| 0.0));
                 self.carried(if step.expr.iter().all(|expr| matches!(unaliased(expr), Expr::Column(_))) { CARRIED } else { CARRIED_MADE });
-                self.made(step.expr.iter(), &under)
+                let mut made = self.made(step.expr.iter(), &under);
+                self.merged(&step.expr, step.input.schema(), &under, &mut made);
+                made
             }
             LogicalPlan::Filter(step) => {
                 let mut under = Under::of(&[&step.input], self.step(&step.input)?);
@@ -1655,23 +1705,55 @@ impl Arranged {
             }
         };
         known.resize(width, UNKNOWN);
+        // No select is made one with another past any other step.
+        if !matches!(plan, LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::Limit(_)) {
+            known.iter_mut().for_each(|known| known.asked = ONCE);
+        }
         Ok(known)
     }
 }
 
 /// How many parts are gone through to tell whether `expr` may be null, and
-/// how many to tell its type. A cast asks both of what is cast, and what is
-/// worked out of two values asks for its type whether they may be null: so a
-/// cast of a comparison of a cast is twice what it is of. What a function
-/// gives is known.
-fn may_be_null(expr: &Expr) -> (f64, f64) {
-    let mut of = (0.0, 0.0);
+/// how many to tell its type, once it is made to be run, by `column` those of a
+/// column in it and whether it is of a type. A cast asks both of what is cast, and what is worked out of two
+/// values asks for its type whether they may be null: so a cast of a comparison
+/// of a cast is three times what it is of. What a function gives is known.
+fn may_be_null(expr: &Expr, column: &dyn Fn(&Column, Option<&DataType>) -> ((f64, f64), bool)) -> (f64, f64) {
+    match expr {
+        Expr::Column(named) => return column(named, None).0,
+        // One to the type that a column has is none.
+        Expr::Cast(cast) => {
+            if let Expr::Column(named) = unaliased(&cast.expr) {
+                if let (of, true) = column(named, Some(cast.field.data_type())) {
+                    return of;
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut within = Vec::new();
     let _ = expr.apply_children(|child| {
-        let (null, typed) = may_be_null(child);
-        of = (of.0 + null, of.1 + typed);
+        // Of a list of values it is known.
+        if !matches!((expr, child), (Expr::InList(_), Expr::Literal(..))) {
+            within.push(may_be_null(child, column));
+        }
         Ok(TreeNodeRecursion::Continue)
     });
+    asked_of(expr, &within)
+}
+
+/// The same, where `within` are those of what stands in `expr`.
+fn asked_of(expr: &Expr, within: &[(f64, f64)]) -> (f64, f64) {
+    let of = within.iter().fold((0.0, 0.0), |of, one| (of.0 + one.0, of.1 + one.1));
     match expr {
+        // What it asks is asked of an arm that may give a null, and its type is
+        // that of the first.
+        Expr::Case(case) => {
+            let arms = case.when_then_expr.iter().zip(within[usize::from(case.expr.is_some())..].chunks(2));
+            let null = arms.map(|((_, then), arm)| if matches!(&**then, Expr::Literal(value, _) if !value.is_null()) { 1.0 } else { arm.iter().map(|one| one.0).sum() }).sum::<f64>();
+            let last = if case.else_expr.is_some() { within.last().copied().unwrap_or(ONCE) } else { ONCE };
+            (1.0 + null + last.0, 1.0 + within.get(1 + usize::from(case.expr.is_some())).copied().unwrap_or(ONCE).1 + last.1)
+        }
         Expr::ScalarFunction(_) | Expr::HigherOrderFunction(_) | Expr::AggregateFunction(_) | Expr::WindowFunction(_) => (1.0, 1.0),
         Expr::Alias(_) => of,
         Expr::Cast(_) => (1.0 + of.0 + of.1, 1.0 + of.1),
@@ -1855,6 +1937,7 @@ fn larger(one: Size, other: Size) -> Size {
         recalled: one.recalled.max(other.recalled),
         holds: (one.holds.0.max(other.holds.0), one.holds.1.max(other.holds.1)),
         null: if one.null.most > other.null.most { one.null } else { other.null },
+        asked: (one.asked.0.max(other.asked.0), one.asked.1.max(other.asked.1)),
         named: if one.told > other.told { one.named } else { other.named },
         sets: one.sets.max(other.sets),
         told: one.told.max(other.told),
@@ -2243,6 +2326,46 @@ mod tests {
     /// `CHAIN` in `sql` is a sum of `n` columns and `+1` is `n` ones.
     fn long(sql: &str, n: usize) -> String {
         sql.replace("CHAIN", &vec!["a + b"; n / 2].join(" + ")).replace("+1", &" + 1".repeat(n))
+    }
+
+    /// Selects that each name a column of the one under them once are made one,
+    /// and a cast of what is compared, upon another, is asked for its type three
+    /// times as often for each. One that names it twice is a step of its own. And
+    /// of what names no column all is worked out when it is planned.
+    #[test]
+    fn a_cast_of_a_cast_is_counted_through_the_selects_it_is_made_in() {
+        const IN: &str = "cast(cast(a as varchar) in ('1', '2') as int)";
+        let last = ["select a from LAST order by a limit 3", "select a from LAST order by b, a limit 3", "select max(a) from LAST", "select count(distinct a) from LAST where a is not null"];
+        for (step, most) in [
+            (IN, 11),
+            ("cast(cast(a as varchar) ~ '^(1|2)' as int)", 11),
+            ("cast(cast(a as varchar) !~ '1|2' as int)", 11),
+            ("cast(a = 1 as int)", 17),
+            ("cast(a as int) + 1", 11),
+            // A cast to the type there is already is none.
+            ("cast(a as double) / 1000.0", 0),
+            ("cast(a as varchar) || 'x'", 0),
+            // Said so it is asked no more often than it is named.
+            ("case when cast(a as varchar) in ('1', '2') then 1 else 0 end", 0),
+        ] {
+            let step = format!("select {step} as a, b from PREV");
+            for last in last {
+                let ask = |n: usize| optimized(&withs(n, &step, last));
+                match most {
+                    0 => assert_eq!(ask(60), "", "{step}: {last}"),
+                    _ => {
+                        assert_eq!(ask(most), "", "{step}: {last}");
+                        assert!(ask(most + 1).contains("with a `cast` of what is compared, upon another"), "{step}: {last}: {}", ask(most + 1));
+                    }
+                }
+            }
+        }
+        // Named twice it is a column of a step of its own.
+        assert_eq!(optimized(&withs(40, &format!("select {IN} as a, a + b as b from PREV"), "select a, b from LAST order by a limit 3")), "");
+
+        let value = |n: usize| said(&withs(n, &format!("select {IN} as a, b from PREV"), "select a from LAST where a = 1 or false limit 1").replacen("select value as a, value + 1 as b from range(0, 2)", "select 1 as a, 2 as b", 1));
+        assert_eq!(value(14), "");
+        assert!(value(15).contains("too large to be planned"), "{}", value(15));
     }
 
     #[test]
