@@ -130,6 +130,7 @@ asked of one gave the truth's answers.
 | an HTTP body decompressed | 256 MiB | `--max-decompressed-mb` |
 | a gRPC message, as it arrives and decompressed | 20 MiB | `--max-grpc-message-mb` |
 | the rows of a request: log records, spans or data points | 1,048,576 | `--max-request-rows` |
+| one row, as the table's columns hold it with what stands around it | 128 MiB | `--max-row-mb` |
 
 A body said to be longer than it may be (`content-length`) is refused before
 it is read.
@@ -141,37 +142,44 @@ zstd, and would be 134 million rows, 18 GiB of a server's memory as log
 records and 34 as data points, asked of it after the request was
 acknowledged and again each time it read its log back. With the limit a
 million rows that say nothing take 144 MiB as log records, 192 as spans and
-270 as data points. What is left is bounded by the bytes: inside one row
-the most a request takes of a server's memory is 32 times its decompressed
-length, which a row of nothing but empty attributes, events, links or
-exemplars comes to (`what_rows_of_nothing_cost` in `src/malformed.rs`). A
-server whose senders are not all trusted can be given a smaller
-`--max-decompressed-mb` than the default, which is Quickwit's.
+270 as data points. What a row holds is bounded by itself: 128 MiB of all its
+columns together (`--max-row-mb`), where an empty link or exemplar, two bytes
+sent, counts as 64. And what a request's rows come to beside the request is
+written so much at a time: a worker holds no more of it than 256 MiB beside
+what was sent. The request itself is held decompressed until it is in the log,
+and that is bounded by its own limit only: a server whose senders are not all
+trusted can be given a smaller `--max-decompressed-mb` than the default, which
+is Quickwit's.
 
 Nor do bytes bound what a resource, a scope or a metric says: it is said
 once, and written in every row under it. A name of 4,096 bytes over a
 million rows is two megabytes sent and four gigabytes of one column, which
 no file's column holds. A request is taken all the same, and where its
-rows fill what the columns of one batch may hold (1 GiB together) the rest
-goes on in further files of the same commit ("A request that is more than
-one file" in [running.md](running.md#a-request-that-is-more-than-one-file)).
+rows fill what the columns of one batch may hold (1 GiB together, or 256 MiB
+more than was sent where that is less) the rest goes on in further files of the
+same commit ("A request that is more than one file" in
+[running.md](running.md#a-request-that-is-more-than-one-file)).
 
 Two are refused (413). One is a request whose rows repeat more than 128 GiB
 of what is said once for them, which is 128 KiB in each of 1,048,576 rows.
-The other is one that has a row whose columns come to more than 2 GiB
-together, less 16 MiB: that is what one column can hold, and what a page of a
-file can, which is a little longer than the value in it. Both are counted as
-the table's columns would hold them, and not as they were sent:
+The other is one that has a row of more than 128 MiB, all its columns
+together with what its resource, its scope and its metric say
+(`--max-row-mb`): rows are written so many at a time as a worker has memory
+for, and one is not cut in two. More than 2,032 MiB no setting allows, since a
+column holds no more than 2 GiB. The whole request is refused, its other rows
+with it, and the answer says in one line which of the two it is, how large
+what it met is and how much is allowed. Both are counted as the table's columns
+would hold them, and not as they were sent:
 
 - in tables of logs, traces and metrics the attributes of a resource and
-  those of a scope are kept once in a batch and in its file. Where they are
-  no more than 16 KiB together they repeat next to nothing, whatever
-  `--repeated-maps` says. Where they are more they are counted in every
-  row, as whoever reads the file has them: one attribute of 50 MB over
-  20,000 rows is a terabyte, though it is sent as 49 KB. A scope's name and
-  version, the addresses of their schemas and a metric's name, description
-  and unit are counted in every row however long they are, and so is a
-  service's name, once more where it is counted as an attribute;
+  those of a scope are kept once in a batch. Where they are no more than 16 KiB
+  together they repeat next to nothing, whatever `--repeated-maps` says. Where
+  they are more they are counted in every row, as whoever reads the file has
+  them: one attribute of 50 MB over 20,000 rows is a terabyte, though it is
+  sent as 49 KB. A scope's name and version, the addresses of their schemas and
+  a metric's name, description and unit are counted in every row however long
+  they are, and so is a service's name, once more where it is counted as an
+  attribute;
 - in the events table every row has the resource's attributes, as JSON. A
   byte that is no text (`\u0001`) is six there, and what plain JSON loses
   the type of (bytes, two values under one key, a number that is none) is
@@ -180,23 +188,21 @@ the table's columns would hold them, and not as they were sent:
   own once more;
 - a row is mostly as large as it was sent. An attribute, an exemplar or a
   link that says nothing is two bytes sent and is counted as 64, which it
-  takes while its file is written: so a row has some 33 million of them at
-  the most, its resource's among them. An empty value in a list is 128 in
-  the events table.
+  takes while its file is written: so a row has some two million of them at
+  the most (128 MiB of 64), its resource's among them. An empty value in a list
+  is 128 in the events table.
 
-Whether a request is one of these is known of nearly every request by the
-count of its rows and its bytes: of those that repeat little, those of up to
-66 MB decompressed that are sent to a table of logs, of up to 53 MB to one of
-traces or metrics, and of up to 21 MB to an events table. Where it is not,
-its parts are decoded once each to be measured before it is answered, on a
-thread that takes no requests, two requests at a time. 60 MB of ordinary
-spans were answered in 109 ms where they had been in 88. What was made to
-take long, 256 MB decompressed, took up to 3.6 s and 0.3 GB in a table of
-logs, traces or metrics (a million resources with a row each), and up to 1.8
-s and 5 GB in an events table (20 million numbers in one list were the 5),
-where a row is put together to be measured. A request that has waited for its
-turn as long as one may wait for room (`--max-wait-secs`) is refused with
-429, and nothing of it has been taken.
+Whether a request is one of these is known of nearly every request by its
+count: where its longest row and what is said around one are under 1 MB
+together (0.4 in an events table), and what its rows repeat is under 4 GiB in
+all (1.3), it is taken as it is, however long it is. Where it is not, its parts
+are decoded once each to be measured before it is answered, on a thread that
+takes no requests, two requests at a time, or one where it is over 16 MiB. What
+was made to take long, 256 MB decompressed, was answered in 0.3 s with 0.3 GB
+held (a million resources with a row each), and in 1.9 s with 0.8 GB (ten
+million attributes, which is refused). A request that has waited for its turn
+as long as one may wait for room (`--max-wait-secs`) is refused with 429, and
+nothing of it has been taken.
 
 ## What is checked, and what is mended
 
@@ -382,7 +388,7 @@ again, once from the server the sender was given.
 | 401 | `UNAUTHENTICATED` | the server has tokens and the request bears none it knows (with `WWW-Authenticate: Bearer`) | no |
 | 403 | `PERMISSION_DENIED` | its token may not send to the request's workspace | no |
 | 404 | `NOT_FOUND` | no table of that name; a server of one table asked for a named one; any other path | no |
-| 413 | `RESOURCE_EXHAUSTED` | longer than it may be, as it arrives or decompressed, or of more rows than a request may hold, or of rows that repeat more than 128 GiB of what is said once for them, or with one row whose columns come to 2 GiB together | no |
+| 413 | `RESOURCE_EXHAUSTED` | longer than it may be, as it arrives or decompressed, or of more rows than a request may hold, or of rows that repeat more than 128 GiB of what is said once for them, or with one row of more than 128 MiB (`--max-row-mb`); the text says which, with the sizes | no |
 | 415 | `UNIMPLEMENTED` | neither `application/x-protobuf` nor `application/json`, or an encoding that is not gzip or zstd; at a gRPC address, a content type that does not begin `application/grpc`, which is answered as plain HTTP with no gRPC status | no |
 | 429 | `UNAVAILABLE` | the server is well and has had no room for the request, or has been measuring others, for as long as one may wait (`--max-wait-secs`), over HTTP with `Retry-After: 1`; or the request's workspace has sent what it may (`--limits`), over HTTP with `Retry-After` the seconds until it has something left | yes |
 | 503 | `UNAVAILABLE` | the server has as many tables open as it may (`--max-tables`), cannot open the table now (the catalog is away), or is stopping; over HTTP with `Retry-After: 1`. Or the same request, sent before, is still on its way into the log | yes |

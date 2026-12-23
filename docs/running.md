@@ -54,7 +54,8 @@ prototype's repository, before the code moved here.
 - **A scratch disk for merges** (`--scratch-dir`), for the server and the
   compactor: a merge puts parts of an index there in place of holding them in
   memory. Without the setting it is the system's place for temporary files,
-  which must not be one held in memory.
+  which should not be one held in memory: what waits there is then memory of
+  the server's.
 - **A Postgres database for the catalog** (`SIGLAKE_CATALOG`), when there is
   more than one table. It holds a row a table (the two tables Iceberg's JDBC
   catalog keeps, and one of siglake's own that says which program keeps each
@@ -397,7 +398,7 @@ once: see "Requests sent again".
 | 400 | the body is not an export request or does not decompress, a header's name is not a name, or the table named holds another kind |
 | 401, 403 | with tokens: no token, or one that may not send to the workspace |
 | 404 | no table of that name (create it, or start the server with `--new-tables`) |
-| 413 | a body over 10 MiB as it arrives (`--max-body-mb`) or 256 MiB decompressed (`--max-decompressed-mb`); a gRPC message over 20 MiB (`--max-grpc-message-mb`); more than 1,048,576 rows in one request (`--max-request-rows`); rows that would repeat more than 128 GiB of what a resource, a scope or a metric says once, or one row whose columns come to 2 GiB together ([the limits of a request](otlp-endpoint.md#the-body)) |
+| 413 | a body over 10 MiB as it arrives (`--max-body-mb`) or 256 MiB decompressed (`--max-decompressed-mb`); a gRPC message over 20 MiB (`--max-grpc-message-mb`); more than 1,048,576 rows in one request (`--max-request-rows`); rows that would repeat more than 128 GiB of what a resource, a scope or a metric says once, or one row of more than 128 MiB, all its columns together with what stands around it (`--max-row-mb`) ([the limits of a request](otlp-endpoint.md#the-body)). The line of the answer says which, with the sizes, and nothing of the request is stored |
 | 415 | neither protobuf nor JSON, or a content encoding that is not gzip, zstd or none; at a gRPC address, a content type that does not begin `application/grpc` |
 | 429 | send again: the server is well and has had no room for the request for four seconds (`--max-wait-secs`), or has been measuring others for as long, or the request's workspace has sent what it may (`--limits`) |
 | 503 | send again: the server has as many tables open as it may, cannot open the table now, is stopping, or is still taking the same request |
@@ -964,12 +965,14 @@ A table with enough late rows a day has them **folded into their days**. A
 file of late rows of several days is written again once it is not small
 (half of `--merge-target-rows`: 5,000,000 rows) or has waited a day
 (`--merge-old-after-secs`): each day's rows to files of that day alone,
-about 262,144 rows a file, with the index a worker would build of them. A
-day's files are then merged with one another only, and with them what a
-worker writes of a batch whose late rows are all of that day. A question
-about a day opens that day's late rows and no other day's, and a table that
-keeps its rows for a time lets late rows go with their days, where a file
-of sixty days' late rows stays until its newest row is past.
+about 262,144 rows a file, or the bytes that a twenty-first of the memory
+comes to where that is less than 512 MiB and the rows are more (146 MiB at
+3 GiB), with the index a worker would build of them. A day's files are then
+merged with one another only, and with them what a worker writes of a batch
+whose late rows are all of that day. A question about a day opens that day's
+late rows and no other day's, and a table that keeps its rows for a time lets
+late rows go with their days, where a file of sixty days' late rows stays until
+its newest row is past.
 
 - **Who folds**: whoever puts the table's old files together. A server that
   keeps its own table folds in the room it has for merges of old files, and
@@ -988,7 +991,35 @@ of sixty days' late rows stays until its newest row is past.
   measurement below. 0 folds whatever the table holds.
 - **What it costs**: the late rows are read, put in order, indexed and
   written once more, and wait meanwhile on the scratch disk
-  (`--scratch-dir`), compressed.
+  (`--scratch-dir`), compressed, with every value written out: what a request
+  says once for all of its rows is there once for each. The folds of a
+  process have so much put by there at one time and no more
+  (`--merge-fold-room-mib`): 8 GiB, or half of the disk where that is less,
+  or an eighth of the memory the process may use where the scratch place is
+  held in memory or there is none. A fold with no more room writes the files
+  of the day it has the most of, and goes on. So a small room makes more
+  files of a day, which its merges put together as they do any: five million
+  late rows of thirty days were 57 files with 384 MiB, which is what a server
+  in 3 GiB has with `/tmp` in memory, and 30 with room for all of them, and
+  30 either way once the first merges were done, three seconds later. Where
+  the disk is too full for a fold it waits, says so once, and is made when
+  there is room. Two servers are not to share a small scratch disk: each
+  counts on half of it, and both wait as long before they try again. The
+  scratch directory of a server that folds belongs on a disk: what is put by
+  in a `/tmp` that is held in memory counts against the container's limit.
+- **What is not folded**: late rows that come to more than 64 GiB with every
+  value written out, or eight times the room where that is more, and also to
+  more than 64 times what they are stored. Ordinary rows are 10 to 40 times;
+  these are rows under a resource or a scope that says a megabyte. They stay
+  in the files they are in, and so do ordinary late rows that a merge put
+  into the same files. The server says it in one line, once each time it
+  starts, and counts it (`siglake_folds_left`, `siglake_fold_rows_left`: worth
+  watching where rows come late). A question about any day of theirs opens
+  those files, as it did before; they are read, and merged with one another.
+  To have them folded, start the server, or a compactor in its place, with
+  the scratch place on a disk that has the room and a larger
+  `--merge-fold-room-mib`. It is the one work of merges that writes rows out in
+  full: a merge has parts of indexes on the scratch disk and no rows.
 - A fold gives files to 128 days at the most; the rows of other days it
   meets go together into a file that is not written again
   (`late-thin-...`). Files of late rows that are already in gathered
@@ -996,8 +1027,16 @@ of sixty days' late rows stays until its newest row is past.
   on a table whose late rows a server folds, it puts the days' files of
   late rows together as files of several days, which the server then
   folds again. It is not for such a table.
-- `siglake_folds`, `siglake_fold_rows` and `siglake_fold_files` count them, and
-  a fold that waits for room is among `siglake_old_rows_waiting`.
+- `siglake_folds`, `siglake_fold_rows` and `siglake_fold_files` count them. A
+  fold under way is counted in `siglake_old_merges_in_flight`, and one that
+  waits for room is among `siglake_old_rows_waiting`. A fold is made whole or
+  not at all: one of some two thousand writes failed once and was then made
+  over a store that refused one write in 2,500, and was not made in four
+  minutes over one that refused one in a hundred. Its rows stay where they were
+  until then. A fold that fails takes the files it had stored out of the store
+  before it is tried again; what a server or a compactor had stored of one when
+  it was killed is named by nothing, and is deleted by upkeep a day later
+  (`--upkeep-orphan-secs`).
 
 Measured on the hard corpus's billion rows, which have 390,000 late rows a
 day: too few, so they were folded all the same (`--merge-fold-day-rows 0`)
@@ -1121,7 +1160,8 @@ For `siglake ingest`:
 | `--wal-sync` | `data` | `data` acknowledges after the sync; `none` once the request is handed to the log's writer, before it is written, which is faster on a slow disk and can lose the last requests acknowledged, at a kill as well as at a loss of power. |
 | `--wal-stop-at-damage` | off | A start that finds a file of its log damaged ends there and says where, with nothing of that file replayed and the file left as it was found, and a table whose log is found so later is not opened. What a loss of power leaves at a file's end is no damage and does not stop it where the file system can be asked which bytes of a file it wrote (ext4, XFS); where it cannot, a start may read as damage what nobody was acknowledged for, and stops at that too. So it does at a request cut short that holds a whole request, which whoever sends requests can bring about with a kill in the middle of its write. Off, the start goes on: it keeps the file as it found it under `damaged` in `--wal-dir`, replays every request it can read, and says and counts what it left out ("A log that is damaged"). |
 | `--index` | the default list | What is built beside each file. The default is what questions are answered from, with the resource's and scope's attribute values for logs and spans (5.8% of the load rate and 7.3 bytes a row at ten billion rows) and every attribute's for metrics. `none` writes Parquet alone, faster, with every question a scan. A table keeps the indexes it was made with. Its words are of letters and digits of any script whatever list is given (`any-script` in the list the table keeps, `siglake.index.list`); a table made by `0.1.0-test.6` or earlier keeps words of ASCII letters and digits, a server of several tables writes it as it was made, and a server given it by `--sink` does not start. |
-| `--dictionary-page-mib` | 8 | The most that the different values of a column may come to in one row group of a file before the rest are written each in full. It is not for the attributes that a resource or a scope says where one of them is longer than 16 KiB, or where its rows say each of them four times or more on average: such are in a file once, whatever this says ("A request that is more than one file"). It is for the files that rows are taken into and for the folds of late rows the server makes; a merge, and `siglake merge`, keep to 8. |
+| `--dictionary-page-mib` | 8 | The most that the different values of a column may come to in one row group of a file before the rest are written each in full. Of the attributes that a resource or a scope says, where the rows say each four times or more on average, a row group ends there instead, and the next begins with none ("A request that is more than one file"). It is for the files that rows are taken into and for the folds of late rows the server makes; a merge, and `siglake merge`, keep to 8. |
+| `--max-row-mb` | 128 | The largest row (a log record, a span or a data point), in MiB of all its columns together with what its resource, its scope and its metric say. A request with a larger one is refused whole, with 413. One row is not cut in two, and a text takes a worker up to seventeen times its length while it is written: a server with more memory a worker than 3 GiB can be given more, up to 2,032. What is in the log was taken, and is replayed whatever this says. |
 | `--order` | `service-severity-body` | The order of rows in a file. The default puts rows whose text begins alike together: an index a third smaller and questions that read less, for about 8% of the ingest rate. |
 | `--max-file-terms` | 4,194,304 | The most different terms the text of one row group of a file may hold, in the index of words by row group (`seg2` or `seg3` in `--index`; the default list holds `seg3`); a file is one row group unless `--row-group-rows` is under the rows of a batch. A file is ended where its rows hold as many, and the rows of the batch after them are written as files of their own, in the same commit. Rows whose words are mostly their own (ids, addresses, hashes, encoded bytes) otherwise fill a worker's table of terms by the row: a load of rows with 32 or 64 such words each killed a server within seconds, and one of 16 killed a server of nine workers in 32 GiB 26 s in, which with the bound held 18.86 GiB. A term longer than sixteen bytes counts as four: counted as one, rows of 64 words of 32 hexadecimal digits held 28.61 GiB of such a server's 32, and counted as four 15.53 GiB, in 2.5 times the files, whose first merge took 2.9 times as long (3,331 s against 1,147 s for ten million rows), since a merge's time for a term grows with the files it merges. The default has a cost for rows with eight or more words of their own each (two, where the words are longer than sixteen bytes), which fill it in a batch: nothing with 4 such words a row, 1.9 times the files with 8, and 3 times with 16, whose merges ended 49 to 121 s later. The bound keeps a server alive and its senders waiting; it does not make merges keep up: after 25 minutes of rows of 64 such words at 392,501 a second, 3 of 55 merges had ended and the table was of 11,995 files, and an hour later 14 had. A file of Hippodrome's logs or of the hard corpus's holds a tenth of it or less with every term counted as one, so under four tenths of it however many of its terms are longer than sixteen bytes, and is not cut. `0` is no bound; any other value under 1,048,576 is refused, since a bound near what ordinary files hold ends their files early and shrinks every worker's batches: a file of those logs as full as the fullest would reach 1,048,576 were five in nine of its terms longer than sixteen bytes. It does not bound `--index inverted` or `all`, the filter of a file's terms (`term-bloom` in `--index`, which the default list does not hold) where the file has several row groups, the values of attributes and of fields, the files that a fold makes of late rows, or what a merge holds. See "Rows whose words are mostly their own". |
 | `--merge` | on | Files of commits are put together behind ingest (7% of the committed rate of a billion-row load): a table of the small files ingest commits is slow to ask. |
@@ -1129,7 +1169,11 @@ For `siglake ingest`:
 | `--merge-old-target-rows` | 40,000,000 | Files of days past are put together once more into files of about this many rows (4% longer and 7% more processor time on a load of ninety days, which was left in 29 files where there were 110). The compactor's work when there is one. |
 | `--merge-max-file-gib` | 128 | The most stored bytes the sources of one merged file come to, their indexes not counted: a merge stops short of it, and a file of half as much or more is left as it is, whatever its rows; so is a commit whose files come to more than it together, and so are small old files between two files of half as much or more, as they are between two files of half the rows. Very wide rows are left in more, smaller files for it: old files of rows over about 3.4 kB stored are put together into fewer than `--merge-old-target-rows` rows, and fresh merges of rows over about 13.7 kB into fewer than `--merge-target-rows`. Rows of a few hundred bytes never meet it. `siglake_merges_bound_by_bytes` counts the merges it shaped. 0 for no bound; anything more is a bound, and nothing is merged under one of a few bytes. A table one of whose merges was refused for what one word's positions would come to is held to fewer than this from then on, 1 GiB at the least; a setting of 1 GiB or less is never lowered so: see below this table. |
 | `--merge-fold-late`, `--merge-fold-day-rows` | on, 2,500,000 | Late rows are folded into their days in a table that has this many of them a day: see "Rows that come late". They are read and written once more (4.5% more processor time on a load with 3.5% of its rows late), and below that many a day the questions not bounded in time are slower for it. |
+| `--merge-jobs` | 3; 2 where the process may use less than 8 GiB of memory and 1 under 5.3 (5,462 MiB) | The merges of a server's own fresh files that run at once, of all its tables together. Each takes a processor and holds some 160 MiB, and up to 4 MiB of each part of each of its sources' indexes: some 900 MiB for 55 files of rows of random letters, far less for ordinary rows. Where it is 1 and the memory under 5.3 GiB, merges of old files and folds of late rows take the same one place in their turn, so fresh files wait while a long fold runs. One at a time kept up with one worker at full pace: 5 to 21 of some 47 files were not merged at its last commit in three loads, 8 of 51 in one with three merges, and 3 or 4 files were left within 34 s either way. |
+| `--merge-fold-room-mib` | 8192, or half of the scratch disk where that is less; an eighth of the memory the process may use where the scratch place is in memory | What the folds of the process may have put by at one time. Less makes more files of a day, which are merged after; late rows that come to more than eight times this (64 GiB at the least) with every value written out, and to more than 64 times what they are stored, are not folded: see "Rows that come late". |
 | `--merge-keep-mb` | 4096 where the process may use 32 GiB or more; less below that | The most MiB of committed files kept in memory until their commit is merged, so that a merge reads nothing back from the store; the files a merge under way has taken are counted among them until it ends. Files that wait for their commit are kept up to as much again, counted apart, so the two are twice this at the most. Past either a file is not kept (of the committed, the oldest go), and its merge reads it from the store. A server that merges nothing keeps none. Below 32 GiB the default is a sixteenth of what the process may use, or a quarter of what it has beyond 16 GiB where that is more (512 at 8 GiB, 1,024 at 16, 2,048 at 24, for a container's limit; a machine without one goes by the memory its kernel says, which is a little under what it is sold as): what that is for and what it costs is under "An ingest server in a small container". |
+| `--batch-mb` | 512, or a seventh of the memory the process may use for each worker where that is less, three workers counted at the least: 438 at 3 GiB a worker for three and more; for one or two 146 at 3 GiB, 292 at 6 and 438 at 9 | The MiB of requests, as OTLP, a worker's batch ends at, where its rows are not `--batch-rows` before that: at 438 rows of under 876 bytes are, at 146 rows of under 292. A batch of longer rows is held over four times while it is written. One worker in 3 GiB wrote rows of 940 bytes a tenth slower at 146 than at 438 (of words 93,582 a second for 102,943, of random letters 130,162 for 143,972), in two to two and a half times the files, and held 1.4 GiB for 2.2 and 1.9. |
+| `--max-uploads-mb` | 4096, or an eighth of the memory the process may use where that is less | The most MiB of files on their way to the store at one time, of all the tables of a server together, beside their number, which is 32 for each table. A worker whose file finds no room waits. A file larger than this goes by itself. A file that its store refuses is tried until it is taken, and keeps its room: see "When the store fails". |
 | `--max-uncommitted-mb` | half of the disk the log is on | How much of the log may be behind rows written to the store and not yet committed to their tables. While commits cannot be made (the catalog away, the store refusing) a server goes on taking rows into its log; past this much its requests wait until commits are made again, so that the log's disk is not filled. Without a log, 65536. |
 | `--max-wait-secs` | 4 | How long a request may wait for room in a server whose memory for requests is all taken, before it is refused with 429 and `Retry-After: 1`, none of it taken. In a billion rows sent without pause the longest wait was 0.47 s (Hippodrome) and 0.63 s (the hard corpus), and none was refused; a server that is full, its workers held by what waits for a commit, answers within the four seconds where it left requests waiting for as long as that lasted. A request that has to be measured first ([the limits of a request](otlp-endpoint.md#the-body)) waits for that as long at the most, and after it for room as long again. 0 waits however long it takes. |
 | `--max-batch-age-secs`, `--commit-interval-secs` | 5, 5 | How soon rows can be asked. A server holds rows for as many seconds as the first before it writes their file, unless the file is full sooner, and commits what it has written every so many seconds as the second. A record sent by itself can be asked ten seconds after its acknowledgement: four sent in turn took 9.9 to 10.1 s, with a reader that looks for a new version every second (`scripts/readme_check.py`). Less of either is sooner, and where rows come few at a time it is more files and more commits for the same rows. |
@@ -1850,7 +1894,10 @@ does not take a reader out for one asker's question.
   that are due and not at work: not begun, or begun and waiting for one of
   the places a process's tables share. A number that stays above nothing
   says there are too few compactors. `siglake_folds`, `siglake_fold_rows` and
-  `siglake_fold_files` count late rows folded into their days.
+  `siglake_fold_files` count late rows folded into their days, and
+  `siglake_folds_left` and `siglake_fold_rows_left` those that are not folded
+  because they are too much with every value written out ("Rows that come
+  late"): since the server started, each fold once.
   `siglake_merges_refused_for_positions` counts no failure: a merge refused
   before its work for what one word's positions would come to in its file,
   after which its table's merges are held to fewer bytes
@@ -1859,17 +1906,20 @@ does not take a reader out for one asker's question.
   added up and no one table's where there are several; see "Settings that
   matter"). A merge refused so within 1 GiB, the least a table is held to,
   is a failure and is counted with the failures.
-  `siglake_merges_in_flight` and `siglake_old_merges_in_flight` are the
-  merges under way, and `siglake_merges_waiting_after_failure` those that
-  failed and wait to be made again: above nothing for long, a merge is
-  failing every time, and the log says which and for what. A server's
-  table is at rest, its files no longer changing, when those and
-  `siglake_old_rows_waiting` are nothing and stay so: a server begins the merges of what a quiet table has waiting
-  only once it has had no rows to commit for `--merge-quiet-secs` (30;
-  `siglake_merge_quiet_ms` says what a server has), at the next of its
-  looks at the table, which come a commit interval apart, and after a
-  merge has ended it looks once more. Whoever stops a server to read the
-  table it leaves waits for that, not for the last commit.
+  `siglake_merges_in_flight` and `siglake_old_merges_in_flight` are the merges
+  begun, of fresh files and of old ones, and both count those that wait for one
+  of the places there are (`--merge-jobs`): more than there are places says
+  only that merges are due. Nothing counts those that have a place. And
+  `siglake_merges_waiting_after_failure` those that failed and wait to be made
+  again: above nothing for long, a merge is failing every time, and the log
+  says which and for what. A server's table is at rest, its files no longer
+  changing, when those and `siglake_old_rows_waiting` are nothing and stay so:
+  a server begins the merges of what a quiet table has waiting only once it has
+  had no rows to commit for `--merge-quiet-secs` (30; `siglake_merge_quiet_ms`
+  says what a server has), at the next of its looks at the table, which come a
+  commit interval apart, and after a merge has ended it looks once more.
+  Whoever stops a server to read the table it leaves waits for that, not for
+  the last commit.
 - **The versions of a table without a catalog**:
   `siglake_looks_lost_after_put` counts the commits after which the
   version they began from was not in the store as it had been, and
@@ -2056,8 +2106,36 @@ together to the memory the process may use; an allowance for all of them
 is planned for 1.0.3. A server that needs more than its container's limit
 is not slowed: the kernel kills it, it starts again on its log, and while
 the same load goes on it may be killed again. Until the allowance is
-there, give an ingest server **3 GiB of memory a worker, or more**. A
-server says at its start what it goes by:
+there, give an ingest server **3 GiB of memory for each worker, or for each
+table that takes rows at full pace at the same moment, whichever are more**. A
+table's first batch is held back by none, whatever `--workers` says, so a
+server that takes logs, spans and data points at once holds three batches, and
+one that writes five tables five. A server of one worker or two ends its
+batches sooner under 10.5 GiB (`--batch-mb`) and holds the less for it. One
+worker, rows of 940 bytes sent without a pause, four million to a table, with
+merges beside them:
+
+| tables | memory | threads for requests | words, GiB held at the most | random letters |
+|---|---|---|---|---|
+| 1 | 3 GiB | 2 | 1.46, 1.44 | 1.85, 1.88 |
+| 3 | 3 GiB | 2 | 2.92, 2.86 | ended, ended |
+| 3 | 4 GiB | 2 | 3.42, 3.32 | 4.01, 3.84 |
+| 3 | 6 GiB | 2 | 4.44, 4.68 | 5.34, 5.46 |
+| 1 | 3 GiB | 16 | 1.83 | 2.00 |
+| 3 | 6 GiB | 16 | 5.48 | ended |
+
+Random letters come to as much in their index as in their column, and the words
+are of ordinary length. Rows of a few hundred bytes that say much the same hold
+less. One worker that was sent twenty million log records of 900 bytes into one
+table held 1.55 GiB of 3 on one processor (113,996 a second) and 1.88 on four
+(147,807), one load of each. With one table, one worker in 3 GiB took
+everything that was sent to end it but many requests of over 100 MiB at once
+("A request that is more than one file"). If a server that takes several tables
+is still ended, `--batch-mb` is what to lower: one worker that took three
+signals of random letters at once held 2.7 GiB at the most with batches of 256
+MiB and 1.9 with 128.
+
+A server says at its start what it goes by:
 
 ```
 memory: the process may use 8192 MiB (its control group's limit); up to 512 MiB of committed files are kept for the merges (--merge-keep-mb), and requests wait when 384 MiB of them are held (--max-segments)
@@ -2074,7 +2152,10 @@ A container's processor *limit* is followed: a limit of 4 on a machine of
 not, since it sets no bound a process can see: the server then starts as
 many as the machine has. So a pod of the ingest server sets a processor
 limit, as `deploy/k8s` does, and nothing lowers the workers for a small
-memory limit.
+memory limit. Nor the threads: what the requests may hold is never less than
+one segment of 32 MiB for each (`--segment-mb`), so a server of one worker on a
+machine of sixteen processors, with no limit on them and no `--ingest-threads`,
+may hold 512 MiB of requests in 3 GiB.
 
 **What was seen to hold.** The hard corpus's billion log records (822.8
 bytes of OTLP a record) sent without pause over sixteen connections to a
@@ -2096,10 +2177,14 @@ and a kill's seconds are counted from the load's first request:
 
 The first two are the shapes `deploy/k8s` gives the ingest pod (its base
 and `overlays/single-node`): 3.4 and 3.6 GiB a worker, and two fifths of
-the limit to spare on either release. 2 GiB a worker was seen to hold on
-this release's defaults and is tight: 93% of the limit at 24 GiB with
-twelve workers, 82% at 16 with eight. On 1.0.1's defaults 2 GiB a worker
-does not hold, and the default of 1.0.0 is the same by its source.
+the limit to spare on either release. 2 GiB a worker was seen to hold and is
+tight: 93% of the limit at 24 GiB with twelve workers, 82% at 16 with eight.
+The table was made with batches of 512 MiB, which these rows never fill:
+524,288 of them are 411. At 2 GiB a worker a batch now ends at 292 MiB, some
+372,000 of these rows, and at 2.7 at 390, so those lines have more files and
+less in memory than the table says; they were not run again. On 1.0.1's
+defaults 2 GiB a worker does not hold, and the default of 1.0.0 is the same by
+its source.
 
 A server of 1.0.1 holds the smaller shapes when it is started with less
 kept for the merges. With eight workers in 16 GiB set
@@ -2115,6 +2200,11 @@ old default, held Hippodrome's billion at full rate (429.7 bytes a
 record: 2,545,381 records a second, 1,043.1 MiB/s; 6.4 GiB, 80%), and
 the hard corpus's first 200 million records at 500,000 a second, for
 400 s (819.4 bytes a record: 390.7 MiB/s; 5.6 GiB, 70%).
+
+Where rows are longer the smaller batches decide it: four workers in 8 GiB sent
+rows of 900 bytes without a pause wrote 384,467 and 385,988 a second and held
+6.3 and 6.4 GiB, and with batches of 512 MiB were ended after some three
+seconds, both times (four threads for requests, an object store).
 
 What a server holds is at its most while a merge of merged files runs,
 and the first of those comes about a minute into a load at full rate: a
@@ -2145,9 +2235,17 @@ load shorter than that says less than a server holds.
   sold as 32 GiB reports a little less and keeps a little under 4,096.
   What a smaller share costs is under the next heading. A merge's own
   memory is under no allowance yet: that is the first piece of 1.0.3's.
-- `--batch-rows` (524,288). What a worker holds grows with it and the
-  rate does not; files of fewer rows are more for the merges to put
-  together.
+- `--batch-rows` (524,288) and `--batch-mb` (512, and less where a worker
+  has under 3.5 GiB or the server under 10.5). What a worker holds grows with
+  them and the rate does not; files of fewer rows are more for the merges to
+  put together. A full batch of 512,000 log records of 940 random letters
+  (`--batch-mb 512`) held 2.2 GiB of one worker's 3, one of spans 1.5 and one
+  of data points 1.5. What a batch of very long rows held is asked back of the
+  allocator at once, by one thread of the process at a time: workers that write
+  such rows together wait there for each other.
+- `--max-uploads-mb` (4096, or an eighth of the memory). A file waits in
+  memory until the store has it: with a slow store, or one that refuses, this
+  is what is held for all the tables of the server, 384 MiB at 3 GiB.
 - A limit on what the senders may send (`components/limits`): four
   workers in 8 GiB on the old default, which were killed at full rate,
   held at 500,000 records a second.
@@ -2250,12 +2348,21 @@ terms of what it is sent, and the flag bounds none of them:
   and of the service, severity and scope columns have tables of their
   own.
 - Late rows that are folded into their days ("Rows that come late") are
-  written as files of up to 262,144 rows or 512 MiB with no bound on
-  their terms, by a server that merges and by a compactor. A worker's
-  own file of a batch's late rows is bounded as its other files are.
+  written as files of up to 262,144 rows or 512 MiB (a twenty-first of
+  the memory where that is less) with no bound on their terms, by a server that
+  merges and by a compactor. A worker's own file of a batch's late rows is
+  bounded as its other files are.
 - A merge builds its file's index of every term of its sources' rows,
   and nothing here bounds what it holds; what the merges measured below
-  held is said there.
+  held is said there. What grows is the first term of every block of 16 KiB of
+  terms: a merge holds those of its sources and those of its own file until it
+  ends. For terms of a few bytes that is little. Where rows are long strings,
+  no two alike (tokens, encoded data, long hashes), ten million of a thousand
+  letters are some 700 MB for the sources and as much for the file, and the
+  merge held 1.8 to 2.2 GiB; ten times the letters are ten times that. A server
+  that is sent such rows and has little memory can be told to put fewer
+  together: `--merge-target-rows 3000000` with `--merge-jobs 1` held a server
+  in 3 GiB, seen once, before the merge was mended as it is now.
 
 None of the first four was loaded with rows of words of their own: a
 server may be killed by such rows there as it was here before.
@@ -2457,20 +2564,22 @@ written as the table above shows.
 
 What a resource, a scope or a metric says once in a request is written in
 every row under it: the service's name, the scope's, a metric's name and
-unit, and in the events table (`--shape events`) every attribute of the
+unit, and in the events table (`--shape events`, below) every attribute of the
 resource. So a short request can be many gigabytes of rows, and a column of a
 batch holds 2 GiB at the most. (In the other tables the attributes of a
-resource and of a scope are kept once in a batch, and once in its file,
-however long they are.) A worker ends a batch before a row that its columns
-may have no room for, at 1 GiB of all of them together, writes what it has
-and goes on with the request from its next row, in another file. (What the
-attributes of a resource say is carried once for all its rows from then on,
-whatever `--repeated-maps` says.) The files are one commit, as a segment of
-the log is always committed whole: a reader sees all of the request or none
-of it, and a server that is killed between two of the files replays all of
-it. The server says once each time it opens the table that a request filled a
-batch by itself, and counts at `/metrics` every batch that was ended so,
-those that many requests filled together among them
+resource and of a scope are kept once in a batch, and once in each row group
+of its file where the rows say each four times or more on average.) A worker
+ends a batch before a row that its columns may have no room for: at 1 GiB of
+all of them together, and sooner where they come to 256 MiB more than the
+batch's requests were as they were sent, which ordinary rows do not. It writes
+what it has and goes on with the request from its next row, in another file.
+(What the attributes of a resource say is carried once for all its rows from
+then on, whatever `--repeated-maps` says.) The files are one commit, as a
+segment of the log is always committed whole: a reader sees all of the request
+or none of it, and a server that is killed between two of the files replays
+all of it. The server says once each time it opens the table that a request
+filled a batch by itself, and counts at `/metrics` every batch that was ended
+so, those that many requests filled together among them
 (`siglake_files_cut_by_bytes`):
 
 ```
@@ -2478,89 +2587,112 @@ table s3://my-bucket/tables/logs: the rows of one request of 2101284 bytes are m
 ```
 
 **Whoever reads such a file** has what is said once in every row again, and a
-merge does too. Both take rows 8,192 at a time as a rule, and fewer where a
-file's footer says that so many hold more than 1 GiB of one column, or that
-its rows are longer than 64 KiB: some 64 MiB of those. A merge puts the small
-row groups of its sources together only as far as the rows read at one time
-stay within that 1 GiB, and copies the others as they are. A row group that is
-copied stays one, and takes 1.7 KB of its file's footer in a table of log
-records, which whoever opens the file reads whole. So a merge makes no file
+merge does too. Both take rows 8,192 at a time as a rule, and fewer where so
+many would hold more than 1 GiB of one column, or where rows are longer than
+64 KiB: some 64 MiB of those. How many is said in the file's footer by who
+wrote it, for each row group with a column of more than 1 GiB, and a merge
+hands it on; of a file of an earlier release, which does not say it, a reader
+goes by what its pages hold, or takes seven rows at a time. A merge puts the
+small row groups of its sources together only as far as the rows read at one
+time stay within that 1 GiB, and copies the others as they are. A row group
+that is copied stays one, and takes 1.7 KB of its file's footer in a table of
+log records, which whoever opens the file reads whole. So a merge makes no file
 of more than 1,024 row groups of fewer than 65,536 rows and 8 MiB each: its
-sources go to as many files as that takes, and a file with 512 of them or
-more is taken by no merge again, which the `-full` at the end of its name
-says. A table with many such rows is left with a file for every 512 to 1,024
-of its row groups; one without them does not come near it. 1.0.0 and 1.0.1
-did neither. There a question of such a column failed with `index overflow
-decoding byte array`, and so did the merge of such files, again and again;
-the files are as they should be, and this release reads them and merges them.
-A question goes through every byte all the same, some 4 GiB a second and
-processor: of twelve requests whose rows repeat 123 GiB together, 7 MiB in
-each of 18,000, one that reads the column took 7 s on 16 processors and held
-9.4 GB.
+sources go to as many files as that takes, and a file with 512 of them or more
+is taken by no merge again, which the `-full` at the end of its name says. A
+table with many such rows is left with a file for every 512 to 1,024 of its row
+groups; one without them does not come near it. 1.0.0 and 1.0.1 did neither.
+There a question of such a column failed with `index overflow decoding byte
+array`, and so did the merge of such files, again and again; the files are as
+they should be, and this release reads them and merges them. A question goes
+through every byte all the same, some 4 GiB a second and processor: of twelve
+requests whose rows repeat 123 GiB together, 7 MiB in each of 18,000, one that
+reads the column took 7 s on 16 processors and held 9.4 GB.
 
 **A long attribute of each of many pods** comes to the same without anybody
 meaning it, since a batch holds the rows of many senders. What each pod's
-resource says is once in the file of a batch where the batch's rows say it
-four times or more on average, or where one is longer than 16 KiB. 1.0.0
-and 1.0.1 wrote what came after the first 8 MiB of a row group's different
-values (`--dictionary-page-mib`) in every row, and so this release does where
-rows say each fewer times. That did no harm to fleets whose pods say what
-Kubernetes senders mostly put on them (17 attributes, some 450 bytes a pod):
-up to 200,000 pods their files were as large as without that limit, but for
-one set in which they were a fifth larger. One long value a pod beside
-those, here a command line whose class path its service's 40 pods share,
-cost disk and processors. Bytes of files a row, and seconds of the
-processors for 1.6 million rows sent in 16 s, two runs of each:
+resource says is once in each row group of a batch's file where the rows say
+it four times or more on average, and the row group ends where its different
+values come to 8 MiB (`--dictionary-page-mib`), or to up to four times that
+where the rows say too little again within it: a reader of one row reads all
+the different values of its row group first. 1.0.0 and 1.0.1 made one row
+group and wrote what came after the first 8 MiB in every row, and so this
+release does where rows say each fewer times, and **in every merge and every
+fold of late rows**: what is saved is saved until a file is merged. Fleets
+whose pods say what Kubernetes senders mostly put on them (17 attributes, some
+450 bytes a pod) have the row groups they had. One long value a pod beside
+those, here a command line whose class path its service's 40 pods share, is
+what costs. A million rows, each pod's together in a request, bytes of file a
+row and row groups; what a merge made of the same rows after:
 
-| pods, bytes of the long value | as 1.0.1 writes them | this release | with no limit |
-|---|---|---|---|
-| 2,000, 8,000 | 19.7, 20.5; 2.9, 3.0 s | 15.3, 15.3; 2.3, 2.2 s | 15.4, 15.8; 2.2, 2.3 s |
-| 10,000, 4,000 | 34.7, 37.1; 4.2, 4.2 s | 23.6, 23.5; 3.3, 3.3 s | 23.4, 24.1; 3.2, 3.3 s |
-| 10,000, 8,000 | 51.8, 51.9; 6.2, 6.3 s | 25.1, 23.7; 3.8, 3.8 s | 25.3, 25.4; 3.8, 4.0 s |
-| 50,000, 8,000 | 85.1, 87.3; 11.2, 11.7 s | 63.5, 60.8; 9.7, 9.4 s | 63.2, 61.4; 9.6, 9.4 s |
+| pods, bytes of the long value | as 1.0.1 writes them | this release, as they are taken | 1.0.1's rule, merged | this release, merged |
+|---|---|---|---|---|
+| 2,000, 4,000 | 33.9; 4 | 33.9; 4 | 33.9 | 33.9 |
+| 2,000, 8,000 | 51.0; 4 | 34.2; 8 | 51.0 | 37.9 |
+| 10,000, 4,000 | 59.8; 4 | 38.4; 19 | 59.8 | 47.1 |
+| 10,000, 8,000 | 86.8; 5 | 39.2; 33 | 86.7 | 87.3 |
+| 50,000, 4,000 | 101.8; 6 | 52.3; 78 | 101.8 | 103.4 |
+| 50,000, 8,000 | 127.2; 7 | 61.3; 187 | 127.2 | 128.6 |
 
-What the server merged of small files of such pods was larger than the files
-were (1.3 and 1.9 times for 2,000 pods with 4,000 and 8,000 bytes) and is
-now smaller (0.8 and 0.7 times; half for 10,000 pods). The server held up to
-3.6 GB while it wrote the last of the table, where it had held 2.1.
+So files are as little as half as large until they are merged, and a merged
+file has 4 to 8 row groups and is as large as 1.0.1 makes it, to 2%, or
+smaller. Until then, where every row carries a long value of tens of thousands
+of kinds, a million rows are some 190 row groups. Asked by 16 and by 64 at once
+of a reader of 8 GiB, before any merge, the 50,000 pods with 8,000 bytes gave
+(questions a second, the most memory):
 
-A question that reads one row of such a row group reads all its different
-values first, which is what this costs. The latest hundred rows of one of the
-50,000 pods took 0.07 s of 22 files and held 3.0 GB of the reader's memory,
-where they had taken 0.006 s and 0.4 GB; of one of the 10,000 pods with 8,000
-bytes 0.002 s as before, and with the long value among what is asked for
-0.010 s and 0.5 GB, where it had been 0.005 s and 0.3 GB. A count by pod, which
-reads every row, took as long as it had or less.
+| question | 1.0.1's files | this release's |
+|---|---|---|
+| time, level and text of the latest 100 rows of one pod | 1,495, 1,542; 0.5 GiB | 888, 923; 0.8 GiB |
+| every column of the latest 100 rows of all | 12, 14, five refused for memory; 6.9 GiB | 236, 232; 0.8 GiB |
+| every column of the latest 100 rows with a word | 171, 172; 0.6 GiB | 40, 43; 1.3 GiB |
+| the ten pods with the most rows | 3, 3; 3.7 GiB | 3, 3; 4.1 GiB |
 
 **What it takes of the server.** Such a request holds one worker until it is
-written, and the others go on. On 16 processors (m9gd.4xlarge) the largest
-that was tried, a scope's name of 126 KiB over 1,048,576 rows, is 2,282 bytes
-under gzip and was 127 files in 50 to 55 s. A batch filled to its 1 GiB takes
-four to seven times that of memory while it is written: a server of one
-worker held 4.2 GB at the most with rows of long names, and up to 7 GB with
-rows of two thousand empty attributes each, where full batches of ordinary
-logs, spans and data points had it hold 1.0 to 1.2 GB. One row may be larger
-than a batch, up to 2 GiB, and is a batch by itself: the largest of the
-events table had that server hold 10.2 GB. Many short requests fill a batch
-as one does. Each worker can hold one such batch at a time, so the most a
-server can be made to hold is that times its `--workers`: with 16 of them 160
-GB, more than that machine has, and a server that is ended for it finds the
-requests in its log when it is started again. One that takes requests from
-senders you do not trust is given fewer `--workers`: as many as it has times
-10 GB of memory. The requests that are measured before they are taken, two at
-a time, are beside that ([the limits of a
-request](otlp-endpoint.md#the-body)).
+written, and the others go on. A scope's name of 126 KiB over 1,048,576 rows,
+1.8 MB under gzip, kept it 50 s and was 484 files of one commit. With the batch
+ended as above, a server of one worker in 3 GiB held 0.8 to 1.7 GiB with every
+small request that was tried whose rows are large, and with one row of 127 MiB,
+which is a batch by itself, 2.4 GiB. A text of a megabyte or more over 1,300
+rows behind half a gigabyte of ordinary ones, which ended such a server at
+every start, held 1.7. Sixteen workers with a row of 127 MiB each at once held
+28.4 GiB of 48. In 1.0.0 and 1.0.1 a request of two megabytes ended a server in
+3 GiB, and again at every start. So one that takes requests from senders you do
+not trust has 3 GiB of memory a worker, as any other. **What is not bounded**
+is the requests under way: each may be 256 MiB decompressed
+(`--max-decompressed-mb`), every connection may send one, and none is counted
+before it is in the log. One worker in 3 GiB took two of 256 MiB at once, and
+eight of 120, and was ended by four and by sixteen. A smaller
+`--max-decompressed-mb` is what bounds that until a later release does. The
+requests that are measured before they are taken, two at a time, are beside it
+([the limits of a request](otlp-endpoint.md#the-body)).
 
-A request whose rows would repeat more than 128 GiB, or that has a row whose
-columns come to 2 GiB together, is refused (413) before it is logged
+A request whose rows would repeat more than 128 GiB, or that has a row of
+more than 128 MiB (`--max-row-mb`), is refused (413) before it is logged
 ([the limits of a request](otlp-endpoint.md#the-body)). 1.0.0 and 1.0.1
 took any, and ended on one that was more than a column holds, and again at
-every start. A start of this release holds what it finds in the log to the
-same two limits: a request within them is replayed and stored, in as many
-files as it takes, and one past them is treated as what cannot be read ("A
-log that is damaged", below). The start says so and how many rows the
-request has, keeps the file under `damaged/`, counts it, and replays every
-other request.
+every start. What a start finds in the log was taken, by this release or an
+earlier one, and is replayed if its rows repeat no more than that and none is
+2 GiB, which is what a column holds: in as many files as it takes. (A row
+between the two sizes takes a worker up to seventeen times its length.) One
+past them is treated as what cannot be read ("A log that is damaged", below).
+The start says so and how many rows the request has, keeps the file under
+`damaged/`, counts it, and replays every other request.
+
+**The events table** (`--shape events`), one table with no column of its own
+for a field, is deprecated: use tables of logs. In it every attribute of a
+resource and of a scope is written out in every row, as JSON, and bytes as
+hexadecimal digits: about a second of a worker for each 512 MB of that.
+A request of 9 MiB in each of 1,300 rows kept a worker 20 s as text and 95 as
+bytes, and the server held 1.8 GiB. Where resources say much a batch ends
+sooner than in 1.0.1, and leaves more files until they are merged: 41 for 6 of
+three million rows, and the same 6 row groups once merged. It is made with the
+indexes `time-buckets,group-counts,seg3,positions,keys,any-script` and its rows
+in order of time where nothing else is said, and an index or an order that
+needs a column for each field is refused at the start. In 1.0.0 and 1.0.1 such
+a server had to be told both (`--index`, `--order time`), and one that was not
+ended at its first file, once it had answered the requests in it, and at every
+start after.
 
 ### What a compactor holds
 
@@ -2580,9 +2712,12 @@ when it happens: from then until that merge ends, no other merge of old
 files begins that does not fit beside it in what such merges may need
 together (`--memory-share` of a compactor), and those already under way
 go on. A source's index of 4 MiB or less is
-fetched whole; of a larger one a few steps of each section are at hand,
-and the sections of the merged index that wait their turn are put by under
-`--scratch-dir`.
+fetched whole; of a larger one a few steps of each section are at hand, up to 4
+MiB each, with its directory, and the sections of the merged index that wait
+their turn are put by under `--scratch-dir`. How many run at once goes by the
+processors and not by the memory: half of them for each kind, unless `--jobs`
+and `--old-jobs` say less, which a compactor in a small container is to be
+told.
 
 An object sent in parts is in the store once its upload is ended, and a
 store keeps the parts of an upload that is neither ended nor given up: they
@@ -3274,6 +3409,10 @@ over at most two minutes, and a response whose body breaks off is asked for
 again from where it broke. What follows is what the programs do with a
 request the client has given up on.
 
+- **A start** opens the server's table, or makes it, before anything is
+  taken, and ends where the store or the catalog fails just then: it says
+  why, nothing was acknowledged, and what is in the log stays there. The next
+  start goes on, so let what runs the server start it again.
 - **A server** tries the upload of a file again until it is stored, and a
   commit likewise: the rows are acknowledged, and until they are committed
   they are in its log. While a store pushes back, the uploads to its
@@ -3358,7 +3497,31 @@ request the client has given up on.
 - What a merge or a commit had stored when it failed stays in the store
   under a name no version of the table has. The upkeep deletes such files
   once they are a day older than the oldest version kept
-  (`--upkeep-orphan-secs`).
+  (`--upkeep-orphan-secs`). A file is named by the table once its merge or its
+  fold is committed, so this is to be longer than the longest of them takes:
+  one that took longer than this and the time versions are kept together
+  could have its first files deleted before its commit names them. So it was
+  in 1.0.0 and 1.0.1 too. A day is far more than any that was seen. The files
+  of a flush are named by its commit too: a server that is ended before it
+  leaves them so, and one that ends at every start leaves them at each (14 GB
+  a start in one case that is mended now).
+- **A table whose place in the store is refused for good** (its prefix, its
+  key, a full or read-only mount) holds up the server's other tables in time.
+  Its files are tried until they are taken, and keep their room among those on
+  their way to the store (`--max-uploads-mb`), which is one for the server;
+  its requests keep theirs in memory, which is one too. Once either is full
+  the other tables' files wait, and then requests are answered 429. Every row
+  that was answered 200 is in the log, and is committed once the store takes
+  files again. Two workers in 8 GiB came to it by 250 large requests to the
+  refused table; earlier releases, whose files on their way are counted by
+  their number alone, by 400. How soon goes by how full the files are. With
+  requests sixteen at a time and a pause between, the other table's files were
+  stored within 1.2 s until 48 requests had been sent to the refused table (840
+  MiB), waited from 64 on, and requests to the refused table were answered 429
+  from the 67th. Sent without a pause its files are larger, fill the room by
+  their bytes at 21 files where earlier releases go on to 32, and the other
+  table's wait sooner. Both committed every row within 5 s of the store taking
+  files again.
 
 `SIGLAKE_STORE_FAULTS` puts such failures into a program's store, to see
 this: `put=0.02,put-after=0.02,get=0.02,get-body=0.01,list=0.05,delete=0.1,stall=0.01,stall-ms=2000`
