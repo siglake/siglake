@@ -303,8 +303,9 @@ impl Footers {
             // Keep what a reader of the columns needs. The rest can be large:
             // summaries and filters other readers take from the footer.
             // And what the file says of its copies of short attributes,
-            // without which a copy is not read ([`crate::short`]).
-            let mut kept = metadata.file_metadata().key_value_metadata().map(|all| all.iter().filter(|kv| kv.key == "ARROW:schema" || kv.key == siglake::batch::SHORT_FOOTER_KEY).cloned().collect::<Vec<_>>());
+            // without which a copy is not read ([`crate::short`]), and of how
+            // many rows of a long column may be read at one time.
+            let mut kept = metadata.file_metadata().key_value_metadata().map(|all| all.iter().filter(|kv| kv.key == "ARROW:schema" || kv.key == siglake::batch::SHORT_FOOTER_KEY || kv.key == siglake::room::WIDE_KEY).cloned().collect::<Vec<_>>());
             // And whether its rows are to be read fewer at a time, which is
             // asked of the footer once and not by every question.
             if siglake::room::wide(&metadata) {

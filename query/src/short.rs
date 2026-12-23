@@ -633,6 +633,27 @@ pub(crate) mod tests {
         (reply["rows"].to_string(), answer.stats)
     }
 
+    /// What a file says of its copies and of how many rows of a long column
+    /// to read at one time stays with its footer, before the marks that the
+    /// reader puts there, and nothing else it says.
+    #[tokio::test]
+    async fn what_a_file_says_of_how_to_read_it_is_kept_of_its_footer() {
+        let props = writer_properties(&ParquetOptions::default(), Shape::Otel).unwrap();
+        let said = [("another's", "large"), (siglake::room::WIDE_KEY, "0 7 body"), (siglake::batch::SHORT_FOOTER_KEY, "{}")].map(|(key, said)| (key.to_string(), said.to_string()));
+        let rows = records(0, 10, "prompt");
+        let (at, mut columns) = (rows.schema().index_of(col::BODY).unwrap(), rows.columns().to_vec());
+        columns[at] = Arc::new(arrow::array::StringArray::from(vec!["x".repeat(100_000); 10]));
+        for (rows, marks) in [(RecordBatch::try_new(rows.schema(), columns).unwrap(), vec![siglake::room::WIDE_KEY, crate::parquet_io::LONG_KEY]), (rows, vec![])] {
+            let file = encode_as(&rows, &props, 0, said.to_vec(), false).unwrap();
+            let (store, path) = (object_store::memory::InMemory::new(), object_store::path::Path::from("data/a.parquet"));
+            store.put(&path, file.bytes.clone().into()).await.unwrap();
+            let footer = crate::parquet_io::Footers::new(1 << 10).get(&store, &path, file.bytes.len() as u64).await.unwrap();
+            let kept: Vec<_> = footer.file_metadata().key_value_metadata().unwrap().iter().filter(|said| said.key != "ARROW:schema").map(|said| (said.key.clone(), said.value.clone())).collect();
+            let asked: Vec<_> = said[1..].iter().map(|(key, said)| (key.clone(), Some(said.clone()))).chain(marks.iter().map(|key| (key.to_string(), None))).collect();
+            assert_eq!(kept, asked);
+        }
+    }
+
     /// A footer as scans by key read it is kept beside the footer it was
     /// made of: the last two ways it was read so and no more, counted with
     /// the footer's bytes, and let go with it.
