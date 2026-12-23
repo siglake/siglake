@@ -1188,7 +1188,7 @@ if OTHER:
     lines = "".join(json.dumps(message) + "\n" for message in (rpc(1, "tools/list", modern=True), rpc(2, "tools/call", {"name": "query_sql", "arguments": {"sql": question}}, modern=True), rpc(3, "tools/call", {"name": "query_sql", "arguments": {"sql": "selec 1"}})))
     done = subprocess.run(OTHER + ["mcp"], input=lines.encode(), capture_output=True, env=env_of(OPEN), timeout=300)
     answers = {answer["id"]: answer for answer in map(json.loads, done.stdout.decode().splitlines())}
-    check(f"{tag}: the MCP server: four tools, a question answered, a wrong one its own failure with its kind", done.returncode == 0 and [tool["name"] for tool in answers[1]["result"]["tools"]] == TOOLS and answers[2]["result"]["structuredContent"]["rows"] == [[want_count]] and answers[3]["result"]["isError"] is True and json.loads(answers[3]["result"]["content"][0]["text"])["kind"] == "question", (done.returncode, done.stdout[:300], done.stderr[:300]))
+    check(f"{tag}: the MCP server: five tools, a question answered, a wrong one its own failure with its kind", done.returncode == 0 and [tool["name"] for tool in answers[1]["result"]["tools"]] == TOOLS and answers[2]["result"]["structuredContent"]["rows"] == [[want_count]] and answers[3]["result"]["isError"] is True and json.loads(answers[3]["result"]["content"][0]["text"])["kind"] == "question", (done.returncode, done.stdout[:300], done.stderr[:300]))
     code, out, err = other(["sql", twenty, "--format", "csv", "-o", "/dev/stdout"])
     check(f"{tag}: -o /dev/stdout is given the same answer", code == 0 and out == plain, (code, out[:200], err[:300]))
     with open(kept, "w") as older:

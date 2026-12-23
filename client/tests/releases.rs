@@ -188,6 +188,14 @@ fn the_mcp_server_tells_a_model_of_a_table_that_is_not_there_from_either_reader(
             assert_eq!(fake.requests().len(), 1, "{tool}");
         }
 
+        // The list of attributes is asked for at a path neither has: what to ask instead is said.
+        let fake = Fake::start(vec![no_such_path(), no_table()]).await;
+        let server = Server::new(fake.client(None), Limits::default(), 0);
+        let (_, said) = called(&server, "find_attributes", json!({"table": "acme.logs"})).await;
+        assert!(said["kind"] == "request" && said["hint"].as_str().unwrap().contains("query_sql"), "{said}");
+        let (_, said) = called(&server, "find_attributes", json!({"table": "acme.nope"})).await;
+        assert_eq!((said["kind"].as_str(), said["error"].as_str()), (Some("table"), Some("no table named \"acme.nope\"")), "{said}");
+
         // From 1.0.0: the reader's list says it was the table, and the tables there are go with it.
         let fake = Fake::start(vec![no_answer(), listed()]).await;
         let server = Server::new(fake.client(None), Limits::default(), 0);

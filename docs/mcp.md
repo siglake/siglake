@@ -2,7 +2,7 @@
 
 `siglake mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)
 server on standard input and output: an agent's host starts it, and the
-agent asks a reader ([docs/sql-endpoint.md](sql-endpoint.md)) through four
+agent asks a reader ([docs/sql-endpoint.md](sql-endpoint.md)) through five
 tools. It only reads. It is a command of the same program as the
 command-line client ([docs/cli.md](cli.md)), of the full `siglake` and of
 the client alone, which is all an agent's machine needs, and finds its
@@ -21,6 +21,7 @@ its standard input.
 |---|---|---|
 | `list_tables` | | the tables a question may name, each as SQL says it |
 | `describe_table` | `table` | its columns: name, type, whether a row may be without a value |
+| `find_attributes` | `table`, and `key`, `of`, `type`, `prefix`, `contains`, `from`, `to`, `limit`, `row_groups` | the keys of its records' attributes, each with its type and the column that holds it; or with `key` the values under one |
 | `query_sql` | `sql`, and `max_rows`, `max_bytes`, `timeout_seconds` | the question's rows |
 | `explain_query` | `sql` | the question's plan as text; reads no row |
 
@@ -66,6 +67,18 @@ and 17 are); and one too large or too small for a double (`1e400`). A
 value of a floating-point column, an average say, is always a number: a
 reader writes one as the fewest digits that give the double back.
 
+`find_attributes` gives what the reader does at `/api/v1/attributes`, and
+with a `key` at `/api/v1/attributes/values`
+([docs/sql-endpoint.md](sql-endpoint.md#which-attributes-a-table-has)): a
+key or a value a line, `count` and `truncated`, and whether anything of the
+range may be missing, in the reader's `complete`, `incomplete` and
+`complete_since`, with the `first_time` and `last_time` of what the list is
+from. A list cut at a call's bytes is not complete, and `incomplete` has a
+line for that beside the reader's: `{"why": "bytes", "bytes": ...}`, the
+most the call may give. A number a double does not hold is text here too.
+A reader of 1.0.2 or before has no such address: the call fails with a hint
+to ask in SQL.
+
 `explain_query` gives the plan as the text it is. When the plan was cut,
 a second text after it says so: the plan is the reader's, and what this
 server says of it is not put inside it.
@@ -101,11 +114,16 @@ says at the answer's end. The bytes it counts itself, and the time it
 keeps itself as well as sending it: a reader that kept neither is still
 cut at the bytes and given up at the time.
 
-`list_tables`, `describe_table` and `explain_query` take no limits of their
-own: each is cut at the most bytes a call may ask for (`--max-bytes`) and
-says so in `truncated`, and is given the seconds a question has unless said.
-A plan is read as far as those bytes. The reader's list of tables is read
-whole before it is cut, 64 MiB of it at the most.
+`find_attributes` gives as many as its `limit` says: unless said, the
+rows of a call that says none, and at the most the most rows a call may
+ask for, 10,000 where that is more.
+
+Beyond that, `list_tables`, `describe_table`, `find_attributes` and
+`explain_query` take no limits of their own: each is cut at the most
+bytes a call may ask for (`--max-bytes`) and says so in `truncated`, and
+is given the seconds a question has unless said. A plan is read as far
+as those bytes. The reader's list of tables is read whole before it is
+cut, 64 MiB of it at the most.
 
 No call waits without end. Each waits for its reader as long as its
 question may run and five seconds more, and is then a failure of kind
@@ -200,11 +218,12 @@ that may ask of no workspace with 403, each in the words and the kind
 file of tokens every request is answered, as every question is.
 
 A call of a tool is the request it would be had its asker sent it to
-`/api/v1/sql`, `/api/v1/explain` or `/api/v1/tables` with the same header:
-the reader gives the request to itself with the header as it came, and
-nothing else says who asks. So a token is held to its workspaces in a
-call as it is at those addresses. A call of `query_sql` or
-`describe_table` asks a question: it takes one of the reader's places
+`/api/v1/sql`, `/api/v1/explain`, `/api/v1/tables`, `/api/v1/attributes`
+or `/api/v1/attributes/values` with the same header: the reader gives
+the request to itself with the header as it came, and nothing else says
+who asks. So a token is held to its workspaces in a call as it is at
+those addresses. A call of `query_sql`, `describe_table` or
+`find_attributes` asks a question: it takes one of the reader's places
 (`--max-questions`), runs as long as a question may, holds memory as a
 question does, and is counted as one (`siglake_query_questions` and the
 rest). A call of `explain_query` or `list_tables` asks for a plan or for

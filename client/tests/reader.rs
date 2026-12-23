@@ -415,6 +415,36 @@ fn a_tools_failure_says_its_kind_and_the_readers_words() {
         assert_eq!(said, json!({"tables": ["acme.logs", "acme.traces"], "count": 2, "truncated": false}));
         assert_eq!(result["structuredContent"], said);
 
+        // A key as the reader writes it, with a number of an answer a double
+        // does not hold as text; a list that may lack something says so.
+        let keys = r#"{"keys":[{"key":"http.route","of":"record","type":"string","column":"log_attributes"},{"key":"service_name","of":"column","type":"string","column":"service_name"}],"truncated":true,"complete":false,"incomplete":[{"why":"range","row_groups":64,"files":12,"of_files":90},{"why":"limit","limit":2}],"complete_since":"2026-01-31T12:00:00Z","first_time":"2026-01-01T00:00:00Z","last_time":"2026-01-31T13:00:00Z","stats":{"elapsed_ms":4.5,"gets":3}}"#;
+        let values = r#"{"values":[{"value":9007199254740993,"type":"int"},{"value":7,"type":"int"}],"truncated":false,"complete":true,"incomplete":[],"complete_since":null,"stats":{"elapsed_ms":4.5}}"#;
+        let fake = Fake::start(vec![reply(whole("200 OK", "application/json", "", keys)), reply(whole("200 OK", "application/json", "", values))]).await;
+        let server = Server::new(fake.client(None), limits, 0);
+        let (result, said) = called(&server, "find_attributes", json!({"table": " acme.logs ", "prefix": "h", "limit": 2, "from": 5})).await;
+        assert_eq!(result["structuredContent"], said);
+        assert_eq!((said["keys"].clone(), said["count"].as_u64(), said["truncated_by"].as_str(), said["complete"].as_bool()), (serde_json::from_str::<Value>(keys).unwrap()["keys"].clone(), Some(2), Some("limit"), Some(false)), "{said}");
+        assert_eq!((said["incomplete"][0]["of_files"].as_u64(), said["complete_since"].as_str(), said["stats"].clone()), (Some(90), Some("2026-01-31T12:00:00Z"), json!({"elapsed_ms": 4.5})), "{said}");
+        assert_eq!((said["first_time"].as_str(), said["last_time"].as_str()), (Some("2026-01-01T00:00:00Z"), Some("2026-01-31T13:00:00Z")), "{said}");
+        let (_, said) = called(&server, "find_attributes", json!({"table": "acme.logs", "key": "n", "of": "record", "limit": 1_000_000})).await;
+        assert_eq!((said["values"].clone(), said["complete"].as_bool()), (json!([{"value": "9007199254740993", "type": "int"}, {"value": 7, "type": "int"}]), Some(true)), "{said}");
+        let asked: Vec<(String, Value)> = fake.requests().iter().map(|request| (request.lines().next().unwrap().to_string(), serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap())).collect();
+        assert_eq!(asked, [
+            ("POST /api/v1/attributes HTTP/1.1".to_string(), json!({"table": "acme.logs", "prefix": "h", "limit": 2, "from": 5, "timeout_ms": 30_000})),
+            ("POST /api/v1/attributes/values HTTP/1.1".to_string(), json!({"table": "acme.logs", "key": "n", "of": "record", "limit": 10_000, "timeout_ms": 30_000})),
+        ]);
+
+        // Cut at the bytes a call may have, it is not whole, whatever the reader said of it.
+        let server = Server::new(fake.client(None), Limits { most_bytes: 60, ..limits }, 0);
+        let (_, said) = called(&server, "find_attributes", json!({"table": "acme.logs", "key": "n"})).await;
+        assert_eq!((said["count"].as_u64(), said["truncated_by"].as_str(), said["complete"].as_bool()), (Some(1), Some("bytes"), Some(false)), "{said}");
+        assert_eq!((said["incomplete"].clone(), said.get("first_time")), (json!([{"why": "bytes", "bytes": 60}]), None), "{said}");
+        // A column whose values the reader does not tell is refused in its words.
+        let refused = r#"{"error":"Error during planning: \"body\" is no column of acme.logs whose values are told here: those are service_name","kind":"question"}"#;
+        let fake = Fake::start(vec![reply(whole("400 Bad Request", "application/json", "", refused))]).await;
+        let (result, said) = called(&Server::new(fake.client(None), limits, 0), "find_attributes", json!({"table": "acme.logs", "key": "body", "of": "column"})).await;
+        assert!(result["isError"] == true && said["kind"] == "question" && said["error"].as_str().is_some_and(|error| error.contains("those are service_name")), "{said}");
+
         let described = "{\"columns\":[\"column_name\",\"data_type\",\"is_nullable\"]}\n{\"rows\":[{\"column_name\":\"timestamp\",\"data_type\":\"Timestamp(µs, \\\"UTC\\\")\",\"is_nullable\":\"NO\"},{\"column_name\":\"body\",\"data_type\":\"Utf8\",\"is_nullable\":\"YES\"}]}\n{\"row_count\":2,\"truncated\":false,\"stats\":{\"elapsed_ms\":0.2}}\n";
         let fake = Fake::start(vec![reply(chunked("200 OK", "application/x-ndjson", &[described], &[]))]).await;
         let server = Server::new(fake.client(None), limits, 0);
