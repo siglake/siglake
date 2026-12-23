@@ -41,10 +41,10 @@ pub fn merge_keep_for(may_count_on: u64) -> u64 {
 }
 
 /// How many merges run at once where nobody said (`--merge-jobs`): three, two
-/// where the process may count on less than 8 GiB and one under 6. A merge
-/// holds up to 4 MiB of each section of each of its sources' indexes, and rows
-/// that do not compress have indexes of about their own size: one of 55 such
-/// files is a gigabyte, whatever the memory.
+/// where the process may count on less than 8 GiB and one under 5.3 (5,462
+/// MiB). A merge holds up to 4 MiB of each section of each of its sources'
+/// indexes, and rows that do not compress have indexes of about their own
+/// size: one of 55 such files is a gigabyte, whatever the memory.
 fn merge_jobs_for(may_count_on: u64) -> usize {
     match may_count_on >> 20 {
         0 => 3,
