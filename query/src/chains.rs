@@ -68,9 +68,9 @@ pub const SIZE: f64 = 15e6;
 /// How much a reader plans for one question, for what it does unless it is
 /// told: [`SIZE`], [`FIELDS`], [`JOINS`] and the others of what planning takes
 /// are each as many times as large. They are put for the same time, and so one
-/// number moves them all. What the stack bounds, and what is gone through
-/// before a question has a thread of its own, it does not move:
-/// [`OPERATORS`], [`STEPS`], [`TYPE_LEVELS`], [`WITHS`].
+/// setting moves them all (`--max-planning-seconds`). What the stack bounds,
+/// and what is gone through before a question has a thread of its own, it does
+/// not move: [`OPERATORS`], [`STEPS`], [`TYPE_LEVELS`], [`WITHS`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Room(f64);
 
@@ -108,7 +108,7 @@ impl Room {
 
 /// Why a question is refused for what planning it would take.
 pub(crate) fn past(why: String) -> DataFusionError {
-    DataFusionError::Plan(why)
+    DataFusionError::Plan(format!("{why}. How much is planned for one question is the reader's `--max-planning-seconds`"))
 }
 
 /// What a statement comes to by [`measured`] before the columns of its tables
@@ -2444,7 +2444,7 @@ mod tests {
             assert!(comes_to(&layers(10, step, "select a from LAST")).is_ok(), "{step}: {:?}", comes_to(&layers(10, step, "select a from LAST")));
             for last in ["select a from LAST", "select 1"] {
                 let said = comes_to(&layers(11, step, last)).err().unwrap_or_else(|| panic!("{step}, {last}"));
-                assert!(said.contains("the question runs too many joins: "), "{step}, {last}: {said}");
+                assert!(said.contains("the question runs too many joins: ") && said.contains("`--max-planning-seconds`"), "{step}, {last}: {said}");
             }
         }
         // What keeps no row twice is counted as a part of one, and what keeps
@@ -2461,5 +2461,34 @@ mod tests {
         let share = |n: usize| layers(n, "select a, a * 1.0 / (select sum(a) from PREV) as b from PREV", "select * from LAST");
         assert!(comes_to(&share(13)).is_ok(), "{:?}", comes_to(&share(13)));
         assert!(comes_to(&share(16)).unwrap_err().contains("is too large to be planned"));
+    }
+
+    /// `--max-planning-seconds` moves every bound of what planning takes, and
+    /// none of what the stack holds.
+    #[test]
+    fn a_reader_is_told_how_much_it_plans_for_one_question() {
+        let said = |sql: &str, seconds: f64| {
+            let sql = sql.to_string();
+            let asked = std::thread::Builder::new().stack_size(STACK_BYTES).spawn(move || measured(&read_as(&sql).unwrap(), Room::of_seconds(seconds), true, &HashMap::new(), &|name| name == "length").map_err(|err| err.to_string()));
+            asked.unwrap().join().unwrap()
+        };
+        for sql in [
+            layers(22, "select struct(a, a) as a from PREV", "select count(*) from LAST"),
+            layers(11, "select x.a from PREV x join PREV y on x.a = y.a", "select a from LAST"),
+            layers(18, "select a from PREV union all select a from PREV", "select a from LAST"),
+            format!("select {}a{} as x from t", "length(".repeat(24), "::varchar)".repeat(24)),
+            "select arrow_cast(null, 'FixedSizeList(2000000, Int64)')".into(),
+            format!("select {} as x", vec!["[1]"; 500].join(" || ")),
+        ] {
+            let refused = said(&sql, PLANNING_SECONDS).err().unwrap_or_else(|| panic!("{}", &sql[..60]));
+            assert!(refused.ends_with("How much is planned for one question is the reader's `--max-planning-seconds`"), "{refused}");
+            assert!(said(&sql, 100.0 * PLANNING_SECONDS).is_ok() && said(&sql, 0.0).is_ok(), "{}", &sql[..60]);
+        }
+        assert!(said("select a + 1 from t group by 1", 1e-6).is_err());
+        assert!(said(&layers(600, "select a from PREV", "select a from LAST"), 0.0).unwrap_err().contains("500 may at the most"));
+        let state = datafusion::prelude::SessionContext::new().state();
+        assert_eq!(Room::of(&state), Room::of_seconds(PLANNING_SECONDS));
+        let engine = crate::Engine::new(&[], &crate::Options { max_planning_seconds: 30.0, ..Default::default() }).unwrap();
+        assert_eq!(Room::of(&engine.ctx.state()), Room::of_seconds(30.0));
     }
 }

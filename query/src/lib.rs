@@ -236,11 +236,14 @@ pub struct Options {
     /// How long questions are held apart from the others ([`lanes`]). As
     /// it is by default, none is.
     pub lanes: lanes::Settings,
+    /// The seconds a question is reckoned to take to plan at the most
+    /// ([`chains::Room`]). 0: as long as it takes.
+    pub max_planning_seconds: f64,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default() }
+        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default(), max_planning_seconds: chains::PLANNING_SECONDS }
     }
 }
 
@@ -1176,6 +1179,7 @@ impl Engine {
         // `public.logs` is that workspace's table or none.
         let own = config.options().catalog.default_catalog.clone();
         config = config.with_default_catalog_and_schema(own, siglake::server::DEFAULT_WORKSPACE);
+        config.set_extension(Arc::new(chains::Room::of_seconds(options.max_planning_seconds)));
         config.options_mut().execution.parquet.pushdown_filters = true;
         // The table deals its row groups to the streams itself, more streams
         // than cores: DataFusion would gather them into one stream a core.
