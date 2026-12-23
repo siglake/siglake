@@ -2822,10 +2822,12 @@ impl Table {
         // The files added, those of each lane (`crate::batch::lane`) in a
         // manifest of their own, as a commit of new rows lists them: what
         // several merges made is put in together, and a merge takes whole
-        // manifests. The files taken out are listed with the first.
-        let mut lanes: BTreeMap<crate::batch::Lane, Vec<&DataFile>> = BTreeMap::new();
+        // manifests. So those no merge takes for their row groups are
+        // apart from the rest too. The files taken out are listed with the
+        // first.
+        let mut lanes: BTreeMap<(crate::batch::Lane, bool), Vec<&DataFile>> = BTreeMap::new();
         for file in added {
-            lanes.entry(crate::batch::lane(&file.path, file.min_ts_ns, file.max_ts_ns)).or_default().push(file);
+            lanes.entry((crate::batch::lane(&file.path, file.min_ts_ns, file.max_ts_ns), crate::batch::is_full(&file.path))).or_default().push(file);
         }
         let mut groups: Vec<Vec<&DataFile>> = lanes.into_values().collect();
         if groups.is_empty() {

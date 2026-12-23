@@ -303,6 +303,19 @@ pub fn is_late(path: &str) -> bool {
 /// How the name of a file of thin days begins ([`Lane::Thin`]).
 pub const THIN_PREFIX: &str = "late-thin-";
 
+/// How the name of a merged file ends that no merge takes again for the
+/// number of its small row groups ([`is_full`]).
+pub const FULL_SUFFIX: &str = "-full";
+
+/// Whether a data file's name says that it has as many small row groups as a
+/// merged file gets, whatever its rows and bytes are: a merge that made it
+/// named it so ([`crate::merge::merge_within`]). Such files are listed in
+/// manifests of their own, so that what no merge takes keeps no other file
+/// out of one.
+pub fn is_full(path: &str) -> bool {
+    path.rsplit('/').next().and_then(|name| name.split('.').next()).is_some_and(|name| name.ends_with(FULL_SUFFIX))
+}
+
 /// Where a data file stands among the files of its table, by its name and
 /// the times of its rows. The files of one lane are listed in manifests of
 /// their own. Which are merged with which is the planner's

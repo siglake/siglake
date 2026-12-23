@@ -2505,7 +2505,9 @@
   stayed unmerged with them. Now each reads as few rows at a time as a column
   can hold, by what the footer of the file says, which those of 1.0.0 and
   1.0.1 say too; and a merge puts small row groups together only as far as
-  their rows can be read so, and copies the others as they are. **Nothing has
+  their rows can be read so, and copies the others as they are, up to 1,024
+  small ones a file: what is more goes to further files, and one that has half
+  as many or more is merged no more. **Nothing has
   to be done about files that are there**: this release reads them, and
   merges them. Files without such rows are read as they were, and a table
   without them has the row groups it had. What is left: an answer's rows in

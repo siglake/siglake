@@ -256,9 +256,10 @@ impl Default for Policy {
 impl Policy {
     /// Whether a file is one a merge behind ingest still takes: of fewer
     /// than half the rows a merged file aims for and, where merged files
-    /// are bounded in bytes, of fewer than half those.
+    /// are bounded in bytes, of fewer than half those; and none that its
+    /// row groups keep out of every merge ([`Together::most`]).
     pub(crate) fn small(&self, file: &LiveFile) -> bool {
-        file.rows < self.target_rows / 2 && (self.max_file_bytes == 0 || file.size < self.max_file_bytes / 2)
+        !crate::batch::is_full(&file.path) && file.rows < self.target_rows / 2 && (self.max_file_bytes == 0 || file.size < self.max_file_bytes / 2)
     }
 
     /// Whether a commit of these files still waits for a merge behind
@@ -366,6 +367,7 @@ pub(crate) fn was_merged(path: &str) -> bool {
     let name = name.strip_prefix("late-").unwrap_or(name);
     let name = name.strip_prefix("thin-").unwrap_or(name);
     let name = name.split('.').next().unwrap_or(name);
+    let name = name.strip_suffix(crate::batch::FULL_SUFFIX).unwrap_or(name);
     name.strip_prefix("m-").is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
@@ -537,7 +539,7 @@ fn plan_mixed(commits: Vec<Commit>, policy: &Policy, what: Waiting, newest_ns: i
     let (small, after_ms) = (policy.target_rows / 2, policy.old_after_ns / 1_000_000);
     let rows_of = |commit: &Commit| commit.1.iter().map(|f| f.rows).sum::<u64>();
     let waited = |manifest: &ManifestRef| crate::iceberg::manifest_time_ms(&manifest.path).is_some_and(|written| now_ms.saturating_sub(written) > after_ms);
-    let due = |commit: &Commit| what == Waiting::All || !commit.1.iter().all(|f| f.rows < small) || waited(&commit.0);
+    let due = |commit: &Commit| what == Waiting::All || !commit.1.iter().all(|f| f.rows < small && !crate::batch::is_full(&f.path)) || waited(&commit.0);
     let (mut fold, waiting): (Vec<Commit>, Vec<Commit>) = commits.into_iter().filter(|(_, files)| !files.is_empty()).partition(due);
     // What waits is all small: nothing of it is looked at for files of
     // days long past.
@@ -734,6 +736,7 @@ fn old_runs(mut commits: Vec<Commit>, policy: &Policy, what: Waiting, newest_ns:
     for commit in commits {
         let late = crate::batch::is_late(&commit.1[0].path);
         let fits = commit.1.iter().all(|f| f.rows < limit && f.day == commit.1[0].day && crate::batch::is_late(&f.path) == late);
+        let fits = fits && !commit.1.iter().any(|f| crate::batch::is_full(&f.path));
         let fits = fits && (bound == 0 || (commit.1.iter().all(|f| f.size < bound / 2) && bytes_of(&commit) <= bound));
         let old = commit.1.iter().all(|f| f.max_ts_ns < before);
         let taken = fits && old && !busy.contains(&commit.0.path);
@@ -910,7 +913,7 @@ pub async fn merge_table(store: Store, args: &MergeArgs) -> Result<serde_json::V
                 let mut added = Vec::with_capacity(task.outputs.len());
                 for sources in &task.outputs {
                     let sources = sources.iter().cloned().map(|file| MergeSource { file, kept: None }).collect();
-                    added.push(merge_files(&store, sources, shape, column_stats, fetches).await?);
+                    added.extend(merge_within(&store, sources, shape, column_stats, fetches).await?);
                 }
                 anyhow::Ok((task, added))
             }
@@ -1066,6 +1069,8 @@ struct Built {
     splice_ns: u64,
     index_ns: u64,
     again_rows: u64,
+    /// Whether no merge is to take it again for its small row groups.
+    full: bool,
 }
 
 /// The key of an object of the table, given its full location.
@@ -1105,16 +1110,47 @@ pub(crate) async fn fetch_footer(store: &Store, url: &str, size: u64, first_read
     }
 }
 
+/// Merge `sources` and store what that makes: one file, or where one would
+/// have more small row groups than a file is given ([`Together::most`]) as
+/// many as hold them, of sources that follow one another each. That is known
+/// once the sources' footers are read, and nothing is written before it is.
+pub(crate) async fn merge_within(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool, fetches: usize) -> Result<Vec<Merged>> {
+    merge_within_as(store, sources, shape, column_stats, fetches, &Streaming::default()).await
+}
+
+/// [`merge_within`], by what `how` says.
+async fn merge_within_as(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool, fetches: usize, how: &Streaming) -> Result<Vec<Merged>> {
+    let (mut made, mut left) = (Vec::new(), VecDeque::from([sources]));
+    while let Some(sources) = left.pop_front() {
+        match merge_files_as(store, sources.clone(), shape, column_stats, fetches, how).await {
+            Err(err) if err.is::<Crowded>() => {
+                let Crowded(files) = err.downcast()?;
+                let mut sources = sources.into_iter();
+                let apart: Vec<Vec<MergeSource>> = files.into_iter().map(|count| sources.by_ref().take(count).collect()).collect();
+                left = apart.into_iter().chain(left).collect();
+            }
+            merged => made.push(merged?),
+        }
+    }
+    Ok(made)
+}
+
 /// Merge `sources` and store the merged file and its index.
 ///
 /// Sources whose bytes are all at hand, as a server's own fresh files are,
 /// are merged in memory. Any other merge does not hold its rows: see
 /// [`merge_streamed`].
-pub(crate) async fn merge_files(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool, fetches: usize) -> Result<Merged> {
+async fn merge_files_as(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool, fetches: usize, how: &Streaming) -> Result<Merged> {
     if sources.iter().all(MergeSource::at_hand) {
-        return merge_at_hand(store, sources, shape, column_stats).await;
+        return merge_at_hand(store, sources, shape, column_stats, how.together).await;
     }
-    merge_streamed(store, sources, shape, column_stats, fetches, &Streaming::default()).await
+    merge_streamed(store, sources, shape, column_stats, fetches, how).await
+}
+
+/// [`merge_files_as`] a server does it.
+#[cfg(test)]
+pub(crate) async fn merge_files(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool, fetches: usize) -> Result<Merged> {
+    merge_files_as(store, sources, shape, column_stats, fetches, &Streaming::default()).await
 }
 
 /// How a merge reads the sources that are not at hand and writes the file
@@ -1219,6 +1255,17 @@ pub fn set_held(ahead_bytes: Option<u64>, uploads: Option<usize>) {
 /// ([`room::READ_ROWS`]) held more than a column does. So a row group one of whose
 /// columns is long once it is read is copied too, and none is put beside
 /// others where the rows read at one time would hold more than a batch.
+///
+/// Such row groups stay as many as they came, however few bytes they are,
+/// and each is some kilobytes of its file's footer: a sender of requests of
+/// a few kilobytes, each of a name of megabytes over some thousands of
+/// records, had them gathered into one file of any number of row groups,
+/// whose footer every question about any of its rows reads whole. So a file
+/// is made with so many small ones and no more (`most`). A merge whose
+/// sources have more makes more files ([`merge_within`]), and a file with
+/// half as many or more is as large as such a file gets: it is named so
+/// ([`crate::batch::is_full`]) and no merge takes it again, so nothing is
+/// copied for ever.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Together {
     /// A row group of fewer rows than this, and of fewer stored bytes than
@@ -1236,20 +1283,38 @@ pub(crate) struct Together {
     /// made so. One that holds more than half as much is not small, nor one
     /// whose footer does not say.
     pub(crate) held: u64,
+    /// The most row groups of few rows and few stored bytes ([`FEW_ROWS`],
+    /// [`SMALL_GROUP_BYTES`]) that a file of more than one source is made
+    /// with.
+    pub(crate) most: usize,
 }
 
 impl Together {
     /// Every row group copied as it is.
     #[cfg(test)]
-    pub(crate) const NONE: Together = Together { small_rows: 0, small_bytes: 0, rows: 0, bytes: 0, held: u64::MAX };
+    pub(crate) const NONE: Together = Together { small_rows: 0, small_bytes: 0, rows: 0, bytes: 0, held: u64::MAX, most: usize::MAX };
 
     /// By rows alone, whatever the bytes: `small_rows` a small one,
     /// `rows` a full one.
     #[cfg(test)]
     pub(crate) const fn by_rows(small_rows: usize, rows: usize) -> Together {
-        Together { small_rows, small_bytes: u64::MAX, rows, bytes: u64::MAX, held: u64::MAX }
+        Together { small_rows, small_bytes: u64::MAX, rows, bytes: u64::MAX, held: u64::MAX, most: usize::MAX }
     }
 }
+
+/// The most small row groups of a merged file ([`Together::most`]). Of a
+/// table of log records each is 1.7 KB of the footer, so these are under two
+/// megabytes of it. An ordinary table does not come near it: a merge leaves a
+/// row group small where a column of it holds over half a GiB once it is
+/// read, and as many as these are half a terabyte of one column, where forty
+/// million rows of a resource that says 8 KB of itself are 300 GiB. Large
+/// row groups are not counted: they are bounded by a file's rows and bytes,
+/// 16,384 of 8 MiB being 128 GiB.
+const SMALL_GROUPS_MOST: usize = 1024;
+
+/// The rows under which a row group is one of few ([`Together::most`]),
+/// whatever a process is told of those it puts together.
+const FEW_ROWS: usize = 1 << 16;
 
 /// The stored bytes a row is taken to be at the most where its row group
 /// is judged by its rows alone: about twice what a log line of the hard
@@ -1279,7 +1344,7 @@ const GROUP_BYTES: u64 = (1 << 18) * ROW_BYTES;
 
 impl Default for Together {
     fn default() -> Self {
-        Together { small_rows: SMALL_GROUP_ROWS.load(std::sync::atomic::Ordering::Relaxed), small_bytes: SMALL_GROUP_BYTES, rows: 1 << 18, bytes: GROUP_BYTES, held: BATCH_BYTES as u64 }
+        Together { small_rows: SMALL_GROUP_ROWS.load(std::sync::atomic::Ordering::Relaxed), small_bytes: SMALL_GROUP_BYTES, rows: 1 << 18, bytes: GROUP_BYTES, held: BATCH_BYTES as u64, most: SMALL_GROUPS_MOST }
     }
 }
 
@@ -2038,6 +2103,7 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
     }
     let opened: Vec<Opened> = stream::iter(opens).buffered(fetches).try_collect().await?;
     let fetch_ns = t.elapsed().as_nanos() as u64;
+    let full = is_full_of(&opened.iter().map(|s| &s.footer).collect::<Vec<_>>(), how.together)?;
 
     let (rows, min_ts_ns, max_ts_ns, day, count) = (
         opened.iter().map(|s| s.file.rows).sum::<u64>(),
@@ -2081,7 +2147,7 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
     .context("the merge stopped")?;
     within?;
     // Late rows put together are late rows still, and are named so.
-    let name = format!("{}m-{}", crate::batch::merged_prefix(opened.iter().map(|s| s.file.path.as_str())), uuid::Uuid::now_v7().simple());
+    let name = merged_name(crate::batch::merged_prefix(opened.iter().map(|s| s.file.path.as_str())), full);
     let (data_path, index_path) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
     let (data_key, index_key) = (store.key(&data_path), store.key(&index_path));
 
@@ -2221,7 +2287,7 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
 
 /// Merge sources whose bytes are all at hand, in memory, and store the
 /// merged file and its index.
-async fn merge_at_hand(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool) -> Result<Merged> {
+async fn merge_at_hand(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool, together: Together) -> Result<Merged> {
     let fetched: Vec<Source> = sources.into_iter().filter_map(|MergeSource { file, kept }| kept.map(|(data, index)| Source { file, data, index })).collect();
     let (from_memory, fetch_ns) = (fetched.len(), 0);
 
@@ -2234,11 +2300,11 @@ async fn merge_at_hand(store: &Store, sources: Vec<MergeSource>, shape: Shape, c
     );
     // Late rows put together are late rows still, and are named so.
     let prefix = crate::batch::merged_prefix(fetched.iter().map(|s| s.file.path.as_str()));
-    let built = tokio::task::spawn_blocking(move || build_as(&fetched, shape, Together::default())).await.context("the merge stopped")??;
+    let built = tokio::task::spawn_blocking(move || build_as(&fetched, shape, together)).await.context("the merge stopped")??;
     ensure!(built.metadata.file_metadata().num_rows() as u64 == rows, "the merged file holds {} rows and its sources {rows}", built.metadata.file_metadata().num_rows());
 
     let t = Instant::now();
-    let name = format!("{prefix}m-{}", uuid::Uuid::now_v7().simple());
+    let name = merged_name(prefix, built.full);
     let (data_path, index_path) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
     let size = built.data.len() as u64;
     let stats = column_stats.then(|| ColumnStats::from_footer(&built.metadata));
@@ -2284,14 +2350,14 @@ fn build_as(sources: &[Source], shape: Shape, together: Together) -> Result<Buil
         refuse_past(heads.iter().map(|head| &head.directory), POSITIONS_MOST, sources.len(), stored)?;
     }
     let t = Instant::now();
-    let (data, metadata, again_rows) = splice(sources, shape, together)?;
+    let (data, metadata, again_rows, full) = splice(sources, shape, together)?;
     let splice_ns = t.elapsed().as_nanos() as u64;
     let t = Instant::now();
     let index = match &heads {
         Some(heads) => Some(merged_index(heads, shape)?),
         None => None,
     };
-    Ok(Built { data, metadata, index, splice_ns, index_ns: t.elapsed().as_nanos() as u64, again_rows })
+    Ok(Built { data, metadata, index, splice_ns, index_ns: t.elapsed().as_nanos() as u64, again_rows, full })
 }
 
 /// The index file of a merged file: its sources' index files, each read as
@@ -2575,12 +2641,14 @@ fn shared_fields(heads: &[Head<'_>]) -> Option<String> {
 
 /// One Parquet file holding the row groups of every source, in order, their
 /// column chunks copied as they are but for the small ones `together`
-/// names. Returns the file, its footer, and the rows written again.
-fn splice(sources: &[Source], shape: Shape, together: Together) -> Result<(Bytes, ParquetMetaData, u64)> {
+/// names. Returns the file, its footer, the rows written again, and whether
+/// the file is full of small row groups ([`is_full_of`]).
+fn splice(sources: &[Source], shape: Shape, together: Together) -> Result<(Bytes, ParquetMetaData, u64, bool)> {
     let footers: Vec<ParquetMetaData> = sources.iter().map(|s| footer_of(&s.data, &s.file.path)).collect::<Result<_>>()?;
     let whole: Vec<Arc<Window>> = sources.iter().map(|s| Arc::new(Window::whole(s.data.clone()))).collect();
     let paths: Vec<&str> = sources.iter().map(|s| s.file.path.as_str()).collect();
     let footers_of: Vec<&ParquetMetaData> = footers.iter().collect();
+    let full = is_full_of(&footers_of, together)?;
     let spliced = |copying: Copying| -> Result<(Vec<u8>, u64)> {
         let mut out = Vec::with_capacity(sources.iter().map(|s| s.data.len()).sum());
         let (_, again_rows) = splice_into(&mut out, &footers_of, &paths, shape, together, copying, &mut |source, _| Ok(whole[source].clone()))?;
@@ -2594,7 +2662,7 @@ fn splice(sources: &[Source], shape: Shape, together: Together) -> Result<(Bytes
     };
     let out = Bytes::from(out);
     let metadata = ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Optional).parse_and_finish(&out).context("read the merged file's footer")?;
-    Ok((out, metadata, again_rows))
+    Ok((out, metadata, again_rows, full))
 }
 
 /// The columns of a file made of sources that do not all have the same:
@@ -3012,6 +3080,123 @@ fn write_none(column: &mut parquet::file::writer::SerializedColumnWriter<'_>, ro
     Ok(())
 }
 
+/// What a merge makes of its sources' row groups, in their order.
+struct Layout {
+    /// Those written again: a small one beside a small one ([`Together`]).
+    /// One alone would gain nothing.
+    again: Vec<bool>,
+    /// Those the row group of the merged file that they are put in ends
+    /// with: each that is copied, and of those written again the last of
+    /// each row group made of them.
+    ends: Vec<bool>,
+    /// The merged file's row groups of few rows and few stored bytes
+    /// ([`Together::most`]).
+    small: usize,
+}
+
+impl Layout {
+    fn of(footers: &[&ParquetMetaData], together: Together) -> Layout {
+        let rows: Vec<usize> = footers.iter().flat_map(|f| f.row_groups()).map(|g| g.num_rows() as usize).collect();
+        // Their stored bytes, as each footer has them.
+        let stored: Vec<u64> = footers.iter().flat_map(|f| f.row_groups()).map(|g| g.compressed_size().max(0) as u64).collect();
+        // And what the widest column of each is once it is read.
+        let held_read: Vec<u64> = footers.iter().flat_map(|f| (0..f.num_row_groups()).map(|g| room::widest_read(f, g).unwrap_or(u64::MAX))).collect();
+        let small = |i: usize| rows[i] < together.small_rows && stored[i] < together.small_bytes && held_read[i] <= together.held / 2;
+        let again: Vec<bool> = (0..rows.len()).map(|i| small(i) && ((i > 0 && small(i - 1)) || (i + 1 < rows.len() && small(i + 1)))).collect();
+        // The rows written again that follow each row group with none copied
+        // between, and their stored bytes.
+        let mut left = vec![(0usize, 0u64); rows.len()];
+        for i in (0..rows.len().saturating_sub(1)).rev() {
+            left[i] = if again[i + 1] { (rows[i + 1] + left[i + 1].0, stored[i + 1] + left[i + 1].1) } else { (0, 0) };
+        }
+        let mut layout = Layout { ends: vec![true; rows.len()], again, small: 0 };
+        // The rows of the row group being put together, the stored bytes its
+        // sources' had, and those of them that the rows read at one time may
+        // lie in, once the next one's are beside them.
+        let (mut held, mut held_bytes, mut near) = (0usize, 0u64, VecDeque::<usize>::new());
+        for i in 0..rows.len() {
+            held += rows[i];
+            held_bytes += stored[i];
+            if layout.again[i] {
+                // It ends where what follows is copied, and when it is
+                // full, by its rows or by its bytes: unless what is left
+                // would itself be a small one.
+                let full = held >= together.rows || held_bytes >= together.bytes;
+                let (left_rows, left_bytes) = left[i];
+                let left_is_small = left_rows < together.small_rows && left_bytes < together.small_bytes;
+                // Or where those read at one time would hold too much with
+                // the next beside them, whatever is left.
+                near.push_back(i);
+                while near.len() > 1 && near.iter().skip(1).map(|&i| rows[i]).sum::<usize>() >= room::READ_ROWS {
+                    near.pop_front();
+                }
+                let wide = left_rows > 0 && near.iter().chain([&(i + 1)]).fold(0u64, |sum, &i| sum.saturating_add(held_read[i])) > together.held;
+                layout.ends[i] = left_rows == 0 || wide || (full && !left_is_small);
+            }
+            if layout.ends[i] {
+                layout.small += usize::from(held < FEW_ROWS && held_bytes < SMALL_GROUP_BYTES);
+                (held, held_bytes) = (0, 0);
+                near.clear();
+            }
+        }
+        layout
+    }
+}
+
+/// How a merged file is named: `m-` and an id, after what says whose rows
+/// they are ([`crate::batch::merged_prefix`]), and where it is full of small
+/// row groups with that said last ([`crate::batch::is_full`]).
+fn merged_name(prefix: &str, full: bool) -> String {
+    format!("{prefix}m-{}{}", uuid::Uuid::now_v7().simple(), if full { crate::batch::FULL_SUFFIX } else { "" })
+}
+
+/// A merge whose sources would make one file of more small row groups than a
+/// file is made with ([`Together::most`]): how many of the sources, in their
+/// order, go to each of the files made in its place ([`merge_within`]).
+/// Nothing was written.
+#[derive(Debug)]
+struct Crowded(Vec<usize>);
+
+impl std::fmt::Display for Crowded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a merge's row groups are more than one file is made with: its sources go to {} files", self.0.len())
+    }
+}
+
+impl std::error::Error for Crowded {}
+
+/// Whether the file made of these sources is one that no merge takes again
+/// for its small row groups: it has half as many as a file is made with, or
+/// more. Where it would have more than that the merge is of several files,
+/// and says so ([`Crowded`]); one source alone is copied whatever it has.
+///
+/// Such merges end. A file is ended where the next source would take it
+/// past what one is made with, so it has half as many itself, and is taken
+/// by no merge again, or that source has: and then the source is none that a
+/// merge made, which would have been full, and what is made of it is one.
+fn is_full_of(footers: &[&ParquetMetaData], together: Together) -> Result<bool> {
+    let small = Layout::of(footers, together).small;
+    if small <= together.most || footers.len() == 1 {
+        return Ok(small >= together.most / 2);
+    }
+    // What a source adds to a file is no more than it has itself.
+    let own = |footer: &ParquetMetaData| footer.row_groups().iter().filter(|g| (g.num_rows() as usize) < FEW_ROWS && (g.compressed_size().max(0) as u64) < SMALL_GROUP_BYTES).count();
+    let (mut files, mut begins, mut most) = (Vec::new(), 0, 0);
+    for (at, footer) in footers.iter().enumerate() {
+        let more = own(footer);
+        if at > begins && most + more > together.most {
+            most = Layout::of(&footers[begins..at], together).small;
+            if most + more > together.most {
+                files.push(at - begins);
+                (begins, most) = (at, 0);
+            }
+        }
+        most += more;
+    }
+    files.push(footers.len() - begins);
+    Err(Crowded(files).into())
+}
+
 /// Write to `out` one Parquet file holding the row groups of every source,
 /// in order, from the part of its file that `part` gives for a source's
 /// row group: their column chunks copied as they are, but for the small
@@ -3022,15 +3207,8 @@ fn write_none(column: &mut parquet::file::writer::SerializedColumnWriter<'_>, ro
 /// some made ([`Joined`]).
 fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&str], shape: Shape, together: Together, copying: Copying, part: &mut dyn FnMut(usize, usize) -> Result<Arc<Window>>) -> Result<(ParquetMetaData, u64)> {
     let first = *footers.first().context("nothing to merge")?;
-    // The row groups in their order, and which of them are written again:
-    // a small one beside a small one. One alone would gain nothing.
-    let rows: Vec<usize> = footers.iter().flat_map(|f| f.row_groups()).map(|g| g.num_rows() as usize).collect();
-    // Their stored bytes, as each footer has them.
-    let stored: Vec<u64> = footers.iter().flat_map(|f| f.row_groups()).map(|g| g.compressed_size().max(0) as u64).collect();
-    // And what the widest column of each is once it is read.
-    let held_read: Vec<u64> = footers.iter().flat_map(|f| (0..f.num_row_groups()).map(|g| room::widest_read(f, g).unwrap_or(u64::MAX))).collect();
-    let small = |i: usize| rows[i] < together.small_rows && stored[i] < together.small_bytes && held_read[i] <= together.held / 2;
-    let again: Vec<bool> = (0..rows.len()).map(|i| small(i) && ((i > 0 && small(i - 1)) || (i + 1 < rows.len() && small(i + 1)))).collect();
+    // Which of the row groups are written again, and which are put together.
+    let Layout { again, ends, .. } = Layout::of(footers, together);
     // The file's columns: its sources', and one for the copy of the short
     // attributes where a source has one, where the rows written again were
     // found to be due one ([`Copying::Given`]), and where the footers tell
@@ -3041,12 +3219,6 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
         Copying::Given => true,
     };
     let joined = Joined::of(footers, paths, shape, with_copy)?;
-    // The rows written again that follow each row group with none copied
-    // between, and their stored bytes.
-    let mut left = vec![(0usize, 0u64); rows.len()];
-    for i in (0..rows.len().saturating_sub(1)).rev() {
-        left[i] = if again[i + 1] { (rows[i + 1] + left[i + 1].0, stored[i + 1] + left[i + 1].1) } else { (0, 0) };
-    }
 
     // Each row group that is copied stays sorted as its file was; the
     // footer says so only when every source did, and none was written
@@ -3081,12 +3253,8 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
     // the first such row group comes.
     let mut readers: Vec<Option<ArrowReaderMetadata>> = vec![None; footers.len()];
     let mut encoders: Option<(ArrowRowGroupWriterFactory, arrow::datatypes::SchemaRef)> = None;
-    // The row group being put together: a writer a column, its rows, and
-    // the stored bytes its sources' row groups had.
-    let mut open: Option<(Vec<ArrowColumnWriter>, usize, u64)> = None;
-    // Its sources' row groups that the rows read at one time may lie in,
-    // once the next one's are beside them.
-    let mut near: VecDeque<usize> = VecDeque::new();
+    // The row group being put together: a writer a column.
+    let mut open: Option<Vec<ArrowColumnWriter>> = None;
     let (mut i, mut again_rows) = (0usize, 0u64);
     for (s, footer) in footers.iter().enumerate() {
         let page_index = footer.page_index();
@@ -3104,9 +3272,9 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
                 }
                 let (factory, schema) = encoders.as_ref().context("nothing to write rows again with")?;
                 if open.is_none() {
-                    open = Some((factory.create_column_writers(writer.flushed_row_groups().len())?, 0, 0));
+                    open = Some(factory.create_column_writers(writer.flushed_row_groups().len())?);
                 }
-                let (columns, held, held_bytes) = open.as_mut().context("no row group to write rows to")?;
+                let columns = open.as_mut().context("no row group to write rows to")?;
                 let batches = ParquetRecordBatchReaderBuilder::new_with_metadata(window.view(), reader).with_row_groups(vec![g]).with_batch_size(at_once).build()?;
                 for batch in batches {
                     let batch = batch.with_context(|| format!("read row group {g} of {}", paths[s]))?;
@@ -3129,25 +3297,9 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
                         }
                     }
                 }
-                *held += rows[i];
-                *held_bytes += stored[i];
-                again_rows += rows[i] as u64;
-                // It ends where what follows is copied, and when it is
-                // full, by its rows or by its bytes: unless what is left
-                // would itself be a small one.
-                let full = *held >= together.rows || *held_bytes >= together.bytes;
-                let (left_rows, left_bytes) = left[i];
-                let left_is_small = left_rows < together.small_rows && left_bytes < together.small_bytes;
-                // Or where those read at one time would hold too much with
-                // the next beside them, whatever is left.
-                near.push_back(i);
-                while near.len() > 1 && near.iter().skip(1).map(|&i| rows[i]).sum::<usize>() >= room::READ_ROWS {
-                    near.pop_front();
-                }
-                let wide = left_rows > 0 && near.iter().chain([&(i + 1)]).fold(0u64, |sum, &i| sum.saturating_add(held_read[i])) > together.held;
-                if left_rows == 0 || wide || (full && !left_is_small) {
-                    near.clear();
-                    let (mut columns, _, _) = open.take().context("no row group to end")?;
+                again_rows += group.num_rows() as u64;
+                if ends[i] {
+                    let mut columns = open.take().context("no row group to end")?;
                     copies.end(schema, &mut columns)?;
                     let mut row_group = writer.next_row_group()?;
                     for column in columns {
@@ -5059,6 +5211,7 @@ pub(crate) mod tests {
         };
         let named = |these: &[usize]| these.iter().map(|n| format!("m{n}")).collect::<Vec<String>>();
         assert!(was_merged("s3://b/t/data/m-0123456789abcdef0123456789abcdef.parquet") && was_merged("data/late-m-0123456789abcdef0123456789abcdef.parquet"));
+        assert!(was_merged("late-m-0123456789abcdef0123456789abcdef-full.parquet") && !was_merged("m-0123456789abcdef0123456789abcdef-half.parquet"));
         assert!(!was_merged("s3://b/t/data/m-01-000001.parquet") && !was_merged("data/ab-00-000001.parquet") && !was_merged("m-0123456789abcdef0123456789abcdeg.parquet"));
 
         // Three commits wait while rows arrive, with two of late rows. Quiet,
@@ -6178,7 +6331,7 @@ pub(crate) mod tests {
         // A row group of 1,000 rows is few rows; where it is as many bytes
         // as a small one may not be, it is copied as it is, and only those
         // of 500 rows are written again.
-        let few_rows_many_bytes = Together { small_rows: 2000, small_bytes: least, rows: 100_000, bytes: u64::MAX, held: u64::MAX };
+        let few_rows_many_bytes = Together { small_rows: 2000, small_bytes: least, rows: 100_000, bytes: u64::MAX, held: u64::MAX, most: usize::MAX };
         let built = build_as(&sources, Shape::Otel, few_rows_many_bytes).unwrap();
         assert_eq!((groups(&built), built.again_rows), (vec![1000, 1000, 1000, 1000, 1000, 4000, 1500], 1500));
         let sizes = |group: &parquet::file::metadata::RowGroupMetaData| -> Vec<i64> { group.columns().iter().map(|c| c.compressed_size()).collect() };
@@ -6188,7 +6341,7 @@ pub(crate) mod tests {
         }
         // With every one of them so many bytes, nothing is written again
         // and the file is the one that copies all.
-        let none_small = build_as(&sources, Shape::Otel, Together { small_rows: 2000, small_bytes: 1, rows: 100_000, bytes: u64::MAX, held: u64::MAX }).unwrap();
+        let none_small = build_as(&sources, Shape::Otel, Together { small_rows: 2000, small_bytes: 1, rows: 100_000, bytes: u64::MAX, held: u64::MAX, most: usize::MAX }).unwrap();
         assert_eq!(none_small.again_rows, 0);
         assert!(none_small.data == copied.data);
 
@@ -6198,7 +6351,7 @@ pub(crate) mod tests {
         // become one of two and, because one left by itself would be a
         // small one, one of three; the third source's three are fewer
         // bytes than a full one and become one.
-        let full_by_bytes = Together { small_rows: 2000, small_bytes: u64::MAX, rows: 100_000, bytes: 2 * least - 1, held: u64::MAX };
+        let full_by_bytes = Together { small_rows: 2000, small_bytes: u64::MAX, rows: 100_000, bytes: 2 * least - 1, held: u64::MAX, most: usize::MAX };
         let built = build_as(&sources, Shape::Otel, full_by_bytes).unwrap();
         assert_eq!((groups(&built), built.again_rows), (vec![2000, 3000, 4000, 1500], 6500));
 
@@ -6207,13 +6360,13 @@ pub(crate) mod tests {
         // under the bytes of one of 1,000. Those of 1,000 rows are copied;
         // those of 500 become one of 1,000 rows, full by its rows, and
         // the one left is small and alone: it goes with them.
-        let both = Together { small_rows: 2000, small_bytes: least, rows: 1000, bytes: 2 * least - 1, held: u64::MAX };
+        let both = Together { small_rows: 2000, small_bytes: least, rows: 1000, bytes: 2 * least - 1, held: u64::MAX, most: usize::MAX };
         let built = build_as(&sources, Shape::Otel, both).unwrap();
         assert_eq!((groups(&built), built.again_rows), (vec![1000, 1000, 1000, 1000, 1000, 4000, 1500], 1500));
         // And what is left is no small one when it is many bytes, though
         // it is few rows: with a small one under the bytes of 500 rows'
         // worth, nothing of the third source is small either.
-        let fewer = Together { small_rows: 2000, small_bytes: *five_hundreds.iter().min().unwrap(), rows: 1000, bytes: 2 * least - 1, held: u64::MAX };
+        let fewer = Together { small_rows: 2000, small_bytes: *five_hundreds.iter().min().unwrap(), rows: 1000, bytes: 2 * least - 1, held: u64::MAX, most: usize::MAX };
         assert_eq!(build_as(&sources, Shape::Otel, fewer).unwrap().again_rows, 0);
 
         // Whichever way, the rows are the same rows in the same order, and
@@ -6279,6 +6432,124 @@ pub(crate) mod tests {
             let whole: Vec<Arc<Window>> = few.iter().map(|source| Arc::new(Window::whole(source.data.clone()))).collect();
             let (_, again) = splice_into(Vec::new(), &footers, &["a", "b"], Shape::Otel, Together::default(), Copying::None, &mut |source, _| Ok(whole[source].clone())).unwrap();
             assert_eq!(again, if says { 200 } else { 0 });
+        }
+    }
+
+    /// A file is made with 1,024 row groups that are few rows and few stored
+    /// bytes and stay so for what they hold once read, and with no more:
+    /// those of a longer list of sources go to as many files as hold them,
+    /// each full but the last. From half as many a file is one that is taken
+    /// no more. Row groups that are put together are none of them, however
+    /// many the sources are.
+    #[test]
+    fn a_file_is_made_with_so_many_small_row_groups_and_no_more() {
+        let props = writer_properties(&ParquetOptions::default(), Shape::Otel).unwrap();
+        let file = |long, rows| crate::parquet_out::encode(&crate::room::tests::said_by_resources(Shape::Otel, b"a", long, rows), &props, 0, Vec::new()).unwrap().metadata;
+        // 600 rows that each say a megabyte, and a hundred that say little.
+        let (long, short) = (file(1 << 20, 600), file(100, 100));
+        let (long, short): (&ParquetMetaData, &ParquetMetaData) = (&long, &short);
+        let now = Together::default();
+        assert_eq!((now.most, room::widest_read(long, 0)), (1024, Some(600 << 20)));
+        let of = |footers: &[&ParquetMetaData]| is_full_of(footers, now).map_err(|err| err.downcast::<Crowded>().unwrap().0);
+        for (count, made) in [(1, Ok(false)), (511, Ok(false)), (512, Ok(true)), (1024, Ok(true)), (1025, Err(vec![1024, 1])), (3000, Err(vec![1024, 1024, 952]))] {
+            assert_eq!(of(&vec![long; count]), made, "{count}");
+        }
+        assert_eq!(of(&vec![short; 5000]), Ok(false));
+        // Short ones between long ones are put together, and are one each time.
+        let mixed: Vec<&ParquetMetaData> = (0..2000).map(|i| if i % 4 == 0 { long } else { short }).collect();
+        assert_eq!(Layout::of(&mixed, now).small, 1000);
+        assert_eq!(of(&mixed), Ok(true));
+        let twice: Vec<&ParquetMetaData> = mixed.iter().chain(&mixed).copied().collect();
+        let Err(files) = of(&twice) else { panic!("one file of {} small row groups", Layout::of(&twice, now).small) };
+        let mut begins = 0;
+        for count in &files {
+            assert!(Layout::of(&twice[begins..begins + count], now).small <= 1024, "{files:?}");
+            begins += count;
+        }
+        assert!(files.len() == 2 && begins == twice.len(), "{files:?}");
+    }
+
+    /// Commits whose row groups no merge puts together, among commits of
+    /// ordinary rows, merged as they come until nothing is due: no file
+    /// has more small row groups than one is made with, the merges end, the
+    /// files that are full are listed apart from the others and are settled,
+    /// and what is not full goes on being merged. Whether the sources are at
+    /// hand or in the store, and the rows are there once each. A table that
+    /// is asked to leave nothing waiting takes no full file again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_of_row_groups_that_stay_apart_is_merged_into_files_of_so_many() {
+        const MOST: usize = 8;
+        let set = "time-buckets,group-counts,seg3,positions,fields,minutes";
+        let how = Streaming { together: Together { held: 4_000_000, most: MOST, ..Together::default() }, ..Streaming::default() };
+        let policy = Policy { merge_factor: 3, max_merge_factor: 4, ..Policy::default() };
+        for at_hand in [true, false] {
+            let dir = std::env::temp_dir().join(format!("siglake-merge-apart-{}", uuid::Uuid::now_v7().simple()));
+            let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+            let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+            let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+            let (mut rows, mut merges) = (0u64, 0);
+            for commit in 0..50usize {
+                // Four in five say 100 KB in each of thirty rows.
+                let batch = if commit % 5 == 4 { batch(commit * 1000, 200) } else { crate::room::tests::said_by_resources(Shape::Otel, &[b'a' + (commit % 26) as u8], 100_000, 30) };
+                let source = source(&batch, set);
+                rows += source.file.rows;
+                let (data, index) = (format!("data/ab-00-{commit:06}.parquet"), format!("index/ab-00-{commit:06}.puffin"));
+                let sidecar = source.index.clone().unwrap();
+                store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
+                store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+                let index = IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: crate::index::index_tail(&sidecar) };
+                let file = DataFile { path: store.url_for(&data), size: source.data.len() as u64, rows: source.file.rows, min_ts_ns: source.file.min_ts_ns, max_ts_ns: source.file.max_ts_ns, sorted: true, day: None, stats: None, index: Some(index), index_blob: None };
+                table.append(&[file], None).await.unwrap();
+                for waiting in if commit == 49 { vec![Waiting::Wait, Waiting::All, Waiting::All] } else { vec![Waiting::Wait] } {
+                    loop {
+                        let listed = table.list_files().await.unwrap();
+                        let tasks = plan(table.manifests().iter().cloned().zip(listed).collect(), &policy, waiting);
+                        if tasks.is_empty() {
+                            break;
+                        }
+                        merges += 1;
+                        assert!(merges < 60, "merges without end");
+                        for task in tasks {
+                            let mut added = Vec::new();
+                            for files in &task.outputs {
+                                assert!(files.iter().all(|file| !crate::batch::is_full(&file.path)));
+                                let mut sources = Vec::new();
+                                for file in files {
+                                    let kept = match at_hand {
+                                        true => Some((fetch(&store, &file.path).await.unwrap(), Some(fetch(&store, &file.index.as_ref().unwrap().path).await.unwrap()))),
+                                        false => None,
+                                    };
+                                    sources.push(MergeSource { file: file.clone(), kept });
+                                }
+                                added.extend(merge_within_as(&store, sources, Shape::Otel, true, 4, &how).await.unwrap().into_iter().map(|merged| merged.file));
+                            }
+                            table.replace(&task.manifests, &added).await.unwrap();
+                        }
+                    }
+                }
+                let listed = table.list_files().await.unwrap();
+                assert_eq!(listed.iter().flat_map(|files| files.iter()).map(|file| file.rows).sum::<u64>(), rows);
+                for files in &listed {
+                    let full = files.iter().filter(|file| crate::batch::is_full(&file.path)).count();
+                    assert!(full == 0 || full == files.len(), "{files:?}");
+                    for file in files.iter() {
+                        let footer = fetch_footer(&store, &file.path, file.size, FOOTER_READ).await.unwrap();
+                        let small = footer.num_row_groups();
+                        assert!(small <= MOST && (full > 0) == (small >= MOST / 2), "{small} in {}", file.path);
+                        assert!(commit < 49 || was_merged(&file.path));
+                    }
+                }
+            }
+            // Fifty commits: forty row groups that stay apart, and between them the ordinary rows of ten commits.
+            let listed = table.list_files().await.unwrap();
+            let commits: Vec<Commit> = table.manifests().iter().cloned().zip(listed).collect();
+            let files: Vec<&LiveFile> = commits.iter().flat_map(|(_, files)| files.iter()).collect();
+            let full = files.iter().filter(|file| crate::batch::is_full(&file.path)).count();
+            assert!(files.len() <= 14 && files.len() - full <= 1, "{full} full of {}", files.len());
+            let newest = newest_ns(&commits);
+            let settled = settled(commits.clone(), &policy, newest, &HashSet::new());
+            assert_eq!(settled.len(), commits.iter().filter(|(_, files)| crate::batch::is_full(&files[0].path)).count());
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 

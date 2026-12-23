@@ -2482,7 +2482,14 @@ merge does too. Both take rows 8,192 at a time as a rule, and fewer where a
 file's footer says that so many hold more than 1 GiB of one column, or that
 its rows are longer than 64 KiB: some 64 MiB of those. A merge puts the small
 row groups of its sources together only as far as the rows read at one time
-stay within that 1 GiB, and copies the others as they are. 1.0.0 and 1.0.1
+stay within that 1 GiB, and copies the others as they are. A row group that is
+copied stays one, and takes 1.7 KB of its file's footer in a table of log
+records, which whoever opens the file reads whole. So a merge makes no file
+of more than 1,024 row groups of fewer than 65,536 rows and 8 MiB each: its
+sources go to as many files as that takes, and a file with 512 of them or
+more is taken by no merge again, which the `-full` at the end of its name
+says. A table with many such rows is left with a file for every 512 to 1,024
+of its row groups; one without them does not come near it. 1.0.0 and 1.0.1
 did neither. There a question of such a column failed with `index overflow
 decoding byte array`, and so did the merge of such files, again and again;
 the files are as they should be, and this release reads them and merges them.

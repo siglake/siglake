@@ -31,7 +31,7 @@ use tokio::sync::Semaphore;
 
 use crate::batch::Shape;
 use crate::iceberg::{DataFile, LiveFile, ManifestRef, Table};
-use crate::merge::{late_rows_a_day, left_writers, merge_files, newest_ns, of_writer, plan_but, settled, Commit, MergeSource, Merged, PastPositions, Policy, Task, Waiting};
+use crate::merge::{late_rows_a_day, left_writers, merge_within, newest_ns, of_writer, plan_but, settled, Commit, MergeSource, Merged, PastPositions, Policy, Task, Waiting};
 use crate::metrics::Metrics;
 use crate::sink::{Store, StoredFile};
 
@@ -988,7 +988,7 @@ impl Merger {
                     let merge = async {
                         match fold {
                             Some(how) => crate::fold::fold_files(&store, sources, shape, column_stats, &how).await,
-                            None => Ok(vec![merge_files(&store, sources, shape, column_stats, fetches).await?]),
+                            None => merge_within(&store, sources, shape, column_stats, fetches).await,
                         }
                     };
                     if !old {
