@@ -55,11 +55,14 @@ fn merge_jobs_for(may_count_on: u64) -> usize {
 /// The MiB of requests that a worker's batch ends at where nobody said
 /// (`--batch-mb`): one of long rows is held four times over while it is
 /// written, as its rows, those in order, their index and their file, and the
-/// requests that wait behind it are beside.
+/// requests that wait behind it are beside. Three workers are counted at the
+/// least: with one or two there are the merges beside as well, and as many
+/// batches as tables take rows at once, since a table's first is held back by
+/// none.
 pub(crate) fn batch_mb_for(workers: usize, may_count_on: u64) -> usize {
     match may_count_on >> 20 {
         0 => 512,
-        mib => (mib as usize / workers.max(1) / 7).clamp(64, 512),
+        mib => (mib as usize / workers.max(3) / 7).clamp(64, 512),
     }
 }
 
@@ -74,7 +77,8 @@ pub struct EngineArgs {
     pub batch_rows: usize,
     /// Flush a worker's batch at this many MiB of decoded OTLP. Unless told,
     /// 512, or a seventh of the memory the process may use for each worker
-    /// where that is less (438 with 3 GiB).
+    /// where that is less, of which three are counted at the least (146 with
+    /// one worker in 3 GiB, 438 with three in 9).
     #[arg(long)]
     pub batch_mb: Option<usize>,
     /// The most different terms the text of one row group of a file may
@@ -931,9 +935,11 @@ mod tests {
 
     #[test]
     fn a_batch_follows_the_memory_of_a_worker_only_under_three_and_a_half_gib() {
-        assert_eq!([(1, 3), (2, 6), (16, 48), (1, 2), (8, 8), (16, 1)].map(|(workers, gib)| batch_mb_for(workers, gib << 30)), [438, 438, 438, 292, 146, 64]);
+        assert_eq!([(3, 9), (16, 48), (8, 16), (4, 8), (16, 1)].map(|(workers, gib)| batch_mb_for(workers, gib << 30)), [438, 438, 292, 292, 64]);
+        // One worker and two have no more of it than three.
+        assert_eq!([(1, 3), (2, 3), (1, 6), (2, 6), (1, 9), (1, 12)].map(|(workers, gib)| batch_mb_for(workers, gib << 30)), [146, 146, 292, 292, 438, 512]);
         // 16 workers of a machine of 64 GiB, which counts 61.6 of them.
-        assert_eq!([(16, 63_099 << 20), (1, 7 << 29), (2, 7 << 30), (16, 0)].map(|(workers, bytes)| batch_mb_for(workers, bytes)), [512; 4]);
+        assert_eq!([(16, 63_099 << 20), (3, 21 << 29), (4, 14 << 30), (1, 0)].map(|(workers, bytes)| batch_mb_for(workers, bytes)), [512; 4]);
     }
 
     #[test]
