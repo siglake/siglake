@@ -745,8 +745,12 @@ async fn fold_as(store: &Store, sources: &[MergeSource], footers: &[Arc<ParquetM
     .await;
     if folded.is_err() {
         // It is tried again, and may fail again as late: what no table names
-        // of each try would wait a day for upkeep's look.
-        crate::upkeep::delete(store, stored.into_inner().expect("nothing panics that holds it")).await;
+        // of each try would wait a day for upkeep's look. No table can: the
+        // names are this try's own, and whoever commits them is given them by
+        // a fold that has not failed. From there on nothing takes them out of
+        // the store but that look, whatever becomes of the commit. Asked once:
+        // the fold has its place and its room until this is done.
+        crate::upkeep::delete_waiting(store, stored.into_inner().expect("nothing panics that holds it"), &[]).await;
     }
     folded
 }
@@ -1113,6 +1117,45 @@ mod tests {
         let files = late_files(&mut table).await;
         assert_eq!([Lane::Day(DAY0), Lane::Day(DAY0 + 1), Lane::Mixed].map(|of| files.iter().filter(|(lane, _)| *lane == of).map(|(_, rows)| rows).sum::<u64>()), [60, 60, 100]);
         assert_eq!([&metrics.folds, &metrics.folds_left, &metrics.fold_rows_left, &metrics.merge_failures].map(|count| count.load(Relaxed)), [1, 1, 100, 0]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Once its files are given to be put in the table a fold takes none of
+    /// them out of the store: a commit that landed may be told to have
+    /// failed, and what looks like a fold that came to nothing is then the
+    /// only place its rows are.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fold_whose_commit_landed_and_was_told_to_have_failed_keeps_every_file() {
+        let (dir, store) = a_store();
+        let how = how();
+        let options = || TableOptions { index: Some(how.index), ..TableOptions::default() };
+        let mut table = Table::open_or_create(store.clone(), options()).await.unwrap();
+        for n in 0..2 {
+            let file = stored_file(&store, &how, &format!("late-ab12-{n:02}-000000"), &batch(n * 1_010, 1_010)).await.0;
+            table.append(&[file], None).await.unwrap();
+        }
+        let policy = Policy { target_rows: 2_000, old_after_ns: 3_600_000_000_000, old_target_rows: 1_000_000, fold_late: true, ..Policy::default() };
+        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: Some(how.clone()) };
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+        merger.plan(&mut table).await;
+        // The files are in the table by a commit this merger's table does not
+        // know of, and its own is refused: their sources are no more there.
+        let folded = merger.done_rx.recv_async().await.unwrap();
+        let mut landed = Table::open(store.clone(), options()).await.unwrap().unwrap();
+        let files: Vec<DataFile> = folded.2.as_ref().unwrap().iter().map(|merged| merged.file.clone()).collect();
+        landed.replace(&folded.0.manifests, &files).await.unwrap();
+        merger.settle(&mut table, Some(folded)).await;
+        assert_eq!((metrics.folds.load(Relaxed), metrics.merge_failures.load(Relaxed), files.len()), (0, 1, 3));
+        for _ in 0..2 {
+            merger.plan(&mut table).await;
+            merger.drain_all(&mut table).await;
+        }
+        let mut rows = 0;
+        for file in Table::open(store.clone(), options()).await.unwrap().unwrap().list_files().await.unwrap().iter().flat_map(|files| files.iter()) {
+            rows += read(&stored(&store, &file.path).await).num_rows();
+        }
+        assert_eq!((rows, files.iter().all(|file| std::path::Path::new(file.path.trim_start_matches("file://")).exists())), (2_020, true));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

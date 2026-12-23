@@ -145,7 +145,7 @@ pub(crate) struct Merger {
     need_said: crate::metrics::Part,
     slots: Arc<Semaphore>,
     done_tx: flume::Sender<Finished>,
-    done_rx: flume::Receiver<Finished>,
+    pub(crate) done_rx: flume::Receiver<Finished>,
     /// The merges that failed and have not gone through since, by each
     /// of the commits they were of ([`Merger::fail`]), and how many have
     /// failed in all, which is what tells one of them from another here.

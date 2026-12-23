@@ -220,14 +220,14 @@ const DELETE_WAITS: [Duration; 4] = [Duration::from_secs(1), Duration::from_secs
 
 /// Delete objects by their paths relative to the table. One that is already
 /// gone counts as deleted. Returns how many could not be deleted.
-pub(crate) async fn delete(store: &Store, paths: Vec<String>) -> u64 {
+async fn delete(store: &Store, paths: Vec<String>) -> u64 {
     delete_waiting(store, paths, &DELETE_WAITS).await
 }
 
 /// [`delete`], asked again after each of `waits` while any is refused: for
 /// all that the store has not said are deleted, since a refusal does not
 /// always say of which, and one that is gone counts as deleted.
-async fn delete_waiting(store: &Store, paths: Vec<String>, waits: &[Duration]) -> u64 {
+pub(crate) async fn delete_waiting(store: &Store, paths: Vec<String>, waits: &[Duration]) -> u64 {
     if paths.is_empty() {
         return 0;
     }
