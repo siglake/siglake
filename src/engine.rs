@@ -181,6 +181,12 @@ pub struct EngineArgs {
     /// Uploads in flight before workers block.
     #[arg(long, default_value_t = 32)]
     pub max_uploads: usize,
+    /// The MiB of files on their way to the store at once, for all the
+    /// tables of the server together, before workers block: 4096, or an
+    /// eighth of the memory the process may use where that is less. One
+    /// larger than this goes by itself.
+    #[arg(long, default_value_t = crate::metrics::an_eighth_at_most(4 << 10, crate::metrics::memory_bytes()) as usize)]
+    pub max_uploads_mb: usize,
     /// Threads for object-store and catalog I/O.
     #[arg(long, default_value_t = 4)]
     pub io_threads: usize,
@@ -576,7 +582,7 @@ impl Shared {
         Ok(Shared {
             busy: crate::pipeline::Busy::new(args.workers),
             merge_places: crate::merger::Places::new(args.merge_jobs, args.merge_old_jobs),
-            waiting: crate::sink::Waiting::new(args.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB), args.merge_keep_mb << 20),
+            waiting: crate::sink::Waiting::new(args.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB), args.merge_keep_mb << 20, args.max_uploads_mb),
             io: Threads::new(args.io_threads, "io")?,
             merge: Threads::new(args.merge_threads, "merge")?,
         })
@@ -648,7 +654,7 @@ impl Engine {
             metrics.clone(),
             done_tx,
             shared.map_or_else(
-                || crate::sink::Waiting::new(args.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB), args.merge_keep_mb << 20),
+                || crate::sink::Waiting::new(args.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB), args.merge_keep_mb << 20, args.max_uploads_mb),
                 |shared| shared.waiting.clone(),
             ),
         ));

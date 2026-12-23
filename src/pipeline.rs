@@ -1014,6 +1014,20 @@ impl Worker {
         batch_rows: &mut usize,
     ) -> Result<()> {
         let m = &self.metrics;
+        // What a batch was built in goes back to the allocator, which keeps
+        // it for a second: long enough for a worker of long rows to have
+        // taken three batches' memory. One that was ended by its bytes, which
+        // none of ordinary rows is, and those that go on with its request
+        // have it given back as they let go of it.
+        let long = more || open.is_some();
+        let give_back = || {
+            if long {
+                #[cfg(not(test))]
+                crate::heap::collect(crate::heap::Give::All);
+                #[cfg(test)]
+                tests::GAVE_BACK.set(tests::GAVE_BACK.get() + 1);
+            }
+        };
         let (batch, info) = builder.finish();
         if self.cfg.stage == Stage::Decode {
             let_go(tokens);
@@ -1035,19 +1049,25 @@ impl Worker {
         // The rows in their order, the late ones after the others: the one
         // gather that orders the rows parts them too.
         let t = Instant::now();
+        let arrived = batch;
         let (batch, own_rows) = match (self.cfg.order, late.as_deref()) {
-            (RowOrder::Time, None) if info.sorted => (batch, info.rows),
-            (RowOrder::Time, late) => sort_by_time_apart(&batch, late)?,
+            (RowOrder::Time, None) if info.sorted => (arrived.clone(), info.rows),
+            (RowOrder::Time, late) => sort_by_time_apart(&arrived, late)?,
             (RowOrder::Service | RowOrder::ServiceSeverity | RowOrder::ServiceSeverityText | RowOrder::ServiceSeverityBody | RowOrder::ServiceScopeSeverity, late) => {
                 match self.cfg.shape {
-                    Shape::Traces => sort_spans_apart(&batch, self.cfg.order, late)?,
-                    Shape::Metrics => sort_points_apart(&batch, self.cfg.order, late)?,
-                    Shape::Otel | Shape::Events => sort_by_service_apart(&batch, self.cfg.order, late)?,
+                    Shape::Traces => sort_spans_apart(&arrived, self.cfg.order, late)?,
+                    Shape::Metrics => sort_points_apart(&arrived, self.cfg.order, late)?,
+                    Shape::Otel | Shape::Events => sort_by_service_apart(&arrived, self.cfg.order, late)?,
                 }
             }
-            (_, Some(late)) => late_rows_apart(&batch, late)?,
-            (_, None) => (batch, info.rows),
+            (_, Some(late)) => late_rows_apart(&arrived, late)?,
+            (_, None) => (arrived.clone(), info.rows),
         };
+        // The rows as they arrived are let go of before their index is built
+        // and their file written: held to the end of both they were as much
+        // again as the batch.
+        drop(arrived);
+        give_back();
         m.sort_ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
         let mut pieces: Vec<(RecordBatch, BatchInfo, bool)> = Vec::new();
         if late.is_none() || own_rows == 0 || own_rows == batch.num_rows() {
@@ -1166,6 +1186,7 @@ impl Worker {
             let t = Instant::now();
             let file = encode_in(&batch, &groups, *size_hint + *size_hint / 8, indexes.footer, crate::batch::short_copies_made())?;
             drop(batch);
+            give_back();
             m.encode_ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
             m.files_encoded.fetch_add(1, Relaxed);
             m.rows_encoded.fetch_add(info.rows as u64, Relaxed);
@@ -1254,7 +1275,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let metrics = Arc::new(Metrics::default());
         let (done, _files) = flume::unbounded();
-        let uploader = Arc::new(Uploader::new(rt.handle().clone(), None, &crate::sink::UploadOptions::default(), metrics.clone(), done, crate::sink::Waiting::new(1 << 10, 0)));
+        let uploader = Arc::new(Uploader::new(rt.handle().clone(), None, &crate::sink::UploadOptions::default(), metrics.clone(), done, crate::sink::Waiting::new(1 << 10, 0, 1 << 10)));
         let cfg = PipelineConfig { workers: 6, stage: Stage::Decode, leave: Duration::from_millis(300), ..PipelineConfig::default() };
         let pipeline = Pipeline::start(cfg, uploader, metrics.clone()).unwrap();
         let begun = || pipeline.turns.begun.iter().filter(|begun| begun.load(SeqCst)).count();
@@ -1286,13 +1307,18 @@ mod tests {
         assert!(turns.handles.lock().unwrap().is_empty());
     }
 
+    thread_local! {
+        /// How often this thread's flushes had the allocator give back.
+        pub(super) static GAVE_BACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     /// A worker of `cfg` with nothing before it and no store behind it,
     /// its counts, and the files it hands over.
     fn worker_alone(rt: &tokio::runtime::Runtime, cfg: PipelineConfig) -> (Worker, Arc<Metrics>, flume::Receiver<crate::sink::StoredFile>) {
         let metrics = Arc::new(Metrics::default());
         let (done, files) = flume::unbounded();
         let options = crate::sink::UploadOptions { keep: true, ..Default::default() };
-        let uploader = Arc::new(Uploader::new(rt.handle().clone(), None, &options, metrics.clone(), done, crate::sink::Waiting::new(1 << 10, 1 << 30)));
+        let uploader = Arc::new(Uploader::new(rt.handle().clone(), None, &options, metrics.clone(), done, crate::sink::Waiting::new(1 << 10, 1 << 30, 1 << 10)));
         let cfg = PipelineConfig { workers: 1, index: crate::engine::DEFAULT_INDEX.parse().unwrap(), table: "s3://bucket/logs".into(), ..cfg };
         let mut parquet = cfg.parquet.clone();
         parquet.order = cfg.order;
@@ -1365,7 +1391,9 @@ mod tests {
                 tx.send(segment(number, payloads)).unwrap();
             }
             drop(tx);
+            GAVE_BACK.take();
             worker.run();
+            let gave_back = GAVE_BACK.take();
             let stored = |files: &flume::Receiver<crate::sink::StoredFile>| {
                 let mut stored = Vec::new();
                 while let Ok(file) = files.recv_timeout(Duration::from_secs(10)) {
@@ -1389,6 +1417,9 @@ mod tests {
             let gone: Vec<usize> = stored.iter().map(|file| file.tokens.committed().len()).collect();
             assert!(gone[..gone.len() - 1].iter().all(|&gone| gone == 0) && gone[gone.len() - 1] == 2, "{shape}: {gone:?}");
             assert_eq!(metrics.files_cut_by_bytes.load(Relaxed), stored.len() as u64 - 1, "{shape}");
+            // Each of them had the allocator give back what its rows as they
+            // arrived were in, and what it was made of; the last did not.
+            assert_eq!(gave_back, 2 * stored.len(), "{shape}");
             assert_eq!((metrics.rows_decoded.load(Relaxed), metrics.rows_encoded.load(Relaxed)), (1_100, 1_100));
         }
     }
@@ -1421,8 +1452,11 @@ mod tests {
             // columns say beside.
             let (rows, _) = files_of(shape, vec![request(shape, 4_096, 1_000, &[])]);
             assert!(rows.iter().sum::<u64>() == 1_000 && rows.iter().all(|&rows| rows <= 66), "{shape}: {rows:?}");
-            // Two that are nearly a quarter each.
+            // Two that are nearly a quarter each: nothing is asked of the
+            // allocator for them.
+            assert!(GAVE_BACK.take() > 0);
             assert_eq!(files_of(shape, vec![request(shape, 4_096, 50, &[]), request(shape, 4_096, 50, &[])]), (vec![50, 50], 0), "{shape}");
+            assert_eq!(GAVE_BACK.take(), 0);
         }
         let links = saying(Shape::Traces, &[&[], &[], &[], &[]], 1_000, &message(&[(13, &b""[..])]).repeat(30));
         let (rows, _) = files_of(Shape::Traces, vec![links]);
@@ -1613,6 +1647,42 @@ mod tests {
         // which the worker gives them as it makes them.
         made.sort_by_key(|file| file.path.rsplit('-').next().map(str::to_string));
         (made, waits_for, handed)
+    }
+
+    /// A flush lets go of its rows as they arrived once it has them in order,
+    /// and a store that refuses its files again and again, or says it did
+    /// when it took them, has all of them in the end: what is sent again is
+    /// the file.
+    #[test]
+    fn a_flush_whose_store_fails_stores_every_row() {
+        use crate::sink::{SinkSpec, Store, UploadOptions, Waiting};
+        let dir = std::env::temp_dir().join(format!("siglake-flush-test-{}", uuid::Uuid::now_v7().simple()));
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        for (order, seed) in [(RowOrder::ServiceSeverityBody, 3), (RowOrder::Time, 4)] {
+            let (mut worker, metrics, _) = worker_alone(&rt, PipelineConfig { order, late_files: true, ..PipelineConfig::default() });
+            let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+            let failing = Store { store: crate::faults::failing(store.store.clone(), &format!("put=0.5,put-after=0.2,seed={seed}")), ..store };
+            let (done, files) = flume::unbounded();
+            worker.uploader = Arc::new(Uploader::new(rt.handle().clone(), Some(failing), &UploadOptions { keep: true, ..Default::default() }, metrics.clone(), done, Waiting::new(1 << 10, 1 << 30, 1)));
+            // Out of order, and some of them two days late.
+            let now = 1_798_000_000_000_000_000i64;
+            let rows: Vec<(i64, String)> = (0..3_000usize).map(|row| (now + (row * 7919 % 3_000) as i64 * 1_000_000 - if row % 5 == 0 { 172_800_000_000_000 } else { 0 }, text_of(row, 3))).collect();
+            let mut tries = 0;
+            while tries < 10 && metrics.upload_retries.load(Relaxed) == 0 {
+                let (made, ..) = flush_of(&worker, &files, &rows, &mut 100_000);
+                let (mut read, mut sent) = (Made::texts(&made), rows.iter().map(|row| row.1.clone()).collect::<Vec<_>>());
+                read.sort();
+                sent.sort();
+                assert!(!made.is_empty() && read == sent, "{order}: {} of {} rows", read.len(), sent.len());
+                for file in &made {
+                    let stored = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(dir.join(&file.path)).unwrap()).unwrap().build().unwrap();
+                    assert_eq!(stored.map(|batch| batch.unwrap().num_rows() as u64).sum::<u64>(), file.rows, "{order}");
+                }
+                tries += 1;
+            }
+            assert!(metrics.upload_retries.load(Relaxed) > 0, "{order}: the store refused nothing");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// What this thread's workers have said since this was last asked.
@@ -1945,7 +2015,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let metrics = Arc::new(Metrics::default());
         let (done, _files) = flume::unbounded();
-        let uploader = Arc::new(Uploader::new(rt.handle().clone(), None, &crate::sink::UploadOptions::default(), metrics.clone(), done, crate::sink::Waiting::new(1 << 10, 0)));
+        let uploader = Arc::new(Uploader::new(rt.handle().clone(), None, &crate::sink::UploadOptions::default(), metrics.clone(), done, crate::sink::Waiting::new(1 << 10, 0, 1 << 10)));
         let pipeline = Pipeline::start(PipelineConfig { workers: 6, stage: Stage::Decode, ..PipelineConfig::default() }, uploader, metrics).unwrap();
         let begun = || pipeline.turns.begun.iter().filter(|begun| begun.load(SeqCst)).count();
         // The first is there from the start, and alone while nothing waits.

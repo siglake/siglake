@@ -1545,6 +1545,10 @@ pub struct Waiting {
     most: u32,
     /// Bytes of their files that may be kept in memory for their merges.
     keep_bytes: u64,
+    /// A permit a MiB of the files on their way to the store, and how many
+    /// there are.
+    under_way: Arc<Semaphore>,
+    most_under_way: u32,
 }
 
 impl Waiting {
@@ -1552,9 +1556,19 @@ impl Waiting {
     /// there is no disk of the log to go by.
     pub const MIB: usize = 64 << 10;
 
-    pub fn new(log_mib: usize, keep_bytes: u64) -> Arc<Waiting> {
-        let most = log_mib.clamp(1, u32::MAX as usize >> 4) as u32;
-        Arc::new(Waiting { log: Arc::new(Semaphore::new(most as usize)), most, keep_bytes })
+    pub fn new(log_mib: usize, keep_bytes: u64, under_way_mib: usize) -> Arc<Waiting> {
+        let [most, most_under_way] = [log_mib, under_way_mib].map(|mib| mib.clamp(1, u32::MAX as usize >> 4) as u32);
+        Arc::new(Waiting { log: Arc::new(Semaphore::new(most as usize)), most, keep_bytes, under_way: Arc::new(Semaphore::new(most_under_way as usize)), most_under_way })
+    }
+
+    /// Room for a file of `bytes` on its way to the store. They are bounded
+    /// by their number too ([`UploadOptions::max_in_flight`]), but one of rows
+    /// that say nine megabytes each is 175 MiB, and as many of those as that
+    /// lets be under way are more than a small server has. A file larger than
+    /// all the room goes when nothing else does.
+    async fn way(&self, bytes: usize) -> OwnedSemaphorePermit {
+        let permits = bytes.div_ceil(1 << 20).clamp(1, self.most_under_way as usize) as u32;
+        self.under_way.clone().acquire_many_owned(permits).await.expect("the room is there for as long as the server runs")
     }
 
     /// How many bytes of the log may be behind what waits.
@@ -1645,7 +1659,8 @@ pub struct UploadOptions {
     /// Hand each stored file's bytes on with it, for merging.
     pub keep: bool,
     pub index_attach: IndexAttach,
-    /// Files being uploaded at once before workers block.
+    /// Files being uploaded at once before workers block, or fewer where
+    /// they are long ([`Waiting::way`]).
     pub max_in_flight: usize,
     /// Files larger than this use a multipart upload.
     pub multipart_threshold: usize,
@@ -1703,7 +1718,8 @@ impl Uploader {
         #[cfg(test)]
         self.handed.lock().expect("the files handed over").push(job.tokens.files());
         let wait = Instant::now();
-        let permit = self.rt.block_on(self.slots.clone().acquire_owned()).expect("upload semaphore closed");
+        let bytes = job.bytes.len() + job.sidecar.as_ref().map_or(0, |(_, bytes)| bytes.len());
+        let permit = self.rt.block_on(async { (self.slots.clone().acquire_owned().await.expect("upload semaphore closed"), self.waiting.way(bytes).await) });
         self.metrics.upload_wait_ns.fetch_add(wait.elapsed().as_nanos() as u64, Relaxed);
 
         let store = self.store.clone();
@@ -4588,7 +4604,7 @@ pub(crate) mod tests {
         // Four MiB of the log may be behind what waits. Two batches take
         // them, the second by a byte more than a MiB, and a third, which
         // counts as a MiB though it has none, waits until one is committed.
-        let waiting = Waiting::new(4, 1000);
+        let waiting = Waiting::new(4, 1000, 8);
         let (first, second) = (waiting.place(2 << 20, rt.handle(), &metrics), waiting.place((1 << 20) + 1, rt.handle(), &metrics));
         assert_eq!((metrics.uncommitted_batches.load(Relaxed), metrics.uncommitted_log_bytes.load(Relaxed)), (2, (3 << 20) + 1));
         let (handle, metrics_there, waiting_there) = (rt.handle().clone(), metrics.clone(), waiting.clone());
@@ -4612,6 +4628,25 @@ pub(crate) mod tests {
         assert_eq!(metrics.uncommitted_kept_bytes.load(Relaxed), 1000);
         drop((one, other));
         assert_eq!(metrics.uncommitted_kept_bytes.load(Relaxed), 0);
+    }
+
+    /// Files go to the store as many at once as their bytes have room for: a
+    /// small one waits behind a long one, and one longer than all the room
+    /// goes when nothing else does.
+    #[tokio::test]
+    async fn files_on_their_way_to_the_store_are_bounded_by_their_bytes() {
+        let waiting = Waiting::new(4, 1000, 8);
+        let soon = |bytes: usize| tokio::time::timeout(Duration::from_millis(50), waiting.way(bytes));
+        let (long, small) = (soon(7 << 20).await.unwrap(), soon(10).await.unwrap());
+        assert!(soon(10).await.is_err());
+        drop(small);
+        let small = soon(1 << 20).await.unwrap();
+        assert!(soon(1 << 40).await.is_err());
+        drop((long, small));
+        let longest = soon(1 << 40).await.unwrap();
+        assert!(soon(1).await.is_err());
+        drop(longest);
+        assert_eq!(waiting.under_way.available_permits(), 8);
     }
 
     /// When the addresses of `localhost` were found.
