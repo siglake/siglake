@@ -160,10 +160,11 @@ def at_rest(server, folds, most):
             return "folding"
         cpu = server.program.cpu() or 0
         now = (server.metric("siglake_folds"), server.metric("siglake_folds_left"), server.metric("siglake_merge_commits"))
+        under_way = (server.metric("siglake_merges_in_flight") or 0) + (server.metric("siglake_old_merges_in_flight") or 0) > 0  # it may wait for a disk
         behind = getattr(server, "want", 0) and (server.metric("siglake_rows_committed") or 0) < server.want
         if behind and time.time() - since > 1:
             server.idle = max(getattr(server, "idle", 0), time.time() - since)  # nothing done, and rows that are in no file
-        if now != last or cpu - before > 0.02 or behind and time.time() - since > 30:
+        if now != last or under_way or cpu - before > 0.02 or behind and time.time() - since > 30:
             last, since = now, time.time()
         before = cpu
         if time.time() - since > server.quiet + 3 and not behind:

@@ -108,6 +108,13 @@ def added(path):
     return "merge"
 
 
+def together(tables):
+    """The files of several tables, as one."""
+    each = [looked_at(t) for t in tables]
+    out = {k: sum(e.get(k) or 0 for e in each) for k in ("files", "late files", "folded", "rows")}
+    return dict(out, amiss=[f"{os.path.basename(t)}: {x}" for t, e in zip(tables, each) for x in e["amiss"]])
+
+
 def looked_at(table, newest=None):
     """{the version, its files, their rows, and what is amiss with them}. `newest`: the metadata file a catalog names."""
     versions = [(int(re.search(r"/v(\d+)\.metadata", p).group(1)), p) for p in glob.glob(f"{table}/metadata/v*.metadata.json")]
