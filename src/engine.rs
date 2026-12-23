@@ -40,6 +40,17 @@ pub fn merge_keep_for(may_count_on: u64) -> u64 {
     }
 }
 
+/// The MiB of requests that a worker's batch ends at where nobody said
+/// (`--batch-mb`): one of long rows is held four times over while it is
+/// written, as its rows, those in order, their index and their file, and the
+/// requests that wait behind it are beside.
+fn batch_mb_for(workers: usize, may_count_on: u64) -> usize {
+    match may_count_on >> 20 {
+        0 => 512,
+        mib => (mib as usize / workers.max(1) / 7).clamp(64, 512),
+    }
+}
+
 #[derive(Args, Debug, Clone)]
 pub struct EngineArgs {
     /// Worker threads that decode, sort, encode and hand off files.
@@ -49,9 +60,11 @@ pub struct EngineArgs {
     /// it; throughput does not.
     #[arg(long, default_value_t = 1 << 19)]
     pub batch_rows: usize,
-    /// Flush a worker's batch at this many MiB of decoded OTLP.
-    #[arg(long, default_value_t = 512)]
-    pub batch_mb: usize,
+    /// Flush a worker's batch at this many MiB of decoded OTLP. Unless told,
+    /// 512, or a seventh of the memory the process may use for each worker
+    /// where that is less (438 with 3 GiB).
+    #[arg(long)]
+    pub batch_mb: Option<usize>,
     /// The most different terms the text of one row group of a file may
     /// hold (a file is one row group unless --row-group-rows is under the
     /// rows of a batch): a file is ended where its rows hold as many, and
@@ -705,7 +718,7 @@ impl Engine {
                 partition: args.partition,
                 workers: args.workers,
                 batch_rows: args.batch_rows,
-                batch_bytes: args.batch_mb << 20,
+                batch_bytes: args.batch_mb.unwrap_or_else(|| batch_mb_for(args.workers, crate::metrics::memory_bytes())) << 20,
                 max_batch_age: Duration::from_secs_f64(args.max_batch_age_secs),
                 order: args.row_order(),
                 parquet: args.parquet_options(&index),
@@ -868,6 +881,13 @@ mod tests {
         }
         let told_nothing = <Program as clap::Parser>::try_parse_from(["siglake"]).unwrap().engine;
         assert_eq!(told_nothing.merge_keep_mb, merge_keep_for(crate::metrics::memory_bytes()));
+    }
+
+    #[test]
+    fn a_batch_follows_the_memory_of_a_worker_only_under_three_and_a_half_gib() {
+        assert_eq!([(1, 3), (2, 6), (16, 48), (1, 2), (8, 8), (16, 1)].map(|(workers, gib)| batch_mb_for(workers, gib << 30)), [438, 438, 438, 292, 146, 64]);
+        // 16 workers of a machine of 64 GiB, which counts 61.6 of them.
+        assert_eq!([(16, 63_099 << 20), (1, 7 << 29), (2, 7 << 30), (16, 0)].map(|(workers, bytes)| batch_mb_for(workers, bytes)), [512; 4]);
     }
 
     /// `--max-file-terms` as a server is started with it: no bound at 0,
