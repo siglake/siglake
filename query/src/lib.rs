@@ -395,6 +395,16 @@ impl std::fmt::Display for NotFor {
 
 impl std::error::Error for NotFor {}
 
+/// Whether `provider`, which is no table of the reader's, is known to read
+/// no table at all. There are two such in a plan as a question is taken for
+/// it: the rows `range` and `generate_series` make, and what a recursive
+/// query calls itself by, whose rows are those of its own terms, which are
+/// in the plan beside it. Any other is one that nobody has said this of.
+fn reads_no_table(provider: &dyn datafusion::catalog::TableProvider) -> bool {
+    use datafusion::{datasource::cte_worktable::CteWorkTable, functions_table::generate_series::GenerateSeriesTable};
+    provider.is::<GenerateSeriesTable>() || provider.is::<CteWorkTable>()
+}
+
 /// Why a question was not answered.
 #[derive(Debug)]
 pub enum Unanswered {
@@ -1736,7 +1746,8 @@ impl Engine {
     /// `public.logs` a table of the workspace `public`, where 1.0.0 took
     /// DataFusion's `public` for the reader's own tables); the plan is
     /// looked at so that it does not rest on that. What is no table of the
-    /// reader's is rows a function makes, and of no workspace.
+    /// reader's is of no workspace where it is known to read none
+    /// ([`reads_no_table`]), and is refused where it is not known.
     async fn reads_within(&self, sql: &str, plan: &datafusion::logical_expr::LogicalPlan, may: &[String]) -> datafusion::error::Result<bool> {
         use datafusion::catalog::TableProvider;
         use datafusion::common::tree_node::TreeNodeRecursion;
@@ -1744,7 +1755,7 @@ impl Engine {
         use datafusion::sql::parser::Statement;
         use datafusion::sql::sqlparser::ast::Statement as Sql;
         let allowed = |provider: &Arc<dyn TableProvider>| match provider.downcast_ref::<LogsTable>() {
-            None => true,
+            None => reads_no_table(provider.as_ref()),
             // One the reader does not know as its own is of no workspace
             // that may be asked of.
             Some(table) => self.registry.workspace_of(table).is_some_and(|workspace| may.iter().any(|named| named == "*" || *named == workspace)),

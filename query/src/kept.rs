@@ -989,6 +989,10 @@ pub(crate) mod tests {
             "describe other.logs",
             "describe select * from logs",
             "describe select 1 where exists (select 1 from logs)",
+            // In either term of a query that calls itself.
+            "with recursive n as (select count(*) as i from logs union all select i + 1 from n where i < 3) select count(*) from n",
+            "with recursive n as (select 1 as i union all select i + 1 from n where i < 3 and exists (select 1 from logs)) select count(*) from n",
+            "with recursive n as (select 1 as i union all select n.i + 1 from n join logs on n.i < 3) select count(*) from n",
         ];
         for sql in reads_another.iter().chain(&READS_THE_DEFAULT_WORKSPACE) {
             let why = engine.run_within(sql, within(&["acme"])).await.err().unwrap_or_else(|| panic!("{sql} was answered"));
@@ -1008,6 +1012,8 @@ pub(crate) mod tests {
             "select count(*) from generate_series(1, 3)",
             "select count(*) from range(1) a, range(2) b",
             "with logs as (select 1 as one) select * from logs",
+            "with recursive n as (select 1 as i union all select i + 1 from n where i < 3) select count(*) from n",
+            "with recursive n as (select count(*) as i from acme.logs union all select i + 1 from n where i < 3) select count(*) from n",
             "select 1 where exists (select 1 from acme.logs)",
             "describe acme.logs",
             "describe select * from acme.logs",
@@ -1029,6 +1035,30 @@ pub(crate) mod tests {
         let of = |name: &str| engine.registry.workspace_of(&tables.iter().find(|(named, _)| named == name).unwrap().1);
         assert_eq!((of("logs"), of("range"), of("acme.logs"), of("other.logs")), (Some("default".to_string()), Some("default".to_string()), Some("acme".to_string()), Some("other".to_string())));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rows from a place the reader has not been told of.
+    #[derive(Debug)]
+    struct Unknown;
+
+    impl datafusion::catalog::TableFunctionImpl for Unknown {
+        fn call_with_args(&self, _args: datafusion::catalog::TableFunctionArgs) -> Result<Arc<dyn TableProvider>, DataFusionError> {
+            Ok(Arc::new(datafusion::datasource::empty::EmptyTable::new(siglake::batch::logs_schema())))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plan_that_reads_what_the_reader_does_not_know_is_for_no_token_of_a_workspace() {
+        let engine = Engine::with_catalog(&[], &Options::default(), Some(Catalog::memory())).unwrap();
+        engine.ctx.register_udtf("unknown", Arc::new(Unknown));
+        let acme = || Within { workspaces: Some(vec!["acme".to_string()].into()), ..Within::default() };
+        for sql in ["select count(*) from unknown()", "select 1 where exists (select 1 from unknown())", "select count(*) from range(1) a, unknown() b"] {
+            // Its words name no table of any workspace, and its plan is what refuses it.
+            assert_eq!(engine.workspaces_asked(sql).unwrap(), Vec::<String>::new(), "{sql}");
+            let why = engine.run_within(sql, acme()).await.err().unwrap_or_else(|| panic!("{sql} was answered"));
+            assert!(matches!(why, Unanswered::NotFor), "{sql}: {why}");
+            engine.run_within(sql, Within::default()).await.unwrap_or_else(|why| panic!("{sql}: {why}"));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
