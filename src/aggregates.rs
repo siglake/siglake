@@ -22,14 +22,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Map, Value};
 
-use crate::index::{ColumnCounts, FileSummary, HOUR_NS};
+use crate::index::{ColumnCounts, FileSummary, GROUP_COUNT_BYTES, HOUR_NS};
 
 pub const FORMAT: &str = "siglake-aggregates-v1";
 /// Snapshot summary property holding the location of the snapshot's aggregates.
 pub const SUMMARY_KEY: &str = "siglake.aggregates";
 /// Time buckets kept before their width doubles.
 pub const TIME_BUCKET_CAP: usize = 2048;
-/// Distinct values per column before the column is dropped.
+/// Distinct values per column before the column is dropped, as it is where
+/// they are more than [`GROUP_COUNT_BYTES`] together.
 pub const GROUP_VALUE_CAP: usize = 4096;
 /// Buckets per column in the crossed counts before their width doubles.
 pub const TIME_GROUP_BUCKET_CAP: usize = 512;
@@ -37,6 +38,9 @@ pub const TIME_GROUP_BUCKET_CAP: usize = 512;
 pub const TIME_GROUP_VALUE_CAP: usize = 1024;
 /// Entries in the crossed counts before the largest column is dropped.
 pub const TIME_GROUP_TOTAL_CAP: usize = 65_536;
+/// And the bytes of their values: a quarter of a kilobyte for each of so many.
+/// Every commit writes all of it again.
+pub const TIME_GROUP_TOTAL_BYTES: usize = 16 << 20;
 
 /// Counts over a set of committed files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,7 +204,7 @@ impl TableAggregates {
             self.set_time_width(self.time_width_ns * 2);
         }
         let over: Vec<String> =
-            self.groups.iter().filter(|(_, counts)| counts.values.len() > GROUP_VALUE_CAP).map(|(name, _)| name.clone()).collect();
+            self.groups.iter().filter(|(_, counts)| counts.values.len() > GROUP_VALUE_CAP || counts.bytes() > GROUP_COUNT_BYTES).map(|(name, _)| name.clone()).collect();
         for name in over {
             self.groups.remove(&name);
             self.dropped_groups.insert(name);
@@ -219,12 +223,15 @@ impl TableAggregates {
             self.time_groups.remove(&name);
             self.dropped_time_groups.insert(name);
         }
-        let entries = |buckets: &BTreeMap<i64, ColumnCounts>| buckets.values().map(|counts| counts.values.len()).sum::<usize>();
-        while self.time_groups.values().map(entries).sum::<usize>() > TIME_GROUP_TOTAL_CAP {
-            let largest = self.time_groups.iter().max_by_key(|(_, buckets)| entries(buckets)).map(|(name, _)| name.clone());
-            let Some(name) = largest else { break };
-            self.time_groups.remove(&name);
-            self.dropped_time_groups.insert(name);
+        let caps: [(fn(&ColumnCounts) -> usize, usize); 2] = [(|counts| counts.values.len(), TIME_GROUP_TOTAL_CAP), (ColumnCounts::bytes, TIME_GROUP_TOTAL_BYTES)];
+        for (size, most) in caps {
+            let size = |buckets: &BTreeMap<i64, ColumnCounts>| buckets.values().map(size).sum::<usize>();
+            while self.time_groups.values().map(size).sum::<usize>() > most {
+                let largest = self.time_groups.iter().max_by_key(|(_, buckets)| size(buckets)).map(|(name, _)| name.clone());
+                let Some(name) = largest else { break };
+                self.time_groups.remove(&name);
+                self.dropped_time_groups.insert(name);
+            }
         }
     }
 
@@ -397,6 +404,27 @@ mod tests {
         assert!(table.dropped_groups.contains("host.name"));
         // The crossed counts are under their caps and survive.
         assert!(table.time_groups.contains_key("host.name"));
+    }
+
+    /// A name of six hundred thousand bytes is counted, and two are not; in
+    /// the crossed counts it stands once an hour, for as many hours as there
+    /// is room for, and an ordinary column stays whatever it does.
+    #[test]
+    fn values_too_long_together_drop_the_column() {
+        let long = "a".repeat(600_000);
+        let table_of = |services: &[&str], hours: i64| {
+            let mut table = TableAggregates::default();
+            for service in services {
+                let mut one = file(service, &(0..hours).collect::<Vec<_>>(), 2);
+                one.groups.insert("host.name".to_string(), one.groups["service_name"].values().map(|counts| ColumnCounts { values: [("host".to_string(), 1)].into(), ..counts.clone() }).enumerate().map(|(hour, counts)| (hour as i64 * HOUR_NS, counts)).collect());
+                table.merge(&TableAggregates::from_file(&one));
+            }
+            assert!(table.groups.contains_key("host.name") && table.time_groups.contains_key("host.name"));
+            (table.groups.contains_key("service_name"), table.time_groups.contains_key("service_name"))
+        };
+        assert_eq!(table_of(&[&long, &long], 27), (true, true));
+        assert_eq!(table_of(&[&long, &long], 28), (true, false));
+        assert_eq!(table_of(&[&long, &long.replace('a', "b")], 1), (false, true));
     }
 
     #[test]

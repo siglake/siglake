@@ -47,7 +47,7 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 use crate::batch::{Lane, Partition, Shape};
 use crate::iceberg::{ColumnStats, DataFile, IndexFile, LiveFile, ManifestRef, Table, TableOptions};
-use crate::index::{self, ColumnCounts, Positions, Seg3Builder, GROUP_COUNTS_KEY, GROUP_COUNT_CAP, SEG2_BLOB_TYPE, SEG3_BLOB_TYPE, SEG4_BLOB_TYPE, TIME_BUCKETS_KEY};
+use crate::index::{self, ColumnCounts, Positions, Seg3Builder, GROUP_COUNTS_KEY, GROUP_COUNT_BYTES, GROUP_COUNT_CAP, SEG2_BLOB_TYPE, SEG3_BLOB_TYPE, SEG4_BLOB_TYPE, TIME_BUCKETS_KEY};
 use crate::room::{self, BATCH_BYTES};
 use crate::keys::{BuiltKeys, KeysOf, MergedKeys, Tape, KEYS_BLOB_TYPE, KEYS_TABLE_BLOB_TYPE};
 use crate::seg2::{Directory, Entry, Group, Place, PositionsPlace, Terms, Trailer, TRAILER_LEN};
@@ -3399,7 +3399,7 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
                     *column.values.entry(value.clone()).or_insert(0) += rows;
                 }
             }
-            if column.values.len() <= GROUP_COUNT_CAP {
+            if column.values.len() <= GROUP_COUNT_CAP && column.bytes() <= GROUP_COUNT_BYTES {
                 sum.insert(name.clone(), column);
             }
         }
@@ -5020,6 +5020,29 @@ pub(crate) mod tests {
             assert_eq!(counts[col::SEVERITY_TEXT].values["ERROR"], 1700);
             assert_eq!(counts[col::SERVICE_NAME].values.values().sum::<u64>(), 15_300);
         }
+    }
+
+    /// Files that each count a service by a name of more than half of what a
+    /// file's counts may be: of one name the merged file counts it as they
+    /// do, and of two it leaves the column out and counts the others.
+    #[test]
+    fn a_merged_file_leaves_out_a_column_whose_values_are_too_long_together() {
+        let of = |service: &str| {
+            let rows = batch(0, 3);
+            let (at, mut columns) = (rows.schema().index_of(col::SERVICE_NAME).unwrap(), rows.columns().to_vec());
+            columns[at] = Arc::new(StringArray::from(vec![service; 3]));
+            source(&RecordBatch::try_new(rows.schema(), columns).unwrap(), "group-counts")
+        };
+        let counted = |sources: &[Source]| {
+            let built = build(sources, Shape::Otel).unwrap();
+            let said = built.metadata.file_metadata().key_value_metadata().unwrap().iter().find(|kv| kv.key == GROUP_COUNTS_KEY).unwrap().value.clone().unwrap();
+            index::decode_group_counts(&said).unwrap()
+        };
+        let names = ["a", "b"].map(|letter| letter.repeat(GROUP_COUNT_BYTES / 2 + 1));
+        let one = counted(&[of(&names[0]), of(&names[0])]);
+        assert_eq!(one[col::SERVICE_NAME].values.values().collect::<Vec<_>>(), [&6]);
+        let two = counted(&[of(&names[0]), of(&names[1])]);
+        assert!(!two.contains_key(col::SERVICE_NAME) && two[col::SEVERITY_TEXT].values.values().sum::<u64>() == 6, "{:?}", two.keys());
     }
 
     #[test]

@@ -130,7 +130,7 @@ pub const GROUP_COUNT_CAP: usize = 1024;
 /// held for each file until its commit. A service's name of nine megabytes,
 /// said once for two thousand rows, was seventy files of one commit with a
 /// copy in each.
-const GROUP_COUNT_BYTES: usize = 1 << 20;
+pub const GROUP_COUNT_BYTES: usize = 1 << 20;
 /// The resource attribute counted as the host column.
 pub const HOST_ATTRIBUTE: &str = "host.name";
 pub const TRIGRAM_FPP: f64 = 0.01;
@@ -2077,6 +2077,13 @@ pub fn minutes_json(buckets: &BTreeMap<i64, u64>) -> String {
 pub struct ColumnCounts {
     pub values: BTreeMap<String, u64>,
     pub nulls: u64,
+}
+
+impl ColumnCounts {
+    /// The bytes its values are together.
+    pub fn bytes(&self) -> usize {
+        self.values.keys().map(String::len).sum()
+    }
 }
 
 /// Count rows per distinct value. `None` once the column has more than `cap`
