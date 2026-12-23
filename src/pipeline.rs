@@ -899,7 +899,8 @@ impl Worker {
                         let mut here = [0u64; 3];
                         let mut place = Place::default();
                         loop {
-                            let (more, whole) = batch.decode_from(payload, &mut place, self.cfg.column_bytes);
+                            let may_hold = crate::room::may_hold(batch.raw_bytes() + payload.len(), self.cfg.column_bytes);
+                            let (more, whole) = batch.decode_from(payload, &mut place, may_hold);
                             put += more;
                             for (here, one) in here.iter_mut().zip(crate::repairs::take()) {
                                 *here += one;
@@ -971,7 +972,7 @@ impl Worker {
             let full = batch.rows() as f64 >= batch_rows as f64 * share
                 || batch.raw_bytes() as f64 >= self.cfg.batch_bytes as f64 * share
                 // Before a request finds no room and is cut in two.
-                || batch.bytes() >= self.cfg.column_bytes / 8 * 7;
+                || batch.bytes() + self.cfg.column_bytes / 16 >= crate::room::may_hold(batch.raw_bytes(), self.cfg.column_bytes);
             let aged = oldest.is_some_and(|t| t.elapsed() >= self.cfg.max_batch_age);
             if batch.rows() > 0 && (full || aged || closed || open.is_some()) {
                 self.flush_or_stop(&mut batch, &mut tokens, &mut open, false, &mut size_hint, &mut scratch, &mut batch_rows);
@@ -1355,8 +1356,8 @@ mod tests {
                 permit: None,
                 synced: None,
             };
-            // Four megabytes of names in the second, a megabyte at a time;
-            // and a segment after it that has nothing to do with it.
+            // Four megabytes of names in the second, a quarter of one at a
+            // time; and a segment after it that has nothing to do with it.
             for (number, payloads) in [(1, vec![request(10, 50)]), (2, vec![request(10, 7), request(4_096, 1_000), request(10, 3)]), (3, vec![request(10, 40)])] {
                 metrics.queue_depth.fetch_add(1, Relaxed);
                 tx.send(segment(number, payloads)).unwrap();
@@ -1377,7 +1378,7 @@ mod tests {
             assert_eq!((last.rows, last.tokens.files()), (40, 1));
             // The others are one batch's, which says how many it is, and
             // names both of its segments.
-            assert!((4..=9).contains(&stored.len()) && stored.iter().all(|file| Arc::ptr_eq(&file.tokens, &stored[0].tokens)), "{shape}: {} files", stored.len());
+            assert!((15..=35).contains(&stored.len()) && stored.iter().all(|file| Arc::ptr_eq(&file.tokens, &stored[0].tokens)), "{shape}: {} files", stored.len());
             assert_eq!(stored[0].tokens.files(), stored.len(), "{shape}");
             assert_eq!(stored.iter().map(|file| file.rows).sum::<u64>(), 50 + 7 + 1_000 + 3, "{shape}");
             assert_eq!(stored[0].tokens.wal_paths(), [PathBuf::from("segment-1"), PathBuf::from("segment-2")]);
@@ -1388,6 +1389,45 @@ mod tests {
             assert_eq!(metrics.files_cut_by_bytes.load(Relaxed), stored.len() as u64 - 1, "{shape}");
             assert_eq!((metrics.rows_decoded.load(Relaxed), metrics.rows_encoded.load(Relaxed)), (1_100, 1_100));
         }
+    }
+
+    /// What a request's rows hold more than was sent is cut at a quarter of
+    /// what a batch may hold: a long name that is said once, and links that
+    /// say nothing. What was sent is not, up to that most. And a request that
+    /// there is no room for beside those before it is kept whole: they are
+    /// written before it comes.
+    #[test]
+    fn a_batch_holds_little_more_than_was_sent() {
+        use crate::room::tests::{attribute, message, request, saying, text};
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let files_of = |shape, payloads: Vec<Vec<u8>>| {
+            let (mut worker, metrics, files) = worker_alone(&rt, PipelineConfig { shape, column_bytes: 1 << 20, ..PipelineConfig::default() });
+            worker.cfg.index = IndexSet::default();
+            let (tx, rx) = flume::bounded(8);
+            worker.rx = rx;
+            for payload in payloads {
+                metrics.queue_depth.fetch_add(1, Relaxed);
+                let (bytes, records) = (payload.len(), shape.count_rows(&payload).unwrap());
+                tx.send(Segment { from: Vec::new(), keys: Vec::new(), bytes, records, payloads: vec![payload.into()], created: Instant::now(), wal_path: None, logged: 0, permit: None, synced: None }).unwrap();
+            }
+            drop(tx);
+            worker.run();
+            (files.iter().map(|file| file.rows).collect::<Vec<_>>(), metrics.files_cut_by_bytes.load(Relaxed))
+        };
+        for shape in crate::room::tests::SHAPES {
+            // Four megabytes of a name, 66 rows of it at a time and what the
+            // columns say beside.
+            let (rows, _) = files_of(shape, vec![request(shape, 4_096, 1_000, &[])]);
+            assert!(rows.iter().sum::<u64>() == 1_000 && rows.iter().all(|&rows| rows <= 66), "{shape}: {rows:?}");
+            // Two that are nearly a quarter each.
+            assert_eq!(files_of(shape, vec![request(shape, 4_096, 50, &[]), request(shape, 4_096, 50, &[])]), (vec![50, 50], 0), "{shape}");
+        }
+        let links = saying(Shape::Traces, &[&[], &[], &[], &[]], 1_000, &message(&[(13, &b""[..])]).repeat(30));
+        let (rows, _) = files_of(Shape::Traces, vec![links]);
+        assert!(rows.iter().sum::<u64>() == 1_000 && rows.iter().all(|&rows| (50..=270).contains(&rows) || rows == 1_000 % 270), "{rows:?}");
+        // Nine tenths of the most a batch may hold, each byte of it sent.
+        let said = saying(Shape::Otel, &[&[], &[], &[], &[]], 100, &message(&[(6, &attribute(b"own", &text(&b"t".repeat(9_000))))]));
+        assert_eq!(files_of(Shape::Otel, vec![said]), (vec![100], 0));
     }
 
     /// What is malformed in a resource is mended for every file that its
@@ -1442,7 +1482,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         // Four megabytes of the attributes of one resource, or of a scope's
         // name, and twenty of longer ones.
-        let cases = [Shape::Otel, Shape::Traces, Shape::Metrics].map(|shape| [(shape, 1, 4_096, 1_000, 1..=1), (shape, 1, 200_000, 100, 1..=1), (shape, 2, 4_096, 1_000, 3..=5), (shape, 2, 200_000, 100, 19..=25)]);
+        let cases = [Shape::Otel, Shape::Traces, Shape::Metrics].map(|shape| [(shape, 1, 4_096, 1_000, 1..=1), (shape, 1, 200_000, 100, 1..=1), (shape, 2, 4_096, 1_000, 13..=17), (shape, 2, 200_000, 100, 45..=55)]);
         for (shape, whose, long, rows, cut) in cases.into_iter().flatten() {
             let (mut worker, metrics, files) = worker_alone(&rt, PipelineConfig { shape, column_bytes: 1 << 20, repeated_maps: false, ..PipelineConfig::default() });
             worker.cfg.index = IndexSet::default();

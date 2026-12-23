@@ -39,6 +39,22 @@ pub const COLUMN_BYTES: usize = i32::MAX as usize;
 /// write one is several times this; `docs/running.md` says how much.
 pub const BATCH_BYTES: usize = 1 << 30;
 
+/// The most the columns of a batch hold whose requests were so many bytes as
+/// they were `sent`, where any batch's hold `most`: as much, and a quarter of
+/// the most beside.
+///
+/// Ordinary rows come to about what was sent. But what a request says once
+/// stands in every row under it, and a link that says nothing is two bytes
+/// of a request and 42 of the columns: a request of two megabytes was four
+/// batches of a gigabyte. A worker takes some three times what the columns
+/// hold to write them, and for the next batch has not given all of it back:
+/// that was more than the 3 GiB a worker is to have, the server was ended
+/// once it had answered, and again at every start, by its own log. Cut at a
+/// quarter, such a request takes no more of a worker than others do.
+pub fn may_hold(sent: usize, most: usize) -> usize {
+    most.min(sent.saturating_add(most / 4))
+}
+
 /// The most the rows of one request may repeat of what the request says
 /// once, as their columns hold it: 128 KiB in each of 1,048,576 rows, the
 /// most a request holds unless told otherwise. What a row says itself is
