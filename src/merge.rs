@@ -3200,6 +3200,12 @@ fn is_full_of(footers: &[&ParquetMetaData], together: Together) -> Result<bool> 
     Err(Crowded(files).into())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The most rows [`splice_into`] has held at one time to write them again.
+    static READ_AT_ONCE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Write to `out` one Parquet file holding the row groups of every source,
 /// in order, from the part of its file that `part` gives for a source's
 /// row group: their column chunks copied as they are, but for the small
@@ -3282,6 +3288,8 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
                 let batches = room::rows_of(window.view(), reader, g, &fits, room::READ_ROWS)?;
                 for batch in batches {
                     let batch = batch.with_context(|| format!("read row group {g} of {}", paths[s]))?;
+                    #[cfg(test)]
+                    READ_AT_ONCE.set(READ_AT_ONCE.get().max(batch.num_rows()));
                     // The rows of a source without a map the file has
                     // have none of it.
                     let batch = if joined.is_some() { crate::batch::with_typed(&batch, schema)? } else { batch };
@@ -6430,6 +6438,10 @@ pub(crate) mod tests {
         let fewer: Vec<Source> = [b"a", b"b", b"c", b"d", b"e"].map(|letter| source(letter, 1 << 20, 400)).into();
         let built = build_as(&fewer, Shape::Otel, Together::default()).unwrap();
         assert_eq!((groups(&built), built.again_rows, read(&built.data, &built.metadata)), (vec![800, 800, 400], 2_000, 2_000));
+        // The merge has held some 64 megabytes of them at one time, and not
+        // the 400 of a row group.
+        let at_once = READ_AT_ONCE.take();
+        assert!((32..=64).contains(&at_once), "{at_once}");
         // And merged again none of it is written again.
         let sources = [Source { data: built.data.clone(), ..source(b"a", 1 << 20, 400) }, source(b"f", 1 << 20, 400)];
         assert_eq!(build_as(&sources, Shape::Otel, Together::default()).unwrap().again_rows, 800);
@@ -6451,7 +6463,9 @@ pub(crate) mod tests {
         // than two of them.
         let many: Vec<Source> = (0..8).map(|_| source(b"a", 1_000, 9_000)).collect();
         let held = Together { held: 18_000_000, ..Together::default() };
+        READ_AT_ONCE.take();
         assert_eq!(groups(&build_as(&many, Shape::Otel, held).unwrap()), [72_000]);
+        assert_eq!(READ_AT_ONCE.take(), room::READ_ROWS);
         assert_eq!(groups(&build_as(&many, Shape::Otel, Together { held: 17_999_999, ..held }).unwrap()), [9_000; 8]);
 
         // A row group whose footer does not say what it holds is copied.
