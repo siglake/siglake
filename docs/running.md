@@ -3177,7 +3177,8 @@ To see what holds a server's or a reader's memory:
   `--tables-kept-mib` (256 MiB of 8 GiB) of themselves, which is some 3,400
   tables of 40 files each. Asked about the three tables of 16,380 workspaces in
   turn, a reader held 407 MiB, and a question took what it took of a reader
-  asked about one (`select 1` 0.14 ms, one row 0.37 ms); told to keep all of
+  asked about one (`select 1` 0.16 ms where it was 0.14, one row 0.40 ms
+  where it was 0.34 to 0.44 from one start to another); told to keep all of
   them (`--tables-kept` and `--tables-kept-mib` both 0) it held 3.1 GiB and was
   as quick. The first question about a table that was let go of finds it again
   as it is by then: with the table in an object store a `count(*)` took 46 ms
