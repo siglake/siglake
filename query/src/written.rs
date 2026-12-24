@@ -3173,11 +3173,13 @@ mod tests {
         assert_eq!(names, known);
         let ours: Vec<&str> = state.physical_optimizers().iter().map(|rule| rule.name()).collect();
         assert_eq!(ours[..names.len()], names);
-        // As each says itself: the two have the planner's own within.
+        // As each says itself: the two have the planner's own within, and so has
+        // one that is looked at ([`crate::unbroken`]).
         let said: Vec<String> = state.physical_optimizers().iter().map(|rule| format!("{rule:?}")).collect();
         for (rule, said) in own.iter().zip(&said) {
             let rule = match rule.name() {
                 name if name.starts_with("FilterPushdown") => format!("SaidShort({rule:?})"),
+                "ProjectionPushdown" => format!("Unbroken({rule:?})"),
                 _ => format!("{rule:?}"),
             };
             assert_eq!(said, &rule);

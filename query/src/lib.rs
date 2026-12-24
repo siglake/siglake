@@ -41,6 +41,7 @@ mod still_asked;
 pub mod store;
 pub mod text;
 pub mod udf;
+mod unbroken;
 mod united;
 pub mod whose;
 mod written;
@@ -1284,8 +1285,10 @@ impl Engine {
             // its scans say them in a few words where they are long
             // ([`written::SaidShort`]), and the one that takes a `limit` down
             // is kept from columns that are made first
-            // ([`made_first::Limits`]). None goes on for a question that is
-            // given up ([`still_asked`]). After DataFusion's, one that names the
+            // ([`made_first::Limits`]). The one that takes columns out of a
+            // plan's lower steps leaves a plan it would break as it was
+            // ([`unbroken`]). None goes on for a question that is given up
+            // ([`still_asked`]). After DataFusion's, one that names the
             // files of the scans of many ([`later`]), one that tells each scan
             // which maps of attributes it reads by key alone
             // ([`short::ByKey`]), and one by which a sort that keeps a few
@@ -1297,7 +1300,7 @@ impl Engine {
                 .with_runtime_env(env.build_arc()?)
                 .with_analyzer_rules(still_asked::analyzing(datafusion::optimizer::Analyzer::new().rules))
                 .with_optimizer_rules(still_asked::optimizing(united::Said::behind(made_first::Limits::of(datafusion::optimizer::Optimizer::new().rules))))
-                .with_physical_optimizer_rules(still_asked::arranging(written::SaidShort::of(PhysicalOptimizer::new().rules)))
+                .with_physical_optimizer_rules(still_asked::arranging(unbroken::Unbroken::of(written::SaidShort::of(PhysicalOptimizer::new().rules))))
                 .with_default_features()
                 // What comes after it goes by what is beside each file of a scan.
                 .with_physical_optimizer_rule(Arc::new(later::Named));
