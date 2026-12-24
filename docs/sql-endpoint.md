@@ -1403,7 +1403,8 @@ whether it is there or not), it takes one of the places the reader and the
 workspace have for questions, and it is held to the same
 [bounds](#what-a-question-may-take): the bytes of its body, the size of its
 plan, the time it may run, the memory questions may hold and the reader
-itself, and the bytes of an answer sent whole. A refusal has the same
+itself, and the bytes of an answer sent whole (of a look, both what it found
+and the reply that tells it). A refusal has the same
 [kinds](#when-there-is-no-answer). The most it lists is its `limit`,
 whatever the reader's `--max-rows`. `stats` is what it cost, as of an
 answer in SQL. The answer is JSON whatever `Accept` says, and comes whole.

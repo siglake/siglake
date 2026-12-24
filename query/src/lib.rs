@@ -2199,8 +2199,9 @@ impl Engine {
     /// The answer to what is `asked` of a table's attributes within what a
     /// question may take, as it is sent, or why there is none.
     pub async fn attributes_within(&self, asked: &Arc<attributes::Asked>, within: Within) -> Result<String, Unanswered> {
+        let most = within.bytes;
         let answer = self.run_known(Put::Attributes(asked), within, &|_| ()).await?;
-        attributes::told(asked, &answer).map_err(Unanswered::Failed)
+        attributes::told(asked, &answer, most)
     }
 
     /// [`Engine::run_within`], with `told` told why there is no answer the
@@ -2233,8 +2234,7 @@ impl Engine {
         // its asker: what those hold still is on its way back, and nothing
         // waits for it ([`held::Gone`]).
         let answer = answer.map_err(|why| match (put, why) {
-            // It is sent whole in every form, and has no rows or columns to ask fewer of.
-            (Put::Attributes(_), Unanswered::Size(most)) => Unanswered::Memory(anyhow::anyhow!("what was found is of more than {most} bytes, the most the reader holds of an answer that it sends whole: ask for fewer with \"limit\", or for those that begin with a \"prefix\"")),
+            (Put::Attributes(_), Unanswered::Size(most)) => attributes::too_long("what was found", most),
             (_, why) => why.to_its_asker(within.of_every_workspace()),
         });
         if let Err(why) = &answer {

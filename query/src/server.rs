@@ -1963,13 +1963,13 @@ where
                 #[cfg(test)]
                 std::thread::sleep(writing_takes.0);
                 let written = |answer: &crate::Answer| match &asked.attributes {
-                    Some(attributes) => attributes::told(attributes, answer),
-                    None => answer.to_json(),
+                    Some(attributes) => attributes::told(attributes, answer, asked.within.bytes),
+                    None => answer.to_json().map_err(Unanswered::Failed),
                 };
                 let answer = answer.and_then(|answer| match written(&answer) {
                     Ok(written) if in_time(&question) => Ok(written),
                     Ok(_) => Err(Unanswered::Time(limit.unwrap_or_default())),
-                    Err(err) => Err(Unanswered::Failed(err)),
+                    Err(why) => Err(why),
                 });
                 question.came_to(&answer);
                 #[cfg(test)]
@@ -5034,6 +5034,17 @@ mod tests {
             let (status, reply) = sent(&small, Request::post(path), body).await;
             assert!(status == StatusCode::INSUFFICIENT_STORAGE && reply.contains(r#""kind":"memory""#) && reply.contains(r#"ask for fewer with \"limit\""#), "{path}: {status} {reply}");
             assert_eq!(workspaces_named(&engine, &Asked::of_attributes(body.as_bytes(), &small.limits, path.ends_with("values")).unwrap().query), ["acme"]);
+        }
+        // So is one whose keys are found in fewer bytes than it takes to tell them.
+        let rows = crate::provider::attributes::tests::records(0..500, |i| [json!({format!("k{i}"): "v"}), json!({}), json!({})]);
+        let (location, store, mut table) = crate::short::tests::made_as(&dir.join("keys"), "logs", siglake::iceberg::TableOptions::default()).await;
+        crate::short::tests::put_with(&store, &mut table, "f0", &rows, siglake::batch::Shape::Otel, false, &siglake::parquet_out::ParquetOptions::default(), "seg3").await;
+        let of_keys = Arc::new(Engine::with_catalog(&[("logs".to_string(), location)], &crate::Options::default(), None).unwrap());
+        for (bytes, answered) in [(15_000, false), (100_000, true)] {
+            let held = Endpoint::new(of_keys.clone(), None, true, Limits { answer_bytes: Some(bytes), ..Limits::default() });
+            let (status, reply) = sent(&held, Request::post("/api/v1/attributes"), r#"{"table": "logs"}"#).await;
+            assert!((status == StatusCode::OK) == answered && reply.len() <= bytes, "{bytes}: {status}, {} bytes", reply.len());
+            assert!(answered || reply.contains(&format!("the answer is of more than {bytes} bytes")), "{reply}");
         }
         assert_eq!(["select 1 from acme.logs", "select 1 from", "{}"].map(|text| workspaces_named(&engine, text)), [vec!["acme".to_string()], vec![], vec![]]);
         // It has no more time than any question, and may ask for less.

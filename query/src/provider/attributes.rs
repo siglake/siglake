@@ -1382,8 +1382,28 @@ struct Part {
     said: Option<String>,
 }
 
-/// The answer to `asked` as it is sent, from the rows its plan gave.
-pub(crate) fn told(asked: &Asked, answer: &crate::Answer) -> anyhow::Result<String> {
+/// What is told of a look of which `what`, what it found or its answer, is
+/// of more than the `most` bytes the reader holds of one that is sent whole.
+/// It is sent so in every form, and has no rows or columns to ask fewer of.
+pub(crate) fn too_long(what: &str, most: usize) -> crate::Unanswered {
+    crate::Unanswered::Memory(anyhow::anyhow!("{what} is of more than {most} bytes, the most the reader holds of one that it sends whole: ask for fewer with \"limit\", or for those that begin with a \"prefix\""))
+}
+
+/// The answer to `asked` as it is sent, from the rows its plan gave: of no
+/// more than `most` bytes, where a most is said, or why there is none. What
+/// was found is held to as much before it is told, and what is told of it
+/// may be the longer: each key stands there with what it is of, its type and
+/// its column.
+pub(crate) fn told(asked: &Asked, answer: &crate::Answer, most: Option<usize>) -> Result<String, crate::Unanswered> {
+    let told = in_words(asked, answer).map_err(crate::Unanswered::Failed)?;
+    match most.filter(|most| told.len() > *most) {
+        Some(most) => Err(too_long("the answer", most)),
+        None => Ok(told),
+    }
+}
+
+/// [`told`], of whatever length.
+fn in_words(asked: &Asked, answer: &crate::Answer) -> anyhow::Result<String> {
     let (mut keys, mut values): (BTreeSet<(String, Of, Kind, String)>, BTreeSet<Item>) = Default::default();
     let (mut incomplete, mut since, mut times) = (Vec::new(), None, Value::Null);
     // How many are too long, by where they stand: a column's dictionaries
@@ -1447,7 +1467,7 @@ fn written(ns: i64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use object_store::ObjectStoreExt;
     use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
     use siglake::batch::LogBatchBuilder;
@@ -1468,7 +1488,7 @@ mod tests {
     /// Log records `rows`, a second apart, each with the attributes `of`
     /// gives its number: its own, its resource's and its scope's, a value
     /// of the type JSON has it in.
-    fn records(rows: Range<usize>, of: impl Fn(usize) -> [Value; 3]) -> RecordBatch {
+    pub(crate) fn records(rows: Range<usize>, of: impl Fn(usize) -> [Value; 3]) -> RecordBatch {
         let mut b = LogBatchBuilder::new();
         for i in rows {
             b.push_timestamp(FIRST + i as i64 * SECOND);
