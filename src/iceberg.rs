@@ -6494,8 +6494,11 @@ mod tests {
             let has_sum = |name: &str| std::fs::read(dir.join(name)).unwrap()[4] & 4 != 0;
             let names = if gathered { vec![part.as_str()] } else { vec!["metadata/v12.files.json.zst", CURRENT_LIST] };
             assert!(names.iter().all(|name| !has_sum(name)), "{what}");
-            // Nor is it written again for that at each look.
+            // Nor is it written again for that at each look, nor gathered, by a list that would have one.
             assert!(!opened.republish().await.unwrap(), "{what}");
+            let manifest = opened.manifests().iter().find(|now| now.path == manifest.path).unwrap().clone();
+            let refused = opened.regather(&[manifest], 10, &|_| false).await.unwrap_err().to_string();
+            assert!(refused.contains("is not gathered"), "{what}: {refused}");
             let live = stored(&dir);
             tokio::time::sleep(Duration::from_millis(20)).await;
             let (ended, _) = one_look(&store, false).await;
