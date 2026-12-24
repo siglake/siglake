@@ -326,7 +326,7 @@ pub(crate) fn long(one: &ScalarValue) -> f64 {
 
 /// What the value of `expr` is made of for a row of `schema`; and to `all`,
 /// what is made on the way to it, itself with it unless it is a column as it
-/// came or what a call makes that asks for that itself.
+/// came or what a call makes: that is for whoever it is given to.
 fn made_of(expr: &Arc<dyn PhysicalExpr>, schema: &Schema, all: &mut Row) -> Result<Row> {
     if let Some(column) = expr.downcast_ref::<Column>() {
         let fixed = schema.fields().get(column.index()).and_then(|field| width(field.data_type()));
@@ -341,8 +341,12 @@ fn made_of(expr: &Arc<dyn PhysicalExpr>, schema: &Schema, all: &mut Row) -> Resu
     let given = expr.children().into_iter().map(|child| made_of(child, schema, all)).collect::<Result<Vec<_>>>()?;
     let mut its = Row::default();
     match width(&expr.data_type(schema)?) {
-        // It is kept no longer than the next is made of it.
-        Some(width) => its.bytes = width as f64,
+        // It is kept no longer than the next is made of it. But what a call
+        // makes is there until then, of all the rows.
+        Some(width) => {
+            its.bytes = width as f64;
+            given.into_iter().for_each(|given| all.add(&Row { calls: given.calls, ..Row::default() }, 1.0));
+        }
         None if crate::reckoned::makes_more(expr).is_some() => {
             its.calls.push((Arc::new(Call::given(expr, &given)), 1.0));
         }
@@ -758,6 +762,18 @@ mod tests {
             assert!(given <= most && given * 4 > most, "{call}: {given}");
             assert_eq!(whole(&got), whole(&plain(&sql).await), "{call}");
             assert_eq!(left.promised(), 0);
+        }
+        // And where a number is all that is kept of what a call makes. All the
+        // texts of either are more than a column may hold, which is 2 GiB.
+        for sql in [
+            "select max(length(repeat('x', 200000000 + value))) as m, count(*) as n from range(0, 12)",
+            "select value % 2 as k, sum(length(repeat(chr(cast(97 + value % 20 as int)), 1000000 + value))) as m from range(0, 3000) group by 1 order by 1",
+            "select sum(case when repeat('x', 1000000 + value) like '%y%' then 1 else 2 end) as m from range(0, 3000)",
+        ] {
+            let (got, plan) = rows(sql, &left, 1).await;
+            assert!(plan.contains("FewRows"), "{plan}");
+            assert_eq!(whole(&got.unwrap()).num_rows(), if sql.contains("group") { 2 } else { 1 }, "{sql}");
+            assert_eq!((left.promised(), left.refused()), (0, 0));
         }
         // One that makes little of them is given what it was, and so is one that hands on what it is given.
         for sql in ["select value + 1 as a, value + 2 as b from range(0, 20000)", "select value as a from range(0, 20000)", "select count(*) as n from range(0, 20000)"] {
