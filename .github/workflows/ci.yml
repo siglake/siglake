@@ -42,10 +42,6 @@ jobs:
       REFUSE_WARNINGS: "target.'cfg(all())'.rustflags=['-Dwarnings']"
     steps:
       - uses: actions/checkout@v4
-      - name: Every take-out finds its text
-        # A take-out is a change of the product that a test is there to catch (scripts/take_outs.json). None is
-        # tried here, which takes hours: this says at once which of them a change has moved.
-        run: scripts/take_outs.py --find
       - name: What the build needs
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang protobuf-compiler
       - name: The compiler rust-toolchain.toml names
@@ -115,6 +111,13 @@ jobs:
         # every answer set beside one worked out from the records as they were sent. No network and no
         # cloud; its part with a catalog has the Postgres the tests had. About a minute, ended after ten.
         run: scripts/in_time.py --secs 600 scripts/end_to_end.py
+      - name: Every take-out finds its text
+        # A take-out is a change of the product that a test is there to catch (scripts/take_outs.json). None is
+        # tried here, which takes hours: this says at once which of them a change has moved. It is the last
+        # step and is made whatever became of the others: a message put in other words is told of here, and
+        # the build and the tests of the change are not kept from running for it.
+        if: always()
+        run: scripts/take_outs.py --find
 
   client-macos:
     # The client alone on a Mac, for both of its processors: built from the lock file with warnings refused,
