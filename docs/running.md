@@ -1121,6 +1121,8 @@ keeper to slow down on the way.
   beside the manifest (`...-g0.files.json.zst`), written once with it and
   read once by each reader, so the list a commit writes stays as small as
   the list of manifests (1.9 KiB at 190,000 files, where it was 4.5 MiB).
+  Since 1.0.3 both end with a sum of what they say, and one that fails it is
+  read as one that is not there.
   `scripts/table_files.py <table>` prints the whole list.
 - Retention takes a file out of a gathered manifest once its newest row is
   past, and writes that manifest again without it.
@@ -1313,7 +1315,8 @@ For `siglake query`:
 | `--storage-cache-mb` | 1500 | What questions read of index and data files, kept in memory between questions. |
 | `--storage-cache-range-kib` | 1024 | The longest range of a data file kept among them. A column of a row group read whole is megabytes, and what a scan reads of them pushes out everything else. It costs scans of the same long column asked at once more than a fifth of their answers, since they no longer share what they read, and has a reader of 8 GiB hold more than a GiB less under scans mixed with other questions. 0: a range of any length is kept. |
 | `--metadata-cache-mb` | 500 | Index directories and Parquet footers kept between questions. |
-| `--dictionary-cache-mb` | 256 | Dictionary blocks of the word index kept between questions. |
+| `--dictionary-cache-mb` | 256 | Dictionary blocks of the word index kept between questions, those of all tables together. |
+| `--tables-kept` | 4096 | Of the tables found through the catalog, how many are kept: of each its version, its list of files and what was counted of it, some 83 KiB for a small table and more for one of many files. Past that number those asked about longest ago are let go of when a question ends, none that a question holds among them; the next question about one finds it in the catalog again and pays what the first about any table does ([what a reader holds](#what-a-reader-holds)). The tables the reader was started with (`--table`) are neither counted nor let go of. 0: every table that was ever asked about. |
 | `--keep-no-data` | off | Keep nothing of the files' contents between questions: what the published warm figures are measured with. |
 | `--follow-ms` | 1000 | How often a newer version of each table is looked for. |
 | `--max-seconds` | 300 | The longest a question may run (504). Its asker is told within a tenth of a second of its being over, whatever the question is doing, and the reading of rows for it ends. It does not end the making of a plan, which goes on to its end on one processor: `--max-planning-seconds` bounds that. How soon processors are given back is under "What a question may take" in [sql-endpoint.md](sql-endpoint.md). |
@@ -1928,6 +1931,13 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   commit interval apart, and after a merge has ended it looks once more.
   Whoever stops a server to read the table it leaves waits for that, not for
   the last commit.
+- **Damaged lists of files**: `siglake_file_lists_passed_over`, and of a
+  reader `siglake_query_file_lists_passed_over`, count the times a list of a
+  table's files was there and could not be read, or did not count the rows it
+  says, and the manifests were read in its place. The log says which list of
+  which table, once a minute at the most. Nothing is wrong with the answers,
+  and the table's next commit or upkeep writes the list again. A count above
+  nothing says that something the store holds is not what was put there.
 - **The versions of a table without a catalog**:
   `siglake_looks_lost_after_put` counts the commits after which the
   version they began from was not in the store as it had been, and
@@ -3087,16 +3097,22 @@ To see what holds a server's or a reader's memory:
   ([long questions beside short ones](#long-questions-beside-short-ones)).
   A question whose answer is read slowly keeps the room of the row
   groups it has open until it ends or runs out of time (`--max-seconds`).
-- **An entry for each table it was ever asked about**, where it finds its
-  tables through the catalog: it lets go of none until it ends, and every
-  question reads the counters of all of them as it begins and as it ends. One
-  asker's `select 1` took 0.14 ms after one workspace, 42 ms after 1,000, 0.2
-  s after 4,000 and 1.0 s after 16,380, with the three tables of each asked
-  once, and the reader held 96 MiB, 376 MiB, 1.1 GiB and 4.0 GiB: some 21
-  microseconds a question and 82 KiB for a table. 1.0.1 and earlier have it
-  too. No setting removes it and a new reader starts empty: start one that
-  serves many workspaces anew from time to time, or give each reader of a
-  fleet a bounded set of them. The next release is to mend it.
+- **The tables it was asked about**, where it finds its tables through the
+  catalog, up to `--tables-kept` of them (4,096): the version, the list of
+  files and the counters of each, some 83 KiB for a table of one small file,
+  so some 330 MiB of 4,096 such. Past that number those asked about longest
+  ago are let go of. Asked about the three tables of 16,380 workspaces in
+  turn, a reader held 428 MiB, and a question took what it took of a reader
+  asked about one (`select 1` 0.14 ms, one row 0.37 ms); told to keep all of
+  them (0) it held 3.1 GiB and was as quick. The first question about a table
+  that was let go of finds it again as it is by then: with the table in an
+  object store a `count(*)` took 46 ms where it takes 0.35 ms of one that is
+  held, and one row 72 to 77 ms; on a local disk both took under a
+  millisecond. Where the same questions go about more tables than are kept,
+  `siglake_query_tables_let_go` rises with every one of them, and the number
+  is worth raising by what the reader's memory allows. Up to 1.0.2 a reader
+  kept every table and read the counters of all of them for each question,
+  0.9 s of it after 16,380 workspaces.
 - **What is not counted**: what is fetched from the store for an index and
   has not yet become sets of rows, what each stream of each question has
   set up, an answer being sent, and what the allocator holds beyond what is

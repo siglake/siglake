@@ -1,5 +1,94 @@
 # Changelog
 
+## 1.0.3, not yet released
+
+### New
+
+- **A most for the tables a reader keeps**, `--tables-kept`, 4,096 unless
+  told. Of the tables a reader found through the catalog, those asked about
+  longest ago are let go of past that number, each when no question holds
+  it; the tables it was started with are not counted and not let go of. Its
+  log says when that first happens. A question about one that was let go of
+  finds it in the catalog again, at the version it has by then, and pays
+  what the first question about any table pays: with the table in an object
+  store, 46 ms for a `count(*)` that takes 0.35 ms of a table that is held,
+  72 to 77 ms for one row, and on a local disk half a millisecond.
+  `siglake_query_tables_kept`, `_tables_kept_limit` and `_tables_let_go`
+  count them, as `/stats` does. 0 keeps every table, as before.
+
+### Fixed
+
+- **A reader that is asked about many workspaces stays as quick.** Every
+  question read the counters of every table its reader knew, as it began and
+  as it ended, and a reader knew every table it was ever asked about. A
+  question now counts what it does on the tables it reads and on no other,
+  and tables asked about long ago are let go of (`--tables-kept`, above).
+  One asker, each workspace's three tables asked about once, on 16 cores:
+
+  | workspaces asked about | `select 1` | one row of a small table | memory held |
+  |---|---|---|---|
+  | 1 | 0.15 ms | 0.35 ms | 97 MiB |
+  | 16,380, before | 851 ms | 987 ms | 4.0 GiB, 14.5 GiB at the most |
+  | 16,380 | 0.14 ms | 0.37 ms | 428 MiB |
+  | 16,380, with `--tables-kept 0` | 0.14 ms | 0.36 ms | 3.1 GiB |
+
+  A table held is some 83 KiB with three rows in it, so 4,096 of them are
+  some 330 MiB. The memory of the tables a question reads is still its own
+  matter: a list of a million files is held whole for as long as its table
+  is. 1.0.0, 1.0.1 and 1.0.2 have the fault.
+- **`--dictionary-cache-mb` is of all tables together, as it says.** Each
+  table a reader read kept that much for itself (256 MiB unless told), so a
+  reader of many could hold many times what it was told, and counted it once
+  in what it leaves for questions. So in every release that reads more than
+  one table.
+- **The first question about a table found through the catalog waits for no
+  connection of its own.** The tables of a bucket share a client of the
+  store: a first `count(*)` took 46 to 47 ms where it took 54 to 55, and the
+  first row of a table 92 ms where it took 101.
+- **A list of a table's files that was damaged in the store is noticed.** The
+  list a reader starts from (`metadata/current.files.json.zst` and a
+  version's own) was stored without a sum of what it says. A changed bit
+  mostly left no list, and the reader went by the table's manifests. It could
+  also leave another list: a file's smallest time was another, the file was
+  passed over, and a count over an hour came short with 200 and no word. Of
+  the 4,896 bits of the list of a table of eight files 1,898 made another
+  list, for 1.0.1 and 1.0.2 alike. The lists now end with a sum, four bytes,
+  which every release of this program compares, so writers may be moved to
+  this one in any order: with the published 1.0.1, 1.0.2-rc.4 and this
+  release taking turns as a table's writer and upkeep, in both orders and
+  with a catalog and without, readers of all three counted every row after
+  every turn. A list that fails its sum is as one that is not there. It is
+  said in the log and counted (`siglake_query_file_lists_passed_over` of a
+  reader, `siglake_file_lists_passed_over` of a server or a compactor). A
+  list that does not count the rows it says is passed over too, where it
+  failed the question (500). A list written before is read as it was, until
+  the table's next commit writes one with a sum; that of a gathered
+  manifest's files, until the manifest is gathered again. Nothing notices a
+  changed bit of a manifest or of a version's metadata, and what an earlier
+  release or a manifest said wrongly is carried into the next list.
+- **A question at fault is told so where it was told that the reader had
+  failed** (400 in the place of 500): `between` whose sides cannot be
+  compared, a stride of `array_slice` past what it takes, `nth_value(x, 0)`,
+  `min` and `max` of a map, a query in the place of a value in a row of
+  `values`, and an answer in JSON with a map whose keys are no text, which is
+  given as before as an Arrow stream, CSV or Parquet. The words name the
+  fault and mostly what to write instead.
+- **Questions that are in order are answered** where they were told that the
+  reader had failed: `map_entries` of a table's column of attributes; `lpad`
+  and `rpad` by a length below nothing, which is no text at all; and
+  `cast(cast(n as JSON) as bigint)` where rows are grouped or counted.
+  `cast(x as JSON)` is text, and an Arrow stream no longer says that it is
+  JSON.
+- **`lpad` and `rpad` no longer end the reader by a length of a column that
+  is past all measure.** `select count(lpad(body, severity_number *
+  1000000000000000, body)) from logs` ended it, over three rows as over a
+  million, since the room of all rows was asked for before any was looked at.
+  A length past 2,147,483,647 is the question's fault (400), and rows that
+  come to more than 2 GiB together are refused for memory (507), both before
+  room is asked for. So in every release. Rows that come to less, on many
+  threads at once, are as they were: see 1.0.2's list of what can end a
+  reader.
+
 ## 1.0.2, not yet released
 
 ### Moving from 1.0.1
@@ -3246,8 +3335,8 @@
   and reads the counters of all of them as a question begins and again as it
   ends, for the few that the question's `stats` say. No setting removes it,
   and a new reader starts empty: start one that serves many workspaces anew
-  from time to time, or give each reader of a fleet a bounded set of them. It
-  is for the next release to mend.
+  from time to time, or give each reader of a fleet a bounded set of them.
+  Mended in 1.0.3.
 - **A live tail, and a query language for metrics.** 1.0.0's list
   planned both for 1.0.2. Neither is in it, and no release is named for
   either: metrics are asked in SQL, and rows that came since a question
