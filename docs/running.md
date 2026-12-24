@@ -400,7 +400,7 @@ once: see "Requests sent again".
 | 404 | no table of that name (create it, or start the server with `--new-tables`) |
 | 413 | a body over 10 MiB as it arrives (`--max-body-mb`) or 256 MiB decompressed (`--max-decompressed-mb`); a gRPC message over 20 MiB (`--max-grpc-message-mb`); more than 1,048,576 rows in one request (`--max-request-rows`); rows that would repeat more than 128 GiB of what a resource, a scope or a metric says once, or one row of more than 128 MiB, all its columns together with what stands around it (`--max-row-mb`) ([the limits of a request](otlp-endpoint.md#the-body)). The line of the answer says which, with the sizes, and nothing of the request is stored |
 | 415 | neither protobuf nor JSON, or a content encoding that is not gzip, zstd or none; at a gRPC address, a content type that does not begin `application/grpc` |
-| 429 | send again: the server is well and has had no room for the request for four seconds (`--max-wait-secs`), or has been measuring others for as long, or the request's workspace has sent what it may (`--limits`) |
+| 429 | send again: the server is well and has had no room for the request for four seconds (`--max-wait-secs`), or has been measuring others for as long, the request's workspace has sent what it may (`--limits`), or the store takes none of its table's files (`--refused-uploads-mb`) |
 | 503 | send again: the server has as many tables open as it may, cannot open the table now, is stopping, or is still taking the same request |
 
 Over gRPC the same are `INVALID_ARGUMENT`, `UNAUTHENTICATED`,
@@ -1174,7 +1174,8 @@ For `siglake ingest`:
 | `--merge-fold-room-mib` | 8192, or half of the scratch disk where that is less; an eighth of the memory the process may use where the scratch place is in memory | What the folds of the process may have put by at one time. Less makes more files of a day, which are merged after; late rows that come to more than eight times this (64 GiB at the least) with every value written out, and to more than 64 times what they are stored, are not folded: see "Rows that come late". |
 | `--merge-keep-mb` | 4096 where the process may use 32 GiB or more; less below that | The most MiB of committed files kept in memory until their commit is merged, so that a merge reads nothing back from the store; the files a merge under way has taken are counted among them until it ends. Files that wait for their commit are kept up to as much again, counted apart, so the two are twice this at the most. Past either a file is not kept (of the committed, the oldest go), and its merge reads it from the store. A server that merges nothing keeps none. Below 32 GiB the default is a sixteenth of what the process may use, or a quarter of what it has beyond 16 GiB where that is more (512 at 8 GiB, 1,024 at 16, 2,048 at 24, for a container's limit; a machine without one goes by the memory its kernel says, which is a little under what it is sold as): what that is for and what it costs is under "An ingest server in a small container". |
 | `--batch-mb` | 512, or a seventh of the memory the process may use for each worker where that is less, three workers counted at the least: 438 at 3 GiB a worker for three and more; for one or two 146 at 3 GiB, 292 at 6 and 438 at 9 | The MiB of requests, as OTLP, a worker's batch ends at, where its rows are not `--batch-rows` before that: at 438 rows of under 876 bytes are, at 146 rows of under 292. A batch of longer rows is held over four times while it is written. One worker in 3 GiB wrote rows of 940 bytes a tenth slower at 146 than at 438 (of words 93,582 a second for 102,943, of random letters 130,162 for 143,972), in two to two and a half times the files, and held 1.4 GiB for 2.2 and 1.9. |
-| `--max-uploads-mb` | 4096, or an eighth of the memory the process may use where that is less | The most MiB of files on their way to the store at one time, of all the tables of a server together, beside their number, which is 32 for each table. A worker whose file finds no room waits. A file larger than this goes by itself. A file that its store refuses is tried until it is taken, and keeps its room: see "When the store fails". |
+| `--max-uploads-mb` | 4096, or an eighth of the memory the process may use where that is less | The most MiB of files on their way to the store at one time, of all the tables of a server together, beside how many are being sent, which is 32 for each table (one that waits to be tried again is not among them). A worker whose file finds no room waits. A file larger than this goes by itself. A file that its store refuses is tried until it is taken, and keeps its room: `--refused-uploads-mb` is what a table refused so may have of it. |
+| `--refused-uploads-mb` | a quarter of `--max-uploads-mb` | Once the store has taken none of a table's files for five seconds, refusing them, or for thirty without an answer (ten, where as many of its files as may be sent at once are), requests for that table are answered 429 while more MiB of files than this are on their way, those of every table together. 0: they are taken for as long as there is room for any request, and the server's other tables come to wait with that one. See "When the store fails". |
 | `--max-uncommitted-mb` | half of the disk the log is on | How much of the log may be behind rows written to the store and not yet committed to their tables. While commits cannot be made (the catalog away, the store refusing) a server goes on taking rows into its log; past this much its requests wait until commits are made again, so that the log's disk is not filled. Without a log, 65536. |
 | `--max-wait-secs` | 4 | How long a request may wait for room in a server whose memory for requests is all taken, before it is refused with 429 and `Retry-After: 1`, none of it taken. In a billion rows sent without pause the longest wait was 0.47 s (Hippodrome) and 0.63 s (the hard corpus), and none was refused; a server that is full, its workers held by what waits for a commit, answers within the four seconds where it left requests waiting for as long as that lasted. A request that has to be measured first ([the limits of a request](otlp-endpoint.md#the-body)) waits for that as long at the most, and after it for room as long again. 0 waits however long it takes. |
 | `--max-batch-age-secs`, `--commit-interval-secs` | 5, 5 | How soon rows can be asked. A server holds rows for as many seconds as the first before it writes their file, unless the file is full sooner, and commits what it has written every so many seconds as the second. A record sent by itself can be asked ten seconds after its acknowledgement: four sent in turn took 9.9 to 10.1 s, with a reader that looks for a new version every second (`scripts/readme_check.py`). Less of either is sooner, and where rows come few at a time it is more files and more commits for the same rows. |
@@ -1883,7 +1884,10 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   that is damaged").
   `siglake_refused_full` counts the requests told
   to send again because the server had no room for them in time: none
-  while all is well. `siglake_request_wait_max_ns` is the longest a request
+  while all is well. `siglake_tables_refused_by_store` is how many tables
+  have files that the store does not take, which is none unless something is
+  wrong with a table's place in it, and `siglake_refused_store` counts the
+  requests told to send again for that ("When the store fails"). `siglake_request_wait_max_ns` is the longest a request
   the server took had waited for room. `siglake_partial_success` counts
   the requests whose answer told their sender what had been mended in its
   earlier ones ([the answer](otlp-endpoint.md#the-answer)).
@@ -3575,7 +3579,11 @@ request the client has given up on.
   tried at a time, 200 ms after the last that was pushed back and twice as
   long after each one more, five seconds at the most, until one that is
   tried in its turn goes through. Then the rest go on together, and the
-  log says when this begins and when it ends. An upload that was under
+  log says when this begins and when it ends. A table whose uploads
+  alone are pushed back, for five seconds with none stored, has turns of its
+  own from then on, one try at a time, and the uploads of other tables to the
+  bucket do not wait for them; one that is being tried in the bucket's turns
+  holds up the next for two seconds at the most. An upload that was under
   way before the store pushed back and goes through afterwards ends
   nothing: a store that has too much takes some of what it is sent at
   once and refuses the rest. A request the store calls wrong (400) or
@@ -3654,23 +3662,32 @@ request the client has given up on.
   of a flush are named by its commit too: a server that is ended before it
   leaves them so, and one that ends at every start leaves them at each (14 GB
   a start in one case that is mended now).
-- **A table whose place in the store is refused for good** (its prefix, its
-  key, a full or read-only mount) holds up the server's other tables in time.
-  Its files are tried until they are taken, and keep their room among those on
-  their way to the store (`--max-uploads-mb`), which is one for the server;
-  its requests keep theirs in memory, which is one too. Once either is full
-  the other tables' files wait, and then requests are answered 429. Every row
-  that was answered 200 is in the log, and is committed once the store takes
-  files again. Two workers in 8 GiB came to it by 250 large requests to the
-  refused table; earlier releases, whose files on their way are counted by
-  their number alone, by 400. How soon goes by how full the files are. With
-  requests sixteen at a time and a pause between, the other table's files were
-  stored within 1.2 s until 48 requests had been sent to the refused table (840
-  MiB), waited from 64 on, and requests to the refused table were answered 429
-  from the 67th. Sent without a pause its files are larger, fill the room by
-  their bytes at 21 files where earlier releases go on to 32, and the other
-  table's wait sooner. Both committed every row within 5 s of the store taking
-  files again.
+- **A table whose files the store refuses** while it takes the other
+  tables' (its prefix or its key has a policy of its own, its mount is full or
+  read-only, or the store pushes back for that prefix alone) is told apart
+  from them. Its files are tried until they are taken, and wait in memory
+  among those on their way to the store (`--max-uploads-mb`), which is one
+  room for the server. Once the store has taken none of them for five seconds
+  (thirty where it does not answer at all, and ten where thirty-two of them
+  wait for that) the log says so, and when files of a quarter of that room are
+  on their way (`--refused-uploads-mb`) requests for the table are answered 429 with `Retry-After: 5`, before anything of
+  them is taken: 256 MiB of files with 8 GiB, which are some gigabytes of
+  requests, so a table that is sent little goes on for hours. The other tables
+  go on as they were. What the refused one had taken is written into files and
+  waits, all but the last quarter of the room, which is left to the others;
+  every row that was answered 200 is in the log. When the store takes a file
+  again, all that waits is stored and committed, and its requests are taken,
+  which is within five seconds. The table is not closed for want of requests
+  meanwhile. With two workers in 8 GiB, two tables were sent 40,000 records a
+  second each beside a third that was sent as many as the server took, whose
+  files were refused for ten minutes: the two were answered 40,003 a second
+  each and had 39,800 to 40,000 a second visible, never more than 5 s without
+  new ones, as in the same ten minutes with nothing refused; and the 8.0
+  million of the third that had been answered 200 were all in the table within
+  9 s of the end, each once. Until 1.0.3 such a table's files kept the places of a server's uploads and
+  its workers stood still behind them, its requests then took all the memory
+  there is for requests, and those of the other tables waited, were answered
+  429 and came to an eighth of their pace within a minute.
 
 `SIGLAKE_STORE_FAULTS` puts such failures into a program's store, to see
 this: `put=0.02,put-after=0.02,get=0.02,get-body=0.01,list=0.05,delete=0.1,stall=0.01,stall-ms=2000`

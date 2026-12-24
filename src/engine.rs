@@ -216,6 +216,16 @@ pub struct EngineArgs {
     /// larger than this goes by itself.
     #[arg(long, default_value_t = crate::metrics::an_eighth_at_most(4 << 10, crate::metrics::memory_bytes()) as usize)]
     pub max_uploads_mb: usize,
+    /// The MiB of files on their way to the store, of all the tables
+    /// together, past which the requests for a table are answered 429 while
+    /// the store takes none of that table's files: a quarter of
+    /// --max-uploads-mb unless told. A file the store refuses is held and
+    /// tried until it is taken; this is what keeps such a table from taking
+    /// the room of the others, whose files the store takes. 0: its requests
+    /// are taken for as long as there is room for any, and the other tables
+    /// then wait with it.
+    #[arg(long)]
+    pub refused_uploads_mb: Option<usize>,
     /// Threads for object-store and catalog I/O.
     #[arg(long, default_value_t = 4)]
     pub io_threads: usize,
@@ -626,13 +636,19 @@ fn merge_places(args: &EngineArgs) -> crate::merger::Places {
     }
 }
 
+/// What the tables of a server share of what waits for the store and for
+/// their commits.
+fn waiting(args: &EngineArgs) -> Arc<crate::sink::Waiting> {
+    crate::sink::Waiting::new(args.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB), args.merge_keep_mb << 20, args.max_uploads_mb).refusing_at(args.refused_uploads_mb)
+}
+
 impl Shared {
     /// For a server whose tables are all written as `args` say.
     pub fn new(args: &EngineArgs) -> Result<Shared> {
         Ok(Shared {
             busy: crate::pipeline::Busy::new(args.workers),
             merge_places: merge_places(args),
-            waiting: crate::sink::Waiting::new(args.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB), args.merge_keep_mb << 20, args.max_uploads_mb),
+            waiting: waiting(args),
             io: Threads::new(args.io_threads, "io")?,
             merge: Threads::new(args.merge_threads, "merge")?,
         })
@@ -704,7 +720,7 @@ impl Engine {
             metrics.clone(),
             done_tx,
             shared.map_or_else(
-                || crate::sink::Waiting::new(args.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB), args.merge_keep_mb << 20, args.max_uploads_mb),
+                || waiting(args),
                 |shared| shared.waiting.clone(),
             ),
         ));

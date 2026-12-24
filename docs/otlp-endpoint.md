@@ -421,6 +421,11 @@ told (`timeout`; its OTLP/HTTP exporter gives thirty, and the SDKs' ten
 for a batch), so that a sender is answered and does not give the request
 up without knowing what became of it.
 
+A request for a table whose files the store refuses, while as much of them
+waits as may (`--refused-uploads-mb`), is refused with 429 as well, at once
+and with `Retry-After: 5`: a server holds up no other table for one that
+cannot be stored.
+
 It is 429 and not 503 because the server is well and is asking its senders
 to slow down, where the other refusals for now are of a server that cannot
 take the request. A sender does the same with both: the OTLP specification

@@ -76,6 +76,12 @@ counters! {
     /// And the ones told to send again because their workspace had sent
     /// what it may for now (--limits).
     refused_limit,
+    /// And the ones told to send again because the store takes none of
+    /// their table's files and as much waits for it as may meanwhile
+    /// (--refused-uploads-mb); and how many tables the store refuses so now
+    /// (gauge).
+    refused_store,
+    tables_refused_by_store,
     /// Requests acknowledged with a partial success that told their
     /// sender what had been mended in its earlier ones.
     partial_success,

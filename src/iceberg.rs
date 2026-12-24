@@ -4177,7 +4177,7 @@ fn no_conditional_write(err: &object_store::Error) -> bool {
 
 /// An unconditional put of a uniquely named file, retried until it lands.
 async fn put_retry(store: &Store, key: &StorePath, body: Vec<u8>) {
-    let (body, pace) = (Bytes::from(body), crate::sink::Pace::of(store));
+    let (body, pace) = (Bytes::from(body), crate::sink::TablePace::of(store));
     let mut attempt = 0u64;
     // In its turn among the uploads to the store, while it pushes back.
     while let Err(err) = pace.tried(|| async { Ok(store.store.put(key, PutPayload::from(body.clone())).await?) }).await {
@@ -4194,7 +4194,7 @@ async fn put_large_retry(store: &Store, key: &StorePath, body: Bytes) {
     if body.len() <= 2 * PART_BYTES {
         return put_retry(store, key, body.to_vec()).await;
     }
-    let (mut attempt, pace) = (0u64, crate::sink::Pace::of(store));
+    let (mut attempt, pace) = (0u64, crate::sink::TablePace::of(store));
     while let Err(err) = pace.tried(|| crate::sink::put_multipart(store, key, body.clone(), PART_BYTES, 16)).await {
         attempt += 1;
         eprintln!("put {key} failed (attempt {attempt}): {err:#}");

@@ -2,6 +2,28 @@
 
 ## 1.0.3, not yet released
 
+### Fixed
+
+- **A table whose files the store refuses no longer holds up the server's
+  other tables.** Files that a store refuses are tried until it takes them.
+  In every release until now they kept the places of the uploads, the
+  table's workers waited behind them with rows in hand, its requests filled
+  the memory for requests, and the clock that closes a thread's log segments
+  waited for its full queue. Two tables sent 40,000 records a second each
+  beside one that was sent as many as the server took came to 4,800 a second
+  each within a minute of the third's files being refused. Where a store pushed
+  back for one table's prefix alone (503), its uploads also had the turns the
+  bucket's uploads take then, for as long as each try goes on, and the others
+  had no file stored for half a minute at a time.
+  Now a table of which the store has taken nothing for five seconds is told
+  apart: its requests are answered 429 once files of a quarter of
+  `--max-uploads-mb` wait for the store (`--refused-uploads-mb`; 0 never to),
+  its workers leave the last quarter of that room to the others, its uploads
+  have turns of their own, and no table's log segments wait for another's.
+  When the store takes files again, all that was taken is committed, once
+  ("When the store fails" in docs/running.md). New in `/metrics`:
+  `siglake_tables_refused_by_store` and `siglake_refused_store`.
+
 ### Changed
 
 - **A server that is told to stop says what it waits for, and begins no

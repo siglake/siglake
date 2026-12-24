@@ -665,6 +665,7 @@ pub struct Pipeline {
     tx: flume::Sender<Segment>,
     metrics: Arc<Metrics>,
     turns: Arc<Turns>,
+    refused: Arc<crate::sink::Refused>,
 }
 
 /// A pipeline's name out of the v7 UUID made for it, as its 32 characters:
@@ -697,18 +698,19 @@ impl Pipeline {
         // one name give two files one name.
         let node = pipeline_name(&uuid::Uuid::now_v7().simple().to_string());
         let busy = cfg.busy.clone().unwrap_or_else(|| Busy::new(cfg.workers));
+        let refused = uploader.refused().clone();
         let turns = Arc::new(Turns::of(Parts { node, cfg, props, rx, uploader, metrics: metrics.clone() }, busy));
         // The first worker takes what comes; the others begin when it is
         // more than the first keeps up with ([`Turns::queued`]).
         if !turns.begun.is_empty() {
             turns.begin(0);
         }
-        Ok(Pipeline { tx, metrics, turns })
+        Ok(Pipeline { tx, metrics, turns, refused })
     }
 
     /// A handle producers use to queue segments.
     pub fn sender(&self) -> SegmentSender {
-        SegmentSender { tx: self.tx.clone(), metrics: self.metrics.clone(), turns: self.turns.clone() }
+        SegmentSender { tx: self.tx.clone(), metrics: self.metrics.clone(), turns: self.turns.clone(), refused: self.refused.clone() }
     }
 
     /// The table's place as this pipeline's workers say it in the log.
@@ -729,12 +731,18 @@ pub struct SegmentSender {
     tx: flume::Sender<Segment>,
     metrics: Arc<Metrics>,
     turns: Arc<Turns>,
+    refused: Arc<crate::sink::Refused>,
 }
 
 impl SegmentSender {
     fn account(&self) {
         self.metrics.segments.fetch_add(1, Relaxed);
         self.metrics.queue_depth.fetch_add(1, Relaxed);
+    }
+
+    /// Whether the store takes the files the segments become.
+    pub(crate) fn refused(&self) -> &crate::sink::Refused {
+        &self.refused
     }
 
     /// Queue a segment from a plain thread, blocking while the queue is full.
@@ -777,7 +785,9 @@ impl SegmentSender {
     #[cfg(test)]
     pub(crate) fn to_a_queue(depth: usize) -> (SegmentSender, flume::Receiver<Segment>) {
         let (tx, rx) = flume::bounded(depth);
-        (SegmentSender { tx, metrics: Arc::new(Metrics::default()), turns: Arc::new(Turns::new(1, Busy::new(1))) }, rx)
+        let metrics = Arc::new(Metrics::default());
+        let refused = crate::sink::Refused::new("a queue".into(), metrics.clone(), crate::sink::Waiting::new(1, 0, 1));
+        (SegmentSender { tx, metrics, turns: Arc::new(Turns::new(1, Busy::new(1))), refused }, rx)
     }
 }
 
@@ -1197,7 +1207,7 @@ impl Worker {
             let name = self.turns.file_name(&self.node, self.id, late);
             // Where siglake 0.5 and Iceberg's own writers put a day's files.
             let directory = day.map_or(String::new(), |day| format!("day_ts={}/", date_of_day(day)));
-            self.uploader.submit(FileJob {
+            let job = FileJob {
                 relative_path: format!("data/{directory}{name}.parquet"),
                 sidecar: indexes.sidecar.map(|bytes| (format!("index/{name}.puffin"), bytes)),
                 summary: indexes.summary,
@@ -1208,6 +1218,13 @@ impl Worker {
                 max_ts_ns: info.max_ts_ns,
                 day,
                 tokens: shared.clone(),
+            };
+            // A worker whose file waits for as long as the store refuses its
+            // table's is none of those that hold rows meanwhile: it would
+            // else leave the server's other tables one worker each.
+            self.uploader.submit(job, &|aside| match aside {
+                true => self.turns.busy.end(),
+                false => self.turns.busy.begin(),
             });
             #[cfg(test)]
             if stands_still_after(&self.cfg.table).is_some_and(|(_, files)| self.uploader.handed.lock().unwrap().len() >= files) {
