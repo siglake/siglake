@@ -1185,12 +1185,20 @@ for each entry. Each is null where the row has no such map.
 `order by timestamp desc limit 100`, by `timestamp_ns` as well, with
 conditions an index or the time answers. Rows of one time come in no order
 of their own, and may come in another the next time. A second column to
-order by settles it: `order by timestamp_ns desc, span_id`. A list takes
-longer so than by the time alone, for every row that may be at the time of
-the last one kept is read, and that column of it. It takes far less than
-reading every row the conditions leave, but where they leave few or none:
-there the others are asked for after the newest, and a list takes some
-milliseconds more than if all were read at once.
+order by settles it: `order by timestamp_ns desc, span_id`. Every row that
+may be at the time of the last one kept is read for it, and that column of
+it, so most lists take longer so than by the time alone. What it saves is
+the reading of the other rows the conditions leave. Of a table of a billion
+rows, with no condition or by a word that millions of them hold, such a
+list takes a quarter to two thirds of the time that reading them all takes.
+It saves next to nothing where the conditions leave half the rows of a
+table of some millions, and nothing where neither an index nor the time
+answers a condition, for every row is looked through then. Three kinds of
+list are slower by some milliseconds, since the newest are looked at first
+and the others after them: one whose conditions leave a third of the rows,
+in every file (of 8 million rows 26 ms for 24 with the body, and 8 for 6
+with the time alone), one whose conditions leave some thousands of rows (23
+ms for 19), and one whose conditions no row holds (14 ms for 10).
 
 **Digests.** `md5(body)` gives text, 32 hexadecimal digits. `sha224`,
 `sha256`, `sha384` and `sha512` give binary, which JSON and CSV show as
