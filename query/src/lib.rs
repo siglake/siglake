@@ -23,6 +23,7 @@ pub mod held;
 pub mod index;
 pub mod kept;
 pub mod lanes;
+mod later;
 pub mod made_first;
 pub mod newest;
 pub mod pack;
@@ -1284,7 +1285,8 @@ impl Engine {
             // ([`written::SaidShort`]), and the one that takes a `limit` down
             // is kept from columns that are made first
             // ([`made_first::Limits`]). None goes on for a question that is
-            // given up ([`still_asked`]). After DataFusion's, one that tells each scan
+            // given up ([`still_asked`]). After DataFusion's, one that names the
+            // files of the scans of many ([`later`]), one that tells each scan
             // which maps of attributes it reads by key alone
             // ([`short::ByKey`]), and one by which a sort that keeps a few
             // rows is handed them as they are found ([`soon::KeptSoon`]).
@@ -1296,7 +1298,9 @@ impl Engine {
                 .with_analyzer_rules(still_asked::analyzing(datafusion::optimizer::Analyzer::new().rules))
                 .with_optimizer_rules(still_asked::optimizing(united::Said::behind(made_first::Limits::of(datafusion::optimizer::Optimizer::new().rules))))
                 .with_physical_optimizer_rules(still_asked::arranging(written::SaidShort::of(PhysicalOptimizer::new().rules)))
-                .with_default_features();
+                .with_default_features()
+                // What comes after it goes by what is beside each file of a scan.
+                .with_physical_optimizer_rule(Arc::new(later::Named));
             // Not by a reader told to read no copies: no scan is then told
             // what it reads by key, and every map is read from the map.
             let state = match options.short_copies && siglake::batch::short_copies_made() {

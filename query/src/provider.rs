@@ -1255,6 +1255,11 @@ impl LogsTable {
                 None => file,
             });
         }
+        let files = groups.into_iter().map(FileGroup::new).collect();
+        let files = match of_the_plan {
+            Some(state) => crate::later::stood_in_for(files, state),
+            None => files,
+        };
         let factory = Arc::new(Factory::new(self.asking(), self.footers.clone()).waiting_for(self.options.room.clone(), columns).holding(held));
         let mut source = ParquetSource::new(self.schema.clone()).with_parquet_file_reader_factory(factory).with_pushdown_filters(true).with_enable_page_index(true);
         if let Some(bytes) = self.options.predicate_cache {
@@ -1266,7 +1271,7 @@ impl LogsTable {
             source = source.with_predicate(predicate);
         }
         let config = FileScanConfigBuilder::new(self.url.clone(), Arc::new(source))
-            .with_file_groups(groups.into_iter().map(FileGroup::new).collect())
+            .with_file_groups(files)
             .with_projection_indices(projection)?
             .with_limit(limit)
             .with_batch_size(long.and_then(|long| long.read()))
@@ -1692,7 +1697,8 @@ impl LogsTable {
             if files.is_empty() {
                 continue;
             }
-            let plan = self.read_checked(state, files, wanted.clone(), time_filters, &[]).await?;
+            // It is run as it is: no rule of a plan's is to come to it.
+            let plan = crate::later::named(self.read_checked(state, files, wanted.clone(), time_filters, &[]).await?)?;
             // What the reading holds is counted to the question the plan is made for.
             let (plan, task) = few_at_once(plan, crate::held::task_of(state), self.options.best_groups)?;
             // The plan's streams are counted as their rows arrive, by twice
