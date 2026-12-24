@@ -500,7 +500,8 @@ enum Command {
         /// The most bytes of an answer's rows where it is sent whole, as
         /// they are sent: an answer of more is refused (507) once that many
         /// were made. The reader holds such an answer twice over while it
-        /// makes the reply, and as many of them as are asked for at once.
+        /// makes the reply (what a look at a table's attributes found, two
+        /// to four times), and as many of them as are asked for at once.
         /// An answer sent as its rows are read has no most. 0: no most.
         #[arg(long, default_value_t = siglake_query::server::ANSWER_BYTES)]
         max_answer_bytes: usize,
