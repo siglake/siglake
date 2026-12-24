@@ -511,7 +511,10 @@ pub struct Indexes {
     /// Whether a term an index's directory lists, with where its postings
     /// are, is read from there and not from its dictionary block.
     own_terms: bool,
-    kept: Mutex<KeptBlocks>,
+    /// The dictionary blocks kept, which may be those of other tables as
+    /// well, and which of them are this one's.
+    kept: Arc<DictionaryBlocks>,
+    table: u64,
     /// What is read of index files beyond their dictionary blocks, a term's
     /// rows and positions, kept between questions.
     slices: Option<Arc<Slices>>,
@@ -530,18 +533,36 @@ pub struct Indexes {
 /// Dictionary blocks kept between questions, as they are stored: a question
 /// about a term then needs no request to learn where the term's rows are,
 /// and none at all when the block's count of them is the answer. When the
-/// blocks pass `limit` bytes, those kept longest are let go.
+/// blocks pass `limit` bytes, those kept longest are let go, whichever
+/// table they are of: a reader's tables share one of these
+/// ([`Indexes::sharing_dictionary_blocks`]), and the limit is the reader's.
+/// Those of a table the reader let go of go as newer ones push them out.
+#[derive(Debug, Default)]
+pub struct DictionaryBlocks(Mutex<KeptBlocks>);
+
+impl DictionaryBlocks {
+    pub fn of(bytes: usize) -> Arc<DictionaryBlocks> {
+        Arc::new(DictionaryBlocks(Mutex::new(KeptBlocks { limit: bytes, ..KeptBlocks::default() })))
+    }
+
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, KeptBlocks>> {
+        self.0.lock()
+    }
+}
+
+/// A block, by table, index, row group and its place there.
+type BlockOf = (u64, u64, usize, usize);
+
 #[derive(Debug, Default)]
 struct KeptBlocks {
     limit: usize,
     bytes: usize,
-    /// By index, row group and block.
-    blocks: HashMap<(u64, usize, usize), Bytes>,
-    order: VecDeque<(u64, usize, usize)>,
+    blocks: HashMap<BlockOf, Bytes>,
+    order: VecDeque<BlockOf>,
 }
 
 impl KeptBlocks {
-    fn keep(&mut self, block: (u64, usize, usize), stored: &[u8]) {
+    fn keep(&mut self, block: BlockOf, stored: &[u8]) {
         if stored.len() > self.limit || self.blocks.contains_key(&block) {
             return;
         }
@@ -587,7 +608,8 @@ fn join(a: &[u8], b: &[u8]) -> Vec<u8> {
 
 impl Indexes {
     pub fn new(tail_bytes: u64) -> Self {
-        Indexes { open: Mutex::new(HashMap::new()), tail_bytes: tail_bytes.max(64), tails: Mutex::default(), open_by: Open::Whole, first: AtomicBool::new(false), runs: false, block_characters: true, own_terms: true, kept: Mutex::default(), slices: None, room: None, work: IndexWork::default(), #[cfg(test)] made_again: Mutex::default() }
+        static TABLES: AtomicU64 = AtomicU64::new(0);
+        Indexes { table: TABLES.fetch_add(1, Relaxed), open: Mutex::new(HashMap::new()), tail_bytes: tail_bytes.max(64), tails: Mutex::default(), open_by: Open::Whole, first: AtomicBool::new(false), runs: false, block_characters: true, own_terms: true, kept: Arc::default(), slices: None, room: None, work: IndexWork::default(), #[cfg(test)] made_again: Mutex::default() }
     }
 
     /// The same, counting in `pool` what answering holds: the sets of rows
@@ -622,10 +644,16 @@ impl Indexes {
     /// The same, keeping up to `bytes` of the dictionary blocks questions
     /// read, for the questions after them.
     pub fn keeping_dictionary_blocks(self, bytes: usize) -> Self {
-        Indexes { kept: Mutex::new(KeptBlocks { limit: bytes, ..KeptBlocks::default() }), ..self }
+        self.sharing_dictionary_blocks(DictionaryBlocks::of(bytes))
     }
 
-    /// How many dictionary blocks are kept, and their bytes.
+    /// The same, keeping them in `kept`, with those of other tables.
+    pub fn sharing_dictionary_blocks(self, kept: Arc<DictionaryBlocks>) -> Self {
+        Indexes { kept, ..self }
+    }
+
+    /// How many dictionary blocks are kept, and their bytes, with those of
+    /// the tables they are kept with.
     pub fn kept(&self) -> (usize, usize) {
         let kept = self.kept.lock().expect("kept dictionary blocks");
         (kept.blocks.len(), kept.bytes)
@@ -1304,7 +1332,7 @@ impl Indexes {
             let wanted: Vec<Section> = fetch.wanted.keys().copied().collect();
             for section in wanted {
                 let Section::Dictionary(g, b) = section else { continue };
-                match kept.blocks.get(&(index.id, g, b)) {
+                match kept.blocks.get(&(self.table, index.id, g, b)) {
                     Some(stored) => {
                         fetch.wanted.remove(&section);
                         fetch.held.insert(section, stored.clone());
@@ -1330,7 +1358,7 @@ impl Indexes {
             if kept.limit > 0 {
                 for (g, b) in &to_read {
                     if let Some(stored) = fetch.held.get(&Section::Dictionary(*g, *b)) {
-                        kept.keep((index.id, *g, *b), stored);
+                        kept.keep((self.table, index.id, *g, *b), stored);
                     }
                 }
             }

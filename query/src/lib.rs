@@ -1172,6 +1172,8 @@ pub(crate) struct Maker {
     options: Options,
     reads: Arc<Reads>,
     slices: Option<Arc<Slices>>,
+    /// The dictionary blocks its tables keep, all of them together.
+    dictionaries: Arc<index::DictionaryBlocks>,
     store_options: StoreOptions,
     env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
     /// The room its tables' scans share for the row groups they read.
@@ -1218,7 +1220,7 @@ impl Maker {
                     Some(false) => index::Open::Whole,
                     None => index::Open::FirstPast(options.index_first_past_bytes),
                 })
-                .keeping_dictionary_blocks(if options.keep_data { options.dictionary_cache_bytes } else { 0 })
+                .sharing_dictionary_blocks(self.dictionaries.clone())
                 .keeping_slices(slices.clone())
                 .counting(self.env.memory_pool.clone()),
             ),
@@ -1343,7 +1345,7 @@ impl Engine {
         crate::store::ranges_at_once(options.ranges_at_once);
         let scan_room = (options.scans_memory_bytes > 0).then(|| parquet_io::ScanRoom::watching(options.scans_memory_bytes, options.memory_high_bytes, siglake::metrics::rss_bytes));
         let lanes = lanes::Lanes::new(options.lanes.clone())?;
-        let maker = Arc::new(Maker { options: options.clone(), reads: reads.clone(), slices: slices.clone(), store_options, env: ctx.runtime_env(), room: scan_room.clone(), made: Default::default() });
+        let maker = Arc::new(Maker { options: options.clone(), reads: reads.clone(), slices: slices.clone(), dictionaries: index::DictionaryBlocks::of(if options.keep_data { options.dictionary_cache_bytes } else { 0 }), store_options, env: ctx.runtime_env(), room: scan_room.clone(), made: Default::default() });
         let registry = Arc::new(Registry::keeping(options.tables_kept));
         for (name, location) in tables {
             // A table the reader is started with is of the default

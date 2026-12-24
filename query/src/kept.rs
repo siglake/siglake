@@ -1035,6 +1035,39 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What is kept of dictionary blocks is the reader's allowance and not
+    /// each table's: asked about one table after another it holds no more.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tables_keep_their_dictionary_blocks_within_one_allowance() {
+        let dir = scratch("dictionaries");
+        let catalog = Catalog::memory();
+        let names: Vec<String> = (0..6).map(|n| format!("w{n}.logs")).collect();
+        for name in &names {
+            write(&mut written(&catalog, &dir, name).await, "only", 300).await;
+        }
+        let reader = |dictionary_cache_bytes: usize| Engine::with_catalog(&[], &Options { dictionary_cache_bytes, ..Options::default() }, Some(catalog.clone())).unwrap();
+        // A word few rows hold, which only a dictionary block tells of; asked twice, the block is had from memory.
+        let kept = async |engine: &Engine, name: &str| {
+            let answer = engine.run(&format!("select body from {name} where word_terms(body, '000007')")).await.unwrap();
+            assert_eq!(answer.rows(), 1);
+            answer.stats.as_object().unwrap().iter().find(|(key, _)| key.ends_with("dictionary_blocks_kept")).map_or(0, |(_, n)| n.as_u64().unwrap())
+        };
+        let held = |engine: &Engine| engine.tables()[0].1.indexes.kept();
+        let engine = reader(256 << 20);
+        assert_eq!((kept(&engine, &names[0]).await, kept(&engine, &names[0]).await), (0, 1));
+        let (blocks, bytes) = held(&engine);
+        assert!(blocks == 1 && bytes > 0);
+        // Room for two tables' and a half: of six, the last asked about are kept and the first is read again.
+        let engine = reader(bytes * 5 / 2);
+        for name in &names {
+            assert_eq!((kept(&engine, name).await, kept(&engine, name).await), (0, 1), "{name}");
+        }
+        let (blocks, held) = held(&engine);
+        assert!(blocks == 2 && held <= bytes * 5 / 2, "{blocks} blocks of {held} bytes");
+        assert_eq!((kept(&engine, &names[5]).await, kept(&engine, &names[0]).await), (1, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Two names of the catalog that read alike put together are two tables.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_name_with_a_dot_in_it_is_not_anothers() {
