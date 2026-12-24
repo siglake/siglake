@@ -1232,6 +1232,16 @@
     ]
   },
   {
+    "name": "a-merge-carries-over-differences-it-has-not-counted",
+    "file": "src/seg2.rs",
+    "by": "core: differences_carried_over",
+    "old": [
+      "        ensure!(ends as u64 == u64::from(self.rows) - 1, \"index: postings do not hold the rows their term has\");",
+      ""
+    ],
+    "new": ""
+  },
+  {
     "name": "pack-directory-checksum-not-held",
     "file": "src/pack.rs",
     "by": "core: cut_short",

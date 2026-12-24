@@ -2113,6 +2113,37 @@ mod tests {
         Directory::parse(&index[trailer.dir_offset as usize..(trailer.dir_offset + trailer.dir_len) as usize], &trailer).unwrap()
     }
 
+    /// A merge carries a term's rows over as the differences they stand in,
+    /// and does not walk them. So it counts them, and holds the last of them
+    /// to their row group: a term that says more rows than it has, or fewer,
+    /// is refused before it is written into another file, where nothing
+    /// could tell it from a term that has them.
+    #[test]
+    fn differences_carried_over_are_as_many_as_their_term_says() {
+        let term = |rows: u32, raw: &'static [u8]| TermRows { rows, first_row: 1_000, n_rows: 500, bitmap: false, raw: Cow::Borrowed(raw) };
+        // The rows 3, 5 and 205 of the row group.
+        let raw: &[u8] = &[3, 2, 0xc8, 0x01];
+        let (mut out, mut last) = (vec![9], 40);
+        term(3, raw).append_differences(100, &mut out, &mut last).unwrap();
+        assert_eq!((&out[..], last), (&[9, 0xa7, 0x08, 2, 0xc8, 0x01][..], 1_305));
+        let mut walked = Vec::new();
+        term(3, raw).for_each(|row| walked.push(row)).unwrap();
+        assert_eq!(walked, [1_003, 1_005, 1_205]);
+        for (rows, raw, why) in [
+            (2, raw, "do not hold the rows their term has"),
+            (4, raw, "do not hold the rows their term has"),
+            (1, raw, "do not hold the rows their term has"),
+            (2, &raw[..3], "end early"),
+            (3, &raw[..3], "do not hold the rows their term has"),
+            (1, &[0x83], "end early"),
+            (2, &[3, 0xf4, 0x03], "outside its row group"),
+            (2, &[3, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01], "too long"),
+        ] {
+            let said = term(rows, raw).append_differences(100, &mut Vec::new(), &mut 40).expect_err("rows that are not there").to_string();
+            assert!(said.contains(why), "{rows} rows in {raw:?}: {said}");
+        }
+    }
+
     fn slice<'a>(index: &'a [u8], span: &Span) -> &'a [u8] {
         &index[span.offset as usize..][..span.len as usize]
     }
