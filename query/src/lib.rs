@@ -39,6 +39,7 @@ mod still_asked;
 pub mod store;
 pub mod text;
 pub mod udf;
+mod united;
 pub mod whose;
 mod written;
 
@@ -1292,7 +1293,7 @@ impl Engine {
                 .with_config(config)
                 .with_runtime_env(env.build_arc()?)
                 .with_analyzer_rules(still_asked::analyzing(datafusion::optimizer::Analyzer::new().rules))
-                .with_optimizer_rules(still_asked::optimizing(made_first::Limits::of(datafusion::optimizer::Optimizer::new().rules)))
+                .with_optimizer_rules(still_asked::optimizing(united::Said::behind(made_first::Limits::of(datafusion::optimizer::Optimizer::new().rules))))
                 .with_physical_optimizer_rules(still_asked::arranging(written::SaidShort::of(PhysicalOptimizer::new().rules)))
                 .with_default_features();
             // Not by a reader told to read no copies: no scan is then told
