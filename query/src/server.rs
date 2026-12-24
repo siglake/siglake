@@ -1775,6 +1775,27 @@ where
 /// Where one table is told of: its name follows, as a question names it.
 const ONE_TABLE: &str = "/api/v1/tables/";
 
+/// The name that a part of a request's path says, where a byte may be said
+/// by its number (`%2F`). `None`: what that comes to is not text.
+fn named_in(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let (mut name, mut at) = (Vec::with_capacity(bytes.len()), 0);
+    while let Some(byte) = bytes.get(at) {
+        let figure = |at: usize| bytes.get(at).and_then(|byte| char::from(*byte).to_digit(16));
+        match (byte, figure(at + 1), figure(at + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                name.push((high * 16 + low) as u8);
+                at += 3;
+            }
+            _ => {
+                name.push(*byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8(name).ok()
+}
+
 /// Answer `request`, which [`handle`] has let through.
 async fn handled<B>(endpoint: Arc<Endpoint>, request: Request<B>) -> Result<Response<Body>, Infallible>
 where
@@ -1841,7 +1862,9 @@ where
             if let Some(Err(why)) = tokens.as_ref().map(|tokens| tokens.check_all(bearer.as_deref(), Right::Ask, [])) {
                 return Ok(denied(why));
             }
-            let name = path[ONE_TABLE.len()..].to_string();
+            let Some(name) = named_in(&path[ONE_TABLE.len()..]) else {
+                return Ok(unanswered(StatusCode::NOT_FOUND, "table", format!("no table is named {:?}: what its bytes come to is not text", &path[ONE_TABLE.len()..])));
+            };
             let workspaces = match engine.workspaces_asked(&format!("DESCRIBE {}", siglake_client::ask::quoted(&name))) {
                 Ok(workspaces) => workspaces,
                 Err(err) => return Ok(unanswered(StatusCode::NOT_FOUND, "table", format!("no table is named {name:?}: {err:#}"))),
@@ -2234,7 +2257,7 @@ mod tests {
             }
         }
         // One that is not there, and what is no name of a table.
-        for name in ["log", "acme.logs", "a.b.c.d", "logs%22", "logs/retention", ""] {
+        for name in ["log", "acme.logs", "a.b.c.d", "logs%22", "logs/retention", "", "logs%", "logs%2", "logs%+1", "logs%FF"] {
             let (status, reply) = sent(&open, Request::get(format!("/api/v1/tables/{name}")), "").await;
             assert_eq!((status, serde_json::from_str::<Value>(&reply).unwrap()["kind"].as_str()), (StatusCode::NOT_FOUND, Some("table")), "{name}: {reply}");
         }
@@ -2261,6 +2284,27 @@ mod tests {
         }
         assert_eq!(sent(&closed, Request::get("/api/v1/tables/logs"), "").await.0, StatusCode::UNAUTHORIZED);
         std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A name's letters are its own in the path too: a client says those a
+    /// path has a use for by their numbers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_is_told_of_whatever_the_letters_of_its_name() {
+        let dir = std::env::temp_dir().join(format!("siglake-query-odd-names-{}", std::process::id()));
+        let (at, _, _) = crate::short::tests::made(&dir, "logs").await;
+        let odd = ["a/b", "a b", "50%", "%2F", "who?", "a#b&c=d+e", "stra\u{df}e", ".."];
+        let names: Vec<&str> = odd.iter().copied().filter(|name| !name.contains('.')).collect();
+        let tables: Vec<(String, String)> = names.iter().map(|name| (name.to_string(), at.clone())).collect();
+        let endpoint = Endpoint::new(Arc::new(Engine::with_catalog(&tables, &crate::Options::default(), None).unwrap()), None, true, Limits::default());
+        for name in odd {
+            let (status, reply) = sent(&endpoint, Request::get(format!("{ONE_TABLE}{}", siglake_client::ask::in_a_path(name))), "").await;
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            match names.contains(&name) {
+                true => assert_eq!((status, reply["name"].as_str()), (StatusCode::OK, Some(name)), "{reply}"),
+                false => assert_eq!((status, reply["kind"].as_str()), (StatusCode::NOT_FOUND, Some("table")), "{name}: {reply}"),
+            }
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

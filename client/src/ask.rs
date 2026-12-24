@@ -864,7 +864,7 @@ impl Kept {
 /// How long `table` keeps its rows. A reader before 1.0.3 has no such
 /// address, and its reply is a failure like another.
 pub async fn kept(client: &Client, table: &str, retries: u32) -> Result<Kept, Failure> {
-    let mut reply = send(client, http::Method::GET, &format!("/api/v1/tables/{table}"), Some("application/json"), None, false, retries).await?;
+    let mut reply = send(client, http::Method::GET, &format!("/api/v1/tables/{}", in_a_path(table)), Some("application/json"), None, false, retries).await?;
     let body = reply.collect(MOST_REFUSAL).await?.unwrap_or_default();
     serde_json::from_slice(&body).map_err(|_| not_the_form(client, &reply, "a table"))
 }
@@ -990,9 +990,27 @@ pub fn quoted(table: &str) -> String {
     table.split('.').map(|part| format!("\"{}\"", part.replace('"', "\"\""))).collect::<Vec<_>>().join(".")
 }
 
+/// A name as one part of a request's path: every byte that a path may have
+/// a use for is said by its number, so that `/`, a space, `%` and `?` are the
+/// name's own.
+pub fn in_a_path(name: &str) -> String {
+    let said = |byte: u8| match byte {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => char::from(byte).to_string(),
+        byte => format!("%{byte:02X}"),
+    };
+    name.bytes().map(said).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_is_one_part_of_a_path_whatever_its_letters() {
+        for (name, said) in [("acme.logs", "acme.logs"), ("a/b", "a%2Fb"), ("a b", "a%20b"), ("50%", "50%25"), ("who?", "who%3F"), ("a#b\r\n", "a%23b%0D%0A"), ("stra\u{df}e", "stra%C3%9Fe"), ("", "")] {
+            assert_eq!(in_a_path(name), said);
+        }
+    }
 
     #[test]
     fn how_long_rows_are_kept_is_said_in_the_largest_unit_that_says_it() {

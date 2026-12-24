@@ -212,6 +212,11 @@ fn a_table_drawn_for_a_person_says_how_long_it_keeps_its_rows_where_the_reader_d
         assert!(ran.code == Some(0) && ran.out().contains("body") && ran.err.contains(said), "{seconds}: {ran:?}");
         assert_eq!(firsts(&fake), ["POST /api/v1/sql HTTP/1.1", "GET /api/v1/tables/acme.logs HTTP/1.1"]);
     }
+    // The name is the table's own, whatever letters a path has a use for are in it.
+    let fake = Fake::apart(vec![columns(), kept("3600")]);
+    let ran = ran(siglake(&["describe", "acme.a/b 5%?", "--endpoint", &fake.url(), "--format", "table", "--errors", "text"]), WAIT);
+    assert!(ran.code == Some(0) && ran.err.contains("for 1 hour"), "{ran:?}");
+    assert_eq!(firsts(&fake), ["POST /api/v1/sql HTTP/1.1", "GET /api/v1/tables/acme.a%2Fb%205%25%3F HTTP/1.1"]);
     let fake = Fake::apart(vec![columns(), kept("3600")]);
     let ran = asks(&fake, &["--format", "table", "--errors", "json"]);
     let said: Value = serde_json::from_str(ran.err.trim()).unwrap();
