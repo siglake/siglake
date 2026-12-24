@@ -1124,6 +1124,20 @@ pub(crate) mod tests {
             catalog.go_away(false);
             assert!(count(&engine, "never.logs").await.unwrap().contains(r#""n":0"#));
         }
+        // Away between the finding of one that was let go of and the reading of it.
+        let engine = Engine::with_catalog(&[], &Options { tables_kept: 1, ..Options::default() }, Some(catalog.clone())).unwrap();
+        for name in ["one.logs", "two.logs"] {
+            count(&engine, name).await.unwrap();
+        }
+        assert_eq!(has(&engine).await, ["two.logs"]);
+        let finder = Arc::new(Finder { catalog: catalog.clone(), maker: engine.maker.clone(), registry: engine.registry.clone() });
+        let namespace = Namespace { name: "one".to_string(), finder, finding: tokio::sync::Mutex::new(()) };
+        let found = namespace.find("logs").await.unwrap().unwrap();
+        assert!(found.snapshot().is_none());
+        catalog.go_away(true);
+        assert!(namespace.table("logs").await.unwrap().is_some());
+        assert_eq!(found.snapshot().map(|(_, rows, _)| rows), Some(3));
+        catalog.go_away(false);
         // Back, it is asked again: a table has moved on, and one is gone.
         let engine = Engine::with_catalog(&[], &Options { tables_kept: 1, ..Options::default() }, Some(catalog.clone())).unwrap();
         for name in ["one.logs", "two.logs", "three.logs"] {
@@ -1386,6 +1400,20 @@ pub(crate) mod tests {
                 assert!(std::time::Instant::now() < until, "measured again after every question: {names:?}");
             }
             assert_eq!(engine.registry.metadata_bytes(), engine.registry.all().iter().map(|kept| kept.table.metadata_bytes()).sum::<u64>());
+            // One that is still held by what a question left under way is measured once more when it no longer is.
+            let held = engine.registry.all()[0].table.clone();
+            engine.run(&format!("select max(body) from {} where word_terms(body, '000008')", names[0])).await.unwrap();
+            for _ in 0..3 {
+                engine.run("select 1").await.unwrap();
+                has(&engine).await;
+                assert_eq!(engine.registry.touched.lock().unwrap().len(), 1);
+            }
+            drop(held);
+            while !engine.registry.touched.lock().unwrap().is_empty() {
+                assert!(std::time::Instant::now() < until, "measured again for ever: {names:?}");
+                engine.run("select 1").await.unwrap();
+                has(&engine).await;
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1438,9 +1466,12 @@ pub(crate) mod tests {
         for (tables, kept) in [(0, 30), (20, 20), (1, KEPT_WHATEVER)] {
             let engine = Engine::with_catalog(&[], &Options { tables_kept_bytes: tables * each, ..Options::default() }, Some(catalog.clone())).unwrap();
             for name in &names {
-                count(&engine, name).await.unwrap();
+                assert_eq!(engine.run(&format!("select max(body) from {name} where word_terms(body, '000007')")).await.unwrap().rows(), 1);
             }
             assert_eq!(has(&engine).await, names[30 - kept..], "room for {tables}");
+            // What those let go of held of the other allowance is given back too.
+            let metadata: u64 = engine.registry.all().iter().map(|kept| kept.table.metadata_bytes()).sum();
+            assert!(metadata > 0 && engine.registry.metadata_bytes() == metadata);
             assert_eq!(engine.tables_kept_bytes(), (held(&engine), tables * each));
             assert_eq!(engine.tables_kept(), (4096, kept, 30 - kept as u64));
             each = held(&engine).div_ceil(kept as u64);
