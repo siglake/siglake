@@ -1057,6 +1057,13 @@ select sum(span_attributes_int['db.response.returned_rows']) from acme.traces
 select count(*) from acme.traces where resource_attributes_bool['k8s.node.spot'] = true
 ```
 
+A zero of a `_double` map is found by its sign where the index answers
+the condition, which is a fault of 1.0.2 as of 1.0.1: `= 0.0` gives the
+rows that hold `0.0` and not those that hold `-0.0`, though the two are
+equal in SQL and though the same condition gives both where the rows are
+read for it. `in (0.0, -0.0)` gives both. The changelog's entry for 1.0.2
+says, under "Not in it yet", where the index answers and what was run.
+
 A row that was sent no value of a type has no map of that type: its
 `span_attributes_bool` is null, and so is every key asked of it. That is
 so in every file and after every merge, and a file none of whose rows has
