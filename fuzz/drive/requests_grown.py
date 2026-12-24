@@ -37,6 +37,7 @@ SIGNALS = {
 }
 MESSAGES = {}
 MOST_ROWS, MOST_BODY, MOST_PLAIN = 1 << 20, 10 << 20, 256 << 20
+AT_WORK = 240  # the seconds a server that is still at work on them may take longer for the rows of a case: how long is said under "slowest"
 
 
 def load():
@@ -336,7 +337,7 @@ def attempt(programs, name, port, case, limit, reader_limit="6G", wait=60):
             server.committed(want, 20)
     seen.update({"status": statuses, "sent": sent, "rows": want})
     at = time.time()
-    done = server.committed(want, wait)
+    done = server.committed(want, wait, AT_WORK)
     seen["committed after"], seen["cpu"] = round(time.time() - at, 1), server.program.alive() and round(server.program.cpu() or 0, 1)
     if done is not None and w.get("times", 1) > 1 and want:
         end = time.time() + 15
@@ -565,7 +566,8 @@ def written(programs, name, port, limit):
         chunks = [body[i:i + 97] for i in range(0, len(body), 97)] if headers.pop("chunks", False) else None
         grpc = headers.get("content-type") == "application/grpc"
         if grpc:
-            # gRPC is spoken over HTTP/2, which this driver has not: the framing alone is what is tried
+            # gRPC is spoken over HTTP/2, which this driver has not: the framing alone is what is tried. A refusal is said in trailers, which
+            # it does not see: that nothing of two messages is stored is all it can ask.
             status, said = server.send(body, headers, "/opentelemetry.proto.collector.logs.v1.LogsService/Export")
         else:
             status, said = server.send(body, headers, "/v1/logs", chunks=chunks)
@@ -586,7 +588,7 @@ def written(programs, name, port, limit):
             fault = "server ended " + server.program.how()
             server.start()
             total = 0
-        elif status == 200 and rows is None and have in (0, 40):
+        elif status == 200 and rows is None and have in ((40,) if grpc else (0, 40)):
             fault = "taken, with bytes left out unsaid"
         elif status == 200 and rows is not None and have != rows:
             fault = "rows acknowledged and not there" if have < rows else "rows there more than once"

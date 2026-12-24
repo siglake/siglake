@@ -108,6 +108,7 @@ def burst(args, table, sql, askers, name, port):
             got[i] = (reply.status, reply.read())
         except (OSError, http.client.HTTPException) as e:
             got[i] = ("CUT", repr(e).encode())
+        base.REPLIES.add("question", *got[i])
     at = time.time()
     people = [threading.Thread(target=ask, args=(i,)) for i in range(askers)]
     for t in people:

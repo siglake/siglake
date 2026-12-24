@@ -348,9 +348,10 @@ def learn(candidates, workers, todo, done):
         if form.gives in ("Q", "F", "Y", "Z"):
             return whole(form.gives, x, "select", "")
         return f"select arrow_typeof({x}) as x from {CONSTANTS}"
-    replies = ask_all([once(f) for f in candidates], workers, todo, done)
+    asked = [once(f) for f in candidates]
+    replies = ask_all(asked, workers, todo, done)
     taken, refused, ended = [], {}, []
-    for form, (status, body) in zip(candidates, replies):
+    for form, sql, (status, body) in zip(candidates, asked, replies):
         if status == 200:
             if form.gives not in ("Q", "F", "Y", "Z") and not form.name.startswith("own"):
                 m = re.search(r'"rows":\[\{"x":"([^"\\]+)', body)
@@ -358,7 +359,7 @@ def learn(candidates, workers, todo, done):
                 form.gives = "B" if t == "Boolean" else "S" if t.startswith(("Utf8", "LargeUtf8", "Binary", "LargeBinary")) else "L" if "List" in t[:14] else "T" if t.startswith(("Timestamp", "Date", "Time")) else "I" if t.startswith(("Interval", "Duration")) else "R" if t.startswith("Struct") else "M" if t.startswith("Map") else "E"
             taken.append(form)
         elif status == "ENDED" or (isinstance(status, int) and status >= 500):
-            ended.append((form, status, body))
+            ended.append((form, status, body, sql))
         else:
             m = re.search(r'"error":"([^"]{0,150})', body)
             refused[form.name] = m.group(1) if m else str(status)
@@ -423,8 +424,8 @@ def main():
 
     todo, done, people = crew()
     known, refused, ended = learn(candidates, args.readers, todo, done)
-    for form, status, body in ended:
-        found.add(f"asked once {form.name}: {'ended' if status == 'ENDED' else f'status {status}'}", 1, {"said": body[:300], "name": form.name}, form.text)
+    for form, status, body, sql in ended:
+        found.add(f"asked once {form.name}: {'ended' if status == 'ENDED' else f'status {status}'}", 1, {"said": body[:300], "name": form.name}, sql)
     for _ in people:
         todo.put(None)
     for w in people:

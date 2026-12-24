@@ -197,6 +197,51 @@ def up(program, port, path, most=30):
     return False
 
 
+class Replies:
+    """How each question and each request was answered, by status and by the words of a refusal without its names and numbers. Kept only where
+    SIGLAKE_FUZZ_REPLIES names a directory: a file for each process there, so that a run that found nothing can still say what it was told."""
+
+    def __init__(self):
+        self.where, self.lock, self.pid = os.environ.get("SIGLAKE_FUZZ_REPLIES"), threading.Lock(), None
+        atexit.register(self.write)
+
+    def add(self, who, status, body=b""):
+        if not self.where:
+            return
+        words = ""
+        if status != 200:
+            said = body.decode(errors="replace") if isinstance(body, bytes) else body
+            m = re.match(r'\{"(?:error|message)":\s*"((?:[^"\\]|\\.)*)', said)
+            said = re.sub(r"[^\s\"']+\.(?:puffin|parquet|avro|ktp|json|zst|wal)\b|\w+://[^\s\"']+", "FILE", m.group(1) if m else said)
+            words = re.sub(r"\s+", " ", re.sub(r"'[^']*'?|`[^`]*`?|\\?\"[^\"]*\"?", "_", said))
+            words = re.sub(r"\d[\d.,]*", "..", words)[:70 if status == 400 else 160]
+        with self.lock:
+            if self.pid != os.getpid():  # a process of its own begins at nought
+                self.pid, self.seen, self.at = os.getpid(), collections.Counter(), 0
+            key = (who, str(status), words)
+            if key not in self.seen and len(self.seen) > 2000:
+                key = (who, str(status), "others")
+            self.seen[key] += 1
+            # A worker may be ended without a word, so what it knows is written as it goes.
+            if time.time() - self.at < 0.5 and not (status not in (200, 400) and self.seen[key] == 1):
+                return
+            self._write()
+
+    def write(self):
+        if self.where and self.pid == os.getpid():
+            with self.lock:
+                self._write()
+
+    def _write(self):
+        self.at = time.time()
+        with open(f"{self.where}/{self.pid}.new", "w") as f:
+            json.dump([[*key, n] for key, n in self.seen.items()], f)
+        os.replace(f"{self.where}/{self.pid}.new", f"{self.where}/{self.pid}.json")
+
+
+REPLIES = Replies()
+
+
 Answer = collections.namedtuple("Answer", "status seconds cpu peak body")
 
 
@@ -235,6 +280,11 @@ class Reader:
 
     def ask(self, sql, seconds=10, accept=None, whole=False):
         """Status is the reply's, or ENDED, CUT, TIMEOUT. `seconds` is the time the question is given, and is told the reader."""
+        answer = self._ask(sql, seconds, accept, whole)
+        REPLIES.add("question", answer.status, answer.body)
+        return answer
+
+    def _ask(self, sql, seconds=10, accept=None, whole=False):
         program = self.program
         program.forget_peak()
         cpu, at = program.cpu(), time.time()
@@ -299,8 +349,13 @@ class Server:
         self.program = Capped(f"{name}-{self.starts}", [*self.within, f"{programs}/siglake", "ingest", "--sink", self.table, "--wal-dir", f"{run}/wal", "--listen", f"127.0.0.1:{port}", "--workers", str(workers), "--ingest-threads", str(workers), *(["--shape", shape] if shape else []), *flags], limit, f"{run}/server.log", self.env)
         return up(self.program, port, "/healthz", most)
 
-    def send(self, body, headers=None, path="/v1/logs", timeout=60, chunks=None):
-        """The reply's status, or CUT, ENDED, TIMEOUT."""
+    def send(self, *what, **more):
+        """The reply's status, or CUT, ENDED, TIMEOUT, and the beginning of what was said."""
+        status, said = self._send(*what, **more)
+        REPLIES.add("request", status, said)
+        return status, said
+
+    def _send(self, body, headers=None, path="/v1/logs", timeout=60, chunks=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
             c.request("POST", path, iter(chunks) if chunks else body, {"content-type": "application/x-protobuf", **(headers or {})}, encode_chunked=bool(chunks))
@@ -323,17 +378,23 @@ class Server:
                 return float(line.split()[1])
         return None
 
-    def committed(self, rows, most=40):
-        """Wait until `rows` are committed. What was committed, or None where the server ended."""
-        end, have = time.time() + most, 0
-        while time.time() < end:
+    def committed(self, rows, most=40, at_work=0):
+        """Wait until `rows` are committed. What was committed, or None where the server ended. Past `most` seconds it is waited for as long
+        as it has work, a processor's half of the last five seconds, and `at_work` seconds at the longest: rows that come late are not lost."""
+        started = seen = time.time()
+        have, spent = 0, 0
+        while True:
             if not self.program.alive():
                 return None
-            have = self.metric("siglake_rows_committed") or have
-            if have >= rows:
-                break
+            have, now = self.metric("siglake_rows_committed") or have, time.time()
+            if have >= rows or now > started + most + at_work:
+                return int(have)
+            if now > seen + 5:
+                used = self.program.cpu() or 0
+                if now > started + most and used - spent < (now - seen) / 2:
+                    return int(have)
+                seen, spent = now, used
             time.sleep(0.03)
-        return int(have)
 
     def stop(self):
         self.program.stop()
@@ -365,10 +426,11 @@ class Found:
 
     def write(self):
         """One directory for each kind, and the table of them all."""
-        rows = []
+        rows, slugs = [], collections.Counter()
         for group, (size, what, text, times) in sorted(self.groups.items()):
             slug = re.sub(r"[^a-z0-9]+", "-", group.lower()).strip("-")[:80]
-            where = f"{self.out}/{self.target}-{slug}"
+            slugs[slug] += 1  # two kinds may differ by their signs alone
+            where = f"{self.out}/{self.target}-{slug}" + (f"-{slugs[slug]}" if slugs[slug] > 1 else "")
             os.makedirs(where, exist_ok=True)
             with open(f"{where}/input", "wb") as f:
                 f.write(text.encode() if isinstance(text, str) else text)

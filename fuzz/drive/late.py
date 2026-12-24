@@ -257,7 +257,7 @@ def attempt(args, name, port, w):
                     continue
                 watch.program = server.program
                 what["up after"] = round(time.time() - began, 1)
-            if not old and server.committed(total, 120) not in (total, None):
+            if not old and server.committed(total, 120, args.wait) not in (total, None):
                 faults.append("rows acknowledged and not committed")
             what["taken"], what["sending"] = got.count(200), round(time.time() - at, 1)
             for status in {s for s in got if s not in (200, 413, 429, 503)}:
