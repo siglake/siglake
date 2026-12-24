@@ -1,6 +1,7 @@
 """One file of a small table spoiled at a time: does a reader refuse it, or answer as before, and live?
 
     python3 stored.py PROGRAMS OUT [--minutes 60] [--beside PROGRAMS] [--lanes 12] [--only WORDS] [--seed N]
+    python3 stored.py PROGRAMS OUT --again FINDING/input [--beside PROGRAMS]
 
 Three tables: `written`, whose files have two row groups each; `merged`, of merged and unmerged files; and `packed`, of files of one row group
 and a pack of their common terms with its tally. All have everything else a reader asks of a table beside its rows: word indexes, keys of
@@ -8,9 +9,18 @@ attributes, lists of files. A trial changes one file, starts a reader by one of 
 what is known of the table, and puts the file back.
 
 `raw`: a bit, a byte, a run of nothing, bytes lost, a file cut short, empty or gone, as a disk or a store may leave it. An answer that is
-another than before and says nothing of it is a fault. `sealed`: numbers and texts under a checksum changed and the checksum made right
-again, as no disk does and a faulty writer may: then an answer may be another, and the reader has to live. For both a reader that ends, takes
-over `SECONDS` for a question that takes milliseconds, or holds over a GiB is a fault. With `--beside` each fault is tried on that build too.
+another than before and says nothing of it is a fault. `unsealed`: numbers and texts that stand under a checksum changed, and the checksum
+left as it was: the same is a fault, and a check that guards a few bytes of a large file is met as often as one that guards many. `sealed`:
+the same with the checksum made right again, as no disk does and a faulty writer may: then an answer may be another, and the reader has to
+live. For all a reader that ends, takes over `SECONDS` for a question that takes milliseconds, or holds over a GiB is a fault. With
+`--beside` each fault is tried on that build too.
+
+Where the file is one that says which files a table has, `siglake upkeep` is told to say what it would delete of the table as it then is
+(`--dry-run`). Where that is more than before, it is run, on a table that is made whole again afterwards: a fault where a file is gone that
+the newest version names.
+
+A fault keeps the spoiled file, and the table it was of once: `--again` puts both back where they lay, under the same SIGLAKE_FUZZ_ROOT, and
+asks. `--seed` draws the same trials again as far as a table's files allow, whose names are new each time: it does not find the same again.
 """
 import argparse
 import collections
@@ -27,6 +37,7 @@ import zlib
 
 import base
 import requests_grown as r
+import tablefiles
 
 SECONDS, MOST = 15, 1 << 30
 WORDS = ["alpha", "beta", "gamma", "delta", "omega", "retry", "closed", "opened"]
@@ -144,8 +155,10 @@ def numbers_altered(rng, text):
 
 
 def raw(rng, data):
-    how = rng.choice(["a bit", "a bit", "a byte", "a run of nothing", "bytes lost", "cut short", "empty", "gone"])
-    at = rng.randrange(max(len(data), 1))
+    how, size = rng.choice(["a bit", "a bit", "a byte", "a run of nothing", "bytes lost", "cut short", "empty", "gone"]), max(len(data), 1)
+    # Anywhere, or so near an end that every power of two is as likely: what says where all the rest is lies there, and is short.
+    near = min(int(2 ** (rng.random() * size.bit_length())), size)
+    at = rng.choice((rng.randrange(size), size - near, size - near, near - 1))
     if how == "a bit":
         return how, data[:at] + bytes([data[at] ^ 1 << rng.randrange(8)]) + data[at + 1:]
     if how == "a byte":
@@ -154,8 +167,8 @@ def raw(rng, data):
     return how, {"a run of nothing": data[:at] + bytes(min(long, len(data) - at)) + data[at + long:], "bytes lost": data[:at] + data[at + long:], "cut short": data[:at], "empty": b"", "gone": None}[how]
 
 
-def sealed_index(rng, data):
-    """One of the parts of an index file, its checksum made right."""
+def sealed_index(rng, data, sums):
+    """One of the parts of an index file, its checksum made right, or left. None where the part drawn has none."""
     size = struct.unpack("<I", data[-12:-8])[0]
     footer = json.loads(data[-12 - size:-12])
     blob = rng.choice(footer["blobs"])
@@ -163,17 +176,19 @@ def sealed_index(rng, data):
     body = data[at:end]
     if blob["type"] == "siglake-keys-table-v1":
         part, new = "table of keys", altered(rng, body[:-4])
-        new += struct.pack("<I", zlib.crc32(new))
+        new += struct.pack("<I", zlib.crc32(new)) if sums else body[-4:]
     elif blob["type"] == "siglake-keys-v1":
         part, new = "keys", altered(rng, body)  # whose sums are left as they were: judged as `raw` is
     elif body[-4:] == b"KIDS":
-        offset, length, _, version = struct.unpack("<QQIB", body[-25:-4])
+        offset, length, was, version = struct.unpack("<QQIB", body[-25:-4])
         directory = altered(rng, body[offset:offset + length])
-        if directory[-4:] == b"KRN1" and len(directory) > 12:
+        if directory[-4:] == b"KRN1" and len(directory) > 12 and sums:
             first = struct.unpack("<I", directory[-12:-8])[0]
             if first + 12 <= len(directory):
                 directory = directory[:-8] + struct.pack("<I", zlib.crc32(directory[-12 - first:-12])) + b"KRN1"
-        part, new = "directory", body[:offset] + directory + struct.pack("<QQIB", offset, len(directory), zlib.crc32(directory), version) + b"KIDS"
+        part, new = "directory", body[:offset] + directory + struct.pack("<QQIB", offset, len(directory), zlib.crc32(directory) if sums else was, version) + b"KIDS"
+    elif not sums:
+        return None
     else:
         part, new = "another part", altered(rng, body)
     grown = len(new) - len(body)
@@ -186,14 +201,14 @@ def sealed_index(rng, data):
     return part, data[:at] + new + data[end:-16 - size] + b"PFA1" + said + struct.pack("<II", len(said), 0) + b"PFA1"
 
 
-def sealed_pack(rng, data):
-    """The directory of a pack, or its tally."""
-    offset, stored, length, _, version = struct.unpack("<QIIIB", data[-25:-4])
+def sealed_pack(rng, data, sums):
+    """The directory of a pack, or its tally, whose checksum is made right or left."""
+    offset, stored, length, was, version = struct.unpack("<QIIIB", data[-25:-4])
     directory = zstd(data[offset:offset + stored], "-d")
     if rng.random() < 0.5:
         raw_new = altered(rng, directory)
         new = zstd(raw_new)
-        return "directory", data[:offset] + new + struct.pack("<QIIIB", offset, len(new), len(raw_new), zlib.crc32(raw_new), version) + data[-4:]
+        return "directory", data[:offset] + new + struct.pack("<QIIIB", offset, len(new), len(raw_new), zlib.crc32(raw_new) if sums else was, version) + data[-4:]
     # The tally is a frame that ends where the directory begins: its length is the last number the directory says.
     shift = value = 0
     tail = directory[-5:]
@@ -206,7 +221,7 @@ def sealed_pack(rng, data):
     if not tally:
         return None
     changed = altered(rng, tally)
-    frame = struct.pack("<II", len(changed), zlib.crc32(changed)) + zstd(changed)
+    frame = struct.pack("<I", len(changed)) + (struct.pack("<I", zlib.crc32(changed)) if sums else frame[4:8]) + zstd(changed)
     at = offset - value + len(frame)
     out, n = b"", len(frame)
     while n >= 0x80:
@@ -216,11 +231,13 @@ def sealed_pack(rng, data):
     return "tally", data[:offset - value] + frame + new + struct.pack("<QIIIB", at, len(new), len(directory), zlib.crc32(directory), version) + data[-4:]
 
 
-def sealed(rng, kind, data):
+def sealed(rng, kind, data, sums=True):
     if kind == "index":
-        return sealed_index(rng, data)
+        return sealed_index(rng, data, sums)
     if kind == "pack" and data[-4:] == b"KTPK":
-        return sealed_pack(rng, data)
+        return sealed_pack(rng, data, sums)
+    if not sums:
+        return None
     if kind == "list of files":
         said = zstd(data, "-d")
         return said and ("numbers", zstd(numbers_altered(rng, said)))
@@ -231,13 +248,16 @@ def sealed(rng, kind, data):
     return None
 
 
+LISTS = ("list of files", "manifest", "list of manifests", "metadata", "version hint")  # what says which files a table has
+
+
 class Lane:
     def __init__(self, args, i, found, lock, counted):
         self.args, self.i, self.found, self.lock, self.counted = args, i, found, lock, counted
         # Each has tables of its own, made and not copied: a table's files name one another by where they lie.
         self.rng = random.Random(args.seed * 1000 + i)
         self.tables = {name: make(args.programs, f"{args.label}-{i}-{name}", args.port + 50 + i, name) for name in MAKES}
-        self.known = {}
+        self.known, self.whole, self.tars = {}, {}, set()
 
     def ask(self, programs, table, flags, port):
         """What each question is told, whether the reader ended, the most it held."""
@@ -256,6 +276,51 @@ class Lane:
             return got, not reader.program.alive(), peak
         finally:
             reader.stop()
+
+    def upkeep(self, programs, table, *flags):
+        """What `siglake upkeep` says that it deletes, or would, by the kinds of file; its status."""
+        done = subprocess.run([f"{programs}/siglake", "upkeep", "--table", f"file://{table}", "--keep-secs", "0", *flags], capture_output=True, text=True, timeout=60)
+        try:
+            said = json.loads(done.stdout)
+        except ValueError:
+            return done.returncode, None
+        return done.returncode, [said[k] for k in ("data_files", "index_files", "metadata_files", "orphans")]
+
+    def deletes(self, programs, name, path, was, now):
+        """Whether upkeep over the table with its spoiled file deletes what the newest version has: the words of the fault, or nothing. It is run only
+        where it says of itself that it would delete more than of the table as it was made, and the table is then made whole again."""
+        table, dry = self.tables[name], ("--orphan-secs", "0", "--dry-run")
+        if (programs, name) not in self.whole:
+            self.put(path, was)
+            code, self.whole[programs, name] = self.upkeep(programs, table, *dry)
+            self.put(path, now)
+            if code or self.whole[programs, name] is None:
+                raise SystemExit(f"upkeep of a table as it was made ends with {code}")
+        _, would = self.upkeep(programs, table, *dry)
+        if would is None or not any(a > b for a, b in zip(would, self.whole[programs, name])):
+            return None
+        self.put(path, was)
+        self.tar(name)
+        self.put(path, now)
+        code, _ = self.upkeep(programs, table)
+        self.put(path, was)
+        lost = [x for x in tablefiles.looked_at(table)["amiss"] if "is not there" in x]
+        self.back(name)
+        return f"upkeep deletes files of the newest version and ends with {code}" if lost else None
+
+    def tar(self, name):
+        """The table as it was made, kept in OUT once: its files name one another by where they lie, so it is of use there only."""
+        tar = f"{self.args.out}/tables/{self.args.label}-{self.i}-{name}.tar"
+        if name not in self.tars:
+            os.makedirs(os.path.dirname(tar), exist_ok=True)
+            subprocess.run(["tar", "-C", self.tables[name], "-cf", tar, "."], check=True)
+            self.tars.add(name)
+        return tar
+
+    def back(self, name):
+        base.gone(self.tables[name])
+        os.makedirs(self.tables[name])
+        subprocess.run(["tar", "-C", self.tables[name], "-xf", self.tar(name)], check=True)
 
     def right(self, name, road):
         if (name, road) not in self.known:
@@ -283,7 +348,7 @@ class Lane:
     def go(self, end):
         rng = self.rng
         while time.time() < end:
-            name, how = rng.choice(sorted(self.tables)), "raw" if rng.random() < 0.4 else "sealed"
+            name, how = rng.choice(sorted(self.tables)), rng.choice(("raw", "raw", "sealed", "sealed", "unsealed"))
             table = self.tables[name]
             files = collections.defaultdict(list)
             for path in glob.glob(f"{table}/**/*", recursive=True):
@@ -302,22 +367,26 @@ class Lane:
                 road = "no tallies"  # with one, little else of a pack is read
             with open(path, "rb") as f:
                 was = f.read()
-            made = raw(rng, was) if how == "raw" else sealed(rng, kind, was)
+            made = raw(rng, was) if how == "raw" else sealed(rng, kind, was, how == "sealed")
             if not made or made[1] == was:
                 continue
             part, now = made
-            right = self.right(name, road)
+            right, gone = self.right(name, road), None
             try:
                 self.put(path, now)
                 got, ended, peak = self.ask(self.args.programs, table, ROADS[road], self.args.port + self.i)
-                sure = how == "raw" or part == "keys"  # no sum was made right
+                sure = how != "sealed" or part == "keys"  # no sum was made right
                 faults, became = self.judged(sure, got, ended, peak, right)
+                if kind in LISTS and (gone := self.deletes(self.args.programs, name, path, was, now)):
+                    faults.append(gone)
                 beside = None
                 if faults and self.args.beside:
                     there = self.ask(self.args.beside, table, ROADS[road], self.args.port + self.i)
                     if ROADS[road] and "unexpected argument" in there[0][0][1]:  # an older build may not have the switch
                         there = self.ask(self.args.beside, table, [], self.args.port + self.i)
                     beside = self.judged(sure, *there, right)
+                    if gone and (theirs := self.deletes(self.args.beside, name, path, was, now)):
+                        beside[0].append(theirs)
             finally:
                 self.put(path, was)
             with self.lock:
@@ -331,7 +400,8 @@ class Lane:
                     if self.counted["kept"]["files"] <= 400 and now is not None:
                         with open(keep, "wb") as f:
                             f.write(now)
-                    self.found.add(f"{fault}: {how}, {kind}, {part}", len(now or b""), {"road": road, "table": name, "file": os.path.relpath(path, table), "spoiled": keep, "asked": which, "told": [x for x in got if x[0] != 200][:1], "GiB": round(peak / base.GIB, 2), "beside": beside}, f"{road}\n{os.path.relpath(path, table)}\n{(which or [''])[0]}")
+                    self.found.add(f"{fault}: {how}, {kind}, {part}", len(now or b""), {"road": road, "table": name, "file": os.path.relpath(path, table), "spoiled": keep, "asked": which, "told": [x for x in got if x[0] != 200][:1], "GiB": round(peak / base.GIB, 2), "beside": beside},
+                                   json.dumps({"root": base.ROOT, "table": f"{self.args.label}-{self.i}-{name}", "tar": self.tar(name), "file": os.path.relpath(path, table), "spoiled": keep if now is not None else None, "road": road, "sure": sure, "lists": kind in LISTS}))
 
     @staticmethod
     def put(path, data):
@@ -340,6 +410,45 @@ class Lane:
             return
         with open(path, "wb") as f:
             f.write(data)
+
+
+def again(args):
+    """One finding once more: the table put back where it lay, asked as it was made and then with the spoiled file in it."""
+    with open(args.again) as f:
+        what = json.load(f)
+    if what["root"] != base.ROOT:
+        raise base.Refused(f"the table lay under {what['root']} and can be put back there alone: SIGLAKE_FUZZ_ROOT is {base.ROOT}. Nothing made, nothing removed")
+    name = what["table"].rsplit("-", 1)[1]
+    table, builds = f"{base.make(what['table'])}/t/logs", {"this": args.programs, **({"beside": args.beside} if args.beside else {})}
+    os.makedirs(table)
+    subprocess.run(["tar", "-C", table, "-xf", what["tar"]], check=True)
+    path = os.path.join(table, what["file"])
+    with open(path, "rb") as f:
+        was = f.read()
+    now = None
+    if what["spoiled"]:
+        with open(what["spoiled"], "rb") as f:
+            now = f.read()
+    bad = 0
+    for build, programs in builds.items():
+        lane = Lane.__new__(Lane)
+        lane.args, lane.i, lane.tables, lane.known, lane.tars = argparse.Namespace(**{**vars(args), "programs": programs}), 0, {name: table}, {}, set()
+        flags = ROADS[what["road"]]
+        right = lane.ask(programs, table, flags, args.port)
+        if "unexpected argument" in str(right[0][0][1]):  # an older build may not have the switch
+            right = lane.ask(programs, table, flags := [], args.port)
+        lane.whole = {}
+        try:
+            lane.put(path, now)
+            got = lane.ask(programs, table, flags, args.port)
+            faults, became = lane.judged(what["sure"], *got, [x for _, x in right[0]])
+            if what["lists"] and (gone := lane.deletes(programs, name, path, was, now)):
+                faults.append(gone)
+        finally:
+            lane.put(path, was)
+        print(json.dumps({"build": build, "faults": faults, "became": became, "told": [x for x in got[0] if x[0] != 200][:1]}), flush=True)
+        bad += build == "this" and bool(faults)
+    raise SystemExit(1 if bad else 0)
 
 
 def main():
@@ -353,11 +462,14 @@ def main():
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--port", type=int, default=30100)
     p.add_argument("--label", default="stored")
+    p.add_argument("--again", help="the `input` of a finding: this file of this table alone")
     args = p.parse_args()
     args.out = os.path.abspath(args.out)
     os.makedirs(args.out, exist_ok=True)
     base.root()
     r.load()
+    if args.again:
+        return again(args)
     began = time.time()
     found, lock, counted, wrong = base.Found(args.out, "stored"), threading.Lock(), collections.defaultdict(collections.Counter), []
 
@@ -376,10 +488,9 @@ def main():
     counted.pop("kept", None)
     for kind in sorted(counted):
         print(json.dumps({"kind": kind, **dict(counted[kind])}), flush=True)
-    rows = found.write()
-    if wrong or len(counted) < 2:
-        raise SystemExit(f"it did not run as it should: {wrong[:3]}")
-    raise SystemExit(1 if any(not x["allowed"] for x in rows) else 0)
+    for words in wrong:
+        found.broke(words)
+    found.end(len(counted) > 1)
 
 
 if __name__ == "__main__":
