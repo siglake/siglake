@@ -1227,6 +1227,44 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What a question leaves is cleared up after by a look at the tables it
+    /// named and at no other, in a reader that keeps nothing between
+    /// questions as well: there each question begins with it, and its asker
+    /// waits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_is_cleared_up_after_without_a_look_at_every_table() {
+        let dir = scratch("one-of-many");
+        let catalog = Catalog::memory();
+        let names: Vec<String> = (0..12).map(|n| format!("w{n}.logs")).collect();
+        for name in &names {
+            write(&mut written(&catalog, &dir, name).await, "only", 50).await;
+        }
+        let nothing = Options { keep_data: false, metadata_cache_bytes: 0, ..Options::default() };
+        for options in [Options::default(), nothing.clone(), Options { keep_data: true, ..nothing.clone() }, Options { metadata_cache_bytes: 500 << 20, ..nothing }] {
+            let keeps_none = options.metadata_cache_bytes == 0;
+            let engine = Engine::with_catalog(&[], &options, Some(catalog.clone())).unwrap();
+            let ask = async |name: &str| assert_eq!(engine.run(&format!("select max(body) from {name} where word_terms(body, '000007')")).await.unwrap().rows(), 1);
+            for name in &names {
+                ask(name).await;
+            }
+            assert_eq!(has(&engine).await.len(), names.len());
+            let through = engine.registry.gone_through.load(Relaxed);
+            for _ in 0..3 {
+                ask(&names[4]).await;
+                engine.run("select 1").await.unwrap();
+            }
+            while !engine.settling.idle() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            assert_eq!(engine.registry.gone_through.load(Relaxed), through, "keep_data {} and {} bytes", options.keep_data, options.metadata_cache_bytes);
+            // And what it keeps is what it was told to, of every table.
+            for (name, table) in engine.tables() {
+                assert_eq!(table.footers.held() + table.indexes.held().0 == 0, keeps_none, "{name}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The tables of one bucket are read by one client, each at its own
     /// place, as it would be by a client of its own.
     #[tokio::test]
