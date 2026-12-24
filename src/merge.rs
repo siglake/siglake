@@ -6972,7 +6972,7 @@ pub(crate) mod tests {
             let (_, blob) = index::puffin_blob(file).unwrap();
             within(file, blob) + blob.len() - TRAILER_LEN
         };
-        let damages: [(&str, &dyn Fn(&mut Vec<u8>)); 5] = [
+        let damages: [(&str, &dyn Fn(&mut Vec<u8>)); 6] = [
             ("the trailer", &|file| {
                 let at = trailer_at(file);
                 file[at + 2] ^= 1;
@@ -6983,6 +6983,12 @@ pub(crate) mod tests {
             }),
             ("the terms", &|file| {
                 let at = within(file, index::puffin_blob(file).unwrap().1) + 30;
+                file[at] ^= 1;
+            }),
+            // Read before the merge has met a term of any source.
+            ("the first terms", &|file| {
+                let block = Head::of_file("s", &Bytes::copy_from_slice(file), 3000).unwrap().directory.groups[0].blocks[0].dict.range();
+                let at = within(file, index::puffin_blob(file).unwrap().1) + (block.start + block.end) as usize / 2;
                 file[at] ^= 1;
             }),
             ("the table of keys", &|file| {
