@@ -5,9 +5,10 @@
 //! question in parts where the question gains by it: one that
 //! [`crate::shared::alone`] does not leave to one reader, of one table,
 //! forecast to read as much as the reader's floor or more
-//! ([`crate::provider::LogsTable::bytes_within`]), and that the table's
-//! list does not answer by itself ([`crate::shared::answered_whole`]). What
-//! follows is [`crate::Engine`]'s, where a question's plan is made:
+//! ([`crate::provider::LogsTable::bytes_within`]), that is not long to plan
+//! ([`PLANNED_BY_EACH`]), and that the table's list does not answer by
+//! itself ([`crate::shared::answered_whole`]). What follows is
+//! [`crate::Engine`]'s, where a question's plan is made:
 //!
 //! - Every peer at hand is asked for a part at once, before the reader
 //!   plans its own, which is part 0: a question that its indexes answer is
@@ -60,7 +61,9 @@
 //! that grows and shrinks is asked as it is.
 //!
 //! What the readers of a deployment hold of one another's questions is held
-//! to the rules of any question's. A part is a question where it is
+//! to the rules of any question's. A question past what its reader plans
+//! is refused before a peer is asked, and one that is long to plan is asked
+//! of nobody ([`PLANNED_BY_EACH`]). A part is a question where it is
 //! answered: planned within that reader's bound, counted, refused and
 //! given up as any other. What has come of the replies is counted to the
 //! question that asked ([`Read`]). Where it may hold no more for them, that
@@ -109,6 +112,17 @@ pub const LEFT_OUT: Duration = Duration::from_secs(5);
 /// parts, unless the reader is told: below it a question is one reader's,
 /// and costs no asking.
 pub const FLOOR: u64 = 1 << 30;
+
+/// The most a question that is asked in parts may take to plan, in the
+/// seconds a reader reckons it by (`--max-planning-seconds`,
+/// [`crate::chains::Room`]): every reader makes a plan of the whole question
+/// for its part. A longer one is the asked reader's own. It gains little by
+/// parts, and what its plan holds is counted by nothing: questions pass the
+/// bound a reader has unless it is told that take all the memory of one of
+/// 8 GiB, and asked in parts such a question would end every reader of the
+/// deployment where it ends one. At this none was seen to hold more than 2
+/// GiB ("What a question may take" in docs/sql-endpoint.md).
+pub(crate) const PLANNED_BY_EACH: f64 = 1.0;
 
 /// How long a connection to a peer is waited for. Peers are a deployment's
 /// own readers, a network's hop away: one that is not reached in this is
@@ -780,6 +794,12 @@ pub(crate) struct Divided {
     pub(crate) here: AtomicUsize,
     /// What the peers' parts said they took ([`Divided::told`]).
     took: Took,
+    /// The turn of a part whose plan is made while the answer is worked
+    /// out, its peer having been lost: one is made at a time, however many
+    /// are lost at once. What a plan takes to be made is bounded for each
+    /// question ([`crate::chains`]) and counted to none, so a question of
+    /// eight parts would take it seven times over.
+    plans: tokio::sync::Mutex<()>,
 }
 
 /// What the parts of a question that its reader's peers answered took, as
@@ -801,7 +821,7 @@ pub(crate) const PLANNED: [&str; 5] = ["files", "row_groups", "rows", "bytes", "
 impl Divided {
     /// Of a question asked in `of` parts whose plan is cut at `cut`.
     pub(crate) fn of(of: usize, cut: Kind, at_their_ends: bool) -> Divided {
-        Divided { of, cut, at_their_ends, here: AtomicUsize::new(0), took: Took::default() }
+        Divided { of, cut, at_their_ends, here: AtomicUsize::new(0), took: Took::default(), plans: Default::default() }
     }
 
     /// How the question was asked: of how many parts, where its plan was
@@ -1292,7 +1312,10 @@ impl ExecutionPlan for PartExec {
                                     // alone and says its own fault, if it
                                     // has one.
                                     asks.runs_here(&divided);
-                                    let ours = here(context.clone()).await.map_err(|err| lost(format!("{why}; and this reader did not run the part in its place: {err}")))?;
+                                    let turn = divided.plans.lock().await;
+                                    let ours = here(context.clone()).await;
+                                    drop(turn);
+                                    let ours = ours.map_err(|err| lost(format!("{why}; and this reader did not run the part in its place: {err}")))?;
                                     reading = Reading::Ours(ours);
                                 }
                             }
@@ -1822,6 +1845,48 @@ mod tests {
             asks.gave_none(&peer, &none);
             assert_eq!((asks.at_hand().len(), pool.reserved()), (1, 0));
         }
+    }
+
+    /// However many parts are lost at once as the answer is worked out,
+    /// this reader makes the plan of one of them at a time, and runs them
+    /// beside one another.
+    #[tokio::test]
+    async fn the_parts_run_in_the_place_of_peers_are_planned_one_after_another() {
+        let (frames, batches) = reply();
+        let asking = Asking { sql: "select 1", bears: None, until: None };
+        // Each reply ends after its columns.
+        let asks = asks(replies(frames, 1));
+        let peer = asks.at_hand().remove(0);
+        let divided = Arc::new(Divided::of(6, Kind::States, false));
+        let (planning, most, run) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(tokio::sync::Barrier::new(5)));
+        let mut parts = Vec::new();
+        for part in 1..6 {
+            let coming = asks.ask(&peer, &asking, part, 6, 0, &BTreeMap::new(), &unbounded()).begun().await.unwrap();
+            let (planning, most, run, batch) = (planning.clone(), most.clone(), run.clone(), batches[0].clone());
+            let ran: Here = Arc::new(move |_task: Arc<TaskContext>| -> Pin<Box<dyn Future<Output = Result<SendableRecordBatchStream>> + Send>> {
+                let (planning, most, run, batch) = (planning.clone(), most.clone(), run.clone(), batch.clone());
+                Box::pin(async move {
+                    most.fetch_max(planning.fetch_add(1, Relaxed) + 1, Relaxed);
+                    for _ in 0..20 {
+                        tokio::task::yield_now().await;
+                    }
+                    planning.fetch_sub(1, Relaxed);
+                    // Its rows come when the others are being read as well.
+                    let schema = batch.schema();
+                    let rows = futures::stream::once(async move {
+                        run.wait().await;
+                        Ok(batch)
+                    });
+                    Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rows)) as SendableRecordBatchStream)
+                })
+            });
+            let columns = Arc::new(Schema::new(coming.schema.fields().clone()));
+            parts.push(given(PartExec::new(coming, columns, None, ran, divided.clone()).unwrap()));
+        }
+        for (gave, ended) in futures::future::join_all(parts).await {
+            assert!(ended.is_none() && lines(&gave) == lines(&batches[..1]), "{ended:?}");
+        }
+        assert_eq!((divided.here.load(Relaxed), most.load(Relaxed)), (5, 1));
     }
 
     #[tokio::test]

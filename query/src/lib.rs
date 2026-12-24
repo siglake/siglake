@@ -1894,26 +1894,34 @@ impl Engine {
         let functions = |name: &str| state.table_functions().contains_key(name);
         let options = state.config_options();
         let lowered = options.sql_parser.enable_ident_normalization;
-        let room = chains::Room::of(&state);
+        self.measured(&state, &statement, chains::Room::of(&state)).await?;
+        // While it is planned, the names it only calls for rows are known
+        // to the schemas the planner asks for them.
+        let called = only_called_for_rows(&statement, lowered, &functions, &options.catalog.default_catalog, &options.catalog.default_schema);
+        ONLY_CALLED.scope(called, self.framed(sql, state, statement, may)).await
+    }
+
+    /// Refuse `statement` where a plan of it is more than `room` has for it,
+    /// as it is written and by the columns of the tables it names
+    /// ([`chains::measured`]).
+    async fn measured(&self, state: &datafusion::execution::session_state::SessionState, statement: &datafusion::sql::parser::Statement, room: chains::Room) -> datafusion::error::Result<()> {
+        let lowered = state.config_options().sql_parser.enable_ident_normalization;
         let mut columns = std::collections::HashMap::new();
         let another = |name: &str| {
             let name = name.to_ascii_lowercase();
             let own = state.scalar_functions().get(&name).map(|function| function.name()).or_else(|| state.higher_order_functions().get(&name).map(|function| function.name()));
             own.is_some_and(|own| own != name)
         };
-        if chains::measured(&statement, room, lowered, &columns, &another)? > chains::KNOWN_PAST {
-            for table in state.resolve_table_references(&statement)? {
+        if chains::measured(statement, room, lowered, &columns, &another)? > chains::KNOWN_PAST {
+            for table in state.resolve_table_references(statement)? {
                 if let Ok(known) = self.ctx.table_provider(table.clone()).await {
                     let most = columns.entry(table.table().to_string()).or_default();
                     *most = known.schema().fields().len().max(*most);
                 }
             }
-            chains::measured(&statement, room, lowered, &columns, &another)?;
+            chains::measured(statement, room, lowered, &columns, &another)?;
         }
-        // While it is planned, the names it only calls for rows are known
-        // to the schemas the planner asks for them.
-        let called = only_called_for_rows(&statement, lowered, &functions, &options.catalog.default_catalog, &options.catalog.default_schema);
-        ONLY_CALLED.scope(called, self.framed(sql, state, statement, may)).await
+        Ok(())
     }
 
     /// [`Engine::asked`], with the names the statement only calls for rows
@@ -2088,12 +2096,13 @@ impl Engine {
     /// question is this reader's own, and nothing was asked of anybody:
     /// what it is tells so before any plan is made ([`shared::alone`]), it
     /// reads another table than one of the reader's, it is forecast to
-    /// read less than the reader's floor, or no peer is at hand. And where
-    /// the plan of its part has no place to cut, which the peers that were
-    /// asked meanwhile find of theirs, or is cut where the parts cost more
-    /// than one reader's plan ([`shared::Cut::alone`]). A question that the table's list
-    /// answers is answered by its whole plan here, and is not divided
-    /// either ([`shared::answered_whole`]).
+    /// read less than the reader's floor, no peer is at hand, or it is long
+    /// to plan ([`asking::PLANNED_BY_EACH`]). And where the plan of its part
+    /// has no place to cut, which the peers that were asked meanwhile find
+    /// of theirs, or is cut where the parts cost more than one reader's plan
+    /// ([`shared::Cut::alone`]). A question that the table's list answers is
+    /// answered by its whole plan here, and is not divided either
+    /// ([`shared::answered_whole`]).
     ///
     /// The order is the order of what each step costs. The peers are
     /// asked before this reader plans its own part: a question that the
@@ -2127,10 +2136,24 @@ impl Engine {
         }
         let scanned = self.scanned(&logical);
         let [(_, table)] = scanned.as_slice() else { return Ok(None) };
+        // Every reader plans the whole question for its part, and what a
+        // plan takes to be made nothing counts: one that is long to plan
+        // is this reader's own, which refuses it where it is more than a
+        // reader plans. It is told from its words where they show it, so
+        // that its plan is not arranged once more for this.
+        let few = chains::Room::of(&state).no_more_than(asking::PLANNED_BY_EACH);
+        let statement = chains::read(&state, asking.sql).map_err(Unanswered::of)?;
+        if self.measured(&state, &statement, few).await.is_err() || written::held(&logical, few).is_err() {
+            return Ok(None);
+        }
         // What its scan would be left with, as the plan's own rules leave
         // it: from that and the table's list, the most it could read.
+        let arranged = state.optimize(&logical).map_err(Unanswered::of)?;
+        if written::arranged(&arranged, few).is_err() {
+            return Ok(None);
+        }
         let mut filters = Vec::new();
-        state.optimize(&logical).map_err(Unanswered::of)?.apply(|node| {
+        arranged.apply(|node| {
             if let LogicalPlan::TableScan(scan) = node {
                 filters.extend(scan.filters.iter().cloned());
             }

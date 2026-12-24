@@ -1097,6 +1097,101 @@ async fn refused(reader: &Arc<Endpoint>, asked: Value) -> (StatusCode, String, S
     (status, said("kind"), said("error"))
 }
 
+/// Numbers that no row has, for a question to look for: `many` of them.
+fn listed(many: usize) -> String {
+    (1_000..1_000 + many).map(|n| n.to_string()).collect::<Vec<_>>().join(", ")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_is_refused_in_parts_as_the_reader_alone_refuses_it() {
+    for of in [2, 4] {
+        let readers = Readers::of("refused", of).await;
+        let (asker, alone) = (readers.asker().await, readers.alone().await);
+        let deep = format!("select service_name, count(distinct trace_id) as n from logs where {}severity_number > 0{} group by service_name", "(".repeat(3_000), ")".repeat(3_000));
+        let long = format!("select service_name, count(distinct trace_id) as n from logs where severity_number in ({}) group by service_name", listed(40_000));
+        // Refused before anyone is asked for a part of it, by the same words.
+        for (sql, status, kind, words) in [
+            ("select service_name, count(* from logs group by service_name", StatusCode::BAD_REQUEST, "question", ""),
+            ("select none_such, count(*) as n from logs group by none_such", StatusCode::BAD_REQUEST, "question", "none_such"),
+            ("select service_name, count(*) as n from none_such group by service_name", StatusCode::NOT_FOUND, "table", "none_such"),
+            ("insert into logs select * from logs", StatusCode::BAD_REQUEST, "question", ""),
+            ("create table more as select service_name, count(*) as n from logs group by service_name", StatusCode::BAD_REQUEST, "question", ""),
+            (&deep, StatusCode::BAD_REQUEST, "question", ""),
+            (&long, StatusCode::BAD_REQUEST, "question", "--max-planning-seconds"),
+        ] {
+            let (in_parts, whole) = (refused(&asker, json!({"query": sql})).await, refused(&alone, json!({"query": sql})).await);
+            assert_eq!(in_parts, whole, "{of} readers: {}", &sql[..sql.len().min(200)]);
+            assert_eq!((in_parts.0, in_parts.1.as_str(), in_parts.2.contains(words)), (status, kind, true), "{of} readers: {in_parts:?}");
+        }
+        assert_eq!(readers.taken().await, vec![0; of - 1], "{of} readers");
+        // One that fails as its rows are read fails wherever they are: what a peer says of its part
+        // is not the answer's, the part is run here, and this reader says what it says alone.
+        let cast = "select service_name, max(cast(body as bigint)) as n from logs group by service_name";
+        let (in_parts, whole) = (refused(&asker, json!({"query": cast})).await, refused(&alone, json!({"query": cast})).await);
+        assert_eq!((in_parts.0, &in_parts.1), (whole.0, &whole.1), "{of} readers: {in_parts:?}, {whole:?}");
+        assert!(in_parts.2.contains("ast") && whole.2.contains("ast"), "{of} readers: {in_parts:?}, {whole:?}");
+        // One whose time is over while a peer has not begun to reply.
+        let silent: Takes = Arc::new(|_| Box::pin(std::future::pending()));
+        let waits = readers.asker_with(Client::within(silent, None), LONG).await;
+        let asked = json!({"query": STATES, "timeout_ms": 400});
+        let (status, kind, _) = refused(&waits, asked).await;
+        assert_eq!((status, kind.as_str()), (StatusCode::GATEWAY_TIMEOUT, "time"), "{of} readers");
+        // None of it leaves a peer out, or anything behind.
+        settled(&asker).await;
+        let (rows, stats) = answered(&asker, STATES).await;
+        assert_eq!((sorted(rows), &stats["parts"]), (sorted(answered(&alone, STATES).await.0), &parts(of, "states", 0)), "{of} readers");
+        assert_eq!(asker.engine.questions_memory(), 0, "{of} readers");
+        readers.gone();
+    }
+}
+
+/// Each reader holds a part to its own bound of what is planned, and the
+/// asker the question to its own before anyone is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_is_planned_within_the_bound_of_the_reader_that_plans_it() {
+    let readers = Readers::of("planned", 2).await;
+    let alone = readers.alone().await;
+    let of_at_most = |seconds: f64| opened(&readers.dir, crate::Options { max_planning_seconds: seconds, ..of_streams(4) });
+    let looks_for = |many: usize| format!("select service_name, count(distinct trace_id) as traces from logs where severity_number in (9, {}) group by service_name", listed(many));
+    let sql = looks_for(9_000);
+    let whole = sorted(answered(&alone, &sql).await.0);
+    assert!(!whole.is_empty());
+    // A peer that plans less than its asker refuses its part, as it refuses the question asked of it.
+    let less = peer(of_at_most(0.3).await);
+    let (status, kind, words) = refused(&less, json!({"query": sql})).await;
+    assert_eq!((status, kind.as_str(), words.contains("--max-planning-seconds")), (StatusCode::BAD_REQUEST, "question", true), "{words}");
+    let asker = readers.asking(vec![("reader 1".to_string(), Client::within(takes(&less), None))], 0, LONG).await;
+    let (rows, stats) = answered(&asker, &sql).await;
+    assert_eq!((sorted(rows), &stats["parts"]), (whole.clone(), &parts(2, "states", 1)));
+    // That was for the question's sake, and the next is asked of it.
+    let (_, stats) = answered(&asker, STATES).await;
+    assert_eq!(stats["parts"], parts(2, "states", 0));
+    // An asker that plans less than its peers refuses the question, and asks none of them.
+    let asker_of = |engine: Engine| {
+        engine.asks_parts(Arc::new(Asks::of(readers.clients(), &Peers::of(SECRET.as_bytes()).unwrap(), 0, LONG)));
+        peer(engine)
+    };
+    let asker = asker_of(of_at_most(0.3).await);
+    let (status, kind, _) = refused(&asker, json!({"query": sql})).await;
+    assert_eq!((status, kind.as_str(), readers.taken().await), (StatusCode::BAD_REQUEST, "question", vec![0]));
+    let (_, stats) = answered(&asker, STATES).await;
+    assert_eq!((&stats["parts"], readers.taken().await), (&parts(2, "states", 0), vec![1]));
+
+    // One that a reader plans and that is long to plan is its own, however long it may take there: by
+    // what is written, by the plan made of it, and by that plan as it is optimized.
+    let steps = |many: usize| (1..=many).map(|n| format!("t{n} as (select case when a > 1 then a + 1 else a end as a, b from t{})", n - 1)).collect::<Vec<_>>().join(", ");
+    let cases = |many: usize| format!("with t0 as (select severity_number as a, length(body) as b from logs), {} select max(a) as a, max(b) as b from t{many}", steps(many));
+    let sets = |many: usize| format!("select count(*) as n, max(length(body)) as l from logs group by cube({})", (1..=many).map(|n| format!("severity_number + {n}")).collect::<Vec<_>>().join(", "));
+    let mut asked = 1;
+    for (seconds, sql, by_each) in [(10.0, looks_for(12_000), false), (0.0, looks_for(9_000), true), (0.0, looks_for(12_000), false), (10.0, cases(7), true), (10.0, cases(9), false), (10.0, sets(5), true), (10.0, sets(10), false)] {
+        let (rows, stats) = answered(&asker_of(of_at_most(seconds).await), &sql).await;
+        assert_eq!(sorted(rows), sorted(answered(&alone, &sql).await.0), "{}", &sql[..90]);
+        asked += u64::from(by_each);
+        assert_eq!((stats.get("parts").is_some(), readers.taken().await), (by_each, vec![asked]), "{seconds}: {}", &sql[..90]);
+    }
+    readers.gone();
+}
+
 /// What takes a request in the place of `endpoint` and replies as it does
 /// up to the columns of its part, and then as `then` makes of them: what
 /// comes, one after another, and whether the reply is cut short there or

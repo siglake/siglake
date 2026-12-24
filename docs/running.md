@@ -1883,6 +1883,8 @@ no asking. Above it, what is first done with the table's rows decides:
 | the latest or the earliest few rows by the table's time; a few rows whichever come first (`limit` with no order) | The asked reader's own. It reads only the files that can hold them, or stops when it has them, where every part would find as many of its own. |
 | rows with no count to stop at, sorted or not; a window; an aggregate that takes its rows in an order (`array_agg(body order by timestamp)`) | The asked reader's own: every row would cross to it. |
 | two tables, or one table read twice | The asked reader's own. Rows given in the question itself (`values`) are no table: a table set against those is asked in parts as above. |
+| one that is long to plan: more than a second, as a reader reckons it (`--max-planning-seconds`) | The asked reader's own: each reader would make a plan of the whole question for its part. No setting moves it. |
+| one row of a whole table that its list of files answers: `select count(*) from acme.logs` | The asked reader's own, with no row read. |
 
 An answer says which it was: its `stats` have `parts` where it was asked
 in parts ([what a reader says](#what-a-reader-says-of-it)), and not
@@ -2037,8 +2039,9 @@ release, not reached).
   met by every reader at once: rows that a step makes and nothing counts
   ([what can still end a
   reader](sql-endpoint.md#what-a-question-may-take)) can end each reader
-  that was asked for a part, where without peers they end one. Where
-  the askers are not all known, readers without peers keep what one of
+  that was asked for a part, where without peers they end one. Questions
+  whose plan may take that much are not asked in parts, by the second above.
+  Where the askers are not all known, readers without peers keep what one of
   them asks to one reader.
 - **Give the readers of a deployment the same settings.** Each holds its
   part to its own (`--max-planning-seconds`, `--questions-memory-mib`,

@@ -94,6 +94,11 @@ impl Room {
         state.config().get_extension::<Room>().map_or(Room::default(), |room| *room)
     }
 
+    /// The same, or that of `seconds` where that is less.
+    pub(crate) fn no_more_than(self, seconds: f64) -> Room {
+        Room(self.0.min(seconds / PLANNING_SECONDS))
+    }
+
     /// Whether `count` is no more than `most` allows. What comes to no number
     /// is more than any.
     pub(crate) fn has(self, count: f64, most: f64) -> bool {

@@ -1553,3 +1553,40 @@ async fn the_parts_sent_of_questions_of_a_table_that_is_there_answer_as_the_whol
     }
     assert!(differing.is_empty(), "{} of the questions were not answered in parts that were sent as whole:\n{}", differing.len(), differing.join("\n"));
 }
+
+/// Whatever a reader refuses of a question asked of it, it refuses of a
+/// part of the question, in the same words and of the same kind; and it is
+/// there for the next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_of_a_question_a_reader_refuses_is_refused_as_the_question_is() {
+    let dir = std::env::temp_dir().join(format!("siglake-parts-refused-{}", std::process::id()));
+    let peer = peer(reader(&dir).await);
+    let share = said(0, 2, when(), &BTreeMap::new());
+    let list = |many: usize| (0..many).map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+    let of = |what: String| format!("select service_name, count(distinct trace_id) as n from logs where {what} group by service_name");
+    let steps: Vec<String> = (1..=22).map(|n| format!("t{n} as (select struct(a, a) as a from t{})", n - 1)).collect();
+    for (sql, status, kind) in [
+        ("select from logs where".to_string(), StatusCode::BAD_REQUEST, "question"),
+        ("select none_such from logs".to_string(), StatusCode::BAD_REQUEST, "question"),
+        ("select count(*) from none_such".to_string(), StatusCode::NOT_FOUND, "table"),
+        ("insert into logs select * from logs".to_string(), StatusCode::BAD_REQUEST, "question"),
+        ("copy logs to 'file:///tmp/siglake-a-copy-that-is-never-made.parquet'".to_string(), StatusCode::BAD_REQUEST, "question"),
+        ("create external table more stored as parquet location 'file:///tmp/'".to_string(), StatusCode::BAD_REQUEST, "question"),
+        ("set datafusion.execution.batch_size = 1".to_string(), StatusCode::BAD_REQUEST, "question"),
+        // More than is planned: too deep, too long, and what doubles with each step.
+        (of(format!("{}severity_number > 0{}", "(".repeat(20_000), ")".repeat(20_000))), StatusCode::BAD_REQUEST, "question"),
+        (of(format!("{}true", "not ".repeat(20_000))), StatusCode::BAD_REQUEST, "question"),
+        (of(format!("severity_number in ({})", list(40_000))), StatusCode::BAD_REQUEST, "question"),
+        (format!("with t0 as (select body as a from logs), {} select count(*) from t22", steps.join(", ")), StatusCode::BAD_REQUEST, "question"),
+    ] {
+        let said = &sql[..sql.len().min(120)];
+        let whole = unanswered(&peer, Request::post("/api/v1/sql"), &json!({"query": sql}).to_string()).await;
+        let part = unanswered(&peer, as_a_peer(), &body(&sql, &share)).await;
+        assert_eq!((whole.0, whole.1.as_str()), (status, kind), "{said}: {whole:?}");
+        assert_eq!(part, whole, "{said}");
+    }
+    assert!(part(&peer, GATHERED[1].1, &share).await.rows() > 0);
+    settled(&peer).await;
+    assert_eq!((metric(&peer, "siglake_query_questions_under_way"), peer.engine.questions_memory()), (0, 0));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
