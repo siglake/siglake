@@ -15,6 +15,8 @@
 pub mod bound;
 pub mod chains;
 pub mod counts;
+#[cfg(test)]
+mod faults;
 pub mod forms;
 mod given_up;
 mod giving;
@@ -1343,6 +1345,7 @@ impl Engine {
                 .with_config(config)
                 .with_runtime_env(env.build_arc()?)
                 .with_physical_optimizer_rules(written::SaidShort::of(PhysicalOptimizer::new().rules))
+                .with_type_planner(Arc::new(udf::JsonIsText))
                 .with_default_features();
             // Not by a reader told to read no copies: no scan is then told
             // what it reads by key, and every map is read from the map.
