@@ -35,6 +35,7 @@ mod settle;
 pub mod shared;
 pub mod short;
 pub mod soon;
+mod still_asked;
 pub mod store;
 pub mod text;
 pub mod udf;
@@ -343,9 +344,10 @@ async fn plan_in(state: &mut datafusion::execution::session_state::SessionState,
     if !run || matches!(plan, datafusion::logical_expr::LogicalPlan::Explain(_)) {
         state.config_mut().set_extension(Arc::new(bound::NotRun));
     }
-    let plan = state.optimize(plan)?;
+    let _turn = still_asked::turn(state).await;
+    let plan = still_asked::aside(|| state.optimize(plan))?;
     written::arranged(&plan, chains::Room::of(state))?;
-    state.query_planner().create_physical_plan(&plan, state).await
+    still_asked::aside_of(state.query_planner().create_physical_plan(&plan, state)).await
 }
 
 /// Why a reader does not start with a table named `<workspace>.<table>`.
@@ -1249,6 +1251,7 @@ impl Engine {
         config = config.with_default_catalog_and_schema(own, siglake::server::DEFAULT_WORKSPACE);
         config.set_extension(Arc::new(chains::Room::of_seconds(options.max_planning_seconds)));
         config.set_extension(Arc::new(made_first::Parts::of(options.max_filter_parts)));
+        config.set_extension(Arc::new(still_asked::Turns::of(options.target_partitions)));
         config.options_mut().execution.parquet.pushdown_filters = true;
         // The table deals its row groups to the streams itself, more streams
         // than cores: DataFusion would gather them into one stream a core.
@@ -1278,7 +1281,8 @@ impl Engine {
             // its scans say them in a few words where they are long
             // ([`written::SaidShort`]), and the one that takes a `limit` down
             // is kept from columns that are made first
-            // ([`made_first::Limits`]). After DataFusion's, one that tells each scan
+            // ([`made_first::Limits`]). None goes on for a question that is
+            // given up ([`still_asked`]). After DataFusion's, one that tells each scan
             // which maps of attributes it reads by key alone
             // ([`short::ByKey`]), and one by which a sort that keeps a few
             // rows is handed them as they are found ([`soon::KeptSoon`]).
@@ -1287,8 +1291,9 @@ impl Engine {
             let state = datafusion::execution::SessionStateBuilder::new()
                 .with_config(config)
                 .with_runtime_env(env.build_arc()?)
-                .with_optimizer_rules(made_first::Limits::of(datafusion::optimizer::Optimizer::new().rules))
-                .with_physical_optimizer_rules(written::SaidShort::of(PhysicalOptimizer::new().rules))
+                .with_analyzer_rules(still_asked::analyzing(datafusion::optimizer::Analyzer::new().rules))
+                .with_optimizer_rules(still_asked::optimizing(made_first::Limits::of(datafusion::optimizer::Optimizer::new().rules)))
+                .with_physical_optimizer_rules(still_asked::arranging(written::SaidShort::of(PhysicalOptimizer::new().rules)))
                 .with_default_features();
             // Not by a reader told to read no copies: no scan is then told
             // what it reads by key, and every map is read from the map.
@@ -1827,8 +1832,14 @@ impl Engine {
     async fn framed(&self, sql: &str, state: datafusion::execution::session_state::SessionState, statement: datafusion::sql::parser::Statement, may: Option<&[String]>) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
         let reads = datafusion::execution::context::SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
         let plan = state.statement_to_plan(statement).await?;
-        let (plan, _) = made_first::planned(plan, chains::Room::of(&state), made_first::Parts::told(&state))?;
-        reads.verify_plan(&plan)?;
+        let (plan, size) = made_first::planned(plan, chains::Room::of(&state), made_first::Parts::told(&state))?;
+        if size > still_asked::LONG {
+            held::takes_long();
+        }
+        {
+            let _turn = still_asked::turn(&state).await;
+            still_asked::aside(|| reads.verify_plan(&plan))?;
+        }
         let frame = datafusion::dataframe::DataFrame::new(state, plan);
         #[cfg(test)]
         let may = may.filter(|_| !self.plan_unread.load(std::sync::atomic::Ordering::Relaxed));

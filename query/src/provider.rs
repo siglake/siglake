@@ -3441,6 +3441,7 @@ impl TableProvider for LogsTable {
     }
 
     async fn scan(&self, state: &dyn Session, projection: Option<&[usize]>, filters: &[Expr], limit: Option<usize>) -> Result<Arc<dyn ExecutionPlan>> {
+        crate::still_asked::still()?;
         self.scan_rows(state, projection, filters, limit, None).await
     }
 }

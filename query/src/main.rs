@@ -388,11 +388,13 @@ struct Common {
     long_nice: i32,
     /// The seconds a question may take to be planned, as they are reckoned
     /// before it is: one that would take longer is refused (400), and the
-    /// words say what of it is too much. A plan that is being made cannot be
-    /// ended, not by --max-seconds either, and holds a processor and memory
-    /// to its end: about half a GiB at the most as this is set, over a table of
-    /// few files, and more as it is raised. Each scan in a plan holds some 2 kB
-    /// beside that for each row group of its table. 0: a question is planned
+    /// words say what of it is too much. A reckoning, and no meter: most of
+    /// what comes near it holds half a GiB or less while it is planned, with
+    /// the allocator's huge pages off, and some questions hold several times
+    /// that; more as this is raised. Each scan in a plan holds some 2 kB beside
+    /// that for each row group of its table. A plan that is being made is ended
+    /// between two of its steps, by --max-seconds too, and not within one, which
+    /// has a processor and what it holds to its end. 0: a question is planned
     /// whatever it takes.
     #[arg(long, default_value_t = siglake_query::chains::DEFAULT_SECONDS)]
     max_planning_seconds: f64,
@@ -545,11 +547,11 @@ enum Command {
         limits: Option<std::path::PathBuf>,
         /// Threads beside those it answers with, which sleep until some of
         /// those have been in one turn of a question for half a second, as
-        /// the making of a costly plan is one, and are let in for them then,
-        /// so that others are answered meanwhile. As many more plans may be
-        /// made at once, and nothing counts what they hold: a reader of 8 GiB
-        /// with 64 was ended for its memory where one with none lived. Told
-        /// nothing, none.
+        /// working out a costly column over many rows is one, and are let in
+        /// for them then, so that others are answered meanwhile. With them an
+        /// ordinary question may, seldom, stand still until its time is over.
+        /// A question that is long to plan needs none: its plan is made beside
+        /// the threads that answer. Told nothing, none.
         #[arg(long)]
         spare_threads: Option<usize>,
         /// Say at `/healthz` that the reader is not well (503), to be started

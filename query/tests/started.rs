@@ -538,17 +538,18 @@ fn a_question_that_takes_more_than_the_reader_may_hold_is_given_up_and_the_other
     }
 }
 
-/// The making of a plan is one turn of a thread, and is not ended when its
-/// asker is gone: in 1.0.1 as many plans without an end as a reader had
-/// threads kept it from every answer after them. Here are eight,
-/// as many as it answers at once, of a reader with four threads and eight
-/// to spare. Half of their askers go, and the others are told that their
-/// time is over.
+/// One step of a plan's making is one turn of a thread, and is not ended when
+/// its asker is gone: in 1.0.1 as many plans without an end as a reader had
+/// threads kept it from every answer after them. Here are eight, as many as
+/// it answers at once, of a reader with four threads and none to spare. It
+/// plans four of them at once, each beside its threads. Half of their askers
+/// go, and the others are told that their time is over; and those that
+/// waited to be planned are gone with that.
 #[test]
 fn questions_whose_plans_have_no_end_keep_no_other_from_its_answer_and_the_reader_says_how_many_they_are() {
     // With the bounds as a reader has them untold, such a question is refused
     // before it is planned: this is of one that gets through all the same.
-    let reader = started("endless", &["--listen", "127.0.0.1:0", "--threads", "4", "--max-questions", "8", "--spare-threads", "8", "--unwell-at", "8", "--max-planning-seconds", "0", "--max-filter-parts", "0"], &[]);
+    let reader = started("endless", &["--listen", "127.0.0.1:0", "--threads", "4", "--max-questions", "8", "--unwell-at", "4", "--max-planning-seconds", "0", "--max-filter-parts", "0"], &[]);
     let steps = chain(20, &|i| format!("t{} as (select cast(cast(a as varchar) in ('1', '2') as int) as a, b from t{i})", i + 1), ", ");
     let endless = format!("with t0 as (select 1 as a, 2 as b), {steps} select a from t20 where a = 1 or false limit 1");
     let get = |path: &str| asked(reader.at, &format!("GET {path} HTTP/1.1"), &["host: localhost"], "");
@@ -576,7 +577,7 @@ fn questions_whose_plans_have_no_end_keep_no_other_from_its_answer_and_the_reade
         assert!(began.elapsed() < Duration::from_secs(20), "no other question is answered");
         std::thread::sleep(Duration::from_millis(20));
     }
-    while !get("/metrics").contains("\nsiglake_query_questions_left_at_work 8\n") {
+    while !get("/metrics").contains("\nsiglake_query_questions_left_at_work 4\n") {
         assert!(began.elapsed() < Duration::from_secs(20), "{}", get("/metrics"));
         std::thread::sleep(Duration::from_millis(20));
     }
