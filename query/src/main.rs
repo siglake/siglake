@@ -1045,7 +1045,7 @@ mod tests {
         // A name is given as http: what is behind it is reached at its addresses, which no
         // certificate is for. And what is no address of a name is refused in words that say so.
         let refused = asks_by_name(Some(&secret), "https://siglake-query-peers:7280", 1024, None).unwrap_err().to_string();
-        assert!(refused.contains("http://name:port") && refused.contains("service mesh"), "{refused}");
+        assert!(refused.contains("http://name:port") && refused.contains("is sealed with what their secret makes"), "{refused}");
         let refused = asks_by_name(Some(&secret), "siglake-query-peers:7280", 1024, None).unwrap_err().to_string();
         assert!(refused.contains("the peers' name") && refused.contains("siglake-query-peers:7280"), "{refused}");
     }

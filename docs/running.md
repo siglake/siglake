@@ -2147,11 +2147,13 @@ release, not reached).
   table each by itself, so while it is written parts are asked at versions a
   little before and after the one a reader holds. It keeps the lists of files
   of up to four such versions of a table, each until no part has been asked
-  at it for a minute. One of 190,000 files takes 101 MiB (measured), beside
-  the reader's metadata cache and not counted to any question. Those of all
-  tables together hold `--parts-versions-mib` at the most (256), and
-  `siglake_query_versions_for_parts_bytes` says what they hold now. A reader
-  without peers keeps none.
+  at it for a minute. One of 190,000 files takes 100 MiB (measured), beside
+  the reader's metadata cache and not counted to any question, and the first
+  part asked at it waits a tenth of a second while its files are put in the
+  order the parts are dealt by; of 2,500 files both are next to nothing.
+  Those of all tables together hold `--parts-versions-mib` at the most
+  (256), and `siglake_query_versions_for_parts_bytes` says what they hold
+  now. A reader without peers keeps none.
 - Every reader keeps what it has read for itself. A part may read from
   the store what the asked reader has in memory, and a question asked a
   second time is fast only where each part is read by the reader that
