@@ -1365,6 +1365,32 @@ mod tests {
         assert_eq!(crate::sink::rewrites_counted().left, left);
     }
 
+    /// What a version names goes before the version, and a keeper may be far
+    /// past it by the time another has listed the store: the version after it
+    /// has gone as well.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_version_that_another_keeper_has_retired_is_not_called_damaged() {
+        let dir = std::env::temp_dir().join(format!("siglake-upkeep-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        for name in ["a", "b", "c"] {
+            put(&store, &format!("data/{name}.parquet")).await;
+            put(&store, &format!("index/{name}.puffin")).await;
+            table.append(&[file(&store, name, 10)], None).await.unwrap();
+        }
+        // One keeper has read version 2, and another retires it, and those after it.
+        let whole = iceberg::version_refs(&store, Shape::Otel, 2, true).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        table.expire(unix_ms() as i64).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        retire(&store, Shape::Otel, Duration::ZERO, false, &mut Report::default()).await.unwrap();
+        assert_eq!(iceberg::versions(&store).await.unwrap(), [5]);
+        let held = Held { version: 2, live: HashSet::new(), others: HashMap::new() };
+        let named = named_by(&store, Shape::Otel, &whole, |_| true).await.unwrap();
+        assert!(!held.bears_out(&store, &whole, &named).await.unwrap());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// What a writer leaves that stopped between its put at a name upkeep
     /// had freed and its look: a version under the table's line. The table
     /// is opened and read at its newest version as before. The version
