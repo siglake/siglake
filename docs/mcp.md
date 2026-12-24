@@ -294,10 +294,12 @@ This revision has no `initialize`. One sent under the header
 refused as a method the revision has not, 404 with `-32601`, and the
 error names the versions that are served (`data.supported`): a client of
 an earlier revision that sends the new header sends this, and the error
-may be all it can show whoever set it up. The specification has no word
-for such a request, and this is the reader's choice: to answer it as the
-handshake of an earlier revision would be to contradict the version it
-names. `siglake mcp`, which has no header to go by, refuses one whose
+may be all it can show whoever set it up. The specification says that on a
+server of both kinds an `initialize` selects an earlier revision, and does
+not speak of one whose header names this one. To refuse it is the reader's
+choice: to answer it as the handshake of an earlier revision would be to
+contradict the version it names. `siglake mcp`, which has no header to go
+by, refuses one whose
 `_meta` names `2026-07-28` with the same error.
 
 The revisions that begin with `initialize` are answered too, a request by
@@ -541,7 +543,7 @@ in the reader's counts of questions.
 
 ### What it has been asked by
 
-`curl` 8.21.0, over HTTP/1.1 and over HTTP/2, in revision `2026-07-28`
+`curl`, over HTTP/1.1 and over HTTP/2, in revision `2026-07-28`
 and in `2025-11-25`: each status in the table above, the tools and the
 guide, a reader with tokens and one without, one told of an origin and
 one told not to answer the protocol. A call whose connection is closed

@@ -39,8 +39,8 @@
   "id": "L06",
   "name": "email",
   "what": "How many rows carry one address.",
-  "sql": "SELECT count(*) AS n FROM hippo WHERE log_attributes['email'] = 'Lily7@gmail.com'",
-  "duckdb": "SELECT count(*) FROM {T} WHERE log_attributes['email'] = 'Lily7@gmail.com'"
+  "sql": "SELECT count(*) AS n FROM hippo WHERE log_attributes['email'] = 'rdelacruz@example.net'",
+  "duckdb": "SELECT count(*) FROM {T} WHERE log_attributes['email'] = 'rdelacruz@example.net'"
  },
  {
   "id": "L07",

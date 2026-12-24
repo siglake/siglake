@@ -16,7 +16,8 @@ measured the same way on 20 December. Its Hippodrome figures are within 2%
 of these. Its sixteen operations took 38.7 ms warm where these took 27.2,
 since two counts of a planted word each made a request of the store where
 1.0.0's table needed none, and by them OpenSearch is ahead warm on eight
-operations of fifteen and not on six.
+operations of fifteen and not on six. Fully cached they took 7.5 ms where
+these took 6.6.
 
 ## The machine and the rule
 
@@ -92,8 +93,8 @@ they are from): a billion rows that could all be asked for after 2,152.3 s
 and whose merges had ended after 2,183.7 s, and each of the 57 questions
 cold and hot by the statistic above. The load time in the published file,
 2,363.7 s, has in it 180 s in which its script watches that no merge
-begins; they are taken off here, as the publisher's site takes them off.
-Its table of results gives 338 ms hot where this page has 344.4: the table
+begins; they are taken off here. Its table of results gives 338 ms hot where
+this page has 344.4: the table
 takes the faster of the two later tries of each round and then the median,
 its site and this page the median of each try first. The same publisher
 gives four more systems that are not in the table below. By the same
@@ -357,8 +358,9 @@ differ by as well: on arm64 all of it together is those few percent.
 
 By this measure the x86-64 programs are built for `x86-64-v3` from 18
 December on, and the arm64 programs stay at the baseline, where a newer one
-gains a few percent at most. The level is Intel's processors since Haswell
-of 2013 and AMD's since Excavator of 2015. Only the Rust is built for it:
+gains a few percent at most. The level is Intel's Core and Xeon
+processors since Haswell of 2013 and AMD's since Excavator of 2015. Only the
+Rust is built for it:
 the C in the programs, the allocator and zstd, is left at the baseline, so
 that nothing a program does before its first line needs the level, and that
 first line looks at the processor. On one without the level the program
@@ -407,7 +409,7 @@ table asked as the server left it.
 | those, cold | 208.2 ms | 2,356.8 ms |
 | those, warm | 94.3 ms | 1,237.2 ms |
 | the 16, fully cached | 11.3 ms | |
-| siglake over the same fifteen, cold and warm | | 202.5 ms, 89.4 ms |
+| siglake over the same fifteen, cold and warm | | 202.6 ms, 89.4 ms |
 | operations siglake is ahead on, cold and warm | | 15 of 15, 15 of 15 |
 | answers the same as the oracle's (siglake's: the first of each turn) | 16 of 16 | 15 of 15 |
 
@@ -480,7 +482,7 @@ cold, warm and fully cached:
 
 | release | Hippodrome's 57 | the sixteen operations |
 |---|---|---|
-| 1.0.1, 20 December | 137.7, 67.5, 20.8 | 119.4, 38.7, 7.5 |
+| 1.0.1, 20 December | 137.7, 67.5, 20.8 | 119.3, 38.7, 7.5 |
 | 1.0.0, 18 December | 140.1, 67.7, 20.7 | 124.2, 27.2, 6.6 |
 | 1.0.0-rc.1, 18 December | 138.4, 67.4, 20.4 | 118.8, 28.3, 7.0 |
 | 0.1.0-test.11, 17 December | 169.0, 77.3, 20.0 | 132.3, 29.7, 6.7 |

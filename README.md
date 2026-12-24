@@ -123,7 +123,10 @@ exporters:
 With no header, rows go to the workspace `default`. The Collector's
 OTLP/HTTP exporter as protobuf and as JSON, with gzip and with zstd, and
 its OTLP/gRPC exporter have each been checked against the server
-([docs/otlp-endpoint.md](docs/otlp-endpoint.md)).
+([docs/otlp-endpoint.md](docs/otlp-endpoint.md)). From its version 0.144.0
+the Collector calls these exporters `otlp_http` and `otlp_grpc`, and takes
+`otlphttp` and `otlp` as deprecated aliases; of `otlphttp` it says that it
+will be removed.
 
 On Kubernetes, `deploy/k8s` is a kustomize base with components for several
 tables, tokens and autoscaling by each program's own measure, and an overlay
@@ -234,8 +237,9 @@ tables, endpoints, settings or upgrade path. The 0.x source is at the tag
 Measured and supported today:
 
 - Linux on arm64 and on x86-64 (processors of the level `x86-64-v3`: Intel
-  since Haswell, AMD since Excavator), against Amazon S3; the figures above are
-  Graviton's. Google Cloud Storage (`gs://`) is taken wherever S3 is, and
+  Core and Xeon since Haswell, AMD since Excavator), against Amazon S3; the
+  figures above are Graviton's. Google Cloud Storage (`gs://`) is taken
+  wherever S3 is, and
   has been through the checks docs/running.md names, on one machine there.
   `file://` is there for a trial on one machine. Other stores have not
   been run.

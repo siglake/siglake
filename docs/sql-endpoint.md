@@ -222,8 +222,9 @@ before its first row as after it.
   `cast(x as varchar)` gives) are sent as `Utf8` and `Binary`, which every
   Arrow library reads. And every column is sent as one that may have no
   value.
-- **CSV** is as RFC 4180 has it, with lines that end in a line feed. The
-  first line is the columns' names. A number, a truth value or a time is
+- **CSV** is as RFC 4180 has it but for the end of a line, which is a line
+  feed alone. The first line is the columns' names. A number, a truth value
+  or a time is
   the text `cast(x as varchar)` gives in a question
   (`2025-12-21T03:14:49.111324Z` for a `Timestamp`); bytes are lowercase
   hex; a map, a list or a struct is the JSON the JSON answers have for it.

@@ -19,15 +19,19 @@ prototype's repository, before the code moved here.
 
 - **An object store.** S3 (`s3://bucket/prefix`) is what it is measured
   against; `file:///dir` is there for a trial on one machine. Credentials
-  come from the environment as the AWS SDK finds them: a role of the
-  machine or the pod is what the tests use. Google Cloud Storage
+  come from the environment: keys in `AWS_ACCESS_KEY_ID` and
+  `AWS_SECRET_ACCESS_KEY`, a web identity token, a container's
+  credentials, or the role of the machine or the pod, which is what the
+  tests use. The files under `~/.aws`, and so profiles and SSO, are not
+  read. Google Cloud Storage
   (`gs://bucket/prefix`) is taken wherever S3 is: how its credentials
   are found and what has been run there is under
   [Google Cloud Storage](#google-cloud-storage).
   A table with no catalog is kept by its own directory, and each of its
   versions goes to one writer by a write the store makes only where no
-  object has the name yet (`If-None-Match: *`). S3 and Google Cloud
-  Storage have it. Of a store that answers that it has no such write
+  object has the name yet. S3 has it (`If-None-Match: *`), and so has
+  Google Cloud Storage (`x-goog-if-generation-match: 0`). Of a store that
+  answers that it has no such write
   (501), a server says so: it ends when it is to make the table, and a
   commit is tried again each half second, with a line in the log that
   says so when it first fails and each minute after. Such a store takes
@@ -68,9 +72,11 @@ prototype's repository, before the code moved here.
   container is held to.
   The arm64 programs run on any ARMv8 processor. The x86-64 programs are
   built for the level `x86-64-v3` (AVX2, BMI2, FMA and what goes with
-  them): Intel's processors since Haswell of 2013 and AMD's since Excavator
-  of 2015, every Zen among them. On an older processor a program says what
-  it was built for and ends. Where a cloud's machine type may be placed on
+  them): Intel's Core and Xeon processors since Haswell of 2013 and AMD's
+  since Excavator of 2015, every Zen among them. Many of Intel's Pentium and
+  Celeron models of those years, and its Atom ones before Gracemont, do not
+  have it. On a processor without it a program says what it was built for and
+  ends. Where a cloud's machine type may be placed on
   processors of several generations, ask for Haswell or newer.
 
 ## The programs
@@ -645,8 +651,8 @@ their reader is asked under are not theirs to know.
   the name it was itself asked under (a proxy that keeps the outer
   `Host`, the reader on `127.0.0.1`), and a name of your own that leads
   to the reader's loopback address (one in the machine's own file of
-  names, `host.docker.internal` from a container, a name under
-  `.localhost`), is refused until the name is listed. So is a proxy
+  names, `host.docker.internal` from a container of Docker Desktop, a
+  name under `.localhost`), is refused until the name is listed. So is a proxy
   that asks under a name of its own making, as nginx does where its
   `proxy_pass` names a group of servers
   ([below](#what-stays-open-and-what-closes-it)).
@@ -2819,12 +2825,15 @@ told.
 
 An object sent in parts is in the store once its upload is ended, and a
 store keeps the parts of an upload that is neither ended nor given up: they
-are in no listing, and they are charged for. So an upload that a server or
+are in no listing of the bucket's objects (S3 lists such uploads apart,
+`aws s3api list-multipart-uploads`), and they are charged for. So an upload
+that a server or
 a compactor will not end it gives up: when one of its parts fails, when the
 merge it is for fails, and when what was sending it is let go of. Its parts
 that are on their way are let arrive first, for 10 s at the most: a store
-keeps a part that reaches it after its upload was given up, and the upload
-with it. Whatever was sending it waits for the giving up, its parts and the
+may keep a part that reaches it after its upload was given up, and the
+upload with it. Whatever was sending it waits for the giving up, its parts
+and the
 store's answer together, 10 s at the most, and then goes on: a file of rows
 is sent again, a merge has failed. The giving up goes on by itself for as
 long as the store's client allows a request (two minutes, and two more of
@@ -3582,8 +3591,8 @@ request the client has given up on.
   once and refuses the rest. A request the store calls wrong (400) or
   does not have (501, 505), or refuses for a condition, a permission or a
   missing object, is tried again by itself and puts nothing in turns. So
-  is a refusal inside a 200 under another code than the two S3 has for
-  it there (InternalError, SlowDown): the store's client cannot read it
+  is a refusal inside a 200 under another code than the two the store's
+  client looks for there (InternalError, SlowDown): it cannot read that
   as the answer, and ends with it as a request refused, with no status.
   A merge that fails leaves its sources as they were
   and is made again after a wait of its own: half a second after it first
@@ -3839,9 +3848,9 @@ What the store does otherwise than S3, and what is done about it:
   hold more than 200,000 files outside its gathered manifests, for
   which none is written: the files of a gathered manifest are listed
   beside it and do not count. In S3 and in a directory the list's name
-  is then deleted. Here it is not: the
-  store takes a name away on no condition, so a delete could take a
-  later version's list with it, and a name that is not there says
+  is then deleted. Here it is not: the store's client sends a delete
+  with no condition, though the store would take one, so a delete could
+  take a later version's list with it, and a name that is not there says
   nothing of the version it is not there as of, to keep an earlier
   version's list from being made under it. The name is written
   instead, as any version's list is and on the same condition, with no
@@ -3865,7 +3874,7 @@ What the store does otherwise than S3, and what is done about it:
   one absent name 60 in 0.7 seconds; of one name made and deleted turn
   about 30 in 2.2 seconds, 21 of them of a name that was there, the
   store having refused the other 9 writes; and 12 sent at once after
-  writes 1.3 seconds apart. It is for their having no condition that
+  writes 1.3 seconds apart. It is for being sent with no condition that
   they are not used, not for their pace.)
 
   A table's only writer sends one request for each write the store

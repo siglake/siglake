@@ -12,7 +12,8 @@
     on the name it was itself asked under (a proxy that keeps the outer
     `Host`, the reader on `127.0.0.1`), and a name of your own that
     leads to its loopback address (`host.docker.internal` from a
-    container among them), is refused (403) until the name is listed
+    container of Docker Desktop among them), is refused (403) until the name
+    is listed
     where the reader is started: `--allow logs.example.com`. So is a
     proxy that asks under a name of its own making: nginx sends what its
     `proxy_pass` names, which is the name of a group of servers
@@ -1576,8 +1577,8 @@
   name (the listing, under "Not held yet").
 - **A table whose manifest list the store gives short is refused, and
   no longer loses its files.** A manifest list is an Avro container, and
-  one that ends exactly where its header ends is a whole container of no
-  manifests. In 1.0.0 and 1.0.1 a writer that opened a table over such a
+  one that ends exactly where its header ends is read as a whole container
+  of no manifests. In 1.0.0 and 1.0.1 a writer that opened a table over such a
   list took it for a table of no files. A compactor started on the table
   took it, which is a commit. The commit kept the snapshot and its
   manifest list as they were; but the file list the compactor wrote of
@@ -1910,7 +1911,8 @@
   listener is out of reach of the rest of the reader.
 - **An upload in parts that will not be ended is given up in the store.** A
   store keeps the parts of an upload that is neither ended nor given up, in
-  no listing and charged for, until a rule of the bucket clears them. Three
+  no listing of the bucket's objects and charged for, until a rule of the
+  bucket clears them. Three
   ways left such parts behind. A file of rows, a manifest or a merge of
   files held in memory that was sent in parts and had one of them refused
   let go of that upload as it was, and began another. A merge of old files
@@ -1919,8 +1921,8 @@
   upload where it stood. Now each is given up: at the failure of a part,
   and by a task of its own when what was sending it is let go of. The
   parts of it that are on their way are let arrive first, for 10 s at the
-  most: S3 keeps a part that reaches it after its upload was given up, and
-  the upload with it. What was sending it waits for the giving up 10 s at
+  most: S3 may keep a part that reaches it after its upload was given up,
+  and the upload with it. What was sending it waits for the giving up 10 s at
   the most, its parts and the store's answer together, and goes on; the
   giving up goes on by itself. One failure is not held to those 10 s: the
   last part of an upload, where it is short of a whole part, is sent as
@@ -2035,8 +2037,8 @@
   alike. A request the store calls wrong (400) or does not have (501,
   505), or refuses for a condition, a permission or a missing object,
   puts nothing in turns; nor does a refusal inside a 200 under another
-  code than the two S3 has for it there (InternalError, SlowDown), which
-  the store's client cannot read as the answer and ends with as a
+  code than the two the store's client looks for there (InternalError,
+  SlowDown), which it cannot read as the answer and ends with as a
   request refused. While the store takes what it is sent nothing
   waits; after it has pushed back, an upload waits for the try before it.
 
@@ -3801,8 +3803,9 @@ answers that changed has its entry below.
   file list, of a table with more than 200,000 files outside its gathered
   manifests, has the list's name written with no bytes and the word on the
   object that it holds nothing, where S3 and a directory have the name
-  deleted: the store takes a name away on no condition, and a delete could
-  take a later list with it. Readers take that for no list, never for a
+  deleted: the store's client sends a delete with no condition, though the
+  store would take one, and a delete could take a later list with it.
+  Readers take that for no list, never for a
   table of no files, and none older than 1.0.1 meets it by `gs://`, which is
   new in this release; a 1.0.0 program that reaches the bucket by its
   S3-compatible endpoint says in a line that the list cannot be read and

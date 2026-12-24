@@ -86,13 +86,15 @@ curl -s host:4318/v1/logs -H 'content-type: application/json' -H 'siglake-worksp
       "traceId": "4bf92f3577b34da6a3ce929d0e0e4736", "spanId": "00f067aa0ba902b7"}]}]}]}'
 ```
 
-- A key is a field's name in lowerCamelCase (`timeUnixNano`); the name the
-  .proto file has (`time_unix_nano`) is taken too. A key that names no
-  field is passed over.
+- A key is a field's name in lowerCamelCase (`timeUnixNano`). The name the
+  .proto file has (`time_unix_nano`) is taken too, though the
+  specification calls it not valid. A key that names no field is passed
+  over.
 - `traceId`, `spanId` and `parentSpanId` are hexadecimal; other bytes are
   base64.
 - A 64-bit whole number is a string of digits or a number. An enum is its
-  number; its name (`SPAN_KIND_SERVER`) is taken too.
+  number; its name (`SPAN_KIND_SERVER`), which the specification does not
+  allow, is taken too.
 - A decimal is a number, or one of `"NaN"`, `"Infinity"` and `"-Infinity"`.
   A number is stored as the double nearest its digits, so that the digits
   an encoder writes for a double give that double again.
@@ -487,6 +489,10 @@ exporters:
     headers: {siglake-workspace: acme}
     tls: {insecure: true}
 ```
+
+From its version 0.144.0 the Collector calls these exporters `otlp_http`
+and `otlp_grpc`, and takes the names used here as deprecated aliases; of
+`otlphttp` it says that it will be removed.
 
 Each workspace's tables held what the Collector says it sent that exporter
 (5,000 log records, 4,000 spans, 6,000 points of gauges, sums and

@@ -6,27 +6,31 @@ Apache Iceberg table format and the OpenTelemetry protocol definitions, each
 used under the terms of the Apache License, Version 2.0, through
 dependencies from crates.io.
 
-bench/hippodrome-queries.json holds 57 queries of SearchBench
-(https://github.com/quickwit-oss/searchbench), Copyright 2026 SereneDB
-GmbH, under the Apache License, Version 2.0, and
-bench/hippodrome-published.json holds figures from result files kept there.
+No third party's program source is kept in this repository. These files
+hold third parties' text or data:
 
-bench/hippodrome-truth.json holds rows of the public log corpus of
-ClickHouse's TextBench (https://github.com/ClickHouse/TextBench), synthetic
-OpenTelemetry logs made with the OpenTelemetry demo application. The truth
-files under bench/corpus-questions/hard1 and
-bench/corpus-questions/hard1-attributes hold rows made from that corpus.
-
-bench/corpus-questions/ev1/truth.json holds rows made by the event
-generator of Elastic's rally-eventdata-track
-(https://github.com/elastic/rally-eventdata-track), Copyright 2015-2026
-Elasticsearch, under the Apache License, Version 2.0.
-
-scripts/word_characters.txt is made from data files of the Unicode
-Character Database, copyright Unicode, Inc., used under the Unicode License
-v3 (https://www.unicode.org/license.txt).
-
-CODE_OF_CONDUCT.md is adapted from the Contributor Covenant, version 2.0,
-as it says.
-
-No other third-party source is kept in this repository.
+- bench/hippodrome-queries.json: 57 queries of SearchBench
+  (https://github.com/quickwit-oss/searchbench), Copyright 2026 SereneDB
+  GmbH, under the Apache License, Version 2.0, each beside siglake's own
+  SQL for it.
+- bench/hippodrome-published.json: figures of Datadog's Hippodrome
+  benchmark, as its publisher gives them in the result files kept with
+  SearchBench.
+- bench/hippodrome-truth.json, bench/corpus-questions/hard1 and
+  bench/corpus-questions/hard1-attributes: rows of the log corpus that
+  ClickHouse's TextBench publishes
+  (https://github.com/ClickHouse/TextBench), synthetic OpenTelemetry logs
+  made with the OpenTelemetry demo application, or of a corpus made from it.
+- bench/corpus-questions/ev1: log lines made by the generator of Elastic's
+  rally-eventdata-track (https://github.com/elastic/rally-eventdata-track)
+  from its data files, Copyright 2015-2026 Elasticsearch, under the Apache
+  License, Version 2.0.
+- src/pointgen.rs: names and descriptions of metrics from the OpenTelemetry
+  semantic conventions
+  (https://github.com/open-telemetry/semantic-conventions), under the Apache
+  License, Version 2.0.
+- scripts/word_characters.txt: made from data files of Unicode 18.0.0,
+  Copyright © 1991-2026 Unicode, Inc., under the Unicode License v3, whose
+  text is in scripts/word_characters.LICENSE.txt.
+- CODE_OF_CONDUCT.md: adapted from the Contributor Covenant, version 2.0,
+  as its last section says.
