@@ -83,8 +83,10 @@ pub struct EngineArgs {
     pub batch_mb: Option<usize>,
     /// The most different terms the text of one row group of a file may
     /// hold (a file is one row group unless --row-group-rows is under the
-    /// rows of a batch): a file is ended where its rows hold as many, and
-    /// the batch's rows after them begin another, in the same commit. A
+    /// rows of a batch, or long values of its resources or scopes end one
+    /// sooner: --dictionary-page-mib): a file is ended where its rows hold as
+    /// many, and the batch's rows after them begin another, in the same
+    /// commit. A
     /// worker builds a file's index of terms in a table of them, which
     /// rows whose words are mostly their own (ids, addresses, encoded
     /// bytes) fill by the row, and this holds that table to a quarter of a
