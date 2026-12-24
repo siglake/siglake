@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.3, not yet released
+
+### Moving from 1.0.2
+
+- **A reader plans for three seconds and no longer for ten**, unless it is
+  told: `--max-planning-seconds` is 3. At 10 one question of 700 bytes could
+  end a reader of 8 GiB, and at 3 none that was tried did ("What a question may
+  take" in [docs/sql-endpoint.md](docs/sql-endpoint.md#what-a-question-may-take)).
+  Each bound that goes by that setting is three tenths of what it was, so
+  questions near one are refused (400) that 1.0.2 answered: more than 450 joins,
+  with those of a `with` counted wherever it is named, more than 3,000 sets of
+  columns to group by, a list of more than 19,300 values that rows are filtered
+  by, and chains of `with`s that make a column of itself, at one or two steps
+  fewer. The words of a refusal name the setting. A reader started with
+  `--max-planning-seconds 10` answers and refuses what 1.0.2 did.
+
 ## 1.0.2, not yet released
 
 ### Moving from 1.0.1

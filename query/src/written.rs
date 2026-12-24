@@ -1983,7 +1983,7 @@ mod tests {
         let asked = std::thread::Builder::new().stack_size(crate::chains::STACK_BYTES).spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
             let plan = runtime.block_on(SessionContext::new().sql(&sql)).unwrap_or_else(|err| panic!("{}: {err}", &sql[..200.min(sql.len())])).logical_plan().clone();
-            held(&plan, Room::default()).err().map(|err| err.to_string()).unwrap_or_default()
+            held(&plan, Room::of_seconds(crate::chains::PLANNING_SECONDS)).err().map(|err| err.to_string()).unwrap_or_default()
         });
         asked.unwrap().join().unwrap()
     }
@@ -2345,7 +2345,7 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
             let ctx = SessionContext::new();
             let plan = runtime.block_on(ctx.sql(&sql)).unwrap_or_else(|err| panic!("{}: {err}", &sql[..200.min(sql.len())]));
-            arranged(&ctx.state().optimize(plan.logical_plan()).unwrap(), Room::default()).err().map(|err| err.to_string()).unwrap_or_default()
+            arranged(&ctx.state().optimize(plan.logical_plan()).unwrap(), Room::of_seconds(crate::chains::PLANNING_SECONDS)).err().map(|err| err.to_string()).unwrap_or_default()
         });
         asked.unwrap().join().unwrap()
     }

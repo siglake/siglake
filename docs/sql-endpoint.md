@@ -310,11 +310,11 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 | bytes of the body | `--max-question-bytes` | 1 MiB | 413, kind `size` |
 | operators over one another in one expression, as it is written and with its columns written out | nothing | 2,000 | 400, kind `question` |
 | `select`s, joins, listed tables, windows and set operations over one another | nothing | 500 | 400, kind `question` |
-| parts of the question as it is planned, which is what planning it takes | `--max-planning-seconds` | 15,000,000, for 10 s | 400, kind `question` |
-| joins it runs, each wherever the `with` it is in is named | `--max-planning-seconds` | 1,500 | 400, kind `question` |
-| fields within the structs, lists and maps it makes | `--max-planning-seconds` | 3,000,000, and 300,000 in what it still asks for at its end | 400, kind `question` |
-| times a text or a list holds what its column does (`a \|\| a` twice) | `--max-planning-seconds` | 4,000 | 400, kind `question` |
-| sets of columns its rows are grouped by (a `cube` of n columns is 2 to the power of n) | `--max-planning-seconds` | 10,000 | 400, kind `question` |
+| parts of the question as it is planned, which is what planning it takes | `--max-planning-seconds` | 4,500,000, for 3 s | 400, kind `question` |
+| joins it runs, each wherever the `with` it is in is named | `--max-planning-seconds` | 450 | 400, kind `question` |
+| fields within the structs, lists and maps it makes | `--max-planning-seconds` | 900,000, and 90,000 in what it still asks for at its end | 400, kind `question` |
+| times a text or a list holds what its column does (`a \|\| a` twice) | `--max-planning-seconds` | 1,200 | 400, kind `question` |
+| sets of columns its rows are grouped by (a `cube` of n columns is 2 to the power of n) | `--max-planning-seconds` | 3,000 | 400, kind `question` |
 | `with`s, and those that stand in one another | nothing | 5,000, and 16 | 400, kind `question` |
 | aggregates with no `group by` and windows with no `partition by`, over one another | nothing | 120 | 400, kind `question` |
 | levels of a type that is given as text (`arrow_cast`) | nothing | 1,000 | 400, kind `question` |
@@ -373,8 +373,8 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   once for every level it stands under, and what else planning goes over
   (columns through joins and unions, a filter in each branch of a `union`) at
   what it takes beside that. The words of a refusal say which was too much and
-  what to ask instead. What passes, of `with`s one upon another, and what the
-  most that passes took, on sixteen threads of an AWS m9gd over a table of 44
+  what to ask instead. What passes at `--max-planning-seconds 10`, of `with`s
+  one upon another, and what the most that passes took, on sixteen threads of an AWS m9gd over a table of 44
   files where it reads one:
 
   | each `with` | asked of the last | passes | and took |
@@ -483,10 +483,11 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 - **Planning** is not ended when the question's time is over, though its asker
   is told then, and holds one processor and its memory to its end. So a
   question is refused before it is planned where that would take long, by what
-  the reader reckons of it: at `--max-planning-seconds 10`, which is what it
-  does unless it is told, most of what comes near a bound takes two to nine
-  seconds on an m9gd.4xlarge and holds a GiB or less, with the allocator's huge
-  pages off as the Kubernetes manifest has them (`MIMALLOC_ALLOW_THP=0`).
+  the reader reckons of it: at `--max-planning-seconds 3`, which is what it does
+  unless it is told, most of what comes near a bound takes up to three seconds
+  on an m9gd.4xlarge and holds half a GiB or less, and at 10 two to nine
+  seconds and a GiB, with the allocator's huge pages off as the Kubernetes
+  manifest has them (`MIMALLOC_ALLOW_THP=0`).
   Looking at a question takes some 0.01 ms.
 
   **It is a reckoning by how a question is written, and no clock and no
@@ -494,7 +495,7 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   steps, and more files take longer and hold more. Over 44 files, nine steps of
   `coalesce(nullif(a, 1), a)`, counted where `a > 7 as f` is true, took 26 s.
 
-  **One question can end a reader, and no setting closes that.** It names its
+  **At more than 3 one question can end a reader.** It names its
   column several times in each of many `with`s, by a `case`, or by a `coalesce`
   or a `nullif`, which are planned as one, takes a second column along, and asks the last for `max(a), max(b)` or for `order by
   b, a limit 5`: the filter that these ask the files by is made anew for each,
@@ -519,12 +520,13 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   the reader: that is what was seen, and no rule. These are the spellings that
   were run, and another may count for less.
 
-  **Start a reader whose askers you do not all know with
-  `--max-planning-seconds 3`.** At 3 none of 28 spellings of this kind ended a
+  **So 3 is what a reader does unless it is told; it was 10 before 1.0.3.** Leave
+  it so where you do not know all who ask. At 3 none of 28 spellings of this kind ended a
   reader of 8 GiB when one asked alone, at the most steps that pass, and none
   of the seven above when four asked at once. Four at once can take all of it:
   of 60 such tries eight filled it and had askers told 507, all four of them in
-  some. More at once were not tried. It refuses other questions too. Of each row that was
+  some. More at once were not tried. It refuses other questions too, that 10
+  answers. Of each row that was
   tried of the two tables above, one or two steps fewer pass, or as many: five
   of a `case` of two `when`s under a `where`, for six, and 14 and 16 of `a +
   a`, for 16 and 18. A list that rows are filtered by may have 19,300 values,

@@ -65,8 +65,8 @@ pub const TYPE_LEVELS: usize = 1_000;
 /// ([`Room`]).
 pub const SIZE: f64 = 15e6;
 
-/// How much a reader plans for one question, for what it does unless it is
-/// told: [`SIZE`], [`FIELDS`], [`JOINS`] and the others of what planning takes
+/// How much a reader plans for one question, as a share of what the bounds are
+/// put for: [`SIZE`], [`FIELDS`], [`JOINS`] and the others of what planning takes
 /// are each as many times as large. They are put for the same time, and so one
 /// setting moves them all (`--max-planning-seconds`). What the stack bounds,
 /// and what is gone through before a question has a thread of its own, it does
@@ -77,9 +77,18 @@ pub struct Room(f64);
 /// The seconds the bounds are put for.
 pub const PLANNING_SECONDS: f64 = 10.0;
 
+/// The seconds a reader plans for one question unless it is told
+/// (`--max-planning-seconds`): three tenths of the bounds. The bounds reckon by
+/// how a question is written and are light on some that name a column several
+/// times in each of many steps. At 10 one asker of ten steps of `case when a > 1
+/// then a + 1 else a end`, a second column beside it, ended a reader of 8 GiB; at
+/// 3 none of the spellings that were run did, and it refused none of the
+/// questions that were made up as people and agents write them.
+pub const DEFAULT_SECONDS: f64 = 3.0;
+
 impl Default for Room {
     fn default() -> Self {
-        Room(1.0)
+        Room::of_seconds(DEFAULT_SECONDS)
     }
 }
 
@@ -2051,7 +2060,7 @@ mod tests {
         let asked = std::thread::Builder::new().stack_size(STACK_BYTES).spawn(move || {
             within(&sql, &GenericDialect {}).map_err(|err| err.to_string())?;
             let statement = datafusion::sql::parser::DFParser::parse_sql(&sql).unwrap().pop_front().unwrap();
-            measured(&statement, Room::default(), true, &HashMap::from([("wide".to_string(), 3_000)]), &|name| name == "length").map_err(|err| err.to_string())
+            measured(&statement, Room::of_seconds(PLANNING_SECONDS), true, &HashMap::from([("wide".to_string(), 3_000)]), &|name| name == "length").map_err(|err| err.to_string())
         });
         asked.unwrap().join().unwrap()
     }
@@ -2664,7 +2673,8 @@ mod tests {
         assert!(said("select a + 1 from t group by 1", 1e-6).is_err());
         assert!(said(&layers(600, "select a from PREV", "select a from LAST"), 0.0).unwrap_err().contains("500 may at the most"));
         let state = datafusion::prelude::SessionContext::new().state();
-        assert_eq!(Room::of(&state), Room::of_seconds(PLANNING_SECONDS));
+        assert_eq!(Room::of(&state), Room::of_seconds(3.0), "what a reader does unless it is told");
+        assert_eq!(crate::Options::default().max_planning_seconds, 3.0);
         let engine = crate::Engine::new(&[], &crate::Options { max_planning_seconds: 30.0, ..Default::default() }).unwrap();
         assert_eq!(Room::of(&engine.ctx.state()), Room::of_seconds(30.0));
     }

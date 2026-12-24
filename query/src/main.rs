@@ -390,11 +390,11 @@ struct Common {
     /// before it is: one that would take longer is refused (400), and the
     /// words say what of it is too much. A plan that is being made cannot be
     /// ended, not by --max-seconds either, and holds a processor and memory
-    /// to its end: about 1 GiB at the most as this is set, over a table of few
-    /// files, and more as it is raised. Each scan in a plan holds some 2 kB
+    /// to its end: about half a GiB at the most as this is set, over a table of
+    /// few files, and more as it is raised. Each scan in a plan holds some 2 kB
     /// beside that for each row group of its table. 0: a question is planned
     /// whatever it takes.
-    #[arg(long, default_value_t = siglake_query::chains::PLANNING_SECONDS)]
+    #[arg(long, default_value_t = siglake_query::chains::DEFAULT_SECONDS)]
     max_planning_seconds: f64,
 }
 
