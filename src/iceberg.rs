@@ -2977,7 +2977,7 @@ impl Table {
             let mut fetches: Vec<BoxFuture<'static, Result<(Arc<Vec<LiveFile>>, Word)>>> = Vec::with_capacity(missing.len());
             for manifest in &missing {
                 let (store, manifest) = (store.clone(), manifest.clone());
-                let said = self.unsummed.remove(&manifest.path).filter(|said| manifest.counts(said).is_ok() || { passed_over(&store, &manifest.path); false });
+                let said = self.unsummed.get(&manifest.path).cloned().filter(|said| manifest.counts(said).is_ok() || { passed_over(&store, &manifest.path); false });
                 fetches.push(
                     async move {
                         // A gathered manifest from the list beside it, a
