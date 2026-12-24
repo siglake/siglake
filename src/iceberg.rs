@@ -6396,6 +6396,16 @@ mod tests {
             }
             assert!(others > 50, "{others} bits of {name} make other files");
         }
+        // Nor where the store did not answer when the manifest was first asked for: a name that leads to itself.
+        let name = inside(&store, &table.manifests().iter().find(|manifest| !is_gathered(&manifest.path)).unwrap().path).unwrap();
+        let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        std::fs::remove_file(dir.join(&name)).unwrap();
+        std::os::unix::fs::symlink(dir.join(&name), dir.join(&name)).unwrap();
+        opened.list_files().await.unwrap_err();
+        std::fs::remove_file(dir.join(&name)).unwrap();
+        std::fs::write(dir.join(&name), b"damaged").unwrap();
+        let files: Vec<LiveFile> = opened.list_files().await.unwrap().iter().flat_map(|files| files.iter().cloned()).collect();
+        assert_eq!(files, truth);
         std::fs::remove_dir_all(dir).ok();
     }
 
