@@ -5413,6 +5413,104 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// A table of four files of an hour each under `store`, three of them in
+    /// a gathered manifest, and the version its lists are of.
+    async fn gathered_table(store: &Store) -> (Table, u64) {
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        for n in 1..=4u64 {
+            let mut one = file(n);
+            one.path = store.url_for(&format!("data/f{n}.parquet"));
+            (one.min_ts_ns, one.max_ts_ns) = (1_760_000_400_000_000_000 + n as i64 * 3_600_000_000_000, 1_760_000_400_000_000_000 + (n as i64 + 1) * 3_600_000_000_000);
+            one.index = Some(IndexFile { path: store.url_for(&format!("index/f{n}.puffin")), size: 1_000 + n, tail: 0 });
+            table.append(&[one], None).await.unwrap();
+        }
+        let sources = table.manifests()[..3].to_vec();
+        table.regather(&sources, 10, &|_| false).await.unwrap().unwrap();
+        let version = table.version();
+        (table, version)
+    }
+
+    /// `bytes` with one bit of them changed.
+    fn changed(bytes: &[u8], bit: usize) -> Vec<u8> {
+        let mut bytes = bytes.to_vec();
+        bytes[bit / 8] ^= 1 << (bit % 8);
+        bytes
+    }
+
+    /// Whichever bit of a list of files is changed, a version's list or a
+    /// gathered manifest's, it says so: it is no list, or it is the same one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_changed_bit_of_a_list_of_files_makes_no_other_list() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-list-bit-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let (table, version) = gathered_table(&store).await;
+        let list = std::fs::read(dir.join(format!("metadata/v{version}.files.json.zst"))).unwrap();
+        let part = std::fs::read(dir.join(part_name(&inside(&store, &table.manifests()[0].path).unwrap()).unwrap())).unwrap();
+        let says_list = |bytes: &[u8]| FileList::decode(bytes).ok().map(|list| serde_json::to_string(&list).unwrap());
+        let says_part = |bytes: &[u8]| FilePart::decode(bytes).ok().map(|part| serde_json::to_string(&part).unwrap());
+        for (what, bytes, says) in [("list", &list, &says_list as &dyn Fn(&[u8]) -> Option<String>), ("part", &part, &says_part)] {
+            let sound = says(bytes).unwrap();
+            let others: Vec<usize> = (0..bytes.len() * 8).filter(|&bit| says(&changed(bytes, bit)).is_some_and(|said| said != sound)).collect();
+            assert!(others.is_empty(), "{what}: {} of {} bits changed make another list, the first of them in byte {}", others.len(), bytes.len() * 8, others[0] / 8);
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A list of files with a bit of it changed is as one that is not there:
+    /// a reader, upkeep and a writer that opens the table go by the
+    /// manifests, however the table is kept.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_list_of_files_with_a_changed_bit_is_read_as_none() {
+        for catalog in [None, Some(crate::catalog::Catalog::memory())] {
+            let dir = std::env::temp_dir().join(format!("siglake-iceberg-list-changed-test-{}", uuid::Uuid::now_v7().simple()));
+            let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+            let store = match &catalog {
+                Some(catalog) => store.in_catalog(catalog.clone(), crate::catalog::TableName::parse("one.logs").unwrap()),
+                None => store,
+            };
+            let (mut table, version) = gathered_table(&store).await;
+            let (versioned, current) = (dir.join(format!("metadata/v{version}.files.json.zst")), dir.join(CURRENT_LIST));
+            let part = dir.join(part_name(&inside(&store, &table.manifests()[0].path).unwrap()).unwrap());
+            let truth = read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap();
+            let named = version_refs(&store, Shape::Otel, version, true).await.unwrap().unwrap();
+            assert_eq!((truth.files.len(), truth.rows, truth.listed), (4, 100, false));
+            for list in [vec![&versioned, &current], vec![&part]] {
+                let sound = std::fs::read(list[0]).unwrap();
+                // The frame's header and its last bytes bit by bit, and of what is between them every eleventh.
+                let bits = sound.len() * 8;
+                for bit in (0..bits).filter(|bit| *bit < 12 * 8 || *bit >= bits - 8 * 8 || bit % 11 == 0) {
+                    let bytes = changed(&sound, bit);
+                    list.iter().for_each(|path| std::fs::write(path, &bytes).unwrap());
+                    let what = format!("bit {bit} of {bits} of {}", list[0].display());
+                    gathered_cache().lock().unwrap().clear();
+                    let read = read_snapshot(&store, Shape::Otel).await.unwrap_or_else(|err| panic!("{what}: {err:#}")).unwrap();
+                    assert_eq!((read.version, read.rows, &read.files), (version, 100, &truth.files), "{what}");
+                    gathered_cache().lock().unwrap().clear();
+                    let (first, _) = read_snapshot_first(&store, Shape::Otel).await.unwrap_or_else(|err| panic!("{what}: {err:#}")).unwrap();
+                    assert_eq!((first.version, first.rows, &first.files), (version, 100, &truth.files), "{what}");
+                    gathered_cache().lock().unwrap().clear();
+                    let refs = version_refs(&store, Shape::Otel, version, true).await.unwrap().unwrap();
+                    assert_eq!((refs.partial, refs.objects.keys().collect::<HashSet<_>>()), (false, named.objects.keys().collect()), "{what}");
+                    gathered_cache().lock().unwrap().clear();
+                    let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+                    assert_eq!(opened.list_files().await.unwrap().iter().flat_map(|files| files.iter().cloned()).collect::<Vec<_>>(), truth.files, "{what}");
+                }
+                list.iter().for_each(|path| std::fs::write(path, &sound).unwrap());
+            }
+            // Upkeep writes a list that cannot be read again, and it is the one that was there.
+            let sound = std::fs::read(&current).unwrap();
+            for bit in [35, sound.len() * 4, sound.len() * 8 - 1] {
+                std::fs::write(&current, changed(&sound, bit)).unwrap();
+                assert!(table.republish().await.unwrap(), "bit {bit}");
+                assert_eq!(std::fs::read(&current).unwrap(), sound, "bit {bit}");
+                assert!(!table.republish().await.unwrap());
+            }
+            gathered_cache().lock().unwrap().clear();
+            assert!(read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().listed);
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_table_keeps_the_shape_it_was_created_with() {
         let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
