@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use futures::StreamExt;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::Frame;
 use hyper::{Request, Response, StatusCode};
 use serde_json::{json, Value};
 use siglake::tokens::Tokens;
@@ -22,6 +24,7 @@ use super::parts::{peer, places_free, told, SECRET};
 use super::tests::{lines, metric, sent, served, settled};
 use super::{handle, Endpoint, Limits};
 use crate::asking::{Asking, Asks, Name};
+use crate::forms::PART_ROWS;
 use crate::shared::tests::{gave, held_to, of_streams, opened, order_of, planned_of, reader, sorted, time, uncut, Order, GATHERED};
 use crate::shared::Peers;
 use crate::{Engine, Within};
@@ -1083,4 +1086,143 @@ async fn the_questions_of_a_table_that_is_there_asked_of_peers_answer_as_the_who
         println!("reader {}: {} parts taken, {} failed, {} refused", nth + 1, counted.0, counted.1, counted.2);
     }
     assert!(differing.is_empty(), "{} of the questions were not answered by a reader that asks its peers as by one that has none:\n{}", differing.len(), differing.join("\n"));
+}
+
+/// What `reader` replies to `asked`, sent whole: its status, and the kind
+/// and the words of what went wrong.
+async fn refused(reader: &Arc<Endpoint>, asked: Value) -> (StatusCode, String, String) {
+    let (status, reply) = sent(reader, Request::post("/api/v1/sql"), &asked.to_string()).await;
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    let said = |key: &str| reply[key].as_str().unwrap_or_else(|| panic!("{status} {reply}")).to_string();
+    (status, said("kind"), said("error"))
+}
+
+/// What takes a request in the place of `endpoint` and replies as it does
+/// up to the columns of its part, and then as `then` makes of them: what
+/// comes, one after another, and whether the reply is cut short there or
+/// goes on with nothing more coming.
+fn begins_as(endpoint: &Arc<Endpoint>, cut_short: bool, then: impl Fn(Bytes) -> Vec<Bytes> + Send + Sync + 'static) -> Client {
+    let (takes, then) = (takes(endpoint), Arc::new(then));
+    let replies: Takes = Arc::new(move |request: Request<Full<Bytes>>| -> Pin<Box<dyn Future<Output = Response<Handed>> + Send>> {
+        let (reply, then) = (takes(request), then.clone());
+        Box::pin(async move {
+            let (head, body) = reply.await.into_parts();
+            let came = body.collect().await.expect("a reply that is whole").to_bytes();
+            // A frame begins with its kind and eight bytes of its length.
+            let columns = 9 + u64::from_le_bytes(came[1..9].try_into().unwrap()) as usize;
+            let sent = futures::stream::iter(then(came.slice(..columns)).into_iter().map(|sent| Ok(Frame::data(sent))));
+            let body = match cut_short {
+                true => StreamBody::new(sent.chain(futures::stream::iter([Err(Fault::from("cut by the test"))]))).boxed_unsync(),
+                false => StreamBody::new(sent.chain(futures::stream::pending())).boxed_unsync(),
+            };
+            Response::from_parts(head, body)
+        })
+    });
+    Client::within(replies, None)
+}
+
+/// What a reader's peers send it is counted to the question it is for, and
+/// a question that has no room for its parts together is answered by the
+/// reader alone, or refused as the reader alone refuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_with_no_room_for_its_parts_is_asked_of_the_reader_alone() {
+    for of in [2, 4] {
+        let readers = Readers::of("room", of).await;
+        let held_to = |bytes: usize| opened(&readers.dir, crate::Options { questions_memory_bytes: bytes, ..of_streams(1) });
+        let asking = |engine: Engine, clients: Vec<(String, Client)>| {
+            engine.asks_parts(Arc::new(Asks::of(clients, &Peers::of(SECRET.as_bytes()).unwrap(), 0, LONG)));
+            peer(engine)
+        };
+        // What it holds at the most alone, of a reader that holds it to nothing.
+        for (cut, sql) in [("sorted", "select body, trace_id from logs order by trace_id, body limit 1000"), ("states", "select service_name, count(distinct body) as bodies, count(distinct trace_id) as traces from logs group by service_name order by service_name")] {
+            let (alone, asker) = (peer(held_to(0).await), asking(held_to(0).await, readers.clients()));
+            let (whole, _) = answered(&alone, sql).await;
+            let (rows, stats) = answered(&asker, sql).await;
+            assert_eq!((&rows, without_summed(stats["parts"].clone())), (&whole, without_summed(parts(of, cut, 0))), "{of} readers: {sql}");
+            let most_alone = alone.engine.questions_memory_peak();
+            assert!(most_alone > 0);
+            // Whatever there is room for alone is answered, in parts or by the reader alone: what it
+            // takes in parts is more or less, by which of the replies come first.
+            for eighths in 1..=6 {
+                let room = most_alone + most_alone * eighths / 8;
+                let asker = asking(held_to(room).await, readers.clients());
+                assert_eq!(answered(&asker, sql).await.0, whole, "{of} readers: {room} bytes, and {most_alone} alone: {sql}");
+                assert_eq!(streamed(&asker, sql).await.0, whole, "{of} readers: {room} bytes, and {most_alone} alone: {sql}");
+                settled(&asker).await;
+                assert_eq!((metric(&asker, "siglake_query_questions"), metric(&asker, "siglake_query_questions_failed"), asker.engine.questions_memory()), (2, 0, 0), "{of} readers: {sql}");
+            }
+            // One that may not hold what it takes alone either is refused as it is alone. (Of an
+            // aggregate each part gives what it has when it may hold no more, and goes on: in parts
+            // it may be answered where the reader alone has no room.)
+            if cut != "sorted" {
+                continue;
+            }
+            let few = most_alone / 8;
+            let (asker, alone) = (asking(held_to(few).await, readers.clients()), peer(held_to(few).await));
+            for reader in [&asker, &alone] {
+                let (status, kind, words) = refused(reader, json!({"query": sql})).await;
+                assert_eq!((status, kind.as_str()), (StatusCode::INSUFFICIENT_STORAGE, "memory"), "{of} readers: {words}");
+                settled(reader).await;
+                let counted = ["siglake_query_questions", "siglake_query_questions_failed", "siglake_query_questions_out_of_memory"].map(|name| metric(reader, name));
+                assert_eq!((counted, reader.engine.questions_memory()), ([1, 1, 1], 0), "{of} readers");
+            }
+        }
+
+        // A peer whose reply says that more follows than the question may hold: no byte of it is waited
+        // for. Said with its columns, the question is this reader's own before its plan is made; said
+        // after them, it is asked again of the reader alone, which says so.
+        let whole = sorted(answered(&readers.alone().await, STATES).await.0);
+        let more = Bytes::from([&[PART_ROWS][..], &(1u64 << 30).to_le_bytes()].concat());
+        for (after, again) in [(false, None), (true, Some(&json!(true)))] {
+            let (mut clients, more) = (readers.clients(), more.clone());
+            clients.last_mut().unwrap().1 = begins_as(readers.last().0, false, move |columns| if after { vec![columns, more.clone()] } else { vec![[columns, more.clone()].concat().into()] });
+            let asker = asking(held_to(64 << 20).await, clients);
+            let (rows, stats) = answered(&asker, STATES).await;
+            assert_eq!((&sorted(rows), stats.get("parts"), stats.get("asked_again_alone")), (&whole, None, again), "{of} readers");
+            let (rows, last) = streamed(&asker, STATES).await;
+            assert_eq!((&sorted(rows), last["stats"].get("parts"), last["stats"].get("asked_again_alone")), (&whole, None, again), "{of} readers");
+            // It is no lack of the peer's, which is asked again the next time as every other is.
+            settled(&asker).await;
+            assert_eq!((asker.engine.parts_asked(), asker.engine.questions_memory()), ([2, 2 * (of as u64 - 1), 0, 0], 0), "{of} readers");
+        }
+        readers.gone();
+    }
+}
+
+/// A reader near the most memory it may hold gives up a part as it gives
+/// up a question of its own, and gives up a question it asked its peers
+/// for the parts of as one it did not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_near_its_most_memory_gives_up_a_part_as_any_question() {
+    for of in [2, 4] {
+        let readers = Readers::of("near", of).await;
+        let whole = sorted(answered(&readers.alone().await, STATES).await.0);
+        // A mark of one byte, set when the reader has read the table's list: every question is past it.
+        let near = || async {
+            let engine = Engine::with_catalog(&[("logs".to_string(), format!("file://{}", readers.dir.join("logs").display()))], &crate::Options { memory_full_bytes: 1, ..of_streams(4) }, None).unwrap();
+            engine.load_named(STATES).await.unwrap();
+            engine
+        };
+        // One more reader beside the others is near it. Its part is refused, or ends, for memory.
+        let reader = peer(near().await);
+        let mut clients = readers.clients();
+        clients.push((format!("reader {of}"), Client::within(takes(&reader), None)));
+        let asker = readers.asking(clients, 0, LONG).await;
+        let (rows, stats) = answered(&asker, STATES).await;
+        assert_eq!((sorted(rows), &stats["parts"]), (whole.clone(), &parts(of + 1, "states", 1)), "{of} readers");
+        settled(&reader).await;
+        assert_eq!(metric(&reader, "siglake_query_questions_out_of_memory"), 1, "{of} readers");
+        // It is left out of the next.
+        assert_eq!(answered(&asker, STATES).await.1["parts"], parts(of, "states", 0), "{of} readers");
+
+        // The reader that asks is near it. The question is given up, or refused as it asks for more.
+        let engine = near().await;
+        engine.asks_parts(Arc::new(Asks::of(readers.clients(), &Peers::of(SECRET.as_bytes()).unwrap(), 0, LONG)));
+        let asker = peer(engine);
+        let (status, kind, words) = refused(&asker, json!({"query": STATES})).await;
+        assert_eq!((status, kind.as_str()), (StatusCode::INSUFFICIENT_STORAGE, "memory"), "{of} readers: {words}");
+        settled(&asker).await;
+        assert_eq!((metric(&asker, "siglake_query_questions_out_of_memory"), asker.engine.questions_memory()), (1, 0), "{of} readers");
+        readers.gone();
+    }
 }

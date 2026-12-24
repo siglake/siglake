@@ -2044,8 +2044,9 @@ impl Engine {
                 Ok(None) => {}
                 // What stands in the way of a part is no fault of the
                 // question's, and nothing its asker asked for: the
-                // question is this reader's own.
-                Err(Unanswered::Part(_)) => {}
+                // question is this reader's own. So it is where it has no
+                // room in parts ([`asking::asked_again`]).
+                Err(Unanswered::Part(_) | Unanswered::Memory(_)) => {}
                 Err(why) => return Err(why),
             }
         }
@@ -2157,10 +2158,11 @@ impl Engine {
         let asked = std::time::UNIX_EPOCH + Duration::from_nanos(asked_ns as u64);
         let versions = std::collections::BTreeMap::from([table.asked_at().await.map_err(Unanswered::of)?]);
         let of = peers.len() + 1;
+        let room = mine.env().memory_pool.clone();
         // Every peer at once, each for a part of its own, counted from 1.
         // Let go of, an asking ends, and the peer's work with it: so does
         // every return from here on that is not the plan of the parts.
-        let sent: Vec<asking::Asked> = peers.iter().enumerate().map(|(nth, peer)| asks.ask(peer, asking, nth + 1, of, asked_ns, &versions)).collect();
+        let sent: Vec<asking::Asked> = peers.iter().enumerate().map(|(nth, peer)| asks.ask(peer, asking, nth + 1, of, asked_ns, &versions, &room)).collect();
         // This reader's own part, as a part sent to it is planned.
         let settings = &self.lanes.settings;
         let own = |part: usize, state: datafusion::execution::SessionState| self.made_for(question, lanes::QUESTION.scope(question.clone(), shared::made(part, of, asked, versions.clone(), state, &logical)));
@@ -2197,7 +2199,8 @@ impl Engine {
         let reads = gathering.reads().to_string();
         let divided = Arc::new(asking::Divided::of(of, gathering.kind(), at_their_ends));
         asks.in_parts(of);
-        for asked_of in sent {
+        let mut sent = sent.into_iter();
+        while let Some(asked_of) = sent.next() {
             let (part, peer) = (asked_of.part, asked_of.peer.clone());
             // The part run by this reader, where the peer's is lost when
             // the answer is being worked out and none of it was handed
@@ -2231,6 +2234,15 @@ impl Engine {
             // Refused, busy, away, of another build, on other terms or
             // cut elsewhere: the part is this reader's, planned now.
             if let Err(why) = theirs {
+                if why.no_room {
+                    // What the others hold is back before the question is
+                    // begun again of this reader alone.
+                    drop(gathering);
+                    for other in sent {
+                        other.let_go().await;
+                    }
+                    return Err(Unanswered::Memory(anyhow::Error::msg(why.why)));
+                }
                 asks.gave_none(&peer, &why);
                 asks.runs_here(&divided);
                 let Some(ours) = own(part, plain.clone()).await.map_err(Unanswered::of)? else { return Ok(None) };
@@ -2627,11 +2639,12 @@ impl Engine {
         // asked again of this reader alone, a part having been lost.
         let until = within.time.and_then(|limit| tokio::time::Instant::now().checked_add(limit));
         let mut alone = false;
-        let mut divided = None;
+        let mut divided;
         let (columns, (written, rows, truncated)) = loop {
             // A plan made again is counted alone: what the one before it
             // was planned to read is not read.
             share.plans_again();
+            divided = None;
             let mut scanned = Vec::new();
             let answer = async {
                 let frame = Engine::of_question(self.asked(sql, may).await.map_err(|err| self.unasked(sql, err))?, mine);
@@ -2647,12 +2660,13 @@ impl Engine {
             }
             .await;
             // A part of it was lost when some of the part had been worked
-            // into the answer ([`asking::Lost`]). Nothing of the answer
-            // was given, so the question is asked of this reader alone,
-            // once: with a count of its own of what it holds, when what
-            // the reading that is not kept held is back.
-            if matches!(answer, Err(Unanswered::Peer(_))) && !alone {
-                (alone, begun.alone, divided) = (true, true, None);
+            // into the answer ([`asking::Lost`]), or there was no room for
+            // the parts together ([`asking::asked_again`]). Nothing of the
+            // answer was given, so the question is asked of this reader
+            // alone, once: with a count of its own of what it holds, when
+            // what the reading that is not kept held is back.
+            if divided.is_some() && matches!(answer, Err(Unanswered::Peer(_) | Unanswered::Memory(_))) {
+                (alone, begun.alone) = (true, true);
                 mine.back_before_again().await;
                 *mine = self.mine();
                 continue;
@@ -2813,7 +2827,7 @@ impl Engine {
                     true => {
                         use futures::StreamExt;
                         match stream.next().await {
-                            Some(Err(lost)) if asking::lost(&lost) => {
+                            Some(Err(why)) if asking::asked_again(&why) => {
                                 drop(stream);
                                 alone = true;
                                 begun.alone = true;

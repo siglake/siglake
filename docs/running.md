@@ -1883,7 +1883,6 @@ no asking. Above it, what is first done with the table's rows decides:
 | the latest or the earliest few rows by the table's time; a few rows whichever come first (`limit` with no order) | The asked reader's own. It reads only the files that can hold them, or stops when it has them, where every part would find as many of its own. |
 | rows with no count to stop at, sorted or not; a window; an aggregate that takes its rows in an order (`array_agg(body order by timestamp)`) | The asked reader's own: every row would cross to it. |
 | two tables, or one table read twice | The asked reader's own. Rows given in the question itself (`values`) are no table: a table set against those is asked in parts as above. |
-| one row of a whole table that its list of files answers: `select count(*) from acme.logs` | The asked reader's own, with no row read. |
 
 An answer says which it was: its `stats` have `parts` where it was asked
 in parts ([what a reader says](#what-a-reader-says-of-it)), and not
@@ -1904,9 +1903,12 @@ readers of a deployment are given the same tokens. It has a place among
 the questions that reader answers at once (`--max-questions`) and among
 its workspace's, or is told to come back; it is a long question there
 where the whole question is one ([holding long questions
-apart](#holding-long-questions-apart)), and what it holds is counted and
-refused as any question's is. The asked reader says when the question's
-time is over, and lets go of every part then.
+apart](#holding-long-questions-apart)). It is planned within that
+reader's own `--max-planning-seconds`, what it holds is counted and refused
+as any question's is, and it is given up as one where that reader comes
+near the most memory it may hold. The asked reader says when the question's
+time is over, and lets go of every part then. What the parts' replies hold
+at the asked reader is counted to the question there.
 
 A sort that keeps a few rows reads its row groups by fewer streams in each
 part than in one reader: the streams a scan is given (`--scan-partitions`)
@@ -1918,13 +1920,13 @@ there are parts.
 ### When a part does not come
 
 - **Refused, or its reader not reached.** A reader that is asked for a
-  part and has no place for it, is of another release, no longer has the
-  version, or was not given the secret refuses it at once; one that is
-  away is not reached within a second. The asked reader runs that part
-  itself, at the same version, and the question is answered as if it had
-  come. The reader that gave none is left out of the questions of the next
-  5 seconds, and where peers are found by a name, until it has said again
-  which reader it is.
+  part and has no place for it, plans less for one question, is of another
+  release, no longer has the version, or was not given the secret refuses
+  it at once; one that is away is not reached within a second. The asked
+  reader runs that part itself, at the same version, and the question is
+  answered as if it had come. The reader that gave none is left out of the
+  questions of the next 5 seconds, and where peers are found by a name,
+  until it has said again which reader it is.
 - **Lost before any of its rows was taken.** The same: the asked reader
   runs it.
 - **Lost when some of its rows had been taken.** What was worked out of
@@ -1935,6 +1937,15 @@ there are parts.
   question fails and names the reader and the part (the kind `peer`, in
   the last line of an answer sent as lines of JSON; other forms end
   short).
+- **No room for the parts together.** What the asked reader holds of the
+  replies is counted to the question, each piece from when it says how
+  long it is. Where the question may hold no more
+  (`--questions-memory-mib`), it is asked again of the asked reader alone,
+  as above, before it is refused for memory (507): so what one reader
+  answers alone is answered with peers as well, and a question that is
+  refused is refused as it is without them. A question the reader gives up
+  because it comes near the most memory it may hold itself is not asked
+  again.
 - **Slow.** No part is asked a second time, of the same reader or of
   another, and a reader that is slow is not told from one that works: an
   aggregate's part sends nothing until it is done. The question's own time
@@ -1959,6 +1970,13 @@ the key `"share"` of a question's body, and `GET /peer`. Either may change
 from one release to the next. Without the secret a request for a part is
 refused (403, the kind `part`) before anything it says is looked at; a
 reader that was not given a secret does not know the key at all.
+
+A reader that was told the names it is asked under (`--allow`) holds its
+peers to them as it holds anyone. One that asks it for a part by a name
+that is not listed, which is the name in its `--peers`, is refused (403,
+the kind `request`) and runs that part itself: list that name too. An
+address in figures needs no listing, and what `--peers-name` finds are
+such.
 
 ### What a reader says of it
 
@@ -2013,6 +2031,19 @@ release, not reached).
 
 ### What it costs, and what is not known of it
 
+- **One question is at work on every reader.** It takes a place, processors
+  and memory on each of them, where without peers it takes them on one. The
+  rules of a question hold there, but what they do not hold back is then
+  met by every reader at once: rows that a step makes and nothing counts
+  ([what can still end a
+  reader](sql-endpoint.md#what-a-question-may-take)) can end each reader
+  that was asked for a part, where without peers they end one. Where
+  the askers are not all known, readers without peers keep what one of
+  them asks to one reader.
+- **Give the readers of a deployment the same settings.** Each holds its
+  part to its own (`--max-planning-seconds`, `--questions-memory-mib`,
+  `--max-seconds`, `--max-questions`, the tokens); one that allows less
+  refuses parts that the asked reader then runs itself.
 - Every reader keeps what it has read for itself. A part may read from
   the store what the asked reader has in memory, and a question asked a
   second time is fast only where each part is read by the reader that

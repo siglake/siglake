@@ -156,7 +156,8 @@ questions and is never one itself.
   reader alone would plan). The table's other figures and the reader's
   own sums are of the reader that was asked.
   `"asked_again_alone": true` is a question answered by the reader alone
-  after a part of it was lost.
+  after a part of it was lost, or when there was no room for its parts
+  together.
 
 The reader holds a whole answer in memory before it sends it, which is why
 there is a most to its rows.

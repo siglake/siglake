@@ -59,6 +59,14 @@
 //! and one the name no longer answers is asked no more: a set of readers
 //! that grows and shrinks is asked as it is.
 //!
+//! What the readers of a deployment hold of one another's questions is held
+//! to the rules of any question's. A part is a question where it is
+//! answered: planned within that reader's bound, counted, refused and
+//! given up as any other. What has come of the replies is counted to the
+//! question that asked ([`Read`]). Where it may hold no more for them, that
+//! is no answer yet: the question is asked again of this reader alone
+//! ([`asked_again`]), and refused where that is refused.
+//!
 //! What a reader does not do: ask a part a second time of another peer,
 //! or of the same; or tell a peer that is slow from one that works (an
 //! aggregate's part sends nothing until it is done), so that the
@@ -77,7 +85,9 @@ use arrow::buffer::Buffer;
 use arrow::datatypes::SchemaRef;
 use arrow::ipc::reader::StreamDecoder;
 use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::utils::memory::get_record_batch_memory_size;
 use datafusion::error::{DataFusionError, Result};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
@@ -589,8 +599,12 @@ impl Asks {
     /// Ask `peer` for part `part` of `of` of the question `asking` says,
     /// asked at `asked_ns` with its tables at `versions`. The asking is
     /// begun here and goes on by itself; let go of, it ends, and with it
-    /// the peer's work on the part.
-    pub(crate) fn ask(self: &Arc<Self>, peer: &Arc<Peer>, asking: &Asking<'_>, part: usize, of: usize, asked_ns: i64, versions: &BTreeMap<String, At>) -> Asked {
+    /// the peer's work on the part. It is the question's work, as a scan's
+    /// reading is ([`crate::whose`]), and what is held of the reply is
+    /// counted to the question by `room`, which is the question's own
+    /// ([`Read`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ask(self: &Arc<Self>, peer: &Arc<Peer>, asking: &Asking<'_>, part: usize, of: usize, asked_ns: i64, versions: &BTreeMap<String, At>, room: &Arc<dyn MemoryPool>) -> Asked {
         let mut client = peer.client.bearing(HeaderName::from_static(PEER), self.secret.clone()).bearing(HeaderName::from_static(ASKER), self.id.clone());
         if let Some(bears) = asking.bears {
             client = client.bearing(hyper::header::AUTHORIZATION, bears.clone());
@@ -604,15 +618,16 @@ impl Asks {
             body["timeout_ms"] = json!((left.as_millis() as u64).max(1));
         }
         let (from, asks) = (peer.clone(), self.clone());
-        let reply = tokio::spawn(async move {
+        let read = Read::counted(MemoryConsumer::new("a part of the question from a peer").register(room));
+        let reply = tokio::spawn(crate::whose::done_for_this(async move {
             let mut reply = client.send(hyper::Method::POST, "/api/v1/sql", None, Some(body.to_string().into_bytes()), false).await.map_err(|failure| NoPart::peers(failure.message))?;
             if reply.status != 200 || reply.content_type() != Form::Part.content_type() {
                 let said = reply.first(MOST_SAID).await;
                 let kind = serde_json::from_slice::<Value>(&said).ok().and_then(|said| Some(said.get("kind")?.as_str()?.to_string())).unwrap_or_default();
                 return Err(NoPart::said(&kind, format!("it replied {} {}: {}", reply.status, reply.content_type(), String::from_utf8_lossy(&said).trim())));
             }
-            Coming::begun(from, asks, part, of, reply).await
-        });
+            Coming::begun(from, asks, part, of, reply, read).await
+        }));
         Asked { peer: peer.clone(), part, reply: Ended(reply) }
     }
 }
@@ -671,23 +686,46 @@ pub(crate) struct NoPart {
     pub(crate) why: String,
     /// Whether it is the question's own.
     pub(crate) questions: bool,
+    /// Whether it is this reader that has no room for what the peer sent:
+    /// the question may hold no more here. That is no lack of the peer's,
+    /// and running the part here would take more room and not less.
+    pub(crate) no_room: bool,
 }
 
 impl NoPart {
     /// What the peer lacks, or what is not known to be the question's.
     pub(crate) fn peers(why: impl Into<String>) -> NoPart {
-        NoPart { why: why.into(), questions: false }
+        NoPart { why: why.into(), questions: false, no_room: false }
     }
 
     /// What the peer said went wrong, of the kind it said.
     fn said(kind: &str, why: String) -> NoPart {
-        NoPart { why, questions: kind == THE_QUESTIONS }
+        NoPart { why, questions: kind == THE_QUESTIONS, no_room: false }
+    }
+
+    /// What this reader's own count of memory said when it was asked for
+    /// room for more of the reply.
+    fn no_room(refused: DataFusionError) -> NoPart {
+        let why = match refused {
+            DataFusionError::ResourcesExhausted(said) => said,
+            other => other.to_string(),
+        };
+        NoPart { why, questions: true, no_room: true }
     }
 }
 
 impl From<String> for NoPart {
     fn from(why: String) -> NoPart {
         NoPart::peers(why)
+    }
+}
+
+impl From<NotTaken> for NoPart {
+    fn from(why: NotTaken) -> NoPart {
+        match why {
+            NotTaken::Unread(why) => NoPart::peers(why),
+            NotTaken::NoRoom(refused) => NoPart::no_room(refused),
+        }
     }
 }
 
@@ -705,6 +743,13 @@ pub(crate) struct Asked {
 }
 
 impl Asked {
+    /// Ask for it no more, and be told when the asking has ended and holds
+    /// nothing.
+    pub(crate) async fn let_go(mut self) {
+        self.reply.0.abort();
+        let _ = (&mut self.reply.0).await;
+    }
+
     /// The part as it comes, once its reply has begun; or why it does not
     /// come.
     pub(crate) async fn begun(mut self) -> std::result::Result<Coming, NoPart> {
@@ -793,15 +838,51 @@ impl Divided {
 /// A part's reply as it is read: its bytes in, as they arrive, and out of
 /// them the batches of its Arrow stream and how the part ended. Nothing
 /// here waits for anything.
+///
+/// What is held of a reply is counted to the question ([`Read::holds`]):
+/// the frame that is coming, from when it says how long it is, and the
+/// batches that have come and were not taken. A frame is a batch as the
+/// peer made it, and the states of a few groups may be as long as their
+/// rows are: a reader that asked seven others held a frame of each before
+/// anything of its plan had counted a byte. A batch that was taken is with
+/// the steps of the plan, which count what they keep.
 pub(crate) struct Read {
     /// Bytes that are not yet a whole frame.
     held: Vec<u8>,
     decoder: StreamDecoder,
-    batches: VecDeque<RecordBatch>,
+    /// Each with the bytes it holds.
+    batches: VecDeque<(RecordBatch, usize)>,
+    /// What the question is counted to hold of the reply. `None`: it is
+    /// counted to nobody.
+    room: Option<MemoryReservation>,
     /// The rows of the batches read so far.
     rows: u64,
     /// What the last frame says, once it has come.
     ended: Option<Value>,
+}
+
+/// Why the bytes of a reply were not taken.
+#[derive(Debug)]
+pub(crate) enum NotTaken {
+    /// They are not a part's reply, for what these words say.
+    Unread(String),
+    /// The question may hold no more, as its count says.
+    NoRoom(DataFusionError),
+}
+
+impl From<String> for NotTaken {
+    fn from(why: String) -> NotTaken {
+        NotTaken::Unread(why)
+    }
+}
+
+impl fmt::Display for NotTaken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NotTaken::Unread(why) => f.write_str(why),
+            NotTaken::NoRoom(refused) => write!(f, "{refused}"),
+        }
+    }
 }
 
 /// How a part ended, as its reply says.
@@ -820,49 +901,81 @@ impl fmt::Debug for Read {
 }
 
 impl Read {
+    /// Of a reply that is counted to nobody.
+    #[cfg(test)]
     pub(crate) fn new() -> Read {
-        Read { held: Vec::new(), decoder: StreamDecoder::new(), batches: VecDeque::new(), rows: 0, ended: None }
+        Read { held: Vec::new(), decoder: StreamDecoder::new(), batches: VecDeque::new(), room: None, rows: 0, ended: None }
+    }
+
+    /// Of a reply whose bytes are counted by `room`.
+    fn counted(room: MemoryReservation) -> Read {
+        Read { held: Vec::new(), decoder: StreamDecoder::new(), batches: VecDeque::new(), room: Some(room), rows: 0, ended: None }
+    }
+
+    /// The kind and the length of the frame that begins at `at` of what is
+    /// held, once its head has come.
+    fn frame_at(&self, at: usize) -> Option<(u8, u64)> {
+        let head = self.held.get(at..at + FRAME_HEAD)?;
+        Some((head[0], u64::from_le_bytes(head[1..].try_into().expect("eight bytes"))))
+    }
+
+    /// The bytes held of the reply: of the frame that is coming all of it,
+    /// where its head has said how long it is, and the batches that wait.
+    fn holds(&self) -> usize {
+        let coming = self.frame_at(0).map_or(0, |(_, length)| FRAME_HEAD + length as usize);
+        self.held.len().max(coming) + self.batches.iter().map(|(_, bytes)| bytes).sum::<usize>()
+    }
+
+    /// Count what is held, and `more` that is about to be, to the question;
+    /// or say that it may hold no more.
+    fn counts(&self, more: usize) -> std::result::Result<(), NotTaken> {
+        self.room.as_ref().map_or(Ok(()), |room| room.try_resize(self.holds() + more)).map_err(NotTaken::NoRoom)
     }
 
     /// The next bytes of the reply. `Err` says what of them is not a
-    /// part's reply.
-    pub(crate) fn take(&mut self, bytes: &[u8]) -> std::result::Result<(), String> {
+    /// part's reply, or that there is no room for them.
+    pub(crate) fn take(&mut self, bytes: &[u8]) -> std::result::Result<(), NotTaken> {
         if self.ended.is_some() && !bytes.is_empty() {
-            return Err("more came after the reply said how the part ended".into());
+            return Err("more came after the reply said how the part ended".to_string().into());
         }
         self.held.extend_from_slice(bytes);
         let mut at = 0;
-        while self.held.len() - at >= FRAME_HEAD {
-            let kind = self.held[at];
-            let length = u64::from_le_bytes(self.held[at + 1..at + FRAME_HEAD].try_into().expect("eight bytes"));
+        while let Some((kind, length)) = self.frame_at(at) {
             if length > MOST_OF_A_FRAME {
-                return Err(format!("a frame that says it has {length} bytes, which is more than a frame has"));
+                return Err(format!("a frame that says it has {length} bytes, which is more than a frame has").into());
             }
-            let length = length as usize;
-            if self.held.len() - at - FRAME_HEAD < length {
+            let whole = FRAME_HEAD + length as usize;
+            if self.held.len() - at < whole {
                 break;
             }
             if self.ended.is_some() {
-                return Err("a frame came after the one that says how the part ended".into());
+                return Err("a frame came after the one that says how the part ended".to_string().into());
             }
-            let frame = &self.held[at + FRAME_HEAD..at + FRAME_HEAD + length];
-            at += FRAME_HEAD + length;
+            let frame = &self.held[at + FRAME_HEAD..at + whole];
+            at += whole;
             match kind {
                 PART_ROWS => {
-                    let mut stream = Buffer::from(frame.to_vec());
+                    let mut stream = Buffer::from(frame);
+                    // The last that is held: let go of before its rows are
+                    // made, so that a long one is held once beside them.
+                    if at == self.held.len() {
+                        (self.held, at) = (Vec::new(), 0);
+                    }
+                    self.counts(stream.len())?;
                     while !stream.is_empty() {
                         if let Some(batch) = self.decoder.decode(&mut stream).map_err(|err| format!("its Arrow stream is not read: {err}"))? {
                             self.rows += batch.num_rows() as u64;
-                            self.batches.push_back(batch);
+                            let bytes = get_record_batch_memory_size(&batch);
+                            self.batches.push_back((batch, bytes));
                         }
                     }
                 }
                 PART_ENDED => self.ended = Some(serde_json::from_slice(frame).map_err(|err| format!("how the part ended is not read: {err}"))?),
-                other => return Err(format!("a frame of the kind {other}, which is not known")),
+                other => return Err(format!("a frame of the kind {other}, which is not known").into()),
             }
         }
         self.held.drain(..at);
-        Ok(())
+        self.counts(0)
     }
 
     /// The columns of the part, with what the reply says beside them, once
@@ -873,7 +986,12 @@ impl Read {
 
     /// The next batch of rows that has come, if one has.
     pub(crate) fn next(&mut self) -> Option<RecordBatch> {
-        self.batches.pop_front()
+        let (batch, _) = self.batches.pop_front()?;
+        // Less than was counted, which is never refused.
+        if let Some(room) = &self.room {
+            room.resize(self.holds());
+        }
+        Some(batch)
     }
 
     /// How many batches of rows have come and were not taken.
@@ -932,10 +1050,16 @@ impl fmt::Display for Lost {
 
 impl std::error::Error for Lost {}
 
-/// Whether `err` is of a part that was lost ([`Lost`]), wherever among
-/// its causes.
-pub(crate) fn lost(err: &DataFusionError) -> bool {
-    std::iter::successors(Some(err as &(dyn std::error::Error + 'static)), |cause| cause.source()).any(|cause| cause.is::<Lost>())
+/// Whether a question asked in parts that failed for `err` is asked again
+/// of this reader alone, where nothing of its answer was given. A part was
+/// lost ([`Lost`]), wherever that is among the causes. Or the question may
+/// hold no more: put together from parts it holds what each of them sent,
+/// which one reader's plan does not, so whether it is more than this
+/// reader has room for is told by the reader alone, as it is where there
+/// are no peers.
+pub(crate) fn asked_again(err: &DataFusionError) -> bool {
+    let lost = std::iter::successors(Some(err as &(dyn std::error::Error + 'static)), |cause| cause.source()).any(|cause| cause.is::<Lost>());
+    lost || matches!(err.find_root(), DataFusionError::ResourcesExhausted(_))
 }
 
 /// A part as it comes from a peer: its reply has begun, and has said the
@@ -963,8 +1087,7 @@ impl Coming {
     /// of `of`, read as far as the first of its Arrow stream: the columns,
     /// and beside them the terms and the cut. `Err` says why there is no
     /// such beginning.
-    async fn begun(from: Arc<Peer>, asks: Arc<Asks>, part: usize, of: usize, mut reply: Reply) -> std::result::Result<Coming, NoPart> {
-        let mut read = Read::new();
+    async fn begun(from: Arc<Peer>, asks: Arc<Asks>, part: usize, of: usize, mut reply: Reply, mut read: Read) -> std::result::Result<Coming, NoPart> {
         let schema = loop {
             if let Some(schema) = read.schema() {
                 break schema;
@@ -1142,6 +1265,9 @@ impl ExecutionPlan for PartExec {
                                     return Ok(Some((batch, Reading::Theirs(coming, true))));
                                 }
                                 Ok(None) => return Ok::<_, DataFusionError>(None),
+                                // The question may hold no more here:
+                                // refused as a step of its plan is.
+                                Err(why) if why.no_room => return Err(DataFusionError::ResourcesExhausted(why.why)),
                                 Err(why) => {
                                     coming.asks.gave_none(&coming.from, &why);
                                     let why = why.why;
@@ -1252,6 +1378,7 @@ mod tests {
     use arrow::array::{Int64Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
     use bytes::Bytes;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
     use futures::StreamExt;
     use http_body_util::BodyExt;
     use hyper::body::Frame;
@@ -1291,6 +1418,11 @@ mod tests {
         let took = json!({"elapsed_ms": 1, "planned": {"files": files, "row_groups": row_groups, "rows": rows, "bytes": bytes, "bytes_at_most": most, "keeps_few": true, "grouped": false}, "read_bytes": read});
         frames.push(written.end(3 * batches.len(), false, &took).unwrap());
         (frames, batches)
+    }
+
+    /// Room without end.
+    fn unbounded() -> Arc<dyn MemoryPool> {
+        Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
     }
 
     /// Every batch `read` has, in order.
@@ -1346,7 +1478,7 @@ mod tests {
         let (frames, _) = reply();
         let read_of = |bytes: &[u8]| {
             let mut read = Read::new();
-            read.take(bytes).map(|()| read)
+            read.take(bytes).map(|()| read).map_err(|why| why.to_string())
         };
         let upto = |frames: &[Bytes]| -> Vec<u8> { frames.iter().flat_map(|frame| frame.to_vec()).collect() };
         let whole = upto(&frames);
@@ -1371,7 +1503,7 @@ mod tests {
         let more = [whole.clone(), frames[1].to_vec()].concat();
         assert!(read_of(&more).unwrap_err().contains("after the one that says how the part ended"));
         let mut read = read_of(&whole).unwrap();
-        assert!(read.take(b"x").unwrap_err().contains("more came after"));
+        assert!(read.take(b"x").unwrap_err().to_string().contains("more came after"));
         let mut unknown = whole.clone();
         unknown[0] = b'z';
         assert!(read_of(&unknown).unwrap_err().contains("of the kind 122, which is not known"));
@@ -1392,8 +1524,45 @@ mod tests {
         nonsense.extend_from_slice(&16u64.to_le_bytes());
         nonsense.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 8, 0, 0, 0, 9, 9, 9, 9, 9, 9, 9, 9]);
         let mut read = Read::new();
-        let told = read.take(&nonsense).err().or_else(|| read.end().err()).expect("no part");
+        let told = read.take(&nonsense).err().map(|why| why.to_string()).or_else(|| read.end().err()).expect("no part");
         assert!(told.contains("Arrow stream") || told.contains("cut short"), "{told}");
+    }
+
+    /// What is held of a reply is the question's to hold: a frame from when
+    /// it says how long it is, and each batch until it is taken.
+    #[test]
+    fn what_is_held_of_a_reply_is_counted_from_when_a_frame_says_how_long_it_is() {
+        let at_most = |bytes: usize| -> Arc<dyn MemoryPool> { Arc::new(GreedyMemoryPool::new(bytes)) };
+        let counted = |pool: &Arc<dyn MemoryPool>| Read::counted(MemoryConsumer::new("a reply").register(pool));
+        let (frames, batches) = reply();
+        // One that says it has 16 MiB, where there is room for one, before any of them came.
+        let pool = at_most(1 << 20);
+        let mut read = counted(&pool);
+        let head = [&[PART_ROWS][..], &(16u64 << 20).to_le_bytes()].concat();
+        assert!(matches!(read.take(&head), Err(NotTaken::NoRoom(DataFusionError::ResourcesExhausted(_)))));
+        drop(read);
+        assert_eq!(pool.reserved(), 0);
+        // One there is room for: all of it from its head on, beside the batches that wait.
+        let (mut read, sent) = (counted(&pool), frames.concat());
+        let mut left = &sent[..];
+        while !left.is_empty() {
+            let (frame, after) = left.split_at(FRAME_HEAD + u64::from_le_bytes(left[1..FRAME_HEAD].try_into().unwrap()) as usize);
+            left = after;
+            let waiting: usize = read.batches.iter().map(|(_, bytes)| bytes).sum();
+            read.take(&frame[..FRAME_HEAD]).unwrap();
+            assert_eq!(pool.reserved(), waiting + frame.len());
+            read.take(&frame[FRAME_HEAD..]).unwrap();
+            assert_eq!(pool.reserved(), read.batches.iter().map(|(_, bytes)| bytes).sum::<usize>());
+        }
+        let mut held = pool.reserved();
+        assert!(held > 0);
+        for batch in &batches {
+            assert_eq!(read.next().as_ref(), Some(batch));
+            assert!(pool.reserved() < held);
+            held = pool.reserved();
+        }
+        assert_eq!((held, read.next()), (0, None));
+        assert!(read.end().is_ok());
     }
 
     /// What takes a request in place of a connection and answers it with
@@ -1434,7 +1603,7 @@ mod tests {
     async fn part_as(asks: &Arc<Asks>, here: Vec<RecordBatch>, columns: Option<SchemaRef>, at_their_ends: bool) -> (std::result::Result<PartExec, String>, Arc<Divided>) {
         let peer = asks.at_hand().remove(0);
         let asking = Asking { sql: "select 1", bears: None, until: None };
-        let coming = asks.ask(&peer, &asking, 1, 2, 0, &BTreeMap::new()).begun().await.map_err(|none| none.why);
+        let coming = asks.ask(&peer, &asking, 1, 2, 0, &BTreeMap::new(), &unbounded()).begun().await.map_err(|none| none.why);
         let divided = Arc::new(Divided::of(2, if at_their_ends { Kind::Sorted } else { Kind::States }, at_their_ends));
         let ran: Here = Arc::new(move |_task: Arc<TaskContext>| -> Pin<Box<dyn Future<Output = Result<SendableRecordBatchStream>> + Send>> {
             let here = here.clone();
@@ -1551,7 +1720,7 @@ mod tests {
         let (exec, divided) = part_of(&asks_later, here.clone()).await;
         let (gave, ended) = given(exec.unwrap()).await;
         let ended = ended.expect("a part that was lost");
-        assert!(lost(&ended), "{ended}");
+        assert!(asked_again(&ended), "{ended}");
         let said = ended.to_string();
         assert!(said.contains("part 1 of 2") && said.contains("a reader of the test") && said.contains("after some of its rows had come"), "{said}");
         assert_eq!((lines(&gave), divided.here.load(Relaxed), asks_later.at_hand().len(), asks_later.asked()), (lines(&batches[..1]), 0, 0, [0, 0, 0, 1]));
@@ -1600,7 +1769,7 @@ mod tests {
         ] {
             let asks = asks(says(status, said));
             let peer = asks.at_hand().remove(0);
-            let none = asks.ask(&peer, &asking, 1, 2, 0, &BTreeMap::new()).begun().await.err().expect("no part");
+            let none = asks.ask(&peer, &asking, 1, 2, 0, &BTreeMap::new(), &unbounded()).begun().await.err().expect("no part");
             assert!(none.why.contains(&format!("it replied {status} application/json")) && none.why.contains(said), "{none}");
             assert_eq!(none.questions, questions, "{none}");
             asks.gave_none(&peer, &none);
@@ -1612,13 +1781,47 @@ mod tests {
             let wrong = vec![Form::Part.last(&format!(r#"{{"error":"said in the place of the columns","kind":"{kind}"}}"#))];
             let asks = asks(replies(wrong, 1));
             let peer = asks.at_hand().remove(0);
-            let none = asks.ask(&peer, &asking, 1, 2, 0, &BTreeMap::new()).begun().await.err().expect("no part");
+            let none = asks.ask(&peer, &asking, 1, 2, 0, &BTreeMap::new(), &unbounded()).begun().await.err().expect("no part");
             assert_eq!((none.why.as_str(), none.questions), (format!("said in the place of the columns ({kind})").as_str(), questions));
         }
         // A reply cut short, which says nothing, is the peer's.
         let asks = asks(replies(frames, 0));
         let peer = asks.at_hand().remove(0);
-        assert!(!asks.ask(&peer, &asking, 1, 2, 0, &BTreeMap::new()).begun().await.err().expect("no part").questions);
+        assert!(!asks.ask(&peer, &asking, 1, 2, 0, &BTreeMap::new(), &unbounded()).begun().await.err().expect("no part").questions);
+    }
+
+    /// A part there is no room for is not the peer's to answer for, and is
+    /// not run here in its place: that would take more.
+    #[tokio::test]
+    async fn a_part_there_is_no_room_for_is_refused_as_a_step_of_the_plan_is() {
+        let (frames, batches) = reply_of(9);
+        let asking = Asking { sql: "select 1", bears: None, until: None };
+        // Room for the beginning of the reply and not for all that waits, and for not even that.
+        let (first, last): (usize, usize) = (frames[0].len(), batches.iter().map(get_record_batch_memory_size).sum());
+        for (room, begins) in [(first + last / 2, true), (first / 2, false)] {
+            // What follows the columns comes at once.
+            let asks = asks(replies(vec![frames[0].clone(), frames[1..].concat().into()], 2));
+            let peer = asks.at_hand().remove(0);
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(room));
+            let none = match asks.ask(&peer, &asking, 1, 2, 0, &BTreeMap::new(), &pool).begun().await {
+                Err(none) => none,
+                Ok(coming) => {
+                    assert!(begins, "a reply of more than {room} bytes began");
+                    let schema = Arc::new(Schema::new(coming.schema.fields().clone()));
+                    let ran: Here = Arc::new(|_task: Arc<TaskContext>| -> Pin<Box<dyn Future<Output = Result<SendableRecordBatchStream>> + Send>> { Box::pin(async { panic!("run here") }) });
+                    let exec = PartExec::new(coming, schema, None, ran, Arc::new(Divided::of(2, Kind::Sorted, true))).unwrap();
+                    let (gave, ended) = given(exec).await;
+                    let ended = ended.expect("a part of more than there is room for");
+                    assert!(gave.is_empty() && matches!(ended.find_root(), DataFusionError::ResourcesExhausted(_)), "{ended}");
+                    assert!(asked_again(&ended) && matches!(crate::Unanswered::of(ended), crate::Unanswered::Memory(_)));
+                    assert_eq!((asks.at_hand().len(), asks.asked(), pool.reserved()), (1, [0; 4], 0));
+                    continue;
+                }
+            };
+            assert!(!begins && none.no_room, "{none}");
+            asks.gave_none(&peer, &none);
+            assert_eq!((asks.at_hand().len(), pool.reserved()), (1, 0));
+        }
     }
 
     #[tokio::test]
@@ -1644,7 +1847,7 @@ mod tests {
         // Twenty seconds left; none left, which is not no time at all for the part; and a question
         // with no time of its own, whose part is told none: its reader gives it its own.
         for until in [Some(tokio::time::Instant::now() + twenty), Some(tokio::time::Instant::now()), None] {
-            assert!(asks.ask(&peer, &Asking { sql: "select 1", bears: None, until }, 1, 2, 0, &BTreeMap::new()).begun().await.is_ok());
+            assert!(asks.ask(&peer, &Asking { sql: "select 1", bears: None, until }, 1, 2, 0, &BTreeMap::new(), &unbounded()).begun().await.is_ok());
         }
         let told = told.lock().unwrap().clone();
         let more = PART_OVER.as_millis() as u64;

@@ -122,11 +122,13 @@ use arrow::row::{RowConverter, SortField};
 use datafusion::catalog::Session;
 use datafusion::common::alias::AliasGenerator;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::utils::memory::get_record_batch_memory_size;
 use datafusion::common::JoinType;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::{DataFusionError, Result};
+use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
 use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan};
 use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, PhysicalExpr};
@@ -145,6 +147,7 @@ use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMerge
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning, PlanProperties};
+use futures::StreamExt;
 use object_store::path::Path;
 
 
@@ -1749,8 +1752,15 @@ impl ExecutionPlan for SummedExec {
             return Err(DataFusionError::Internal(format!("SummedExec has no stream {partition}")));
         }
         let (schema, input) = (self.schema(), self.input.clone());
+        let room = MemoryConsumer::new(self.name()).register(context.memory_pool());
         let summed = async move {
-            let batches = datafusion::physical_plan::collect(input, context).await?;
+            let (mut coming, mut batches) = (datafusion::physical_plan::execute_stream(input, context)?, Vec::new());
+            while let Some(batch) = coming.next().await.transpose()? {
+                // All of them are held until the last has come, and then once more as one and
+                // once as what they are compared by.
+                room.try_grow(3 * get_record_batch_memory_size(&batch))?;
+                batches.push(batch);
+            }
             summed(&schema, &batches)
         };
         Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema(), futures::stream::once(summed))))
@@ -4731,6 +4741,32 @@ pub(crate) mod tests {
         let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("service", DataType::Utf8, true)]));
         let batch = |services: &[&str]| RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(services.to_vec())) as ArrayRef]).unwrap();
         assert_eq!(lines(&[summed(&schema, &[batch(&["b", "a"]), batch(&["a", "c"])]).unwrap()]), ["a", "b", "c"]);
+    }
+
+    /// The counts that wait for the last part are the question's to hold.
+    #[tokio::test]
+    async fn the_counts_of_parts_are_added_up_within_what_the_question_may_hold() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("service", DataType::Utf8, true), Field::new(crate::counts::ROWS, DataType::Int64, false)]));
+        // Of three parts, each of a thousand services, half of which the next one has as well.
+        let part = |first: i64| {
+            let services = StringArray::from_iter_values((first..first + 1_000).map(|n| format!("a service of a long name, the number {n}")));
+            vec![RecordBatch::try_new(schema.clone(), vec![Arc::new(services) as ArrayRef, Arc::new(Int64Array::from(vec![1; 1_000]))]).unwrap()]
+        };
+        let parts: Vec<_> = [0, 500, 1_000].map(part).into();
+        let held: usize = parts.iter().flatten().map(get_record_batch_memory_size).sum();
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(SummedExec::new(datafusion::datasource::memory::MemorySourceConfig::try_new_exec(&parts, schema.clone(), None).unwrap()));
+        // Room for all of it as often as it is held, for the parts and nothing made of them, and for none.
+        for (room, fits) in [(3 * held, true), (held, false), (1, false)] {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(room));
+            let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new().with_memory_pool(pool.clone()).build_arc().unwrap();
+            let counts = datafusion::physical_plan::collect(plan.clone(), Arc::new(TaskContext::default().with_runtime(runtime))).await;
+            match counts {
+                Ok(counts) => assert!(fits && counts[0].num_rows() == 2_000, "{room}"),
+                Err(why) => assert!(!fits && matches!(why.find_root(), DataFusionError::ResourcesExhausted(_)), "{room}: {why}"),
+            }
+            assert_eq!(pool.reserved(), 0, "{room}");
+        }
     }
 
     #[tokio::test]
