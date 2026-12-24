@@ -5688,8 +5688,12 @@ mod tests {
     /// took with them, and the files it found no version names: in a dry
     /// run those it only says it would have taken are among the last.
     async fn one_look(store: &Store, dry_run: bool) -> (Result<()>, [u64; 4]) {
+        a_look(store, Duration::ZERO, dry_run).await
+    }
+
+    async fn a_look(store: &Store, keep: Duration, dry_run: bool) -> (Result<()>, [u64; 4]) {
         gathered_cache().lock().unwrap().clear();
-        let cfg = crate::upkeep::UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: Some(Duration::ZERO), retention: None };
+        let cfg = crate::upkeep::UpkeepConfig { keep, interval: Duration::ZERO, orphans_after: Some(Duration::ZERO), retention: None };
         let mut report = crate::upkeep::Report::default();
         let ended = crate::upkeep::run(store, Shape::Otel, &cfg, dry_run, &mut report).await;
         (ended, [report.versions_retired, report.data_files, report.index_files, report.orphans])
@@ -5811,10 +5815,6 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("siglake-iceberg-misnamed-test-{}", uuid::Uuid::now_v7().simple()));
             let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
             let mut table = table_at_rest(&dir, &store).await;
-            // No list of a version's files: the manifests are all there is.
-            for name in stored(&dir).iter().filter(|name| name.ends_with(".files.json.zst") && !name.contains("-g0.")) {
-                std::fs::remove_file(dir.join(name)).unwrap();
-            }
             let sixth = table.manifests()[2].clone();
             let manifest = dir.join(inside(&store, &sixth.path).unwrap());
             let mut bytes = std::fs::read(&manifest).unwrap();
@@ -5831,6 +5831,10 @@ mod tests {
             }
             // Snapshots leave the metadata first, as they do before a look.
             table.expire(now_ms()).await.unwrap().unwrap();
+            // No list of a version's files: the manifests are all there is.
+            for name in stored(&dir).iter().filter(|name| name.ends_with(".files.json.zst") && !name.contains("-g0.")) {
+                std::fs::remove_file(dir.join(name)).unwrap();
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
             let live: Vec<String> = stored(&dir).into_iter().filter(|name| !name.starts_with("metadata/")).collect();
             for _ in 0..2 {
@@ -5840,6 +5844,64 @@ mod tests {
                 assert!(lost.is_empty(), "{what}: {lost:?} deleted");
                 let said = format!("{:#}", ended.expect_err(&what));
                 assert!(said.contains(&format!("{dir_of}/01a2a7f6332ebe7feb37-00-{becomes}.")), "{what}: {said}");
+            }
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    /// The same of a version that is neither the newest nor to be retired
+    /// yet: what the version before it has and it does not name is not
+    /// deleted, and the look says what it names that is not there. Of a
+    /// version that is itself retired, nothing goes that the newest names,
+    /// nor a file of another size than the version says. And while the
+    /// oldest version is one that names what is not there, no file is looked
+    /// for that no version names: it may be the one it was written to name.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_damaged_version_before_the_newest_has_upkeep_delete_no_file_of_another() {
+        for (damaged, becomes) in [(7, "100005"), (7, "000002"), (2, "000007"), (2, "000005"), (7, "oldest")] {
+            let what = format!("a file of version {damaged} named {becomes}");
+            let (oldest, becomes) = if becomes == "oldest" { (7, "100005") } else if damaged == 2 { (2, becomes) } else { (1, becomes) };
+            let dir = std::env::temp_dir().join(format!("siglake-iceberg-between-test-{}", uuid::Uuid::now_v7().simple()));
+            let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+            for sub in ["data", "index"] {
+                std::fs::create_dir_all(dir.join(sub)).unwrap();
+            }
+            (1..=7).for_each(|n| stored_file(&dir, &store, n));
+            let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+            for n in 1..=5 {
+                table.append(&[counted(&store, n)], None).await.unwrap();
+            }
+            // The first file leaves at version 7, the fifth at version 8: into the sixth and the seventh.
+            for (n, by) in [(1, 6), (5, 7)] {
+                let groups = table.list_files().await.unwrap();
+                let at = groups.iter().position(|files| files[0].path == counted(&store, n).path).unwrap();
+                let replaced = vec![(table.manifests()[at].clone(), groups[at].as_ref().clone())];
+                table.replace(&replaced, &[counted(&store, by)]).await.unwrap();
+            }
+            assert_eq!(table.version(), 8);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            table.expire(now_ms()).await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            for before in 1..oldest {
+                std::fs::remove_file(dir.join(format!("metadata/v{before}.metadata.json"))).unwrap();
+            }
+            let list = |version: u64| dir.join(format!("metadata/v{version}.files.json.zst"));
+            let file = if damaged == 2 { "000001" } else { "000005" };
+            let text = String::from_utf8(zstd::stream::decode_all(&std::fs::read(list(damaged)).unwrap()[..]).unwrap()).unwrap();
+            assert!(text.contains(&format!("-00-{file}.")), "{text}");
+            std::fs::write(list(damaged), list_frame(text.replace(&format!("-00-{file}."), &format!("-00-{becomes}.")).as_bytes()).unwrap()).unwrap();
+            let keep = Duration::from_secs(if oldest == 7 { 3600 } else { 0 });
+            let (ended, found) = a_look(&store, keep, false).await;
+            let left = stored(&dir);
+            let there = |n: u64| ["data", "index"].iter().all(|sub| left.iter().any(|name| name.starts_with(sub) && name.contains(&format!("-00-00000{n}."))));
+            assert!([2, 3, 4, 6, 7].into_iter().all(there), "{what}: {left:?}");
+            if damaged == 7 {
+                let said = format!("{:#}", ended.expect_err(&what));
+                assert!(said.contains("version 7") && said.contains(&format!("-00-{becomes}.")), "{what}: {said}");
+                assert!(there(5), "{what}: {left:?}");
+            } else {
+                // The first file goes with version 6 and the fifth with version 7, once each.
+                assert!(ended.is_ok() && found[..3] == [7, 2, 2] && !there(1) && !there(5), "{what}: {ended:?}, {found:?}, {left:?}");
             }
             std::fs::remove_dir_all(dir).ok();
         }
