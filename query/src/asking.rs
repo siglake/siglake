@@ -975,7 +975,7 @@ impl Lacks {
             Lacks::Reach => "it was not reached",
             Lacks::Certificate => "there is no TLS session with it",
             Lacks::Word => "it does not answer",
-            Lacks::Secret => "one of the two does not show the other that it has this deployment's secret, or what came was not sealed with it: were both started with one (--peer-secret), and does the address lead to the peer itself?",
+            Lacks::Secret => "one of the two does not show the other that it has this deployment's secret, or what came was not sealed with it. Both are to be started with one (--peer-secret), and the address is to lead to the peer itself",
             Lacks::Place => "it has no place for one",
             Lacks::Version => "it refused the part",
             Lacks::Time => "it had not answered when the question's time was over",
