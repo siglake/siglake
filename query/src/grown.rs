@@ -172,7 +172,11 @@ impl MemoryPool for Seen {
 #[derive(Debug)]
 struct Run {
     seen: Arc<Seen>,
+    /// The question's, which the input is run with, and as the grouping is, whose
+    /// memory is `seen`: one for all parts, for it is a copy of all that a
+    /// question has, its functions among it.
     input: Arc<TaskContext>,
+    grouping: Arc<TaskContext>,
     rooms: Vec<Mutex<Option<Room>>>,
 }
 
@@ -235,11 +239,12 @@ impl Grows {
         let run = runs.upgrade().unwrap_or_else(|| {
             let parts = self.grouping.output_partitioning().partition_count();
             let seen = Arc::new(Seen { pool: context.memory_pool().clone(), parts: (0..parts).map(|_| Part::default()).collect() });
-            Arc::new(Run { seen, input: context.clone(), rooms: (0..parts).map(|_| Mutex::default()).collect() })
+            let grouping = crate::held::with_memory(&context, seen.clone());
+            Arc::new(Run { seen, input: context.clone(), grouping, rooms: (0..parts).map(|_| Mutex::default()).collect() })
         });
         *runs = Arc::downgrade(&run);
         drop(runs);
-        let groups = self.grouping.execute(partition, crate::held::with_memory(&context, run.seen.clone()))?;
+        let groups = self.grouping.execute(partition, run.grouping.clone())?;
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             groups.schema(),
             groups.map(move |rows| {

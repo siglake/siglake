@@ -14,11 +14,13 @@
 //! to the next is what DataFusion's own is, so that either takes the other's.
 //! The other types are DataFusion's to count.
 
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use arrow::array::{make_array, Array, ArrayData, ArrayRef, AsArray, BooleanArray, Int64Array, ListArray};
 use arrow::buffer::{Buffer, OffsetBuffer};
 use arrow::datatypes::{DataType, Field, FieldRef, Int64Type};
+use datafusion::common::hash_utils::RandomState;
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
@@ -165,7 +167,7 @@ struct Found {
     table: Vec<u64>,
     /// How many each group has.
     counts: Vec<i64>,
-    hashes: ahash::RandomState,
+    hashes: RandomState,
     left: Arc<Left>,
 }
 
@@ -227,7 +229,7 @@ impl<'a> Values<'a> {
 impl Found {
     fn of(of: &DataType, left: &Arc<Left>) -> Result<Found> {
         let width = width(of).ok_or_else(|| DataFusionError::Internal(format!("no distinct count of {of} is made here")))?;
-        Ok(Found { of: of.clone(), width, values: Vec::new(), ends: Vec::new(), groups: Vec::new(), table: Vec::new(), counts: Vec::new(), hashes: ahash::RandomState::new(), left: left.clone() })
+        Ok(Found { of: of.clone(), width, values: Vec::new(), ends: Vec::new(), groups: Vec::new(), table: Vec::new(), counts: Vec::new(), hashes: RandomState::with_seed(ahash::RandomState::new().hash_one(0)), left: left.clone() })
     }
 
     fn none_yet(&self) -> Found {
@@ -303,7 +305,9 @@ impl Found {
             at = if at + 1 == places { 0 } else { at + 1 };
         }
         if self.width == 0 {
-            self.grow(0, value.len())?;
+            if self.values.len() + value.len() > self.values.capacity() {
+                self.grow(0, value.len())?;
+            }
             self.ends.push((self.values.len() + value.len()) as u64);
         }
         self.table[at] = hash << 32 | self.groups.len() as u64;
@@ -443,6 +447,12 @@ impl GroupsAccumulator for Found {
         self.counts.resize(many, 0);
         let lists = lists_of(states)?;
         let of_row = |row: usize| lists.value_offsets()[row] as usize..lists.value_offsets()[row + 1] as usize;
+        if self.groups.is_empty() {
+            // What a step hands on has none of them twice in a group.
+            let (from, values) = (lists.value_offsets()[0] as usize, many_in(states)?);
+            let text = if self.width == 0 { crate::made::bytes_of(&lists.values().slice(from, values)) } else { 0 };
+            self.grow(values, text)?;
+        }
         self.all(lists.values(), groups.iter().enumerate().filter(|(row, _)| lists.is_valid(*row)).flat_map(|(row, group)| of_row(row).map(|at| (at, *group))))
     }
 
