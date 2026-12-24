@@ -292,6 +292,9 @@ failure is said as JSON: the line says where the tables are to be had
 there are go with it, for one request more. A reader of 1.0.0 refuses it as
 any question it cannot answer, the client asks its list to see that it was
 the table, and the tables there are go with the failure either way.
+Drawn as a table it says beside the columns, on standard error, how long
+the table keeps its rows, of a reader from 1.0.3 (`"notice":"retention"` in
+JSON; `-q` leaves it out).
 `siglake tables` writes a name a line, or with `--json` the reader's own
 list. `siglake explain` writes the question's plan and reads no row.
 

@@ -21,6 +21,7 @@
 //!                     with SIGLAKE_HEAP_SITES; /heap/allocator is the
 //!                     allocator's own account of its pages
 //! GET  /api/v1/tables   the tables a question may name
+//! GET  /api/v1/tables/<name>  one of them, and how long it keeps its rows
 //! GET  /api/v1/version  {"program", "version", "commit"}: which release answers
 //! POST /api/v1/sql    {"query": "SELECT ..."}  ->  {"columns", "row_count", "truncated", "stats", "rows"}
 //! POST /api/v1/explain  the same body  ->  the physical plan, as text
@@ -1743,6 +1744,9 @@ where
     Ok(response)
 }
 
+/// Where one table is told of: its name follows, as a question names it.
+const ONE_TABLE: &str = "/api/v1/tables/";
+
 /// Answer `request`, which [`handle`] has let through.
 async fn handled<B>(endpoint: Arc<Endpoint>, request: Request<B>) -> Result<Response<Body>, Infallible>
 where
@@ -1797,6 +1801,34 @@ where
                     let tables: Vec<_> = tables.iter().map(|table| json!({"name": table.name, "workspace": table.workspace, "table": table.table})).collect();
                     reply(StatusCode::OK, "application/json", json!({"tables": tables}).to_string())
                 }
+                Ok(Err(why)) => not_answered(why),
+            }
+        }
+        (&Method::GET, path) if path.starts_with(ONE_TABLE) => {
+            // Held to its workspace as a question about it would be: by its
+            // name before the catalog is asked for it, and by the table
+            // found.
+            let bearer = request.headers().get(hyper::header::AUTHORIZATION).map(|value| value.as_bytes().to_vec());
+            // Without a token the file names, not even whether it is a name.
+            if let Some(Err(why)) = tokens.as_ref().map(|tokens| tokens.check_all(bearer.as_deref(), Right::Ask, [])) {
+                return Ok(denied(why));
+            }
+            let name = path[ONE_TABLE.len()..].to_string();
+            let workspaces = match engine.workspaces_asked(&format!("DESCRIBE {}", siglake_client::ask::quoted(&name))) {
+                Ok(workspaces) => workspaces,
+                Err(err) => return Ok(unanswered(StatusCode::NOT_FOUND, "table", format!("no table is named {name:?}: {err:#}"))),
+            };
+            let mut may = None;
+            if let Some(tokens) = tokens {
+                if let Err(why) = tokens.check_all(bearer.as_deref(), Right::Ask, workspaces.iter().map(String::as_str)) {
+                    return Ok(denied(why));
+                }
+                may = Some(workspaces);
+            }
+            match endpoint.begin(async move { engine.described(&name, may.as_deref()).await }).await {
+                Err(err) => task_ended(err),
+                // The key and its meaning are those `siglake retention` prints.
+                Ok(Ok((table, retention))) => reply(StatusCode::OK, "application/json", json!({"name": table.name, "workspace": table.workspace, "table": table.table, "retention_seconds": retention.seconds()}).to_string()),
                 Ok(Err(why)) => not_answered(why),
             }
         }
@@ -2147,6 +2179,55 @@ mod tests {
         let (status, reply) = sent(&closed, with("all of it"), "").await;
         assert_eq!((status, names(&reply).len()), (StatusCode::OK, 3));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A table says how long it keeps its rows where it was told to, as its
+    /// newest version has it, and says that it does not where it was not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_says_how_long_it_keeps_its_rows() {
+        use siglake::iceberg::{Retention, TableOptions};
+        let dir = std::env::temp_dir().join(format!("siglake-query-kept-for-{}", std::process::id()));
+        let (at, _, mut table) = crate::short::tests::made_as(&dir, "logs", TableOptions::default()).await;
+        let engine = Arc::new(Engine::with_catalog(&[("logs".to_string(), at)], &crate::Options::default(), None).unwrap());
+        let open = Endpoint::new(engine.clone(), None, true, Limits::default());
+        for (told, said) in [(None, Value::Null), (Some(Retention::For(Duration::from_secs(30 * 86_400))), json!(2_592_000)), (Some(Retention::Forever), json!(0)), (Some(Retention::Unsaid), Value::Null)] {
+            if let Some(told) = told {
+                assert!(table.set_retention(told).await.unwrap());
+            }
+            for name in ["logs", "default.logs"] {
+                let (status, reply) = sent(&open, Request::get(format!("/api/v1/tables/{name}")), "").await;
+                assert_eq!((status, serde_json::from_str::<Value>(&reply).unwrap()), (StatusCode::OK, json!({"name": name, "workspace": "default", "table": "logs", "retention_seconds": said})), "{told:?}");
+            }
+        }
+        // One that is not there, and what is no name of a table.
+        for name in ["log", "acme.logs", "a.b.c.d", "logs%22", "logs/retention", ""] {
+            let (status, reply) = sent(&open, Request::get(format!("/api/v1/tables/{name}")), "").await;
+            assert_eq!((status, serde_json::from_str::<Value>(&reply).unwrap()["kind"].as_str()), (StatusCode::NOT_FOUND, Some("table")), "{name}: {reply}");
+        }
+        // With tokens it is of its workspace, whose name decides before
+        // anything is looked for: nothing says whether the table is there.
+        let path = std::env::temp_dir().join(format!("siglake-query-kept-tokens-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"tokens": [{"name": "a", "token": "ask-own", "ask": ["default"]}, {"name": "b", "token": "ask-acme", "ask": ["acme"]}, {"name": "c", "token": "send", "send": ["default"]}, {"name": "d", "token": "all", "ask": ["*"]}]}"#).unwrap();
+        let closed = Endpoint::new(engine, Some(Arc::new(Tokens::open(&path).unwrap())), true, Limits::default());
+        for (token, name, status) in [
+            ("ask-own", "logs", StatusCode::OK),
+            ("all", "logs", StatusCode::OK),
+            ("ask-own", "none", StatusCode::NOT_FOUND),
+            ("ask-acme", "acme.logs", StatusCode::NOT_FOUND),
+            ("ask-acme", "logs", StatusCode::FORBIDDEN),
+            ("ask-acme", "none", StatusCode::FORBIDDEN),
+            ("ask-own", "acme.logs", StatusCode::FORBIDDEN),
+            ("send", "logs", StatusCode::FORBIDDEN),
+            ("nobodys", "logs", StatusCode::UNAUTHORIZED),
+            ("nobodys", "a.b.c.d", StatusCode::UNAUTHORIZED),
+            ("ask-own", "a.b.c.d", StatusCode::NOT_FOUND),
+        ] {
+            let request = Request::get(format!("/api/v1/tables/{name}")).header("authorization", format!("Bearer {token}"));
+            assert_eq!(sent(&closed, request, "").await.0, status, "{token}: {name}");
+        }
+        assert_eq!(sent(&closed, Request::get("/api/v1/tables/logs"), "").await.0, StatusCode::UNAUTHORIZED);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The status and the reply to a question whose answer is sent whole.
@@ -5059,7 +5140,7 @@ mod tests {
     /// Every address of the reader and the method it takes, the
     /// protocol's among them, one that is none of its addresses, and
     /// methods it takes nowhere.
-    const ADDRESSES: [(&str, &str); 17] = [
+    const ADDRESSES: [(&str, &str); 18] = [
         ("GET", "/readyz"),
         ("GET", "/healthz"),
         ("GET", "/stats"),
@@ -5069,6 +5150,7 @@ mod tests {
         ("GET", "/heap/allocator"),
         ("GET", "/api/v1/version"),
         ("GET", "/api/v1/tables"),
+        ("GET", "/api/v1/tables/logs"),
         ("POST", "/api/v1/sql"),
         ("POST", "/api/v1/explain"),
         ("POST", "/mcp"),
@@ -5220,7 +5302,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(compared, 19 * 7 * 3);
+        assert_eq!(compared, 20 * 7 * 3);
         // Among them a page's question with a token is answered, and one without is asked for the token: nothing is refused for what shows a page.
         let (status, headers, body) = replied(&closed, Request::post("/api/v1/sql").header("origin", "https://evil.example").header("host", "evil.example").header("authorization", "Bearer all of it").header("accept", "text/csv"), QUESTION).await;
         assert_eq!((status, body.as_str(), headers.contains_key("vary"), headers.contains_key("access-control-allow-origin")), (StatusCode::OK, "n\n1\n", false, false));

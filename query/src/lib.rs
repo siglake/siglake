@@ -1690,6 +1690,23 @@ impl Engine {
         Ok(listed)
     }
 
+    /// The table a question names `name`, and how long it keeps its rows by
+    /// its own word, as its newest version says. It is found, held to `may`
+    /// and said not to be there as in `DESCRIBE` of it, and of its files
+    /// nothing is read.
+    pub async fn described(&self, name: &str, may: Option<&[String]>) -> Result<(Listed, siglake::iceberg::Retention), Unanswered> {
+        let named = siglake_client::ask::quoted(name);
+        let sql = format!("DESCRIBE {named}");
+        let of = |err| self.unasked(&sql, err);
+        self.load_named(&sql).await.map_err(Unanswered::failed)?;
+        self.asked(&sql, may).await.map_err(of)?;
+        let provider = self.ctx.table_provider(datafusion::common::TableReference::parse_str(&named)).await.map_err(of)?;
+        let Some(table) = provider.downcast_ref::<LogsTable>() else { return Err(Unanswered::Table(anyhow::anyhow!("{name:?} is no table of the reader's"))) };
+        let retention = table.retention().await.map_err(Unanswered::failed)?;
+        let workspace = self.registry.workspace_of(table).unwrap_or_default();
+        Ok((Listed { name: name.to_string(), table: name.rsplit('.').next().unwrap_or(name).to_string(), workspace }, retention))
+    }
+
     /// The workspaces whose tables a question names: the namespace of each
     /// table named as `namespace.table`, and the default workspace for one
     /// named alone, which is a table the reader was started with or, with

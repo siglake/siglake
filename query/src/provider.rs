@@ -592,6 +592,13 @@ impl LogsTable {
         self.loaded().await.map(|_| ())
     }
 
+    /// How long the table keeps its rows by its own word: read of its newest
+    /// version each time it is asked, for what the reader holds of a table
+    /// (its files) does not say it.
+    pub(crate) async fn retention(&self) -> anyhow::Result<siglake::iceberg::Retention> {
+        siglake::iceberg::Table::retention_at(&self.plain).await?.with_context(|| format!("there is no table at {}", self.store.url))
+    }
+
     /// Whether the table's files came from its file list. `None` until the
     /// table has been read.
     pub fn listed(&self) -> Option<bool> {

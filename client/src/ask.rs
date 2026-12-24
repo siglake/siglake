@@ -838,6 +838,37 @@ pub async fn tables(client: &Client, retries: u32) -> Result<(Vec<TableName>, Ve
     Ok((tables.tables, body))
 }
 
+/// How long a table keeps its rows, as the table says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct Kept {
+    /// 0 is for ever; `None` where the table does not say.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub retention_seconds: Option<u64>,
+}
+
+impl Kept {
+    pub fn words(self) -> String {
+        const EACH: [(u64, &str); 4] = [(86_400, "day"), (3_600, "hour"), (60, "minute"), (1, "second")];
+        match self.retention_seconds {
+            None => "the table does not say how long it keeps its rows: as long as the program that keeps it is told".into(),
+            Some(0) => "the table keeps its rows for ever".into(),
+            Some(seconds) => {
+                // In the largest unit that says it whole.
+                let (of, unit) = EACH.into_iter().find(|(of, _)| seconds % of == 0).unwrap_or((1, "second"));
+                format!("the table keeps its rows for {} {unit}{}", seconds / of, if seconds == of { "" } else { "s" })
+            }
+        }
+    }
+}
+
+/// How long `table` keeps its rows. A reader before 1.0.3 has no such
+/// address, and its reply is a failure like another.
+pub async fn kept(client: &Client, table: &str, retries: u32) -> Result<Kept, Failure> {
+    let mut reply = send(client, http::Method::GET, &format!("/api/v1/tables/{table}"), Some("application/json"), None, false, retries).await?;
+    let body = reply.collect(MOST_REFUSAL).await?.unwrap_or_default();
+    serde_json::from_slice(&body).map_err(|_| not_the_form(client, &reply, "a table"))
+}
+
 /// A question's plan, as text. It reads no row.
 pub async fn explain(client: &Client, asked: &Asked, retries: u32) -> Result<String, Failure> {
     let mut reply = send(client, http::Method::POST, "/api/v1/explain", Some("text/plain"), Some(&asked.body()), false, retries).await?;
@@ -962,6 +993,15 @@ pub fn quoted(table: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn how_long_rows_are_kept_is_said_in_the_largest_unit_that_says_it() {
+        for (seconds, said) in [("null", "does not say"), ("0", "for ever"), ("1", "for 1 second"), ("90", "for 90 seconds"), ("3600", "for 1 hour"), ("86400", "for 1 day"), ("2592000", "for 30 days"), ("93600", "for 26 hours")] {
+            let kept: Kept = serde_json::from_str(&format!(r#"{{"name": "acme.logs", "retention_seconds": {seconds}}}"#)).unwrap();
+            assert!(kept.words().contains(said), "{seconds}: {}", kept.words());
+        }
+        assert!(serde_json::from_str::<Kept>("{}").is_err(), "a reply that does not say is not one that says there is no word");
+    }
 
     /// The rows and the other lines that bytes fed in these parts come to.
     fn split(parts: &[&[u8]]) -> Result<(Vec<String>, Vec<String>), Failure> {

@@ -1269,7 +1269,28 @@ as a question does, and the list is of the workspaces the token may ask of:
 401 with no token the file names, and an empty list for a token that may
 only send. The catalog is asked each time, so a table made a moment ago is
 there, and no table is read for the list; while the catalog is away the
-answer is 503 with the kind `catalog`. `information_schema` and every
+answer is 503 with the kind `catalog`.
+
+`GET /api/v1/tables/acme.logs` is of one table, and says how long it keeps
+its rows:
+
+```json
+{"name": "acme.logs", "workspace": "acme", "table": "logs", "retention_seconds": 2592000}
+```
+
+`retention_seconds` is the table's own word, as `siglake retention` prints
+it: a number of seconds, 0 for ever, and `null` where the table says
+nothing. One that says nothing keeps its rows as long as the program that
+keeps the table is told (`--retention-secs`), which a reader does not know.
+What is dropped is whole files, each once its newest row is past that time,
+so rows older than it are found
+([running.md](running.md#how-long-rows-are-kept)). The table's metadata is
+read for it at each request. A table that is not there is 404 with the kind
+`table`, and with tokens the request is held to the table's workspace as a
+question is. The reader tells it and does not set it: `siglake retention`
+does.
+
+`information_schema` and every
 `SHOW` statement (`SHOW TABLES`, `SHOW COLUMNS`, `SHOW ALL`) are off, 400
 with the kind `question`: they would say every table to anyone. `DESCRIBE`
 is asked of a table or of a question, and of a workspace as any question

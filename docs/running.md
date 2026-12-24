@@ -942,6 +942,7 @@ A table keeps its rows for ever unless told otherwise. `--retention-secs N`
 when the table or workspace is made, or `siglake retention` afterwards, writes
 it down with the table; `--retention-secs` on the compactor (or on a server
 that keeps its own table) is what tables that say nothing are held to.
+A reader tells what a table says, at `GET /api/v1/tables/<name>`.
 Retention drops whole files once the newest row of each is older, at the
 program's next look over the store (`--upkeep-interval-secs`, ten minutes),
 so a changed retention can take that long to be followed.

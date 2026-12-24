@@ -1840,6 +1840,12 @@ impl Table {
         Ok(Some(MadeAs { shape, partition, index }))
     }
 
+    /// How long the table at the store's location keeps its rows, by its own
+    /// word in its newest version. `None` when there is no table.
+    pub async fn retention_at(store: &Store) -> Result<Option<Retention>> {
+        Ok(Self::load_latest(store, None).await?.map(|state| Retention::of(&state.doc)))
+    }
+
     /// Open the table at the store's location. `None` when there is none.
     pub async fn open(store: Store, options: TableOptions) -> Result<Option<Table>> {
         if Self::load_latest(&store, None).await?.is_none() {

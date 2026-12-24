@@ -541,8 +541,25 @@ async fn describe(args: DescribeArgs) -> Result<(), Failure> {
         // A reader of 1.0.0 says a question it could not answer: its list
         // says whether it was the table.
         Err(failure) if failure.kind == Kind::Question => Err(no_such_table(&client, &args.table, failure, "siglake tables").await),
+        // Beside the columns, to a person: a program that wants it asks for
+        // it (`GET /api/v1/tables/<name>`). The columns are the answer, and
+        // a reader that does not say this, as one before 1.0.3, is no failure.
+        Ok(()) if for_people(&args.answer) => {
+            if let Ok(kept) = ask::kept(&client, &args.table, 0).await {
+                let words = kept.words();
+                Says { errors: args.say.errors, quiet: args.answer.quiet }.note(serde_json::json!({"notice": "retention", "table": args.table, "retention_seconds": kept.retention_seconds, "message": words}), &words);
+            }
+            Ok(())
+        }
         ended => ended,
     }
+}
+
+/// Whether the answer is drawn as a table on standard output, and what may
+/// be said beside it is wanted.
+fn for_people(args: &AnswerArgs) -> bool {
+    let to_file = args.output.as_deref().is_some_and(|path| path.as_os_str() != "-");
+    !args.quiet && !to_file && args.format.map_or(args.expanded || std::io::stdout().is_terminal(), |format| format == Format::Table)
 }
 
 /// This client's words for one table that is not there, where the reader

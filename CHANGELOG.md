@@ -18,6 +18,11 @@
   `digest(text, 'blake3')`, which takes `blake2b`, `blake2s` and each of
   the others by name. Of text or of binary, a column or a constant
   ("Digests" in docs/sql-endpoint.md).
+- **A reader tells how long a table keeps its rows**: `GET
+  /api/v1/tables/acme.logs` has it as `retention_seconds`, and `siglake
+  describe` says it beside a table drawn on a terminal. Until now only
+  `siglake retention` told it, which needs the store the tables are in.
+  The reader does not set it.
 
 ## 1.0.2, not yet released
 
