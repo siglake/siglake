@@ -51,15 +51,9 @@ jobs:
             -e POSTGRES_USER=siglake -e POSTGRES_PASSWORD=siglake-ci -e POSTGRES_DB=siglake \
             postgres:17 -c max_connections=400
           for _ in $(seq 60); do docker exec catalog pg_isready -U siglake -q && break; sleep 1; done
-      # What the ci job built of the crates this tree depends on, where it kept that: read and not written.
-      - uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-            query/target
-            client/target
-          key: ubuntu-24.04-${{ hashFiles('Cargo.lock', 'query/Cargo.lock', 'client/Cargo.lock', 'rust-toolchain.toml') }}
+      # What the ci job keeps of its builds is not asked for. It builds with warnings refused, and here that
+      # may not be: a take-out that leaves a name unused would not build. Cargo keeps what was built with
+      # other flags apart, so every crate is built again beside it, and the two were 22 GB where one is 11:
+      # GitHub names 14 for a runner.
       - name: The take-outs of this part
         run: scripts/take_outs.py --part ${{ matrix.part }}/8
