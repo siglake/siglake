@@ -3357,9 +3357,13 @@ impl Table {
     /// The files of each manifest written are listed once more in an
     /// object beside it, see [`FilePart`], before the snapshot is
     /// committed. Fails if a source names a file outside the table, which no
-    /// sound one does, and if another writer has taken any of the sources out
-    /// of the table meanwhile.
+    /// sound one does, or its files are in doubt ([`Word::Doubted`]), and if
+    /// another writer has taken any of the sources out of the table meanwhile.
     pub async fn regather(&mut self, sources: &[ManifestRef], per: usize, gone: &(dyn Fn(&LiveFile) -> bool + Send + Sync)) -> Result<Option<CommitOutcome>> {
+        let doubted = |path: &String| self.doubted.contains(path) || matches!(gathered_cache().lock().expect("gathered files").get(path), Some(Gathered { beside: Beside::Doubted { .. }, .. }));
+        if let Some(source) = sources.iter().find(|source| doubted(&source.path)) {
+            bail!("the manifest {} is not gathered: a list of its files that an earlier release wrote says otherwise, and the files in the store do not tell which is right", source.path);
+        }
         let (snapshot_id, tag) = (new_snapshot_id(), uuid::Uuid::now_v7().simple().to_string());
         let (shape, partition) = (self.options.shape, self.options.partition);
         let mut fetches: Vec<BoxFuture<'static, Result<Bytes>>> = Vec::with_capacity(sources.len());
