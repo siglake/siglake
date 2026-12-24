@@ -2145,6 +2145,46 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The row groups a look is at are counted for as long as it holds them,
+    /// and not only while they are gathered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_row_groups_a_look_is_at_are_counted_until_it_lets_go_of_them() {
+        let dir = scratch("reached");
+        let of = |i: usize| [json!({"k": format!("v{i}")}), json!({}), json!({})];
+        let engine = reader_of(&dir, &[records(0..300, of), records(300..600, of)], &groups_of(1), NO_MAP).await;
+        let (table, time) = (&engine.tables()[0].1, Asked::read(br#"{"table": "logs"}"#, false).unwrap().0.time());
+        let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> = Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(1 << 20));
+        for most in [600, 10] {
+            let reached = table.latest(time, most, 1, MemoryConsumer::new("a look").register(&pool)).await.unwrap();
+            assert_eq!(reached.units.len(), most);
+            assert!(pool.reserved() >= listing(most), "{} bytes are counted of {most} row groups", pool.reserved());
+            drop(reached);
+            assert_eq!(pool.reserved(), 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The row groups whose rows are to be read are the question's memory
+    /// from when they are chosen: a list of them for each place the key
+    /// stands in, beside the row groups the look is at, before the scan of
+    /// them counts its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_row_groups_to_be_read_are_their_questions_memory() {
+        let dir = scratch("to-read");
+        let rows = records(0..3_000, |i| [json!({"k": format!("v{}", i % 100)}), json!({"k": "r"}), json!({"k": "s"})]);
+        let (location, store, mut table) = made_as(&dir, "logs", TableOptions::default()).await;
+        put_with(&store, &mut table, "f0", &rows, Shape::Otel, false, &groups_of(1), NO_MAP).await;
+        let engine = Engine::with_catalog(&[("logs".to_string(), location)], &Options { questions_memory_bytes: 1_536 << 10, target_partitions: 1, ..Options::default() }, None).unwrap();
+        for (row_groups, answered) in [(3_000, false), (10, true)] {
+            let asked = Asked::read(json!({"table": "logs", "key": "k", "row_groups": row_groups}).to_string().as_bytes(), true).unwrap().0;
+            match engine.attributes_within(&Arc::new(asked), Within::default()).await {
+                Err(crate::Unanswered::Memory(why)) => assert!(!answered && format!("{why:#}").contains("what a look at attributes is to read") && format!("{why:#}").contains(LESS_BY_EITHER), "{row_groups}: {why:#}"),
+                told => assert!(answered && told.is_ok(), "{row_groups}: {told:?}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// What a look notes of each row group is its question's memory: more
     /// for one it had noted nothing of than for one more place in it, and
     /// none that there is no room for.
