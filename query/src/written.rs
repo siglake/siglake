@@ -14,6 +14,7 @@
 //! that are selected, summed or made distinct are answered.
 
 use crate::chains::{past, told, too_large, Room, ASKS, JOIN, RECALLED, SIZE, STEP};
+use crate::made_first::Columns;
 use datafusion::arrow::array::{BooleanArray, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, FieldRef, Schema};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
@@ -161,6 +162,9 @@ struct Size {
     /// What it takes to tell whether it may be null, and its type, once it is
     /// made to be run ([`may_be_null`]).
     asked: (f64, f64),
+    /// The same with each `coalesce` in it as the `case` it is made
+    /// ([`typed_of`]).
+    typed: (f64, f64),
     named: Named,
     /// The selects of its comparisons with one ([`SET`]).
     sets: f64,
@@ -171,6 +175,14 @@ struct Size {
     /// file answers it. Nobody reads that, and twelve `case`s in one another
     /// that each name the one before twice came to more than 8 GiB of it.
     told: f64,
+}
+
+impl Size {
+    /// How much there is of it for each file that is asked by it: its parts,
+    /// and as often as is asked of it whether it may be null.
+    fn long(&self) -> f64 {
+        self.parts.max(self.typed.0)
+    }
 }
 
 /// How many parts of an expression are gone through to say whether it may be
@@ -270,7 +282,7 @@ impl Null {
     }
 }
 
-const COLUMN: Size = Size { parts: 1.0, levels: 1.0, stood: 1.0, tall: 1.0, alike: 1.0, listed: 0.0, numbers: true, cases: false, defaults: false, calls: 0.0, arms: 0.0, fetched: 0.0, called: 0.0, recalled: 0.0, holds: (1.0, 1.0), null: A_NULL, asked: ONCE, named: Named::Column, sets: 0.0, told: 1.0 };
+const COLUMN: Size = Size { parts: 1.0, levels: 1.0, stood: 1.0, tall: 1.0, alike: 1.0, listed: 0.0, numbers: true, cases: false, defaults: false, calls: 0.0, arms: 0.0, fetched: 0.0, called: 0.0, recalled: 0.0, holds: (1.0, 1.0), null: A_NULL, asked: ONCE, typed: ONCE, named: Named::Column, sets: 0.0, told: 1.0 };
 
 /// What a column of a step stands for.
 #[derive(Clone, Copy)]
@@ -279,12 +291,27 @@ struct Stands {
     out: Size,
     /// As far as the steps that select are made one.
     selected: Size,
+    /// The parts of the one expression that the steps under it may be made, each
+    /// of which names it once as it is typed: of `coalesce(a, b)` no more than
+    /// `a` is left where `a` is never null.
+    one: f64,
     /// Whether it is selected again however often it is named: a field of a
     /// column is.
     freely: bool,
 }
 
-const PLAIN: Stands = Stands { out: COLUMN, selected: COLUMN, freely: true };
+const PLAIN: Stands = Stands { out: COLUMN, selected: COLUMN, one: 1.0, freely: true };
+
+impl Stands {
+    /// Put into the function that no filter is taken below
+    /// ([`crate::made_first`]): written out it is a column, which holds what it
+    /// did. Two selects may still be made one with it between them, and what the
+    /// function gives is known without a look at what it is given.
+    fn made_first(self) -> Stands {
+        let selected = Size { parts: self.selected.parts + 1.0, levels: self.selected.levels + 1.0, null: A_NULL, asked: ONCE, typed: ONCE, ..self.selected };
+        Stands { out: Size { holds: self.out.holds, ..COLUMN }, selected, one: self.one + 1.0, freely: false }
+    }
+}
 
 /// A step, as the one over it meets it. `None`: every column is plain.
 struct Below {
@@ -302,10 +329,26 @@ struct Below {
     again: f64,
 }
 
+/// What a plan comes to.
+#[derive(Debug, Default)]
+pub struct Held {
+    /// What is gone through anew for each file that is opened: the parts of all
+    /// that the files are asked for their rows by, with the columns in it written
+    /// out, for each branch of a `union` anew; and what is asked of their columns
+    /// for its type, beyond the parts there are.
+    pub asks: f64,
+    /// All that there is to plan, as [`crate::chains::SIZE`] counts it.
+    pub size: f64,
+    /// The columns that are to be made before they are asked: with those made
+    /// so it comes to that.
+    pub first: Columns,
+}
+
 /// Refuse `plan` where optimizing it would take an expression of more than
-/// [`LEVELS`], or more than `room` has for it. It says what the plan comes to.
-pub fn held(plan: &LogicalPlan, room: Room) -> Result<f64> {
-    let mut written = Written::default();
+/// [`LEVELS`], or more than `room` has for it. A column that comes to more than
+/// `parts`, made of others, counts as made before it is asked.
+pub fn held(plan: &LogicalPlan, room: Room, parts: f64) -> Result<Held> {
+    let mut written = Written { most: parts, ..Written::default() };
     let given = written.step(plan, f64::INFINITY, false)?;
     written.given(&given.columns);
     if written.levels > LEVELS as f64 {
@@ -345,7 +388,17 @@ pub fn held(plan: &LogicalPlan, room: Room) -> Result<f64> {
             "Write the rules as one `case` of more `when`s, or keep the rows by the column as the table has it",
         ));
     }
-    let size = size.max(said);
+    // Where columns are made first. Written out, all in them is bounded above.
+    let anew = if parts.is_finite() { written.anew * AGAIN } else { 0.0 };
+    if !room.has(anew, SIZE) && anew > size {
+        return Err(too_large(
+            anew,
+            room,
+            "with a `cast` of what is compared, upon another, asked for its type three times as often as the one in it, for each file",
+            "Make a number of a comparison by `case when a in ('1', '2') then 1 else 0 end` instead of `cast(a in ('1', '2') as int)`",
+        ));
+    }
+    let size = size.max(said).max(anew);
     if !room.has(size, SIZE) {
         return Err(too_large(
             size,
@@ -354,11 +407,18 @@ pub fn held(plan: &LogicalPlan, room: Room) -> Result<f64> {
             "Filter, join and order by a column before others are made of it, and put no `between`, `in` or `coalesce` in the first argument of another",
         ));
     }
-    Ok(size)
+    Ok(Held { asks: written.asks + written.anew, size, first: written.first })
 }
 
 #[derive(Default)]
 struct Written {
+    /// From how many parts on a column is made first, and those that are.
+    most: f64,
+    first: Columns,
+    /// The parts of what files are asked for their rows by, and what else is
+    /// gone through anew for each ([`Held::asks`]).
+    asks: f64,
+    anew: f64,
     size: f64,
     /// What its parts hold where they are written out, a part as large as in
     /// [`crate::chains::SIZE`] it is long.
@@ -519,6 +579,20 @@ fn hash_of(it: impl std::hash::Hash) -> u64 {
     BuildHasherDefault::<DefaultHasher>::default().hash_one(it)
 }
 
+/// What each part under a column that is made first counts for beside one that is
+/// asked for its type. Selects that name a column once are made one, with all such
+/// columns in it, and what is given to the function that each stands in is put
+/// into words for its name whenever rows are worked out. 240 steps of
+/// `cast(cast(a as varchar) in ('1', '2') as int)`, every second made first, took 28
+/// ms for each group of rows. With fewer of them made first the types take longer.
+const SAID_AGAIN: f64 = 0.4;
+
+/// What each part counts for that is gone through anew for each file, to tell a
+/// type or to say a name: so that no more than some 12 ms of a processor goes to
+/// it for each at `--max-planning-seconds 3`, and with thousands of groups of rows
+/// no more than those seconds to each thread of a reader.
+const AGAIN: f64 = SIZE / 40_000.0;
+
 /// The size of `expr` where a column is as large as `of` says.
 fn size<'a>(expr: &'a Expr, of: &dyn Fn(&Column) -> Size, met: &mut Met<'a>) -> Size {
     met.parts += 1.0;
@@ -575,6 +649,7 @@ fn size<'a>(expr: &'a Expr, of: &dyn Fn(&Column) -> Size, met: &mut Met<'a>) -> 
     let mut nulls: Vec<Null> = Vec::new();
     let mut holds: Vec<(f64, f64)> = Vec::new();
     let mut asked: Vec<(f64, f64)> = Vec::new();
+    let mut typed: Vec<(f64, f64)> = Vec::new();
     let _ = expr.apply_children(|child| {
         // The values of a list are looked at one by one.
         if at > 0 && matches!((expr, child), (Expr::InList(_), Expr::Literal(..))) {
@@ -602,6 +677,7 @@ fn size<'a>(expr: &'a Expr, of: &dyn Fn(&Column) -> Size, met: &mut Met<'a>) -> 
         sets += times * child.sets;
         nulls.push(child.null);
         asked.push(child.asked);
+        typed.push(child.typed);
         holds.push(child.holds);
         Ok(TreeNodeRecursion::Continue)
     });
@@ -649,7 +725,7 @@ fn size<'a>(expr: &'a Expr, of: &dyn Fn(&Column) -> Size, met: &mut Met<'a>) -> 
     };
     let holds = held_in(expr, &holds);
     met.holds = met.holds.max(holds.0);
-    Size { parts, levels: levels + 1.0, stood, tall, alike, listed, numbers, cases, defaults, calls, arms, fetched, called, recalled, holds, null: Null::of(expr, &nulls), asked: asked_of(expr, &asked), named, sets, told }
+    Size { parts, levels: levels + 1.0, stood, tall, alike, listed, numbers, cases, defaults, calls, arms, fetched, called, recalled, holds, null: Null::of(expr, &nulls), asked: asked_of(expr, &asked), typed: typed_of(expr, &typed), named, sets, told }
 }
 
 /// How often a value of `expr` holds one of a column, and one in it, where
@@ -777,6 +853,7 @@ impl Written {
     /// it within three or four times.
     fn taken_down(&mut self, size: Size, kept: bool, branches: f64, written: f64) {
         self.levels = self.levels.max(size.levels);
+        self.asks += branches * size.long();
         // Each part is looked for among those that differ. What numbers a
         // filter lets through is reckoned from all of it, and there two parts
         // are compared with all that is in them. The values of a list are
@@ -905,8 +982,10 @@ impl Written {
                 {
                     let names = Names::of(&[step.input.schema()], &below.columns);
                     let mut uses: datafusion::common::HashMap<&Column, usize> = Default::default();
+                    let mut as_typed: datafusion::common::HashMap<&Column, usize> = Default::default();
                     if names.is_some() {
                         step.expr.iter().for_each(|expr| named_in(expr, &mut uses));
+                        step.expr.iter().for_each(|expr| expr.add_column_ref_counts(&mut as_typed));
                     }
                     let mut alike = Vec::with_capacity(step.expr.len());
                     for expr in &step.expr {
@@ -939,7 +1018,23 @@ impl Written {
                         if !matches!(plan.schema().field(columns.len()).data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::Dictionary(..)) && !plan.schema().field(columns.len()).data_type().is_nested() {
                             out.holds = (1.0, 1.0);
                         }
-                        columns.push(Stands { out, selected, freely: expr.placement().should_push_to_leaves() });
+                        // What a scan gives is asked for its type anew for each
+                        // file that is opened. That is as long as the column is,
+                        // but for casts of what is compared, each upon another.
+                        self.anew += (out.typed.0 - out.parts).max(0.0);
+                        let bare = size(expr, &plain, &mut met.again());
+                        let made_one = expr.column_refs().into_iter().filter(|column| as_typed.get(column) == Some(&1)).filter_map(|column| Some(names.as_ref()?.stands(column).one - 1.0)).sum::<f64>();
+                        let stands = Stands { out, selected, one: bare.parts + made_one, freely: expr.placement().should_push_to_leaves() };
+                        // Long as it is made of others that are written out, and
+                        // not as it is typed: what is typed so, a list of a
+                        // thousand values, may be told by a table's index.
+                        if out.long() > self.most && out.long() > 2.0 * bare.long() {
+                            self.first.add(plan, columns.len());
+                            self.anew += SAID_AGAIN * stands.one;
+                            columns.push(stands.made_first());
+                            continue;
+                        }
+                        columns.push(stands);
                     }
                     // Each is told from the others as deep as both are.
                     alike.sort_by(|one, other| other.total_cmp(one));
@@ -1076,7 +1171,7 @@ impl Written {
                     for (at, stands) in below.columns.iter().flat_map(|columns| columns.iter().enumerate()) {
                         let all = all.get_or_insert_with(|| vec![PLAIN; plan.schema().fields().len()]);
                         if let Some(all) = all.get_mut(at) {
-                            *all = Stands { out: larger(all.out, stands.out), selected: larger(all.selected, stands.selected), freely: all.freely && stands.freely };
+                            *all = Stands { out: larger(all.out, stands.out), selected: larger(all.selected, stands.selected), one: all.one.max(stands.one), freely: all.freely && stands.freely };
                         }
                     }
                 }
@@ -1518,7 +1613,9 @@ impl Arranged {
             made.push(known);
         }
         for (at, expr) in exprs.enumerate() {
-            if column(expr).is_some() {
+            // One that is made first is known to be equal to nothing: it may be
+            // another each time, by what its function says of itself.
+            if column(expr).is_some() || crate::made_first::stands_in(expr) {
                 continue;
             }
             let named = under.named(expr);
@@ -1764,6 +1861,26 @@ fn asked_of(expr: &Expr, within: &[(f64, f64)]) -> (f64, f64) {
     }
 }
 
+/// [`asked_of`], of `expr` as it may be once it is optimized. `coalesce(a, b)` is
+/// `case when a is not null then a else b end` then, which asks all in it. And
+/// many a function is an operator then, whose type is not known without a look
+/// at what it is of: `starts_with(a, 'x')` is `a like 'x%'`, and `array_has([1,
+/// 2], a)` is `a in (1, 2)`. Which are, is DataFusion's to say, so that each
+/// counts as one.
+fn typed_of(expr: &Expr, within: &[(f64, f64)]) -> (f64, f64) {
+    match (expr, within) {
+        (Expr::ScalarFunction(call), [first, .., last]) if defaults(call.name()) => {
+            let arms = within[..within.len() - 1].iter().map(|arm| 1.0 + 2.0 * arm.0).sum::<f64>();
+            (1.0 + arms + last.0, 1.0 + first.1 + last.1)
+        }
+        (Expr::ScalarFunction(_), _) => {
+            let of = 1.0 + within.iter().map(|one| one.0).sum::<f64>();
+            (of, of)
+        }
+        _ => asked_of(expr, within),
+    }
+}
+
 /// What each part of what is taken down holds in the files that are read at
 /// once, reckoned as [`Written::held`] is: it is made anew for each file as that
 /// is opened, whole and not shared, on every thread of a reader. This is of
@@ -1962,6 +2079,7 @@ fn larger(one: Size, other: Size) -> Size {
         holds: (one.holds.0.max(other.holds.0), one.holds.1.max(other.holds.1)),
         null: if one.null.most > other.null.most { one.null } else { other.null },
         asked: (one.asked.0.max(other.asked.0), one.asked.1.max(other.asked.1)),
+        typed: (one.typed.0.max(other.typed.0), one.typed.1.max(other.typed.1)),
         named: if one.told > other.told { one.named } else { other.named },
         sets: one.sets.max(other.sets),
         told: one.told.max(other.told),
@@ -1983,7 +2101,7 @@ mod tests {
         let asked = std::thread::Builder::new().stack_size(crate::chains::STACK_BYTES).spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
             let plan = runtime.block_on(SessionContext::new().sql(&sql)).unwrap_or_else(|err| panic!("{}: {err}", &sql[..200.min(sql.len())])).logical_plan().clone();
-            held(&plan, Room::of_seconds(crate::chains::PLANNING_SECONDS)).err().map(|err| err.to_string()).unwrap_or_default()
+            held(&plan, Room::of_seconds(crate::chains::PLANNING_SECONDS), f64::INFINITY).err().map(|err| err.to_string()).unwrap_or_default()
         });
         asked.unwrap().join().unwrap()
     }
@@ -1997,8 +2115,8 @@ mod tests {
 
     const TWICE: &str = "select a + a as a, b from PREV";
 
-    /// The rows of the table of what passes in docs/sql-endpoint.md that are
-    /// told by the plan, each at its most and with one more.
+    /// Chains of `with`s, each at the most that passes at ten seconds and with
+    /// one more, where no column is made first (`--max-filter-parts 0`).
     #[test]
     fn what_passes_is_what_is_said_to_pass() {
         for (step, asks, most) in [

@@ -22,6 +22,7 @@ pub mod held;
 pub mod index;
 pub mod kept;
 pub mod lanes;
+pub mod made_first;
 pub mod newest;
 pub mod pack;
 pub mod paced;
@@ -259,11 +260,16 @@ pub struct Options {
     /// The seconds a question is reckoned to take to plan at the most
     /// ([`chains::Room`]). 0: as long as it takes.
     pub max_planning_seconds: f64,
+    /// How many parts there may be to go through again for each file that a
+    /// question opens, its filters with their columns written out among them,
+    /// before the longest columns are made first and then asked
+    /// ([`made_first`]). 0: any number.
+    pub max_filter_parts: usize,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, batch_text_bytes: parquet_io::BATCH_TEXT, best_groups: 10_000, memory_watch: true, memory_ahead_ms: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default(), max_planning_seconds: chains::DEFAULT_SECONDS }
+        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, batch_text_bytes: parquet_io::BATCH_TEXT, best_groups: 10_000, memory_watch: true, memory_ahead_ms: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default(), max_planning_seconds: chains::DEFAULT_SECONDS, max_filter_parts: made_first::PARTS }
     }
 }
 
@@ -1242,6 +1248,7 @@ impl Engine {
         let own = config.options().catalog.default_catalog.clone();
         config = config.with_default_catalog_and_schema(own, siglake::server::DEFAULT_WORKSPACE);
         config.set_extension(Arc::new(chains::Room::of_seconds(options.max_planning_seconds)));
+        config.set_extension(Arc::new(made_first::Parts::of(options.max_filter_parts)));
         config.options_mut().execution.parquet.pushdown_filters = true;
         // The table deals its row groups to the streams itself, more streams
         // than cores: DataFusion would gather them into one stream a core.
@@ -1269,7 +1276,9 @@ impl Engine {
             // As `SessionContext::new_with_config_rt` makes it, with rules of
             // the reader's own. Those that put a question's conditions into
             // its scans say them in a few words where they are long
-            // ([`written::SaidShort`]). After DataFusion's, one that tells each scan
+            // ([`written::SaidShort`]), and the one that takes a `limit` down
+            // is kept from columns that are made first
+            // ([`made_first::Limits`]). After DataFusion's, one that tells each scan
             // which maps of attributes it reads by key alone
             // ([`short::ByKey`]), and one by which a sort that keeps a few
             // rows is handed them as they are found ([`soon::KeptSoon`]).
@@ -1278,6 +1287,7 @@ impl Engine {
             let state = datafusion::execution::SessionStateBuilder::new()
                 .with_config(config)
                 .with_runtime_env(env.build_arc()?)
+                .with_optimizer_rules(made_first::Limits::of(datafusion::optimizer::Optimizer::new().rules))
                 .with_physical_optimizer_rules(written::SaidShort::of(PhysicalOptimizer::new().rules))
                 .with_default_features();
             // Not by a reader told to read no copies: no scan is then told
@@ -1817,8 +1827,8 @@ impl Engine {
     async fn framed(&self, sql: &str, state: datafusion::execution::session_state::SessionState, statement: datafusion::sql::parser::Statement, may: Option<&[String]>) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
         let reads = datafusion::execution::context::SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
         let plan = state.statement_to_plan(statement).await?;
+        let (plan, _) = made_first::planned(plan, chains::Room::of(&state), made_first::Parts::told(&state))?;
         reads.verify_plan(&plan)?;
-        written::held(&plan, chains::Room::of(&state))?;
         let frame = datafusion::dataframe::DataFrame::new(state, plan);
         #[cfg(test)]
         let may = may.filter(|_| !self.plan_unread.load(std::sync::atomic::Ordering::Relaxed));

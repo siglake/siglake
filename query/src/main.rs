@@ -396,6 +396,13 @@ struct Common {
     /// whatever it takes.
     #[arg(long, default_value_t = siglake_query::chains::DEFAULT_SECONDS)]
     max_planning_seconds: f64,
+    /// How many parts there may be to go through again for each file that a
+    /// question opens: the operators, columns and values of what it filters by,
+    /// with every column written out as what it stands for, and what a column
+    /// that is made by many casts is asked for its type. Past it the longest
+    /// columns are worked out for every row and then asked. 0: any number.
+    #[arg(long, default_value_t = siglake_query::made_first::PARTS)]
+    max_filter_parts: usize,
 }
 
 #[derive(Subcommand)]
@@ -685,6 +692,7 @@ fn engine(common: &Common) -> Result<(Engine, usize)> {
             nice: common.long_nice.clamp(0, 19),
         },
         max_planning_seconds: common.max_planning_seconds,
+        max_filter_parts: common.max_filter_parts,
     };
     Ok((Engine::new(&tables, &options)?, threads))
 }

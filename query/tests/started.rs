@@ -362,8 +362,6 @@ fn a_long_chain_is_refused_or_answered_and_the_program_goes_on() {
     let twice = "select a + a as a from PREV";
     let ask = |sql: &str| ask(&open, &[], sql);
     for (sql, says) in [
-        (withs(40, twice, "select count(*) as n from LAST where a = 1"), "too large to be planned"),
-        (withs(40, twice, "select max(a) as n from LAST"), "too large to be planned"),
         (withs(2, &format!("select a{} as a from PREV", " + 1".repeat(1_990)), "select count(*) as n from LAST where a = 1"), "too long a chain"),
         (withs(40, "select a from PREV union all select a from PREV", "select count(*) as n from LAST"), "too large to be planned"),
         (format!("select value between 0 and 1{} as n {few}", " between false and true".repeat(40)), "too large to be planned"),
@@ -388,8 +386,11 @@ fn a_long_chain_is_refused_or_answered_and_the_program_goes_on() {
         let (status, said) = ask(&sql);
         assert!(status == "400" && said.contains(says), "{}: {said}", &sql[..80.min(sql.len())]);
     }
-    // Forty that are not filtered by are answered, and so is the program:
-    // it is the one that was started.
+    // Forty that double a column are answered, whether rows are kept by it or
+    // not: written out it is of 2 to the 40th parts, and it is made first. And
+    // so is the program: it is the one that was started.
+    assert_eq!(ask(&withs(40, twice, "select count(*) as n from LAST where a = 1")), ("200".to_string(), "n\n0\n".to_string()));
+    assert_eq!(ask(&withs(40, twice, "select max(a) as n from LAST")), ("200".to_string(), format!("n\n{}\n", 1u64 << 40)));
     assert_eq!(ask(&withs(40, twice, "select a as n from LAST order by a")), ("200".to_string(), format!("n\n0\n{}\n", 1u64 << 40)));
     // A type of nearly as many levels as one may have.
     assert_eq!(ask(&format!("select arrow_cast(null, '{}Int32{}') is null as n", "List(".repeat(990), ")".repeat(990))), ("200".to_string(), "n\ntrue\n".to_string()));
@@ -547,7 +548,7 @@ fn a_question_that_takes_more_than_the_reader_may_hold_is_given_up_and_the_other
 fn questions_whose_plans_have_no_end_keep_no_other_from_its_answer_and_the_reader_says_how_many_they_are() {
     // With the bounds as a reader has them untold, such a question is refused
     // before it is planned: this is of one that gets through all the same.
-    let reader = started("endless", &["--listen", "127.0.0.1:0", "--threads", "4", "--max-questions", "8", "--spare-threads", "8", "--unwell-at", "8", "--max-planning-seconds", "0"], &[]);
+    let reader = started("endless", &["--listen", "127.0.0.1:0", "--threads", "4", "--max-questions", "8", "--spare-threads", "8", "--unwell-at", "8", "--max-planning-seconds", "0", "--max-filter-parts", "0"], &[]);
     let steps = chain(20, &|i| format!("t{} as (select cast(cast(a as varchar) in ('1', '2') as int) as a, b from t{i})", i + 1), ", ");
     let endless = format!("with t0 as (select 1 as a, 2 as b), {steps} select a from t20 where a = 1 or false limit 1");
     let get = |path: &str| asked(reader.at, &format!("GET {path} HTTP/1.1"), &["host: localhost"], "");
