@@ -47,6 +47,13 @@
   of a question asked in parts ("A question answered by several readers"
   in docs/running.md).
 
+### Fixed
+
+- An answer of rows without columns (`select from logs limit 3`) that was
+  asked for as an Arrow stream failed at its first rows, so that what was
+  sent ended short. It is whole. As a Parquet file it is refused as before,
+  in words that say why.
+
 ## 1.0.2, not yet released
 
 ### Moving from 1.0.1
