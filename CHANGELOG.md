@@ -3413,6 +3413,24 @@
   and so does `case when ... is not null then ... else 'none' end` in its
   place. It gives no wrong answer, and 1.0.1 refuses the same. Planned for
   1.0.3.
+- **A zero of an attribute of the `double` kind, asked for from the index,
+  is found by its sign.** `resource_attributes_double['ratio'] = 0.0` gives
+  the rows that hold `0.0` and not those that hold `-0.0`, and `= -0.0`
+  gives the others, where the two are equal in SQL and where the same
+  condition gives both when the rows are read for it: of 48 rows, a third
+  each holding `0.0`, `-0.0` and `1.5`, it gave 16 where 32 are right. So
+  do `= 0`, a list that holds a zero (`in (0.0, 1.5)`: 32 where 48) and
+  `between 0.0 and 0.0`. It is so where the index answers the condition
+  and no row is read for it: run on a table of logs, for an attribute of
+  the resource, which is in the index by default, and for a record's own
+  where the table was made with `attributes` in `--index`. The index
+  holds the scope's attributes, those of a table of spans and every
+  attribute of a table of metric data points in the same way; those were
+  not run. Both zeros named (`in (0.0, -0.0)`) gives both, from the index,
+  and so does a condition the rows are read for (`... + 0.0 = 0.0`). `!=`,
+  `<`, `<=`, `>`, `>=`, `not in`, `group by` and `count(distinct ...)`
+  gave what is right. It is silent and gives too few rows. 1.0.1 does the
+  same. Planned for 1.0.3.
 - **What a log has committed, once it made no commit for more than
   thirty days.** A table keeps a log's entry for thirty days after the
   log's last commit, and the next commit of another log takes it out
