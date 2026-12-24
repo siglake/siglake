@@ -48,7 +48,7 @@ use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue, Statistics};
 use datafusion::common::stats::Precision;
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::parquet::{ParquetRowSelection, RowGroupAccess};
+use datafusion::datasource::physical_plan::parquet::{ParquetAccessPlan, ParquetRowSelection, RowGroupAccess};
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::TableType;
@@ -1238,11 +1238,10 @@ impl LogsTable {
         // a file's row groups are read side by side.
         for (i, unit) in units.into_iter().enumerate() {
             let meta = ObjectMeta { location: unit.file.key.clone(), last_modified: Default::default(), size: unit.file.size, e_tag: None, version: None };
-            let chosen = match &unit.access {
-                RowGroupAccess::Selection(rows) => Some(rows.row_count() as u64),
-                _ => None,
-            };
-            let file = PartitionedFile::new_from_meta(meta).with_extension(ParquetRowSelection::new(unit.selection()?)).with_extension(Reads { row_group: unit.row_group, chosen, long: long.clone(), texts: texts.clone() });
+            let chosen = matches!(unit.access, RowGroupAccess::Selection(_)).then_some(unit.rows);
+            let file = PartitionedFile::new_from_meta(meta).with_extension(Reads { row_group: unit.row_group, chosen, long: long.clone(), texts: texts.clone() });
+            let between = unit.times;
+            let file = unit.told(file)?;
             let file = match times {
                 Some(Said::Read(read)) => file.with_extension(read),
                 Some(Said::Unread(unread)) => file.with_extension(unread),
@@ -1251,7 +1250,7 @@ impl LogsTable {
             // With its times beside it where they are known: a sort that
             // keeps a few rows by time has them read in that order
             // ([`crate::soon`]).
-            groups[i % n_groups].push(match unit.times {
+            groups[i % n_groups].push(match between {
                 Some((first, last)) => file.with_extension(Times { first, last, unit_ns: self.time_unit_ns() }),
                 None => file,
             });
@@ -1863,6 +1862,10 @@ pub(crate) struct Times {
     pub unit_ns: Option<i64>,
 }
 
+/// The part of what the rows chosen of a row group take, in bytes, that a
+/// list of its file's row groups may take beside them ([`Unit::told`]).
+const LISTED: usize = 16;
+
 /// One row group of a data file, and what to read of it.
 #[derive(Debug, Clone)]
 struct Unit {
@@ -1882,37 +1885,61 @@ struct Unit {
 }
 
 impl Unit {
-    /// What of its file reading it reads, as its scan is told: the rows
-    /// before it passed over, its own as they are chosen, and those after
-    /// it passed over. The reader makes of it what it does with each row
-    /// group of the file, once the file is opened. Said here a row group at
-    /// a time, as it was, every row group of a file of thousands carried an
-    /// entry for each of the others: of 12,000, a question that read them
-    /// all held gigabytes before it read a row.
-    fn selection(&self) -> Result<RowSelection> {
+    /// `file`, its file as a scan is given it, with what of it reading this
+    /// reads: the rows before it passed over, its own as they are chosen,
+    /// and those after it passed over. The reader makes of it what it does
+    /// with each row group of the file, once the file is opened. A list of
+    /// the file's row groups for each of them grew with their square: of
+    /// 12,000, a question that read them all held gigabytes before it read
+    /// a row.
+    ///
+    /// Such a list is given where it is short beside the rows chosen
+    /// ([`Unit::listed`]), and those are handed on as they are. To say the
+    /// file's other rows around them, their list is gone through and made
+    /// anew, and once more when the file is opened: of a million rows an
+    /// index chose here and there, that was a third of the plan's time.
+    fn told(self, file: PartitionedFile) -> Result<PartitionedFile> {
+        if let Some(row_groups) = self.listed() {
+            let mut plan = ParquetAccessPlan::new_none(row_groups);
+            plan.set(self.row_group, self.access);
+            return Ok(file.with_extension(plan));
+        }
         let footer = self.footer.as_ref().ok_or_else(|| DataFusionError::Internal("a row group without its file's footer".to_string()))?;
         let rows = footer.row_group(self.row_group).num_rows() as usize;
         let mut told = vec![RowSelector::skip(self.begins as usize)];
-        match &self.access {
+        match self.access {
             RowGroupAccess::Skip => told.push(RowSelector::skip(rows)),
             RowGroupAccess::Scan => told.push(RowSelector::select(rows)),
-            RowGroupAccess::Selection(chosen) => told.extend(chosen.iter().copied()),
+            RowGroupAccess::Selection(chosen) => told.extend(Vec::from(chosen)),
         }
         let so_far: usize = told.iter().map(|selector| selector.row_count).sum();
         told.push(RowSelector::skip((footer.file_metadata().num_rows() as usize).saturating_sub(so_far)));
-        Ok(RowSelection::from(told))
+        Ok(file.with_extension(ParquetRowSelection::new(RowSelection::from(told))))
+    }
+
+    /// How many row groups its file has, where rows of this one are chosen
+    /// and to name all of them takes no more than a [`LISTED`]th of what
+    /// those rows take.
+    fn listed(&self) -> Option<usize> {
+        let RowGroupAccess::Selection(chosen) = &self.access else { return None };
+        let row_groups = self.footer.as_ref()?.num_row_groups();
+        (row_groups * std::mem::size_of::<RowGroupAccess>() * LISTED <= chosen.iter().count() * std::mem::size_of::<RowSelector>()).then_some(row_groups)
     }
 
     /// The bytes a scan holds, about, to say that it is to read this
     /// ([`LogsTable::parquet_of`]): the file as it is named there and its
     /// name, and what is said beside it, a table of some hundreds of bytes
-    /// with the rows chosen in it.
+    /// with the rows chosen in it, and what is said of the file's others.
     fn held(&self) -> usize {
         let chosen = match &self.access {
             RowGroupAccess::Selection(chosen) => chosen.iter().count(),
             _ => 1,
         };
-        std::mem::size_of::<PartitionedFile>() + self.file.key.as_ref().len() + 512 + (chosen + 2) * std::mem::size_of::<RowSelector>()
+        let others = match self.listed() {
+            Some(row_groups) => row_groups * (std::mem::size_of::<RowGroupAccess>() + 1),
+            None => 2 * std::mem::size_of::<RowSelector>(),
+        };
+        std::mem::size_of::<PartitionedFile>() + self.file.key.as_ref().len() + 512 + chosen * std::mem::size_of::<RowSelector>() + others
     }
 
     /// The bytes the chunks of `columns` take in this row group, every
@@ -5723,6 +5750,91 @@ mod tests {
         assert_eq!((read, &rows.stats(&long)["answered_again"]), (GROUPS, &serde_json::json!(1)));
         drop(rows);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a scan is told to read of a row group is the rows chosen of it
+    /// and none of another's, in either way it is told ([`Unit::told`]).
+    /// Many rows chosen are handed on in the list they came in, which is
+    /// not made anew, beside a list of the file's row groups, and both are
+    /// counted. Few are said among the file's rows, in two stretches more
+    /// than their own however many row groups the file has.
+    #[tokio::test]
+    async fn the_rows_chosen_of_a_row_group_are_the_ones_its_scan_is_told_to_read() {
+        use crate::short::tests::{made_with_fields, put_as, records};
+        use datafusion::datasource::physical_plan::FileScanConfig;
+        let dir = std::env::temp_dir().join(format!("siglake-provider-told-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (select, skip) = (RowSelector::select, RowSelector::skip);
+        let stretch = std::mem::size_of::<RowSelector>();
+        for (name, each, groups) in [("few", 1_000, 3), ("thousands", 4, 2_000)] {
+            let (location, store, mut table) = made_with_fields(&dir.join(name), "t").await;
+            let how = siglake::parquet_out::ParquetOptions { row_group_rows: each, ..Default::default() };
+            put_as(&store, &mut table, "f0", &records(0, each * groups, "prompt"), Shape::Otel, true, &how).await;
+            let footer = Arc::new(engine_footer(&dir.join(name)));
+            assert_eq!(footer.num_row_groups(), groups);
+            let file = Arc::new(File { key: Path::from("f0"), size: 1, rows: (each * groups) as u64, min_ts_ns: 0, max_ts_ns: 1, index: None });
+            let few = vec![skip(each / 4), select(each / 2), skip(each / 4)];
+            let many: Vec<RowSelector> = (0..each / 2).flat_map(|_| [skip(1), select(1)]).collect();
+            for row_group in [0, 1, groups - 1] {
+                for chosen in [None, Some(few.clone()), Some(many.clone())] {
+                    let its = chosen.as_ref().map_or(1, Vec::len);
+                    let listed = groups == 3 && its == each;
+                    let access = chosen.map_or(RowGroupAccess::Scan, |chosen| RowGroupAccess::Selection(RowSelection::from(chosen)));
+                    let rows = if its == 1 { each } else { each / 2 } as u64;
+                    let place = |access: &RowGroupAccess| match access {
+                        RowGroupAccess::Selection(chosen) => chosen.iter().next().map(std::ptr::from_ref),
+                        _ => None,
+                    };
+                    let mut wanted = ParquetAccessPlan::new_none(groups);
+                    wanted.set(row_group, access.clone());
+                    let unit = Unit { file: file.clone(), row_group, begins: (row_group * each) as u64, access, rows, times: None, footer: Some(footer.clone()) };
+                    let (came, held) = (place(&unit.access), unit.held() - std::mem::size_of::<PartitionedFile>() - "f0".len() - 512);
+                    let told = unit.told(PartitionedFile::new("f0", 1)).unwrap();
+                    let said = match (told.extension::<ParquetAccessPlan>(), told.extension::<ParquetRowSelection>()) {
+                        (Some(plan), None) if listed => {
+                            assert_eq!(place(&plan.inner()[row_group]), came);
+                            assert_eq!(held, its * stretch + std::mem::size_of_val(plan.inner()) + groups);
+                            plan.clone()
+                        }
+                        (None, Some(of_the_file)) if !listed => {
+                            assert!(of_the_file.selection().iter().count() <= its + 2);
+                            assert_eq!(held, (its + 2) * stretch);
+                            ParquetAccessPlan::try_new_from_overall_row_selection(of_the_file.selection().clone(), footer.row_groups()).unwrap()
+                        }
+                        _ => panic!("row group {row_group} of {groups}, {its} stretches: not told in the way it should be"),
+                    };
+                    assert_eq!(said, wanted, "row group {row_group} of {groups}, {its} stretches");
+                }
+            }
+            if groups != 3 {
+                continue;
+            }
+            // Asked: what the scan says of each row group beside that, and the rows it gives.
+            let engine = crate::Engine::with_catalog(&[("t".to_string(), location)], &crate::Options::default(), None).unwrap();
+            for (sql, wanted, listed) in [("select body from t where service_name = 'svc-1'", vec![(0, Some(333)), (1, Some(334)), (2, Some(333))], true), ("select body from t where word_terms(body, '001500')", vec![(1, Some(1))], false)] {
+                let mine = engine.mine();
+                let (state, question) = crate::Engine::of_question(engine.asked(sql, None).await.unwrap(), &mine).into_parts();
+                let plan = state.create_physical_plan(&question).await.unwrap();
+                let mut said = Vec::new();
+                plan.apply(|step| {
+                    if let Some(scan) = step.downcast_ref::<DataSourceExec>().and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>()) {
+                        for file in scan.file_groups.iter().flat_map(|files| files.iter()) {
+                            assert_eq!(file.extension::<ParquetAccessPlan>().is_some(), listed, "{sql}");
+                            let reads = file.extension::<Reads>().unwrap();
+                            said.push((reads.row_group, reads.chosen));
+                        }
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .unwrap();
+                said.sort_unstable();
+                assert_eq!(said, wanted, "{sql}");
+                let rows: u64 = wanted.iter().filter_map(|(_, rows)| *rows).sum();
+                let answer = engine.run(&format!("select count(distinct body) as n, count(body) as m from ({sql})")).await.unwrap().to_json().unwrap();
+                assert!(answer.contains(&format!(r#"[{{"n":{rows},"m":{rows}}}]"#)), "{sql}: {answer}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// What the tests of the joins' sides read: `few`, 600 log records in
