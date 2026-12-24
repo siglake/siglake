@@ -578,6 +578,14 @@ enum Command {
         /// nothing: four for each of --parts-threads. 0: no most.
         #[arg(long)]
         parts_at_once: Option<u64>,
+        /// Mebibytes that the versions of all tables may hold together which
+        /// are kept for parts of other readers' questions: the version this
+        /// reader left last, and those that readers which have followed a
+        /// table less far or further ask at. A list of 190,000 files takes
+        /// 100. A part that is asked at a version there is no room for is run
+        /// by the reader that asked. 0: no most.
+        #[arg(long, default_value_t = 256)]
+        parts_versions_mib: u64,
         /// The other readers of this deployment, by their addresses
         /// (http://host:port), with commas between them or the flag given
         /// again, each address one reader's and not a balancer's of
@@ -653,7 +661,8 @@ enum Command {
     },
 }
 
-fn engine(common: &Common) -> Result<(Engine, usize)> {
+/// The engine of a reader told `common`, whose versions kept for parts may hold `versions_for_parts` bytes.
+fn engine(common: &Common, versions_for_parts: u64) -> Result<(Engine, usize)> {
     let threads = common.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get())).max(1);
     let named = |tables: &[String], flag: &str| {
         tables
@@ -749,6 +758,7 @@ fn engine(common: &Common) -> Result<(Engine, usize)> {
             nice: common.long_nice.clamp(0, 19),
         },
         max_planning_seconds: common.max_planning_seconds,
+        versions_for_parts_bytes: versions_for_parts,
     };
     Ok((Engine::new(&tables, &options)?, threads))
 }
@@ -766,7 +776,7 @@ fn main() -> Result<()> {
         }
     }
     match cli.command {
-        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow, spare_threads, unwell_at, peer_secret, parts_threads, parts_at_once, peers: asks_of, peers_name, peers_silent_seconds, parts_from_mib } => {
+        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow, spare_threads, unwell_at, peer_secret, parts_threads, parts_at_once, parts_versions_mib, peers: asks_of, peers_name, peers_silent_seconds, parts_from_mib } => {
             let mut limits = siglake_query::server::Limits {
                 question_bytes: max_question_bytes,
                 time: (max_seconds > 0.0).then(|| std::time::Duration::from_secs_f64(max_seconds)),
@@ -793,7 +803,7 @@ fn main() -> Result<()> {
             if !no_random_seed {
                 eprintln!("seeded the random generator in {:.0} ms", siglake_query::program::seed_random().as_secs_f64() * 1e3);
             }
-            let (engine, threads) = engine(&common)?;
+            let (engine, threads) = engine(&common, parts_versions_mib.saturating_mul(1 << 20))?;
             let engine = Arc::new(engine);
             match engine.questions_memory_limit() {
                 0 => eprintln!("the questions under way may hold any amount of memory together"),
@@ -859,7 +869,7 @@ fn main() -> Result<()> {
             served
         }
         Command::Sql { common, repeat, explain, query } => {
-            let (engine, threads) = engine(&common)?;
+            let (engine, threads) = engine(&common, 0)?;
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).thread_stack_size(siglake_query::chains::STACK_BYTES).enable_all().build()?;
             // On a thread of the runtime's, which has the stack a question
             // may need, and not on this one, which has the system's.

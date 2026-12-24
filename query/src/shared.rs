@@ -314,6 +314,13 @@ impl Ranked {
         self.ranks.capacity() * (std::mem::size_of::<(Path, usize)>() + 1) + self.ranks.keys().map(|name| AsRef::<str>::as_ref(name).len()).sum::<usize>()
     }
 
+    /// The bytes that the table of the ranks of `files` files takes, but for
+    /// their names: eight places for every seven files, and as many as the
+    /// next power of two, each with a byte beside it.
+    pub(crate) fn table_of(files: usize) -> usize {
+        (files * 8).div_ceil(7).next_power_of_two() * (std::mem::size_of::<(Path, usize)>() + 1)
+    }
+
     /// The version these are the files of, as a question is asked at it.
     pub(crate) fn at(&self, version: u64) -> At {
         At { version, files: self.files, list: self.list }
@@ -2910,6 +2917,35 @@ pub(crate) mod tests {
         for sql in ["select body from logs", "select count(*) from logs", "select service_name, count(*) from logs group by service_name"] {
             let refused = in_parts_at(late, sql, 2, &name, was).await.unwrap_err().to_string();
             assert!(refused.contains(REFUSED) && refused.contains("list of that version is another"), "{sql}: {refused}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A reader keeps no more of the versions that parts are asked at than it
+    /// has room for: a part asked at one there is none for is refused, in
+    /// words that say how much it takes and what gives more, and the reader's
+    /// own questions are answered as ever.
+    #[tokio::test]
+    async fn a_part_told_a_version_there_is_no_room_to_keep_is_refused() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-no-room-{}", std::process::id()));
+        let (readers, _table, _store) = at_three_versions(&dir).await;
+        let (name, was) = asked_at(&readers[0]).await;
+        let sql = "select service_name, count(*) from logs group by service_name";
+        for (most, keeps) in [(1, false), (1 << 20, true), (0, true)] {
+            let late = opened(&dir, crate::Options { versions_for_parts_bytes: most, ..of_streams(4) }).await;
+            let whole = sorted(given(&late, planned(&late, sql, None).await.1).await);
+            // It has left every version before the one it holds a moment ago.
+            late.tables()[0].1.left_at(was.version, SystemTime::now() + Duration::from_secs(60));
+            let part = in_parts_at(&late, sql, 2, &name, was).await;
+            assert_eq!(late.versions_for_parts() > 0, keeps);
+            match part {
+                Ok(_) => assert!(keeps),
+                Err(refused) => {
+                    let refused = refused.to_string();
+                    assert!(!keeps && refused.contains(REFUSED) && refused.contains("takes 1 MiB, of 0 MiB") && refused.contains("--parts-versions-mib"), "{refused}");
+                }
+            }
+            assert_eq!(sorted(given(&late, planned(&late, sql, None).await.1).await), whole);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

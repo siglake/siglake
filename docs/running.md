@@ -1348,6 +1348,7 @@ For `siglake query`:
 | `--peer-secret` | `SIGLAKE_PEER_SECRET_FILE`, or none | The file of the secret every reader of a deployment is started with: one line of 32 bytes or more (`openssl rand -hex 32`), read once, when the reader starts. With it a reader answers a part of another reader's question to a request that bears it ([a question answered by several readers](#a-question-answered-by-several-readers)). Without it the reader answers no part and asks for none. |
 | `--parts-threads` | half of `--threads` | Threads that the parts of other readers' questions are planned and read on, beside those the reader answers its own askers with. No part is given one of those, so whatever its peers ask of a reader, its own askers have every one of them ([a part](#a-part)). They share the processors. More of them give the peers' questions more of this reader and its own askers less. |
 | `--parts-at-once` | four for each of `--parts-threads` | Parts of other readers' questions answered at once, in places of their own beside those of `--max-questions`. One more is not taken: the reader that asked for it runs it itself, and nobody is refused for it. 0 is no most. |
+| `--parts-versions-mib` | 256 | What the versions of all tables may hold together that a reader keeps for parts of other readers' questions, beside those it answers its own from: a reader that has followed a table less far or further asks at another version. A list of 190,000 files takes 100 MiB ([what it costs](#what-it-costs-and-what-is-not-known-of-it)). A part asked at a version there is no room for is refused, and the reader that asked runs it. 0 is no most. |
 | `--peers` | none | The other readers of the deployment by their addresses (`http://host:port`, with commas between them or the flag given again), not this reader's own: it asks them for parts of its questions. Needs the secret. Without this and `--peers-name` every question is the reader's own. |
 | `--peers-name` | none | In place of `--peers`, a name that answers the address of every reader (`http://name:port`), as a headless Service's does, for readers that are added and taken away. It is looked up every 5 seconds, and each address is asked which reader it is before it is asked for a part, so the name may answer this reader too. |
 | `--peers-silent-seconds` | 3 | How long a peer may give nothing of a part it was asked for before the part is lost and this reader runs it itself ([when a part does not come](#when-a-part-does-not-come)). A peer that is at work on a part says twice a second that it is there, however long the part takes. 1 at the least; 0: a peer is waited for as long as the question may take. |
@@ -2065,6 +2066,7 @@ And of what it answered for them:
 | `siglake_query_parts_under_way` | parts it answers now, which are among `siglake_query_questions_under_way` |
 | `siglake_query_parts_threads` | the threads it answers parts with (`--parts-threads`) |
 | `siglake_query_parts_left_at_work` | parts that were let go of and that one of those threads is still in a turn of, half a second later: with as many as it has of them it answers no part. They are not among `siglake_query_questions_left_at_work`, and `/healthz` says nothing of them: the reader's own askers have all its threads |
+| `siglake_query_versions_for_parts_bytes` | what the versions hold that it keeps for them, of all tables, as it reckons them (`--parts-versions-mib` at the most) |
 | `siglake_query_parts_for_peers` | parts of other readers' questions among `siglake_query_questions`: those that ended here, answered or not |
 | `siglake_query_parts_refused` | parts among `siglake_query_questions_refused`: no place for one, the token, another release, a version it no longer has |
 | `siglake_query_parts_refused_without_secret` | requests at `/peer` that did not show that they were a peer's: begun as nothing, and counted nowhere else |
@@ -2125,6 +2127,15 @@ release, not reached).
   stay where they were while the readers do.
 - **A question of nearly as many groups as rows is slower in parts.** Every
   group a part finds crosses to the asked reader, which puts them all
+- **A reader holds more than one version of a table.** Readers follow a
+  table each by itself, so while it is written parts are asked at versions a
+  little before and after the one a reader holds. It keeps the lists of files
+  of up to four such versions of a table, each until no part has been asked
+  at it for a minute. One of 190,000 files takes 101 MiB (measured), beside
+  the reader's metadata cache and not counted to any question. Those of all
+  tables together hold `--parts-versions-mib` at the most (256), and
+  `siglake_query_versions_for_parts_bytes` says what they hold now. A reader
+  without peers keeps none.
   together again. `count(distinct body)` over 125 million log records with
   29 million texts among them, on a machine of 16 cores: 1.5 s in one
   reader, and 3.6, 3.1 and 2.9 s in two, three and four parts there. Nor

@@ -582,6 +582,7 @@ fn prometheus(engine: &Engine, served: &Served, tables: bool) -> String {
     for (why, parts) in engine.parts_not_given() {
         let _ = writeln!(text, "siglake_query_parts_not_given{{why=\"{why}\"}} {parts}");
     }
+    let _ = writeln!(text, "siglake_query_versions_for_parts_bytes {}", engine.versions_for_parts());
     let held = engine.questions_memory();
     let _ = writeln!(text, "siglake_query_questions_memory_bytes {held}");
     let _ = writeln!(text, "siglake_query_questions_memory_limit_bytes {}", engine.questions_memory_limit());
