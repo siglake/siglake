@@ -2266,7 +2266,7 @@ pub(crate) mod tests {
         // As a file has it, with the end of its line.
         let peers = Peers::of(b"  among the readers of one deployment\n").unwrap();
         // What a reader that was started with `secret` asks with shows that it is one of theirs.
-        let is_one = |peers: &Peers, secret: &[u8]| peers.door().asked(Door::of(secret).unwrap().asks().1.as_bytes()).is_some();
+        let is_one = |peers: &Peers, secret: &[u8]| peers.door().asked(Door::of(secret).unwrap().asks().1.as_bytes(), std::time::Instant::now(), SystemTime::now()).is_ok();
         let admits = |secret: &[u8]| is_one(&peers, secret);
         assert!(admits(b"among the readers of one deployment"));
         // Nothing near it is the secret: nothing, the secret's first bytes, and the secret with more
@@ -2285,7 +2285,7 @@ pub(crate) mod tests {
             assert!(!admits(other), "{}", String::from_utf8_lossy(other));
         }
         // The secret itself shows nothing, and is none to send.
-        assert!(peers.door().asked(b"among the readers of one deployment").is_none());
+        assert!(peers.door().asked(b"among the readers of one deployment", std::time::Instant::now(), SystemTime::now()).is_err());
         // It is never printed.
         assert_eq!(format!("{peers:?}"), "Peers(a secret)");
         // No secret, and one that is not a line, are no setting: the reader does not start with

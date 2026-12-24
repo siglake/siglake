@@ -2003,8 +2003,15 @@ they were started with the same secret: each makes a proof with it over
 random bytes the other has just sent. The secret is never sent. What is said
 then is sealed (AES-256-GCM, with keys made for that one request of the
 secret and of both readers' bytes): the question, the versions of its tables,
-which workspaces its asker may read, and the reply. A request is taken once,
-by the reader it was sealed for, within half a minute.
+which workspaces its asker may read, and the reply. Each proof is of one use:
+what a reader asks another with is answered once, within half a minute of the
+time it was made, and a request for a part is let in once, by the reader it
+was sealed for, by a proof over its length that is looked at before any of it
+is read. So whoever hears a reader and says the same again is told nothing
+and has the other read nothing. The clocks of two readers are to be no more
+than 5 seconds apart, as they are kept by any service that sets a machine's:
+readers further apart answer no part of each other's questions, and every
+question still.
 
 What that keeps, and what it does not:
 
@@ -2078,7 +2085,7 @@ And of what it answered for them:
 | `siglake_query_parts_refused` | parts among `siglake_query_questions_refused`: no place for one, a table that the question's asker may not read, another release, a version it no longer has |
 | `siglake_query_parts_refused_without_secret` | requests at `/peer` that did not show that they were a peer's: begun as nothing, and counted nowhere else |
 | `siglake_query_peer_requests_bytes` | what requests for parts hold now that are coming and are not opened yet, by the lengths they say (`--peer-requests-mib` at the most) |
-| `siglake_query_peer_requests_refused{why="..."}` | requests for parts that were not read, or not to their end, and are counted nowhere else: `length` (longer than one may be, or it does not say how long it is), `room` (the others that are coming hold what they may), `late` (it had not come 10 seconds after its head). Peers send none that is `length` or `late` over a network that works |
+| `siglake_query_peer_requests_refused{why="..."}` | requests at `/peer` that were not read, or not to their end, and are counted nowhere else: `length` (longer than one may be, or it does not say how long it is), `room` (the others that are coming hold what they may), `late` (it had not come 10 seconds after its head), `over` (half a minute old or more, or of a time to come, by this reader's clock, or used already). Peers whose clocks agree send none but `room` over a network that works: `over` says that a clock is wrong, or that somebody sends again what a reader sent |
 
 `/stats` says of each table how parts were asked at other versions than the
 one the reader held: `versions_read_for_parts` is the versions it read for

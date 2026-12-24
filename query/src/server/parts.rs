@@ -20,7 +20,7 @@ use siglake::tokens::Tokens;
 
 use super::tests::{endpoint, every_thread_of, get, given_back, metric, over_the_wire, post, served, settled};
 use super::{handle, Body, Endpoint, Limits};
-use crate::door::{Door, Opens};
+use crate::door::{Asks, Door, Opens, Shown};
 use crate::forms::tests::frames_of;
 use crate::forms::PART_ROWS;
 use crate::shared::tests::{an_hour_on, asked, asked_at, at, at_three_versions, gave, given, held_to, of_streams, opened, order_of, planned, planned_of, reader, said, sorted, time, uncut, work, Order, GATHERED, ROWS};
@@ -80,28 +80,34 @@ async fn begun(endpoint: &Arc<Endpoint>, request: Builder, asks: &str) -> Respon
     crate::door::tests::asked(SECRET.as_bytes(), sends, request, said_whole(asks).into()).await
 }
 
+/// What the reader that serves at `at` shows to the one that `door` is of,
+/// and the bytes it was asked with.
+fn shown_by(at: std::net::SocketAddr, door: &Door) -> (Asks, Shown) {
+    let (met, borne) = door.asks();
+    let said = over_the_wire(at, format!("GET {WHO} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n{PEER}: {borne}\r\n\r\n"));
+    let shown = door.shown(&met, &serde_json::from_str(said.split_once("\r\n\r\n").unwrap().1).unwrap()).expect("a peer");
+    (met, shown)
+}
+
 /// The same over a wire, of the reader that serves at `at`: the bytes of
 /// the request, and what opens the reply. The reader has said which it is
 /// by then.
 fn sealed_for(at: std::net::SocketAddr, asks: &str) -> (Vec<u8>, Opens) {
     let door = Door::of(SECRET.as_bytes()).unwrap();
-    let (met, borne) = door.asks();
-    let said = over_the_wire(at, format!("GET {WHO} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n{PEER}: {borne}\r\n\r\n"));
-    let shown = door.shown(&met, &serde_json::from_str(said.split_once("\r\n\r\n").unwrap().1).unwrap()).expect("a peer");
+    let (met, shown) = shown_by(at, &door);
     let (borne, sealed, opens) = door.seals(&met, &shown, said_whole(asks).as_bytes());
     let head = format!("POST {WHO} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n{PEER}: {borne}\r\ncontent-length: {}\r\n\r\n", sealed.len());
     ([head.into_bytes(), sealed].concat(), opens)
 }
 
-/// The head of a request for a part, of a body that is said to be `long`
-/// bytes or is not said to be any length, which bears what a peer's does:
-/// as anybody may send it who heard a peer's.
+/// The head of a request for a part of `long` bytes, or of one that does not
+/// say how long it is, which bears what a peer's does.
 fn borne_for(at: std::net::SocketAddr, long: Option<usize>) -> String {
-    let (asks, _) = sealed_for(at, "{}");
-    let head = String::from_utf8_lossy(&asks[..asks.windows(4).position(|end| end == b"\r\n\r\n").unwrap()]).into_owned();
-    let lines = head.split("\r\n").filter(|line| !line.starts_with("content-length") && !line.starts_with("connection"));
+    let door = Door::of(SECRET.as_bytes()).unwrap();
+    let (met, shown) = shown_by(at, &door);
+    let borne = door.sends(&met, &shown, long.unwrap_or(0) as u64);
     let long = long.map_or("transfer-encoding: chunked".to_string(), |long| format!("content-length: {long}"));
-    lines.chain([long.as_str(), "", ""]).collect::<Vec<_>>().join("\r\n")
+    format!("POST {WHO} HTTP/1.1\r\nhost: localhost\r\n{PEER}: {borne}\r\n{long}\r\n\r\n")
 }
 
 /// `sent` on a connection of its own, which stays open.
@@ -344,6 +350,52 @@ async fn a_reader_says_which_reader_it_is_to_its_deployment_once_it_is_ready() {
     assert_eq!(replied(&unready, who().1, "").await.0, StatusCode::OK);
 }
 
+/// What a peer was heard to say is answered to nobody who says it again: not
+/// which reader this is, and no body is waited for that bears it. Nor is a
+/// peer whose clock is another, which is told so. Each is counted.
+#[test]
+fn whoever_says_again_what_a_peer_said_is_told_nothing_and_has_nothing_read() {
+    let dir = std::env::temp_dir().join(format!("siglake-parts-heard-{}", std::process::id()));
+    let engine = tokio::runtime::Runtime::new().unwrap().block_on(reader(&dir));
+    let asked = told(Endpoint::new(Arc::new(engine), None, true, Limits::default()));
+    let (at, questions) = served(asked.clone(), 2);
+    let door = Door::of(SECRET.as_bytes()).unwrap();
+    let get = |borne: &str| over_the_wire(at, format!("GET {WHO} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n{PEER}: {borne}\r\n\r\n"));
+    let over = |said: &str, nth: u64| {
+        assert!(said.starts_with("HTTP/1.1 409") && said.contains(r#""kind":"part""#) && said.contains("clocks"), "{said}");
+        assert!(!said.contains("with\""), "{said}");
+        assert_eq!(metric(&asked, r#"siglake_query_peer_requests_refused{why="over"}"#), nth);
+    };
+    let borne = door.asks().1;
+    assert!(get(&borne).starts_with("HTTP/1.1 200"));
+    over(&get(&borne), 1);
+    over(&get(&borne), 2);
+    for (nth, clock) in [(3, SystemTime::now() - Duration::from_secs(31)), (4, SystemTime::now() + Duration::from_secs(40))] {
+        over(&get(&door.asks_at(clock).1), nth);
+    }
+    // The head of a request that was heard, before its peer's own has come to its end and after: the body it
+    // says is not waited for.
+    let head = borne_for(at, Some(1 << 20));
+    let peers = sent(at, head.as_bytes());
+    comes_to(&asked, "siglake_query_peer_requests_bytes", 1 << 20);
+    over(&told_on(&mut sent(at, head.as_bytes())), 5);
+    drop(peers);
+    comes_to(&asked, "siglake_query_peer_requests_bytes", 0);
+    over(&told_on(&mut sent(at, head.as_bytes())), 6);
+    // Of another length it is nobody's, and what a reader is heard to answer makes none.
+    let longer = head.replace(&format!("content-length: {}", 1 << 20), &format!("content-length: {}", (1 << 20) + 1));
+    let (met, shown) = shown_by(at, &door);
+    let (both, _) = door.sends(&met, &shown, 5).rsplit_once('.').map(|(both, shows)| (both.to_string(), shows.to_string())).unwrap();
+    let made_of_it = |shows: &str| format!("POST {WHO} HTTP/1.1\r\nhost: localhost\r\n{PEER}: {both}{shows}\r\ncontent-length: 5\r\n\r\n");
+    for head in [longer, made_of_it(""), made_of_it("."), made_of_it(&format!(".{}", borne.split_once('.').unwrap().1))] {
+        let began = Instant::now();
+        assert!(told_on(&mut sent(at, head.as_bytes())).starts_with("HTTP/1.1 403"), "{head}");
+        assert!(began.elapsed() < super::COMES_WITHIN, "it was waited for");
+    }
+    questions.shutdown_timeout(Duration::from_secs(5));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The paths of the API know nothing of parts, whether or not their reader
 /// has peers: what `"share"` is told there is what any key is that is not
 /// known, in whatever form the answer is asked for.
@@ -423,8 +475,6 @@ async fn a_part_is_answered_to_a_reader_of_the_deployment_and_to_nobody_else() {
     // what is not sealed, or was changed, or was sealed for another reader of the deployment.
     let another = told(endpoint(Limits::default()));
     let (borne, request, _) = sealed().await;
-    let mut changed = request.clone();
-    changed[9] ^= 1;
     for (borne, request) in [
         (vec![], request.clone()),
         (vec![SECRET.to_string()], request.clone()),
@@ -433,26 +483,31 @@ async fn a_part_is_answered_to_a_reader_of_the_deployment_and_to_nobody_else() {
         (vec![borne.clone(), borne.clone()], request.clone()),
         (vec![borne.clone()], asks.clone().into_bytes()),
         (vec![borne.clone()], Vec::new()),
-        (vec![borne.clone()], changed),
     ] {
         refused(send(borne, request).await, StatusCode::FORBIDDEN);
     }
     let elsewhere = handle(another.clone(), Request::post(WHO).header(PEER, &borne).body(Full::new(Bytes::from(request.clone()))).unwrap()).await.unwrap();
     assert_eq!(elsewhere.status(), StatusCode::FORBIDDEN);
-    // None of that was a use of it.
+    // None of that was a use of it. What is let in was changed on its way, and none is after it.
     assert_eq!(send(vec![borne], request).await.1, crate::shared::SEALED);
-    // The body of what was given to no peer is not taken in, however long it says it is.
+    let (borne, request, _) = sealed().await;
+    let mut changed = request.clone();
+    changed[9] ^= 1;
+    refused(send(vec![borne.clone()], changed).await, StatusCode::FORBIDDEN);
+    refused(send(vec![borne], request).await, StatusCode::CONFLICT);
+    // A body that does not say how long it is is not taken in.
     let endless = http_body_util::StreamBody::new(futures::stream::pending::<Result<hyper::body::Frame<Bytes>, super::Cut>>());
     let response = tokio::time::timeout(Duration::from_secs(20), handle(reader.clone(), Request::post(WHO).body(endless).unwrap())).await.expect("a body that is not taken in").unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.status(), StatusCode::LENGTH_REQUIRED);
     // A reader is told once that it has peers: told again, it still answers to the first secret.
     reader.answers_parts(Arc::new(Peers::of(b"what the readers of another deployment were started with").unwrap()));
     assert_eq!(unanswered(&reader, as_a_peer(), &asks).await.0, StatusCode::CONFLICT);
     // Nothing that shows no peer was begun as a question: three parts were, which had no place to cut and
-    // are no questions that failed. The rest are counted by themselves, but for the one sent again.
+    // are no questions that failed. The rest are counted by themselves, by why.
     settled(&reader).await;
     assert_eq!((metric(&reader, "siglake_query_questions"), metric(&reader, "siglake_query_questions_failed"), metric(&reader, "siglake_query_questions_refused")), (0, 0, 3));
-    assert_eq!(metric(&reader, "siglake_query_parts_refused_without_secret"), 8 + 1);
+    assert_eq!(metric(&reader, "siglake_query_parts_refused_without_secret"), 7 + 1);
+    assert_eq!(["length", "room", "late", "over"].map(|why| metric(&reader, &format!("siglake_query_peer_requests_refused{{why=\"{why}\"}}"))), [1, 0, 0, 2]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

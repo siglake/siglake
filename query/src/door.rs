@@ -8,8 +8,10 @@
 //! read them. What is sent is made of the secret, one way, and of bytes
 //! that were never used before:
 //!
-//! 1. The reader that asks sends 32 random bytes, with a proof that it has
-//!    the secret (`GET /peer`, [`Door::asks`]).
+//! 1. The reader that asks sends 32 random bytes and the time by its clock,
+//!    with a proof over them that it has the secret (`GET /peer`,
+//!    [`Door::asks`]). It is answered once, and within [`GOOD_FOR`] of that
+//!    time.
 //! 2. The reader that is asked says which reader it is and of which build,
 //!    with bytes of its own and a proof made over all of it and over the
 //!    asker's bytes ([`Door::answers`]). So the proof is of now, and was
@@ -21,17 +23,22 @@
 //!    bytes of both, so it opens one request, and the reader that opens it
 //!    knows by that who sent it and that it was sent now. The token the
 //!    question came with is not in it: the reader that was asked has held
-//!    the question to it, and says what it allows.
+//!    the question to it, and says what it allows. Before any of it is read
+//!    it shows what it is: it bears a proof over the bytes of both and over
+//!    its length ([`Door::gave`]), and lets in one request
+//!    ([`Door::lets_in`]).
 //! 4. The reply is sealed in pieces, each by its place, with a second key
 //!    made of the same: a piece that is changed, left out, sent twice or
 //!    sent in another's place is not opened, nor is one of a reply whose
 //!    status was changed.
 //!
 //! The bytes of the reader that is asked say when they were made, and are
-//! good for [`GOOD_FOR`] and for one request ([`Door::opens`]). It keeps
-//! nothing for whoever asks which reader it is, however often: only of a
-//! request that it opened does it remember those bytes, for as long as they
-//! would be good.
+//! good for [`GOOD_FOR`] and for one request. So whoever hears what is said
+//! and says it again is answered nothing by it: not which reader this is,
+//! and not a byte of a request is taken from them. What a reader keeps for
+//! that is the bytes of what it let in, for as long as they would be good,
+//! and it lets in what was made with the secret: nobody else has it keep
+//! anything.
 //!
 //! What this does not keep: that two readers speak, when, and how much; and
 //! that somebody who can answer in a reader's place, or stands between two,
@@ -44,7 +51,7 @@ use std::collections::{HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 use aws_lc_rs::{hkdf, hmac, rand};
@@ -55,15 +62,19 @@ use serde_json::{json, Value};
 
 /// How long the bytes a reader gave with its proof are good for: a request
 /// that is sealed with them comes a moment after, on another connection.
+/// And how far from the time by this reader's clock one may say that it
+/// asks: several times what the clocks of two readers that answer each
+/// other's parts may be apart ([`crate::shared::CLOCKS_APART`]).
 const GOOD_FOR: Duration = Duration::from_secs(30);
 
-/// The random bytes a reader asks with.
-const ASKS_WITH: usize = 32;
-/// Those of the reader that answers: when they were made, in milliseconds
+/// What a reader asks with: random bytes, and before them when they were
+/// made, in milliseconds since the first of 1970.
+const RANDOM: usize = 16;
+const ASKS_WITH: usize = MADE + 2 * RANDOM;
+/// What the reader that answers does: when they were made, in milliseconds
 /// since it started; random bytes; and its own mark on both and on the
 /// asker's.
 const MADE: usize = 8;
-const RANDOM: usize = 16;
 const MARK: usize = 32;
 const ANSWERS_WITH: usize = MADE + RANDOM + MARK;
 
@@ -79,25 +90,54 @@ pub(crate) struct Door {
     /// never taken for the other.
     asks: hmac::Key,
     answers: hmac::Key,
+    /// And for those of requests that ask for a part.
+    sends: hmac::Key,
     /// What the keys of each request and its reply are made of.
     sealed: hkdf::Prk,
     /// This reader's own mark on the bytes it gave: made when it started,
     /// and no other reader's.
     own: hmac::Key,
     began: Instant,
-    used: Mutex<Used>,
+    /// The askings that were answered, and the requests that were let in.
+    answered: Mutex<Used>,
+    let_in: Mutex<Used>,
 }
 
-/// The bytes that a request was opened with, for as long as they would be
-/// good: oldest first, and each to be found.
+/// The random bytes of what was used, for as long as it would be good:
+/// oldest first, and each to be found.
 #[derive(Default)]
 struct Used {
     when: VecDeque<(Instant, [u8; RANDOM])>,
     which: HashSet<[u8; RANDOM]>,
 }
 
+impl Used {
+    /// Whether what has the bytes `which` is used `now` for the first time.
+    /// It is good no longer than `good_for` from now.
+    fn first(&mut self, which: &[u8], now: Instant, good_for: Duration) -> bool {
+        let which: [u8; RANDOM] = which.try_into().expect("so many bytes");
+        while let Some((_, old)) = self.when.front().copied().filter(|(when, _)| now.saturating_duration_since(*when) >= good_for) {
+            self.when.pop_front();
+            self.which.remove(&old);
+        }
+        let first = self.which.insert(which);
+        if first {
+            self.when.push_back((now, which));
+        }
+        first
+    }
+}
+
 /// The bytes a reader asked with, which its peer's answer is held to.
 pub(crate) struct Asks([u8; ASKS_WITH]);
+
+/// The bytes of both readers that a request for a part bears, once they are
+/// known to be so ([`Door::gave`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Given {
+    asks: [u8; ASKS_WITH],
+    with: [u8; ANSWERS_WITH],
+}
 
 /// What a reader that answered has shown: that it has the secret, that it
 /// answers this asking, and which reader it is.
@@ -107,12 +147,12 @@ pub(crate) struct Shown {
     with: [u8; ANSWERS_WITH],
 }
 
-/// Why a request was not opened.
+/// Why a request was not let in, or not opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Shut {
     /// It does not show that its sender has the secret.
     NotShown,
-    /// It is sealed with bytes that are good no longer, or were used.
+    /// What it bears is good no longer, or was used.
     Over,
 }
 
@@ -124,25 +164,40 @@ impl Door {
         let mut own = [0u8; 32];
         rand::fill(&mut own).map_err(none)?;
         let sealed = hkdf::Prk::from(made.expand(&[b"what is sealed"], hkdf::HKDF_SHA256).expect("a key of 32 bytes"));
-        Ok(Door { asks: key(b"a reader that asks"), answers: key(b"a reader that answers"), sealed, own: hmac::Key::new(hmac::HMAC_SHA256, &own), began: Instant::now(), used: Mutex::default() })
+        Ok(Door { asks: key(b"a reader that asks"), answers: key(b"a reader that answers"), sends: key(b"a reader that sends a request"), sealed, own: hmac::Key::new(hmac::HMAC_SHA256, &own), began: Instant::now(), answered: Mutex::default(), let_in: Mutex::default() })
     }
 
     /// A reader asks another which it is: the bytes it asks with, and what
     /// its request bears ([`crate::shared::PEER`]).
     pub(crate) fn asks(&self) -> (Asks, String) {
+        self.asks_at(SystemTime::now())
+    }
+
+    /// The same, of a reader whose clock says `clock`.
+    pub(crate) fn asks_at(&self, clock: SystemTime) -> (Asks, String) {
         let mut asks = [0u8; ASKS_WITH];
-        rand::fill(&mut asks).expect("random bytes, as there were when the reader started");
+        asks[..MADE].copy_from_slice(&by(clock).to_le_bytes());
+        rand::fill(&mut asks[MADE..]).expect("random bytes, as there were when the reader started");
         let shows = hmac::sign(&self.asks, &asks);
         (Asks(asks), format!("{}.{}", hex(&asks), hex(shows.as_ref())))
     }
 
     /// The bytes of a request that bears `borne`, where it shows that its
-    /// sender has the secret.
-    pub(crate) fn asked(&self, borne: &[u8]) -> Option<Asks> {
-        let (asks, shows) = both(borne)?;
-        let asks: [u8; ASKS_WITH] = asks.try_into().ok()?;
-        hmac::verify(&self.asks, &asks, &shows).ok()?;
-        Some(Asks(asks))
+    /// sender has the secret, that it was made about the time that `clock`
+    /// says, and where it is the first that bears them.
+    pub(crate) fn asked(&self, borne: &[u8], now: Instant, clock: SystemTime) -> Result<Asks, Shut> {
+        let [asks, shows] = each(borne).ok_or(Shut::NotShown)?;
+        let asks: [u8; ASKS_WITH] = asks.try_into().map_err(|_| Shut::NotShown)?;
+        hmac::verify(&self.asks, &asks, &shows).map_err(|_| Shut::NotShown)?;
+        let made = u64::from_le_bytes(asks[..MADE].try_into().expect("eight bytes"));
+        if made.abs_diff(by(clock)) >= GOOD_FOR.as_millis() as u64 {
+            return Err(Shut::Over);
+        }
+        // Of a reader whose clock is ahead of this one's it is good for so much longer.
+        if !self.answered.lock().expect("what was used").first(&asks[MADE..MADE + RANDOM], now, 2 * GOOD_FOR) {
+            return Err(Shut::Over);
+        }
+        Ok(Asks(asks))
     }
 
     /// What this reader, `id` of the build `build`, says to one that asked
@@ -183,54 +238,55 @@ impl Door {
         for piece in request.chunks(PIECE) {
             seals.piece(b"", piece, &mut sealed);
         }
-        (format!("{}.{}", hex(&asks.0), hex(&shown.with)), sealed, Opens { key: reply_by, nth: 0, held: Vec::new() })
+        (self.sends(asks, shown, sealed.len() as u64), sealed, Opens { key: reply_by, nth: 0, held: Vec::new() })
     }
 
-    /// Whether a request bears, in `borne`, bytes that this reader gave to
-    /// one that asked, and gave lately: which only a peer was given, though
-    /// whoever heard them may say them again. So nothing of a request that
-    /// bears none is taken in to be looked at.
-    pub(crate) fn gave(&self, borne: &[u8], now: Instant) -> Result<(), Shut> {
-        self.given(borne, now).map(|_| ())
+    /// What a request of `long` bytes bears: the bytes of both, and a proof
+    /// over them and its length that a peer sends it.
+    pub(crate) fn sends(&self, asks: &Asks, shown: &Shown, long: u64) -> String {
+        let shows = hmac::sign(&self.sends, &[&asks.0[..], &shown.with, &long.to_le_bytes()].concat());
+        format!("{}.{}.{}", hex(&asks.0), hex(&shown.with), hex(shows.as_ref()))
     }
 
-    /// The bytes of both that `borne` says, held to that.
-    fn given(&self, borne: &[u8], now: Instant) -> Result<([u8; ASKS_WITH], [u8; ANSWERS_WITH]), Shut> {
-        let (asks, with) = both(borne).ok_or(Shut::NotShown)?;
+    /// The bytes that a request of `long` bytes bears in `borne`, where they
+    /// show that a peer sends it: this reader gave them to one that asked,
+    /// and gave them lately, and whoever has the secret put them to a request
+    /// so long. So nothing of any other request is taken in to be looked at,
+    /// nor a mebibyte in the place of a peer's few thousand bytes.
+    pub(crate) fn gave(&self, borne: &[u8], long: u64, now: Instant) -> Result<Given, Shut> {
+        let [asks, with, shows] = each(borne).ok_or(Shut::NotShown)?;
         let (asks, with): ([u8; ASKS_WITH], [u8; ANSWERS_WITH]) = (asks.try_into().map_err(|_| Shut::NotShown)?, with.try_into().map_err(|_| Shut::NotShown)?);
         // Bytes this reader gave, to this asker: another reader's are none here, nor are those it gave
         // before it was last started.
         hmac::verify(&self.own, &[&with[..MADE + RANDOM], &asks[..]].concat(), &with[MADE + RANDOM..]).map_err(|_| Shut::NotShown)?;
+        hmac::verify(&self.sends, &[&asks[..], &with, &long.to_le_bytes()].concat(), &shows).map_err(|_| Shut::NotShown)?;
         let made = self.began + Duration::from_millis(u64::from_le_bytes(with[..MADE].try_into().expect("eight bytes")));
         if now.saturating_duration_since(made) >= GOOD_FOR {
             return Err(Shut::Over);
         }
-        Ok((asks, with))
+        Ok(Given { asks, with })
     }
 
-    /// The request `sealed` that bears `borne`, opened, and what seals its
-    /// reply. A request is opened once.
-    pub(crate) fn opens(&self, borne: &[u8], sealed: &[u8], now: Instant) -> Result<(Vec<u8>, Seals), Shut> {
-        let (asks, with) = self.given(borne, now)?;
-        let (request_by, reply_by) = self.keys(&asks, &with);
+    /// The request that bears `given` is let in, before any of it is read:
+    /// it, and no other that bears the same, which whoever heard it may
+    /// send.
+    pub(crate) fn lets_in(&self, given: &Given, now: Instant) -> Result<(), Shut> {
+        match self.let_in.lock().expect("what was used").first(&given.with[MADE..MADE + RANDOM], now, GOOD_FOR) {
+            true => Ok(()),
+            false => Err(Shut::Over),
+        }
+    }
+
+    /// The request `sealed` that bore `given`, opened, and what seals its
+    /// reply.
+    pub(crate) fn opens(&self, given: &Given, sealed: &[u8]) -> Result<(Vec<u8>, Seals), Shut> {
+        let (request_by, reply_by) = self.keys(&given.asks, &given.with);
         let mut opens = Opens { key: request_by, nth: 0, held: Vec::new() };
         let mut request = Vec::new();
         opens.take(b"", sealed, &mut request).map_err(|_| Shut::NotShown)?;
         if !opens.held.is_empty() || opens.nth == 0 {
             return Err(Shut::NotShown);
         }
-        // Known by now to be a peer's: what is remembered here is as much as peers ask.
-        let random: [u8; RANDOM] = with[MADE..MADE + RANDOM].try_into().expect("so many bytes");
-        let mut used = self.used.lock().expect("what was used");
-        while let Some((when, which)) = used.when.front().copied().filter(|(when, _)| now.saturating_duration_since(*when) >= GOOD_FOR) {
-            let _ = when;
-            used.when.pop_front();
-            used.which.remove(&which);
-        }
-        if !used.which.insert(random) {
-            return Err(Shut::Over);
-        }
-        used.when.push_back((now, random));
         Ok((request, Seals { key: reply_by, nth: 0 }))
     }
 
@@ -364,11 +420,16 @@ fn unhex(digits: &[u8]) -> Option<Vec<u8>> {
     digits.chunks(2).map(|two| Some(digit(two[0])? << 4 | digit(two[1])?)).collect()
 }
 
-/// The two that a header bears, with a dot between them.
-fn both(borne: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    let borne = borne.trim_ascii();
-    let dot = borne.iter().position(|byte| *byte == b'.')?;
-    Some((unhex(&borne[..dot])?, unhex(&borne[dot + 1..])?))
+/// So many as a header bears and no other number, with a dot between each
+/// and the next.
+fn each<const OF: usize>(borne: &[u8]) -> Option<[Vec<u8>; OF]> {
+    let of: Vec<&[u8]> = borne.trim_ascii().split(|byte| *byte == b'.').take(OF + 1).collect();
+    of.into_iter().map(unhex).collect::<Option<Vec<_>>>()?.try_into().ok()
+}
+
+/// The time that `clock` says, in milliseconds since the first of 1970.
+fn by(clock: SystemTime) -> u64 {
+    clock.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
 #[cfg(test)]
@@ -411,6 +472,13 @@ pub(crate) mod tests {
         }
     }
 
+    /// The request `sealed` that bears `borne`, let in by `door` and opened.
+    fn opened_by(door: &Door, borne: &[u8], sealed: &[u8], now: Instant) -> Result<(Vec<u8>, Seals), Shut> {
+        let given = door.gave(borne, sealed.len() as u64, now)?;
+        door.lets_in(&given, now)?;
+        door.opens(&given, sealed)
+    }
+
     /// What a reader, which `sends` takes a request to, replies to `asks`
     /// from one that was started with `secret`: opened, and as what it is
     /// then. A reader that does not say which it is has replied that.
@@ -449,14 +517,15 @@ pub(crate) mod tests {
             assert_eq!(request.uri().path(), WHO);
             let (door, answers) = (door.clone(), answers.clone());
             let borne = request.headers().get(PEER).map(|borne| borne.as_bytes().to_vec()).unwrap_or_default();
-            let said = door.asked(&borne).map(|asks| door.answers(&asks, &id, &build, Instant::now()).to_string());
+            let get = request.method() == Method::GET;
+            let said = get.then(|| door.asked(&borne, Instant::now(), SystemTime::now()).ok()).flatten().map(|asks| door.answers(&asks, &id, &build, Instant::now()).to_string());
             Box::pin(async move {
                 let whole = |status: StatusCode, said: String| Response::builder().status(status).body(Full::new(Bytes::from(said)).map_err(|never| match never {}).boxed_unsync()).unwrap();
-                if request.method() == Method::GET {
+                if get {
                     return said.map_or_else(|| whole(StatusCode::FORBIDDEN, String::new()), |said| whole(StatusCode::OK, said));
                 }
                 let sealed = request.into_body().collect().await.unwrap().to_bytes();
-                let Ok((asks, seals)) = door.opens(&borne, &sealed, Instant::now()) else { return whole(StatusCode::FORBIDDEN, String::new()) };
+                let Ok((asks, seals)) = opened_by(&door, &borne, &sealed, Instant::now()) else { return whole(StatusCode::FORBIDDEN, String::new()) };
                 let (mut head, body) = answers(Request::post(WHO).body(Full::new(Bytes::from(asks))).unwrap()).await.into_parts();
                 head.headers.insert(CONTENT_TYPE, HeaderValue::from_static(SEALED));
                 let status = head.status;
@@ -475,7 +544,7 @@ pub(crate) mod tests {
     /// One reader asked the other, which answered.
     fn met(asker: &Door, asked: &Door, now: Instant) -> (Asks, Shown) {
         let (asks, borne) = asker.asks();
-        let answer = asked.answers(&asked.asked(borne.as_bytes()).expect("a peer"), "b", "1.0", now);
+        let answer = asked.answers(&asked.asked(borne.as_bytes(), now, SystemTime::now()).expect("a peer"), "b", "1.0", now);
         let shown = asker.shown(&asks, &answer).expect("a peer");
         (asks, shown)
     }
@@ -489,7 +558,7 @@ pub(crate) mod tests {
         let request: Vec<u8> = (0..PIECE + 1_000).map(|n| (n % 251) as u8).collect();
         let (borne, sealed, mut opens) = asker.seals(&asks, &shown, &request);
         assert_eq!(sealed.len(), request.len() + 2 * (PIECE_HEAD + AES_256_GCM.tag_len()));
-        let (opened, mut seals) = asked.opens(borne.as_bytes(), &sealed, now).unwrap();
+        let (opened, mut seals) = opened_by(&asked, borne.as_bytes(), &sealed, now).unwrap();
         assert!(opened == request);
         let said = [Bytes::from_static(b"the columns"), Bytes::from(vec![7u8; 2 * PIECE + 5]), Bytes::from_static(b"the end")];
         let mut reply = Vec::new();
@@ -511,15 +580,15 @@ pub(crate) mod tests {
 
     #[test]
     fn what_was_made_without_the_secret_shows_nothing() {
-        let ([asker, asked, other], now) = (readers(), Instant::now());
+        let ([asker, asked, other], now, clock) = (readers(), Instant::now(), SystemTime::now());
         // Another deployment's reader asks: it is not answered. And it answers: it is not believed.
-        assert!(asked.asked(other.asks().1.as_bytes()).is_none());
+        assert_eq!(asked.asked(other.asks().1.as_bytes(), now, clock).err(), Some(Shut::NotShown));
         let (asks, borne) = asker.asks();
         let theirs = other.answers(&Asks(asks.0), "b", "1.0", now);
         assert!(asker.shown(&asks, &theirs).is_none());
         // What a reader asks with is no answer to itself, and an answer to another asking, or one of which
         // anything was changed, is none to this.
-        let answer = asked.answers(&asked.asked(borne.as_bytes()).unwrap(), "b", "1.0", now);
+        let answer = asked.answers(&asked.asked(borne.as_bytes(), now, clock).unwrap(), "b", "1.0", now);
         let own = borne.split_once('.').unwrap().1;
         for (key, value) in [("shows", json!(own)), ("id", json!("c")), ("build", json!("1.1")), ("id", json!("b1")), ("with", json!(hex(&[0u8; ANSWERS_WITH]))), ("with", json!("00")), ("shows", json!("")), ("id", json!(4))] {
             let mut changed = answer.clone();
@@ -528,51 +597,96 @@ pub(crate) mod tests {
         }
         assert!(asker.shown(&asker.asks().0, &answer).is_none() && asker.shown(&asks, &answer).is_some());
         for nothing in ["", ".", "00.00", "a.b", "zz.zz", &borne[1..], &borne[..borne.len() - 1], &borne.replace('.', "")] {
-            assert!(asked.asked(nothing.as_bytes()).is_none(), "{nothing}");
-            assert_eq!(asked.opens(nothing.as_bytes(), b"", now).err(), Some(Shut::NotShown), "{nothing}");
+            assert_eq!(asked.asked(nothing.as_bytes(), now, clock).err(), Some(Shut::NotShown), "{nothing}");
+            assert_eq!(asked.gave(nothing.as_bytes(), 0, now).err(), Some(Shut::NotShown), "{nothing}");
+        }
+        // Nor is what a reader asks with, or what it was answered, what its request bears.
+        let shown = asker.shown(&asks, &answer).unwrap();
+        let theirs = format!("{}.{}", hex(&asks.0), hex(&shown.with));
+        for heard in [borne.clone(), theirs.clone(), format!("{theirs}.{own}"), format!("{theirs}.{}", answer["shows"].as_str().unwrap()), format!("{theirs}.")] {
+            assert_eq!(asked.gave(heard.as_bytes(), 100, now).err(), Some(Shut::NotShown), "{heard}");
+        }
+        assert!(asked.gave(asker.sends(&asks, &shown, 100).as_bytes(), 100, now).is_ok());
+        // Of another length it is none either.
+        for long in [0, 99, 101, 1 << 20] {
+            assert_eq!(asked.gave(asker.sends(&asks, &shown, 100).as_bytes(), long, now).err(), Some(Shut::NotShown), "{long}");
         }
     }
 
     #[test]
-    fn a_request_is_opened_once_and_for_a_while_and_by_the_reader_it_was_sealed_for() {
+    fn whoever_hears_a_reader_ask_is_answered_nothing_by_asking_so_again() {
+        let ([asker, asked, _], now, clock) = (readers(), Instant::now(), SystemTime::now());
+        let of = |borne: &str, now, clock| asked.asked(borne.as_bytes(), now, clock).map(|_| ());
+        // Once, and never again: not while it would be good, and not when it is forgotten.
+        let borne = asker.asks_at(clock).1;
+        assert_eq!(of(&borne, now, clock), Ok(()));
+        let second = Duration::from_secs(1);
+        for later in [Duration::ZERO, second, GOOD_FOR - second, GOOD_FOR, 2 * GOOD_FOR, 100 * GOOD_FOR] {
+            assert_eq!(of(&borne, now + later, clock + later), Err(Shut::Over), "{later:?}");
+        }
+        // One that was heard and never came is good for no longer than its time.
+        let borne = asker.asks_at(clock).1;
+        assert_eq!(of(&borne, now + GOOD_FOR, clock + GOOD_FOR), Err(Shut::Over));
+        // The clocks of two readers may be apart, either way: what one ahead asks with is remembered for as
+        // long as it is good.
+        let apart = GOOD_FOR - second;
+        assert_eq!(of(&asker.asks_at(clock - apart).1, now, clock), Ok(()));
+        let ahead = asker.asks_at(clock + apart).1;
+        assert_eq!(of(&ahead, now, clock), Ok(()));
+        // And others ask meanwhile.
+        for later in [apart, 2 * apart] {
+            assert_eq!(of(&asker.asks_at(clock + later).1, now + later, clock + later), Ok(()));
+            assert_eq!(of(&ahead, now + later, clock + later), Err(Shut::Over), "{later:?}");
+        }
+        assert_eq!(of(&asker.asks_at(clock + GOOD_FOR).1, now, clock), Err(Shut::Over));
+        // What was used is forgotten, and what nobody could have used was never kept.
+        let long_after = 10 * GOOD_FOR;
+        assert_eq!(of(&asker.asks_at(clock + long_after).1, now + long_after, clock + long_after), Ok(()));
+        assert_eq!(asked.answered.lock().unwrap().which.len(), 1);
+    }
+
+    #[test]
+    fn a_request_is_let_in_once_and_for_a_while_and_by_the_reader_it_was_sealed_for() {
         let ([asker, asked, other], now) = (readers(), Instant::now());
         let sealed = |now: Instant| {
             let (asks, shown) = met(&asker, &asked, now);
             asker.seals(&asks, &shown, b"a part of a question")
         };
         let (borne, request, _) = sealed(now);
+        let (borne, long) = (borne.as_bytes(), request.len() as u64);
         // The asker itself, a third reader of the deployment and one of another have not given those bytes.
         for door in [&asker, &Door::of(SECRET).unwrap(), &other] {
-            assert_eq!(door.opens(borne.as_bytes(), &request, now).err(), Some(Shut::NotShown));
+            assert_eq!(door.gave(borne, long, now), Err(Shut::NotShown));
         }
-        // Of any byte that is changed, and of a request that is cut short or goes on, nothing is opened.
+        // With any character of them changed they are nobody's.
+        for at in 0..borne.len() {
+            let mut changed = borne.to_vec();
+            changed[at] = if changed[at] == b'0' { b'1' } else { b'0' };
+            assert_eq!(asked.gave(&changed, long, now), Err(Shut::NotShown), "character {at}");
+        }
+        // Of any byte of the request that is changed, and of one that is cut short or goes on, nothing is opened.
+        let given = asked.gave(borne, long, now).unwrap();
         for at in 0..request.len() {
             let mut changed = request.clone();
             changed[at] ^= 1;
-            assert_eq!(asked.opens(borne.as_bytes(), &changed, now).err(), Some(Shut::NotShown), "byte {at}");
+            assert_eq!(asked.opens(&given, &changed).err(), Some(Shut::NotShown), "byte {at}");
         }
         for changed in [&request[..request.len() - 1], &[&request[..], b"x"].concat(), &[&request[..], &request[..]].concat(), b""] {
-            assert_eq!(asked.opens(borne.as_bytes(), changed, now).err(), Some(Shut::NotShown));
+            assert_eq!(asked.opens(&given, changed).err(), Some(Shut::NotShown));
         }
-        for at in 0..borne.len() {
-            let mut changed = borne.clone().into_bytes();
-            changed[at] = if changed[at] == b'0' { b'1' } else { b'0' };
-            assert_eq!(asked.opens(&changed, &request, now).err(), Some(Shut::NotShown), "character {at}");
+        // None of that was a use of it: it is let in, and then no other that bears the same is.
+        assert_eq!(asked.lets_in(&given, now), Ok(()));
+        assert_eq!(asked.opens(&given, &request).unwrap().0, b"a part of a question");
+        for later in [Duration::ZERO, GOOD_FOR / 2] {
+            assert_eq!(asked.lets_in(&asked.gave(borne, long, now + later).unwrap(), now + later), Err(Shut::Over));
         }
-        // None of that was a use of it: it is opened, and then no more. Before it is opened it is known that
-        // this reader gave what it bears.
-        assert_eq!(["", borne.as_str()].map(|borne| asked.gave(borne.as_bytes(), now)), [Err(Shut::NotShown), Ok(())]);
-        assert_eq!((asked.gave(borne.as_bytes(), now + GOOD_FOR), asker.gave(borne.as_bytes(), now)), (Err(Shut::Over), Err(Shut::NotShown)));
-        assert_eq!(asked.opens(borne.as_bytes(), &request, now).unwrap().0, b"a part of a question");
-        assert_eq!(asked.opens(borne.as_bytes(), &request, now).err(), Some(Shut::Over));
-        // One that comes late is not opened, and by then nothing is remembered of the first.
-        let (borne, request, _) = sealed(now);
-        assert_eq!(asked.opens(borne.as_bytes(), &request, now + GOOD_FOR).err(), Some(Shut::Over));
+        // One that comes late is not let in, and by then nothing is remembered of the first.
         let later = now + GOOD_FOR;
+        assert_eq!(asked.gave(borne, long, later), Err(Shut::Over));
         let (borne, request, _) = sealed(later);
-        assert!(asked.opens(borne.as_bytes(), &request, later).is_ok());
-        assert_eq!(asked.used.lock().unwrap().which.len(), 1);
-        assert_eq!(asked.opens(borne.as_bytes(), &request, later + GOOD_FOR / 2).err(), Some(Shut::Over));
+        assert!(opened_by(&asked, borne.as_bytes(), &request, later).is_ok());
+        assert_eq!(asked.let_in.lock().unwrap().which.len(), 1);
+        assert_eq!(opened_by(&asked, borne.as_bytes(), &request, later).err(), Some(Shut::Over));
     }
 
     #[test]
@@ -582,7 +696,7 @@ pub(crate) mod tests {
         let replied = || {
             let (asks, shown) = met(&asker, &asked, now);
             let (borne, sealed, opens) = asker.seals(&asks, &shown, b"a part");
-            let mut seals = asked.opens(borne.as_bytes(), &sealed, now).unwrap().1;
+            let mut seals = opened_by(&asked, borne.as_bytes(), &sealed, now).unwrap().1;
             let pieces: Vec<Bytes> = ["one", "two", "three"].map(|said| seals.next(b"200", &mut Bytes::from_static(said.as_bytes()))).into();
             (pieces, opens)
         };

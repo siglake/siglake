@@ -121,7 +121,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use bytes::Bytes;
@@ -240,10 +240,12 @@ enum NotLetIn {
     Room,
     /// It had not come when its time was over.
     Late,
+    /// What it bears is good no longer, or was used ([`Shut::Over`]).
+    Over,
 }
 
 impl NotLetIn {
-    const ALL: [NotLetIn; 3] = [NotLetIn::Length, NotLetIn::Room, NotLetIn::Late];
+    const ALL: [NotLetIn; 4] = [NotLetIn::Length, NotLetIn::Room, NotLetIn::Late, NotLetIn::Over];
 
     /// As `/metrics` names it.
     fn name(self) -> &'static str {
@@ -251,6 +253,7 @@ impl NotLetIn {
             NotLetIn::Length => "length",
             NotLetIn::Room => "room",
             NotLetIn::Late => "late",
+            NotLetIn::Over => "over",
         }
     }
 }
@@ -2285,13 +2288,13 @@ where
         // ([`crate::asking`]): said to one that shows that it is, by a reader that was told it
         // has peers, once it is ready as `/readyz` says. A reader that was not told does not
         // know the path.
-        (&Method::GET, crate::shared::WHO) if let Some(peers) = peers => match borne_once(request.headers(), crate::shared::PEER).and_then(|borne| peers.door().asked(&borne)) {
-            None => not_a_peers(served.as_ref()),
-            Some(_) if !(*ready_unread || engine.tables_read()) => unanswered(StatusCode::SERVICE_UNAVAILABLE, "busy", "reading the tables, or waiting for the catalog: this reader answers no part yet"),
+        (&Method::GET, crate::shared::WHO) if let Some(peers) = peers => match peers.door().asked(&borne_once(request.headers(), crate::shared::PEER).unwrap_or_default(), Instant::now(), SystemTime::now()) {
+            Err(why) => shut(&served, why),
+            Ok(_) if !(*ready_unread || engine.tables_read()) => unanswered(StatusCode::SERVICE_UNAVAILABLE, "busy", "reading the tables, or waiting for the catalog: this reader answers no part yet"),
             // Asked aside from any question whether it answers parts: one that is asked for a part
             // says so of its own accord ([`there`]).
-            Some(_) if request.uri().query() == Some(crate::shared::TAKES_PARTS) && !endpoint.parts_are_taken_up().await => unanswered(StatusCode::SERVICE_UNAVAILABLE, "busy", "every thread that this reader answers parts with, or its own askers, is at work and gives nothing back: it answers no part now"),
-            Some(asks) => reply(StatusCode::OK, "application/json", peers.who(&asks)),
+            Ok(_) if request.uri().query() == Some(crate::shared::TAKES_PARTS) && !endpoint.parts_are_taken_up().await => unanswered(StatusCode::SERVICE_UNAVAILABLE, "busy", "every thread that this reader answers parts with, or its own askers, is at work and gives nothing back: it answers no part now"),
+            Ok(asks) => reply(StatusCode::OK, "application/json", peers.who(&asks)),
         },
         (&Method::POST, crate::shared::WHO) if let Some(peers) = peers => a_part(&endpoint, peers, request, closing).await,
         (&Method::GET, "/stats") => reply(StatusCode::OK, "application/json", engine.totals().to_string()),
@@ -2536,35 +2539,46 @@ fn not_a_peers(served: &Served) -> Response<Body> {
     unanswered(StatusCode::FORBIDDEN, "part", "this is said to a reader of this reader's deployment and to nobody else, and the request does not show that one sent it: the readers of a deployment are started with one secret (--peer-secret)")
 }
 
+/// A request at the readers' own path that [`crate::door`] does not let in.
+fn shut(served: &Served, why: Shut) -> Response<Body> {
+    match why {
+        Shut::NotShown => not_a_peers(served),
+        Shut::Over => {
+            let apart = crate::shared::CLOCKS_APART.as_secs();
+            let said = format!("the request was made half a minute ago or more, or is of a time to come, by this reader's clock, or it was answered already: it is to be asked anew, and the clocks of two readers that answer each other's parts are no more than {apart} s apart");
+            served.not_let_in(NotLetIn::Over, StatusCode::CONFLICT, "part", said)
+        }
+    }
+}
+
 /// Answer `request`, which is at [`crate::shared::WHO`] and asks for a part
 /// of a question of another reader's. It is opened first ([`crate::door`]),
 /// and from then on whatever is said of it is sealed for the reader that
 /// sent it.
 ///
-/// Until it is opened anybody may have sent it, or begun to: whoever heard
-/// what a peer's request bears may bear it as well. So it is let in by the
-/// length it says, before any of it is read: no longer than one may be, and
-/// where those that are coming hold no more together than they may
-/// ([`Limits::peer_requests_bytes`]); and it has a time to come in.
+/// It shows by what it bears, before any of it is read, that a peer sends
+/// one so long, and one alone is let in that bears the same. Whoever stands
+/// between the two may still send another in its place, or end none of
+/// those it is given to pass on. So it is let in by its length as well: no
+/// longer than one may be, and where those that are coming hold no more
+/// together than they may ([`Limits::peer_requests_bytes`]); and it has a
+/// time to come in.
 async fn a_part<B>(endpoint: &Arc<Endpoint>, peers: &crate::shared::Peers, request: Request<B>, closing: Option<(Closing, bool)>) -> Response<Body>
 where
     B: hyper::body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let (served, limits) = (&endpoint.served, &endpoint.limits);
-    let shut = |why: Shut| match why {
-        Shut::NotShown => not_a_peers(served),
-        Shut::Over => unanswered(StatusCode::CONFLICT, "part", "the request is sealed for another moment, or was answered already: it is to be asked for anew"),
-    };
-    let borne = borne_once(request.headers(), crate::shared::PEER).unwrap_or_default();
-    // Nothing of a stranger's request is taken in.
-    if let Err(why) = peers.door().gave(&borne, Instant::now()) {
-        return shut(why);
-    }
     let most = limits.question_bytes.saturating_add(BESIDE_A_QUESTION);
     let too_long = || served.not_let_in(NotLetIn::Length, StatusCode::PAYLOAD_TOO_LARGE, "size", format!("the body may be {most} bytes at most"));
     let Some(long) = request.body().size_hint().exact() else {
         return served.not_let_in(NotLetIn::Length, StatusCode::LENGTH_REQUIRED, "request", "a request for a part says how long it is (content-length)");
+    };
+    // Nothing of a stranger's request is taken in.
+    let (door, now) = (peers.door(), Instant::now());
+    let given = match door.gave(&borne_once(request.headers(), crate::shared::PEER).unwrap_or_default(), long, now) {
+        Ok(given) => given,
+        Err(why) => return shut(served, why),
     };
     if long > most as u64 {
         return too_long();
@@ -2572,6 +2586,9 @@ where
     let Some(room) = served.room_for(long, room_told(limits.peer_requests_bytes, most)) else {
         return served.not_let_in(NotLetIn::Room, StatusCode::SERVICE_UNAVAILABLE, "busy", "as many requests of other readers are coming as this reader has room for: ask again");
     };
+    if let Err(why) = door.lets_in(&given, now) {
+        return shut(served, why);
+    }
     let within = endpoint.comes_within();
     let sealed = match tokio::time::timeout(within, body_into(Vec::with_capacity(long as usize), request.into_body(), long as usize)).await {
         Ok(Ok(Some(sealed))) => sealed,
@@ -2579,9 +2596,9 @@ where
         Ok(Err(err)) => return unanswered(StatusCode::BAD_REQUEST, "request", err),
         Err(_) => return served.not_let_in(NotLetIn::Late, StatusCode::REQUEST_TIMEOUT, "request", format!("the request had not come after {} s", within.as_secs_f64())),
     };
-    let (asks, seals) = match peers.door().opens(&borne, &sealed, Instant::now()) {
+    let (asks, seals) = match door.opens(&given, &sealed) {
         Ok(opened) => opened,
-        Err(why) => return shut(why),
+        Err(why) => return shut(served, why),
     };
     drop(sealed);
     drop(room);
@@ -3857,7 +3874,7 @@ mod tests {
         assert!(text.contains("siglake_query_questions_out_of_time 0\nsiglake_query_questions_out_of_memory 0\nsiglake_query_questions_refused 1\n"), "{text}");
         // None of them was a part of another reader's question.
         assert!(text.contains("siglake_query_parts_under_way 0\nsiglake_query_parts_for_peers 0\nsiglake_query_parts_refused 0\nsiglake_query_parts_refused_without_secret 0\n"), "{text}");
-        assert_eq!(text.lines().count(), 12 + WITHIN_SECS.len() + 3);
+        assert_eq!(text.lines().count(), 12 + 1 + NotLetIn::ALL.len() + WITHIN_SECS.len() + 3);
         // A part of another reader's question that had no answer: failed, unless that reader let go of it.
         // A part either way, and one of the reader's questions.
         for (let_go, counted, parts) in [(false, "siglake_query_questions 3\nsiglake_query_questions_failed 2\n", 1), (true, "siglake_query_questions 4\nsiglake_query_questions_failed 2\n", 2)] {
