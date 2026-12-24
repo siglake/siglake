@@ -106,7 +106,8 @@ def beside(rows, out, programs, other, table):
         if row["allowed"]:
             continue
         if step == "stored" and row.get("beside"):  # which tried it on both at once
-            row["again"] = {"this": "a fault", "beside": row["beside"][1], "new": row["group"].split(": ")[0] not in row["beside"][0]}
+            new = row["group"].split(": ")[0] not in row["beside"][0]
+            row["again"] = {"this": "a fault", "beside": row["beside"][1] if new else "the same", "new": new}
         elif step not in ASKED and step not in SENT or not path or time.time() > end:
             row["again"] = {"not given again": "there is no time left" if path and time.time() > end else "no driver gives it to another build"}
         elif step in ASKED:
@@ -302,8 +303,11 @@ def main():
     every = collections.Counter()
     for step in told:
         every.update(step["statuses"])
-        for kind in step["not 200"]:
-            if kind["status"] != "400":
+        refused = [kind for kind in step["not 200"] if kind["status"] != "400"]
+        if step["step"] == "stored" and refused:  # which spoils what it asks of
+            print(f"stored: {sum(kind['times'] for kind in refused)} questions of spoiled tables were refused, in {len(refused)} ways", flush=True)
+        else:
+            for kind in refused:
                 print(f"{step['step']}: {kind['who']} told {kind['status']} {kind['times']} times: {kind['words']}", flush=True)
     print(json.dumps({"every reply": dict(sorted(every.items()))}), flush=True)
     outside = [row for row in rows if not row["allowed"]]

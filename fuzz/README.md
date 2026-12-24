@@ -114,7 +114,8 @@ every time it was seen. `OUT/STEP.log` is what the step said as it went.
   and ten thousand refusals is a run that asked nothing; a 500 is a fault of
   the program whether or not a step looked for it. Two steps bring their own:
   `store` kills its server, and requests are cut off by it; `stored` spoils
-  files, and 500 and 503 are what a question is to be told then.
+  files, and 500 and 503 are what a question is to be told then, so that the
+  last lines have their number alone.
 - **Give the input again, alone, on a quiet machine.** FINDING is the
   finding's directory:
 

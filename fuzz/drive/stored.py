@@ -15,8 +15,9 @@ the same with the checksum made right again, as no disk does and a faulty writer
 live. For all a reader that ends, takes over `SECONDS` for a question that takes milliseconds, or holds over a GiB is a fault. With
 `--beside` each fault is tried on that build too.
 
-Where the file is one that says which files a table has, `siglake upkeep` is run on the table as it then is, told to keep no version but the
-newest and no file that none names, and the table is made whole again afterwards: a fault where a file is gone that the newest version named.
+Where the file is one that says which files a table has, `siglake upkeep` is run on the table as it then is, two times, told to keep no
+version but the newest and no file that none names, and the table is made whole again afterwards: a fault where a file is gone that the
+newest version named.
 
 A fault keeps the spoiled file, and the table it was of once: `--again` puts both back where they lay, under the same SIGLAKE_FUZZ_ROOT, and
 asks. `--seed` draws the same trials again as far as a table's files allow, whose names are new each time: it does not find the same again.
@@ -289,10 +290,12 @@ class Lane:
             reader.stop()
 
     def upkeep(self, programs, name):
-        """`siglake upkeep` over a table, which is then made whole again: its status, and how many files that the newest version had are gone."""
+        """`siglake upkeep` over a table, two times as a table has it again and again, for it may let go of the version before its own only the next
+        time, when a millisecond has gone by. The table is then made whole again. Its statuses, and how many files that the newest version had are gone."""
         try:
-            code = subprocess.run([f"{programs}/siglake", "upkeep", "--table", f"file://{self.tables[name]}", "--keep-secs", "0", "--orphan-secs", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode
-            return code, sum(not os.path.exists(x) for x in self.names[name])
+            command = [f"{programs}/siglake", "upkeep", "--table", f"file://{self.tables[name]}", "--keep-secs", "0", "--orphan-secs", "0"]
+            codes = [subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode for _ in range(2)]
+            return codes, sum(not os.path.exists(x) for x in self.names[name])
         finally:
             self.back(name)
 
@@ -305,14 +308,14 @@ class Lane:
         if name not in self.names:
             self.names[name] = tablefiles.named(self.tables[name])
         if (programs, name) not in self.whole:
-            code, lost = self.upkeep(programs, name)
-            if code or lost:
-                raise SystemExit(f"upkeep of a table as it was made ends with {code}, and {lost} files of its newest version are gone")
+            codes, lost = self.upkeep(programs, name)
+            if any(codes) or lost:
+                raise SystemExit(f"upkeep of a table as it was made ends with {codes}, and {lost} files of its newest version are gone")
             self.whole.add((programs, name))
         self.put(path, now)
-        code, lost = self.upkeep(programs, name)
+        codes, lost = self.upkeep(programs, name)
         self.put(path, now)
-        return f"upkeep deletes files of the newest version and ends with {code}" if lost else None
+        return "upkeep deletes files of the newest version" + (" and ends with 0" if not any(codes) else "") if lost else None
 
     def tar(self, name):
         """The table as it was made, kept in OUT once: its files name one another by where they lie, so it is of use there only."""
@@ -401,12 +404,13 @@ class Lane:
                     self.counted["replies"][str(status)] += 1
                 for fault in faults:
                     which = [ASK[i] for i, (s, x) in enumerate(got) if s != 200 or x != right[i]][:1]
-                    keep = f"{self.args.out}/spoiled-{sum(self.counted['kept'].values())}"
-                    self.counted["kept"]["files"] += 1
-                    if self.counted["kept"]["files"] <= 400 and now is not None:
+                    group, size = f"{fault}: {how}, {kind}, {part}", len(now or b"")
+                    keep, kept = f"{self.args.out}/spoiled-{sum(self.counted['kept'].values())}", self.counted["kept"]
+                    kept[group] += 1
+                    if now is not None and (kept[group] <= 20 or size < self.found.groups[group][0]):  # the smallest is the one that is asked again
                         with open(keep, "wb") as f:
                             f.write(now)
-                    self.found.add(f"{fault}: {how}, {kind}, {part}", len(now or b""), {"road": road, "table": name, "file": os.path.relpath(path, table), "spoiled": keep, "asked": which, "told": [x for x in got if x[0] != 200][:1], "GiB": round(peak / base.GIB, 2), "beside": beside},
+                    self.found.add(group, size, {"road": road, "table": name, "file": os.path.relpath(path, table), "spoiled": keep, "asked": which, "told": [x for x in got if x[0] != 200][:1], "GiB": round(peak / base.GIB, 2), "beside": beside},
                                    json.dumps({"root": base.ROOT, "table": f"{self.args.label}-{self.i}-{name}", "tar": self.tar(name), "file": os.path.relpath(path, table), "spoiled": keep if now is not None else None, "road": road, "sure": sure, "lists": kind in LISTS}))
 
     @staticmethod
@@ -433,6 +437,8 @@ def again(args):
         was = f.read()
     now = None
     if what["spoiled"]:
+        if not os.path.exists(what["spoiled"]):
+            raise base.Refused("its spoiled file was not kept, being one of many: take another of its kind in stored.jsonl, or the input in the directory of the kind")
         with open(what["spoiled"], "rb") as f:
             now = f.read()
     bad = 0
