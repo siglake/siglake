@@ -386,13 +386,13 @@ def asks(k, args, tables, readers, found, count, lock, end, shared):
                 with shared[2]:
                     if (t, label) not in shared[0] or not shared[0][t, label].program.alive():
                         shared[1][t, label] = shared[1].get((t, label), 0) + 1
-                        shared[0][t, label] = base.Reader(programs, f"{args.label}-all-{t}-{label}-{shared[1][t, label]}", args.port + 4 * names.index(t) + p, {"logs": tables[t][0], **({"other": tables[others[t]][0]} if others[t] else {})}, limit=args.limit)
+                        shared[0][t, label] = base.Reader(programs, f"{args.label}-all-{t}-{label}-{shared[1][t, label]}", args.port + 4 * names.index(t) + p, {"logs": tables[t][0], **({"other": tables[others[t]][0]} if others[t] else {})}, limit=args.limit, flags=args.flags_of.get(label, ()))
                     if mine.get((t, label), (None, 0))[1] != shared[1][t, label]:
                         mine[t, label] = shared[0][t, label].beside(), shared[1][t, label]
                 reader = mine[t, label][0]
             else:
                 if (t, label) not in mine:
-                    mine[t, label] = base.Reader(programs, f"{args.label}-{k}-{t}-{label}", args.port + 40 * k + 4 * names.index(t) + p, {"logs": tables[t][0], **({"other": tables[others[t]][0]} if others[t] else {})}, limit=args.limit)
+                    mine[t, label] = base.Reader(programs, f"{args.label}-{k}-{t}-{label}", args.port + 40 * k + 4 * names.index(t) + p, {"logs": tables[t][0], **({"other": tables[others[t]][0]} if others[t] else {})}, limit=args.limit, flags=args.flags_of.get(label, ()))
                 reader = mine[t, label]
             a = reader.ask(q.ours, seconds=20, whole=True)
             wrong = right(a, true)
@@ -459,7 +459,9 @@ def main():
     p.add_argument("--altered", choices=["edge", "value", "count"], help="alter one row of the twins, to see that the comparison notices")
     p.add_argument("--other", help="one of the tables, to stand beside each of the others")
     p.add_argument("--allowed")
+    p.add_argument("--flags-of", action="append", default=[], help="NAME=FLAGS: more for the reader of the programs of that name, to set one build beside itself with another setting")
     args = p.parse_args()
+    args.flags_of = {x.split("=", 1)[0]: x.split("=", 1)[1].split() for x in args.flags_of}
     r.load()
     readers = {os.path.basename(x.rstrip("/")): x for x in args.programs.split(",")}
     os.makedirs(args.out, exist_ok=True)

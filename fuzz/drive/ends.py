@@ -25,7 +25,17 @@ LASTS = {
     "distinct": "select count(distinct a) as n from @ where a is not null",
 }
 FIRST = "select severity_number as a, severity_number + 1 as b from logs"
-COLUMNS = {"varies": FIRST, "one": "select trace_flags as a, timestamp_ns as b from logs"}
+COLUMNS = {"varies": FIRST, "one": "select trace_flags as a, timestamp_ns as b from logs", "time": "select severity_number as a, timestamp_ns as b from logs"}
+COLUMNS |= {k + "+c": v.replace(" from ", ", service_name as c from ") for k, v in COLUMNS.items()}
+
+# One step whose size grows as three to the number of steps, in the words of whoever writes it. A bound that counts the parts of a question counts these differently.
+SPELLINGS = [
+    "select case when a > 1 then a + 1 else a end as a, b from @", "select case when a > 1 then 1 + a else a end as a, b from @", "select case when a <= 1 then a else a + 1 end as a, b from @", "select case when 1 < a then a + 1 else a end as a, b from @",
+    "select case when not a > 1 then a else a + 1 end as a, b from @", "select case when a > 1 then a + 1 when a <= 1 then a end as a, b from @", "select case a > 1 when true then a + 1 else a end as a, b from @", "select b, case when a > 1 then a + 1 else a end as a from @",
+    "select a, b from (select case when a > 1 then a + 1 else a end as a, b from @) q", "select case when a > 1 then a + 1 else a end as a, b from @ where b is not null", "select coalesce(case when a > 1 then a + 1 end, a) as a, b from @", "select greatest(a, case when a > 1 then a + 1 end) as a, b from @",
+    "select case when a > 1 then a - -1 else a end as a, b from @", "select a + case when a > 1 then 1 else 0 end as a, b from @", "select a + cast(a > 1 as int) as a, b from @", "select case when a > 1 then a else a end as a, b from @", "select case when a > b then a else a end as a, b from @",
+    "select case when a > 1 then b else a end as a, b from @", "select case when a is null then a else a end as a, b from @", "select case when a > 1 then -a else a end as a, b from @", "select case when a > 1 then a + 1 else a end as a, b, c from @", "select case when a > 1 then a + 1 else a end as a, b, a as c from @",
+]
 
 
 def question(step, column, last, n):
@@ -40,7 +50,7 @@ def main():
     p.add_argument("out")
     p.add_argument("--table", required=True)
     p.add_argument("--cells", default="varies:max,varies:order,one:max2,one:order2,varies:flag,varies:max2,varies:order2,one:max,one:order,one:flag,varies:field,varies:distinct,one:field,one:distinct,varies:min,one:min")
-    p.add_argument("--forms", default="doubling", choices=["doubling", "others"])
+    p.add_argument("--forms", default="doubling", choices=["doubling", "others", "spellings"])
     p.add_argument("--also", action="append", default=[], help="one more step's form")
     p.add_argument("--only", help="forms with this in them")
     p.add_argument("--most", type=int, default=64, help="the largest size tried")
@@ -51,7 +61,7 @@ def main():
     p.add_argument("--port", type=int, default=28900)
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)
-    forms = args.also + (ways.SEVERAL + ways.TEXTS if args.forms == "doubling" else ways.ONCE)
+    forms = args.also + (SPELLINGS if args.forms == "spellings" else ways.SEVERAL + ways.TEXTS if args.forms == "doubling" else ways.ONCE)
 
     def fresh():
         return base.Reader(args.programs, f"ends{args.port}", args.port, {"logs": args.table}, limit=args.limit, flags=args.flags.split())
@@ -63,10 +73,10 @@ def main():
             for form in forms:
                 if args.only and args.only not in form:
                     continue
-                step, reader, passes, refused, said = f"select {form} as a, b from @", fresh(), 0, args.most + 1, ""
+                step, reader, passes, refused, said = form if "@" in form else f"select {form} as a, b from @", fresh(), 0, args.most + 1, ""
                 while refused - passes > 1:
                     n = args.most if refused > args.most and not passes else (passes + refused) // 2
-                    a = reader.ask(question(step, column, last, n), seconds=0.3)
+                    a = reader.ask(question(step, column + "+c" * (", b, c from" in step), last, n), seconds=0.3)
                     if a.status == 400:
                         refused, said = n, a.body.decode(errors="replace")
                     else:
@@ -78,7 +88,7 @@ def main():
                 reader.stop()
                 if passes:
                     reader = fresh()
-                    a = reader.ask(question(step, column, last, passes), seconds=args.seconds)
+                    a = reader.ask(question(step, column + "+c" * (", b, c from" in step), last, passes), seconds=args.seconds)
                     out.update({"status": a.status, "seconds": round(a.seconds, 1), "cpu": a.cpu and round(a.cpu, 1), "gib": a.peak and round(a.peak / base.GIB, 2)})
                     if a.status not in (200, "ENDED"):
                         out["said"] = a.body[:160].decode(errors="replace")
