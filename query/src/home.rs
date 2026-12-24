@@ -17,6 +17,14 @@
 //! turns, and an asker's question that wants the same would wait for it. So
 //! such work is done at home, on the threads the reader's own questions are
 //! answered on ([`at_home`]), whoever asks for it first.
+//!
+//! So is every read that a part asks of the store, from its sending to the
+//! last of its bytes ([`crate::store::Counted`]). The connections to a store
+//! are shared by all who read of it, and one is kept going by a task on the
+//! threads that opened it: opened by a part, it stands still with the parts'
+//! threads, and a question that is given it later waits for as long. What a
+//! store's credentials are is asked for by one read while the others wait,
+//! too.
 
 use std::cell::OnceCell;
 use std::future::Future;
@@ -59,7 +67,27 @@ pub(crate) fn is_away() -> bool {
 /// `Err` where home has ended, as it has when the reader does.
 pub(crate) async fn at_home<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> Result<T, Gone> {
     let Some(home) = HOME.try_with(|of| of.get().cloned()).ok().flatten() else { return Ok(work.await) };
-    match home.spawn(crate::whose::done_for_this(work)).await {
+    done(home.spawn(crate::whose::done_for_this(work))).await
+}
+
+/// The same for work that nobody waits for but who asks: it is ended when
+/// this is let go of.
+pub(crate) async fn at_home_while_wanted<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> Result<T, Gone> {
+    struct Wanted(tokio::task::AbortHandle);
+    impl Drop for Wanted {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let Some(home) = HOME.try_with(|of| of.get().cloned()).ok().flatten() else { return Ok(work.await) };
+    let doing = home.spawn(crate::whose::done_for_this(work));
+    let _wanted = Wanted(doing.abort_handle());
+    done(doing).await
+}
+
+/// What `doing` came to, of work that was given to home.
+async fn done<T>(doing: tokio::task::JoinHandle<T>) -> Result<T, Gone> {
+    match doing.await {
         Ok(done) => Ok(done),
         Err(ended) => match ended.try_into_panic() {
             Ok(panic) => std::panic::resume_unwind(panic),
