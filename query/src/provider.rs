@@ -2226,8 +2226,14 @@ struct Under {
 /// hundred of ten million different texts are found in 0.4 GiB, and in 3 GiB
 /// where every group is kept.
 ///
-/// Any other plan is run as it is.
+/// Any other plan is run as it is, but for the steps of it that may make much
+/// of each row ([`crate::made`]).
 pub(crate) fn few_at_once(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>, best_groups: usize) -> Result<(Arc<dyn ExecutionPlan>, Arc<TaskContext>)> {
+    let (plan, task) = few_of_long_rows(plan, task, best_groups)?;
+    Ok((crate::made::few_rows(plan, &task)?, task))
+}
+
+fn few_of_long_rows(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>, best_groups: usize) -> Result<(Arc<dyn ExecutionPlan>, Arc<TaskContext>)> {
     let mut any = false;
     plan.apply(|step| {
         any |= long_rows_of(step).is_some() || best_of(step) > 0;
@@ -2438,6 +2444,8 @@ macro_rules! as_its_input {
         }
     };
 }
+
+pub(crate) use as_its_input;
 
 /// Its input, run in batches of so many rows whatever the step over it is
 /// run in: see [`few_at_once`].

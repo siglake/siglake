@@ -12,6 +12,7 @@
 // macro takes within the default limit.
 #![recursion_limit = "256"]
 
+pub mod asked;
 pub mod bound;
 pub mod chains;
 pub mod counts;
@@ -22,6 +23,7 @@ pub mod held;
 pub mod index;
 pub mod kept;
 pub mod lanes;
+mod made;
 pub mod newest;
 pub mod pack;
 pub mod paced;
@@ -634,6 +636,9 @@ impl Unanswered {
             eprintln!("a question failed by a fault of the reader's own: {said}");
             return Unanswered::Failed(anyhow::Error::msg(TASK_ENDED));
         }
+        if let Some(refused) = causes().find_map(|cause| cause.downcast_ref::<asked::Refused>()) {
+            return Unanswered::Memory(anyhow::Error::msg(refused.to_string()));
+        }
         if causes().any(|cause| cause.is::<siglake::catalog::Away>()) {
             return Unanswered::Away(said);
         }
@@ -1103,6 +1108,8 @@ pub struct Engine {
     /// What gives questions up as the process comes near the most memory it
     /// may hold, whatever was counted ([`given_up`]).
     watch: Arc<given_up::Watch>,
+    /// What a step asks before it makes much ([`asked`]).
+    left: Arc<asked::Left>,
     /// The room the scans have for the row groups they are reading, where
     /// it is bounded.
     scan_room: Option<Arc<parquet_io::ScanRoom>>,
@@ -1242,6 +1249,8 @@ impl Engine {
         let own = config.options().catalog.default_catalog.clone();
         config = config.with_default_catalog_and_schema(own, siglake::server::DEFAULT_WORKSPACE);
         config.set_extension(Arc::new(chains::Room::of_seconds(options.max_planning_seconds)));
+        let left = asked::Left::of(options.memory_full_bytes, options.batch_text_bytes, siglake::metrics::rss_bytes, || _ = siglake::heap::collect(siglake::heap::Give::All));
+        config.set_extension(left.clone());
         config.options_mut().execution.parquet.pushdown_filters = true;
         // The table deals its row groups to the streams itself, more streams
         // than cores: DataFusion would gather them into one stream a core.
@@ -1372,7 +1381,7 @@ impl Engine {
             })
         };
         let settling = settle::Settling::of(registry.clone(), options.keep_data, options.metadata_cache_bytes, giving::Giving::new());
-        Ok(Engine { lanes, scan_room, watch, best_groups: options.best_groups, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, settling, tables_read: Default::default(), io, held, gone: Arc::new(held::Gone::past(options.memory_full_bytes)), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] slow_to_begin: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default() })
+        Ok(Engine { lanes, scan_room, watch, best_groups: options.best_groups, left, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, settling, tables_read: Default::default(), io, held, gone: Arc::new(held::Gone::past(options.memory_full_bytes)), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] slow_to_begin: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default() })
     }
 
     /// See that each table's store can be reached, [`LogsTable::reach`],
@@ -1886,6 +1895,12 @@ impl Engine {
     /// for it ([`given_up`]).
     pub fn given_up(&self) -> (u64, u64) {
         self.watch.counted()
+    }
+
+    /// How many times a step was refused what it was about to make
+    /// ([`asked`]).
+    pub fn steps_refused(&self) -> u64 {
+        self.left.refused()
     }
 
     /// What the scans hold of the row groups they are reading, and how
