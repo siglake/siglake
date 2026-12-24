@@ -26,7 +26,7 @@ use datafusion::functions_table::generate_series::GenerateSeriesTable;
 use datafusion::common::{Column, DFSchema, DFSchemaRef, DataFusionError, JoinType, Result, ScalarValue, TableReference};
 use datafusion::logical_expr::utils::grouping_set_to_exprlist;
 use datafusion::logical_expr::{ColumnarValue, Distinct, Expr, LogicalPlan, Operator, SortExpr, Subquery};
-use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, DynamicFilterPhysicalExpr, InListExpr, LikeExpr};
+use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, DynamicFilterPhysicalExpr, InListExpr, LikeExpr, Literal};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_optimizer::{PhysicalOptimizerContext, PhysicalOptimizerRule};
 use datafusion::physical_plan::ExecutionPlan;
@@ -2057,6 +2057,9 @@ fn shorter(asked: &Arc<dyn PhysicalExpr>) -> Result<Option<Arc<dyn PhysicalExpr>
         let children = made.into_iter().zip(children).map(|(made, child)| made.unwrap_or_else(|| child.clone())).collect();
         asked.clone().with_new_children(children).map(Some)
     };
+    if asked.downcast_ref::<BinaryExpr>().is_some_and(is_equal_to_a_part) {
+        return Ok(Some(Arc::new(Whole(asked.clone()))));
+    }
     match asked.downcast_ref::<BinaryExpr>().map(BinaryExpr::op) {
         Some(Operator::And | Operator::Or) => of(shorter),
         Some(_) => of(whole),
@@ -2066,6 +2069,24 @@ fn shorter(asked: &Arc<dyn PhysicalExpr>) -> Result<Option<Arc<dyn PhysicalExpr>
         // Of any other a file is asked nothing.
         None => Ok(None),
     }
+}
+
+/// Whether `asked` holds what is made of columns equal to a value that stands in
+/// it as well: `a / 4 = 4`.
+///
+/// A scan says of the rows it gives that the two sides of such a comparison are
+/// equal, and DataFusion then puts the one for the other wherever it meets it, a
+/// value in an expression among them: `a / 4` becomes `a / (a / 4)`. What rows
+/// are grouped by is looked for so and not found where the scan's rows were
+/// divided by it, and the plan, which was right, was refused by the last look at
+/// it (`SanityCheckPlan`). A filter over a scan says nothing of such a pair, for
+/// that reason. Nor does the scan if it is not told: the comparison is given to
+/// it as a [`Whole`], which is no comparison to whoever looks at it, and is
+/// asked of the same rows. A file is asked nothing by it either way, since one
+/// side is neither a column nor a cast of one.
+fn is_equal_to_a_part(asked: &BinaryExpr) -> bool {
+    let within = |value: &Arc<dyn PhysicalExpr>, of: &Arc<dyn PhysicalExpr>| value.is::<Literal>() && of.exists(|part| Ok(part == value)).unwrap_or(true);
+    *asked.op() == Operator::Eq && (within(asked.right(), asked.left()) || within(asked.left(), asked.right()))
 }
 
 /// The same of what a filter compares. Nothing is asked of a file by one that is
@@ -3026,6 +3047,40 @@ mod tests {
         watched.sql(&chain("select count(*) from (select a = 7 as f from LAST) where f")).await.unwrap().create_physical_plan().await.unwrap();
         let seen = seen.0.lock().unwrap().clone();
         assert!(seen.iter().filter(|said| **said > 0).count() > 10 && seen.iter().all(|said| *said < 20_000), "{seen:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rows grouped by what is held equal to a value that stands in it: the plan
+    /// was right, and was refused by the last look at it ([`is_equal_to_a_part`]).
+    /// What each group has is what it has where nothing is held equal.
+    #[tokio::test]
+    async fn rows_are_grouped_by_what_is_equal_to_a_part_of_it() {
+        use crate::short::tests::{made, put_as, records};
+        use siglake::{batch::Shape, parquet_out::ParquetOptions};
+        let dir = std::env::temp_dir().join(format!("siglake-equal-to-a-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (location, store, mut table) = made(&dir, "logs").await;
+        for file in 0..2 {
+            put_as(&store, &mut table, &format!("f{file}"), &records(file * 100, 100, "prompt"), Shape::Otel, true, &ParquetOptions::default()).await;
+        }
+        let engine = crate::Engine::with_catalog(&[("logs".to_string(), location)], &crate::Options::default(), None).unwrap();
+        let rows = async |sql: &str| serde_json::from_slice::<Vec<serde_json::Value>>(&engine.run(sql).await.unwrap_or_else(|err| panic!("{sql}: {err}")).written.concat()).unwrap();
+        let mut met = 0;
+        for made in ["length(body) / 4", "length(body) % 3 + 1", "least(length(body), 10)", "timestamp_ns % 5 + 1", "concat(service_name, 'x')", "replace(service_name, 's', 'svc')", "round(length(body), 0)"] {
+            for group in rows(&format!("select {made} as k, count(*) as n from logs group by 1 order by 1")).await {
+                let value = group["k"].as_str().map_or(group["k"].to_string(), |text| format!("'{text}'"));
+                met += usize::from(made.contains(value.trim_end_matches(".0")));
+                for sql in [
+                    format!("select {made} as k, count(*) as n from logs where {made} = {value} group by 1"),
+                    format!("select {made} as k, count(*) as n from logs where {value} = {made} group by {made}"),
+                    format!("select {made} as k, count(*) as n from logs group by 1 having {made} = {value}"),
+                    format!("select {made} as k, max(n) as n from (select *, row_number() over (partition by {made} order by timestamp_ns) as n from logs where {made} = {value}) group by 1"),
+                ] {
+                    assert_eq!(rows(&sql).await, [group.clone()], "{sql}");
+                }
+            }
+        }
+        assert!(met >= 3, "{met} of the values stand in what they are held equal to");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
