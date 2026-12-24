@@ -163,25 +163,42 @@ impl Spilled {
 /// its header has up to what is asked of it.
 pub(crate) const PAGE_HEADER: u64 = 64;
 
+/// A number of a page's header, which is written in Thrift's compact
+/// protocol: a field is a byte of how far its number is from the one before
+/// and of its type, and a number is a varint.
+fn number(page: &mut &[u8]) -> Option<u64> {
+    let mut number = 0u64;
+    for shift in (0..64).step_by(7) {
+        let (&byte, rest) = page.split_first()?;
+        *page = rest;
+        number |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(number);
+        }
+    }
+    None
+}
+
+/// How many bytes a page comes to once it is opened, by the header it begins
+/// with; `None` where that does not say. It is the header's second number,
+/// behind the page's kind, and opening it makes room for as much.
+pub(crate) fn opens_to(page: &[u8]) -> Option<usize> {
+    let mut page = page;
+    let mut next = || {
+        let (&byte, rest) = page.split_first()?;
+        page = rest;
+        // Written doubled, as every signed number is.
+        (byte == 0x15).then(|| number(&mut page)).flatten().filter(|number| number % 2 == 0).map(|number| number / 2)
+    };
+    next()?;
+    usize::try_from(next()?).ok()
+}
+
 /// Whether the values of a data page are entries of the chunk's dictionary,
 /// by the header it begins with; `None` where that does not say. A writer
 /// that gives a dictionary up does not come back to it, so the dictionary
 /// holds the whole chunk where the last page is of it.
 pub(crate) fn of_its_dictionary(page: &[u8]) -> Option<bool> {
-    // Thrift's compact protocol: a field is a byte of how far its number is
-    // from the one before and of its type, and a number is a varint.
-    fn number(page: &mut &[u8]) -> Option<u64> {
-        let mut number = 0u64;
-        for shift in (0..64).step_by(7) {
-            let (&byte, rest) = page.split_first()?;
-            *page = rest;
-            number |= u64::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                return Some(number);
-            }
-        }
-        None
-    }
     let mut page = page;
     // A header has a header in it, of the page's kind, and that the encoding.
     let (mut field, mut within) = (0u8, None);

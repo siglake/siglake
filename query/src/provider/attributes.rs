@@ -76,7 +76,7 @@ use tokio::sync::{oneshot, OnceCell, Semaphore};
 
 use super::*;
 use crate::index::TermsUnder;
-use crate::parquet_io::{of_its_dictionary, Spilled, PAGE_HEADER};
+use crate::parquet_io::{of_its_dictionary, opens_to, Spilled, PAGE_HEADER};
 
 /// How many keys or values are given where the question does not say.
 pub const LIMIT: usize = 1_000;
@@ -1129,13 +1129,16 @@ impl Look {
                 for Wanted { place, leaf, whole, dictionary, page } in wanted {
                     let (chunk, bytes) = (group.column(leaf), read.next().unwrap_or_default());
                     let whole = whole || page.and_then(|_| of_its_dictionary(&read.next()?)).unwrap_or(false);
-                    // What it takes opened is not said before it is: no more than all of the chunk does.
+                    // How many turns it takes is by all of the chunk, which is no less.
                     let _open = open.acquire_many(turns(chunk.uncompressed_size().max(0) as u64)).await.map_err(|err| DataFusionError::External(Box::new(err)))?;
+                    // Counted before it is opened, by what its header says it comes to.
+                    let taken = held.size();
+                    held.try_grow(opens_to(&bytes).unwrap_or(0).min(chunk.uncompressed_size().max(0) as usize))?;
                     let what = || format!("the dictionary of {} in row group {row_group} of {path}", chunk.column_path());
                     let (page, entries) = opened(chunk, group.num_rows(), dictionary.start, bytes).with_context(what).map_err(df)?;
-                    held.try_grow(page.len())?;
+                    held.try_resize(taken + page.len())?;
                     said.lock().expect("what is said").of(at, place, key.as_deref().filter(|_| in_maps[place]), whole, &page, entries).with_context(what).map_err(df)?;
-                    held.shrink(page.len());
+                    held.try_resize(taken)?;
                 }
                 Ok::<_, DataFusionError>(())
             };
@@ -2302,7 +2305,9 @@ pub(crate) mod tests {
 
     /// The files the programs of published releases wrote are asked as
     /// today's are: one as a server left it, and one of two put together
-    /// by a merge that copied their row groups.
+    /// by a merge that copied their row groups. And each dictionary in them
+    /// says what it comes to before it is opened, which is what a look has
+    /// counted before it opens one.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_files_of_published_releases_are_asked() {
         let at = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files");
@@ -2316,6 +2321,16 @@ pub(crate) mod tests {
                 let [data, index] = ["parquet", "puffin"].map(|ending| Bytes::from(std::fs::read(release.join(format!("{name}.{ending}"))).unwrap()));
                 let footer = ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Optional).parse_and_finish(&data).unwrap();
                 assert_eq!(footer.num_row_groups(), batches.len(), "{what}");
+                let mut opens = 0;
+                for group in footer.row_groups() {
+                    for (chunk, at) in group.columns().iter().filter_map(|chunk| Some((chunk, dictionary(chunk)?))) {
+                        let bytes = data.slice(at.start as usize..at.end as usize);
+                        assert_eq!(opens_to(&bytes), Some(opened(chunk, group.num_rows(), at.start, bytes.clone()).unwrap().0.len()), "{what}: {}", chunk.column_path());
+                        assert_eq!([opens_to(&bytes[..2]), opens_to(b"PAR1")], [None, None]);
+                        opens += 1;
+                    }
+                }
+                assert!(opens > 10 * batches.len(), "{what}: {opens} dictionaries");
                 assert!(footer.file_metadata().created_by().unwrap().ends_with(&*release.file_name().unwrap().to_string_lossy()), "{what}");
                 let (location, store, mut table) = made_as(&dir.join(name), "logs", TableOptions::default()).await;
                 let first = 1_767_225_600 * SECOND;
