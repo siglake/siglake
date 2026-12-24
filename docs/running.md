@@ -1347,6 +1347,7 @@ For `siglake query`:
 | `--batch-text-mib` | 32 | MiB of text that a batch of long rows is to hold where a question reads many: rows of 100 KB are read and put together some 300 at a time, and not by the 8,192 that others are. Of a batch no count is kept, and each thread has some. Less holds less and is slower. More has the rows of few files on fewer threads, which is less where a long text of each group is kept: the first and the last prompt of 2,000 users in 8 files, refused in half of the runs by a reader of 8 GiB at 32, were answered at 512. |
 | `--peer-secret` | `SIGLAKE_PEER_SECRET_FILE`, or none | The file of the secret every reader of a deployment is started with: one line of 32 bytes or more (`openssl rand -hex 32`), read once, when the reader starts. With it a reader answers a part of another reader's question to a request that bears it ([a question answered by several readers](#a-question-answered-by-several-readers)). Without it the reader answers no part and asks for none. |
 | `--parts-threads` | half of `--threads` | Threads that the parts of other readers' questions are planned and read on, beside those the reader answers its own askers with. No part is given one of those, so whatever its peers ask of a reader, its own askers have every one of them ([a part](#a-part)). They share the processors. More of them give the peers' questions more of this reader and its own askers less. |
+| `--parts-at-once` | four for each of `--parts-threads` | Parts of other readers' questions answered at once, in places of their own beside those of `--max-questions`. One more is not taken: the reader that asked for it runs it itself, and nobody is refused for it. 0 is no most. |
 | `--peers` | none | The other readers of the deployment by their addresses (`http://host:port`, with commas between them or the flag given again), not this reader's own: it asks them for parts of its questions. Needs the secret. Without this and `--peers-name` every question is the reader's own. |
 | `--peers-name` | none | In place of `--peers`, a name that answers the address of every reader (`http://name:port`), as a headless Service's does, for readers that are added and taken away. It is looked up every 5 seconds, and each address is asked which reader it is before it is asked for a part, so the name may answer this reader too. |
 | `--parts-from-mib` | 1024 | Mebibytes a question is forecast to read, by the files of its table that its times do not leave out, from which it is asked of the peers in parts. One that reads less is this reader's own and costs no asking. 0: every question that can be asked in parts is. |
@@ -1905,10 +1906,14 @@ list of files for it, refuses the part.
 A part is a question on the reader that answers it. It bears the token its
 question came with, which that reader holds to its own tokens, so the
 readers of a deployment are given the same tokens. It has a place among
-the questions that reader answers at once (`--max-questions`) and among
-its workspace's, or is told to come back; it is a long question there
-where the whole question is one ([holding long questions
-apart](#holding-long-questions-apart)). It is planned within that
+the parts that reader answers at once (`--parts-at-once`), or is run by the
+reader that asked. It takes none of the places of the reader's own askers
+(`--max-questions`), nor one of its workspace's: its question has its places
+at the reader it was asked of, and an asker is refused for too many questions
+of askers and never for a part. It is a long question there where the whole
+question is one ([holding long questions
+apart](#holding-long-questions-apart)), among as many places again as the
+reader's own long questions have, and waits for none. It is planned within that
 reader's own `--max-planning-seconds`, what it holds is counted and refused
 as any question's is, and it is given up as one where that reader comes
 near the most memory it may hold. The asked reader says when the question's
@@ -2009,6 +2014,7 @@ And of what it answered for them:
 
 | | |
 |---|---|
+| `siglake_query_parts_under_way` | parts it answers now, which are among `siglake_query_questions_under_way` |
 | `siglake_query_parts_threads` | the threads it answers parts with (`--parts-threads`) |
 | `siglake_query_parts_left_at_work` | parts that were let go of and that one of those threads is still in a turn of, half a second later: with as many as it has of them it answers no part. They are not among `siglake_query_questions_left_at_work`, and `/healthz` says nothing of them: the reader's own askers have all its threads |
 | `siglake_query_parts_for_peers` | parts of other readers' questions among `siglake_query_questions`: those that ended here, answered or not |

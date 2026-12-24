@@ -2339,8 +2339,8 @@ impl Engine {
     /// and is held there to what planning may take as any question's is.
     /// And the part is classed by the whole question, as its own plan
     /// forecasts that ([`lanes::Lanes::class_among`]): the part of a long
-    /// question has its place among the long ones, which it may wait for
-    /// and may not get ([`Unanswered::Busy`]), and its plan is made again
+    /// question has a place among those of the long parts, or is told at
+    /// once that there is none ([`Unanswered::Busy`]), and its plan is made again
     /// for a long question's partitions, each time of a share of its own.
     async fn part_planned_for(
         &self,
@@ -2353,6 +2353,7 @@ impl Engine {
         let (state, asked) = frame.into_parts();
         let again = (settings.on() && (settings.partitions > 0 || settings.scan_streams > 0)).then(|| state.clone());
         let handed = |planned: shared::Planned| (planned.gives, Arc::new(planned.task.with_runtime(mine.env())), planned.said);
+        question.is_a_part();
         question.planned_again();
         let planned = self.made_for(question, lanes::QUESTION.scope(question.clone(), sent.planned(state, &asked))).await.map_err(Unanswered::of)?;
         let Some(why) = self.lanes.class_among(question, lanes::Shape::of(&planned.gives), sent.parts()) else { return Ok(handed(planned)) };

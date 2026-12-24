@@ -170,8 +170,13 @@ pub const TAKEN: Duration = Duration::from_secs(30);
 /// What the endpoint has been asked.
 #[derive(Default)]
 pub struct Served {
-    /// Questions being answered now.
+    /// Questions of the reader's own askers being answered now.
     under_way: AtomicU64,
+    /// Parts of other readers' questions being answered now. They have
+    /// places of their own ([`Limits::parts_at_once`]): one that has none
+    /// is run by the reader that asked for it, and an asker that has none
+    /// is told to come back.
+    parts_under_way: AtomicU64,
     /// Questions that have ended, answered or not.
     ended: AtomicU64,
     failed: AtomicU64,
@@ -276,15 +281,35 @@ impl Served {
         }
     }
 
+    /// The count of those under way that a question is in: the parts', or
+    /// that of the reader's own askers.
+    fn among(&self, part: bool) -> &AtomicU64 {
+        if part { &self.parts_under_way } else { &self.under_way }
+    }
+
+    /// The questions being answered now, parts of others' among them.
+    fn all_under_way(&self) -> u64 {
+        self.under_way.load(Relaxed) + self.parts_under_way.load(Relaxed)
+    }
+
     /// A question begun, unless `most` are under way already.
     fn begin(self: &Arc<Self>, most: Option<u64>) -> Option<Question> {
-        let now = self.under_way.fetch_add(1, Relaxed) + 1;
+        self.begun(most, false)
+    }
+
+    /// The same of a part of another reader's question, among the parts.
+    fn begin_part(self: &Arc<Self>, most: Option<u64>) -> Option<Question> {
+        self.begun(most, true)
+    }
+
+    fn begun(self: &Arc<Self>, most: Option<u64>, part: bool) -> Option<Question> {
+        let now = self.among(part).fetch_add(1, Relaxed) + 1;
         if most.is_some_and(|most| now > most) {
-            self.under_way.fetch_sub(1, Relaxed);
+            self.among(part).fetch_sub(1, Relaxed);
             self.refused.fetch_add(1, Relaxed);
             return None;
         }
-        Some(Question { served: self.clone(), began: Instant::now(), failed: true, refused: false, let_go: None, places: None, standing: Arc::default() })
+        Some(Question { served: self.clone(), part, began: Instant::now(), failed: true, refused: false, let_go: None, places: None, standing: Arc::default() })
     }
 
     /// Count why a question had no answer, where that is counted apart.
@@ -304,6 +329,9 @@ impl Served {
 /// ended and not as failed ([`LetGo`]).
 struct Question {
     served: Arc<Served>,
+    /// Whether it is a part of another reader's question, which is counted
+    /// under way among those.
+    part: bool,
     began: Instant,
     failed: bool,
     refused: bool,
@@ -354,7 +382,7 @@ impl Question {
     /// under way than they are held to, by no more than there are places
     /// for long questions.
     fn stands_aside(&self) -> Arc<dyn Fn(bool) + Send + Sync> {
-        let (served, standing) = (self.served.clone(), self.standing.clone());
+        let (served, standing, part) = (self.served.clone(), self.standing.clone(), self.part);
         let workspaces = self.places.as_ref().map(|places| places.workspaces.clone()).unwrap_or_default();
         Arc::new(move |aside| {
             let mut standing = standing.lock().expect("a question's standing");
@@ -363,8 +391,8 @@ impl Question {
             }
             standing.aside = aside;
             match aside {
-                true => served.under_way.fetch_sub(1, Relaxed),
-                false => served.under_way.fetch_add(1, Relaxed),
+                true => served.among(part).fetch_sub(1, Relaxed),
+                false => served.among(part).fetch_add(1, Relaxed),
             };
             served.placed_now(&workspaces, !aside);
         })
@@ -385,7 +413,7 @@ impl Drop for Question {
             (true, Some(places)) => places.workspaces.clear(),
             (true, None) => {}
             (false, _) => {
-                served.under_way.fetch_sub(1, Relaxed);
+                served.among(self.part).fetch_sub(1, Relaxed);
             }
         }
         if self.refused {
@@ -655,7 +683,7 @@ fn questions(served: &Served, text: &mut String) {
     // The buckets before the count of all, which each is counted after.
     let within: Vec<u64> = served.within.iter().map(|count| count.load(Relaxed)).collect();
     let (ended, failed, seconds) = (served.ended.load(Relaxed), served.failed.load(Relaxed), served.nanos.load(Relaxed) as f64 / 1e9);
-    let _ = writeln!(text, "siglake_query_questions_under_way {}", served.under_way.load(Relaxed));
+    let _ = writeln!(text, "siglake_query_questions_under_way {}", served.all_under_way());
     let _ = writeln!(text, "siglake_query_questions {ended}");
     let _ = writeln!(text, "siglake_query_questions_failed {failed}");
     let _ = writeln!(text, "siglake_query_questions_out_of_time {}", served.out_of_time.load(Relaxed));
@@ -665,6 +693,7 @@ fn questions(served: &Served, text: &mut String) {
     // The parts of other readers' questions among those ([`crate::asking`]): each is one of
     // the questions counted above as well, but those that did not bear the deployment's
     // secret, which were begun as nothing.
+    let _ = writeln!(text, "siglake_query_parts_under_way {}", served.parts_under_way.load(Relaxed));
     let _ = writeln!(text, "siglake_query_parts_for_peers {}", served.parts.load(Relaxed));
     let _ = writeln!(text, "siglake_query_parts_refused {}", served.parts_refused.load(Relaxed));
     let _ = writeln!(text, "siglake_query_parts_refused_without_secret {}", served.parts_without_secret.load(Relaxed));
@@ -853,6 +882,10 @@ pub struct Limits {
     pub answer_bytes: Option<usize>,
     /// The most questions answered at once: one more is told to come back.
     pub at_once: Option<u64>,
+    /// The most parts of other readers' questions answered at once, beside
+    /// those questions and in none of their places: one more is not taken,
+    /// and the reader that asked for it runs it itself.
+    pub parts_at_once: Option<u64>,
     /// How long after a question's time is over its asker has to take what
     /// is left of a reply sent in parts ([`TAKEN`]).
     pub taken: Duration,
@@ -869,7 +902,7 @@ pub const ANSWER_BYTES: usize = 512 << 20;
 
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { question_bytes: 1 << 20, time: Some(Duration::from_secs(300)), rows: Some(100_000), answer_bytes: Some(ANSWER_BYTES), at_once: None, taken: TAKEN }
+        Limits { question_bytes: 1 << 20, time: Some(Duration::from_secs(300)), rows: Some(100_000), answer_bytes: Some(ANSWER_BYTES), at_once: None, parts_at_once: None, taken: TAKEN }
     }
 }
 
@@ -2198,21 +2231,26 @@ where
                 });
             }
             // Its workspace's own limit before the reader's: a question over that is told so,
-            // and takes none of the places the reader has for every workspace.
-            let places = match held_to.as_ref().map(|held_to| served.place(&workspaces, held_to)).transpose() {
+            // and takes none of the places the reader has for every workspace. A part is of a
+            // question that has a place among its workspace's already, at the reader it was
+            // asked of, and takes no other here.
+            let of_a_part = asked.part.is_some();
+            let places = match held_to.as_ref().filter(|_| !of_a_part).map(|held_to| served.place(&workspaces, held_to)).transpose() {
                 Ok(places) => places.flatten(),
                 Err(NoPlace { workspace, most }) => {
                     served.refused.fetch_add(1, Relaxed);
-                    served.parts_refused.fetch_add(u64::from(asked.part.is_some()), Relaxed);
                     let why = format!("{most} questions of the workspace {workspace:?} are being answered, as many as may be at once: ask again");
                     let mut response = unanswered(StatusCode::TOO_MANY_REQUESTS, "busy", why);
                     response.headers_mut().insert("retry-after", hyper::header::HeaderValue::from_static("1"));
                     return Ok(response);
                 }
             };
-            let Some(mut question) = served.begin(limits.at_once) else {
-                served.parts_refused.fetch_add(u64::from(asked.part.is_some()), Relaxed);
-                let mut response = unanswered(StatusCode::SERVICE_UNAVAILABLE, "busy", "as many questions are being answered as may be at once: ask again");
+            // Nor does a part take a place of the reader's own askers', or one of theirs a part's.
+            let begun = if of_a_part { served.begin_part(limits.parts_at_once) } else { served.begin(limits.at_once) };
+            let Some(mut question) = begun else {
+                served.parts_refused.fetch_add(u64::from(of_a_part), Relaxed);
+                let what = if of_a_part { "parts of other readers' questions" } else { "questions" };
+                let mut response = unanswered(StatusCode::SERVICE_UNAVAILABLE, "busy", format!("as many {what} are being answered as may be at once: ask again"));
                 response.headers_mut().insert("retry-after", hyper::header::HeaderValue::from_static("1"));
                 return Ok(response);
             };
@@ -2406,9 +2444,9 @@ async fn take(endpoint: Arc<Endpoint>, listen: SocketAddr, bound: Option<tokio::
     // No more connections are taken; each open one is closed once the
     // answer it waits for has been sent.
     drop(listening);
-    eprintln!("siglake-query told to end with {} questions under way", served.under_way.load(Relaxed));
+    eprintln!("siglake-query told to end with {} questions under way", served.all_under_way());
     if tokio::time::timeout(LEAVE, open.shutdown()).await.is_err() {
-        eprintln!("siglake-query ends with {} questions under way after {} s", served.under_way.load(Relaxed), LEAVE.as_secs());
+        eprintln!("siglake-query ends with {} questions under way after {} s", served.all_under_way(), LEAVE.as_secs());
     }
     Ok(())
 }
@@ -3529,8 +3567,8 @@ mod tests {
         }
         assert!(text.contains("siglake_query_questions_out_of_time 0\nsiglake_query_questions_out_of_memory 0\nsiglake_query_questions_refused 1\n"), "{text}");
         // None of them was a part of another reader's question.
-        assert!(text.contains("siglake_query_parts_for_peers 0\nsiglake_query_parts_refused 0\nsiglake_query_parts_refused_without_secret 0\n"), "{text}");
-        assert_eq!(text.lines().count(), 11 + WITHIN_SECS.len() + 3);
+        assert!(text.contains("siglake_query_parts_under_way 0\nsiglake_query_parts_for_peers 0\nsiglake_query_parts_refused 0\nsiglake_query_parts_refused_without_secret 0\n"), "{text}");
+        assert_eq!(text.lines().count(), 12 + WITHIN_SECS.len() + 3);
         // A part of another reader's question that had no answer: failed, unless that reader let go of it.
         // A part either way, and one of the reader's questions.
         for (let_go, counted, parts) in [(false, "siglake_query_questions 3\nsiglake_query_questions_failed 2\n", 1), (true, "siglake_query_questions 4\nsiglake_query_questions_failed 2\n", 2)] {

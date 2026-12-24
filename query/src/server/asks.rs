@@ -403,12 +403,12 @@ async fn a_part_that_does_not_come_as_asked_is_run_by_the_reader_that_asked() {
         let (last, _) = readers.last();
         // Readers that give no part, each reached in the place of the last of the deployment's: one
         // that was not told it has peers, one of another deployment's secret, one that answers as
-        // many questions at once as it may, which here is none; and the last itself, mistaken.
+        // many parts at once as it may, which here is none; and the last itself, mistaken.
         let dir = &readers.dir;
         let not_told = Endpoint::new(Arc::new(another(dir).await), None, true, Limits::default());
         let of_another_secret = Endpoint::new(Arc::new(another(dir).await), None, true, Limits::default());
         of_another_secret.answers_parts(Arc::new(Peers::of(b"what the readers of another deployment were started with").unwrap()));
-        let busy = told(Endpoint::new(Arc::new(another(dir).await), None, true, Limits { at_once: Some(0), ..Limits::default() }));
+        let busy = told(Endpoint::new(Arc::new(another(dir).await), None, true, Limits { parts_at_once: Some(0), ..Limits::default() }));
         let mut cases: Vec<(&str, Client)> = vec![
             ("not told that it has peers", Client::within(takes(&not_told), None)),
             ("of another secret", Client::within(takes(&of_another_secret), None)),

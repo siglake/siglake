@@ -570,6 +570,12 @@ enum Command {
         /// peers wait longer for the parts it answers.
         #[arg(long)]
         parts_threads: Option<usize>,
+        /// The most parts of other readers' questions answered at once, in
+        /// places of their own beside --max-questions: one more is not
+        /// taken, and the reader that asked for it runs it itself. Told
+        /// nothing: four for each of --parts-threads. 0: no most.
+        #[arg(long)]
+        parts_at_once: Option<u64>,
         /// The other readers of this deployment, by their addresses
         /// (http://host:port), with commas between them or the flag given
         /// again: this reader asks them for parts of its questions, each
@@ -749,13 +755,14 @@ fn main() -> Result<()> {
         }
     }
     match cli.command {
-        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow, spare_threads, unwell_at, peer_secret, parts_threads, peers: asks_of, peers_name, parts_from_mib } => {
+        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow, spare_threads, unwell_at, peer_secret, parts_threads, parts_at_once, peers: asks_of, peers_name, parts_from_mib } => {
             let mut limits = siglake_query::server::Limits {
                 question_bytes: max_question_bytes,
                 time: (max_seconds > 0.0).then(|| std::time::Duration::from_secs_f64(max_seconds)),
                 rows: (max_rows > 0).then_some(max_rows),
                 answer_bytes: (max_answer_bytes > 0).then_some(max_answer_bytes),
                 at_once: None,
+                parts_at_once: None,
                 taken: siglake_query::server::TAKEN,
             };
             let tokens = siglake::tokens::Tokens::named(tokens.as_deref())?;
@@ -793,6 +800,8 @@ fn main() -> Result<()> {
                 None => eprintln!("any number of questions are answered at once"),
                 Some(most) => eprintln!("{most} questions are answered at once, and one more is told to come back"),
             }
+            let parts_threads = siglake_query::home::threads_for(parts_threads, threads);
+            limits.parts_at_once = siglake_query::held::at_once_for(parts_at_once, parts_threads);
             if !no_mcp {
                 eprintln!("the Model Context Protocol is answered at /mcp, to whoever a question is answered");
             }
@@ -811,8 +820,8 @@ fn main() -> Result<()> {
                 }
                 let endpoint = siglake_query::server::Endpoint::held_to(engine.clone(), tokens, ready_unread, limits, held_to);
                 if let Some(peers) = peers {
-                    let parts_threads = siglake_query::home::threads_for(parts_threads, threads);
-                    eprintln!("the reader has peers: a part of a question is answered to a request that bears their secret, with {parts_threads} threads beside the {threads} the reader answers its own askers with");
+                    let most = limits.parts_at_once.map_or("any number".to_string(), |most| most.to_string());
+                    eprintln!("the reader has peers: a part of a question is answered to a request that bears their secret, {most} at once, with {parts_threads} threads beside the {threads} the reader answers its own askers with");
                     endpoint.answers_parts(peers);
                     endpoint.threads_of_parts(parts_threads);
                 }

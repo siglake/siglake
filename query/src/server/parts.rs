@@ -741,24 +741,19 @@ async fn a_part_let_go_of_by_the_reader_that_asked_for_it_is_no_question_that_fa
     *plain.reading_waits.lock().unwrap() = None;
     assert_eq!(ended_and_failed(&plain, 2).await, (2, 1));
 
-    // Let go of before its reply began: the part of a long question, which waits for a place among the
-    // long ones while another holds the only one. A reader that asks lets go so of every part of a
-    // question that the plan of its own part shows to be its own.
-    let rows = part(&plain, sql, &share).await.ended()["stats"]["planned"]["rows"].as_u64().unwrap();
-    let lanes = crate::lanes::Settings { long_rows: rows, at_once: 1, wait: Duration::from_secs(60), partitions: 1, ..crate::lanes::Settings::default() };
-    let apart = peer(opened(&dir, crate::Options { lanes, ..of_streams(4) }).await);
-    let held = apart.engine.rows_within(sql, Within::default()).await.unwrap_or_else(|why| panic!("{why}"));
-    assert_eq!(apart.engine.lanes().places_taken(), 1);
-    let waiting = tokio::spawn(asking(&apart, as_a_peer(), body(sql, &share)));
+    // Let go of before its reply began, as its plan is made. A reader that asks lets go so of every part of
+    // a question that the plan of its own part shows to be its own.
+    let slow = peer(opened(&dir, of_streams(4)).await);
+    *slow.engine.slow_to_begin.lock().unwrap() = Some(Duration::from_millis(500));
+    let waiting = tokio::spawn(asking(&slow, as_a_peer(), body(sql, &share)));
     let began = Instant::now();
-    while apart.engine.lanes().counted.waited.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-        assert!(began.elapsed() < Duration::from_secs(20), "the part did not come to wait for a place");
+    while metric(&slow, "siglake_query_parts_under_way") == 0 {
+        assert!(began.elapsed() < Duration::from_secs(20), "the part did not come to have a place");
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     waiting.abort();
     assert!(waiting.await.is_err_and(|ended| ended.is_cancelled()));
-    assert_eq!((ended_and_failed(&apart, 1).await, metric(&apart, "siglake_query_questions_refused")), ((1, 0), 0));
-    drop(held);
+    assert_eq!((ended_and_failed(&slow, 1).await, metric(&slow, "siglake_query_questions_refused")), ((1, 0), 0));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -911,31 +906,59 @@ async fn a_part_is_its_askers_question_and_bears_the_askers_token() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Parts have places of their own beside those of the reader's own askers,
+/// whose questions are answered whatever the parts take, as parts are
+/// whatever they take. A part more than may be answered at once is told
+/// so, and is the business of the reader that asked for it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_part_has_a_place_among_the_questions_answered_at_once_or_is_told_to_come_back() {
-    let reader = told(endpoint(Limits { at_once: Some(1), ..Limits::default() }));
-    // More rows than any machine sums in the time it may take.
+async fn a_part_has_a_place_among_the_parts_answered_at_once_and_takes_none_of_an_askers() {
+    let dir = std::env::temp_dir().join(format!("siglake-parts-places-{}", std::process::id()));
+    let limits = Limits { at_once: Some(1), parts_at_once: Some(1), ..Limits::default() };
+    let reader = told(Endpoint::new(Arc::new(reader(&dir).await), None, true, limits));
+    let (sql, share) = (GATHERED[1].1, said(0, 2, when(), &BTreeMap::new()));
+    let under_way = |reader: &Endpoint| (metric(reader, "siglake_query_questions_under_way"), metric(reader, "siglake_query_parts_under_way"));
+    // A part whose first rows have come, and no more.
+    *reader.reading_waits.lock().unwrap() = Some(("letters", 1));
+    let response = handle(reader.clone(), as_a_peer().body(Full::new(Bytes::from(body(sql, &share)))).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut reply = response.into_body();
+    for _ in 0..2 {
+        assert!(reply.frame().await.is_some_and(|frame| frame.is_ok()));
+    }
+    // It is among the questions under way, which is what a deployment is scaled on, and among the parts.
+    assert_eq!(under_way(&reader), (1, 1));
+    // An asker's question has the place there is for one meanwhile; and one more is told to come back.
     let long = r#"{"query": "select sum(value % 7) as n from generate_series(1, 1000000000000)", "timeout_ms": 1500}"#;
     let first = tokio::spawn({
         let reader = reader.clone();
         async move { replied(&reader, Request::post("/api/v1/sql"), long).await.0 }
     });
-    while metric(&reader, "siglake_query_questions_under_way") == 0 {
+    while under_way(&reader).0 < 2 {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    let asks = body("select 1", &said(0, 2, when(), &BTreeMap::new()));
-    let response = handle(reader.clone(), as_a_peer().body(Full::new(Bytes::from(asks.clone()))).unwrap()).await.unwrap();
+    let (status, kind, why) = unanswered(&reader, Request::post("/api/v1/sql"), r#"{"query": "select 1 as one"}"#).await;
+    assert_eq!((status, kind.as_str()), (StatusCode::SERVICE_UNAVAILABLE, "busy"), "{why}");
+    assert_eq!((metric(&reader, "siglake_query_questions_refused"), metric(&reader, "siglake_query_parts_refused")), (1, 0));
+    // One more part is told that there is no place for it: counted as a question told to come back, and as a
+    // part that was.
+    let response = handle(reader.clone(), as_a_peer().body(Full::new(Bytes::from(body(sql, &share)))).unwrap()).await.unwrap();
     assert_eq!((response.status(), response.headers().get("retry-after").map(|after| after.as_bytes())), (StatusCode::SERVICE_UNAVAILABLE, Some(&b"1"[..])));
-    let reply: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(reply["kind"], "busy");
-    // Counted as a question told to come back, and as a part that was.
-    assert_eq!((metric(&reader, "siglake_query_questions_refused"), metric(&reader, "siglake_query_parts_refused"), metric(&reader, "siglake_query_parts_for_peers")), (1, 1, 0));
+    let said: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(said["kind"] == "busy" && said["error"].as_str().unwrap().contains("parts of other readers' questions"), "{said}");
+    assert_eq!((metric(&reader, "siglake_query_questions_refused"), metric(&reader, "siglake_query_parts_refused")), (2, 1));
+    // The part let go of, its place is free while the asker's question goes on: the next part is answered.
+    drop(reply);
+    *reader.reading_waits.lock().unwrap() = None;
+    let began = Instant::now();
+    while under_way(&reader).1 > 0 && began.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(under_way(&reader), (1, 0));
+    assert!(part(&reader, sql, &share).await.rows() > 0);
     assert_eq!(first.await.unwrap(), StatusCode::GATEWAY_TIMEOUT);
-    // With the place free it is taken up: refused as a part with no place to cut is, and counted so.
     settled(&reader).await;
-    assert_eq!(unanswered(&reader, as_a_peer(), &asks).await.0, StatusCode::CONFLICT);
-    settled(&reader).await;
-    assert_eq!((metric(&reader, "siglake_query_questions_refused"), metric(&reader, "siglake_query_parts_refused"), metric(&reader, "siglake_query_parts_for_peers")), (2, 2, 0));
+    assert_eq!(under_way(&reader), (0, 0));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1002,15 +1025,24 @@ async fn a_part_is_of_the_lane_of_the_whole_question_as_its_own_plan_forecasts_i
     places_free(&apart).await;
     assert_eq!((streams(&plain).await, streams(&apart).await), ((4, false), (1, true)));
 
-    // And where every place among the long ones is taken, it is told to come back; a part of a question that is
-    // not long is answered meanwhile, as a short question is.
+    // With the reader's own long question at the only place for one, a long part has the place there is for
+    // parts, and gives it back.
     places_free(&apart).await;
-    let held = apart.engine.rows_within(sql, Within::default()).await.unwrap_or_else(|why| panic!("{why}"));
+    let own_long = apart.engine.rows_within(sql, Within::default()).await.unwrap_or_else(|why| panic!("{why}"));
     assert_eq!(apart.engine.lanes().places_taken(), 1);
+    assert_eq!(part(&apart, sql, &share).await.rows(), short.rows());
+    drop(own_long);
+    // And where another part has that, it is told to come back, without a wait: the reader that asked for it
+    // waits meanwhile. A part of a question that is not long is answered, as a short question is, and so is
+    // a long question of the reader's own.
+    places_free(&apart).await;
+    let held = apart.engine.part_known(sql, Within::default(), Sent::of(&share).unwrap(), None).await.unwrap_or_else(|why| panic!("{why}"));
+    assert_eq!(apart.engine.lanes().places_taken(), 1);
+    drop(apart.engine.rows_within(sql, Within::default()).await.unwrap_or_else(|why| panic!("{why}")));
     let response = handle(apart.clone(), as_a_peer().body(Full::new(Bytes::from(body(sql, &share)))).unwrap()).await.unwrap();
     assert!(response.status() == StatusCode::SERVICE_UNAVAILABLE && response.headers().contains_key("retry-after"), "{}", response.status());
     let reply: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(reply["kind"], "long", "{reply}");
+    assert!(reply["kind"] == "long" && reply["error"].as_str().unwrap().contains("none ended in 0 ms"), "{reply}");
     assert!(part(&apart, GATHERED[0].1, &share).await.rows() > 0);
     drop(held);
     places_free(&apart).await;
@@ -1120,59 +1152,46 @@ async fn unplaced(reader: &Endpoint) {
     assert!(reader.served.placed.lock().unwrap().is_empty(), "a workspace's place is given back when its question ends");
 }
 
+/// A workspace is held to so many questions at once by the reader each was
+/// asked of: a part of one takes no place among its workspace's here, waits
+/// for none, and keeps none of the workspace's own questions from theirs.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_part_has_a_place_among_its_workspaces_questions_or_is_told_to_come_back() {
+async fn a_part_takes_no_place_among_its_workspaces_questions() {
     let dir = std::env::temp_dir().join(format!("siglake-parts-workspace-{}", std::process::id()));
     let (path, held_to) = one_at_once("workspace");
     let reader = told(Endpoint::held_to(Arc::new(reader(&dir).await), None, true, Limits::default(), Some(held_to)));
     let (sql, share) = (GATHERED[1].1, said(0, 2, when(), &BTreeMap::new()));
-    // A question of the workspace's own that runs as long as it may: more rows than are summed in the
-    // time, and the workspace's table named.
+    let whole = json!({"query": sql}).to_string();
+    // A part whose first rows have come, and no more.
+    *reader.reading_waits.lock().unwrap() = Some(("letters", 1));
+    let response = handle(reader.clone(), as_a_peer().body(Full::new(Bytes::from(body(sql, &share)))).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut held = response.into_body();
+    for _ in 0..2 {
+        assert!(held.frame().await.is_some_and(|frame| frame.is_ok()));
+    }
+    *reader.reading_waits.lock().unwrap() = None;
+    assert_eq!((placed(&reader), metric(&reader, "siglake_query_parts_under_way")), (0, 1));
+    // A question of the workspace's own has the workspace's one place meanwhile.
+    let (status, _, reply) = replied(&reader, Request::post("/api/v1/sql"), &whole).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&reply));
+    drop(held);
+    // And with that place taken, by a question that runs as long as it may, a part is answered; another
+    // question of the workspace's is told to come back.
     let long = r#"{"query": "select sum(value % 7) as n from generate_series(1, 1000000000000) where value > (select count(*) from logs)", "timeout_ms": 1500}"#;
     let first = tokio::spawn({
         let reader = reader.clone();
         async move { replied(&reader, Request::post("/api/v1/sql"), long).await.0 }
     });
-    while metric(&reader, "siglake_query_questions_under_way") == 0 {
+    while placed(&reader) == 0 {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    assert_eq!(placed(&reader), 1);
-    // A part that reads the workspace's table is told to come back, and whose limit it is: it takes
-    // none of the places the reader has for every workspace, and is begun as no question.
-    let response = handle(reader.clone(), as_a_peer().body(Full::new(Bytes::from(body(sql, &share)))).unwrap()).await.unwrap();
-    assert_eq!((response.status(), response.headers().get("retry-after").map(|after| after.as_bytes())), (StatusCode::TOO_MANY_REQUESTS, Some(&b"1"[..])));
-    let reply: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert!(reply["kind"] == "busy" && reply["error"].as_str().unwrap().starts_with("1 questions of the workspace \"default\" are being answered"), "{reply}");
-    assert_eq!((metric(&reader, "siglake_query_workspace_questions_refused"), metric(&reader, "siglake_query_questions_refused"), metric(&reader, "siglake_query_questions_under_way")), (1, 1, 1));
-    assert_eq!(metric(&reader, "siglake_query_parts_refused"), 1);
-    // A part of a question that reads no table is of no workspace, and is taken up meanwhile: refused
-    // as a part with no place to cut is.
-    assert_eq!(unanswered(&reader, as_a_peer(), &body("select 1", &share)).await.0, StatusCode::CONFLICT);
+    assert!(part(&reader, sql, &share).await.rows() > 0);
+    assert_eq!(unanswered(&reader, Request::post("/api/v1/sql"), &whole).await.0, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(first.await.unwrap(), StatusCode::GATEWAY_TIMEOUT);
     settled(&reader).await;
-    // With the place free the part is answered. It has the place while it is under way: its first rows
-    // have come and no more, and another part of the workspace's is told to come back.
-    *reader.reading_waits.lock().unwrap() = Some(("letters", 1));
-    let response = handle(reader.clone(), as_a_peer().body(Full::new(Bytes::from(body(sql, &share)))).unwrap()).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let mut reply = response.into_body();
-    for _ in 0..2 {
-        assert!(reply.frame().await.is_some_and(|frame| frame.is_ok()));
-    }
-    assert_eq!(placed(&reader), 1);
-    assert_eq!(unanswered(&reader, as_a_peer(), &body(sql, &share)).await.0, StatusCode::TOO_MANY_REQUESTS);
-    // Let go of, it gives the place back; and so does a part that is answered to its end.
-    drop(reply);
-    *reader.reading_waits.lock().unwrap() = None;
-    assert_eq!(ended_and_failed(&reader, 2).await, (2, 1));
     unplaced(&reader).await;
-    assert!(part(&reader, sql, &share).await.rows() > 0);
-    settled(&reader).await;
-    unplaced(&reader).await;
-    assert_eq!((metric(&reader, "siglake_query_workspace_questions_refused"), metric(&reader, "siglake_query_questions")), (2, 3));
-    // Of the three questions that ended, two were parts: the one let go of and the one answered. And
-    // three parts were refused: two told to come back for the workspace's limit, one with no place to cut.
-    assert_eq!((metric(&reader, "siglake_query_parts_for_peers"), metric(&reader, "siglake_query_parts_refused")), (2, 3));
+    assert_eq!((metric(&reader, "siglake_query_workspace_questions_refused"), metric(&reader, "siglake_query_parts_for_peers"), metric(&reader, "siglake_query_parts_refused")), (1, 2, 0));
     std::fs::remove_file(&path).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -1267,10 +1286,9 @@ fn frames_come(body: &[u8]) -> usize {
 /// The reader that asked for a part goes while the part's reply comes: its
 /// connection is closed with the part's first rows taken and the rest not
 /// read yet. The part's question is ended with that, and gives back all it
-/// had: its place among the questions answered at once, its place among
-/// its workspace's, and its place among the long ones. Each is the only
-/// one this reader has, so the next part is answered only where each was
-/// given back.
+/// had: its place among the parts answered at once, and its place among
+/// the long ones. Each is the only one this reader has for parts, so the
+/// next part is answered only where each was given back.
 #[test]
 fn a_part_whose_asker_went_while_its_reply_came_gives_back_every_place_it_had() {
     use std::io::{Read, Write};
@@ -1281,15 +1299,14 @@ fn a_part_whose_asker_went_while_its_reply_came_gives_back_every_place_it_had() 
     let plain = peer(test.block_on(reader(&dir)));
     let short = test.block_on(part(&plain, sql, &share));
     let rows = short.ended()["stats"]["planned"]["rows"].as_u64().unwrap();
-    // A reader that answers one question at once, one of each workspace's, and one long one, which the
-    // part is there: the whole question is forecast at twice its rows.
+    // A reader that answers one part at once, and one long one, which the part is there: the whole question
+    // is forecast at twice its rows.
     let lanes = crate::lanes::Settings { long_rows: rows, at_once: 1, wait: Duration::from_millis(50), partitions: 1, ..crate::lanes::Settings::default() };
-    let (path, held_to) = one_at_once("went");
     let engine = test.block_on(opened(&dir, crate::Options { lanes, ..of_streams(4) }));
-    let reader = told(Endpoint::held_to(Arc::new(engine), None, true, Limits { at_once: Some(1), ..Limits::default() }, Some(held_to)));
+    let reader = told(Endpoint::new(Arc::new(engine), None, true, Limits { parts_at_once: Some(1), ..Limits::default() }));
     let (at, questions) = served(reader.clone(), 2);
-    let places = |reader: &Endpoint| (metric(reader, "siglake_query_questions_under_way"), placed(reader), reader.engine.lanes().places_taken());
-    assert_eq!(places(&reader), (0, 0, 0));
+    let places = |reader: &Endpoint| (metric(reader, "siglake_query_parts_under_way"), reader.engine.lanes().places_taken());
+    assert_eq!(places(&reader), (0, 0));
 
     // Its first rows come, and no more.
     *reader.reading_waits.lock().unwrap() = Some(("letters", 1));
@@ -1309,18 +1326,10 @@ fn a_part_whose_asker_went_while_its_reply_came_gives_back_every_place_it_had() 
     }
     assert!(reply.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&reply));
     // The part is under way, with every place it has.
-    assert_eq!(places(&reader), (1, 1, 1));
-    // While it is, a part that reads the table is told to come back for its workspace, and one that
-    // reads none for the reader's own count: nothing else is begun here.
-    let told_to_come_back = |sql: &'static str| {
-        let (reader, asks) = (reader.clone(), body(sql, &share));
-        test.block_on(async move {
-            let (status, kind, why) = unanswered(&reader, as_a_peer(), &asks).await;
-            (status, kind, why.contains("of the workspace"))
-        })
-    };
-    assert_eq!(told_to_come_back(sql), (StatusCode::TOO_MANY_REQUESTS, "busy".to_string(), true));
-    assert_eq!(told_to_come_back("select 1"), (StatusCode::SERVICE_UNAVAILABLE, "busy".to_string(), false));
+    assert_eq!(places(&reader), (1, 1));
+    // While it is, no other part is begun here.
+    let (status, kind, why) = test.block_on(unanswered(&reader, as_a_peer(), &asks));
+    assert_eq!((status, kind.as_str()), (StatusCode::SERVICE_UNAVAILABLE, "busy"), "{why}");
 
     // Its asker goes.
     drop(asker);
@@ -1328,19 +1337,16 @@ fn a_part_whose_asker_went_while_its_reply_came_gives_back_every_place_it_had() 
     // is free.
     assert_eq!(test.block_on(ended_and_failed(&reader, 1)), (1, 0));
     test.block_on(places_free(&reader));
-    test.block_on(unplaced(&reader));
-    assert_eq!(places(&reader), (0, 0, 0));
+    assert_eq!(places(&reader), (0, 0));
     *reader.reading_waits.lock().unwrap() = None;
     // So the next part is answered, whole and as the long one it is.
     let next = test.block_on(part(&reader, sql, &share));
     assert_eq!((next.rows(), next.ended()["stats"]["long_by"].as_str()), (short.rows(), Some("rows")), "{}", next.ended());
     test.block_on(settled(&reader));
     test.block_on(places_free(&reader));
-    test.block_on(unplaced(&reader));
-    assert_eq!(places(&reader), (0, 0, 0));
-    assert_eq!((metric(&reader, "siglake_query_questions"), metric(&reader, "siglake_query_questions_failed"), metric(&reader, "siglake_query_questions_refused")), (2, 0, 2));
+    assert_eq!(places(&reader), (0, 0));
+    assert_eq!((metric(&reader, "siglake_query_questions"), metric(&reader, "siglake_query_questions_failed"), metric(&reader, "siglake_query_questions_refused")), (2, 0, 1));
     questions.shutdown_timeout(Duration::from_secs(2));
-    std::fs::remove_file(&path).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
