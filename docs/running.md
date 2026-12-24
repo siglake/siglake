@@ -2004,7 +2004,8 @@ and every question is answered throughout.
 
 Before anything of a question is said, the two readers show each other that
 they were started with the same secret: each makes a proof with it over
-random bytes the other has just sent. The secret is never sent. What is said
+random bytes of its own, and the one that is asked, and then the request for
+a part, over the other's as well. The secret is never sent. What is said
 then is sealed (AES-256-GCM, with keys made for that one request of the
 secret and of both readers' bytes): the question, the versions of its tables,
 which workspaces its asker may read, and the reply. Each proof is of one use:
@@ -2023,19 +2024,20 @@ What that keeps, and what it does not:
   between two readers** learns that they speak, when, and how much, and can
   keep them from speaking. They learn no secret, token, question or row, and
   can put no answer in a peer's place: what they change or make up is not
-  opened, and is a part that did not come. The asked reader runs it itself,
-  at once, and its log and `siglake_query_parts_not_given{why="secret"}` say
-  so. Where nothing comes, or bytes that never make a whole piece of a reply,
-  however steadily, it waits for `--peers-silent-seconds` and no longer, and
-  says `silent`; from one who holds back the parts and lets the readers show
-  each other that they are there, the questions of every few seconds wait so
-  anew. One who lets the true pieces of a reply by one at a time, each a little
-  before that time is over, can keep a question waiting so long for every
-  piece, which is not told from a peer that is slow: questions that one
-  reader answered within a second took 17 to 20 seconds so, for seven or
-  eight pieces, and a part that is longer at work sends two more each second,
-  up to the question's own time (`--max-seconds`, `timeout_ms`). They can
-  keep what they heard, and open it if they come by the secret later.
+  opened, and is a part that did not come. The asked reader runs it itself, at
+  once, and its log and `siglake_query_parts_not_given{why="secret"}` say so.
+  Where nothing comes, or bytes that never make a whole piece of a reply,
+  however steadily, it waits for `--peers-silent-seconds`, counted anew once
+  the peer has shown who it is, and no longer, and says `silent`; from one who
+  holds back the parts and lets the readers show each other that they are
+  there, the questions of every few seconds wait so anew. One who lets the true
+  pieces of a reply by one at a time, each a little before that time is over,
+  can keep a question waiting so long for every piece, which is not told from a
+  peer that is slow: questions that one reader answered within a second took 17
+  to 20 seconds so, for seven or eight pieces, and a part that is longer at
+  work sends two more each second, up to the question's own time
+  (`--max-seconds`, `timeout_ms`). They can keep what they heard, and open it
+  if they come by the secret later.
 - **Whoever has the secret** may read every table of every reader of the
   deployment, and may answer in a peer's place: a reader takes the word of
   one that has it for what a question's asker may read. Keep it as a token
@@ -2062,16 +2064,17 @@ Neither changes an answer or ends a reader, and both cost time. What TLS does
 not keep away is that who carries the bytes stops them, or lets them by
 slowly, as above.
 
-For TLS the addresses given with `--peers`, at every reader, are `https://`.
-A reader answers by http alone, so the TLS ends at a proxy in
-front of each reader, one for each: an address that leads to one reader now
-and to another a moment later gives no parts, since the request is sealed for
-the reader that said which it is. The certificate is to be for the name in
-the address, of an authority the machine trusts, or one in the PEM file that
-`SSL_CERT_FILE` names where the reader is started. A name given with
-`--peers-name` is asked by http at each address it answers: there the
-network has to see to it, by encrypting what goes between the pods or the
-machines or by such a rule. The readers answer each other on the port they
+For TLS the addresses given with `--peers`, at every reader, are `https://`. A
+reader answers by http alone, so the TLS ends at a proxy in front of each
+reader, one for each: an address that leads to one reader now and to another a
+moment later gives no parts, since the request is sealed for the reader that
+said which it is. The proxy has to hand on how long a request is
+(`content-length`): one that does not say so is refused (411). The certificate
+is to be for the name in the address, of an authority the machine trusts, or
+one in the PEM file that `SSL_CERT_FILE` names where the reader is started. A
+name given with `--peers-name` is asked by http at each address it answers:
+there the network has to see to it, by encrypting what goes between the pods or
+the machines or by such a rule. The readers answer each other on the port they
 answer everybody on, so a rule that knows ports and not paths has to let in
 whatever asks them questions as well
 (`deploy/k8s/components/peers/kustomization.yaml` says what that is on
