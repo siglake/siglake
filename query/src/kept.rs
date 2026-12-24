@@ -1463,6 +1463,23 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A table is found, and its list of files read, by a question that is
+    /// then refused as it is planned: what it holds is counted all the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_found_by_a_question_at_fault_is_counted() {
+        let dir = scratch("found-by-a-fault");
+        let catalog = Catalog::memory();
+        write(&mut written(&catalog, &dir, "one.logs").await, "only", 50).await;
+        let engine = Engine::with_catalog(&[], &Options::default(), Some(catalog)).unwrap();
+        assert!(matches!(engine.run_within("select nosuch from one.logs", Within::default()).await, Err(Unanswered::Question(_))));
+        assert_eq!(has(&engine).await, ["one.logs"]);
+        engine.run("select 1").await.unwrap();
+        has(&engine).await;
+        let holds = engine.registry.all()[0].table.own_bytes();
+        assert_eq!(engine.tables_kept_bytes().0, holds);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// What is left under way after a question may put a footer into a table,
     /// or take one out of it, once the table was let go of: nothing of that
     /// is counted, or it would be for as long as the reader runs.
