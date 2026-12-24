@@ -1889,7 +1889,7 @@ no asking. Above it, what is first done with the table's rows decides:
 | the latest or the earliest few rows by the table's time; a few rows whichever come first (`limit` with no order) | The asked reader's own. It reads only the files that can hold them, or stops when it has them, where every part would find as many of its own. |
 | rows with no count to stop at, sorted or not; a window; an aggregate that takes its rows in an order (`array_agg(body order by timestamp)`) | The asked reader's own: every row would cross to it. |
 | two tables, or one table read twice | The asked reader's own. Rows given in the question itself (`values`) are no table: a table set against those is asked in parts as above. |
-| one that is long to plan: more than a second, as a reader reckons it (`--max-planning-seconds`) | The asked reader's own: each reader would make a plan of the whole question for its part. No setting moves it. |
+| one that is long to plan: more than a tenth of a second, as a reader reckons it (`--max-planning-seconds`), as a key put together of 40 columns or 500 `not like`s are | The asked reader's own: each reader would make a plan of the whole question for its part, and hold what that takes, which nothing counts. At this no reader was seen to hold more than 0.9 GiB for such a question, where one of a second had three readers hold 4.0 to 5.2 GiB each. No setting moves it. |
 | `explain` and `explain analyze` | The asked reader's own: they tell of its plan, as it would be without peers. |
 | one row of a whole table that its list of files answers: `select count(*) from acme.logs` | The asked reader's own, with no row read. |
 

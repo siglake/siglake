@@ -22,9 +22,9 @@
   later, or that has no room for its parts together, is answered again by
   that reader alone, and fails only where rows of its answer were sent
   already. What a question may take holds for each part where it is
-  answered, and a question reckoned at more than a second to plan is asked
-  of one reader. What those rules do not hold back is met by every reader
-  that is asked, where without peers one is.
+  answered, and a question reckoned at more than a tenth of a second to
+  plan is asked of one reader. What those rules do not hold back is met by
+  every reader that is asked, where without peers one is.
 
   Off unless set: a secret every reader is started with (`--peer-secret`,
   `SIGLAKE_PEER_SECRET_FILE`) and the others' addresses (`--peers`) or a

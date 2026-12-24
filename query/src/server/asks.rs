@@ -1243,11 +1243,11 @@ async fn a_part_is_planned_within_the_bound_of_the_reader_that_plans_it() {
     let alone = readers.alone().await;
     let of_at_most = |seconds: f64| opened(&readers.dir, crate::Options { max_planning_seconds: seconds, ..of_streams(4) });
     let looks_for = |many: usize| format!("select service_name, count(distinct trace_id) as traces from logs where severity_number in (9, {}) group by service_name", listed(many));
-    let sql = looks_for(9_000);
+    let sql = looks_for(2_700);
     let whole = sorted(answered(&alone, &sql).await.0);
     assert!(!whole.is_empty());
     // A peer that plans less than its asker refuses its part, as it refuses the question asked of it.
-    let less = peer(of_at_most(0.3).await);
+    let less = peer(of_at_most(0.03).await);
     let (status, kind, words) = refused(&less, json!({"query": sql})).await;
     assert_eq!((status, kind.as_str(), words.contains("--max-planning-seconds")), (StatusCode::BAD_REQUEST, "question", true), "{words}");
     let asker = readers.asking(vec![("reader 1".to_string(), Client::within(takes(&less), None))], 0, LONG).await;
@@ -1261,7 +1261,7 @@ async fn a_part_is_planned_within_the_bound_of_the_reader_that_plans_it() {
         engine.asks_parts(Arc::new(Asks::of(readers.clients(), &Peers::of(SECRET.as_bytes()).unwrap(), 0, LONG)));
         peer(engine)
     };
-    let asker = asker_of(of_at_most(0.3).await);
+    let asker = asker_of(of_at_most(0.03).await);
     let (status, kind, _) = refused(&asker, json!({"query": sql})).await;
     assert_eq!((status, kind.as_str(), readers.taken().await), (StatusCode::BAD_REQUEST, "question", vec![0]));
     let (_, stats) = answered(&asker, STATES).await;
@@ -1273,7 +1273,7 @@ async fn a_part_is_planned_within_the_bound_of_the_reader_that_plans_it() {
     let cases = |many: usize| format!("with t0 as (select severity_number as a, length(body) as b from logs), {} select max(a) as a, max(b) as b from t{many}", steps(many));
     let sets = |many: usize| format!("select count(*) as n, max(length(body)) as l from logs group by cube({})", (1..=many).map(|n| format!("severity_number + {n}")).collect::<Vec<_>>().join(", "));
     let mut asked = 1;
-    for (seconds, sql, by_each) in [(10.0, looks_for(12_000), false), (0.0, looks_for(9_000), true), (0.0, looks_for(12_000), false), (10.0, cases(7), true), (10.0, cases(9), false), (10.0, sets(5), true), (10.0, sets(10), false)] {
+    for (seconds, sql, by_each) in [(10.0, looks_for(4_000), false), (0.0, looks_for(2_700), true), (0.0, looks_for(4_000), false), (10.0, cases(6), true), (10.0, cases(8), false), (10.0, sets(4), true), (10.0, sets(8), false)] {
         let (rows, stats) = answered(&asker_of(of_at_most(seconds).await), &sql).await;
         assert_eq!(sorted(rows), sorted(answered(&alone, &sql).await.0), "{}", &sql[..90]);
         asked += u64::from(by_each);

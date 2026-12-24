@@ -132,9 +132,26 @@ pub const FLOOR: u64 = 1 << 30;
 /// parts, and what its plan holds is counted by nothing: questions pass the
 /// bound a reader has unless it is told that take all the memory of one of
 /// 8 GiB, and asked in parts such a question would end every reader of the
-/// deployment where it ends one. At this none was seen to hold more than 2
-/// GiB ("What a question may take" in docs/sql-endpoint.md).
-pub(crate) const PLANNED_BY_EACH: f64 = 1.0;
+/// deployment where it ends one.
+///
+/// Measured with three readers of 8 GiB and a table of 125 million rows: of
+/// seven kinds of chained expressions, each under four kinds of question, the
+/// longest that is still asked in parts, and the most that any of the three
+/// readers held, the rows they read with it.
+///
+/// | at | the most held |
+/// |---|---|
+/// | 0.05 | 0.6 GiB |
+/// | **0.1** | **0.9 GiB** |
+/// | 0.25 | 2.1 GiB |
+/// | 0.5 | 2.9 GiB |
+/// | 1 | 5.2 GiB |
+///
+/// Of 256 questions as people ask them of logs none is over it: 191 of them
+/// are asked in parts at 0.1 as at 1. Of 98 that were made to be large (a key
+/// of 40 columns put together, 500 `not like`s) 20 are asked in parts and
+/// not 32.
+pub(crate) const PLANNED_BY_EACH: f64 = 0.1;
 
 /// How long a connection to a peer is waited for. Peers are a deployment's
 /// own readers, a network's hop away: one that is not reached in this is
