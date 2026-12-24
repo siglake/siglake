@@ -13,25 +13,41 @@
   with its values written out. `POST /api/v1/explain` takes them, and
   `siglake sql` and `siglake explain` with `--value` and `--values`. Too
   few, too many, and one that cannot stand where it is named are refused
-  (400) by its name ("Values beside the SQL" in docs/sql-endpoint.md).
+  (400) by its name ("Values beside the SQL" in docs/sql-endpoint.md). Name
+  the answer's columns with `as`: one made of a value is named after it
+  otherwise.
 - **Digests in SQL**: `md5`, `sha224`, `sha256`, `sha384` and `sha512`, and
   `digest(text, 'blake3')`, which takes `blake2b`, `blake2s` and each of
-  the others by name. Of text or of binary, a column or a constant
-  ("Digests" in docs/sql-endpoint.md).
+  the others by name. Of text or of binary, a column or a constant, and of
+  a `trace_id` or a `span_id` once it is cast to `bytea` ("Digests" in
+  docs/sql-endpoint.md).
 - **A reader tells how long a table keeps its rows**: `GET
   /api/v1/tables/acme.logs` has it as `retention_seconds`, and `siglake
   describe` says it beside a table drawn on a terminal. Until now only
   `siglake retention` told it, which needs the store the tables are in.
-  The reader does not set it.
+  The reader does not set it. The request is held to a question's place
+  and time, and counted as one.
 
 ### Changed
 
-- **The newest rows in an order that is settled are found as quickly as in
-  one that is not.** `order by timestamp desc, span_id limit 100` read
-  every row the conditions left, where `order by timestamp desc limit 100`
-  reads those of a few row groups. Both now do.
+- **The newest rows in an order that is settled are found without reading
+  the others.** `order by timestamp desc, span_id limit 100` read every
+  row the conditions left, where `order by timestamp desc limit 100` reads
+  those of a few row groups. Both now do. The newest 100 of a billion rows
+  in an object store, asked again and again of a reader with 16
+  processors, take 75 to 100 ms where they took 260 to 270, and 65 to 70
+  by the time alone. Three kinds of list are slower by what it takes to
+  look at the newest first, as a list by the time alone is: one whose
+  conditions leave some thousands of rows (24 ms for 19), one of few
+  columns or of rows spread over every file, which are read as quickly
+  whole (8.4 ms for 6.3, 26 for 24), and one whose conditions no row holds
+  (13.5 ms for 9.8; asked first of a reader just started, 190 ms for 110
+  and 8 requests to the store more). `--no-newest-first` is the way back,
+  for lists by the time alone with them.
 - **`map_keys(log_attributes)` reads the keys of a map and not its
-  values**, where a question takes nothing else of the map.
+  values**, where a question takes nothing else of the map: in a join by
+  an equality too, and not above a window of an aggregate, an `unnest` of
+  another column or a join by no equality.
 
 ### Fixed
 

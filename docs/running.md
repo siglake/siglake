@@ -689,10 +689,11 @@ knows, its address in figures among them, such a request is answered.
 The page reads nothing of the reply, and the work of the answer is done
 all the same: `/held`, `/heap` and `/api/v1/tables` each cost a walk of
 what the reader holds or an asking of the catalog, and
-`/api/v1/tables/<name>` a read of the table's metadata. No question is asked
-so, since a question is a POST. `Sec-Fetch-Site`, by which a browser
-says what kind of request it makes, is not looked at: that is not
-built. Tokens close it for every address that asks for one.
+`/api/v1/tables/<name>` a read of the table's metadata, in the place of a
+question while it lasts. No question is asked so, since a question is a
+POST. `Sec-Fetch-Site`, by which a browser says what kind of request it
+makes, is not looked at: that is not built. Tokens close it for every
+address that asks for one.
 
 **A reader on loopback behind something that rewrites `Host`.** A
 reverse proxy that sends the reader the reader's own address as `Host`,

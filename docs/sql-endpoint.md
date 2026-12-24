@@ -56,17 +56,25 @@ question that would be longer written out than one may be
 |---|---|
 | a text | a quoted text |
 | a whole number | `BIGINT`, and above 9,223,372,036,854,775,807 an unsigned number of 64 bits |
-| a number with a fraction or an exponent, and a whole one of more than 64 bits | `DOUBLE` |
+| a number with a fraction or an exponent, and a whole one of more than 64 bits | `DOUBLE`, up to the largest there is (1.8e308) |
 | `true`, `false`, `null` | the same |
 
 **A time** has no kind of its own in JSON. Send it as text, as RFC 3339
 has it (`2026-12-24T07:00:00Z`): compared with a column of times it is a
 time, as a quoted text is. Where nothing says that it is one, say so:
 `timestamp $1`, or `cast($1 as timestamp)`. So with an interval:
-`interval $1` with `"5 minutes"`. Of a column that is a whole number of
-nanoseconds (`timestamp_ns`) a whole number is sent, and a program whose
-numbers are floats keeps 53 bits of it, which a time in nanoseconds
-does not fit: send it as text there and write `cast($1 as bigint)`.
+`interval $1` with `"5 minutes"`, and by itself where a window's reach is
+said, `range between $1 preceding and current row`. Of a column that is a
+whole number of nanoseconds (`timestamp_ns`) a whole number is sent, and a
+program whose numbers are floats keeps 53 bits of it, which a time in
+nanoseconds does not fit: send it as text there and write
+`cast($1 as bigint)`.
+
+**Name the columns of the answer** with `as` where a value is in what they
+are made of. A column without a name has the expression's, and the value is
+in it as a literal is: `select lower($1)` with `"cart"` is the column
+`lower(Utf8("cart"))`, of another name for each value and as long as the
+value is.
 
 What is refused, each with 400 and words that say which value it is:
 
@@ -75,14 +83,19 @@ What is refused, each with 400 and words that say which value it is:
   text and names nothing.
 - **A list or an object** (kind `request`). Name each value by itself:
   `service_name in ($1, $2, $3)`.
+- **What JSON has no value for** (kind `request`): a number larger than a
+  double holds (`1e400`), `NaN`, half of a letter that is said in two
+  (`"\ud800"`), a line's end within a text that is not written `\n`.
 - **A value that cannot be what it is put for** (kind `question`): a text
   after `limit`, a word compared with a number. The words are the engine's,
-  and after them what kind each value was.
+  and after them what kind each value was. The engine's say the value back,
+  whole and however long it is, as they do one written into the SQL: a
+  program that keeps the refusals it is told keeps what a person typed.
 - **A place where SQL takes no value** (kind `question`): the name of a
   table, of a column or of a type, an alias, and a value alone as what to
-  `order by` or `group by`, where a number is the place of a column. An
-  expression that has a value in it is taken there:
-  `group by date_bin($1, timestamp)`.
+  `order by` or `group by`, in a window, a `rollup` or a list of several as
+  well, where a number is the place of a column. An expression that has a
+  value in it is taken there: `group by date_bin($1, timestamp)`.
 - **Another way to name one** (kind `question`): `?`, `:1`, `$name`.
 
 `siglake sql` and `siglake explain` send them with `--value` and `--values`
@@ -1159,6 +1172,11 @@ values are not read for it where a question takes nothing else of that map:
 select key, count(*) from (select unnest(map_keys(log_attributes)) as key from acme.logs) group by 1 order by 2 desc
 ```
 
+Three steps of a plan hide from the scan what is read above them, and the
+map is read whole there: a window of an aggregate (`count(*) over (...)`),
+an `unnest` of another column, and a join by no equality. Take the keys in a
+subquery beneath such a step.
+
 `map_values(log_attributes)` is the list of the values, and
 `map_entries(log_attributes)` that of both, `{"key": ..., "value": ...}`
 for each entry. Each is null where the row has no such map.
@@ -1167,15 +1185,21 @@ for each entry. Each is null where the row has no such map.
 `order by timestamp desc limit 100`, by `timestamp_ns` as well, with
 conditions an index or the time answers. Rows of one time come in no order
 of their own, and may come in another the next time. A second column to
-order by settles it, `order by timestamp_ns desc, span_id`, and costs no
-more than the rows that share the last time kept: all of those are read.
+order by settles it: `order by timestamp_ns desc, span_id`. A list takes
+longer so than by the time alone, for every row that may be at the time of
+the last one kept is read, and that column of it. It takes far less than
+reading every row the conditions leave, but where they leave few or none:
+there the others are asked for after the newest, and a list takes some
+milliseconds more than if all were read at once.
 
 **Digests.** `md5(body)` gives text, 32 hexadecimal digits. `sha224`,
 `sha256`, `sha384` and `sha512` give binary, which JSON and CSV show as
 lowercase hex; `encode(sha256(body), 'hex')` is text in SQL too, to
 compare or to group by. `digest(body, 'blake3')` takes the algorithm by
 name: any of these, `blake2b`, `blake2s` or `blake3`. Each takes text or
-binary, and gives null for null. So two rows with one text are told
+binary, and gives null for null. An id of a table (`trace_id`, `span_id`)
+is binary of a fixed length, which they take when it is cast:
+`md5(cast(trace_id as bytea))`. So two rows with one text are told
 without the text, and a value that is not to be shown is shown as its
 digest:
 
@@ -1302,11 +1326,15 @@ nothing. One that says nothing keeps its rows as long as the program that
 keeps the table is told (`--retention-secs`), which a reader does not know.
 What is dropped is whole files, each once its newest row is past that time,
 so rows older than it are found
-([running.md](running.md#how-long-rows-are-kept)). The table's metadata is
-read for it at each request. A table that is not there is 404 with the kind
-`table`, and with tokens the request is held to the table's workspace as a
-question is. The reader tells it and does not set it: `siglake retention`
-does.
+([running.md](running.md#how-long-rows-are-kept)). A table that is not
+there is 404 with the kind `table`, and with tokens the request is held to
+the table's workspace as a question is. A byte of the name that a path has
+a use for is said by its number: `/api/v1/tables/a%2Fb` is of the table
+`a/b`. The table's metadata is read for it at each request. So the request
+has a place among the questions answered at once, the reader's
+(`--max-questions`, 503) and its workspace's (429), is given up when a
+question would be (`--max-seconds`, 504), and is counted as one. The reader
+tells how long rows are kept and does not set it: `siglake retention` does.
 
 `information_schema` and every
 `SHOW` statement (`SHOW TABLES`, `SHOW COLUMNS`, `SHOW ALL`) are off, 400
