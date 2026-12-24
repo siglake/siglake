@@ -26,6 +26,13 @@
 //! ([`Gathered`]). A table joined with itself by a column of one value, with the
 //! texts of one side gathered, ended a reader of 8 GiB nine times in ten.
 //!
+//! A grouping that holds each value once, or in lists of its own, as
+//! `count(distinct ...)` and `median` do, is not told by what it is given: of a
+//! thousand million rows it may keep ten. It counts what it holds as it goes, and
+//! what it hands on is asked for by [`crate::handed`]. The grouping that takes
+//! that is given fewer rows at a time, for a row is a list of all that one
+//! thread found.
+//!
 //! And a window that gathers makes of each row all that was gathered up to it,
 //! or all its partition has ([`Window`]).
 
@@ -52,6 +59,7 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Exe
 use futures::StreamExt;
 
 use crate::asked::{Left, Room};
+use crate::handed::{Hands, Takes};
 use crate::provider::as_its_input;
 
 /// What a step makes of the rows it is given.
@@ -134,7 +142,36 @@ fn windows_of(step: &Arc<dyn ExecutionPlan>) -> Result<Option<(Window, bool)>> {
 }
 
 fn gathers(aggregate: &AggregateFunctionExpr) -> bool {
-    ["array_agg", "string_agg"].contains(&aggregate.fun().name())
+    !aggregate.is_distinct() && ["array_agg", "string_agg"].contains(&aggregate.fun().name())
+}
+
+/// The lists that a grouping hands on for `aggregate`, by the number of the
+/// state, where it is one that holds values; and how many times what is in them
+/// the next makes of it.
+fn holds(aggregate: &AggregateFunctionExpr) -> Result<Vec<(usize, f64)>> {
+    if gathers(aggregate) {
+        return Ok(Vec::new());
+    }
+    let list = |of: &DataType| match of {
+        DataType::List(item) | DataType::LargeList(item) => Some(item.data_type().clone()),
+        _ => None,
+    };
+    let states = aggregate.state_fields()?.into_iter().enumerate();
+    Ok(states.filter_map(|(at, state)| Some((at, list(state.data_type())?))).map(|(at, of)| (at, times_kept(&of, aggregate))).collect())
+}
+
+/// What a set of values takes, or a list where they are not `distinct`, of the
+/// bytes that they are: with what is doubled as it grows.
+fn times_kept(of: &DataType, aggregate: &AggregateFunctionExpr) -> f64 {
+    match width(of).filter(|_| aggregate.is_distinct()) {
+        // It asks for what it holds itself.
+        _ if crate::distinct::is_ours(aggregate) => 1.0,
+        // Whole in the set's own table.
+        Some(bytes) if of.is_primitive() => 1.0 + 32.0 / bytes.max(1) as f64,
+        // 64 bytes in the table for any, and an allocation of its own.
+        Some(bytes) => 1.0 + 144.0 / bytes.max(1) as f64,
+        None => 2.0,
+    }
 }
 
 /// What a step makes of a row: so many bytes whatever the row holds, and so
@@ -357,20 +394,26 @@ fn letters(expr: &Arc<dyn PhysicalExpr>) -> Option<f64> {
 /// What `step` makes of each row it is given, where it is one that makes
 /// something of it: what it hands on, and what it has in hand on the way.
 fn made_by(step: &Arc<dyn ExecutionPlan>) -> Result<Option<Row>> {
-    let mut asked: Vec<Arc<dyn PhysicalExpr>> = Vec::new();
+    let (mut asked, mut held): (Vec<Arc<dyn PhysicalExpr>>, BTreeMap<usize, f64>) = Default::default();
     if let Some(step) = step.downcast_ref::<ProjectionExec>() {
         asked.extend(step.expr().iter().map(|asked| asked.expr.clone()));
     } else if let Some(step) = step.downcast_ref::<AggregateExec>() {
         asked.extend(step.group_expr().expr().iter().map(|(asked, _)| asked.clone()));
         if step.mode().input_mode() == AggregateInputMode::Raw {
             asked.extend(step.aggr_expr().iter().flat_map(|gathered| gathered.expressions()));
+        } else {
+            let mut state = step.group_expr().num_group_exprs();
+            for aggregate in step.aggr_expr() {
+                held.extend(holds(aggregate)?.into_iter().map(|(at, times)| (state + at, times)));
+                state += aggregate.state_fields()?.len();
+            }
         }
     }
     asked.retain(|asked| !asked.is::<Column>());
-    if asked.is_empty() {
+    if asked.is_empty() && held.is_empty() {
         return Ok(None);
     }
-    let (schema, mut all) = (step.children()[0].schema(), Row::default());
+    let (schema, mut all) = (step.children()[0].schema(), Row { of: held, ..Row::default() });
     for asked in &asked {
         let its = made_of(asked, &schema, &mut all)?;
         // A text is in it by now; a number, a constant put beside each row and what a call makes are not.
@@ -415,6 +458,8 @@ pub(crate) fn few_rows(plan: Arc<dyn ExecutionPlan>, task: &TaskContext) -> Resu
     let Some(left) = task.session_config().get_extension::<Left>() else { return Ok(plan) };
     let rows = task.session_config().batch_size();
     plan.transform_up(|step| {
+        let ours = crate::distinct::counted_here(&step, &left)?;
+        let (counted_here, step) = (ours.is_some(), ours.unwrap_or(step));
         let most = left.batch(step.output_partitioning().partition_count());
         let mut few = made_by(&step)?.filter(|row| !row.of.is_empty() || !row.calls.is_empty() || row.bytes * rows as f64 > most as f64).map(Makes::OfEach);
         // What it makes, how many times over it is asked for, and how many of those are held by the time it asks for more.
@@ -424,19 +469,32 @@ pub(crate) fn few_rows(plan: Arc<dyn ExecutionPlan>, task: &TaskContext) -> Resu
             Some((window, false)) => few = Some(Makes::OfAllBefore(window)),
             None => {}
         }
+        let grouping = step.downcast_ref::<AggregateExec>();
+        let (mut hands, mut asks) = (false, true);
+        for aggregate in grouping.filter(|step| step.mode().output_mode() == AggregateOutputMode::Partial).iter().flat_map(|step| step.aggr_expr()) {
+            if !holds(aggregate)?.is_empty() {
+                hands = true;
+                asks &= crate::distinct::is_ours(aggregate);
+            }
+        }
         let mut input = match step.children().as_slice() {
-            [input] if few.is_some() || all.is_some() => Arc::clone(input),
-            _ => return Ok(Transformed::no(step)),
+            [input] if few.is_some() || all.is_some() || hands => Arc::clone(input),
+            // The step over it keeps the one it had of one that is not said to be another.
+            _ => return Ok(if counted_here { Transformed::yes(step) } else { Transformed::no(step) }),
         };
+        if let Some(takes) = grouping.filter(|step| step.mode().input_mode() == AggregateInputMode::Partial).and_then(|_| Takes::from(&input)) {
+            input = Arc::new(takes);
+        }
+        let done = |step: Arc<dyn ExecutionPlan>| Ok(Transformed::yes(if hands { Arc::new(Hands::on(step, asks.then(|| left.clone()))) } else { step }));
         if let Some(makes) = few {
             input = Arc::new(FewRows { input, makes: Arc::new(makes), most, left: left.clone() });
         }
         if let Some((makes, times, held)) = all {
             let rooms: Rooms = (0..input.output_partitioning().partition_count()).map(|_| Mutex::default()).collect();
             input = Arc::new(Gathered { input, makes: Arc::new(makes), times, held, left: left.clone(), rooms: rooms.clone() });
-            return Ok(Transformed::yes(Arc::new(Gathers { grouping: replace_children_if_necessary(step, vec![input])?, rooms })));
+            return done(Arc::new(Gathers { grouping: replace_children_if_necessary(step, vec![input])?, rooms }));
         }
-        Ok(Transformed::yes(replace_children_if_necessary(step, vec![input])?))
+        done(replace_children_if_necessary(step, vec![input])?)
     })
     .data()
 }
@@ -743,5 +801,23 @@ mod tests {
         // One that keeps a single value of a group, or counts them, gathers none.
         let (_, plan) = rows(&format!("select k, max(t) as m, count(distinct t) as n from {TEXTS} group by k"), &left, 2).await;
         assert!(!plan.contains("Gathered"), "{plan}");
+    }
+
+    #[tokio::test]
+    async fn a_grouping_that_holds_values_is_told_by_what_it_holds_and_takes_few_lists_at_a_time() {
+        // 40 MB of texts are given to it, and it keeps twenty.
+        let few = "select value % 3 k, count(*) n, array_length(array_agg(distinct repeat(chr(cast(97 + value % 20 as int)), 1000))) l from range(0, 40000) group by 1 order by 1";
+        for streams in [1, 4] {
+            let left = left(20, 1);
+            assert_eq!(whole(&rows(few, &left, streams).await.0.unwrap()), whole(&plain(few).await));
+            assert_eq!((left.promised(), left.refused()), (0, 0));
+        }
+        // The lists of 40 groups from each of four threads: 16 MB of texts, of
+        // which no step may make more than 8 MiB at one time.
+        let many = "select value % 40 k, count(distinct lpad(cast(value as varchar), 40)) a, count(distinct value) b from range(0, 400000) group by 1 order by 1";
+        let left = left(40, 4);
+        let (got, plan) = rows(many, &left, 4).await;
+        assert_eq!(whole(&got.unwrap()), whole(&plain(many).await), "{plan}");
+        assert_eq!((left.promised(), left.refused()), (0, 0));
     }
 }
