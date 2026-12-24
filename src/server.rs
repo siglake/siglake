@@ -4824,6 +4824,8 @@ mod tests {
             assert!(began.elapsed() < Duration::from_secs(60), "the other table is still open");
             std::thread::sleep(Duration::from_millis(20));
         }
+        // Asked for a moment after the other, and as long ago now.
+        std::thread::sleep(Duration::from_millis(1500));
         assert!(open("acme.logs"));
         // The store takes one.
         lane.sender.refused().taken_for_tests();

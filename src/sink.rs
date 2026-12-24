@@ -3041,8 +3041,16 @@ pub(crate) mod tests {
         // one every six seconds and its pause.
         let refused = sent.refused.load(Relaxed);
         assert!((14..=22).contains(&refused), "{refused} tries of the table that is pushed back");
+        // One that comes now has a place among those being sent, and leaves
+        // it to another for as long as it waits for its turn.
+        let slots = Arc::new(Semaphore::new(1));
+        let mut to = OnItsWay { slots: slots.clone(), slot: slots.clone().try_acquire_owned().ok(), ..on_its_way(&metrics) };
+        let (store, late, theirs) = (theirs.clone(), bytes.clone(), metrics.clone());
+        let late = tokio::spawn(async move { put_until_stored(&store, &store.key("data/late"), &late, usize::MAX, 1024, 2, &theirs, &mut to).await });
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(slots.available_permits(), 1);
         sent.refusing.store(false, Relaxed);
-        for upload in uploads {
+        for upload in uploads.into_iter().chain([late]) {
             upload.await.unwrap();
         }
         assert!(!*their_pace.apart.borrow() && !their_pace.pushes_back());
