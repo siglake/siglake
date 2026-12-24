@@ -330,221 +330,232 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 0 for any of the reader's own means no most.
 
 - **A long chain** (`a = 1 or a = 2 or ...`, `1 + 1 + ...`, one `union all`
-  after another, a `with` that asks the one before it) is a plan as deep as
-  the chain is long, and is refused where it is longer than the table says,
-  before a plan is made of it or before that is optimized. An `or` of
-  comparisons is one operator over another for each of its terms, whatever
-  they compare (`a`, `t.a`, `m['k']`): some 1,990 terms are the most of that
-  and of most others. Ask for one value of many with a list, `a in (1, 2, 3)`,
-  which is flat, and for pairs of them with a list of pairs, `(a, b) in ((1,
-  2), (3, 4))`: of `(a = 1 and b = 2) or (a = 3 and b = 4) or ...` some 1,790
-  are the most, and 1,460 where both are asked of attributes. A list that rows
-  are filtered by may have some 35,300 values, or 24,900 where it is asked of
-  an attribute (`log_attributes['k']`) or of what a `select` under it made:
-  each is looked for among those before it. `a in (select * from (values (1),
-  (2), ...))` looks for none and has no such bound, nor has `not in`, or a
-  list asked of what the word index answers by itself (`service_name in
-  (...)`). The number of columns of a `select` has none either. The `when`s of
-  a `case` are flat too, but for those that ask boolean columns and nothing
-  else, with `not`, `and` or `or` among them or without, in a `case` that says
-  `true` or `false` (`case when a then true when b then true end`): it may be
-  planned as a chain of `and` and `or`, and 2,000 such `when`s are its most.
-  Those that compare (`a = 1`, `a > b`, `a is null`) are not counted, but
-  where they say only what the first `when` says too, or a column beside the
-  `case`: what is said twice is made a column.
+  after another, a `with` that asks the one before it) is a plan as deep as the
+  chain is long, and is refused where it is longer than the table says, before
+  a plan is made of it or before that is optimized. Some 2,000 terms are the
+  most of an `or` or an `and`, whatever they compare (`a`, `t.a`, `m['k']`),
+  and of pairs of them (`(a = 1 and b = 2) or (a = 3 and b = 4) or ...`): they
+  are planned in halves, in under a second. Of `+` or `||`, twice as many terms
+  take four times as long, and beside another column that is selected or
+  grouped by (`select a + b + ... as k, body`) six to eight times: some 1,700
+  are the most of one by itself, 760 beside another, and 430 where the rows are
+  also held to something being equal to a value (`where c = 'x'` of a column
+  that a `with` makes, `log_attributes['k'] = 'x'`). Ask for one value of many
+  with a list, `a in (1, 2, 3)`, which is flat, and for pairs of them with a
+  list of pairs, `(a, b) in ((1, 2), (3, 4))`. A list that rows are filtered by
+  may have some 19,300 values, or 13,600 where it is asked of an attribute
+  (`log_attributes['k']`): each is looked for among those before it. `a in
+  (select * from (values (1), (2), ...))` looks for none and has no such bound,
+  nor has `not in`, or a list asked of what the word index answers by itself
+  (`service_name in (...)`). The number of columns of a `select` has none
+  either. The `when`s of a `case` are flat too, but for those that ask boolean
+  columns and nothing else, with `not`, `and` or `or` among them or without, in
+  a `case` that says `true` or `false` (`case when a then true when b then true
+  end`): it may be planned as a chain of `and` and `or`, and 2,000 such `when`s
+  are its most. Those that compare (`a = 1`, `a > b`, `a is null`) are not
+  counted, but where they say only what the first `when` says too, or a column
+  beside the `case`: what is said twice is made a column.
 - **A large question** is one that is short as it is asked and long as it is
   planned. A `with` is planned where it is written, whether anything names it
   or not, and again wherever it is named. And a column that is filtered by is
-  planned as what it stands for: of `with b as (select a + a as x from t), c
-  as (select x + x as x from b)`, `where x = 8` is planned as `a + a + a + a
-  = 8`, and each such `with` doubles it. So is what a join is made by, what
-  an `order by` with a `limit` orders by, and a `min` or `max` of everything;
-  what is only selected, summed, grouped or made distinct is not. `x between
-  1 and 2`, `x in (1, 2, 3)` of no more than three values, `coalesce(x, 0)`,
-  `date_part` and `x > all([...])` say their first argument twice or more,
-  and a `case` that tests a column and gives it says it twice. The last
-  argument of a `coalesce` is said once; but a `case` that stands in the
-  `else` or the `then` of another is made twice for each it stands in, where
-  they ask different columns, and a `coalesce` is made a `case`. So a chain of
-  what to fall back on is best written as one, `coalesce(a, b, c)` or `case
-  when ... when ... else ... end`, which may be as long as a question is. The
-  reader counts the parts of all that before it makes a plan of the question,
-  and again before it writes any of it out: each operator, column and value
-  once for every level it stands under, and what else planning goes over
-  (columns through joins and unions, a filter in each branch of a `union`) at
-  what it takes beside that. The words of a refusal say which was too much and
-  what to ask instead. What passes at `--max-planning-seconds 10`, of `with`s
-  one upon another, and what the most that passes took, on sixteen threads of an AWS m9gd over a table of 44
-  files where it reads one:
+  planned as what it stands for: of `with b as (select a + a as x from t), c as
+  (select x + x as x from b)`, `where x = 8` is planned as `a + a + a + a = 8`,
+  and each such `with` doubles it. So is what a join is made by, what an `order
+  by` with a `limit` orders by, and a `min` or `max` of everything; what is
+  only selected, summed, grouped or made distinct is not. `x between 1 and 2`,
+  `x in (1, 2, 3)` of no more than three values, `coalesce(x, 0)`, `date_part`
+  and `x > all([...])` say their first argument twice or more, and a `case`
+  that tests a column and gives it says it twice. Such a filter is made anew,
+  whole, for each file that is read, on every thread at once, and gone through
+  for each group of its rows: ten `with`s that each clean the column of the one
+  before, in 700 bytes, ended a reader of 8 GiB.
 
-  | each `with` | asked of the last | passes | and took |
+  **So a column that would make a filter long is made first.** Where what a
+  question asks the files by would come to more than 1,000 parts when it is
+  written out (`--max-filter-parts`), the longest of its columns are worked out
+  for each row in the `with` that makes them, and asked then. That is how the
+  question reads, and it is quicker: 59,000 parts take longer for a row than
+  ten steps do. A column that is only selected is made first too where its type
+  takes long to tell, as of `cast(cast(a as varchar) in ('1', '2') as int)`
+  made of itself some eight times. Few questions meet it: of 4,500 made at
+  random as people write them, 21 did, and none of those took a quarter longer
+  for it. For those that do, three things are otherwise:
+  - *Every row is read for what is asked of that column.* What the files know
+    of their own values, and reading the other columns only where the first one
+    holds, is of no use to it. It would seldom have been of any, and what is
+    asked of other columns goes to the files as ever, from the same `where`.
+    Over a table of 118 MiB a rare value looked for in such a column held 48
+    MiB, and none before.
+  - *A value that cannot be made fails the question* (400) in any row that the
+    column is worked out for, and so in one that a `where` over it would have
+    passed by: a `cast` of a text that is no number, or of a number too large
+    for its type. `try_cast` makes a null of it. Of 307,430 questions made up
+    as people and agents write them, of one to eight `with`s, four failed so
+    that are answered otherwise, by a `cast` of 9.2e18 to `bigint` and by the
+    `abs` of the least `bigint` there is; and of 120,139 with every column made
+    first (`--max-filter-parts 1`) 235.
+  - `explain` shows `made_first(...)` about it. It is no function that a
+    question may call.
+
+  How large a question comes to be is reckoned before a plan is made of it,
+  and again before any of it is written out: each operator, column and value
+  once for every level it stands under, what else planning goes over (columns
+  through joins and unions, a filter in each branch of a `union`) at what it
+  takes beside that, and what a column that is made first has under it. The
+  words of a refusal say which was too much and what to ask instead. What
+  passes of `with`s one upon another, unless the reader is told otherwise and
+  at `--max-planning-seconds 10`, and what the most that passes took of one
+  asker, on sixteen threads of an AWS m9gd over a table of 44 files:
+
+  | each `with` | passes at 3 | at 10 | the most of 3 took |
   |---|---|---|---|
-  | `a + a as a`, of a table's column | under a `where` | 16 | 1.6 s, 0.4 GiB |
-  | the same | in a `max`, or an `order by` with a `limit` | 18 | 2.2 s, 1.1 GiB |
-  | `cast(a between a - 1 and a + 1 as int) as a` | in a `max` | 8 | 1.5 s, 1.1 GiB |
-  | `case when a = '' then null else a end as a`, of a table's column | under a `where` | 7 | 0.1 s |
-  | the same | in a `max`, or an `order by` with a `limit` | 15 | 6.7 s, 0.9 GiB |
-  | the same, with `a` in two branches or in two `when`s; in both | under a `where` | 6; 5 | 0.1 s, 0.1 GiB |
-  | the same, with `a` in two branches; in two `when`s; in both | in a `max` | 9 or 10; 10; 8 | 5.6 s, 1.2 GiB; 6.8 s, 1.1 GiB; 4.7 s, 1.0 GiB |
-  | `coalesce(nullif(a, 'x'), 'none') as a`, of a table's column | under a `where` | 7 | 0.1 s |
-  | a `case`, of an attribute (`log_attributes['k']`) | under a `where` | 15 | 4.3 s, 0.9 GiB |
-  | the same, with `a` in two `when`s and in two branches; in two `when`s | under a `where` | 7; 9 | 0.6 s; 1.0 s, 0.3 GiB |
-  | `coalesce(nullif(a, 'x'), 'none') as a`, of an attribute | under a `where` | 9 | 2.7 s, 0.1 GiB |
-  | `coalesce(a, b) as a`, of two attributes | under a `where` | 14 | 3.2 s, 0.7 GiB |
-  | `coalesce(nullif(trim(a), ''), b) as a`, of two attributes | under a `where` | 9 | 2.0 s, 0.1 GiB |
-  | `cast(cast(a as varchar) in ('1', '2') as int) as a` | in an `order by` with a `limit`, a `max` or a `count(distinct a)` | 11 | 6.3 s, 0.1 GiB |
-  | the one before united with itself | `count(*)` | 15 | 3.2 s, 0.7 GiB |
-  | the one before joined with itself (1,023 joins) | anything | 10 | 0.5 s, 0.4 GiB |
-  | a share of a total, `a / (select sum(a) from ...)` | anything | 13 | 8.6 s, 1.0 GiB |
-  | a struct of one column twice | `count(*)`; the struct | 16; 14 | 0.1 s; 2.5 s |
-  | a `with` that stands in the one before | anything | 16 | 0.1 s |
-  | a value of the one before, `(select a from ...)`, in its list or its filter | anything | 21 or 22 | 8 s |
+  | `a + a as a` | 498 | 498 | 0.2 s |
+  | `case when a = '' then null else a end as a`, of a column or of an attribute (`log_attributes['k']`) | 498 | 498 | 0.3 s |
+  | the same with `a` in two `when`s and in two branches | 468 | 498 | 0.4 s |
+  | a `case` of twenty `when`s, `case when a = 'x' then 'y' when ... else a end` | 212 | 388 | 0.5 s |
+  | `cast(a between a - 1 and a + 1 as int) as a` | 332 | 498 | 0.1 s |
+  | `coalesce(nullif(a, 'x'), 'none') as a` | 223 | 412 | 0.1 s |
+  | `coalesce(a, b) as a`, of two attributes | 342 | 498 | 0.1 s |
+  | `coalesce(nullif(trim(a), ''), b) as a`, of two attributes | 201 | 369 | 0.1 s |
+  | `cast(cast(a as varchar) in ('1', '2') as int) as a` | 147 | 308 | 0.1 s |
+  | the one before united with itself | 13 | 15 | 0.7 s |
+  | the one before joined with itself (255 joins, and 1,023) | 8 | 10 | 0.1 s |
+  | a share of a total, `a / (select sum(a) from ...)` | 11 | 13 | 2.4 s |
+  | a value of the one before, `(select a from ...)` | 20 | 22 | 2.6 s |
+  | a `with` that stands in the one before | 16 | 16 | 0.1 s |
 
-  And in one expression: of `coalesce(a, coalesce(b, ...))` and `case when ...
-  else case when ... end end`, of different columns, 19 in one another pass;
-  of `coalesce(coalesce(a, b), c)`, each the first argument of the next, 13
-  that are selected and 12 under a `where`; of `coalesce(nullif(..., ''),
-  'x')` 9; of `x = any (select ...)` and `x >= all (select ...)`, each of
-  which is planned as two selects with all of `x` in both, 10; and of
-  `map(['a'], [...])['a']` 20.
+  500 steps over one another are the most of any question, so 498 is as many as
+  there may be. It is the same whether the last is asked by a `where`, for a
+  `max`, by a list, in an `order by` with a `limit` or joined with itself. At
+  10 the 13 shares of a total took 11 s and 5 GiB.
 
-  **A column that is cleaned and then filtered by** is what an ordinary
-  question meets first. Where a filter compares what is made of one column of
-  the table with a value (`where a = 'x'`, `a in (...)`, `a like ...`,
-  `starts_with(a, 'x')`), or rows are joined by it, fewer steps pass than of
-  anything else. How many goes by how often each says the column, in a `when`
-  and in a `then` alike:
+  And in one expression, where no `with` stands between: of `coalesce(a,
+  coalesce(b, ...))` and `case when ... else case when ... end end`, of
+  different columns, 17 in one another pass; of `coalesce(coalesce(a, b), c)`,
+  each the first argument of the next, 15 that are selected and 14 under a
+  `where`; of `coalesce(nullif(..., ''), 'x')` 6; of `x = any (select ...)` and
+  `x >= all (select ...)`, each of which is planned as two selects with all of
+  `x` in both, 9; and of `map(['a'], [...])['a']` 18. At 10 it is one or two
+  more of each.
 
-  | each `with` cleans `a` by a `case` of | then compared in a `where` | joined with itself | a list of 20 values | a `max`, or an `order by` with a `limit` |
-  |---|---|---|---|---|
-  | one `when`, and `else a` | 7 | 7 | 6 | 15 |
-  | two | 6 | 5 | 5 | 10 |
-  | three | 5 | 4 | 4 | 8 |
-  | five | 4 | 4 | 3 | 6 |
-  | ten | 3 | 3 | 2 | 5 |
-  | twenty | 2 | 2 | 2 | 4 |
-  | one, `then trim(a)`, and `else a` | 6 | 5 | 5 | 9 |
-  | `case a when 'x' then 'y' when ... else a end`, of three | 7 | 6 | 5 | 15 |
-  | the same, of twenty | 6 | 5 | 5 | 14 |
-
-  So a `case` that maps twenty names to others passes twice, one upon another,
-  and three times it is refused. Write the rules as one `case` of more `when`s,
-  which may be thousands; or as `case a when 'x' then 'y' ...` in place of
-  `case when a = 'x' then 'y' ...`, which says the column once for all of them;
-  or join a small table of the names; or filter by the column as the table has
-  it. Of `case`s in one another with no `with` between them some 13 pass. A
-  `min` or a `max` of everything, and an `order by` with a `limit`, ask the
-  files for their rows by a filter too, once there are some to go by, and let
-  more steps pass. Such a filter is made anew, whole, for each file that is
-  read, on every thread at once: each step more takes two to four times the
-  time and the memory. What is only selected, summed or grouped is in no
-  filter: 20 such steps take 0.02 s.
+  A chain of what to fall back on is best written as one, `coalesce(a, b, c)`
+  or `case when ... when ... else ... end`, which may be as long as a question
+  is.
 
   **A step that asks the one before it for a value**, `100.0 * count(*) /
   (select a from step1)`, is planned twice as often for each such step: a
-  funnel of 21 takes 8 s. Join the step before instead (`cross join step1`),
-  which takes 0.2 s for 50 steps, or put the steps under one another with
-  `union all` and take the one before with `lag(a) over (order by step)`, which
-  takes 0.03 s for 100.
+  funnel of 20 takes 2.6 s and is the most. Join the step before instead
+  (`cross join step1`), which takes 0.2 s for 50 steps, or put the steps under
+  one another with `union all` and take the one before with `lag(a) over (order
+  by step)`, which takes 0.03 s for 100.
 
   A funnel of 55 steps, each joined to the one before it and each counted, is
-  answered, and a `cube` of 13 columns: its 8,192 sets are each a group of
-  their own for every row, in each of the reader's threads, and one of 14 over
-  200,000 rows held 4.5 GiB of a reader of 16 threads, one of 16 all of 8 GiB.
-  Sets that are written out hold every column of all of them: 800 sets of one
-  column each, all different, are the most. Filter and clean a column once, in
-  the first `with` that reads the table, and none of these is met. Of some
+  answered, and a `cube` of 11 columns, or 13 at 10: its sets are each a group
+  of their own for every row, in each of the reader's threads. One of 14 over
+  200,000 rows held 4.5 GiB of a reader of 16 threads, and one of 16 all of 8
+  GiB. Sets that are written out hold every column of all of them: 800 sets of
+  one column each, all different, are the most. Filter and clean a column once,
+  in the first `with` that reads the table, and none of these is met. Of some
   4,800 questions of this documentation, the tests and the benchmarks the
   largest comes to 3,029 parts.
 - **A long expression that rows are sorted or grouped by** (`order by a + b +
-  a + ...`, `partition by`, `group by`, `distinct on`, a join's `on`) is
-  planned in no time where it is the first key and nothing is known of the
-  columns beside it, as of a table's. It is gone through again and again, for
-  each of its operators, where something is: where two columns are the same
-  one or one is made of another (`select a, a + 1 as b`), where one it names
-  has one value (`where a = 7`), and where two it names each lead an order, as
-  the numbers a window gives the rows do. Then some 140 columns added up are
-  the most there may be of an `order by` or a `partition by`, 120 where each
-  is multiplied or cast, 160 of what a window orders by and 270 of a `group
-  by`. After another key (`order by b, a + b + ...`) it is gone through so
-  too, whatever is known: some 280 columns added up are the most of a sort
-  there, 235 where a key comes after it, 320 of what a window orders by and
-  215 of a `partition by`; and fewer where each is cast. And it is gone
-  through once more for each step that rows in that order are taken through:
-  where a window numbers them by such a sum, `where n = 1` over it lets some
-  380 columns pass, a join as many, and a `select` that makes a column of
-  another 540. Rows may be put in the order of some 8,200 attributes or other
-  functions, one after another. A row told from others by all its columns put
-  into one text (`row_number() over (partition by service_name, coalesce(cast(a as
-  varchar), '') || '-' || ... order by timestamp_ns desc)`) has some 85 of
-  them. Make such an expression a column in a `select` of its own, with none
-  of the columns it is made of beside it:
+  ...`, `partition by`, `group by`, `distinct on`, a join's `on`) is planned in
+  no time where it is the first key and nothing is known of the columns beside
+  it, as of a table's. It is gone through again and again, for each of its
+  operators, where something is: where two columns are the same one or one is
+  made of another (`select a, a + 1 as b`), where one it names has one value
+  (`where a = 7`), and where two it names each lead an order, as the numbers a
+  window gives the rows do. Then some 100 columns added up are the most there
+  may be of an `order by` or a `partition by`, fewer where each is multiplied
+  or cast, 118 of what a window orders by and 190 of a `group by`. After
+  another key (`order by b, a + b + ...`) it is gone through so too, whatever
+  is known: some 198 columns added up are the most of a sort there, 166 where a
+  key comes after it, 238 of what a window orders by and 153 of a `partition
+  by`; and fewer where each is cast. And it is gone through once more for each
+  step that rows in that order are taken through: where a window numbers them
+  by such a sum, `where n = 1` over it lets some 245 columns pass, a join 264,
+  and 336 a `select` that makes a column of another. A row told from others by
+  all its columns put into one text (`row_number() over (partition by
+  service_name, coalesce(cast(a as varchar), '') || '-' || ... order by
+  timestamp_ns desc)`) has some 67 of them. Make such an expression a column in
+  a `select` of its own, with none of the columns it is made of beside it:
   `select x from (select a + b + ... as x from t) order by x`.
-- **Planning** is not ended when the question's time is over, though its asker
-  is told then, and holds one processor and its memory to its end. So a
-  question is refused before it is planned where that would take long, by what
-  the reader reckons of it: at `--max-planning-seconds 3`, which is what it does
-  unless it is told, most of what comes near a bound takes up to three seconds
-  on an m9gd.4xlarge and holds half a GiB or less, and at 10 two to nine
-  seconds and a GiB, with the allocator's huge pages off as the Kubernetes
-  manifest has them (`MIMALLOC_ALLOW_THP=0`).
-  Looking at a question takes some 0.01 ms.
+- **Many keys** are each looked for among all the others, so twice as many
+  take four times as long. Rows may be put in the order of some 4,300
+  attributes, or 2,400 of what else a function or an operator gives; a window
+  may order them by some 2,000, and a join match them by 500 to 900. What a
+  window parts them by costs most: some 350 keys are the most of a `partition
+  by`, which take three seconds. A `group by` takes thousands. One `select` or
+  `distinct` of 16,000 columns is let through and takes 4 to 6 s.
+- **Planning** takes a processor, and memory that is not counted to the
+  question (`--questions-memory-mib`). So a question is refused before it is
+  planned where that would take long, by what the reader reckons of it: at
+  `--max-planning-seconds 3`, which is what it does unless it is told, most of
+  what comes near a bound takes up to three seconds on an m9gd.4xlarge and
+  holds half a GiB or less, with the allocator's huge pages off as the
+  Kubernetes manifest has them (`MIMALLOC_ALLOW_THP=0`), and at 10 two to nine
+  seconds and a GiB. Looking at a question takes some 0.01 ms, and up to 0.05
+  ms with what is done to plan it.
 
   **It is a reckoning by how a question is written, and no clock and no
-  meter.** It is light on some that name a column several times in each of many
-  steps, and more files take longer and hold more. Over 44 files, nine steps of
-  `coalesce(nullif(a, 1), a)`, counted where `a > 7 as f` is true, took 26 s.
+  meter.** Some questions take twice what is reckoned: 16,000 columns made
+  distinct took 6.3 s where 3 are allowed, 16,000 of which the first few rows
+  are asked 3.7, 8,000 aggregates with a `filter` each 3.4, and a text put
+  together of 992 attributes, with nothing beside it, 5.3. And of the files of
+  a table nothing is reckoned, of which more take longer and hold more (below).
 
-  **At more than 3 one question can end a reader.** It names its
-  column several times in each of many `with`s, by a `case`, or by a `coalesce`
-  or a `nullif`, which are planned as one, takes a second column along, and asks the last for `max(a), max(b)` or for `order by
-  b, a limit 5`: the filter that these ask the files by is made anew for each,
-  on every thread at once. What one asker held, in GiB, of a reader of 8, over
-  64 files on 16 threads, by the most steps that pass at each
-  `--max-planning-seconds` (* over 44 files):
+  **Leave it at 3 where you do not know all who ask.** It was 10 before 1.0.3,
+  and then one question of a few hundred bytes could end a reader of 8 GiB: a
+  `case`, a `coalesce` or a `nullif` that names its column several times in
+  each of some ten `with`s, asked for the `max` of two columns or for the first
+  few in order. Those columns are made first now. Of 29 such spellings, each in
+  as many `with`s as pass and asked in four ways, none held more than 0.2 GiB
+  at 3, nor four at once 0.25; and at 10 none of 179 held half a GiB, in 5,728
+  questions of which the slowest took 6.5 s. These are the spellings that were
+  run, and another may count for less. With `--max-filter-parts 0` no column is
+  made first, and what was so at 10 is so again.
 
-  | each step of `a` | at 10 | at 5 and 4 | at 3 and 2 | at 1 |
-  |---|---|---|---|---|
-  | `case when a > 1 then a + 1 else a end` | 10: ended | 9: 3.1 to 3.9 | 9: 3.1 to 3.9 | 8: 0.8 to 1.1 |
-  | `case when a > 1 then a else a end` | 10: 7.1 to 8.0 | 10: 7.1 to 8.0 (9 at 4) | 9: 1.1 to 1.4* | 8: 0.4 to 0.6* |
-  | `case when a > 1 then a + 1 when a <= 1 then a end` | 8: ended | 8: ended | 7: 1.4 to 1.9 | 7: 1.4 to 1.9 |
-  | `case when a > 5 then a + 1 when a < 0 then a - 1 else a end` | 7: ended | 7: ended | 6: 1.4 to 2.0 | 6: 1.4 to 2.0 |
-  | `case when a > 5 then a + 1 when a < 0 then a - 1 when a <= 5 then a end` | 6: 3.5 to 5.3 | 6: 3.5 to 5.3 | 6: 3.5 to 5.3 | 5: 0.5 to 0.7 |
-  | `coalesce(case when a > 1 then a + 1 end, a)` | 7: ended | 6: 3.9 to 4.2 | 6: 3.9 to 4.2 | 5: 0.4 to 0.6* |
-  | `coalesce(nullif(a, 1), a)` | 10: ended | 9: 3.5 to 6.2 | 9: 3.5 to 6.2 (8 at 2: 1.1 to 1.6) | 8: 1.1 to 1.6 |
+  Beside chains of `with`s, 3 refuses some long lists and sums that 10 answers
+  in a few seconds. The most that pass of each:
 
-  1.0.1 was ended by eight steps of the first, seven of the third and seven or
-  eight of the last. Up to
-  47,000 mentions of the column in all, those of one step multiplied by
-  themselves for each step, all were answered, and from 59,000 on most ended
-  the reader: that is what was seen, and no rule. These are the spellings that
-  were run, and another may count for less.
+  | | at 3 | at 10 |
+  |---|---|---|
+  | columns added up in one expression that is selected; beside another column; and with `where log_attributes['k'] = 'x'` | 1,729; 764; 432 | 1,998; 1,143; 647 |
+  | `coalesce`s of an attribute put together in one text, beside another column; with the same `where`; and in the `partition by` of a window there | 340; 192; 45 | 510; 288; 62 |
+  | values of a list that rows are filtered by; of an attribute | 19,364; 13,693 | 35,355; 24,999 |
+  | joins, each wherever the `with` it is in is named | 450 | 498 one upon another, 1,500 in all |
+  | sets of columns to group by | 3,000 | 10,000 |
+  | keys of an `order by`: attributes; other functions | 4,304; 2,448 | 7,872; 4,512 |
+  | keys of a `partition by` | 352 | 644 |
+  | columns in one text that tells a row from others | 67 | 91 |
 
-  **So 3 is what a reader does unless it is told; it was 10 before 1.0.3.** Leave
-  it so where you do not know all who ask. At 3 none of 28 spellings of this kind ended a
-  reader of 8 GiB when one asked alone, at the most steps that pass, and none
-  of the seven above when four asked at once. Four at once can take all of it:
-  of 60 such tries eight filled it and had askers told 507, all four of them in
-  some. More at once were not tried. It refuses other questions too, that 10
-  answers. Of each row that was
-  tried of the two tables above, one or two steps fewer pass, or as many: five
-  of a `case` of two `when`s under a `where`, for six, and 14 and 16 of `a +
-  a`, for 16 and 18. A list that rows are filtered by may have 19,300 values,
-  and a row be told from others by 66 columns in one text. Of 17,262 questions
-  made up as people and agents write them, 12,374 of them of one to eight
-  `with`s with `case`s, 3 refused none, 2 one and 1 two.
+  What plans hold together is not counted either, so many askers of what comes
+  near a bound may hold more than there is, by what they hold as they run too:
+  of a table joined with itself eight times over in `with`s (255 joins), one is
+  answered in half a second and holds 3.2 GiB, and four at once end a reader of
+  8 GiB. Let fewer ask at once (`--max-questions`), and have a reader whose
+  askers are not trusted answer nobody else.
 
-  What a plan holds is not counted to its question either
-  (`--questions-memory-mib`), so many askers of what comes near a bound may
-  hold more together than there is. Let fewer ask at once (`--max-questions`),
-  and have a reader whose askers are not trusted answer nobody else.
+  **A plan is given up when nobody waits for it**: when its question's time is
+  over, its asker has gone, or it is the one that holds the most as the
+  reader's memory runs full. That is between two of its steps, which is soon
+  for most: of nine questions that would have planned for one second to hours,
+  with every bound lifted and 0.6 s allowed, four gave their processor back
+  within 0.3 s and two within 7 s. The other three were in one step that was
+  still at work 40 s later, and one of those held 9.6 GiB. One step is not
+  ended, whatever it takes, and has a processor and what it holds to its end
+  ([questions left at work](running.md#questions-left-at-work)). Others are
+  answered meanwhile.
 
-  **A plan also holds some 2 kB for each row group of each scan in it**, which
-  none of these bounds counts: a question that reads a table of 5,000 row
-  groups in 500 places (a `union all` of 500 `select`s, or as many subqueries)
-  holds 5 GiB before a row is read, and what refuses it is the mark of the
-  reader's memory (507). Rows are not in that either: a funnel of 40 steps over
-  200,000 rows held 3.2 GiB, as in 1.0.1.
+  **A plan also holds some 1 kB for each row group of each scan in it**, which
+  none of these bounds counts: a question that reads a table of 20,000 row
+  groups in 100 places (a `union all` of 100 `select`s, or as many subqueries)
+  holds 1.4 GiB before a row is read, and takes 2.5 s to plan. What refuses
+  more of them is the mark of the reader's memory (507), at some 150 of a
+  reader of 8 GiB. Before 1.0.3 it was 2 kB, and up to 7 more as the question
+  ran, for figures of each row group that a scan now holds for 256 of them at a
+  time. Rows are not in that either: a funnel of 40 steps over 200,000 rows
+  held 3.2 GiB, as in 1.0.1.
 - **An answer sent whole** is held whole, twice over while the reply is made
   of it, so it has a most in bytes as in rows. What is counted is the text of
   `rows` as it is sent, what lists, structs and maps hold among it. The text

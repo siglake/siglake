@@ -391,7 +391,7 @@ struct Common {
     /// words say what of it is too much. A reckoning, and no meter: most of
     /// what comes near it holds half a GiB or less while it is planned, with
     /// the allocator's huge pages off, and some questions hold several times
-    /// that; more as this is raised. Each scan in a plan holds some 2 kB beside
+    /// that; more as this is raised. Each scan in a plan holds some 1 kB beside
     /// that for each row group of its table. A plan that is being made is ended
     /// between two of its steps, by --max-seconds too, and not within one, which
     /// has a processor and what it holds to its end. 0: a question is planned
