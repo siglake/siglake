@@ -145,7 +145,7 @@ pub const FLOOR: u64 = 1 << 30;
 /// | **0.1** | **0.9 GiB** |
 /// | 0.25 | 2.1 GiB |
 /// | 0.5 | 2.9 GiB |
-/// | 1 | 5.2 GiB |
+/// | 1 | 8.0 GiB, and one refused for memory (507) |
 ///
 /// Of 256 questions as people ask them of logs none is over it: 191 of them
 /// are asked in parts at 0.1 as at 1. Of 98 that were made to be large (a key
@@ -829,7 +829,7 @@ impl Opening {
         match heard(self.silent, self.reply.chunk()).await?.map_err(NoPart::failed)? {
             Some(bytes) => {
                 let mut plain = Vec::with_capacity(bytes.len());
-                self.opens.take(self.reply.status.to_string().as_bytes(), &bytes, &mut plain).map_err(NoPart::peers)?;
+                self.opens.take(self.reply.status.to_string().as_bytes(), &bytes, &mut plain).map_err(|changed| NoPart::of(Lacks::Secret, changed))?;
                 Ok(Some(plain))
             }
             None if self.opens.whole() => Ok(None),
@@ -923,7 +923,8 @@ pub(crate) enum Lacks {
     Certificate,
     /// Nothing came of it for as long as a peer may be silent.
     Word,
-    /// It does not take this reader for one of its deployment.
+    /// It does not take this reader for one of its deployment, or does not
+    /// show that it is one; or what came of it was not sealed by one.
     Secret,
     /// It has no place for the part, or is not ready.
     Place,
@@ -967,7 +968,7 @@ impl Lacks {
             Lacks::Reach => "it was not reached",
             Lacks::Certificate => "there is no TLS session with it",
             Lacks::Word => "it does not answer",
-            Lacks::Secret => "it does not take this reader for one of its deployment: were both started with one secret (--peer-secret)?",
+            Lacks::Secret => "one of the two does not show the other that it has this deployment's secret, or what came was not sealed with it: were both started with one (--peer-secret), and does the address lead to the peer itself?",
             Lacks::Place => "it has no place for one",
             Lacks::Version => "it refused the part",
             Lacks::Time => "it had not answered when the question's time was over",
@@ -2601,7 +2602,9 @@ mod tests {
                 reply
             });
             let none = one(asks(takes)).await.expect_err("a part that was changed");
-            assert!(!none.lacks.is_the_questions(), "byte {at}: {none}");
+            // Told as what it is: but where a piece's length is what was changed, the reply may only seem to be cut short.
+            let of_a_length = frames.iter().scan(0, |begins, frame| Some(std::mem::replace(begins, *begins + frame.len() + 20))).any(|begins| (begins..begins + 4).contains(&at));
+            assert!(none.lacks == Lacks::Secret || of_a_length && none.lacks == Lacks::Answer, "byte {at}: {none}");
         }
         // Nor does it end sooner than its reader ended it.
         let (takes, _) = between(replies(frames.clone(), frames.len()), hyper::Method::POST, move |reply| reply[..long - frames[3].len() - 20].to_vec());

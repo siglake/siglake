@@ -1889,7 +1889,7 @@ no asking. Above it, what is first done with the table's rows decides:
 | the latest or the earliest few rows by the table's time; a few rows whichever come first (`limit` with no order) | The asked reader's own. It reads only the files that can hold them, or stops when it has them, where every part would find as many of its own. |
 | rows with no count to stop at, sorted or not; a window; an aggregate that takes its rows in an order (`array_agg(body order by timestamp)`) | The asked reader's own: every row would cross to it. |
 | two tables, or one table read twice | The asked reader's own. Rows given in the question itself (`values`) are no table: a table set against those is asked in parts as above. |
-| one that is long to plan: more than a tenth of a second, as a reader reckons it (`--max-planning-seconds`), as a key put together of 40 columns or 500 `not like`s are | The asked reader's own: each reader would make a plan of the whole question for its part, and hold what that takes, which nothing counts. At this no reader was seen to hold more than 0.9 GiB for such a question, where one of a second had three readers hold 4.0 to 5.2 GiB each. No setting moves it. |
+| one that is long to plan: more than a tenth of a second, as a reader reckons it (`--max-planning-seconds`), as a key put together of 40 columns or 500 `not like`s are | The asked reader's own: each reader would make a plan of the whole question for its part, and hold what that takes, which nothing counts. At this no reader was seen to hold more than 0.9 GiB for such a question, where one of a second had readers of 8 GiB hold up to all of it. No setting moves it. |
 | `explain` and `explain analyze` | The asked reader's own: they tell of its plan, as it would be without peers. |
 | one row of a whole table that its list of files answers: `select count(*) from acme.logs` | The asked reader's own, with no row read. |
 
@@ -1959,11 +1959,12 @@ there are parts.
   One of which nothing comes for `--peers-silent-seconds` (3 unless told) is
   taken to be gone: its machine is, or it stands still, or the network
   between the two is cut, or every thread it answers parts with, or every
-  thread it answers its own askers with, is in a turn that does not end. The part is lost then, as below: the question has
-  waited no longer than that for the reader, and those that follow are
-  asked of the others only. A reader that was not reached or fell silent is
-  asked every 5 seconds, aside from any question, whether it is there, and
-  is asked for parts again once it says so.
+  thread it answers its own askers with, is in a turn that does not end.
+  The part is lost then, as below: the question has waited no longer than
+  that for the reader, and those that follow are asked of the others only. A
+  reader that was not reached or fell silent is asked every 5 seconds, aside
+  from any question, whether it is there, and is asked for parts again once
+  it says so.
 - **Lost before any of its rows was taken.** The same: the asked reader
   runs it.
 - **Lost when some of its rows had been taken.** What was worked out of
@@ -2010,8 +2011,8 @@ What that keeps, and what it does not:
   its log and `siglake_query_parts_not_given{why="secret"}` say so. They
   learn no secret, token, question or row, and can put no answer in a peer's
   place: what they change or make up is not opened, and is a part that did
-  not come. They can lay down a question's bytes and open them if they come
-  by the secret later.
+  not come. They can keep what they heard, and open it if they come by the
+  secret later.
 - **Whoever has the secret** may read every table of every reader of the
   deployment, and may answer in a peer's place: a reader takes the word of
   one that has it for what a question's asker may read. Keep it as a token
@@ -2068,7 +2069,7 @@ And of what it answered for them:
 | `siglake_query_parts_left_at_work` | parts that were let go of and that one of those threads is still in a turn of, half a second later: with as many as it has of them it answers no part. They are not among `siglake_query_questions_left_at_work`, and `/healthz` says nothing of them: the reader's own askers have all its threads |
 | `siglake_query_versions_for_parts_bytes` | what the versions hold that it keeps for them, of all tables, as it reckons them (`--parts-versions-mib` at the most) |
 | `siglake_query_parts_for_peers` | parts of other readers' questions among `siglake_query_questions`: those that ended here, answered or not |
-| `siglake_query_parts_refused` | parts among `siglake_query_questions_refused`: no place for one, the token, another release, a version it no longer has |
+| `siglake_query_parts_refused` | parts among `siglake_query_questions_refused`: no place for one, a table that the question's asker may not read, another release, a version it no longer has |
 | `siglake_query_parts_refused_without_secret` | requests at `/peer` that did not show that they were a peer's: begun as nothing, and counted nowhere else |
 
 `/stats` says of each table how parts were asked at other versions than the
