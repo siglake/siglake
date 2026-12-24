@@ -1563,11 +1563,12 @@ impl Streaming {
     /// sources': the parts of the merged one being filled, waiting and on
     /// their way; of each source all of a small one, and of a larger one
     /// what is at hand and on its way of its four sections, taken as a
-    /// quarter of the index each; and, with nowhere to put them by, the
-    /// sections of the merged index that wait their turn, which are under
-    /// half of it. The buckets of a source's keys are read the same way,
-    /// before its sections and in steps no longer than theirs, and the
-    /// merged file's keys are put by and let go before a section waits.
+    /// quarter of the index each; and, with nowhere to put them by but in
+    /// memory ([`in_memory`]), the sections of the merged index that wait
+    /// their turn, which are under half of it. The buckets of a source's keys
+    /// are read the same way, before its sections and in steps no longer than
+    /// theirs, and the merged file's keys are put by and let go before a
+    /// section waits.
     pub(crate) fn index_held_bytes(&self, sources: impl Iterator<Item = u64>) -> u64 {
         let (least, most) = self.index_step_bytes;
         let (mut ahead, mut all) = (0u64, 0u64);
@@ -1577,7 +1578,7 @@ impl Streaming {
             all += size;
         }
         let sent = if all > 0 { (self.index_uploads as u64 + 2) * self.index_upload_bytes as u64 } else { 0 };
-        sent + ahead + if self.scratch.is_some() { 0 } else { all / 2 }
+        sent + ahead + if self.scratch.is_some_and(|dir| !in_memory(dir)) { 0 } else { all / 2 }
     }
 }
 
@@ -2381,8 +2382,8 @@ fn merged_index(heads: &[Head<'_>], shape: Shape) -> Result<(Vec<u8>, u64)> {
 /// directory for such, and memory where they have none.
 enum KeysTape {
     Held(crate::keys::Held),
-    Writing(std::io::BufWriter<std::fs::File>),
-    Reading(std::io::BufReader<std::fs::File>),
+    Writing(std::io::BufWriter<index::ScratchFile>),
+    Reading(std::io::BufReader<index::ScratchFile>),
     /// Between the two, and after a failure.
     Lost,
 }
@@ -6733,13 +6734,19 @@ pub(crate) mod tests {
         let held = Streaming::default().held_bytes();
         assert_eq!(held, 160 << 20);
         let sent = 48 << 20;
-        assert_eq!(crate::merger::need_of(&task), held + sent + 20);
+        // And what waits its turn where what is put by is in memory, as it
+        // may be where this runs.
+        let waits = |all: u64| if scratch().is_some_and(|dir| !in_memory(dir)) { 0 } else { all / 2 };
+        assert_eq!(crate::merger::need_of(&task), held + sent + 20 + waits(20));
         let task = Task { manifests: Vec::new(), outputs: vec![vec![file(100, Some(20)), file(50, None)], vec![file(7, Some(3))]], old: true, fold: false, bound: false };
-        assert_eq!(crate::merger::need_of(&task), 2 * (held + sent) + 23);
+        assert_eq!(crate::merger::need_of(&task), 2 * (held + sent) + 23 + waits(20) + waits(3));
         // With nowhere to put them by, the sections that wait are held.
         let holding = Streaming { scratch: None, ..Streaming::default() };
         assert_eq!(holding.index_held_bytes([20 << 20, 5 << 20].into_iter()), sent + 12 * ((20 << 20) / 64) + 12 * (256 << 10) + (25 << 20) / 2);
-        assert_eq!(Streaming::default().index_held_bytes([700 << 20].into_iter()), sent + (48 << 20));
+        for dir in ["/", "/dev/shm"].map(std::path::Path::new) {
+            let put_by = Streaming { scratch: Some(dir), ..Streaming::default() };
+            assert_eq!(put_by.index_held_bytes([700 << 20].into_iter()), sent + (48 << 20) + if in_memory(dir) { 350 << 20 } else { 0 }, "{}", dir.display());
+        }
     }
 
     /// A merge that reads its sources from the store and finds their rows

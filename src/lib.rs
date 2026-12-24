@@ -21,6 +21,7 @@ pub mod events;
 pub mod fold;
 pub mod faults;
 pub mod heap;
+pub mod held;
 pub mod iceberg;
 pub mod index;
 pub mod keys;

@@ -24,6 +24,7 @@ use bytes::Bytes;
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::batch::{date_of_day, day_runs, late_rows, BatchInfo, Partition, Shape};
+use crate::held::Held;
 use crate::index::{self, IndexSet};
 use crate::metrics::Metrics;
 use crate::otlp::Rows;
@@ -222,6 +223,9 @@ pub struct PipelineConfig {
     /// The count of the workers that hold rows, where the tables of one
     /// server share it ([`Busy`]). Its own, when `None`.
     pub busy: Option<Arc<Busy>>,
+    /// The memory that the server's tables are held to together. `None`
+    /// for a pipeline by itself that is held to none.
+    pub held: Option<Arc<Held>>,
     /// A worker that joined for a backlog ends when nothing has waited for
     /// it for this long, and begins again with the next backlog: the
     /// threads of a table follow what it is sent. Zero keeps every worker
@@ -358,6 +362,7 @@ impl Default for PipelineConfig {
             late_files: true,
             repeated_maps: true,
             busy: None,
+            held: None,
             leave: LEAVE,
             column_bytes: crate::room::BATCH_BYTES,
             mended: None,
@@ -534,7 +539,8 @@ impl Turns {
     /// The worker holds rows from then on, and is counted so
     /// ([`Turns::written`] when it has written them out).
     ///
-    /// `rest` is called once if none has come after [`REST`]: a worker
+    /// `rest` is called once if none has come after [`REST`], or if the
+    /// server's memory has no room for a batch of this worker: a worker
     /// keeps room for a batch like its last, and the strings it has met,
     /// and one that has nothing to do is to hold neither. The workers that
     /// joined for a backlog would otherwise each keep a batch's worth for
@@ -543,7 +549,7 @@ impl Turns {
     /// A worker other than the first has [`NoMore::Left`] when nothing has
     /// waited for it for [`Turns::leave`]: it is to end, and the queue's
     /// next reaching its depth begins it again.
-    fn first<T>(&self, id: usize, rx: &flume::Receiver<T>, rest: &mut dyn FnMut()) -> Result<T, NoMore> {
+    fn first<T>(&self, id: usize, rx: &flume::Receiver<T>, rest: &mut dyn FnMut(), holds: &mut crate::held::Batch) -> Result<T, NoMore> {
         let depth = Turns::depth(id);
         if depth == 0 {
             return match rx.recv_timeout(REST) {
@@ -576,20 +582,31 @@ impl Turns {
                 return Err(NoMore::Left);
             }
             if rx.len() >= depth && self.stays(rx, depth) {
-                if !self.busy.try_begin() {
+                let room = holds.joins();
+                if !(room && self.busy.try_begin()) {
                     // As many of the server's workers hold rows as may,
-                    // those of its other tables among them: look again
-                    // when some have had time to write theirs out.
+                    // those of its other tables among them, or as its
+                    // memory has room for: look again when some have had
+                    // time to write theirs out. One that memory has no
+                    // room for keeps none meanwhile.
+                    holds.ended();
+                    if !room && !std::mem::replace(&mut rested, true) {
+                        rest();
+                    }
                     std::thread::park_timeout(Duration::from_millis(5));
                     continue;
                 }
                 match rx.try_recv() {
                     Ok(segment) => return Ok(segment),
                     Err(flume::TryRecvError::Disconnected) => {
+                        holds.ended();
                         self.busy.end();
                         return Err(NoMore::Closed);
                     }
-                    Err(flume::TryRecvError::Empty) => self.busy.end(),
+                    Err(flume::TryRecvError::Empty) => {
+                        holds.ended();
+                        self.busy.end();
+                    }
                 }
             }
             // Say so before looking again, so that a sender that queues
@@ -857,11 +874,16 @@ impl Worker {
         let mut batch_rows = self.cfg.batch_rows;
         // Whether this worker is counted among those that hold rows.
         let mut counted = false;
+        // What it holds, in the count of the server's.
+        let mut holds = self.cfg.held.clone().unwrap_or_else(|| Held::none(m.clone())).batch();
 
         loop {
             let idle = Instant::now();
             let received = match oldest {
-                Some(t) => self.rx.recv_timeout(self.cfg.max_batch_age.saturating_sub(t.elapsed())),
+                Some(t) => {
+                    holds.rests();
+                    self.rx.recv_timeout(self.cfg.max_batch_age.saturating_sub(t.elapsed()))
+                }
                 None => {
                     if std::mem::take(&mut counted) {
                         self.turns.written();
@@ -873,7 +895,7 @@ impl Worker {
                         scratch = index::Scratch::default();
                         m.workers_rested.fetch_add(1, Relaxed);
                     };
-                    match self.turns.first(self.id, &self.rx, &mut rest) {
+                    match self.turns.first(self.id, &self.rx, &mut rest, &mut holds) {
                         Ok(segment) => {
                             counted = true;
                             Ok(segment)
@@ -889,7 +911,7 @@ impl Worker {
             };
             m.idle_ns.fetch_add(idle.elapsed().as_nanos() as u64, Relaxed);
 
-            let mut closed = false;
+            let (mut closed, mut ends) = (false, false);
             match received {
                 Ok(segment) => {
                     m.queue_depth.fetch_sub(1, Relaxed);
@@ -925,7 +947,8 @@ impl Worker {
                             // Said of a request that fills them by itself.
                             let alone = more > 0 && batch.rows() == more;
                             m.decode_ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
-                            self.flush_or_stop(&mut batch, &mut tokens, &mut open, true, &mut size_hint, &mut scratch, &mut batch_rows);
+                            holds.holds(crate::held::of_rows(batch.raw_bytes(), batch.bytes(), batch.rows()));
+                            self.flush_or_stop(&mut batch, &mut holds, &mut tokens, &mut open, true, &mut size_hint, &mut scratch, &mut batch_rows);
                             // A batch is reckoned with a resource's attributes
                             // kept once, whatever this server is told
                             // (`--repeated-maps`): so they are from here on.
@@ -974,6 +997,7 @@ impl Worker {
                     // This frees the payloads and their permit; only the
                     // claim on the WAL file lives on.
                     drop((payloads, permit));
+                    ends = holds.holds(crate::held::of_rows(batch.raw_bytes(), batch.bytes(), batch.rows()));
                 }
                 Err(flume::RecvTimeoutError::Timeout) => {}
                 Err(flume::RecvTimeoutError::Disconnected) => closed = true,
@@ -984,8 +1008,11 @@ impl Worker {
                 // Before a request finds no room and is cut in two.
                 || batch.bytes() + self.cfg.column_bytes / 16 >= crate::room::may_hold(batch.raw_bytes(), self.cfg.column_bytes);
             let aged = oldest.is_some_and(|t| t.elapsed() >= self.cfg.max_batch_age);
-            if batch.rows() > 0 && (full || aged || closed || open.is_some()) {
-                self.flush_or_stop(&mut batch, &mut tokens, &mut open, false, &mut size_hint, &mut scratch, &mut batch_rows);
+            if batch.rows() > 0 && (full || aged || closed || ends || open.is_some()) {
+                if ends && !(full || aged) {
+                    m.batches_cut_by_memory.fetch_add(1, Relaxed);
+                }
+                self.flush_or_stop(&mut batch, &mut holds, &mut tokens, &mut open, false, &mut size_hint, &mut scratch, &mut batch_rows);
                 oldest = None;
                 share = 1.0;
             }
@@ -1000,8 +1027,8 @@ impl Worker {
 
     /// [`Worker::flush`], which is not to fail.
     #[allow(clippy::too_many_arguments)]
-    fn flush_or_stop(&self, builder: &mut Rows, tokens: &mut Vec<SegmentToken>, open: &mut Option<Arc<BatchTokens>>, more: bool, size_hint: &mut usize, scratch: &mut index::Scratch, batch_rows: &mut usize) {
-        if let Err(err) = self.flush(builder, tokens, open, more, size_hint, scratch, batch_rows) {
+    fn flush_or_stop(&self, builder: &mut Rows, holds: &mut crate::held::Batch, tokens: &mut Vec<SegmentToken>, open: &mut Option<Arc<BatchTokens>>, more: bool, size_hint: &mut usize, scratch: &mut index::Scratch, batch_rows: &mut usize) {
+        if let Err(err) = self.flush(builder, holds, tokens, open, more, size_hint, scratch, batch_rows) {
             // Nothing sensible can continue from a failed encode: the rows
             // are acknowledged. Stop the process so the WAL replays them.
             eprintln!("worker {}: flush failed: {err:#}", self.id);
@@ -1016,6 +1043,7 @@ impl Worker {
     fn flush(
         &self,
         builder: &mut Rows,
+        holds: &mut crate::held::Batch,
         tokens: &mut Vec<SegmentToken>,
         open: &mut Option<Arc<BatchTokens>>,
         more: bool,
@@ -1038,6 +1066,8 @@ impl Worker {
                 tests::GAVE_BACK.set(tests::GAVE_BACK.get() + 1);
             }
         };
+        // No more batches are written at one time than there is room for.
+        let mut writing = holds.writes();
         let (batch, info) = builder.finish();
         if self.cfg.stage == Stage::Decode {
             let_go(tokens);
@@ -1121,8 +1151,9 @@ impl Worker {
                 (1..files).for_each(|_| shared.another());
                 shared
             }
-            None => BatchTokens::new(std::mem::take(tokens), files, Some(self.uploader.place(logged))),
+            None => BatchTokens::new(std::mem::take(tokens), files, Some(self.uploader.place(logged, &mut || writing.aside()))),
         });
+        writing.back();
         if more {
             open.clone_from(&shared);
         }
@@ -1222,10 +1253,17 @@ impl Worker {
             // A worker whose file waits for as long as the store refuses its
             // table's is none of those that hold rows meanwhile: it would
             // else leave the server's other tables one worker each.
-            self.uploader.submit(job, &|aside| match aside {
+            if parts.is_empty() {
+                writing.done();
+            }
+            let busy = |aside: bool| match aside {
                 true => self.turns.busy.end(),
                 false => self.turns.busy.begin(),
-            });
+            };
+            self.uploader.submit(job, &busy, &mut || writing.aside());
+            if !parts.is_empty() {
+                writing.back();
+            }
             #[cfg(test)]
             if stands_still_after(&self.cfg.table).is_some_and(|(_, files)| self.uploader.handed.lock().unwrap().len() >= files) {
                 loop {
@@ -1441,6 +1479,41 @@ mod tests {
         }
     }
 
+    /// Where a server's other parts leave its batches little room they are
+    /// smaller, as many as it takes, and hold every row once; and where they
+    /// leave enough, or nobody asked for a bound, one batch takes all.
+    #[test]
+    fn a_batch_ends_sooner_where_the_server_holds_as_much_as_it_may() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        // Twenty requests of 100 rows, some 30 KB each as they are counted.
+        let request = Bytes::from(crate::room::tests::request(Shape::Otel, 100, 100, &[]));
+        let one = crate::held::of_rows(request.len(), request.len(), 100);
+        for (most, others, cut) in [(0, 0, false), (200 * one, 0, false), (200 * one, 160 * one, true), (200 * one, 1_000 * one, true)] {
+            let (mut worker, metrics, files) = worker_alone(&rt, PipelineConfig::default());
+            worker.cfg.held = Some(Held::new(most, metrics.clone(), move || others));
+            let (tx, rx) = flume::bounded(32);
+            worker.rx = rx;
+            for number in 0..20u8 {
+                metrics.queue_depth.fetch_add(1, Relaxed);
+                let payloads = vec![request.clone()];
+                tx.send(Segment { from: Vec::new(), keys: vec![[number; 16]], bytes: request.len(), records: 100, payloads, created: Instant::now(), wal_path: Some(PathBuf::from(format!("segment-{number}"))), logged: 10, permit: None, synced: None }).unwrap();
+            }
+            drop(tx);
+            worker.run();
+            let mut keys: Vec<[u8; 16]> = Vec::new();
+            let (mut stored, mut rows) = (0, 0);
+            while rows < 2_000 {
+                let file = files.recv_timeout(Duration::from_secs(10)).expect("a file");
+                (stored, rows) = (stored + 1, rows + file.rows);
+                keys.extend(file.tokens.take_keys());
+            }
+            assert_eq!((rows, keys.len()), (2_000, 20), "{most} {others}");
+            assert_eq!(stored > 1, cut, "{stored} files of {most} less {others}");
+            assert_eq!(metrics.batches_cut_by_memory.load(Relaxed) > 0, cut);
+            assert!(files.is_empty() && metrics.batches_held_bytes.load(Relaxed) == 0);
+        }
+    }
+
     /// What a request's rows hold more than was sent is cut at a quarter of
     /// what a batch may hold: a long name that is said once, and links that
     /// say nothing. What was sent is not, up to that most. And a request that
@@ -1613,11 +1686,8 @@ mod tests {
         words.iter().map(|word| if word.len() > 16 { index::LONG_TERM_COUNTS as u64 } else { 1 }).sum()
     }
 
-    /// One flush of `rows`, each a time and a text: the files it made in
-    /// the order the worker made them, the files their commit waits for,
-    /// and the files the batch counted at each hand-over.
-    fn flush_of(worker: &Worker, files: &flume::Receiver<crate::sink::StoredFile>, rows: &[(i64, String)], batch_rows: &mut usize) -> (Vec<Made>, usize, Vec<usize>) {
-        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    /// The rows of a batch, each a time and a text.
+    fn batch_of(worker: &Worker, rows: &[(i64, String)]) -> Rows {
         let mut batch = worker.fresh();
         let Rows::Otel(_, b) = &mut batch else { panic!("a table of logs") };
         for (ts, text) in rows {
@@ -1640,7 +1710,16 @@ mod tests {
             b.log_attrs.end_row();
             b.event_name.push(b"");
         }
-        worker.flush(&mut batch, &mut Vec::new(), &mut None, false, &mut 0, &mut index::Scratch::default(), batch_rows).unwrap();
+        batch
+    }
+
+    /// One flush of `rows`, each a time and a text: the files it made in
+    /// the order the worker made them, the files their commit waits for,
+    /// and the files the batch counted at each hand-over.
+    fn flush_of(worker: &Worker, files: &flume::Receiver<crate::sink::StoredFile>, rows: &[(i64, String)], batch_rows: &mut usize) -> (Vec<Made>, usize, Vec<usize>) {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        let mut batch = batch_of(worker, rows);
+        worker.flush(&mut batch, &mut Held::none(worker.metrics.clone()).batch(), &mut Vec::new(), &mut None, false, &mut 0, &mut index::Scratch::default(), batch_rows).unwrap();
         let handed = std::mem::take(&mut *worker.uploader.handed.lock().unwrap());
         let (mut made, mut waits_for, mut got) = (Vec::new(), 0, 0);
         while got < rows.len() as u64 {
@@ -1664,6 +1743,66 @@ mod tests {
         // which the worker gives them as it makes them.
         made.sort_by_key(|file| file.path.rsplit('-').next().map(str::to_string));
         (made, waits_for, handed)
+    }
+
+    /// Where one batch is written at a time, a worker that waits with its
+    /// rows in hand is waited for by no other: for its batch's place among
+    /// what waits for a commit, and for the store to take the files it sent.
+    #[test]
+    fn a_worker_that_waits_for_a_commit_or_the_store_holds_up_no_other_batch() {
+        use crate::sink::{tests::Sent, UploadOptions, Waiting};
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        for by_the_store in [false, true] {
+            let partition = if by_the_store { Partition::Day } else { Partition::None };
+            let (mut worker, metrics, _) = worker_alone(&rt, PipelineConfig { partition, ..PipelineConfig::default() });
+            let (done, files) = flume::unbounded();
+            // One batch may wait for its commit; or one file be on its way
+            // to a store that refuses it, the first of three.
+            let (store, sent) = Sent::over(u64::MAX);
+            sent.refusing.store(by_the_store, Relaxed);
+            let waiting = Waiting::new(if by_the_store { 1 << 10 } else { 1 }, 0, if by_the_store { 1 } else { 1 << 10 });
+            worker.uploader = Arc::new(Uploader::new(rt.handle().clone(), by_the_store.then_some(store), &UploadOptions::default(), metrics.clone(), done, waiting));
+            let rows: Vec<(i64, String)> = (0..300).map(|row| (T0 + if by_the_store { row as i64 % 3 * crate::batch::DAY_NS } else { 0 }, text_of(row, 3))).collect();
+            let held = Held::new(1, metrics.clone(), || 0);
+            let flush = || {
+                let mut holds = held.batch();
+                assert!(holds.holds(100 << 10));
+                worker.flush(&mut batch_of(&worker, &rows), &mut holds, &mut Vec::new(), &mut None, false, &mut 0, &mut index::Scratch::default(), &mut 100_000).unwrap();
+            };
+            // The first of two batches is stored, and waits for its commit.
+            let first = (!by_the_store).then(|| {
+                flush();
+                files.recv_timeout(Duration::from_secs(30)).expect("the first batch's file")
+            });
+            let (sorted, encoded) = (metrics.sort_ns.load(Relaxed), metrics.files_encoded.load(Relaxed));
+            std::thread::scope(|scope| {
+                let waits = scope.spawn(flush);
+                let within = |is: &dyn Fn() -> bool| {
+                    let began = Instant::now();
+                    while !is() && began.elapsed() < Duration::from_secs(20) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    is()
+                };
+                let waited = within(&|| metrics.sort_ns.load(Relaxed) > sorted && (!by_the_store || metrics.files_encoded.load(Relaxed) == encoded + 2));
+                std::thread::sleep(Duration::from_millis(100));
+                let other = scope.spawn(|| {
+                    let mut other = held.batch();
+                    other.holds(100 << 10);
+                    drop(other.writes());
+                });
+                let went = within(&|| other.is_finished()) && !waits.is_finished();
+                // Whatever came of it, the worker goes on now.
+                sent.refusing.store(false, Relaxed);
+                drop(first);
+                assert!(waited && went, "by the store {by_the_store}: another batch waits for a worker that waits");
+            });
+            let mut stored = 0;
+            while stored < 300 {
+                stored += files.recv_timeout(Duration::from_secs(60)).expect("a file").rows;
+            }
+            assert_eq!((stored, metrics.batches_held_bytes.load(Relaxed)), (300, 0));
+        }
     }
 
     /// A flush lets go of its rows as they arrived once it has them in order,
@@ -2088,7 +2227,7 @@ mod tests {
                         let (rx, turns, took, busy, most) = (rx.clone(), turns.clone(), took.clone(), busy.clone(), most.clone());
                         std::thread::spawn(move || {
                             *turns.threads[id].lock().unwrap() = Some(std::thread::current());
-                            while turns.first(id, &rx, &mut || {}).is_ok() {
+                            while turns.first(id, &rx, &mut || {}, &mut Held::none(Default::default()).batch()).is_ok() {
                                 most.fetch_max(busy.now(), SeqCst);
                                 took[id].fetch_add(1, SeqCst);
                                 std::thread::sleep(Duration::from_millis(10));
@@ -2126,6 +2265,30 @@ mod tests {
         assert_eq!(busy.now(), 0);
     }
 
+    /// A worker that would join for a backlog and that memory has no room
+    /// for lets go at once of what it keeps for its next batch, and begins
+    /// when there is room.
+    #[test]
+    fn a_worker_that_memory_has_no_room_for_keeps_nothing_meanwhile() {
+        let others = Arc::new(AtomicU64::new(900 << 10));
+        let theirs = others.clone();
+        let held = Held::new(1000 << 10, Default::default(), move || theirs.load(Relaxed));
+        let mut first = held.batch();
+        first.holds(100 << 10);
+        let (tx, rx) = flume::bounded::<usize>(64);
+        let turns = Turns::new(2, Busy::new(2));
+        (0..BACKLOG).for_each(|n| tx.send(n).unwrap());
+        let rested = AtomicUsize::new(0);
+        let (began, let_go, took) = std::thread::scope(|scope| {
+            let waits = scope.spawn(|| turns.first(1, &rx, &mut || { rested.fetch_add(1, SeqCst); }, &mut held.batch()));
+            std::thread::sleep(REST / 10);
+            let (began, let_go) = (waits.is_finished(), rested.load(SeqCst));
+            others.store(0, Relaxed);
+            (began, let_go, waits.join().unwrap())
+        });
+        assert_eq!((began, let_go, took.ok(), rested.load(SeqCst)), (false, 1, Some(0), 1));
+    }
+
     #[test]
     fn a_trickle_is_one_workers_and_a_backlog_is_shared() {
         let (tx, rx) = flume::bounded::<u32>(64);
@@ -2137,7 +2300,7 @@ mod tests {
                 let (rx, turns, took, slow) = (rx.clone(), turns.clone(), took.clone(), slow.clone());
                 std::thread::spawn(move || {
                     *turns.threads[id].lock().unwrap() = Some(std::thread::current());
-                    while turns.first(id, &rx, &mut || {}).is_ok() {
+                    while turns.first(id, &rx, &mut || {}, &mut Held::none(Default::default()).batch()).is_ok() {
                         took[id].fetch_add(1, SeqCst);
                         if slow.load(SeqCst) {
                             std::thread::sleep(Duration::from_millis(60));

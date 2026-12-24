@@ -81,6 +81,13 @@ pub struct EngineArgs {
     /// one worker in 3 GiB, 438 with three in 9).
     #[arg(long)]
     pub batch_mb: Option<usize>,
+    /// The MiB that a server's requests, batches, files on their way and
+    /// merges may hold together before its batches end sooner and wait for
+    /// one another to be written: unless told, three quarters of the memory
+    /// the process may use less 16 MiB for each worker. While what is held is
+    /// less this changes nothing. 0 for no such bound.
+    #[arg(long)]
+    pub ingest_memory_mb: Option<usize>,
     /// The most different terms the text of one row group of a file may
     /// hold (a file is one row group unless --row-group-rows is under the
     /// rows of a batch, or long values of its resources or scopes end one
@@ -566,6 +573,7 @@ pub struct Engine {
     pub store: Option<Store>,
     /// The runtime merges behind ingest run on, when there are any.
     merge_rt: Option<Arc<Threads>>,
+    held: Arc<crate::held::Held>,
     #[cfg(test)]
     pub(crate) places: crate::merger::Places,
 }
@@ -623,6 +631,7 @@ impl Drop for Threads {
 #[derive(Clone)]
 pub struct Shared {
     busy: Arc<crate::pipeline::Busy>,
+    held: Arc<crate::held::Held>,
     merge_places: crate::merger::Places,
     waiting: Arc<crate::sink::Waiting>,
     io: Arc<Threads>,
@@ -644,13 +653,29 @@ fn waiting(args: &EngineArgs) -> Arc<crate::sink::Waiting> {
     crate::sink::Waiting::new(args.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB), args.merge_keep_mb << 20, args.max_uploads_mb).refusing_at(args.refused_uploads_mb)
 }
 
+/// What the ingest side of a server may hold (`--ingest-memory-mb`), and
+/// what the parts of it that the engine knows of do.
+fn held(args: &EngineArgs, metrics: &Arc<Metrics>, places: &crate::merger::Places, waiting: &Arc<crate::sink::Waiting>) -> Arc<crate::held::Held> {
+    let most = args.ingest_memory_mb.map_or_else(|| crate::held::allowance(crate::metrics::memory_bytes(), args.workers), |mib| (mib as u64) << 20);
+    let (kept, asked, on_their_way) = (metrics.clone(), places.clone(), waiting.clone());
+    let held = crate::held::Held::new(most, metrics.clone(), move || {
+        let files = [&kept.merge_held_bytes, &kept.uncommitted_kept_bytes].map(|gauge| gauge.load(std::sync::atomic::Ordering::Relaxed)).iter().sum::<u64>();
+        files + asked.need() + (u64::from(on_their_way.on_their_way()) << 20)
+    });
+    places.held_to(&held);
+    waiting.held_to(&held);
+    held.watched()
+}
+
 impl Shared {
     /// For a server whose tables are all written as `args` say.
-    pub fn new(args: &EngineArgs) -> Result<Shared> {
+    pub fn new(args: &EngineArgs, metrics: &Arc<Metrics>) -> Result<Shared> {
+        let (merge_places, waiting) = (merge_places(args), waiting(args));
         Ok(Shared {
             busy: crate::pipeline::Busy::new(args.workers),
-            merge_places: merge_places(args),
-            waiting: waiting(args),
+            held: held(args, metrics, &merge_places, &waiting),
+            merge_places,
+            waiting,
             io: Threads::new(args.io_threads, "io")?,
             merge: Threads::new(args.merge_threads, "merge")?,
         })
@@ -714,6 +739,13 @@ impl Engine {
             metrics.merge_quiet_ms.store((args.merge_quiet_secs.max(0.0) * 1e3) as u64, std::sync::atomic::Ordering::Relaxed);
         }
 
+        let places = shared.map_or_else(|| merge_places(args), |shared| shared.merge_places.clone());
+        #[cfg(test)]
+        if PLACE_HELD.get() {
+            places.hold();
+        }
+        let waiting = shared.map_or_else(|| waiting(args), |shared| shared.waiting.clone());
+        let held = shared.map_or_else(|| held(args, &metrics, &places, &waiting), |shared| shared.held.clone());
         let (done_tx, done_rx) = flume::unbounded();
         let uploader = Arc::new(Uploader::new(
             io.runtime().handle().clone(),
@@ -721,16 +753,8 @@ impl Engine {
             &UploadOptions { max_in_flight: args.max_uploads, index_attach: args.index_attach, keep: merge_rt.is_some() && args.merge_keep_mb > 0, ..Default::default() },
             metrics.clone(),
             done_tx,
-            shared.map_or_else(
-                || waiting(args),
-                |shared| shared.waiting.clone(),
-            ),
+            waiting,
         ));
-        let places = shared.map_or_else(|| merge_places(args), |shared| shared.merge_places.clone());
-        #[cfg(test)]
-        if PLACE_HELD.get() {
-            places.hold();
-        }
         let committer = spawn_committer(
             io.runtime().handle(),
             CommitConfig {
@@ -790,6 +814,7 @@ impl Engine {
                 late_files: args.late_files,
                 repeated_maps: args.repeated_maps,
                 busy: shared.map(|shared| shared.busy.clone()),
+                held: Some(held.clone()),
                 leave: crate::pipeline::LEAVE,
                 column_bytes: crate::room::BATCH_BYTES,
                 mended,
@@ -804,6 +829,7 @@ impl Engine {
             committer,
             store,
             merge_rt,
+            held,
             #[cfg(test)]
             places,
         })
@@ -811,6 +837,11 @@ impl Engine {
 
     pub fn sender(&self) -> SegmentSender {
         self.pipeline.sender()
+    }
+
+    /// The memory that the tables of the server are held to together.
+    pub(crate) fn held(&self) -> &Arc<crate::held::Held> {
+        &self.held
     }
 
     /// The log segments this server's last commit before this start put in

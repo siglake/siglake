@@ -289,6 +289,21 @@ counters! {
     merge_quiet_ms,
     /// Bytes of committed files held in memory for their merges (gauge).
     merge_held_bytes,
+    /// What the merges under way are taken to need of memory (gauge).
+    merge_need_bytes,
+    /// What the batches of all the tables hold, those being written with
+    /// what that takes ([`crate::held`]); how many wait to be written until
+    /// there is room, and for how long they have; and the batches that were
+    /// ended sooner for want of it.
+    batches_held_bytes,
+    batches_waiting,
+    batches_waited_ns,
+    batches_cut_by_memory,
+    /// How often the allocator was asked to give back what it keeps, for
+    /// the process held what the server may (`--ingest-memory-mb`); and
+    /// whether it holds most of that when it has (gauge, one or none).
+    memory_given_back,
+    memory_short,
     /// Merges whose files took their sources' place in the table, and the
     /// snapshots that did it.
     merges,

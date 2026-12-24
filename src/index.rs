@@ -4044,7 +4044,7 @@ impl std::io::Write for Passing {
 enum Spool {
     Held(Vec<u8>),
     /// In a file that has no name any more: it is gone when it is let go.
-    Filed { file: std::io::BufWriter<std::fs::File>, len: u64 },
+    Filed { file: std::io::BufWriter<ScratchFile>, len: u64 },
     /// Sent on as they come, after the `from` bytes sent before them.
     Sent { to: Passing, from: u64 },
     /// Where they belong already: this many.
@@ -4057,14 +4057,67 @@ enum Spool {
 
 /// A new file in `dir` that has no name any more, to write and read back:
 /// it is gone when it is let go.
-pub(crate) fn scratch_file(dir: &std::path::Path) -> Result<std::fs::File> {
+pub(crate) fn scratch_file(dir: &std::path::Path) -> Result<ScratchFile> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     std::fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_nanos());
     let path = dir.join(format!("siglake-{}-{}-{now}.section", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).with_context(|| format!("make {}", path.display()))?;
     std::fs::remove_file(&path).with_context(|| format!("unlink {}", path.display()))?;
-    Ok(file)
+    Ok(ScratchFile { file, counted: crate::merge::in_memory(dir).then_some(&PUT_BY_IN_MEMORY), bytes: 0 })
+}
+
+/// What the files of [`scratch_file`] hold where that is in memory.
+static PUT_BY_IN_MEMORY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The memory that what the process has put by takes, where the directory
+/// for it is on a file system that is held there (tmpfs): a container is
+/// charged for it as for any other, and it is in no figure of the process.
+pub(crate) fn put_by_in_memory() -> u64 {
+    PUT_BY_IN_MEMORY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A file of [`scratch_file`], written once from its beginning on.
+pub(crate) struct ScratchFile {
+    file: std::fs::File,
+    /// Where what it holds is counted, if it is, and what that is.
+    counted: Option<&'static std::sync::atomic::AtomicU64>,
+    bytes: u64,
+}
+
+impl std::io::Write for ScratchFile {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.file.write(bytes)?;
+        if let Some(all) = self.counted {
+            self.bytes += written as u64;
+            all.fetch_add(written as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl std::io::Read for ScratchFile {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(into)
+    }
+}
+
+impl std::io::Seek for ScratchFile {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
+impl Drop for ScratchFile {
+    fn drop(&mut self) {
+        if let Some(all) = self.counted {
+            all.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 impl Spool {
@@ -6511,6 +6564,35 @@ mod tests {
             put_uvarint(&mut bytes, u64::from(value));
             assert_eq!(varint_len(value) as usize, bytes.len(), "{value}");
         }
+    }
+
+    /// What is put by on a file system in memory is counted for as long as
+    /// it is there, and what is put by on a disk is not.
+    #[test]
+    fn what_is_put_by_in_memory_is_counted_while_it_is_there() {
+        use std::io::{Read, Seek, Write};
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static ALL: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("siglake-put-by-{}", uuid::Uuid::now_v7().simple()));
+        let mut files = [scratch_file(&dir).unwrap(), scratch_file(&dir).unwrap()];
+        for file in &mut files {
+            assert_eq!(file.counted.is_some(), crate::merge::in_memory(&dir));
+            file.counted = Some(&ALL);
+            file.write_all(&[7; 10_000]).unwrap();
+        }
+        assert_eq!(ALL.load(Relaxed), 20_000);
+        let [mut one, two] = files;
+        drop(two);
+        let mut back = Vec::new();
+        one.rewind().unwrap();
+        one.read_to_end(&mut back).unwrap();
+        assert_eq!((back, ALL.load(Relaxed)), (vec![7; 10_000], 10_000));
+        drop(one);
+        assert_eq!(ALL.load(Relaxed), 0);
+        // Where there is such a file system for certain.
+        let shared = std::path::Path::new("/dev/shm");
+        assert!(!crate::merge::in_memory(shared) || scratch_file(shared).unwrap().counted.is_some());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

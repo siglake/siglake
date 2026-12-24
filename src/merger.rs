@@ -143,6 +143,10 @@ pub(crate) struct Merger {
     /// What they need in all the mergers this one shares its places with,
     /// itself among them, and what it last said of its own.
     old_need_all: Arc<AtomicU64>,
+    /// What all of them at work need, which the batches leave them
+    /// ([`crate::held`]).
+    needs: Arc<AtomicU64>,
+    room: Room,
     need_said: crate::metrics::Part,
     slots: Arc<Semaphore>,
     done_tx: flume::Sender<Finished>,
@@ -465,7 +469,7 @@ impl Merger {
         let least_for_positions = POSITIONS_BOUND_LEAST;
         #[cfg(test)]
         let least_for_positions = BOUND_LEAST_HERE.get();
-        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, stops: false, changed: false, scope: Scope::Own, rows_under_way: 0, old_rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), under_way: 0, old_under_way: 0, old_slot, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), need_said: Default::default(), slots, done_tx, done_rx, after: HashMap::new(), failed: 0, bound_for_positions: 0, least_for_positions, in_full: HashMap::new(), #[cfg(test)] told: Vec::new(), leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0 }
+        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, stops: false, changed: false, scope: Scope::Own, rows_under_way: 0, old_rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), under_way: 0, old_under_way: 0, old_slot, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), needs: Default::default(), room: Default::default(), need_said: Default::default(), slots, done_tx, done_rx, after: HashMap::new(), failed: 0, bound_for_positions: 0, least_for_positions, in_full: HashMap::new(), #[cfg(test)] told: Vec::new(), leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0 }
     }
 
     /// Take the places for merged files being built, and for merges of old
@@ -478,6 +482,8 @@ impl Merger {
         self.old_slot = places.old_jobs.clone();
         self.need_said.set(&self.old_need_all, 0);
         self.old_need_all = places.old_need.clone();
+        self.needs = places.need.clone();
+        self.room = places.room.clone();
         self.need_said.set(&self.old_need_all, self.old_need);
     }
 
@@ -545,8 +551,10 @@ impl Merger {
         // The budget is the server's: it is what the mergers of all its
         // tables hold together, which is what the server's figure says,
         // and the merger that adds is the one that lets go.
+        // Without room for what the server holds besides none is kept.
         self.said[0].set(&self.metrics.merge_held_bytes, self.held);
-        while self.metrics.merge_held_bytes.load(Relaxed) > self.cfg.keep_bytes {
+        let most = if is_room(&self.room) { self.cfg.keep_bytes } else { 0 };
+        while self.metrics.merge_held_bytes.load(Relaxed) > most {
             let Some(url) = self.order.pop_front() else { break };
             if let Some((data, index)) = self.kept.remove(&url) {
                 self.held -= size_of(&data, &index);
@@ -1053,11 +1061,15 @@ impl Merger {
         let (store, shape, column_stats, fetches) = (self.store.clone(), self.shape, self.column_stats, self.cfg.fetches.max(1));
         let (slots, done) = (if task.old { self.old_slot.clone() } else { self.slots.clone() }, self.done_tx.clone());
         let (leaving, stopping, old, needed) = (self.leaving.subscribe(), self.stopping.subscribe(), task.old, self.old_need_all.clone());
+        // What each file it makes needs, counted while it is made.
+        let need: Vec<u64> = task.outputs.iter().map(|files| if task.fold { (crate::metrics::memory_bytes() / 7).min(2 << 30) } else { need_of_file(files) }).collect();
+        let (needs, metrics, room) = (self.needs.clone(), self.metrics.clone(), self.room.clone());
         // A fold writes its sources' rows again, and what it makes is as
         // many files as their days ask for.
         let fold = if task.fold { self.cfg.fold.clone() } else { None };
         self.cfg.runtime.spawn(async move {
-            let merged = try_join_all(outputs.into_iter().zip(waiting).map(|(sources, waiting)| {
+            let merged = try_join_all(outputs.into_iter().zip(waiting).zip(need).map(|((sources, waiting), need)| {
+                let (needs, metrics, room) = (needs.clone(), metrics.clone(), room.clone());
                 let (store, slots, mut leaving, mut stopping, fold, needed) = (store.clone(), slots.clone(), leaving.clone(), stopping.clone(), fold.clone(), needed.clone());
                 async move {
                     // A place that is free is taken, leaving or not.
@@ -1068,6 +1080,15 @@ impl Merger {
                         _ = stopping.wait_for(|stopping| *stopping), if old => return Err(anyhow::Error::new(Stopped)),
                     };
                     drop(waiting);
+                    // Counted, it has the batches leave it what it needs,
+                    // and it begins when they have.
+                    let _need = Need::of(&needs, &metrics, need);
+                    tokio::select! {
+                        biased;
+                        _ = room_in(&room) => {}
+                        _ = leaving.wait_for(|leaving| *leaving) => return Err(anyhow::Error::new(Left)),
+                        _ = stopping.wait_for(|stopping| *stopping), if old => return Err(anyhow::Error::new(Stopped)),
+                    }
                     let merge = async {
                         match fold {
                             Some(how) => crate::fold::fold_files(&store, sources, shape, column_stats, &how).await,
@@ -1365,13 +1386,74 @@ pub struct Places {
     jobs: Arc<Semaphore>,
     old_jobs: Arc<Semaphore>,
     old_need: Arc<AtomicU64>,
+    /// What those at work need, of old files and of fresh ones, those that
+    /// wait for room among them; and what says whether there is.
+    need: Arc<AtomicU64>,
+    room: Room,
+}
+
+/// The count of what the server holds, once it is made: it asks the places
+/// what the merges need, so they do not keep it.
+pub(crate) type Room = Arc<std::sync::OnceLock<std::sync::Weak<crate::held::Held>>>;
+
+/// Whether there is room for what is held and is to be. Where nothing is
+/// counted there is.
+pub(crate) fn is_room(room: &Room) -> bool {
+    room.get().and_then(std::sync::Weak::upgrade).is_none_or(|held| held.is_room())
+}
+
+/// How long a merge that has its place waits for the batches to leave it
+/// what it needs, and how often it looks whether they have.
+const ROOM_WAIT: Duration = Duration::from_secs(10);
+const ROOM_LOOK: Duration = Duration::from_millis(20);
+
+/// Until there is room for what is held and is to be, or [`ROOM_WAIT`] is
+/// over: a server with too little for its load goes on merging.
+async fn room_in(room: &Room) {
+    let since = Instant::now();
+    while !is_room(room) && since.elapsed() < ROOM_WAIT {
+        tokio::time::sleep(ROOM_LOOK).await;
+    }
+}
+
+/// What a merge at work needs, counted for as long as this is there.
+struct Need {
+    of: Arc<AtomicU64>,
+    metrics: Arc<Metrics>,
+    bytes: u64,
+}
+
+impl Need {
+    /// One more is at work, that needs `bytes`.
+    fn of(of: &Arc<AtomicU64>, metrics: &Arc<Metrics>, bytes: u64) -> Need {
+        of.fetch_add(bytes, Relaxed);
+        metrics.merge_need_bytes.fetch_add(bytes, Relaxed);
+        Need { of: of.clone(), metrics: metrics.clone(), bytes }
+    }
+}
+
+impl Drop for Need {
+    fn drop(&mut self) {
+        self.of.fetch_sub(self.bytes, Relaxed);
+        self.metrics.merge_need_bytes.fetch_sub(self.bytes, Relaxed);
+    }
 }
 
 impl Places {
+    /// Merges begin where `held` has room for them, from now on.
+    pub(crate) fn held_to(&self, held: &Arc<crate::held::Held>) {
+        let _ = self.room.set(Arc::downgrade(held));
+    }
+
+    /// What the merges at work need together.
+    pub(crate) fn need(&self) -> u64 {
+        self.need.load(Relaxed)
+    }
+
     /// `jobs` merged files of fresh commits built at once, and `old_jobs`
     /// merges of old files under way.
     pub fn new(jobs: usize, old_jobs: usize) -> Places {
-        Places { jobs: Arc::new(Semaphore::new(jobs.max(1))), old_jobs: Arc::new(Semaphore::new(old_jobs.max(1))), old_need: Arc::new(AtomicU64::new(0)) }
+        Places { jobs: Arc::new(Semaphore::new(jobs.max(1))), old_jobs: Arc::new(Semaphore::new(old_jobs.max(1))), old_need: Arc::new(AtomicU64::new(0)), need: Default::default(), room: Default::default() }
     }
 
     /// One place for all of it, where there is no memory for a merge of fresh
@@ -1380,7 +1462,7 @@ impl Places {
     /// has it.
     pub fn one() -> Places {
         let place = Arc::new(Semaphore::new(1));
-        Places { jobs: place.clone(), old_jobs: place, old_need: Arc::new(AtomicU64::new(0)) }
+        Places { jobs: place.clone(), old_jobs: place, old_need: Arc::new(AtomicU64::new(0)), need: Default::default(), room: Default::default() }
     }
 
     /// A place for a merged file being built, taken by a test.
@@ -1445,11 +1527,14 @@ pub(crate) fn need_of(task: &Task) -> u64 {
     }
     task.outputs
         .iter()
-        .map(|files| {
-            let how = crate::merge::Streaming::default().sized_for(files.iter());
-            how.held_bytes() + how.index_held_bytes(files.iter().filter_map(|file| file.index.as_ref().map(|index| index.size)))
-        })
+        .map(|files| need_of_file(files))
         .sum()
+}
+
+/// The same for one of its files.
+fn need_of_file(files: &[LiveFile]) -> u64 {
+    let how = crate::merge::Streaming::default().sized_for(files.iter());
+    how.held_bytes() + how.index_held_bytes(files.iter().filter_map(|file| file.index.as_ref().map(|index| index.size)))
 }
 
 /// The rows a merge puts together.
@@ -1575,6 +1660,70 @@ mod tests {
         merger.plan(&mut table).await;
         assert!(!merger.idle());
         merger.drain(&mut table).await;
+    }
+
+    /// A merge that has its place begins once the server has room for what
+    /// it needs beside all it holds, and what it needs is said meanwhile.
+    #[tokio::test]
+    async fn a_merge_begins_where_there_is_room_for_what_it_needs() {
+        let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: String::new(), url: "memory:///no-room".to_string(), pointer: None, again: None };
+        let mut table = Table::open_or_create(store.clone(), crate::iceberg::TableOptions::default()).await.unwrap();
+        // Their files are not there: a merge of them ends as it begins.
+        for commit in 0..2i64 {
+            let file = DataFile { path: store.url_for(&format!("data/gone-{commit}.parquet")), size: 4096, rows: 1000, min_ts_ns: commit * 1_000_000_000, max_ts_ns: commit * 1_000_000_000 + 999, sorted: true, day: None, stats: None, index: None, index_blob: None };
+            table.append(&[file], None).await.unwrap();
+        }
+        let policy = Policy { merge_factor: 2, max_merge_factor: 4, ..Policy::default() };
+        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 1, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+        let metrics = Arc::new(Metrics::default());
+        let mut merger = Merger::new(cfg, store, Shape::Otel, false, metrics.clone(), None);
+        let places = Places::new(1, 1);
+        let (batches, asked) = (Arc::new(AtomicU64::new(1 << 40)), places.clone());
+        let theirs = batches.clone();
+        let held = crate::held::Held::new((1 << 40) + 1, metrics.clone(), move || theirs.load(Relaxed) + asked.need());
+        places.held_to(&held);
+        merger.share(&places);
+        merger.plan(&mut table).await;
+        tokio::time::sleep(ROOM_LOOK * 20).await;
+        assert!(!merger.idle() && merger.done_rx.is_empty(), "a merge began where there is no room for it");
+        let need = metrics.merge_need_bytes.load(Relaxed);
+        assert!(need > 0 && places.need() == need);
+        batches.store(0, Relaxed);
+        let began = Instant::now();
+        merger.drain(&mut table).await;
+        assert!(merger.idle() && began.elapsed() < ROOM_WAIT / 2, "{:?}", began.elapsed());
+        assert_eq!((places.need(), metrics.merge_need_bytes.load(Relaxed), metrics.merge_failures.load(Relaxed)), (0, 0, 1));
+    }
+
+    /// The files just committed are kept for their merge, the newest as far
+    /// as there is room for such, and none where the server holds as much as
+    /// it may of all: their merge reads them from the store.
+    #[tokio::test]
+    async fn files_are_kept_for_their_merge_where_the_server_has_room_for_them() {
+        let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: String::new(), url: "memory:///kept".to_string(), pointer: None, again: None };
+        let cfg = MergeConfig { policy: Policy::default(), jobs: 1, old_jobs: 1, fetches: 1, keep_bytes: 10, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+        let metrics = Arc::new(Metrics::default());
+        let mut merger = Merger::new(cfg, store, Shape::Otel, false, metrics.clone(), None);
+        let rows = crate::room::tests::said_by_resources(Shape::Otel, b"a", 10, 10);
+        let made = crate::parquet_out::encode(&rows, &crate::parquet_out::writer_properties(&Default::default(), Shape::Otel).unwrap(), 0, Vec::new()).unwrap();
+        let metadata = made.metadata.clone();
+        let keeps = |merger: &mut Merger, name: &str| {
+            let tokens = crate::pipeline::BatchTokens::new(Vec::new(), 1, None);
+            merger.keep(&mut [StoredFile { relative_path: name.to_string(), size: 4, index: None, index_tail: 0, index_blob: None, summary: None, metadata: metadata.clone(), rows: 10, min_ts_ns: 0, max_ts_ns: 0, day: None, tokens, kept: Some((Bytes::from_static(b"1234"), None)), waits: None }]);
+            (merger.kept.len(), metrics.merge_held_bytes.load(Relaxed))
+        };
+        assert_eq!([keeps(&mut merger, "a"), keeps(&mut merger, "b"), keeps(&mut merger, "c")], [(1, 4), (2, 8), (2, 8)]);
+        let others = Arc::new(AtomicU64::new(100));
+        let theirs = others.clone();
+        let held = crate::held::Held::new(100, metrics.clone(), move || theirs.load(Relaxed));
+        let places = Places::new(1, 1);
+        places.held_to(&held);
+        merger.share(&places);
+        assert_eq!(keeps(&mut merger, "d"), (2, 8));
+        others.store(101, Relaxed);
+        assert_eq!(keeps(&mut merger, "e"), (0, 0));
+        others.store(100, Relaxed);
+        assert_eq!(keeps(&mut merger, "f"), (1, 4));
     }
 
     /// What a compactor is owed is the keeper's to make once the compactor

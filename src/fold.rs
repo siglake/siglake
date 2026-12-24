@@ -326,7 +326,7 @@ enum Put {
 /// A file of the scratch disk that takes no more than is left of what its
 /// fold may put by.
 struct Counted {
-    file: std::fs::File,
+    file: index::ScratchFile,
     taken: Taken,
 }
 

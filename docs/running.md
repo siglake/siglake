@@ -1174,6 +1174,7 @@ For `siglake ingest`:
 | `--merge-fold-room-mib` | 8192, or half of the scratch disk where that is less; an eighth of the memory the process may use where the scratch place is in memory | What the folds of the process may have put by at one time. Less makes more files of a day, which are merged after; late rows that come to more than eight times this (64 GiB at the least) with every value written out, and to more than 64 times what they are stored, are not folded: see "Rows that come late". |
 | `--merge-keep-mb` | 4096 where the process may use 32 GiB or more; less below that | The most MiB of committed files kept in memory until their commit is merged, so that a merge reads nothing back from the store; the files a merge under way has taken are counted among them until it ends. Files that wait for their commit are kept up to as much again, counted apart, so the two are twice this at the most. Past either a file is not kept (of the committed, the oldest go), and its merge reads it from the store. A server that merges nothing keeps none. Below 32 GiB the default is a sixteenth of what the process may use, or a quarter of what it has beyond 16 GiB where that is more (512 at 8 GiB, 1,024 at 16, 2,048 at 24, for a container's limit; a machine without one goes by the memory its kernel says, which is a little under what it is sold as): what that is for and what it costs is under "An ingest server in a small container". |
 | `--batch-mb` | 512, or a seventh of the memory the process may use for each worker where that is less, three workers counted at the least: 438 at 3 GiB a worker for three and more; for one or two 146 at 3 GiB, 292 at 6 and 438 at 9 | The MiB of requests, as OTLP, a worker's batch ends at, where its rows are not `--batch-rows` before that: at 438 rows of under 876 bytes are, at 146 rows of under 292. A batch of longer rows is held over four times while it is written. One worker in 3 GiB wrote rows of 940 bytes a tenth slower at 146 than at 438 (of words 93,582 a second for 102,943, of random letters 130,162 for 143,972), in two to two and a half times the files, and held 1.4 GiB for 2.2 and 1.9. |
+| `--ingest-memory-mb` | three quarters of the memory the process may use, less 16 for each worker; half of it at the least | The MiB that a server's requests, batches, files on their way and merges may hold together before its batches end sooner and wait for one another to be written, and its merges for them: see "An ingest server in a small container". While less is held it changes nothing. 0: each part has its own bound and there is none for all. |
 | `--max-uploads-mb` | 4096, or an eighth of the memory the process may use where that is less | The most MiB of files on their way to the store at one time, of all the tables of a server together, beside how many are being sent, which is 32 for each table (one that waits to be tried again is not among them). A worker whose file finds no room waits. A file larger than this goes by itself. A file that its store refuses is tried until it is taken, and keeps its room: `--refused-uploads-mb` is what a table refused so may have of it. |
 | `--refused-uploads-mb` | a quarter of `--max-uploads-mb` | Once the store has taken none of a table's files for five seconds, refusing them, or for thirty without an answer (ten, where as many of its files as may be sent at once are), requests for that table are answered 429 while more MiB of files than this are on their way, those of every table together. 0: they are taken for as long as there is room for any request, and the server's other tables come to wait with that one. See "When the store fails". |
 | `--max-uncommitted-mb` | half of the disk the log is on | How much of the log may be behind rows written to the store and not yet committed to their tables. While commits cannot be made (the catalog away, the store refusing) a server goes on taking rows into its log; past this much its requests wait until commits are made again, so that the log's disk is not filled. Without a log, 65536. |
@@ -1887,7 +1888,14 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   while all is well. `siglake_tables_refused_by_store` is how many tables
   have files that the store does not take, which is none unless something is
   wrong with a table's place in it, and `siglake_refused_store` counts the
-  requests told to send again for that ("When the store fails"). `siglake_request_wait_max_ns` is the longest a request
+  requests told to send again for that ("When the store fails").
+  `siglake_memory_short` is 1 while the process holds what
+  `--ingest-memory-mb` allows it, or nearly, and
+  `siglake_memory_given_back` counts how often the allocator was asked for
+  what it keeps because of that; `siglake_batches_cut_by_memory` counts the
+  batches that ended sooner for it, `siglake_batches_waiting` those that
+  wait to be written, and `siglake_batches_waited_ns` for how long they
+  have. `siglake_request_wait_max_ns` is the longest a request
   the server took had waited for room. `siglake_partial_success` counts
   the requests whose answer told their sender what had been mended in its
   earlier ones ([the answer](otlp-endpoint.md#the-answer)).
@@ -2202,44 +2210,75 @@ MiB/s): it is not set unless you set it.
 
 ### An ingest server in a small container
 
-Nothing yet holds what the workers and the merges of an ingest server have
-together to the memory the process may use; an allowance for all of them
-is planned for 1.0.3. A server that needs more than its container's limit
-is not slowed: the kernel kills it, it starts again on its log, and while
-the same load goes on it may be killed again. Until the allowance is
-there, give an ingest server **3 GiB of memory for each worker, or for each
-table that takes rows at full pace at the same moment, whichever are more**. A
-table's first batch is held back by none, whatever `--workers` says, so a
-server that takes logs, spans and data points at once holds three batches, and
-one that writes five tables five. A server of one worker or two ends its
-batches sooner under 10.5 GiB (`--batch-mb`) and holds the less for it. One
-worker, rows of 940 bytes sent without a pause, four million to a table, with
-merges beside them:
+What an ingest server holds is counted in one place, and held to three quarters
+of the memory the process may use less 16 MiB for each worker
+(`--ingest-memory-mb`): the requests that wait for a batch, the batches of all
+its tables, each with the three times its rows that writing it takes beside, the
+files on their way to the store and those kept for a merge, and what the merges
+under way need. While that is less, nothing is changed by it. Where it comes to
+more, a batch ends sooner and its file is smaller, one waits to be written until
+there is room for it, no more workers join for a table that has one, no file is
+kept for its merge, which reads it from the store, and a merge that has its
+place waits for up to ten seconds. No batch takes more than half of the room
+where another worker had one within the last ten seconds, so that there is some
+for the next when that one is written. The requests wait for that in turn, and
+their senders with them. A table's first worker always begins, a batch of few rows
+waits for nothing, and one batch is written whatever else is held: a server that
+has too little for its load is slow and goes on.
 
-| tables | memory | threads for requests | words, GiB held at the most | random letters |
+The count is of what is known to be held, and the allocator keeps more: what is
+freed is given back to the system after a second, and an ingest server at full
+pace frees gigabytes in one. So the server also looks at what the process holds,
+and at what its merges have put by where `--scratch-dir` is in memory. At the
+allowance the allocator gives back all it keeps, and where that is not enough it
+gives back at once what is freed, until a quarter of the allowance is free. An
+eighth past it no batch grows while another is written. `siglake_memory_short`
+is 1 while it is short, and what the batches did for it is in the metrics beside
+it. A program told `MIMALLOC_PURGE_DELAY=0` in its environment gives back at once
+always.
+
+Loads that 1.0.2 was ended by, five minutes each, sent as fast as the server
+took them by eight and twelve connections of the same machine of 16 processors,
+stored on its disk. Rows a second, and the most the process held; what its
+merges had put by in a `/tmp` in memory stands beside it at the most:
+
+| limit, workers | sent | 1.0.2 | this release | most held |
 |---|---|---|---|---|
-| 1 | 3 GiB | 2 | 1.46, 1.44 | 1.85, 1.88 |
-| 3 | 3 GiB | 2 | 2.92, 2.86 | ended, ended |
-| 3 | 4 GiB | 2 | 3.42, 3.32 | 4.01, 3.84 |
-| 3 | 6 GiB | 2 | 4.44, 4.68 | 5.34, 5.46 |
-| 1 | 3 GiB | 16 | 1.83 | 2.00 |
-| 3 | 6 GiB | 16 | 5.48 | ended |
+| 3 GiB, 1 | logs, traces and metrics | ended after 3 s | 163,640, 266,439 and 272,247 | 2,334 MiB, 2,595 with the files |
+| 3 GiB, 1 | one busy table of logs, twenty quiet ones | ended after 50 s | 189,730 | 2,430 MiB, 2,784 with the files |
+| 3 GiB, 1 | three tables of logs whose rows are 900 letters at random, three minutes | ended after 2 s | 116,955, 116,955 and 118,838 | 2,846 MiB |
+| 3 GiB, 16 | logs, traces and metrics | ended after 1 s | 170,759, 250,007 and 258,823 | 2,284 MiB, 2,706 with the files |
+| 3 GiB, 16 | one busy table of logs, twenty quiet ones | ended after 1 s | 254,118 | 2,651 MiB, 2,918 with the files |
+| 8 GiB, 16 | logs, traces and metrics, two minutes | ended after 27 s | 638,668, 580,908 and 614,771 | 6,238 MiB, 6,463 with the files |
+| 6 GiB, 1 | one busy table of logs, twenty quiet ones, four minutes | 210,570; 3,651 MiB | 218,383 | 3,568 MiB |
 
-Random letters come to as much in their index as in their column, and the words
-are of ordinary length. Rows of a few hundred bytes that say much the same hold
-less. One worker that was sent twenty million log records of 900 bytes into one
-table held 1.55 GiB of 3 on one processor (113,996 a second) and 1.88 on four
-(147,807), one load of each. With one table, one worker in 3 GiB took
-everything that was sent to end it but many requests of over 100 MiB at once
-("A request that is more than one file"). If a server that takes several tables
-is still ended, `--batch-mb` is what to lower: one worker that took three
-signals of random letters at once held 2.7 GiB at the most with batches of 256
-MiB and 1.9 with 128.
+In the last nothing came to the bound. The quiet tables' rows were visible in
+about 10 s in each, as they are by themselves, and every row was there once at
+the end. A server with less than 3 GiB for a worker goes on, and what it gives
+up for that is pace, and files of fewer rows for its merges to put together.
+
+**What it does not hold.** Rows that compress to nothing take more to write
+than they are counted as. Sent the letters above twice, a server of two workers
+in 3 GiB was ended once, after 10 s, one of four twice, after 7 s and 92 s, and
+one of sixteen twice, after 56 s. With `--ingest-memory-mb 1536`, half of the
+memory, two and four workers went on for the three minutes, at 105,000 and
+94,000 rows a second for each table, and with 1024 sixteen did, at 59,000. So
+tell a server of several workers in little memory half of it, or a third, where
+it is sent such rows, or, with 3 GiB, give it one worker (`--workers`). It is
+not so by default for what it takes from ordinary rows: with 1024 the server of
+sixteen workers above took 492,000 a second of logs, traces and metrics for
+680,000, and 174,000 of the busy table for 254,000. One request that is much
+more in its columns than it was sent as ("A request that is more than one
+file"), a batch of one row of a hundred megabytes, or a merge of files with
+very long strings may need more than the quarter that is left by themselves.
+And it is of the process's own memory: a sidecar in the same container, or a
+log on a file system in memory, is to be left room for by a smaller
+`--ingest-memory-mb`.
 
 A server says at its start what it goes by:
 
 ```
-memory: the process may use 8192 MiB (its control group's limit); up to 512 MiB of committed files are kept for the merges (--merge-keep-mb), and requests wait when 384 MiB of them are held (--max-segments)
+memory: the process may use 8192 MiB (its control group's limit); batches end sooner where 6080 MiB are held (--ingest-memory-mb); up to 512 MiB of committed files are kept for the merges (--merge-keep-mb), and requests wait when 384 MiB of them are held (--max-segments)
 ```
 
 What it may use is its container's memory *limit*, or the machine's
@@ -2283,9 +2322,10 @@ tight: 93% of the limit at 24 GiB with twelve workers, 82% at 16 with eight.
 The table was made with batches of 512 MiB, which these rows never fill:
 524,288 of them are 411. At 2 GiB a worker a batch now ends at 292 MiB, some
 372,000 of these rows, and at 2.7 at 390, so those lines have more files and
-less in memory than the table says; they were not run again. On 1.0.1's
-defaults 2 GiB a worker does not hold, and the default of 1.0.0 is the same by
-its source.
+less in memory than the table says. And the lines at 2 GiB a worker hold more
+in it than `--ingest-memory-mb` lets them now: their batches end sooner. None
+was run again. On 1.0.1's defaults 2 GiB a worker does not hold, and the
+default of 1.0.0 is the same by its source.
 
 A server of 1.0.1 holds the smaller shapes when it is started with less
 kept for the merges. With eight workers in 16 GiB set
@@ -2334,8 +2374,8 @@ load shorter than that says less than a server holds.
   at 8 GiB, 1,024 at 16, 2,048 at 24. Those are exact for a container's
   limit; without one the memory is what the kernel says, and a machine
   sold as 32 GiB reports a little less and keeps a little under 4,096.
-  What a smaller share costs is under the next heading. A merge's own
-  memory is under no allowance yet: that is the first piece of 1.0.3's.
+  What a smaller share costs is under the next heading. What a merge needs
+  beside is counted in `--ingest-memory-mb`.
 - `--batch-rows` (524,288) and `--batch-mb` (512, and less where a worker
   has under 3.5 GiB or the server under 10.5). What a worker holds grows with
   them and the rate does not; files of fewer rows are more for the merges to

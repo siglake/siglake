@@ -1553,6 +1553,8 @@ pub struct Waiting {
     /// refuses is told no more ([`Refused::no_more`]); none where it never
     /// is.
     refused: Option<u32>,
+    /// The count of all that the server holds, once it is made.
+    room: crate::merger::Room,
 }
 
 impl Waiting {
@@ -1562,7 +1564,7 @@ impl Waiting {
 
     pub fn new(log_mib: usize, keep_bytes: u64, under_way_mib: usize) -> Arc<Waiting> {
         let [most, most_under_way] = [log_mib, under_way_mib].map(|mib| mib.clamp(1, u32::MAX as usize >> 4) as u32);
-        Arc::new(Waiting { log: Arc::new(Semaphore::new(most as usize)), most, keep_bytes, under_way: Arc::new(Semaphore::new(most_under_way as usize)), most_under_way, refused: Some(most_under_way / 4) })
+        Arc::new(Waiting { log: Arc::new(Semaphore::new(most as usize)), most, keep_bytes, under_way: Arc::new(Semaphore::new(most_under_way as usize)), most_under_way, refused: Some(most_under_way / 4), room: Default::default() })
     }
 
     /// The same, with `mib` of files on their way as what a table whose
@@ -1576,8 +1578,14 @@ impl Waiting {
         Arc::new(waiting)
     }
 
+    /// Files are kept for their merges where `held` has room for them, from
+    /// now on.
+    pub(crate) fn held_to(&self, held: &Arc<crate::held::Held>) {
+        let _ = self.room.set(Arc::downgrade(held));
+    }
+
     /// The MiB of the files on their way to the store now, of every table.
-    fn on_their_way(&self) -> u32 {
+    pub(crate) fn on_their_way(&self) -> u32 {
         self.most_under_way - (self.under_way.available_permits() as u32).min(self.most_under_way)
     }
 
@@ -1610,10 +1618,11 @@ impl Waiting {
     /// counts as a MiB at the least, for what a waiting file holds in
     /// memory however small it is, and as no more than all there is, so
     /// that one greater than that is written when nothing else waits.
-    fn place(&self, logged: u64, rt: &Handle, metrics: &Arc<Metrics>) -> Place {
+    /// `waits` is called where there is no place at once.
+    fn place(&self, logged: u64, rt: &Handle, metrics: &Arc<Metrics>, waits: &mut dyn FnMut()) -> Place {
         let permits = logged.div_ceil(1 << 20).clamp(1, u64::from(self.most)) as u32;
         let wait = Instant::now();
-        let permit = rt.block_on(self.log.clone().acquire_many_owned(permits)).expect("the places are there for as long as the server runs");
+        let permit = rt.block_on(or_waits(self.log.clone().acquire_many_owned(permits), waits)).expect("the places are there for as long as the server runs");
         metrics.uncommitted_wait_ns.fetch_add(wait.elapsed().as_nanos() as u64, Relaxed);
         metrics.uncommitted_batches.fetch_add(1, Relaxed);
         metrics.uncommitted_log_bytes.fetch_add(logged, Relaxed);
@@ -1621,15 +1630,30 @@ impl Waiting {
     }
 
     /// Count `bytes` of a file that waits for its commit as kept in
-    /// memory, unless that would be more than may be: the file then waits
-    /// without them, and its merge reads them from the store.
+    /// memory, unless that would be more than may be, or the server holds as
+    /// much as it may of all: the file then waits without them, and its merge
+    /// reads them from the store.
     fn keeps(&self, bytes: u64, metrics: &Arc<Metrics>) -> Option<KeptWaiting> {
+        if !crate::merger::is_room(&self.room) {
+            return None;
+        }
         if metrics.uncommitted_kept_bytes.fetch_add(bytes, Relaxed) + bytes > self.keep_bytes {
             metrics.uncommitted_kept_bytes.fetch_sub(bytes, Relaxed);
             return None;
         }
         Some(KeptWaiting { metrics: metrics.clone(), bytes })
     }
+}
+
+/// What `comes` to, with `waits` called where that is not there at once.
+async fn or_waits<T>(comes: impl std::future::Future<Output = T>, waits: &mut dyn FnMut()) -> T {
+    tokio::pin!(comes);
+    tokio::select! {
+        biased;
+        it = &mut comes => return it,
+        _ = std::future::ready(()) => waits(),
+    }
+    comes.await
 }
 
 /// How long a store has taken none of a table's files, while it refuses
@@ -1896,8 +1920,9 @@ impl Uploader {
     /// A place among what waits for its commit, for a batch with `logged`
     /// bytes of the log behind it, before its files are queued. Called
     /// from worker threads; blocks while as much waits as may ([`Waiting`]).
-    pub fn place(&self, logged: u64) -> Place {
-        self.waiting.place(logged, &self.rt, &self.metrics)
+    /// `waits` is called where it is to.
+    pub fn place(&self, logged: u64, waits: &mut dyn FnMut()) -> Place {
+        self.waiting.place(logged, &self.rt, &self.metrics, waits)
     }
 
     pub fn store(&self) -> Option<&Store> {
@@ -1958,13 +1983,14 @@ impl Uploader {
     }
 
     /// Queue a file for upload. Called from worker threads; blocks while the
-    /// upload queue is full. `aside` is as [`Uploader::room`] says.
-    pub fn submit(&self, job: FileJob, aside: &dyn Fn(bool)) {
+    /// upload queue is full, and calls `waits` where it is. `aside` is as
+    /// [`Uploader::room`] says.
+    pub fn submit(&self, job: FileJob, aside: &dyn Fn(bool), waits: &mut dyn FnMut()) {
         #[cfg(test)]
         self.handed.lock().expect("the files handed over").push(job.tokens.files());
         let wait = Instant::now();
         let bytes = job.bytes.len() + job.sidecar.as_ref().map_or(0, |(_, bytes)| bytes.len());
-        let (slot, permit) = self.rt.block_on(async { (self.place_to_send().await, self.room(bytes, aside).await) });
+        let (slot, permit) = self.rt.block_on(or_waits(async { (self.place_to_send().await, self.room(bytes, aside).await) }, waits));
         self.metrics.upload_wait_ns.fetch_add(wait.elapsed().as_nanos() as u64, Relaxed);
 
         let store = self.store.clone();
@@ -2861,7 +2887,7 @@ pub(crate) mod tests {
         wronged: AtomicU64,
         /// While this says so every object put whole is refused as by a
         /// store that has too much, and how many have been.
-        refusing: std::sync::atomic::AtomicBool,
+        pub(crate) refusing: std::sync::atomic::AtomicBool,
         refused: AtomicU64,
     }
 
@@ -5080,12 +5106,18 @@ pub(crate) mod tests {
         // them, the second by a byte more than a MiB, and a third, which
         // counts as a MiB though it has none, waits until one is committed.
         let waiting = Waiting::new(4, 1000, 8);
-        let (first, second) = (waiting.place(2 << 20, rt.handle(), &metrics), waiting.place((1 << 20) + 1, rt.handle(), &metrics));
+        let waits = Arc::new(AtomicU64::new(0));
+        let place = {
+            let (handle, metrics, waiting, waits) = (rt.handle().clone(), metrics.clone(), waiting.clone(), waits.clone());
+            move |logged| waiting.place(logged, &handle, &metrics, &mut || _ = waits.fetch_add(1, Relaxed))
+        };
+        let (first, second) = (place(2 << 20), place((1 << 20) + 1));
         assert_eq!((metrics.uncommitted_batches.load(Relaxed), metrics.uncommitted_log_bytes.load(Relaxed)), (2, (3 << 20) + 1));
-        let (handle, metrics_there, waiting_there) = (rt.handle().clone(), metrics.clone(), waiting.clone());
-        let third = std::thread::spawn(move || drop(waiting_there.place(0, &handle, &metrics_there)));
+        let there = place.clone();
+        let third = std::thread::spawn(move || drop(there(0)));
         std::thread::sleep(Duration::from_millis(100));
         assert!(!third.is_finished(), "a third batch had a place with the log's share taken");
+        assert_eq!(waits.load(Relaxed), 1, "only who waits says so");
         drop(first);
         third.join().unwrap();
         drop(second);
@@ -5093,12 +5125,17 @@ pub(crate) mod tests {
         assert!(metrics.uncommitted_wait_ns.load(Relaxed) >= 50_000_000);
         // One with more of the log behind it than may wait at all is
         // written when nothing else waits.
-        drop(waiting.place(1 << 40, rt.handle(), &metrics));
+        drop(place(1 << 40));
         assert_eq!(metrics.uncommitted_log_bytes.load(Relaxed), 0);
         // The bytes kept of files that wait are counted up to the most and
         // not past it, and taken off when a file waits no longer.
         let one = waiting.keeps(600, &metrics).expect("room for 600 of 1000");
         assert!(waiting.keeps(600, &metrics).is_none());
+        // Nor any where the server holds as much as it may of all.
+        let held = crate::held::Held::new(1, metrics.clone(), || 2);
+        let (full, none) = (Waiting::new(1, 1000, 1), Arc::new(Metrics::default()));
+        full.held_to(&held);
+        assert!(full.keeps(1, &none).is_none() && none.uncommitted_kept_bytes.load(Relaxed) == 0);
         let other = waiting.keeps(400, &metrics).expect("room for 400 more");
         assert_eq!(metrics.uncommitted_kept_bytes.load(Relaxed), 1000);
         drop((one, other));
@@ -5138,10 +5175,10 @@ pub(crate) mod tests {
             day: None,
             tokens: BatchTokens::new(Vec::new(), 1, None),
         };
-        let aside = Arc::new(Mutex::new(Vec::new()));
+        let (aside, waits) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
         let hand = |uploader: &Arc<Uploader>, files: std::ops::Range<usize>| {
-            let (uploader, jobs, aside) = (uploader.clone(), files.map(&job).collect::<Vec<_>>(), aside.clone());
-            std::thread::spawn(move || jobs.into_iter().for_each(|job| uploader.submit(job, &|begins| aside.lock().unwrap().push(begins))))
+            let (uploader, jobs, aside, waits) = (uploader.clone(), files.map(&job).collect::<Vec<_>>(), aside.clone(), waits.clone());
+            std::thread::spawn(move || jobs.into_iter().for_each(|job| uploader.submit(job, &|begins| aside.lock().unwrap().push(begins), &mut || _ = waits.fetch_add(1, Relaxed))))
         };
         let within = |what: &str, is: &dyn Fn() -> bool| {
             let began = Instant::now();
@@ -5161,12 +5198,14 @@ pub(crate) mod tests {
         hand(&refused, 3..4).join().unwrap();
         assert!(refused.refused().no_more() && !other.refused().no_more());
         // Twelve of its files have room, and its worker is out of the count
-        // of those that hold rows while the thirteenth waits.
+        // of those that hold rows while the thirteenth waits, which it says
+        // of that one only.
+        let before = waits.load(Relaxed);
         let handed = hand(&refused, 4..13);
         within("twelve files do not have room", &|| waiting.on_their_way() == 12);
         std::thread::sleep(Duration::from_millis(300));
         assert!(!handed.is_finished() && waiting.on_their_way() == 12);
-        assert_eq!(aside.lock().unwrap().last(), Some(&true));
+        assert_eq!((aside.lock().unwrap().last(), waits.load(Relaxed)), (Some(&true), before + 1));
         // The other table's go all the while, larger than what is left by
         // the end of them.
         hand(&other, 0..40).join().unwrap();

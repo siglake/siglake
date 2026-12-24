@@ -23,6 +23,32 @@
   When the store takes files again, all that was taken is committed, once
   ("When the store fails" in docs/running.md). New in `/metrics`:
   `siglake_tables_refused_by_store` and `siglake_refused_store`.
+- **What an ingest server holds is counted in one place, and its batches end
+  sooner where that is as much as it may hold.** In every release until now the
+  requests that wait, each table's batches, the files on their way to the store
+  and the merges were each held to a number of its own, and nothing held them
+  together. In a container of 3 GiB a server of one worker was ended by the
+  kernel 3 s after logs, traces and metrics were sent to it at full pace
+  together, and after 50 s of one busy table with twenty quiet ones beside it.
+  Now `--ingest-memory-mb` holds them together: three quarters of the memory
+  the process may use, less 16 MiB for each worker, unless told, and 0 for no
+  such bound. Where they come to more, a batch ends sooner, one waits for
+  another to be written, no more workers join for a table that has one, no file
+  is kept in memory for its merge, and a merge waits for up to ten seconds. The
+  allocator's own is counted with it, and given back while memory is short; so
+  is what merges put by where `--scratch-dir` is in memory, as `/tmp` is on
+  many systems, which a container is charged for and nothing counted. Both
+  loads go on for as long as they are sent (five minutes here), also with
+  sixteen workers in the 3 GiB, and every row is there once ("An ingest server
+  in a small container" in docs/running.md, which says what the bound does not
+  hold: several workers in little memory, sent rows that compress to nothing,
+  are still ended unless they are told a smaller one). Where there is memory to
+  spare nothing changes: 1,844,000 rows a second of one table for 1,839,000,
+  and as much time of a processor a row. New in `/metrics`:
+  `siglake_memory_short`, `siglake_batches_held_bytes`,
+  `siglake_batches_cut_by_memory`, `siglake_batches_waiting`,
+  `siglake_batches_waited_ns`, `siglake_merge_need_bytes` and
+  `siglake_memory_given_back`.
 
 ### Changed
 
