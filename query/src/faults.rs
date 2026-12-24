@@ -82,6 +82,26 @@ fn a_fault_of_the_readers_is_not_told_as_the_questions() {
     }
 }
 
+/// A query's value wanted before the query was run is the question's fault
+/// where a row of its `values` has the query, and nowhere else.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_row_of_values_with_a_query_wants_it_too_early() {
+    use datafusion::error::DataFusionError as E;
+    let (engine, dir) = reader("too-early").await;
+    for (sql, its_own) in [
+        ("select * from (values ((select 1)), (1)) t", true),
+        ("select * from logs where severity_number in (select x from (values (1), (length((select max(body) from logs)))) t(x))", true),
+        ("select (select 1) as x, * from (values (1), (2)) t", false),
+        ("select (select max(body) from logs) as x", false),
+    ] {
+        let plan = engine.ctx.state().create_logical_plan(sql).await.unwrap();
+        let early = E::Internal("ScalarSubqueryExpr evaluated before the subquery was executed".to_string());
+        assert_eq!(crate::wants_a_query_first(&early, &plan), its_own, "{sql}");
+        assert!(!crate::wants_a_query_first(&E::Internal("another".to_string()), &plan), "{sql}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Nothing is wrong with these, and each was told that it had failed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_in_order_is_answered_whatever_its_functions_are_given() {
