@@ -2222,6 +2222,7 @@ impl Engine {
         let reads = gathering.reads().to_string();
         let divided = Arc::new(asking::Divided::of(of, gathering.kind(), at_their_ends));
         asks.in_parts(of);
+        let best_groups = self.best_groups;
         let mut sent = sent.into_iter();
         while let Some(asked_of) = sent.next() {
             let (part, peer) = (asked_of.part, asked_of.peer.clone());
@@ -2241,6 +2242,8 @@ impl Engine {
                         }
                         let gives = made.cut.given(streams)?;
                         let gives: Arc<dyn ExecutionPlan> = if gives.output_partitioning().partition_count() > 1 { Arc::new(CoalescePartitionsExec::new(gives)) } else { gives };
+                        // As the rows of any plan are read ([`Engine::rows_of`]).
+                        let (gives, task) = provider::few_at_once(gives, task, best_groups)?;
                         gives.execute(0, task)
                     })
                 })

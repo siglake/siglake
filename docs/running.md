@@ -1884,6 +1884,7 @@ no asking. Above it, what is first done with the table's rows decides:
 | rows with no count to stop at, sorted or not; a window; an aggregate that takes its rows in an order (`array_agg(body order by timestamp)`) | The asked reader's own: every row would cross to it. |
 | two tables, or one table read twice | The asked reader's own. Rows given in the question itself (`values`) are no table: a table set against those is asked in parts as above. |
 | one that is long to plan: more than a second, as a reader reckons it (`--max-planning-seconds`) | The asked reader's own: each reader would make a plan of the whole question for its part. No setting moves it. |
+| `explain` and `explain analyze` | The asked reader's own: they tell of its plan, as it would be without peers. |
 | one row of a whole table that its list of files answers: `select count(*) from acme.logs` | The asked reader's own, with no row read. |
 
 An answer says which it was: its `stats` have `parts` where it was asked

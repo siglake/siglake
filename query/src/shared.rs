@@ -1546,6 +1546,10 @@ pub(crate) enum Alone {
     /// no count to stop at, sorted or not, and the rows a window, or an
     /// aggregate that takes its rows in an order, is worked out of.
     EveryRow,
+    /// It asks how the reader that is asked would answer a question, or
+    /// how it does (`EXPLAIN`, `EXPLAIN ANALYZE`): what is told is of that
+    /// reader's plan.
+    OfAPlan,
 }
 
 impl fmt::Display for Alone {
@@ -1554,6 +1558,7 @@ impl fmt::Display for Alone {
             Alone::NotOneTable => "not one table read once",
             Alone::AFewRows => "a few rows of the table",
             Alone::EveryRow => "every row found crosses",
+            Alone::OfAPlan => "of a plan",
         })
     }
 }
@@ -1586,6 +1591,9 @@ impl fmt::Display for Alone {
 /// the table is read by a question within the question, nothing is told
 /// from here and the plan's cut decides.
 pub(crate) fn alone(question: &LogicalPlan) -> Result<Option<Alone>> {
+    if matches!(question, LogicalPlan::Explain(_) | LogicalPlan::Analyze(_)) {
+        return Ok(Some(Alone::OfAPlan));
+    }
     let mut tables = 0usize;
     question.apply_with_subqueries(|node| {
         tables += usize::from(matches!(node, LogicalPlan::TableScan(_)));

@@ -5955,26 +5955,7 @@ mod tests {
     /// no question of that column was answered from then on.
     #[tokio::test(flavor = "multi_thread")]
     async fn rows_that_say_long_things_once_are_read() {
-        use siglake::pb::{put_bytes, put_fixed64};
-        const ROWS: usize = 2_100;
-        let message = |fields: &[(u32, &[u8])]| {
-            let mut out = Vec::new();
-            fields.iter().for_each(|(field, bytes)| put_bytes(&mut out, *field, bytes));
-            out
-        };
-        let long = message(&[(1, b"k"), (2, &message(&[(1, &b"v".repeat(1 << 20))]))]);
-        let mut under = Vec::new();
-        for i in 0..ROWS {
-            let mut row = Vec::new();
-            put_fixed64(&mut row, 1, 1_797_000_000_000_000_000 + i as u64);
-            put_bytes(&mut row, 5, &message(&[(1, format!("record {i}").as_bytes())]));
-            put_bytes(&mut under, 2, &row);
-        }
-        let mut rows = siglake::otlp::Rows::new(Shape::Otel);
-        rows.note_sources();
-        rows.decode(&message(&[(1, &[message(&[(1, &message(&[(1, &long)]))]), message(&[(2, &under)])].concat())]));
-        let rows = rows.finish().0;
-
+        let rows = crate::short::tests::of_a_long_value(0..2_100);
         let dir = std::env::temp_dir().join(format!("siglake-wide-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (location, store, mut table) = crate::short::tests::made(&dir, "wide").await;

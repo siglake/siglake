@@ -7,7 +7,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1320,4 +1320,115 @@ async fn a_reader_near_its_most_memory_gives_up_a_part_as_any_question() {
         assert_eq!((metric(&asker, "siglake_query_questions_out_of_memory"), asker.engine.questions_memory()), (1, 0), "{of} readers");
         readers.gone();
     }
+}
+
+/// How a reader would answer a question, and how it did, is told of that
+/// reader's own plan.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_asked_of_a_plan_is_asked_of_nobody_else() {
+    let readers = Readers::of("explained", 2).await;
+    let asker = readers.asker().await;
+    for sql in [format!("explain {STATES}"), format!("explain analyze {STATES}"), format!("explain format tree {SORTED}")] {
+        let (rows, stats) = answered(&asker, &sql).await;
+        assert!(!rows.is_empty() && stats.get("parts").is_none(), "{sql}: {stats}");
+    }
+    assert_eq!((readers.taken().await, asker.engine.parts_asked()), (vec![0], [0; 4]));
+    readers.gone();
+}
+
+/// `seen(text)`, which gives its text back and notes the most rows it was
+/// handed at once of a megabyte each.
+#[derive(Debug, Clone)]
+struct Seen(Arc<AtomicUsize>);
+
+impl PartialEq for Seen {
+    fn eq(&self, other: &Seen) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Seen {}
+
+impl std::hash::Hash for Seen {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for Seen {
+    fn name(&self) -> &str {
+        "seen"
+    }
+
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        static ANY: std::sync::LazyLock<datafusion::logical_expr::Signature> = std::sync::LazyLock::new(|| datafusion::logical_expr::Signature::any(1, datafusion::logical_expr::Volatility::Immutable));
+        &ANY
+    }
+
+    fn return_type(&self, of: &[datafusion::arrow::datatypes::DataType]) -> datafusion::error::Result<datafusion::arrow::datatypes::DataType> {
+        Ok(of[0].clone())
+    }
+
+    fn invoke_with_args(&self, args: datafusion::logical_expr::ScalarFunctionArgs) -> datafusion::error::Result<datafusion::logical_expr::ColumnarValue> {
+        let text = args.args[0].clone().into_array(args.number_rows)?;
+        let first = datafusion::arrow::compute::kernels::length::length(&text.slice(0, text.len().min(1)))?;
+        let long = datafusion::arrow::util::display::array_value_to_string(&first, 0).is_ok_and(|bytes| bytes == (1 << 20).to_string());
+        self.0.fetch_max(if long { text.len() } else { 0 }, Relaxed);
+        Ok(datafusion::logical_expr::ColumnarValue::Array(text))
+    }
+}
+
+/// Where rows each say a megabyte, the steps over them are handed as few at
+/// a time in a part as in a question answered by one reader: in a peer's
+/// part, and in the part that the reader that asked runs in a peer's place,
+/// whether or not its own part has such rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn parts_of_rows_that_say_long_things_are_read_a_few_rows_at_a_time() {
+    let dir = std::env::temp_dir().join(format!("siglake-asks-long-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // The first part is the older file's in one table, and the newer's in the other: one of the two has
+    // its long rows in the part that is asked of the peer.
+    let mut tables = Vec::new();
+    for (table, long) in [("first", "a"), ("second", "b")] {
+        let (location, store, mut made) = crate::short::tests::made(&dir, table).await;
+        for file in ["a", "b"] {
+            let rows = if file == long { crate::short::tests::of_a_long_value(0..2_100) } else { crate::short::tests::records(0, 3_000, "prompt") };
+            crate::short::tests::put_as(&store, &mut made, file, &rows, siglake::batch::Shape::Otel, false, &siglake::parquet_out::ParquetOptions::default()).await;
+        }
+        tables.push((table.to_string(), location));
+    }
+    // A reader, and the most rows its steps were handed at once.
+    let another = || {
+        let (engine, most) = (Engine::with_catalog(&tables, &of_streams(4), None).unwrap(), Arc::new(AtomicUsize::new(0)));
+        engine.ctx.register_udf(Seen(most.clone()).into());
+        (peer(engine), most)
+    };
+    let asking = |client: Client| {
+        let (asker, most) = another();
+        asker.engine.asks_parts(Arc::new(Asks::of(vec![("a peer".to_string(), client)], &Peers::of(SECRET.as_bytes()).unwrap(), 0, LONG)));
+        (asker, most)
+    };
+    let (alone, by_itself) = another();
+    let mut in_place = 0;
+    for (table, _) in &tables {
+        let sql = format!("select sum(length(seen(k))) as l, count(*) as n from (select resource_attributes['k'] as k, body from {table}) where concat(k, body) <> 'x'");
+        let whole = answered(&alone, &sql).await.0;
+        let few = by_itself.swap(0, Relaxed);
+        assert!((1..=64).contains(&few), "{few} rows at once: {sql}");
+        // A part from the other; and that part lost when its reply had begun.
+        let (other, others) = another();
+        let (asker, own) = asking(Client::within(takes(&other), None));
+        let (rows, stats) = answered(&asker, &sql).await;
+        assert!(rows == whole && stats["parts"] == parts(2, "states", 0), "{sql}: {rows:?}, {stats}");
+        // One of the two parts has the long rows.
+        let (own, others) = (own.load(Relaxed), others.load(Relaxed));
+        assert!(own.min(others) == 0 && own.max(others) == few, "{own} rows at once and {others} of the peer's, {few} of a reader alone: {sql}");
+        in_place += usize::from(others > 0);
+        let (asker, most) = asking(begins_as(&other, true, |columns| vec![columns]));
+        let (rows, stats) = answered(&asker, &sql).await;
+        assert!(rows == whole && stats["parts"] == parts(2, "states", 1) && stats.get("asked_again_alone").is_none(), "{sql}: {rows:?}, {stats}");
+        assert_eq!(most.load(Relaxed), few, "{sql}");
+    }
+    assert_eq!(in_place, 1);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
