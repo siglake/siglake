@@ -102,6 +102,15 @@
     it is seen to, and such a name is gathered into no new list. So a
     changed bit of a manifest, of the list of them or of a version's
     metadata, none of which has a sum, costs no data file either.
+  - Settled commits are listed again in fewer manifests by what their own
+    manifests say. One that says other files of itself than the table's list
+    does, or other sizes, rows or times of them, is damaged: up to 1.0.2 its
+    word went into the table's next list, and upkeep deleted the file that
+    was no longer named; or the count of rows did not come out, and no
+    commit of the table was gathered from then on. It is now left out and
+    the others are gathered. The log names it and what it says, and it is
+    counted with the lists passed over. Questions go by the list as before.
+    What to do is under "A damaged manifest" in docs/running.md.
   - **What to do**: move what runs a table's upkeep to this release first,
     the compactor or the server that keeps it. The lists are then written
     again at its first look, ten minutes after its start unless told

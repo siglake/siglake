@@ -1129,6 +1129,10 @@ keeper to slow down on the way.
   `scripts/table_files.py <table>` prints the whole list.
 - Retention takes a file out of a gathered manifest once its newest row is
   past, and writes that manifest again without it.
+- A manifest that does not list the files the table's own list says it does
+  is left as it is, whether commits are gathered or retention takes a file
+  out, and the log names it: see "A damaged manifest" under
+  [What to watch](#what-to-watch).
 - What is gathered is not merged again. A keeper that puts no old files
   together (a server started with `--merge-old-target-rows 0`) gathers
   every commit whose files are not small, and a compactor started on the
@@ -1948,7 +1952,23 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   again by the table's next commit or its keeper's next look over the store,
   and so is a list beside a gathered manifest; an earlier version's stays as
   it is until the version is retired. A count above nothing says that
-  something the store holds is not what was put there.
+  something the store holds is not what was put there. A server and a
+  compactor count here too what the next point is of.
+- **A damaged manifest**: `the manifest … is damaged, and is left out when
+  others are gathered` in the log of what keeps a table, at each gathering
+  ([A table's metadata as it ages](#a-tables-metadata-as-it-ages)), with
+  the file it says something else of than the table's own list, and what.
+  Questions, merges and retention go by the list, which has a sum. Another
+  program that reads the table as Iceberg goes by the manifest, and so does
+  a reader told `--no-file-list`. Put the manifest back from a copy, under
+  the name it had, and the next gathering takes it. No command writes it
+  again: `siglake file-list` writes the list. Without a copy it can be
+  left: the table's other commits are gathered without it, it costs what
+  one manifest more does, and it goes when retention or a merge takes its
+  files. A gathered manifest that is damaged so keeps its files that are
+  past retention until it is put back. The table's list is then all that
+  has it right: do not take away a `metadata/v….files.json.zst`, or a
+  `…-g0.files.json.zst` beside a gathered manifest, of such a table.
 - **Upkeep that deletes nothing**: `siglake_upkeep_failures` that rises at
   every look, with one of these in the log. No row is lost by it and no
   question fails for it, but old versions and their files stay in the store

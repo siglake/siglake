@@ -788,6 +788,26 @@ fn manifest_entries<'a>(file: &Container<'a>, shape: Shape) -> Result<(u8, Vec<E
     Ok((indexed, out))
 }
 
+/// [`manifest_entries`] of a manifest of the table in `store`, if its files
+/// are those the table's own list `says`. No sum tells a changed bit of a
+/// manifest: another name of the table's own, another size or time.
+fn entries_as_said<'a>(data: &'a [u8], says: &[LiveFile], shape: Shape, store: &Store) -> Result<(u8, Vec<Entry<'a>>)> {
+    let (indexed, entries) = manifest_entries(&read_container(data)?, shape)?;
+    if entries.len() != says.len() {
+        bail!("it lists {} files, and the table's list says {}", entries.len(), says.len());
+    }
+    for (Entry { file, .. }, says) in entries.iter().zip(says) {
+        // The list beside what a gathering writes has a sum, and is believed whatever it names.
+        for url in std::iter::once(&file.path).chain(file.index.as_ref().map(|index| &index.path)) {
+            inside(store, url)?;
+        }
+        if file != says {
+            bail!("it lists {file:?}, and the table's list says {says:?}");
+        }
+    }
+    Ok((indexed, entries))
+}
+
 /// What a reader needs of the table's current snapshot.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
@@ -936,7 +956,8 @@ fn list_text(frame: &[u8]) -> Result<Vec<u8>> {
 
 /// The lists of files that were there and could not be read, or did not
 /// count the rows they say, since this process began: each was passed over
-/// for what says the same, the manifests in the end.
+/// for what says the same, the manifests in the end. And the times a
+/// manifest was left out of a gathering ([`Table::regather`]).
 static LISTS_PASSED_OVER: Told = Told(AtomicU64::new(0), AtomicU64::new(0));
 
 /// How many lists of files this process has passed over.
@@ -3359,9 +3380,13 @@ impl Table {
     ///
     /// The files of each manifest written are listed once more in an
     /// object beside it, see [`FilePart`], before the snapshot is
-    /// committed. Fails if a source names a file outside the table, which no
-    /// sound one does, or its files are in doubt ([`Word::Doubted`]), and if
-    /// another writer has taken any of the sources out of the table meanwhile.
+    /// committed. A source that does not list what the table's own list says
+    /// it does is damaged: it is left as it is, said and counted, and the
+    /// others are gathered, `None` if there are none. A manifest never
+    /// changes and no two have one name, so what this handle holds of one is
+    /// what it says whatever version either was read at. Fails if the files
+    /// of a source are in doubt ([`Word::Doubted`]), and if another writer
+    /// has taken any of the sources out of the table meanwhile.
     pub async fn regather(&mut self, sources: &[ManifestRef], per: usize, gone: &(dyn Fn(&LiveFile) -> bool + Send + Sync)) -> Result<Option<CommitOutcome>> {
         for source in sources {
             let doubted = match is_gathered(&source.path) {
@@ -3372,6 +3397,7 @@ impl Table {
                 bail!("the manifest {} is not gathered: a list of its files that an earlier release wrote says otherwise, and the files in the store do not tell which is right", source.path);
             }
         }
+        self.list_files().await?;
         let (snapshot_id, tag) = (new_snapshot_id(), uuid::Uuid::now_v7().simple().to_string());
         let (shape, partition) = (self.options.shape, self.options.partition);
         let mut fetches: Vec<BoxFuture<'static, Result<Bytes>>> = Vec::with_capacity(sources.len());
@@ -3387,15 +3413,19 @@ impl Table {
         }
         let fetched: Vec<Bytes> = stream::iter(fetches).buffered(64).try_collect().await?;
         let mut entries: Vec<(Kept<'_>, LiveFile)> = Vec::new();
+        let mut sound: Vec<&ManifestRef> = Vec::with_capacity(sources.len());
         for (source, bytes) in sources.iter().zip(&fetched) {
-            source.whole(bytes)?;
-            let (indexed, listed) = manifest_entries(&read_container(bytes)?, shape)?;
-            source.counts(listed.iter().map(|entry| &entry.file))?;
-            for entry in listed {
-                // The list beside what is written here has a checksum, and is believed whatever it names.
-                for url in std::iter::once(&entry.file.path).chain(entry.file.index.as_ref().map(|index| &index.path)) {
-                    inside(&self.store, url)?;
+            let Some(says) = self.listed.get(&source.path) else { return Err(anyhow::Error::new(Taken(vec![source.path.clone()]))) };
+            let (indexed, listed) = match entries_as_said(bytes, says, shape, &self.store) {
+                Ok(read) => read,
+                Err(err) => {
+                    LISTS_PASSED_OVER.0.fetch_add(1, Relaxed);
+                    eprintln!("the manifest {} is damaged, and is left out when others are gathered: {err:#}. The table's list of its files is gone by in its place. To put it right, put it back from a copy", source.path);
+                    continue;
                 }
+            };
+            sound.push(source);
+            for entry in listed {
                 // An entry that added its file left its numbers to the list.
                 let kept = Kept {
                     snapshot: entry.snapshot.unwrap_or(source.added_snapshot_id),
@@ -3408,7 +3438,9 @@ impl Table {
                 entries.push((kept, entry.file));
             }
         }
-        if entries.is_empty() {
+        // Nor is anything done where what is left is gathered already.
+        let idle = sound.iter().all(|source| is_gathered(&source.path)) && !entries.iter().any(|(entry, _)| entry.gone);
+        if entries.is_empty() || idle {
             return Ok(None);
         }
         entries.sort_by(|(_, a), (_, b)| (a.day, a.min_ts_ns, &a.path).cmp(&(b.day, b.min_ts_ns, &b.path)));
@@ -3461,9 +3493,8 @@ impl Table {
             put.push((ManifestRef { path: self.store.url_for(&path), ..entry }, false, Some(Arc::new(files))));
         }
         stream::iter(stores).buffer_unordered(16).collect::<Vec<()>>().await;
-        let gone: Vec<&ManifestRef> = sources.iter().collect();
         let change = Exchange { operation: if removed.0 > 0 { "delete" } else { "replace" }, snapshot_id, tag, put, added: (0, 0, 0), removed, same_rows: removed.0 == 0 };
-        self.exchange(&gone, change).await.map(Some)
+        self.exchange(&sound, change).await.map(Some)
     }
 
     /// Commit a snapshot that has the manifests of `change` where those of
@@ -6631,6 +6662,8 @@ mod tests {
             }
             std::fs::write(&manifest, &bytes).unwrap();
             if !gathered.is_empty() {
+                // By a handle that has nothing but the manifest to go by, as every release up to 1.0.2 gathered.
+                table.listed.insert(sixth.path.clone(), Arc::new(decode_manifest(&bytes, Shape::Otel).unwrap()));
                 table.regather(&[sixth], 10, &|_| false).await.unwrap().unwrap();
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -6721,6 +6754,137 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// A commit's manifest that no longer lists what the table's own list
+    /// says it does is left out when others are gathered: another name of
+    /// the table's own, of the file or its index, another size of either,
+    /// other times, other rows, and one that cannot be read. Nothing of it
+    /// is in what is written, the table is the same table to whoever reads
+    /// it and to upkeep, and once the manifest is put back it is gathered.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_manifest_that_lists_other_files_than_the_tables_list_is_not_gathered() {
+        type Change = fn(&Store, &mut DataFile);
+        let changes: [(&str, Change); 8] = [
+            ("name", |store, file| file.path = counted(store, 7).path),
+            ("name of nothing", |store, file| file.path = store.url_for("data/01a2a7f6332ebe7feb37-00-100006.parquet")),
+            ("index", |store, file| file.index = counted(store, 2).index.map(|index| IndexFile { size: 106, ..index })),
+            ("index's size", |_, file| file.index.as_mut().unwrap().size += 1),
+            ("size", |_, file| file.size -= 1),
+            ("first time", |_, file| file.min_ts_ns += 1 << 40),
+            ("last time", |_, file| file.max_ts_ns -= 1),
+            ("rows", |_, file| file.rows += 1),
+        ];
+        for (what, change) in changes.iter().map(|(what, change)| (*what, Some(change))).chain([("nothing", None)]) {
+            let dir = std::env::temp_dir().join(format!("siglake-iceberg-left-out-test-{}", uuid::Uuid::now_v7().simple()));
+            let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+            table_at_rest(&dir, &store).await;
+            // Its lists have a sum, and the versions whose lists had none are retired.
+            Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap().expire(now_ms()).await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            one_look(&store, false).await.0.unwrap();
+            let before = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+            let live: Vec<String> = stored(&dir).into_iter().filter(|name| !name.starts_with("metadata/")).collect();
+            assert_eq!(live.len(), 14);
+            let mut table = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+            let sources = table.manifests()[2..5].to_vec();
+            let manifest = dir.join(inside(&store, &sources[0].path).unwrap());
+            let whole = std::fs::read(&manifest).unwrap();
+            let mut damaged = whole.clone();
+            match change {
+                Some(change) => {
+                    let mut sixth = counted(&store, 6);
+                    change(&store, &mut sixth);
+                    damaged = encode_manifest(sources[0].added_snapshot_id, &[sixth], Shape::Otel, Partition::None);
+                    assert!(damaged.len() == whole.len() && damaged != whole, "{what}");
+                }
+                None => damaged[0] ^= 1,
+            }
+            std::fs::write(&manifest, &damaged).unwrap();
+
+            // The two others are gathered, whichever handle does it.
+            let passed_over = lists_passed_over();
+            table.regather(&sources, 10, &|_| false).await.unwrap().unwrap();
+            assert!(lists_passed_over() > passed_over, "{what}");
+            assert_eq!((table.version(), table.manifests().len()), (13, 4), "{what}");
+            assert!(table.manifests().iter().any(|stays| stays.path == sources[0].path), "{what}");
+            let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+            for table in [&mut table, &mut opened] {
+                assert!(table.regather(&sources[..1], 10, &|_| false).await.unwrap().is_none(), "{what}");
+            }
+            // The table is what it was, and upkeep goes on.
+            let sorted = |mut files: Vec<LiveFile>| {
+                files.sort_by(|a, b| a.path.cmp(&b.path));
+                files
+            };
+            let the_same = async || {
+                gathered_cache().lock().unwrap().clear();
+                let read = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+                assert_eq!((read.version, read.rows, sorted(read.files)), (13, before.rows, sorted(before.files.clone())), "{what}");
+            };
+            the_same().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            table.expire(now_ms()).await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let (ended, [retired, ..]) = one_look(&store, false).await;
+            assert_eq!((ended.map_err(|err| format!("{err:#}")), retired), (Ok(()), 2), "{what}");
+            assert_eq!(stored(&dir).into_iter().filter(|name| !name.starts_with("metadata/")).collect::<Vec<_>>(), live, "{what}");
+
+            // Put back, it is gathered as any other.
+            std::fs::write(&manifest, &whole).unwrap();
+            let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+            opened.regather(&sources[..1], 10, &|_| false).await.unwrap().unwrap();
+            assert!(opened.manifests().iter().all(|stays| stays.path != sources[0].path), "{what}");
+            let slow = read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap();
+            assert_eq!((slow.rows, sorted(slow.files)), (before.rows, sorted(before.files.clone())), "{what}");
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    /// Whichever one bit of a manifest is changed, it is refused or lists
+    /// the very files it listed.
+    #[test]
+    fn a_manifest_with_any_bit_changed_is_refused_or_lists_the_same_files() {
+        let dir = std::env::temp_dir().join("siglake-iceberg-bits-of-a-manifest");
+        let store = Store::open(&SinkSpec::Local(dir), "us-west-2").unwrap().unwrap();
+        let files = [counted(&store, 6), counted(&store, 7)];
+        let bytes = encode_manifest(9, &files, Shape::Otel, Partition::None);
+        let says = decode_manifest(&bytes, Shape::Otel).unwrap();
+        let (mut refused, mut otherwise) = (0, 0);
+        for bit in 0..bytes.len() * 8 {
+            let bytes = changed(&bytes, bit);
+            match entries_as_said(&bytes, &says, Shape::Otel, &store) {
+                Ok((_, entries)) => assert!(entries.iter().map(|entry| &entry.file).eq(&says), "bit {bit}"),
+                Err(_) => refused += 1,
+            }
+            // Two files, and not these.
+            otherwise += usize::from(decode_manifest(&bytes, Shape::Otel).is_ok_and(|files| files != says && files.len() == 2));
+        }
+        assert!(refused > otherwise && otherwise > 500, "{refused} refused, {otherwise} by the list alone");
+    }
+
+    /// A manifest another keeper has gathered meanwhile is not called
+    /// damaged by a handle that has not seen it: it is said to be gone from
+    /// the table, and the next gathering is of what the table has then.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_manifest_another_keeper_has_gathered_is_gone_and_not_damaged() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-two-gather-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        table_at_rest(&dir, &store).await;
+        let open = async || Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        assert!(open().await.seal().await.unwrap());
+        let (mut one, mut other) = (open().await, open().await);
+        let sources = one.manifests()[2..5].to_vec();
+        other.append(&[counted(&store, 10)], None).await.unwrap();
+        one.regather(&sources[..2], 10, &|_| false).await.unwrap().unwrap();
+        for _ in 0..2 {
+            // Before it has seen the other's version, and after.
+            let err = other.regather(&sources, 10, &|_| false).await.unwrap_err();
+            assert_eq!(err.downcast_ref::<Taken>().map(|taken| taken.0[0].clone()), Some(sources[0].path.clone()), "{err:#}");
+        }
+        other.regather(&sources[2..], 10, &|_| false).await.unwrap().unwrap();
+        assert_eq!((other.manifests().iter().filter(|m| is_gathered(&m.path)).count(), other.total_rows()), (3, 90));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// The same where the changed character is one of the table's own
     /// location, so that a name leads out of the table: of a file or its
     /// index in a manifest, gathered since or not, and of the manifest list
@@ -6748,7 +6912,7 @@ mod tests {
             let mut manifest = inside(&store, &sixth.path).unwrap();
             if !gathered.is_empty() {
                 let stood = table.manifests().to_vec();
-                table.regather(&[sixth], 10, &|_| false).await.unwrap().unwrap();
+                table.regather(&[sixth.clone()], 10, &|_| false).await.unwrap().unwrap();
                 manifest = inside(&store, &table.manifests().iter().find(|of| stood.iter().all(|stood| stood.path != of.path)).unwrap().path).unwrap();
                 std::fs::remove_file(dir.join(part_name(&manifest).unwrap())).unwrap();
             }
@@ -6757,9 +6921,10 @@ mod tests {
             }
             if of == "data" && gathered.is_empty() {
                 // Nor is what such a manifest lists put into a new one, which has a list with a checksum.
-                let (before, sources) = (stored(&dir), table.manifests()[2..4].to_vec());
-                let said = format!("{:#}", table.regather(&sources, 10, &|_| false).await.err().expect("gathered"));
+                let (before, bytes) = (stored(&dir), std::fs::read(dir.join(inside(&store, &sixth.path).unwrap())).unwrap());
+                let said = format!("{:#}", entries_as_said(&bytes, &table.listed[&sixth.path], Shape::Otel, &store).err().expect("gone by"));
                 assert!(said.contains("000006.parquet") && said.contains("is outside the table"), "{said}");
+                assert!(table.regather(&[sixth], 10, &|_| false).await.unwrap().is_none());
                 assert_eq!(stored(&dir), before);
             }
             table.expire(now_ms()).await.unwrap().unwrap();

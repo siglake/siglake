@@ -122,7 +122,8 @@ counters! {
     versions_listed,
     /// Lists of a table's files that were there and could not be read, or
     /// did not count the rows they say, and were passed over for the
-    /// manifests ([`crate::iceberg::lists_passed_over`]).
+    /// manifests; and the times a damaged manifest was left out when others
+    /// were gathered ([`crate::iceberg::lists_passed_over`]).
     file_lists_passed_over,
     /// What the allocator says it holds of the system's memory (on Linux
     /// with what it has given back still counted), and the bytes

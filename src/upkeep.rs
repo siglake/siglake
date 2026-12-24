@@ -110,25 +110,27 @@ pub async fn drop_old(table: &mut Table, retention: Duration, skip: &HashSet<Str
         .filter(|(manifest, files)| !iceberg::is_gathered(&manifest.path) && !skip.contains(&manifest.path) && !files.is_empty() && files.iter().all(past))
         .map(|(manifest, files)| (manifest.clone(), Vec::clone(files)))
         .collect();
-    let within: Vec<(ManifestRef, Vec<LiveFile>)> = table
+    let mut within: Vec<(ManifestRef, Vec<LiveFile>)> = table
         .manifests()
         .iter()
         .zip(&listed)
         .filter(|(manifest, files)| iceberg::is_gathered(&manifest.path) && files.iter().any(past))
         .map(|(manifest, files)| (manifest.clone(), files.iter().filter(|f| past(f)).cloned().collect()))
         .collect();
+    if !old.is_empty() && !dry_run {
+        table.drop_files(&old).await?;
+    }
+    if !within.is_empty() && !dry_run {
+        let sources: Vec<ManifestRef> = within.iter().map(|(manifest, _)| manifest.clone()).collect();
+        table.regather(&sources, GATHER_FILES, &past).await?;
+        // One that is damaged stays as it is, and its rows with it.
+        within.retain(|(manifest, _)| !table.manifests().iter().any(|stays| stays.path == manifest.path));
+    }
     let mut dropped = Dropped { commits: (old.len() + within.len()) as u64, ..Default::default() };
     for file in old.iter().chain(&within).flat_map(|(_, files)| files) {
         dropped.files += 1;
         dropped.rows += file.rows;
         dropped.bytes += file.size + file.index.as_ref().map_or(0, |index| index.size);
-    }
-    if !old.is_empty() && !dry_run {
-        table.drop_files(&old).await?;
-    }
-    if !within.is_empty() && !dry_run {
-        let sources: Vec<ManifestRef> = within.into_iter().map(|(manifest, _)| manifest).collect();
-        table.regather(&sources, GATHER_FILES, &past).await?;
     }
     Ok(dropped)
 }
@@ -178,14 +180,13 @@ pub async fn gather(table: &mut Table, commits: &[Commit], mut settled: Vec<Mani
     }
     settled.truncate(GATHER_MOST);
     let taken: HashSet<&str> = settled.iter().map(|manifest| manifest.path.as_str()).collect();
-    let files: usize = commits.iter().filter(|(manifest, _)| taken.contains(manifest.path.as_str())).map(|(_, files)| files.len()).sum();
     let newest = commits.iter().filter(|(manifest, _)| iceberg::is_gathered(&manifest.path)).max_by_key(|(_, files)| files.iter().map(|f| f.max_ts_ns).max());
     let room = newest.filter(|(_, files)| files.len() < GATHER_FILES).map(|(manifest, _)| manifest.clone());
-    let mut gathered = Gathered { manifests: settled.len() as u64, files: files as u64 };
-    if table.regather(&[settled, room.into_iter().collect()].concat(), GATHER_FILES, &|_| false).await?.is_none() {
-        gathered = Gathered::default();
-    }
-    Ok(gathered)
+    table.regather(&[settled.clone(), room.into_iter().collect()].concat(), GATHER_FILES, &|_| false).await?;
+    // One that is damaged stays as it is.
+    let stay: HashSet<&str> = table.manifests().iter().map(|manifest| manifest.path.as_str()).collect();
+    let gone = commits.iter().filter(|(manifest, _)| taken.contains(manifest.path.as_str()) && !stay.contains(manifest.path.as_str()));
+    Ok(gone.fold(Gathered::default(), |sum, (_, files)| Gathered { manifests: sum.manifests + 1, files: sum.files + files.len() as u64 }))
 }
 
 /// What one look over the store did, or with `dry_run` would have done.
@@ -1121,6 +1122,67 @@ mod tests {
         assert_eq!(table.total_rows(), 5);
         assert_eq!(names_of(&iceberg::read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap().files), ["undated.parquet"]);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A manifest that does not list what the table's list says is left out
+    /// when settled commits are gathered, and the others are gathered. What
+    /// is past a table's retention stays where the gathered manifest that
+    /// lists it is such a one, and neither counts what it left. Nothing is
+    /// committed where there is nothing else to gather.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_damaged_manifest_is_left_out_of_a_gathering_and_of_retention() {
+        let dir = std::env::temp_dir().join(format!("siglake-upkeep-left-out-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let hour = Duration::from_secs(3600);
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let aged = |n: u32| -> DataFile {
+            let end = (unix_ms() as i64 - (hour * n).as_millis() as i64) * 1_000_000;
+            DataFile { min_ts_ns: end - 1_000_000_000, max_ts_ns: end, ..file(&store, &format!("f{n:03}"), 6_000_000) }
+        };
+        // The manifest with another file's name where the `n`th file's was.
+        let misname = |manifest: &ManifestRef, n: u32| {
+            let object = dir.join(manifest.path.strip_prefix(&format!("{}/", store.url)).unwrap());
+            let whole = std::fs::read(&object).unwrap();
+            let name = format!("data/f{n:03}.parquet");
+            let at = (0..whole.len()).find(|&at| whole[at..].starts_with(name.as_bytes())).unwrap();
+            let mut damaged = whole.clone();
+            damaged[at + "data/f00".len()] ^= 1;
+            std::fs::write(&object, damaged).unwrap();
+            (object, whole)
+        };
+        for n in 1..=100 {
+            table.append(&[aged(n)], None).await.unwrap();
+        }
+        misname(&table.manifests()[49], 50);
+        let commits = commits_of(&mut table).await.unwrap();
+        let settled: Vec<ManifestRef> = commits.iter().map(|(manifest, _)| manifest.clone()).collect();
+        assert_eq!(gather(&mut table, &commits, settled.clone()).await.unwrap(), Gathered { manifests: 99, files: 99 });
+        assert!(table.manifests().len() == 2 && table.manifests().iter().any(|stays| stays.path == settled[49].path));
+
+        // A hundred that are all damaged, and a gathered one with room.
+        for n in 101..=200 {
+            table.append(&[aged(n)], None).await.unwrap();
+            misname(table.manifests().last().unwrap(), n);
+        }
+        let commits = commits_of(&mut table).await.unwrap();
+        let settled: Vec<ManifestRef> = commits.iter().filter(|(manifest, _)| !iceberg::is_gathered(&manifest.path)).map(|(manifest, _)| manifest.clone()).collect();
+        let version = table.version();
+        assert_eq!((settled.len(), gather(&mut table, &commits, settled).await.unwrap()), (101, Gathered::default()));
+        assert_eq!((table.version(), table.total_rows()), (version, 200 * 6_000_000));
+
+        // Sixty hours and a half are kept. Commits go by the table's list;
+        // of the gathered manifest nothing until it is put back.
+        let gathered = table.manifests().iter().find(|m| iceberg::is_gathered(&m.path)).unwrap().clone();
+        let (object, whole) = misname(&gathered, 7);
+        let (kept, none) = (hour * 60 + Duration::from_secs(1800), HashSet::new());
+        let gone = |commits: u64, files: u64| Dropped { commits, files, rows: files * 6_000_000, bytes: files * 110 };
+        assert_eq!(drop_old(&mut table, kept, &none, false).await.unwrap(), gone(100, 100));
+        assert_eq!(table.total_rows(), 100 * 6_000_000);
+        assert_eq!(drop_old(&mut table, kept, &none, false).await.unwrap(), Dropped::default());
+        std::fs::write(object, whole).unwrap();
+        assert_eq!(drop_old(&mut table, kept, &none, false).await.unwrap(), gone(1, 40));
+        assert_eq!(table.total_rows(), 60 * 6_000_000);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
