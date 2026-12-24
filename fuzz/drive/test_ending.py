@@ -55,8 +55,8 @@ CASES = [  # what is started; the step whose process the signal goes to, if not 
 
 
 def there():
-    """The processes that have this root in their environment, but for this one, and those of the suite's groups: what each is."""
-    out, mine = {}, f"SIGLAKE_FUZZ_ROOT={base.ROOT}".encode()
+    """The processes that this one started, or one of those did, by a word in what they were started with, and those of the suite's groups: what each is."""
+    out, mine = {}, f"SIGLAKE_FUZZ_TEST={os.getpid()}".encode()
     of_groups = {pid for of in base.groups("siglake-fuzz-").values() for pid in of}
     for pid, x in base.processes().items():
         if x["over"] or pid == os.getpid():
@@ -163,7 +163,7 @@ def main():
     args = p.parse_args()
     args.out, args.programs, args.decoders = os.path.abspath(args.out), os.path.abspath(args.programs), args.decoders and os.path.abspath(args.decoders)
     os.makedirs(args.out)
-    os.environ["SIGLAKE_FUZZ_ROOT"] = base.root()
+    os.environ["SIGLAKE_FUZZ_ROOT"], os.environ["SIGLAKE_FUZZ_TEST"] = base.root(), str(os.getpid())
     os.environ.pop("SIGLAKE_FUZZ_RUN")  # each is a run of its own
     if left := there():
         raise SystemExit(f"there is a run already: {kinds(left)}")

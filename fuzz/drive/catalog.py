@@ -14,6 +14,7 @@ had no answer at most once, by day; and each file the newest version names is th
 `--only disk` fills the few MiB of the server's scratch space so, for tables kept by the catalog and by their own directory.
 """
 import argparse
+import atexit
 import collections
 import gzip
 import json
@@ -210,6 +211,7 @@ def ask(url, sql):
 
 
 MADE = {}  # the databases this process made, which are the only ones it drops: their names, and the server they are of
+LIST = []  # the file, if there is one, where every worker of a run writes the name of each it made, and `-` and the name when it is no more or is kept
 
 
 def database(server):
@@ -219,13 +221,37 @@ def database(server):
     if made.returncode:
         raise RuntimeError(made.stderr[:200])
     MADE[name] = server
+    noted(name)
     return name
+
+
+def noted(words):
+    for path in LIST:
+        with open(path, "a") as f:
+            f.write(words + "\n")
 
 
 def drop(name):
     if MADE.get(name):
         ask(MADE[name], f"drop database {name} with (force)")
-        MADE[name] = None
+        let_go(name)
+
+
+def let_go(name):
+    MADE[name] = None
+    noted("-" + name)
+
+
+def drop_all(server):
+    """Of a run that is told to end: those its workers made and had not dropped. They are ended first, or would make more."""
+    base.swept(base.mine(), os.getpid())
+    for path in LIST:
+        with open(path) as f:
+            names = f.read().split()
+        for name in names:
+            if not name.startswith("-") and "-" + name not in names:
+                MADE[name] = server
+                drop(name)
 
 
 HARMED = ("store", "disk", "untrue")  # what is not of the catalog: rights taken away, a full scratch disk, a store that does not tell the truth
@@ -475,7 +501,7 @@ class Case:
                 kept = base.place(f"kept-{self.name}-{int(time.time())}")
                 os.rename(self.run, kept)
                 self.seen["kept"] = [kept, self.db]
-                MADE[self.db] = None
+                let_go(self.db)
             else:
                 drop(self.db)
                 base.remove(self.name)
@@ -531,7 +557,6 @@ def plan(rng, only):
 
 def work(i, args, todo, done):
     r.load()
-    base.LAST.append(lambda: [drop(name) for name in list(MADE)])
     while True:
         w = todo.get()
         if w is None:
@@ -565,6 +590,10 @@ def main():
         raise SystemExit("the database is postgres://USER@127.0.0.1:PORT, and no other machine's")
     args.user, args.pg = where.group(1), int(where.group(2))
     os.makedirs(args.out, exist_ok=True)
+    LIST.append(f"{os.path.abspath(args.out)}/databases-{base.RUN}")
+    open(LIST[0], "w").close()
+    base.LAST.append(lambda: drop_all(f"{args.user}@127.0.0.1:{args.pg}/postgres"))
+    atexit.register(base.LAST[-1])
     found, end = base.Found(args.out, "catalog"), time.time() + args.minutes * 60
     if args.again:
         with open(args.again) as f:

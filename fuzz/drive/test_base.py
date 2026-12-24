@@ -121,13 +121,17 @@ class Databases(unittest.TestCase):
             asked.append(sql)
             return types.SimpleNamespace(returncode=0, stdout="", stderr="")
         was, catalog.ask = catalog.ask, ask
+        catalog.LIST.append(f"{TOP}/databases")
         try:
             made = [catalog.database("postgres://somebody@127.0.0.1:1/postgres") for _ in range(2)]
             for name in ("catalog_0", "postgres", "", None, made[0], made[0]):
                 catalog.drop(name)
+            catalog.MADE.clear()  # as in the driver, whose workers made them
+            catalog.drop_all("the server")
+            catalog.drop_all("the server")
         finally:
             catalog.ask = was
-        self.assertEqual(asked, [f"create database {made[0]}", f"create database {made[1]}", f"drop database {made[0]} with (force)"])
+        self.assertEqual(asked, [f"create database {made[0]}", f"create database {made[1]}", f"drop database {made[0]} with (force)", f"drop database {made[1]} with (force)"])
         self.assertTrue(all(re.fullmatch(r"siglake_fuzz_[0-9_]+", name) and len(name) < 64 for name in made))
 
 
