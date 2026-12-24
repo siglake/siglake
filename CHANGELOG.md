@@ -34,32 +34,32 @@
   | 738 | 500 | sixteen | 84.0 s | 6.8 s | 3.55 µs | 0.29 µs |
   | 738 | 500 | thirty-two | 88.6 s | 9.9 s | 3.75 µs | 0.42 µs |
 
-  And of logs, the files of one worker as ingest writes them, 553,000 rows
-  a file of Hippodrome's records and 520,000 of the hard corpus's, in ms:
+  And of logs, the files of one worker as ingest writes them, 556,000 rows
+  a file of Hippodrome's records and 524,000 of the hard corpus's, in ms:
 
   | files | Hippodrome's, before | now | the hard corpus's, before | now |
   |---|---|---|---|---|
-  | 2 | 125.0 | 124.1 | 192.5 | 192.8 |
-  | 4 | 244.5 | 245.8 | 361.9 | 363.9 |
-  | 8 | 516.9 | 495.9 | 732.8 | 715.9 |
-  | 12 | 810.9 | 739.8 | 1,127.0 | 1,061.7 |
-  | 18 | 1,286.6 | 1,101.5 | 1,738.4 | 1,560.3 |
-  | 32 | 2,563.6 | 1,958.9 | 3,329.9 | 2,745.8 |
+  | 2 | 121.5 | 122.8 | 197.8 | 198.0 |
+  | 4 | 244.5 | 246.8 | 370.2 | 372.0 |
+  | 8 | 517.4 | 497.3 | 738.2 | 716.7 |
+  | 12 | 818.6 | 743.4 | 1,140.1 | 1,065.4 |
+  | 18 | 1,306.2 | 1,114.3 | 1,761.1 | 1,571.9 |
+  | 32 | 2,596.6 | 1,960.7 | 3,383.0 | 2,749.4 |
 
   Each figure of logs is the mean of six merges, the program before and
   the program now by turns; of the made-up rows it is one merge before and
   the mean of two now. The thread's processor time is within 1 % of the
   clock's from eight files up, as it is for the made-up rows, and up to
-  4 % under it for two and four. A merge behind ingest takes ten to twelve
+  3 % under it for two and four. A merge behind ingest takes ten to twelve
   commits' files, or those of fewer commits once they hold ten million
-  rows, which is about eighteen of these files: its index takes 6 to 9 %
-  less time for twelve of them and 10 to 14 % less for eighteen. Of such a
+  rows, which is about eighteen of these files: its index takes 7 to 9 %
+  less time for twelve of them and 11 to 15 % less for eighteen. Of such a
   merge's terms 97 to 98 % are in one file alone and under 1 % in every
   file.
 
   A merge of fewer than eight row groups looks at every one of them for
   every term, as it did: so few are walked in less time than a heap of them
-  is kept, by 1.9 to 2.5 % for two files. A merge of a few old files into
+  is kept, by 1.5 to 2.7 % for two files. A merge of a few old files into
   one of forty million rows is such a merge, and takes what it took, to
   within 1 %. And where three in four of the row groups that are not past
   their last term hold one term after another, a heap's merge looks at
@@ -74,12 +74,14 @@
   very many rows each. Of one worker's files of the hard metrics as ingest
   writes them, 530,000 points a file, 6 to 24 % of the terms of eight to 32
   files are in every one of them and a term is in 4.4 to 7.3 of them; of
-  merged files of ten million points, 4 to 18 % and 3.1 to 4.2. The index's
-  part of a merge of either takes what it took, to within 1 % at every
-  number of files from two to 32: its time is its rows'. What the heap
-  costs at the most is where every source holds every term and a term has a
-  row or so in each: sources made up so took 1.3 to 2.9 % longer at 8, 32
-  and 300 files.
+  merged files of ten million points, 4 to 18 % and 3.1 to 4.2. A walk and a
+  heap take the same time for the index's part of a merge of either, to
+  within 1 % at every number of files from eight to 32: its time is its
+  rows'. By what the programs say of their own merges, the index of 33
+  files of nine million made-up points took 0.251 s before and 0.254 now.
+  What the heap costs at the most is where every source holds every term
+  and a term has a row or so in each: the index of files made up so took
+  0.9 % longer than before with 8 of them and 2.0 % with 32.
 
   The merged index is the same byte for byte, and the store is asked for
   the same bytes in the same order: nothing of a file or of a question
