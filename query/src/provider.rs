@@ -179,7 +179,8 @@ struct Loaded {
 
 /// What a table takes in a reader's memory with nothing read of its files:
 /// its columns, its client of the store, its counters and its caches.
-/// Measured, of 4,096 tables of one small file.
+/// Measured, of 4,096 tables of one small file, at 49 KiB each, and
+/// counted at a fifth more.
 const TABLE_BYTES: usize = 60 << 10;
 
 #[derive(Debug, Clone)]
