@@ -9580,8 +9580,13 @@ pub(crate) mod tests {
         let report = merge_table(store.clone(), &args(given)).await.unwrap();
         assert_eq!((report["files_before"].as_u64(), report["files"].as_u64(), report["rows"].as_u64()), (Some(4), Some(2), Some(16_000)), "{report}");
         let mut seen = Table::open(store.clone(), TableOptions::default()).await.unwrap().expect("the table");
-        let merged: Vec<u64> = seen.list_files().await.unwrap().iter().flat_map(|files| files.iter().map(|f| f.rows)).collect();
+        let listed = seen.list_files().await.unwrap();
+        let merged: Vec<u64> = listed.iter().flat_map(|files| files.iter().map(|f| f.rows)).collect();
         assert_eq!(merged, [8000, 8000]);
+        // And what the table says of each is what the file says of itself.
+        for file in listed.iter().flat_map(|files| files.iter()) {
+            assert!(crate::iceberg::is_so(&store, file, None).await.unwrap(), "{file:?}");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }

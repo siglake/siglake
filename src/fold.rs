@@ -1755,6 +1755,7 @@ mod tests {
             for file in files.iter() {
                 let name = file.path.rsplit('/').next().unwrap();
                 assert!(name.starts_with("late-") && !name.starts_with("late-thin-"), "{name}");
+                assert!(crate::iceberg::is_so(&store, file, None).await.unwrap(), "{file:?}");
                 found.extend(bodies(&read(&stored(&store, &file.path).await)));
             }
         }

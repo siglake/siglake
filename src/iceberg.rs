@@ -900,6 +900,12 @@ fn list_frame(json: &[u8]) -> Result<Vec<u8>> {
     Ok(frame.compress(json)?)
 }
 
+/// The same without a sum: a list nobody but a reader is to go by, see
+/// [`settled`].
+fn unsummed_frame(json: &[u8]) -> Result<Vec<u8>> {
+    Ok(zstd::bulk::compress(json, 3)?)
+}
+
 /// Whether a list of files ends with a sum, by the bit of the frame's
 /// header that says so. A list that has the bit by damage has no sum behind
 /// it, and cannot be read.
@@ -915,7 +921,8 @@ enum Lists {
     Any,
     /// Those with a sum: upkeep, whose word a delete is, and a writer, whose
     /// next list has a sum and would vouch for what it took from one that
-    /// has none. Where there is no such list the manifests are read.
+    /// has none. Where there is no such list the manifests are read, and
+    /// held against one without a sum ([`settled`]).
     Summed,
 }
 
@@ -943,11 +950,131 @@ fn sound<T>(store: &Store, what: std::fmt::Arguments<'_>, decoded: Result<T>) ->
     decoded.map_err(|err| LISTS_PASSED_OVER.more(format_args!("{what} of {} cannot be read, and what else says the same is read instead: {err:#}", store.url))).ok()
 }
 
-/// A list without a sum and the manifest it is of are both there, and say
-/// different things: counted and said, and the manifest's word is taken,
-/// which is what every other program that reads the table goes by.
-fn differ(store: &Store, manifest: &str) {
-    LISTS_PASSED_OVER.more(format_args!("a list of the files of {manifest} that an earlier release wrote, without a sum, and the manifest itself do not say the same, in {}: one of the two is damaged, and the manifest is gone by", store.url));
+/// A list without a sum says other files than the manifest it is of, and is
+/// what is damaged: counted and said.
+fn passed_over(store: &Store, manifest: &str) {
+    LISTS_PASSED_OVER.more(format_args!("a list of the files of {manifest} that an earlier release wrote, without a sum, does not say what the manifest says, in {}: the list is damaged, and is passed over", store.url));
+}
+
+/// How far the files of a manifest are to be gone by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Word {
+    /// Fit to be written on in a list with a sum.
+    Good,
+    /// A list without a sum says so, the manifest does not or cannot be
+    /// read, and the store does not tell which is right. A reader goes by
+    /// the list, as up to 1.0.2; nothing written from it has a sum. `alike`:
+    /// both name the same objects, so what they do not name is no matter.
+    Doubted { alike: bool },
+}
+
+/// The files of a manifest, where a list without a sum may say (`said`) what
+/// the manifest does (`read`). Either may be damaged, and neither has a sum
+/// that would tell, nor is one to be sealed on its own word. Where they
+/// differ the store is asked which one it bears out ([`borne_out`]).
+async fn settled(store: &Store, manifest: &str, said: Option<Vec<LiveFile>>, read: Result<Vec<LiveFile>>) -> Result<(Vec<LiveFile>, Word)> {
+    let Some(said) = said.filter(|said| read.as_ref().ok() != Some(said)) else { return Ok((read?, Word::Good)) };
+    let list = borne_out(store, &said, read.as_ref().ok().map(Vec::as_slice)).await?;
+    let own = match &read {
+        Ok(files) => borne_out(store, files, Some(&said)).await?,
+        Err(_) => false,
+    };
+    let why = match &read {
+        Ok(_) => "does not say what a list of its files says that an earlier release wrote".to_string(),
+        Err(err) => format!("cannot be read ({err:#}), and a list of its files that an earlier release wrote can"),
+    };
+    match read {
+        Ok(files) if own && !list => {
+            passed_over(store, manifest);
+            Ok((files, Word::Good))
+        }
+        _ if list && !own => {
+            eprintln!("the manifest {manifest} of {} is damaged: it {why}. The files in the store are as the list says, which is gone by", store.url);
+            Ok((said, Word::Good))
+        }
+        read => {
+            fn names(files: &[LiveFile]) -> Vec<(&str, u64, Option<(&str, u64)>)> {
+                files.iter().map(|file| (file.path.as_str(), file.size, file.index.as_ref().map(|index| (index.path.as_str(), index.size)))).collect()
+            }
+            eprintln!("the manifest {manifest} of {} {why}: one of the two is damaged, and the files in the store do not tell which. The list is gone by as before, and none is written with a sum", store.url);
+            let alike = read.is_ok_and(|files| names(&files) == names(&said));
+            Ok((said, Word::Doubted { alike }))
+        }
+    }
+}
+
+/// Whether the store bears out what `files` says and `others` does not:
+/// what says of the same files otherwise, or cannot be read.
+async fn borne_out(store: &Store, files: &[LiveFile], others: Option<&[LiveFile]>) -> Result<bool> {
+    let mut named = HashSet::new();
+    if !files.iter().flat_map(|file| std::iter::once(&file.path).chain(file.index.as_ref().map(|index| &index.path))).all(|url| named.insert(url)) {
+        return Ok(false);
+    }
+    let mut asked: Vec<BoxFuture<'static, Result<bool>>> = Vec::new();
+    for (n, file) in files.iter().enumerate() {
+        let other = others.and_then(|others| others.get(n));
+        if other != Some(file) {
+            let (store, file, other) = (store.clone(), file.clone(), other.cloned());
+            asked.push(async move { is_so(&store, &file, other.as_ref()).await }.boxed());
+        }
+    }
+    let mut asked = stream::iter(asked).buffer_unordered(16);
+    while let Some(so) = asked.try_next().await? {
+        if !so {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `file` is as it is said to be, where `other` says otherwise: it
+/// and its index are in the store, of the sizes said, and its rows, their
+/// first and last times and that they are in order are what its own footer
+/// says. What is not said of it, an index or a day, is not so where `other`
+/// says it and it is.
+pub(crate) async fn is_so(store: &Store, file: &LiveFile, other: Option<&LiveFile>) -> Result<bool> {
+    let is_there = async |url: &str, size: u64| -> Result<bool> {
+        let Ok(relative) = inside(store, url) else { return Ok(false) };
+        match store.store.head(&store.key(&relative)).await {
+            Ok(object) => Ok(object.size == size),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(err) => Err(err).with_context(|| format!("look for {url}")),
+        }
+    };
+    let index = match (&file.index, other.and_then(|other| other.index.as_ref())) {
+        (Some(index), _) => is_there(&index.path, index.size).await?,
+        (None, Some(theirs)) => !is_there(&theirs.path, theirs.size).await?,
+        (None, None) => true,
+    };
+    if !index || !is_there(&file.path, file.size).await? {
+        return Ok(false);
+    }
+    let footer = match crate::merge::fetch_footer(store, &file.path, file.size, 64 << 10).await {
+        Ok(footer) => footer,
+        // It was there a moment ago: the store did not answer, or what it has is no data file.
+        Err(err) if err.chain().any(|cause| cause.is::<object_store::Error>()) => return Err(err),
+        Err(_) => return Ok(false),
+    };
+    let column = |name: &str| footer.file_metadata().schema_descr().columns().iter().position(|column| column.path().string() == name);
+    let Some(ns) = column(crate::batch::col::TIMESTAMP_NS) else { return Ok(false) };
+    let mut times: Option<(i64, i64)> = None;
+    for group in footer.row_groups() {
+        let Some(parquet::file::statistics::Statistics::Int64(said)) = group.column(ns).statistics() else { return Ok(false) };
+        let (Some(&min), Some(&max)) = (said.min_opt(), said.max_opt()) else { return Ok(false) };
+        times = Some(times.map_or((min, max), |(first, last)| (first.min(min), last.max(max))));
+    }
+    let in_order = footer.row_groups().iter().all(|group| {
+        let first = group.sorting_columns().and_then(|columns| columns.first());
+        first.is_some_and(|first| !first.descending && [Some(ns), column(crate::batch::col::TIMESTAMP)].contains(&Some(first.column_idx as usize)))
+    });
+    let of_day = |day: i32| [file.min_ts_ns, file.max_ts_ns].iter().all(|at| at.div_euclid(crate::batch::DAY_NS) == i64::from(day));
+    let day = match (file.day, other.and_then(|other| other.day)) {
+        (Some(day), _) => of_day(day),
+        (None, Some(theirs)) => !of_day(theirs),
+        (None, None) => true,
+    };
+    let rows = footer.file_metadata().num_rows() == file.rows as i64;
+    Ok(rows && times == Some((file.min_ts_ns, file.max_ts_ns)) && (in_order || !file.sorted) && day)
 }
 
 impl FilePart {
@@ -1021,9 +1148,13 @@ enum Beside {
     Summed,
     /// A list without one, which the files are from: a reader's.
     Unsummed,
-    /// None that is gone by. The files are from the manifest, and whoever
-    /// writes the table writes the list again, see [`Table::seal_gathered`].
+    /// None that is gone by on its own word. The files are the manifest's,
+    /// or as the store bears them out, and whoever writes the table writes
+    /// the list again, see [`Table::seal_gathered`].
     Wanting,
+    /// A list without one, which the files are from, and which the manifest
+    /// does not bear out: it stays as it is, see [`Word::Doubted`].
+    Doubted { alike: bool },
 }
 
 type GatheredFiles = std::sync::Mutex<HashMap<String, Gathered>>;
@@ -1058,15 +1189,18 @@ async fn gathered_files(store: &Store, manifest: &GatheredRef, shape: Shape, lis
         Some((true, files)) => Gathered { files: Arc::new(files), beside: Beside::Summed },
         Some((false, files)) if lists == Lists::Any => Gathered { files: Arc::new(files), beside: Beside::Unsummed },
         part => {
-            let Some(bytes) = get(store, &store.key(&manifest.path)).await? else { return Ok(None) };
-            if let Some(length) = manifest.length {
-                whole(&manifest.path, &bytes, length)?;
-            }
-            let files = decode_manifest(&bytes, shape)?;
-            if part.is_some_and(|(_, said)| said != files) {
-                differ(store, &manifest.path);
-            }
-            Gathered { files: Arc::new(files), beside: Beside::Wanting }
+            let said = part.map(|(_, said)| said).filter(|said| as_said(said).is_ok() || { passed_over(store, &manifest.path); false });
+            let read = match get(store, &store.key(&manifest.path)).await? {
+                Some(bytes) => manifest.length.map_or(Ok(()), |length| whole(&manifest.path, &bytes, length)).and_then(|()| decode_manifest(&bytes, shape)).and_then(|files| as_said(&files).map(|()| files)),
+                None if said.is_none() => return Ok(None),
+                None => Err(anyhow!("the store does not have it")),
+            };
+            let (files, word) = settled(store, &manifest.path, said, read).await?;
+            let beside = match word {
+                Word::Good => Beside::Wanting,
+                Word::Doubted { alike } => Beside::Doubted { alike },
+            };
+            Gathered { files: Arc::new(files), beside }
         }
     };
     as_said(&read.files)?;
@@ -1860,6 +1994,9 @@ pub struct Table {
     /// read yet, by each manifest's location: held against the manifest
     /// when that is read, and gone by for nothing else.
     unsummed: HashMap<String, Vec<LiveFile>>,
+    /// The manifests whose files are not sure ([`Word::Doubted`]): a list
+    /// that says them again has no sum.
+    doubted: HashSet<String>,
     /// The version whose lists of files this handle has written, or found
     /// to have a sum, see [`Table::seal`].
     sealed: Option<u64>,
@@ -2138,7 +2275,7 @@ impl Table {
                 if stored != partition_fields {
                     bail!("the table at {} is not divided the way --partition {partition} divides it", store.url);
                 }
-                let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None };
+                let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None };
                 table.take_file_list().await;
                 return Ok(table);
             }
@@ -2176,7 +2313,7 @@ impl Table {
             match made.landed {
                 true => {
                     let state = TableState { version: 1, doc, manifests: Vec::new(), aggregates: None, location: made.location };
-                    let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None };
+                    let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None };
                     table.publish().await;
                     return Ok(table);
                 }
@@ -2837,26 +2974,31 @@ impl Table {
             let (store, shape) = (self.store.clone(), self.options.shape);
             // Futures that own what they use, behind one type: the committer's
             // task must be `Send` whatever lifetimes these would carry.
-            let mut fetches: Vec<BoxFuture<'static, Result<Arc<Vec<LiveFile>>>>> = Vec::with_capacity(missing.len());
+            let mut fetches: Vec<BoxFuture<'static, Result<(Arc<Vec<LiveFile>>, Word)>>> = Vec::with_capacity(missing.len());
             for manifest in &missing {
                 let (store, manifest) = (store.clone(), manifest.clone());
+                let said = self.unsummed.remove(&manifest.path).filter(|said| manifest.counts(said).is_ok() || { passed_over(&store, &manifest.path); false });
                 fetches.push(
                     async move {
                         // A gathered manifest from the list beside it, a
                         // fraction of its size, and once for this process
                         // however many handles ask.
-                        match is_gathered(&manifest.path) {
-                            true => gathered_files(&store, &GatheredRef::of(&store, &manifest)?, shape, Lists::Summed).await?.with_context(|| format!("manifest {} is missing", manifest.path)),
-                            false => manifest_files(&store, &manifest, shape).await.map(Arc::new),
+                        // What is in doubt of one is said by that list.
+                        if is_gathered(&manifest.path) {
+                            let files = gathered_files(&store, &GatheredRef::of(&store, &manifest)?, shape, Lists::Summed).await?;
+                            return Ok((files.with_context(|| format!("manifest {} is missing", manifest.path))?, Word::Good));
                         }
+                        let read = manifest_read(&store, &manifest, shape).await?;
+                        let (files, word) = settled(&store, &manifest.path, said, read).await?;
+                        Ok((Arc::new(files), word))
                     }
                     .boxed(),
                 );
             }
-            let fetched: Vec<Arc<Vec<LiveFile>>> = stream::iter(fetches).buffered(256).try_collect().await?;
-            for (manifest, files) in missing.into_iter().zip(fetched) {
-                if self.unsummed.remove(&manifest.path).is_some_and(|said| said != *files) {
-                    differ(&self.store, &manifest.path);
+            let fetched: Vec<(Arc<Vec<LiveFile>>, Word)> = stream::iter(fetches).buffered(256).try_collect().await?;
+            for (manifest, (files, word)) in missing.into_iter().zip(fetched) {
+                if word != Word::Good {
+                    self.doubted.insert(manifest.path.clone());
                 }
                 self.listed.insert(manifest.path, files);
             }
@@ -2865,6 +3007,7 @@ impl Table {
         if self.listed.len() > self.state.manifests.len() {
             let current: HashSet<&str> = self.state.manifests.iter().map(|m| m.path.as_str()).collect();
             self.listed.retain(|path, _| current.contains(path.as_str()));
+            self.doubted.retain(|path| current.contains(path.as_str()));
             forget_gathered(&self.store, &current);
         }
         Ok(self.state.manifests.iter().map(|m| self.listed[&m.path].clone()).collect())
@@ -2922,7 +3065,10 @@ impl Table {
             packs: term_packs(&self.state.doc),
             manifests,
         };
-        let body = Bytes::from(list.encode()?);
+        let body = Bytes::from(match self.state.manifests.iter().any(|manifest| self.doubted.contains(&manifest.path)) {
+            true => unsummed_frame(&serde_json::to_vec(&list)?)?,
+            false => list.encode()?,
+        });
         let size = body.len() as u64;
         // Under its version's name, and under the name a first read asks for.
         let (versioned, current) = (file_list_key(store, self.state.version), current_list_key(store));
@@ -2946,7 +3092,7 @@ impl Table {
         for manifest in self.state.manifests.iter().filter(|manifest| is_gathered(&manifest.path)) {
             let gathered = GatheredRef::of(store, manifest)?;
             let files = gathered_files(store, &gathered, shape, Lists::Summed).await?.with_context(|| format!("manifest {} is missing", manifest.path))?;
-            if gathered_cache().lock().expect("gathered files").get(&manifest.path).is_none_or(|read| read.beside == Beside::Summed) {
+            if gathered_cache().lock().expect("gathered files").get(&manifest.path).is_none_or(|read| read.beside != Beside::Wanting) {
                 continue;
             }
             let (body, name) = (FilePart::of(store, &files).encode()?, part_name(&gathered.path).expect("the name of a gathered manifest"));
@@ -2981,6 +3127,10 @@ impl Table {
             return Ok(false);
         }
         self.refresh().await?;
+        // Another's version: its list says what its manifests do, and one without a sum is held against them.
+        if self.state.manifests.iter().any(|manifest| !self.listed.contains_key(&manifest.path)) {
+            self.take_file_list().await;
+        }
         let wrote = self.republish().await?;
         if !wrote {
             self.sealed = Some(self.state.version);
@@ -3796,13 +3946,16 @@ impl Table {
 
 /// The data files `manifest` lists.
 async fn manifest_files(store: &Store, manifest: &ManifestRef, shape: Shape) -> Result<Vec<LiveFile>> {
+    manifest_read(store, manifest, shape).await?
+}
+
+/// The same, with what is wrong with the manifest apart from a store that
+/// does not answer.
+async fn manifest_read(store: &Store, manifest: &ManifestRef, shape: Shape) -> Result<Result<Vec<LiveFile>>> {
     let path = &manifest.path;
     let relative = path.strip_prefix(store.url.trim_end_matches('/')).map(|r| r.trim_start_matches('/')).with_context(|| format!("{path} is outside the table location"))?;
-    let bytes = get(store, &store.key(relative)).await?.with_context(|| format!("manifest {path} is missing"))?;
-    manifest.whole(&bytes)?;
-    let files = decode_manifest(&bytes, shape)?;
-    manifest.counts(&files)?;
-    Ok(files)
+    let Some(bytes) = get(store, &store.key(relative)).await? else { return Ok(Err(anyhow!("manifest {path} is missing"))) };
+    Ok(manifest.whole(&bytes).and_then(|()| decode_manifest(&bytes, shape)).and_then(|files| manifest.counts(&files).map(|()| files)))
 }
 
 /// A commit, or a reload after one, that failed and is tried again until
@@ -4064,6 +4217,10 @@ pub struct ManifestsRead(HashMap<String, Arc<Vec<LiveFile>>>);
 /// the manifest is not in the store.
 pub async fn gathered_refs(store: &Store, shape: Shape, manifest: &GatheredRef) -> Result<Option<Vec<(String, RefKind, u64)>>> {
     let Some(files) = gathered_files(store, manifest, shape, Lists::Summed).await? else { return Ok(None) };
+    let beside = gathered_cache().lock().expect("gathered files").get(&store.url_for(&manifest.path)).map(|read| read.beside);
+    if beside == Some(Beside::Doubted { alike: false }) {
+        bail!("the manifest {} and the list of its files beside it do not name the same, and the files in the store do not tell which is right: the table is damaged, and nothing of it is deleted", manifest.path);
+    }
     let mut named = Vec::with_capacity(files.len() * 2);
     for file in files.iter() {
         named.push((inside(store, &file.path)?, RefKind::Data, file.size));
