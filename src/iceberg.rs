@@ -3127,10 +3127,6 @@ impl Table {
             return Ok(false);
         }
         self.refresh().await?;
-        // Another's version: its list says what its manifests do, and one without a sum is held against them.
-        if self.state.manifests.iter().any(|manifest| !self.listed.contains_key(&manifest.path)) {
-            self.take_file_list().await;
-        }
         let wrote = self.republish().await?;
         if !wrote {
             self.sealed = Some(self.state.version);
@@ -3172,7 +3168,9 @@ impl Table {
     /// ([`Table::seal_gathered`]). Says whether it wrote.
     pub async fn republish(&mut self) -> Result<bool> {
         let beside = self.seal_gathered().await? > 0;
-        let this_version = |bytes: &[u8]| has_sum(bytes) && FileList::decode(bytes).is_ok_and(|list| readable(list.format) && list.version == self.state.version);
+        // One of files in doubt ([`Word::Doubted`]) has none, and is not written again for want of it.
+        let in_doubt = !self.doubted.is_empty();
+        let this_version = |bytes: &[u8]| (has_sum(bytes) || in_doubt) && FileList::decode(bytes).is_ok_and(|list| readable(list.format) && list.version == self.state.version);
         let key = current_list_key(&self.store);
         if self.store.again.is_none() {
             // In S3 and in a directory, as it has been done since 1.0.0:
@@ -6496,6 +6494,8 @@ mod tests {
             let has_sum = |name: &str| std::fs::read(dir.join(name)).unwrap()[4] & 4 != 0;
             let names = if gathered { vec![part.as_str()] } else { vec!["metadata/v12.files.json.zst", CURRENT_LIST] };
             assert!(names.iter().all(|name| !has_sum(name)), "{what}");
+            // Nor is it written again for that at each look.
+            assert!(!opened.republish().await.unwrap(), "{what}");
             let live = stored(&dir);
             tokio::time::sleep(Duration::from_millis(20)).await;
             let (ended, _) = one_look(&store, false).await;
