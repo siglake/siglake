@@ -1074,7 +1074,11 @@ impl Look {
         // of every row group at once they would be the most a look holds.
         let mut wanted_of = |at: usize| -> Result<Vec<Wanted>> {
             let unit = &units[at];
-            let nothing_of = |place| said.lock().expect("what is said").nothing_of(at, place);
+            let nothing_of = |place| {
+                let mut said = said.lock().expect("what is said");
+                said.nothing_of(at, place);
+                said.count()
+            };
             let mut wanted: Vec<Wanted> = Vec::new();
             let Some(footer) = &unit.footer else {
                 (0..self.places.len()).try_for_each(nothing_of)?;
@@ -1137,7 +1141,12 @@ impl Look {
                     let what = || format!("the dictionary of {} in row group {row_group} of {path}", chunk.column_path());
                     let (page, entries) = opened(chunk, group.num_rows(), dictionary.start, bytes).with_context(what).map_err(df)?;
                     held.try_resize(taken + page.len())?;
-                    said.lock().expect("what is said").of(at, place, key.as_deref().filter(|_| in_maps[place]), whole, &page, entries).with_context(what).map_err(df)?;
+                    {
+                        let mut said = said.lock().expect("what is said");
+                        said.of(at, place, key.as_deref().filter(|_| in_maps[place]), whole, &page, entries).with_context(what).map_err(df)?;
+                        // Told as what it is, a question's memory, and not of this dictionary.
+                        said.count()?;
+                    }
                     held.try_resize(taken)?;
                 }
                 Ok::<_, DataFusionError>(())
@@ -1265,12 +1274,11 @@ impl Look {
 
 impl Said {
     /// Note that the row group `at` does not say what `place` holds.
-    fn nothing_of(&mut self, at: usize, place: usize) -> Result<()> {
+    fn nothing_of(&mut self, at: usize, place: usize) {
         if self.spilled.insert(at) {
             self.noted += NOTED;
         }
         self.holding(at, place);
-        self.count()
     }
 
     /// Note that the rows of the row group `at` may hold the key in `place`.
@@ -1280,7 +1288,7 @@ impl Said {
         places.push(place);
     }
 
-    /// Have what it holds counted.
+    /// Have what it holds counted, as is done once it has noted something.
     fn count(&mut self) -> Result<()> {
         self.held.try_resize(self.sieves.iter().map(Sieve::size).sum::<usize>() + self.noted)
     }
@@ -1301,11 +1309,11 @@ impl Said {
             }
         }
         if !whole {
-            self.nothing_of(at, place)?;
+            self.nothing_of(at, place);
         } else if has {
             self.holding(at, place);
         }
-        Ok(self.count()?)
+        Ok(())
     }
 }
 
@@ -2002,6 +2010,9 @@ pub(crate) mod tests {
             let asked = Asked::read(json!({"table": "logs", "limit": limit}).to_string().as_bytes(), false).unwrap().0;
             let told = engine.attributes_within(&Arc::new(asked), Within::default()).await;
             assert!(matches!((&told, answered), (Ok(_), true) | (Err(crate::Unanswered::Memory(_)), false)), "{limit} of row groups of {each}: {:?}", told.map(|told| told.len()));
+            if let Err(why) = &told {
+                assert!(format!("{why:?}").contains("more bytes of memory were asked for the dictionaries of a look at attributes"), "{why:?}");
+            }
         }
         // And so are the values kept of the rows.
         let rows = records(0..30_000, |i| [json!({"k": format!("{i:05}{}", "v".repeat(195))}), json!({}), json!({})]);
@@ -2049,12 +2060,17 @@ pub(crate) mod tests {
         assert_eq!(engine.questions_memory(), 0);
 
         // What is found is a few hundred bytes; what says which of 3,000 row groups to read is not,
-        // of keys, of values, and of the values under a key that none of them holds. Of the last
-        // ten row groups the same are answered.
+        // of keys, of values, and of the values under a key that none of them holds: nor is it where
+        // ten of the file's row groups are looked at, which are told among all of them. In a range
+        // of ten the same are answered.
         let engine = engine_of(Options { questions_memory_bytes: 256 << 10, target_partitions: 1, ..Options::default() });
         for of in [json!({"table": "logs"}), json!({"table": "logs", "key": "k"}), json!({"table": "logs", "key": "of no row"})] {
             let told = engine.attributes_within(&look(of.clone()), Within::default()).await;
             assert!(matches!(&told, Err(crate::Unanswered::Memory(why)) if format!("{why:#}").contains("what a look at attributes is to read")), "{of}: {told:?}");
+            if of.get("key").is_none() {
+                let ten = engine.attributes_within(&look(json!({"table": "logs", "row_groups": 10})), Within::default()).await;
+                assert!(matches!(&ten, Err(crate::Unanswered::Memory(_))), "{ten:?}");
+            }
             let mut few = of;
             few["from"] = json!(FIRST + 2_990 * SECOND);
             let told = engine.attributes_within(&look(few.clone()), Within::default()).await;
@@ -2097,17 +2113,23 @@ pub(crate) mod tests {
         };
         let mut much = said(16 << 20);
         for at in 0..10_000 {
-            much.nothing_of(at, 0).unwrap();
+            much.nothing_of(at, 0);
+            much.count().unwrap();
         }
         let first = much.held.size();
         let holds = 10_000 * (std::mem::size_of::<(usize, Vec<usize>)>() + 2 * std::mem::size_of::<usize>());
         assert!((holds..4 * holds).contains(&first), "{first} bytes of {holds}");
         for at in 0..10_000 {
-            much.nothing_of(at, 1).unwrap();
+            much.nothing_of(at, 1);
+            much.count().unwrap();
         }
         assert_eq!(much.held.size(), first + 10_000 * NOTED_PLACE);
         let mut little = said(first / 2);
-        let noted = (0..10_000).take_while(|&at| little.nothing_of(at, 0).is_ok()).count();
+        let mut noted = |at| {
+            little.nothing_of(at, 0);
+            little.count().is_ok()
+        };
+        let noted = (0..10_000).take_while(|&at| noted(at)).count();
         assert_eq!(noted, 5_000);
     }
 
