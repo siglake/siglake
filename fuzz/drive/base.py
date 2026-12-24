@@ -344,6 +344,7 @@ class Found:
 
     def __init__(self, out, target, allowed=None):
         self.out, self.target = out, target
+        allowed = allowed or globals()["allowed"](os.environ.get("SIGLAKE_FUZZ_ALLOWED"))
         self.allowed = [a for a in (allowed or []) if a.get("target") in (None, target)]
         self.groups = {}
         self.lines = open(f"{out}/{target}.jsonl", "a")
@@ -353,7 +354,8 @@ class Found:
 
     def add(self, group, size, what, text):
         """`group` names the kind of fault, `size` orders the reproducers of one, `text` is the reproducer (bytes or str)."""
-        self.lines.write(json.dumps({"group": group, "allowed": self.is_allowed(group), "size": size, **what}) + "\n")
+        kept = {"text": text} if isinstance(text, str) and len(text) < 4096 else {}  # so that each can be asked again, and not the smallest alone
+        self.lines.write(json.dumps({"group": group, "allowed": self.is_allowed(group), "size": size, **what, **kept}) + "\n")
         self.lines.flush()
         have = self.groups.get(group)
         if have is None or size < have[0]:

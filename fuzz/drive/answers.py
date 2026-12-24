@@ -363,7 +363,7 @@ def asks(k, args, tables, readers, found, count, lock, end, shared):
     twins = {t: twin_of(tables[t][1], tables[others[t]][1] if others[t] else None) for t in names}
     samples = {}
     for t in names:
-        rows = twins[t].execute("select " + ", ".join(COLUMNS[c][1] for c in COLUMNS if c != "null") + ", null from logs order by random() limit 400").fetchall()
+        rows = twins[t].execute("select " + ", ".join(COLUMNS[c][1] for c in COLUMNS if c != "null") + f", null from logs order by (n * 7919 + {args.seed}) % 1000003 limit 400").fetchall()  # the same of the same seed
         keys = [c for c in COLUMNS if c != "null"] + ["null"]
         samples[t] = [dict(zip(keys, row)) for row in rows]
     # A reader of each of the programs for each table, the asker's own.

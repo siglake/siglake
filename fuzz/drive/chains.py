@@ -106,6 +106,7 @@ def main():
     readers = {name: base.Reader(what.partition(",")[0], f"chains-{name}", args.port + i, {"logs": args.table}, limit=args.limit, flags=what.partition(",")[2].split()) for i, (name, what) in enumerate(builds)}
     first, lock, end = builds[0][0], threading.Lock(), time.time() + args.minutes * 60
     count, told, longest = {}, {}, {name: (0, "") for name in readers}
+    found = base.Found(out, "chains")
 
     def ask(k):
         rng, mine = random.Random(f"{args.seed}-{k}"), {name: r.beside() for name, r in readers.items()}
@@ -125,6 +126,8 @@ def main():
                         if got[first].status == 200 and rows(a) != rows(got[first]):
                             sort = "200, other rows"
                     told[name, sort] = told.get((name, sort), 0) + 1
+                    if sort != "200" and a.status != got[first].status or sort == "200, other rows" or a.status in ("ENDED", 500):
+                        found.add(f"{name}: {sort} where {first} says {got[first].status}", len(sql), {"depth": depth, "said": a.body[:300].decode(errors="replace") if a.status != 200 else ""}, sql)
                     if sort != "200":
                         with open(f"{out}/chains.jsonl", "a") as f:
                             f.write(json.dumps({"build": name, "what": sort, "depth": depth, "bytes": len(sql), "first": str(got[first].status), "first's seconds": round(got[first].seconds, 2), "said": a.body[:500].decode(errors="replace") if a.status != 200 else "", "sql": sql}) + "\n")
@@ -136,6 +139,7 @@ def main():
         t.join()
     for r in readers.values():
         r.stop()
+    found.write()
     print(json.dumps({"by steps": {str(k): v for k, v in sorted(count.items(), key=str)}, "told": {f"{a}: {b}": n for (a, b), n in sorted(told.items())}, "the longest": longest}, indent=1), flush=True)
 
 

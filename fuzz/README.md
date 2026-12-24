@@ -30,6 +30,17 @@ cd fuzz/drive
 python3 answers.py /path/to/programs /data/fuzz/out/answers --minutes 10
 ```
 
+All of it for an hour, one driver after another, with one directory of what was
+found and an exit status that says whether anything is new:
+
+```bash
+python3 night.py /path/to/programs /data/fuzz/out/tonight --minutes 60 --allowed known.json
+```
+
+It draws from the day's date, so every night asks something else, and
+`--seed 20261224` has that night again. A step that could not run makes the
+status 2: a run that tested nothing is no pass.
+
 `PROGRAMS` is a directory with `siglake` and `siglake-query` in it. Several of
 them, separated by commas, are asked the same things in turn. What was found
 is under `OUT`, a directory for each kind of finding with the smallest input
@@ -48,12 +59,14 @@ times of twelve on a quiet one.
 | driver | what it asks |
 |---|---|
 | `answers.py` | Questions whose answers are known: the rows are kept in SQLite too, and each question is asked of both. |
+| `chosen.py` | Rows an index chooses, few and many, here and there and in stretches, of files of one row group and of a thousand: just those, and their own text and columns? |
 | `chains.py` | One to eight `with`s over one another as people and agents write them, full of `case` and `coalesce`, of several builds: refused by one and answered by another? |
 | `slower.py` | The same questions of two builds in turn: is one slower? |
 | `honest.py`, `burst.py` | Plain questions that need much memory for what they ask, alone and many at one instant. |
 | `questions.py`, `kin.py`, `told.py` | Every form of the grammar grown within itself and beside itself; expressions whose plan doubles a level; functions that make as much as they are told to. |
 | `ways.py` | Chains drawn at random and grown until they are refused. |
 | `ends.py`, `holds.py` | For every step that may double, the largest size that is not refused, let run alone; and what each size holds with the bound off. |
+| `gathered.py` | Rows and texts made of nothing or of a table beside itself, and gathered into lists: does a look at the memory now and then see them in time? |
 | `bounds.py` | The largest question let through and the smallest refused, of the forms a bound is meant for. |
 | `beside.py` | Whether one ordinary asker is answered beside askers of questions with costly plans, and when `/healthz` says no. |
 
@@ -68,6 +81,7 @@ times of twelve on a quiet one.
 | `store.py` | Sends, kills, starts, merges and a second writer: every row carries its number, and each is there once. |
 | `stuck.py` | A table whose server ends whenever it starts: what keeps it up, and what gets it out. |
 | `tables.py`, `catalog.py` | One table's store refusing or slow beside others; commits whose connection to the catalog is cut. |
+| `frames.py` | One long request compressed in every way a sender may: does it live, are the rows there once, and how fast is each? |
 | `rate.py` | Rows a second and files made, one build beside another. |
 
 `base.py` is what they stand on; `tablefiles.py` reads what a table's newest

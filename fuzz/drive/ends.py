@@ -10,6 +10,7 @@ ways.py goes no further than the first fault, and so not to the size after one t
 import argparse
 import json
 import os
+import random
 import threading
 import time
 
@@ -99,8 +100,11 @@ def main():
     p.add_argument("--limit", default="8G")
     p.add_argument("--flags", default="", help="more for the reader, with blanks between")
     p.add_argument("--port", type=int, default=28900)
+    p.add_argument("--minutes", type=float, default=1e9)
+    p.add_argument("--seed", type=int, help="the cells in an order of this number's own, so that runs cut short by --minutes each see others")
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)
+    end, found = time.time() + args.minutes * 60, base.Found(args.out, "ends")
     forms = args.also + (SPELLINGS if args.forms == "spellings" else CASES if args.forms == "cases" else ways.SEVERAL + ways.TEXTS if args.forms == "doubling" else ways.ONCE)
 
     def fresh():
@@ -108,38 +112,52 @@ def main():
 
     named, count = [], 0
     with open(f"{args.out}/ends.jsonl", "a") as f:
-        for cell in args.cells.split(","):
+        todo = [(cell, form) for cell in args.cells.split(",") for form in forms if not args.only or args.only in form]
+        if args.seed is not None:
+            random.Random(args.seed).shuffle(todo)
+        for cell, form in todo:
+            if time.time() > end:
+                break
             column, last = cell.split(":")
-            for form in forms:
-                if args.only and args.only not in form:
-                    continue
-                step, reader, passes, refused, said = form if "@" in form else f"select {form} as a, b from @", fresh(), 0, args.most + 1, ""
-                while refused - passes > 1:
-                    n = args.most if refused > args.most and not passes else (passes + refused) // 2
-                    a = reader.ask(question(step, column + "+c" * (", b, c from" in step), last, n), seconds=0.3)
-                    if a.status == 400:
-                        refused, said = n, a.body.decode(errors="replace")
-                    else:
-                        passes = n
-                        if a.status != 200:  # what is left of it is not the next one's
-                            reader.program.stop()
-                            reader.start()
-                out = {"cell": cell, "form": form, "passes": passes, "refused": refused if refused <= args.most else None, "said": "" if "too large" in said else said[:160]}
-                while passes and reader.ask(question(step, column + "+c" * (", b, c from" in step), last, passes), seconds=2).status == 400:  # a refusal that took longer than a moment
-                    passes, out["passes"], out["refused"] = passes - 1, passes - 1, passes
-                reader.stop()
-                for askers in args.askers if passes else ():
+            step, reader, passes, refused, said = form if "@" in form else f"select {form} as a, b from @", fresh(), 0, args.most + 1, ""
+            while refused - passes > 1:
+                n = args.most if refused > args.most and not passes else (passes + refused) // 2
+                a = reader.ask(question(step, column + "+c" * (", b, c from" in step), last, n), seconds=0.3)
+                if a.status == 400:
+                    refused, said = n, a.body.decode(errors="replace")
+                else:
+                    passes = n
+                    if a.status != 200:  # what is left of it is not the next one's
+                        reader.program.stop()
+                        reader.start()
+            out = {"cell": cell, "form": form, "passes": passes, "refused": refused if refused <= args.most else None, "said": "" if "too large" in said else said[:160]}
+            late = []
+            while passes and reader.ask(question(step, column + "+c" * (", b, c from" in step), last, passes), seconds=2).status == 400:  # a refusal that took longer than a moment
+                passes, out["passes"], out["refused"] = passes - 1, passes - 1, passes
+            reader.stop()
+            for askers in args.askers if passes else ():
+                got = []
+                while not got or passes and all(x[0] == 400 for x in got):  # some are refused only after seconds of planning: one step less then
+                    if got:
+                        reader.stop()
+                        late.append([passes, max(x[1] for x in got)])
+                        passes, out["passes"], out["refused"] = passes - 1, passes - 1, passes
                     reader = fresh()
                     got, cpu, gib, ended = together(reader, question(step, column + "+c" * (", b, c from" in step), last, passes), askers, args.seconds)
-                    out[f"{askers} at once"] = {"told": [x[0] for x in got], "seconds": got[-1][1] if len(got) == 1 else [x[1] for x in got], "cpu": cpu, "gib": gib, **({"ENDED": True} if ended else {})}
-                    out["said"] = out["said"] or next((x[2] for x in got if x[2]), "")
-                    if ended or gib > args.large or any(x[0] != 200 for x in got):
-                        named.append({"askers": askers, "cell": cell, "form": form, "passes": passes, **out[f"{askers} at once"]})
-                    reader.stop()
-                count += 1
-                f.write(json.dumps(out) + "\n")
-                f.flush()
-                print(json.dumps(out), flush=True)
+                if late:
+                    out["refused late: steps, seconds"], out["said"] = late, ""
+                out[f"{askers} at once"] = {"told": [x[0] for x in got], "seconds": got[-1][1] if len(got) == 1 else [x[1] for x in got], "cpu": cpu, "gib": gib, **({"ENDED": True} if ended else {})}
+                out["said"] = out["said"] or next((x[2] for x in got if x[2]), "")
+                if ended or gib > args.large or any(x[0] != 200 for x in got):
+                    named.append({"askers": askers, "cell": cell, "form": form, "passes": passes, **out[f"{askers} at once"]})
+                    kind = "the reader ended" if ended else f"held over {args.large} GiB" if gib > args.large else "told " + ", ".join(sorted({str(x[0]) for x in got}))
+                    found.add(f"{kind}: {form}", passes, named[-1], question(step, column + "+c" * (", b, c from" in step), last, passes))
+                reader.stop()
+            count += 1
+            f.write(json.dumps(out) + "\n")
+            f.flush()
+            print(json.dumps(out), flush=True)
+    found.write()
     print(json.dumps({"cells": count, "ended": sum("ENDED" in x for x in named), "named": named}), flush=True)
 
 
