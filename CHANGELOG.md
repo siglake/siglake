@@ -12,8 +12,9 @@
   finds it in the catalog again, at the version it has by then, and pays
   what the first question about any table pays: with the table in an object
   store, 46 ms for a `count(*)` that takes 0.35 ms of a table that is held,
-  72 to 77 ms for one row, and on a local disk half a millisecond.
-  `siglake_query_tables_kept`, `_tables_kept_limit` and `_tables_let_go`
+  72 to 77 ms for one row, and on a local disk half a millisecond. While the
+  catalog cannot be asked it is read as it was when it was let go of, as a
+  table that was kept is. `siglake_query_tables_kept`, `_tables_kept_limit` and `_tables_let_go`
   count them, as `/stats` does. 0 keeps every table, as before.
 
 ### Changed
@@ -77,8 +78,9 @@
   - Before upkeep deletes anything of a table it holds the versions it goes
     by against a listing of the store: every data file, index and manifest
     that one names is there, at its size, and named once. Where that is not
-    so the table is damaged, upkeep deletes nothing of it and ends with the
-    name, at every look until it is seen to. So a changed bit of a manifest,
+    so, or a name leads outside the table's own place, the table is damaged:
+    upkeep deletes nothing of it and ends with the name, at every look until
+    it is seen to, and such a name is gathered into no new list. So a changed bit of a manifest,
     of the list of them or of a version's metadata, none of which has a sum,
     costs no file either.
   - **What to do**: move what runs a table's upkeep to this release first,
@@ -127,6 +129,14 @@
   `--tally-bytes` many times what a pack comes with. A question that a
   damaged pack would answer is refused until the pack is made again
   (`siglake pack`) or taken away (`siglake pack --remove`), as before.
+- **A question that fails by a damaged file says which.** A page that could
+  not be read was told as "Data corruption detected" or "Page CRC checksum
+  mismatch", and an index whose footer was not whole as "blob offset", with
+  no word of which of the table's files it was in. The answer (500) now
+  names it, and so does the reader's log, where nothing was said of a
+  question that failed: what failed one by no fault of its own is there in
+  the words its asker was told, once a minute at the most for the same
+  words.
 - **A zero in an attribute that is a double is found whichever sign it is
   asked for with.** `0.0 = -0.0` is true, and an index lists the two apart:
   where it answered (a resource's and a scope's attributes unless told
@@ -155,7 +165,9 @@
   million, since the room of all rows was asked for before any was looked at.
   A length past 2,147,483,647 is the question's fault (400), and rows that
   come to more than 2 GiB together are refused for memory (507), both before
-  room is asked for. So in every release. Rows that come to less, on many
+  room is asked for. It is bytes that are counted, whatever characters the
+  text is padded with. Of a text or a filling that is null, nothing is made
+  and no length refused. So in every release. Rows that come to less, on many
   threads at once, are as they were: see 1.0.2's list of what can end a
   reader.
 

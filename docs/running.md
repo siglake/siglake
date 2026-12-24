@@ -1318,7 +1318,7 @@ For `siglake query`:
 | `--storage-cache-range-kib` | 1024 | The longest range of a data file kept among them. A column of a row group read whole is megabytes, and what a scan reads of them pushes out everything else. It costs scans of the same long column asked at once more than a fifth of their answers, since they no longer share what they read, and has a reader of 8 GiB hold more than a GiB less under scans mixed with other questions. 0: a range of any length is kept. |
 | `--metadata-cache-mb` | 500 | Index directories and Parquet footers kept between questions. |
 | `--dictionary-cache-mb` | 256 | Dictionary blocks of the word index kept between questions, those of all tables together. |
-| `--tables-kept` | 4096 | Of the tables found through the catalog, how many are kept: of each its version, its list of files and what was counted of it, some 83 KiB for a small table and more for one of many files. Past that number those asked about longest ago are let go of when a question ends, none that a question holds among them; the next question about one finds it in the catalog again and pays what the first about any table does ([what a reader holds](#what-a-reader-holds)). The tables the reader was started with (`--table`) are neither counted nor let go of. 0: every table that was ever asked about. |
+| `--tables-kept` | 4096 | Of the tables found through the catalog, how many are kept: of each its version, its list of files and what was counted of it, some 83 KiB for a small table and more for one of many files. Past that number those asked about longest ago are let go of when a question ends, none that a question holds among them; the next question about one finds it in the catalog again and pays what the first about any table does ([what a reader holds](#what-a-reader-holds)), or reads it as it was where the catalog is away. The tables the reader was started with (`--table`) are neither counted nor let go of. 0: every table that was ever asked about. |
 | `--keep-no-data` | off | Keep nothing of the files' contents between questions: what the published warm figures are measured with. |
 | `--follow-ms` | 1000 | How often a newer version of each table is looked for. |
 | `--max-seconds` | 300 | The longest a question may run (504). Its asker is told within a tenth of a second of its being over, whatever the question is doing, and the reading of rows for it ends. It does not end the making of a plan, which goes on to its end on one processor: `--max-planning-seconds` bounds that. How soon processors are given back is under "What a question may take" in [sql-endpoint.md](sql-endpoint.md). |
@@ -1961,6 +1961,9 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
     (`metadata/v….metadata.json`) is taken away by hand; it then deletes
     what they alone named. There is no command yet that takes a file that is
     lost for good out of a table.
+  - `… names …, which is outside the table`: the same, of a
+    changed name. What gathers a table's manifests refuses such a name too,
+    so that it is written into no new list.
   - `metadata/v….metadata.json of the table at … is not in the store, and
     the table was at version …`: the next point.
 - **A merge that names an index**: `siglake_merge_failures` that rises with
@@ -1971,6 +1974,13 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   damaged is refused by the same name. Put the index back from a copy: its
   name is never used for anything else. There is no command that builds one
   file's index again from its rows.
+- **A question that fails by a file.** `a question failed, by no fault of
+  its own: … cannot be read: …` in a reader's log, with the file's name in
+  the words the asker was told (500): a page or a footer of that file is not
+  what was put there. Every question that needs it fails and every other is
+  answered. Put the file back from a copy. The same words are said once a
+  minute at the most, and what is said is no more than fifty kinds in that
+  time.
 - **A table whose newest metadata is lost.** A table kept by its own
   directory says in two more places which version it is at: its hint
   (`metadata/version-hint.text`) and the name of its newest list of files.
@@ -3574,8 +3584,12 @@ under 1.5 million log records a second, and started again.
   has answered: on Kubernetes it is sent nothing meanwhile, and the servers
   that were there before go on taking rows.
 - **A reader answers** for the tables it has read, from the last version
-  it saw, and stays ready. A question about a table it has not read yet is
-  told to ask again (503, `catalog`). A reader started meanwhile says that
+  it saw, and stays ready. So it does for a table it has let go of since
+  (`--tables-kept`): of each it remembers where the metadata of that version
+  is and which columns the table has, some 300 bytes, and reads it from the
+  store again. If the version has been retired since, the question fails by
+  the name of the file that is gone. A question about a table it has not
+  read yet is told to ask again (503, `catalog`). A reader started meanwhile says that
   to every question, and is not ready until the catalog has answered.
 - **A compactor** stays up, says once a minute that the catalog cannot be
   asked, and takes its merges up again afterwards.
