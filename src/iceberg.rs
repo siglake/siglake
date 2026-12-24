@@ -6528,7 +6528,7 @@ mod tests {
             // Nor is it written again for that at each look, nor gathered, by a list that would have one.
             assert!(!opened.republish().await.unwrap(), "{what}");
             let manifest = opened.manifests().iter().find(|now| now.path == manifest.path).unwrap().clone();
-            let refused = opened.regather(&[manifest], 10, &|_| false).await.unwrap_err().to_string();
+            let refused = opened.regather(&[manifest.clone()], 10, &|_| false).await.unwrap_err().to_string();
             assert!(refused.contains("is not gathered"), "{what}: {refused}");
             let live = stored(&dir);
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -6536,6 +6536,13 @@ mod tests {
             assert_eq!(ended.is_err(), how != "order", "{what}: {ended:?}");
             if ended.is_err() {
                 assert_eq!(stored(&dir), live, "{what}");
+            }
+            // Once its files are merged into others nothing is in doubt, and the next list has a sum.
+            if !gathered {
+                let files = opened.manifest_files(&manifest).await.unwrap();
+                let merged = DataFile { rows: files.iter().map(|file| file.rows).sum(), ..counted(&store, 11) };
+                opened.replace(&[(manifest, files)], &[merged]).await.unwrap();
+                assert!(has_sum("metadata/v13.files.json.zst") && has_sum(CURRENT_LIST), "{what}");
             }
             std::fs::remove_dir_all(dir).ok();
         }
