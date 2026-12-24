@@ -40,7 +40,7 @@ python3 night.py /path/to/programs /data/fuzz/out/tonight --allowed known.json \
 `/path/to/programs` holds `siglake` and `siglake-query`. The night takes an
 hour and a half, and up to 25 minutes more where `--beside` names another
 build; that is with 16 processors (arm64) and 64 GiB, and it has not been run
-on less. It held 14 GiB of memory at the most and 2 GB of disk, but the limits
+on less. It held 12 GiB of memory at the most and 4 GB of disk, but the limits
 it gives its programs come to more than the machine has, and no step looks at
 what is free before it starts. `--minutes` shares another time among the
 steps, `--only answers,stored` runs some of them. It draws from the day's
@@ -215,7 +215,7 @@ on.
 
 | driver | what it does |
 |---|---|
-| `stored.py` | Spoils one file of a table at a time: as a disk may (`raw`), what stands under a checksum with the checksum left as it was (`unsealed`), or made right again, as a faulty writer may (`sealed`). It asks by every road there is to the rows: refused or as before, and does the reader live? And would `siglake upkeep` delete files that the table still has? |
+| `stored.py` | Spoils one file of a table at a time: as a disk may (`raw`), what stands under a checksum with the checksum left as it was (`unsealed`), or made right again, as a faulty writer may (`sealed`). It asks by every road there is to the rows: refused or as before, and does the reader live? And does `siglake upkeep`, run over that table, delete files that it still has? |
 
 **Targets**, which `decoders.py` runs, seeds and restarts
 

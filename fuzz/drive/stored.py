@@ -15,9 +15,8 @@ the same with the checksum made right again, as no disk does and a faulty writer
 live. For all a reader that ends, takes over `SECONDS` for a question that takes milliseconds, or holds over a GiB is a fault. With
 `--beside` each fault is tried on that build too.
 
-Where the file is one that says which files a table has, `siglake upkeep` is told to say what it would delete of the table as it then is
-(`--dry-run`). Where that is more than before, it is run, on a table that is made whole again afterwards: a fault where a file is gone that
-the newest version names.
+Where the file is one that says which files a table has, `siglake upkeep` is run on the table as it then is, told to keep no version but the
+newest and no file that none names, and the table is made whole again afterwards: a fault where a file is gone that the newest version named.
 
 A fault keeps the spoiled file, and the table it was of once: `--again` puts both back where they lay, under the same SIGLAKE_FUZZ_ROOT, and
 asks. `--seed` draws the same trials again as far as a table's files allow, whose names are new each time: it does not find the same again.
@@ -269,7 +268,7 @@ class Lane:
         # Each has tables of its own, made and not copied: a table's files name one another by where they lie.
         self.rng = random.Random(args.seed * 1000 + i)
         self.tables = {name: make(args.programs, f"{args.label}-{i}-{name}", args.port + 50 + i, name) for name in MAKES}
-        self.known, self.whole, self.names, self.tars = {}, {}, {}, set()
+        self.known, self.whole, self.names, self.tars = {}, set(), {}, set()
 
     def ask(self, programs, table, flags, port):
         """What each question is told, whether the reader ended, the most it held."""
@@ -289,36 +288,29 @@ class Lane:
         finally:
             reader.stop()
 
-    def upkeep(self, programs, table, *flags):
-        """What `siglake upkeep` says that it deletes, or would, by the kinds of file; its status."""
-        done = subprocess.run([f"{programs}/siglake", "upkeep", "--table", f"file://{table}", "--keep-secs", "0", *flags], capture_output=True, text=True, timeout=60)
+    def upkeep(self, programs, name):
+        """`siglake upkeep` over a table, which is then made whole again: its status, and how many files that the newest version had are gone."""
         try:
-            said = json.loads(done.stdout)
-        except ValueError:
-            return done.returncode, None
-        return done.returncode, [said[k] for k in ("data_files", "index_files", "metadata_files", "orphans")]
+            code = subprocess.run([f"{programs}/siglake", "upkeep", "--table", f"file://{self.tables[name]}", "--keep-secs", "0", "--orphan-secs", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode
+            return code, sum(not os.path.exists(x) for x in self.names[name])
+        finally:
+            self.back(name)
 
     def deletes(self, programs, name, path, was, now):
-        """Whether upkeep over the table with its spoiled file deletes what the newest version has: the words of the fault, or nothing. It is run only
-        where it says of itself that it would delete more than of the table as it was made, and the table is then made whole again."""
-        table, dry = self.tables[name], ("--orphan-secs", "0", "--dry-run")
-        if (programs, name) not in self.whole:
-            self.put(path, was)
-            code, self.whole[programs, name] = self.upkeep(programs, table, *dry)
-            self.put(path, now)
-            if code or self.whole[programs, name] is None:
-                raise SystemExit(f"upkeep of a table as it was made ends with {code}")
-        _, would = self.upkeep(programs, table, *dry)
-        if would is None or not any(a > b for a, b in zip(would, self.whole[programs, name])):
-            return None
+        """Whether upkeep over the table with its spoiled file deletes what the newest version has: the words of the fault, or nothing. It is run,
+        and not asked with `--dry-run` what it would do: that goes by the versions there are before it has let any go, and says no more than of
+        the table as it was made where the list of manifests names one elsewhere, and the upkeep then deletes files of rows."""
         self.put(path, was)
         self.tar(name)
         if name not in self.names:
-            self.names[name] = tablefiles.named(table)
+            self.names[name] = tablefiles.named(self.tables[name])
+        if (programs, name) not in self.whole:
+            code, lost = self.upkeep(programs, name)
+            if code or lost:
+                raise SystemExit(f"upkeep of a table as it was made ends with {code}, and {lost} files of its newest version are gone")
+            self.whole.add((programs, name))
         self.put(path, now)
-        code, _ = self.upkeep(programs, table)
-        lost = [x for x in self.names[name] if not os.path.exists(x)]
-        self.back(name)
+        code, lost = self.upkeep(programs, name)
         self.put(path, now)
         return f"upkeep deletes files of the newest version and ends with {code}" if lost else None
 
@@ -451,7 +443,7 @@ def again(args):
         right = lane.ask(programs, table, flags, args.port)
         if "unexpected argument" in str(right[0][0][1]):  # an older build may not have the switch
             right = lane.ask(programs, table, flags := [], args.port)
-        lane.whole, lane.names = {}, {}
+        lane.whole, lane.names = set(), {}
         try:
             lane.put(path, now)
             got = lane.ask(programs, table, flags, args.port)
