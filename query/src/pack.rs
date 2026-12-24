@@ -383,8 +383,9 @@ impl Packs {
         // The table says how long the end is, and then that is what is read.
         let tail_start = size.saturating_sub(if pack.tail > 0 { pack.tail } else { TAIL_BYTES });
         let tail = store.get_range(key, tail_start..size).await.with_context(|| format!("read the end of {key}"))?;
-        let trailer = PackTrailer::parse(&tail)?;
-        let dir = trailer.directory_within(size).with_context(|| format!("the end of {key}"))?;
+        let damaged = |why: anyhow::Error| anyhow::anyhow!("the end of the term pack {key} is damaged: {why:#}");
+        let trailer = PackTrailer::parse(&tail).map_err(damaged)?;
+        let dir = trailer.directory_within(size).map_err(damaged)?;
         let directory = if dir.start >= tail_start {
             PackDirectory::parse(&tail[(dir.start - tail_start) as usize..(dir.end - tail_start) as usize], &trailer)
         } else {
@@ -394,7 +395,7 @@ impl Packs {
             whole.extend_from_slice(&tail[..(dir.end - tail_start) as usize]);
             PackDirectory::parse(&whole, &trailer)
         }
-        .with_context(|| format!("the directory of {key}"))?;
+        .map_err(damaged)?;
         let directory = Arc::new(directory);
         self.work.directories.fetch_add(1, Relaxed);
         self.work.directory_ns.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
@@ -691,8 +692,9 @@ mod tests {
     }
 
     /// The last bytes of a pack say where its directory is and how long, and
-    /// no sum covers them. With any bit of them changed the pack is refused,
-    /// and where it is the place that is another, nothing is read by it.
+    /// no sum covers them. With any bit of them changed the pack is refused
+    /// by its name, and where it is the place that is another, nothing is
+    /// read by it.
     #[tokio::test]
     async fn a_pack_whose_end_says_its_directory_is_elsewhere_is_refused() {
         use crate::store::{Counted, Reads};
@@ -725,8 +727,41 @@ mod tests {
                 pack.key = Path::from(format!("index/lying{n}.ktp"));
                 store.put(&pack.key, PutPayload::from(lying)).await.unwrap();
                 let before = reads.gets.load(Relaxed);
-                assert!(Packs::new().directory(&counted, &pack).await.is_err(), "byte {at} of the trailer");
+                let why = Packs::new().directory(&counted, &pack).await.map(|_| ()).expect_err("a pack whose trailer was changed").to_string();
+                assert!(why.starts_with(&format!("the end of the term pack {} is damaged: ", pack.key)), "byte {at} of the trailer: {why}");
                 assert!(at >= 12 || reads.gets.load(Relaxed) - before == 1, "byte {at} of the trailer: read by it");
+            }
+        }
+    }
+
+    /// So with an index file, whose index has such a trailer: with a bit of
+    /// it changed the file is refused by its name, and nothing is read by a
+    /// place that is another.
+    #[tokio::test]
+    async fn an_index_whose_end_says_its_directory_is_elsewhere_is_refused() {
+        use crate::store::{Counted, Reads};
+        use siglake::seg2::TRAILER_LEN;
+        let store = Arc::new(InMemory::new());
+        let reads = Arc::new(Reads::default());
+        let counted = Counted::new(store.clone(), reads.clone());
+        let (bodies, values) = rows(0, 5000);
+        for positions in [true, false] {
+            let (key, size, file) = put_index(&store, "index/f.puffin", positions, &bodies, &values).await;
+            let (_, index) = siglake::index::puffin_blob(&file).unwrap();
+            let trailer = index.as_ptr() as usize - file.as_ptr() as usize + index.len() - TRAILER_LEN;
+            // What is read first holds the directory, and less than it.
+            for tail in [size, (file.len() - trailer + 9) as u64] {
+                assert!(Indexes::new(tail).open(&counted, &key, size).await.is_ok());
+                for bit in 0..TRAILER_LEN * 8 {
+                    let mut lying = file.to_vec();
+                    lying[trailer + bit / 8] ^= 1 << (bit % 8);
+                    let key = Path::from(format!("index/lying{bit}.puffin"));
+                    store.put(&key, PutPayload::from(lying)).await.unwrap();
+                    let before = reads.gets.load(Relaxed);
+                    let why = Indexes::new(tail).open(&counted, &key, size).await.map(|_| ()).expect_err(&format!("bit {bit} of the trailer")).to_string();
+                    assert!(why.contains(key.as_ref()), "bit {bit} of the trailer: {why}");
+                    assert!(bit >= 128 || reads.gets.load(Relaxed) - before == 1, "bit {bit} of the trailer: read by it");
+                }
             }
         }
     }

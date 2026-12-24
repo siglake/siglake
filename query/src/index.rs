@@ -893,8 +893,9 @@ impl Indexes {
             }
             None => None,
         };
-        let trailer = Trailer::parse(&tail[in_tail(blob_end - TRAILER_LEN as u64..blob_end)])?;
-        let dir = trailer.directory_within(length).with_context(|| format!("the end of the index of {key}"))?;
+        let damaged = |why: anyhow::Error| anyhow::anyhow!("the end of the index of {key} is damaged: {why:#}");
+        let trailer = Trailer::parse(&tail[in_tail(blob_end - TRAILER_LEN as u64..blob_end)]).map_err(damaged)?;
+        let dir = trailer.directory_within(length).map_err(damaged)?;
         let dir = offset + dir.start..offset + dir.end;
         // What was read of the directory: its end.
         let end = &tail[..in_tail(tail_start..dir.end.max(tail_start)).end];

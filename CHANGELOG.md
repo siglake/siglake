@@ -76,16 +76,20 @@
 - **A stored file is not believed about how much it holds.** Room was made
   by the lengths and counts a file gives, before what follows was held to a
   checksum, and by some that have none. Ten bytes in the place of a term
-  pack's tally asked for 3 GB, one that said it had more sets than its bytes
-  can name for 512 GiB, and a pack whose last bytes, which say where its
-  directory is, were damaged had its question fail in a panic or the whole
-  pack read. A count is now held to the bytes that are there, and a length to
-  what they can unpack to, in a word index, the keys of a file, a term pack
-  and its tally, a list of files, and the header of a page of long texts.
-  What does not fit is refused as damaged. Nothing that a release of this
-  program wrote is. A tally whose sets would take more than 128 MiB is made
-  of fewer words, which takes a `--tally-bytes` many times what a pack comes
-  with.
+  pack's tally asked for 3 GB, and one that said it had more sets than its
+  bytes can name for 512 GiB. The last bytes of a pack say where its
+  directory is: a changed bit there could have the whole pack read, or end
+  the question that asked for it in a panic (500; the reader went on, and
+  answered what needs no pack). A count is now held to the bytes that are
+  there, a length to what they can unpack to, and a place to where such a
+  thing lies, in a word index, the keys of a file, a term pack and its
+  tally, a list of files, and the header of a page of long texts. What does
+  not fit is refused as damaged, an index and a pack by the file's name.
+  Nothing that a release of this program wrote is. A tally whose sets would
+  take more than 128 MiB is made of fewer words, which takes a
+  `--tally-bytes` many times what a pack comes with. A question that a
+  damaged pack would answer is refused until the pack is made again
+  (`siglake pack`) or taken away (`siglake pack --remove`), as before.
 - **A question at fault is told so where it was told that the reader had
   failed** (400 in the place of 500): `between` whose sides cannot be
   compared, a stride of `array_slice` past what it takes, `nth_value(x, 0)`,
