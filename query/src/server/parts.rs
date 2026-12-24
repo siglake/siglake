@@ -18,9 +18,10 @@ use hyper::{Request, StatusCode};
 use serde_json::{json, Value};
 use siglake::tokens::Tokens;
 
-use super::tests::{endpoint, every_thread_of, get, metric, over_the_wire, post, served, settled};
+use super::tests::{endpoint, every_thread_of, get, given_back, metric, over_the_wire, post, served, settled};
 use super::{handle, Endpoint, Limits};
 use crate::forms::tests::frames_of;
+use crate::forms::PART_ROWS;
 use crate::shared::tests::{an_hour_on, asked, asked_at, at, at_three_versions, gave, given, held_to, of_streams, opened, order_of, planned, planned_of, reader, said, sorted, time, uncut, work, Order, GATHERED, ROWS};
 use crate::shared::{cut_of, At, Gathering, Kind, Peers, Sent, Share, CUT, PEER, REFUSED, TERMS, WHO};
 use crate::{Engine, Within};
@@ -1351,6 +1352,60 @@ fn a_part_whose_asker_went_while_its_reply_came_gives_back_every_place_it_had() 
     assert_eq!(places(&reader), (0, 0));
     assert_eq!((metric(&reader, "siglake_query_questions"), metric(&reader, "siglake_query_questions_failed"), metric(&reader, "siglake_query_questions_refused")), (2, 0, 1));
     questions.shutdown_timeout(Duration::from_secs(2));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The rows of a part that wait for the reader that asked to take them are
+/// counted to the part's question, for as long as they wait: a reader that
+/// is slow to take them holds them in the memory of the one that answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_waits_to_be_taken_of_a_parts_reply_is_counted_until_it_is() {
+    let dir = std::env::temp_dir().join(format!("siglake-parts-wait-{}", std::process::id()));
+    drop(reader(&dir).await);
+    let of = async |questions_memory_bytes: usize| peer(opened(&dir, crate::Options { questions_memory_bytes, ..of_streams(1) }).await);
+    let (sql, share) = (GATHERED[0].1, said(0, 1, when(), &BTreeMap::new()));
+    let asks = body(sql, &share);
+    // The frames of its rows, of a reply that is taken as it comes.
+    let reader = of(0).await;
+    let (_, _, reply) = replied(&reader, as_a_peer(), &asks).await;
+    let (mut frames, mut rest) = (Vec::new(), &reply[..]);
+    while !rest.is_empty() {
+        let whole = 9 + u64::from_le_bytes(rest[1..9].try_into().unwrap()) as usize;
+        if rest[0] == PART_ROWS {
+            frames.push(whole);
+        }
+        rest = &rest[whole..];
+    }
+    // The first is the columns.
+    let frames = &frames[1..];
+    assert!(frames.len() > 4, "{} frames of rows", frames.len());
+    given_back(&reader).await;
+    let holds = async |bytes: usize| {
+        let began = Instant::now();
+        while reader.engine.questions_memory() != bytes && began.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(reader.engine.questions_memory(), bytes);
+    };
+    // What the plan holds, of a part whose first rows do not come: it is made when the columns are said.
+    *reader.reading_waits.lock().unwrap() = Some(("severity_text", 0));
+    let response = handle(reader.clone(), as_a_peer().body(Full::new(Bytes::from(asks.clone()))).unwrap()).await.unwrap();
+    let mut waiting = response.into_body();
+    waiting.frame().await.unwrap().unwrap();
+    let plan = reader.engine.questions_memory();
+    drop(waiting);
+    *reader.reading_waits.lock().unwrap() = None;
+    given_back(&reader).await;
+    // Of a reply that is not taken two frames wait, the columns among them, and the next has no place.
+    let response = handle(reader.clone(), as_a_peer().body(Full::new(Bytes::from(asks.clone()))).unwrap()).await.unwrap();
+    holds(plan + frames[0] + frames[1]).await;
+    let taken = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(came(&taken).rows(), came(&reply).rows());
+    given_back(&reader).await;
+    // A part whose question may hold its plan and not what waits is refused as a question is, in its last frame.
+    let few = of(plan + frames[0] / 2).await;
+    let reply = part(&few, sql, &share).await;
+    assert_eq!((reply.rows(), &reply.ended()["kind"]), (0, &json!("memory")), "{}", reply.ended());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

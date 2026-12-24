@@ -1073,11 +1073,14 @@ impl Divided {
 /// here waits for anything.
 ///
 /// What is held of a reply is counted to the question ([`Read::holds`]):
-/// the frame that is coming, from when it says how long it is, and the
-/// batches that have come and were not taken. A frame is a batch as the
-/// peer made it, and the states of a few groups may be as long as their
-/// rows are: a reader that asked seven others held a frame of each before
-/// anything of its plan had counted a byte. A batch that was taken is with
+/// the frame that is coming, from when it says how long it is; what its
+/// batch is to hold once it is unpacked, as the frame says it, before it is
+/// ([`unpacked`]); and the batches that have come and were not taken. A
+/// frame is a batch as the peer made it, and the states of a few groups may
+/// be as long as their rows are: a reader that asked seven others held a
+/// frame of each before anything of its plan had counted a byte. The batch
+/// that was taken last is counted until the next is asked for, twice over
+/// ([`Read::next`]). From then on it is with
 /// the steps of the plan, which count what they keep.
 pub(crate) struct Read {
     /// Bytes that are not yet a whole frame.
@@ -1085,6 +1088,8 @@ pub(crate) struct Read {
     decoder: StreamDecoder,
     /// Each with the bytes it holds.
     batches: VecDeque<(RecordBatch, usize)>,
+    /// The bytes of the batch that was taken last.
+    taken: usize,
     /// What the question is counted to hold of the reply. `None`: it is
     /// counted to nobody.
     room: Option<MemoryReservation>,
@@ -1118,6 +1123,44 @@ impl fmt::Display for NotTaken {
     }
 }
 
+/// The bytes that the batches in `stream`, whole messages of an Arrow
+/// stream, are to hold once they are unpacked, as the messages say it: each
+/// packed buffer begins with how long it is unpacked, and is refused where
+/// more comes out of it than that. What is not read here is not counted:
+/// whoever unpacks the stream says what is wrong with it.
+fn unpacked(stream: &[u8]) -> usize {
+    /// Of the first message, and what follows it. `None`: no message, or
+    /// not a whole one.
+    fn first(stream: &[u8]) -> Option<(usize, &[u8])> {
+        let length = |at: usize| Some(u32::from_le_bytes(stream.get(at..at + 4)?.try_into().ok()?));
+        // Streams of old begin a message with its length, and later ones with four bytes that no length is.
+        let begins = if length(0)? == u32::MAX { 4 } else { 0 };
+        let said = usize::try_from(length(begins)?).ok()?;
+        let body = (begins + 4).checked_add(said)?;
+        let message = arrow::ipc::root_as_message(stream.get(begins + 4..body)?).ok()?;
+        let ends = body.checked_add(usize::try_from(message.bodyLength()).ok()?)?;
+        let (body, after) = (stream.get(body..ends)?, &stream[ends..]);
+        let rows = message.header_as_record_batch().or_else(|| message.header_as_dictionary_batch()?.data());
+        let Some(rows) = rows else { return Some((0, after)) };
+        let packed = rows.compression().is_some();
+        let sizes = rows.buffers().into_iter().flatten().map(|buffer| {
+            let (at, long) = (usize::try_from(buffer.offset()).ok()?, usize::try_from(buffer.length()).ok()?);
+            if !packed || long < 8 {
+                return Some(long);
+            }
+            // Less than none: the bytes that follow were not packed.
+            let said = i64::from_le_bytes(body.get(at..at.checked_add(8)?)?.try_into().ok()?);
+            Some(usize::try_from(said).unwrap_or(long - 8))
+        });
+        Some((sizes.fold(0usize, |sum, size| sum.saturating_add(size.unwrap_or(0))), after))
+    }
+    let (mut left, mut sum) = (stream, 0usize);
+    while let Some((size, after)) = first(left) {
+        (left, sum) = (after, sum.saturating_add(size));
+    }
+    sum
+}
+
 /// How a part ended, as its reply says.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Whole {
@@ -1137,12 +1180,12 @@ impl Read {
     /// Of a reply that is counted to nobody.
     #[cfg(test)]
     pub(crate) fn new() -> Read {
-        Read { held: Vec::new(), decoder: StreamDecoder::new(), batches: VecDeque::new(), room: None, rows: 0, ended: None }
+        Read { held: Vec::new(), decoder: StreamDecoder::new(), batches: VecDeque::new(), taken: 0, room: None, rows: 0, ended: None }
     }
 
     /// Of a reply whose bytes are counted by `room`.
     fn counted(room: MemoryReservation) -> Read {
-        Read { held: Vec::new(), decoder: StreamDecoder::new(), batches: VecDeque::new(), room: Some(room), rows: 0, ended: None }
+        Read { held: Vec::new(), decoder: StreamDecoder::new(), batches: VecDeque::new(), taken: 0, room: Some(room), rows: 0, ended: None }
     }
 
     /// The kind and the length of the frame that begins at `at` of what is
@@ -1153,10 +1196,12 @@ impl Read {
     }
 
     /// The bytes held of the reply: of the frame that is coming all of it,
-    /// where its head has said how long it is, and the batches that wait.
+    /// where its head has said how long it is, the batches that wait, and
+    /// the one that is with the plan, which makes as much of it again
+    /// before it has counted what it made.
     fn holds(&self) -> usize {
         let coming = self.frame_at(0).map_or(0, |(_, length)| FRAME_HEAD + length as usize);
-        self.held.len().max(coming) + self.batches.iter().map(|(_, bytes)| bytes).sum::<usize>()
+        self.held.len().max(coming) + self.batches.iter().map(|(_, bytes)| bytes).sum::<usize>() + 2 * self.taken
     }
 
     /// Count what is held, and `more` that is about to be, to the question;
@@ -1196,7 +1241,7 @@ impl Read {
                     if at == self.held.len() {
                         (self.held, at) = (Vec::new(), 0);
                     }
-                    self.counts(stream.len())?;
+                    self.counts(stream.len().saturating_add(unpacked(&stream)))?;
                     while !stream.is_empty() {
                         if let Some(batch) = self.decoder.decode(&mut stream).map_err(|err| format!("its Arrow stream is not read: {err}"))? {
                             self.rows += batch.num_rows() as u64;
@@ -1222,14 +1267,27 @@ impl Read {
         self.decoder.schema()
     }
 
-    /// The next batch of rows that has come, if one has.
+    /// The next batch of rows that has come, if one has. It is counted
+    /// until the next is asked for, and as much again: a step of the plan
+    /// takes one batch at a time, and what it makes of it, which for the
+    /// states of groups is as much again, it counts when it is done.
     pub(crate) fn next(&mut self) -> Option<RecordBatch> {
-        let (batch, _) = self.batches.pop_front()?;
-        // Less than was counted, which is never refused.
+        let next = self.batches.pop_front();
+        self.taken = next.as_ref().map_or(0, |(_, bytes)| *bytes);
+        // What is there is counted, and not asked for.
         if let Some(room) = &self.room {
             room.resize(self.holds());
         }
-        Some(batch)
+        next.map(|(batch, _)| batch)
+    }
+
+    /// The batch that was taken last is let go of.
+    fn done_with_the_last(&mut self) {
+        if std::mem::take(&mut self.taken) > 0 {
+            if let Some(room) = &self.room {
+                room.resize(self.holds());
+            }
+        }
     }
 
     /// How many batches of rows have come and were not taken.
@@ -1354,6 +1412,7 @@ impl Coming {
     /// ended whole, and a part that ends otherwise has given none of the
     /// rows that came last.
     async fn next(&mut self, followed: bool) -> std::result::Result<Option<RecordBatch>, NoPart> {
+        self.read.done_with_the_last();
         loop {
             if self.read.waiting() > usize::from(followed && !self.whole) {
                 return Ok(self.read.next());
@@ -1804,15 +1863,68 @@ mod tests {
             read.take(&frame[FRAME_HEAD..]).unwrap();
             assert_eq!(pool.reserved(), read.batches.iter().map(|(_, bytes)| bytes).sum::<usize>());
         }
-        let mut held = pool.reserved();
-        assert!(held > 0);
-        for batch in &batches {
+        let bytes: Vec<usize> = read.batches.iter().map(|(_, bytes)| *bytes).collect();
+        assert!(bytes.iter().all(|bytes| *bytes > 0));
+        // One that was taken is counted twice until the next is asked for.
+        for (nth, batch) in batches.iter().enumerate() {
             assert_eq!(read.next().as_ref(), Some(batch));
-            assert!(pool.reserved() < held);
-            held = pool.reserved();
+            assert_eq!(pool.reserved(), 2 * bytes[nth] + bytes[nth + 1..].iter().sum::<usize>());
         }
-        assert_eq!((held, read.next()), (0, None));
+        read.done_with_the_last();
+        assert_eq!((pool.reserved(), read.next()), (0, None));
         assert!(read.end().is_ok());
+    }
+
+    /// What a batch is to hold is counted before it is unpacked, by what
+    /// its frame says of it: a short frame may hold a long batch, and one
+    /// there is no room for is not unpacked.
+    #[test]
+    fn a_batch_is_counted_before_it_is_unpacked() {
+        let schema = Arc::new(Schema::new(vec![Field::new("body", DataType::Utf8, true), Field::new("n", DataType::Int64, true)]));
+        let rows = 4_096;
+        // Texts that are packed to next to nothing, and numbers that are not packed.
+        let text = "the same text in every row, which is packed well".repeat(20);
+        let texts: StringArray = (0..rows).map(|_| Some(text.as_str())).collect();
+        let mut state = 1u64;
+        let numbers: Int64Array = (0..rows)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                Some((state ^ (state >> 29)) as i64)
+            })
+            .collect();
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(texts), Arc::new(numbers)]).unwrap();
+        let (mut written, first) = Written::begin(Form::Part, &["body".into(), "n".into()], &schema).unwrap();
+        let frame = written.rows(&batch).unwrap();
+        let holds: usize = batch.columns().iter().map(|column| column.to_data().get_slice_memory_size().unwrap()).sum();
+        let says = unpacked(&frame[FRAME_HEAD..]);
+        assert!(frame.len() < holds / 20 && says.abs_diff(holds) < holds / 100, "{} bytes that say {says}, of {holds}", frame.len());
+        // Of two messages, of one that is cut short, and of what is no message.
+        assert_eq!(unpacked(&[&frame[FRAME_HEAD..], &frame[FRAME_HEAD..]].concat()), 2 * says);
+        assert_eq!((unpacked(&frame[FRAME_HEAD..frame.len() - 1]), unpacked(&first[FRAME_HEAD..]), unpacked(b"no stream at all"), unpacked(&[])), (0, 0, 0, 0));
+        // Room for what is packed and nearly all of its batch: it is refused, and nothing was unpacked.
+        let both = frame.len() - FRAME_HEAD + says;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(both - 1));
+        let mut read = Read::counted(MemoryConsumer::new("a reply").register(&pool));
+        read.take(&first).unwrap();
+        assert!(matches!(read.take(&frame), Err(NotTaken::NoRoom(_))));
+        assert_eq!((read.rows, read.batches.len()), (0, 0));
+        // And for all of it: it is taken.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(both));
+        let mut read = Read::counted(MemoryConsumer::new("a reply").register(&pool));
+        read.take(&first).unwrap();
+        read.take(&frame).unwrap();
+        assert_eq!(read.batches.front().map(|(batch, _)| batch), Some(&batch));
+        // A frame that says less of a buffer than comes out of it is counted by what it says, and is not a
+        // part's: no more is made of it than that.
+        let long = (rows * text.len()) as u64;
+        let at = frame.windows(8).rposition(|eight| eight == long.to_le_bytes()).expect("how long the texts are");
+        let mut lies = frame.to_vec();
+        lies[at..at + 8].copy_from_slice(&(long / 2).to_le_bytes());
+        assert_eq!(unpacked(&lies[FRAME_HEAD..]), says - (long - long / 2) as usize);
+        let mut read = Read::new();
+        read.take(&first).unwrap();
+        let refused = read.take(&lies).unwrap_err();
+        assert!(matches!(&refused, NotTaken::Unread(why) if why.contains("its Arrow stream is not read")), "{refused}");
     }
 
     /// What takes a request in place of a connection and answers it with

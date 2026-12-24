@@ -21,7 +21,7 @@ use siglake::tokens::Tokens;
 use siglake_client::http::{Client, Fault, Handed, Takes};
 
 use super::parts::{peer, places_free, told, SECRET};
-use super::tests::{every_thread_of, lines, metric, sent, served, settled};
+use super::tests::{every_thread_of, given_back, lines, metric, sent, served, settled};
 use super::{handle, Endpoint, Limits};
 use crate::asking::{Asking, Asks, Name};
 use crate::forms::PART_ROWS;
@@ -1306,7 +1306,9 @@ async fn a_question_with_no_room_for_its_parts_is_asked_of_the_reader_alone() {
                 assert_eq!(answered(&asker, sql).await.0, whole, "{of} readers: {room} bytes, and {most_alone} alone: {sql}");
                 assert_eq!(streamed(&asker, sql).await.0, whole, "{of} readers: {room} bytes, and {most_alone} alone: {sql}");
                 settled(&asker).await;
-                assert_eq!((metric(&asker, "siglake_query_questions"), metric(&asker, "siglake_query_questions_failed"), asker.engine.questions_memory()), (2, 0, 0), "{of} readers: {sql}");
+                assert_eq!((metric(&asker, "siglake_query_questions"), metric(&asker, "siglake_query_questions_failed")), (2, 0), "{of} readers: {sql}");
+                // A sort has its rows before its parts have ended: what came of them is given back a moment later.
+                given_back(&asker).await;
             }
             // One that may not hold what it takes alone either is refused as it is alone. (Of an
             // aggregate each part gives what it has when it may hold no more, and goes on: in parts

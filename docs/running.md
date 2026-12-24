@@ -1919,7 +1919,9 @@ reader's own `--max-planning-seconds`, what it holds is counted and refused
 as any question's is, and it is given up as one where that reader comes
 near the most memory it may hold. The asked reader says when the question's
 time is over, and lets go of every part then. What the parts' replies hold
-at the asked reader is counted to the question there.
+at the asked reader is counted to the question there, each batch of rows
+before it is unpacked and until the step that takes it is done with it; and
+what waits to be sent is counted at the reader that answers.
 
 It is planned and read on threads of its own there (`--parts-threads`, half
 as many as the reader has unless told). A step of a plan keeps its thread for

@@ -123,6 +123,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bytes::Bytes;
+use datafusion::arrow::array::{Array, RecordBatch};
+use datafusion::common::utils::memory::get_record_batch_memory_size;
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
@@ -1530,6 +1532,41 @@ struct InParts(Option<tokio::time::Instant>);
 /// to an asker that takes trailers (`TE: trailers`).
 const SAID_AFTER: &str = "siglake-row-count, siglake-truncated, siglake-stats";
 
+/// How many frames of a part may be on their way at once: two that wait in
+/// the reader to be taken, and one that is being sent.
+const ON_THEIR_WAY: usize = 3;
+
+/// What a part's rows hold from when its plan has given them until they are
+/// sent, which nothing else counts to its question: the batch that is being
+/// written, with the frame that is made of it, and the frames that wait. For
+/// the states of a few groups that may be as much as the rows of the part.
+#[derive(Default)]
+struct OnTheirWay {
+    /// The bytes of the last frames.
+    frames: [usize; ON_THEIR_WAY],
+}
+
+impl OnTheirWay {
+    /// What there is with `batch`, which is about to be written. It holds
+    /// what it is a stretch of, and its frame is no longer than its own rows
+    /// are.
+    fn writes(&self, batch: &RecordBatch) -> usize {
+        let rows = |column: &Arc<dyn Array>| -> usize {
+            let rows = column.to_data();
+            rows.get_slice_memory_size().unwrap_or_else(|_| rows.get_array_memory_size())
+        };
+        let made: usize = batch.columns().iter().map(rows).sum();
+        self.frames.iter().sum::<usize>() + get_record_batch_memory_size(batch) + made
+    }
+
+    /// What there is once it was written, in `bytes`.
+    fn written(&mut self, bytes: usize) -> usize {
+        self.frames.rotate_left(1);
+        self.frames[ON_THEIR_WAY - 1] = bytes;
+        self.frames.iter().sum()
+    }
+}
+
 /// Answer a question as its rows are read, in `form`. The reply does not
 /// begin until the first rows are read, so a question that cannot be
 /// answered at all is told so with a status, as one whose answer is sent
@@ -1656,6 +1693,7 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
         if (head.send(Ok(())).is_err() && !early) || (!first.is_empty() && parts.send((Ok(Frame::data(first)), false)).await.is_err()) {
             return;
         }
+        let mut on_their_way = early.then(OnTheirWay::default);
         if early {
             // For a test: a part whose plan is made and whose first rows
             // do not come.
@@ -1667,7 +1705,7 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
         }
         let read = loop {
             let part = match next {
-                Some(Ok(batch)) => written.rows(&batch).map_err(Unanswered::Failed),
+                Some(Ok(batch)) => on_their_way.as_ref().map_or(Ok(()), |way| rows.asks_beside(way.writes(&batch))).and_then(|()| written.rows(&batch).map_err(Unanswered::Failed)),
                 Some(Err(why)) => Err(why),
                 None => break Ok(()),
             };
@@ -1677,6 +1715,9 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
                 // A Parquet file's rows wait until they make a row group.
                 Ok(part) if part.is_empty() => {}
                 Ok(part) => {
+                    if let Some(way) = &mut on_their_way {
+                        rows.holds_beside(way.written(part.len()));
+                    }
                     if parts.send((Ok(Frame::data(part)), false)).await.is_err() {
                         return;
                     }
@@ -2663,7 +2704,7 @@ mod tests {
     /// failed questions; and what the end of a question does to its
     /// count is held with no clock but a paused one by the count's own
     /// tests ([`crate::held`]).
-    async fn given_back(endpoint: &Endpoint) {
+    pub(super) async fn given_back(endpoint: &Endpoint) {
         let began = Instant::now();
         while endpoint.engine.questions_memory() > 0 {
             assert!(began.elapsed() < Duration::from_secs(20), "{} bytes are held still after an answer", endpoint.engine.questions_memory());

@@ -896,9 +896,29 @@ pub struct Rows {
     failed: Option<Unanswered>,
     /// Told why there is no answer when it is known, before that wait.
     told: Option<Told>,
+    /// What the question is counted to hold beside its plan
+    /// ([`Rows::asks_beside`]). Let go of before what it held is waited for.
+    beside: Option<datafusion::execution::memory_pool::MemoryReservation>,
 }
 
 impl Rows {
+    /// The question is to hold `bytes` beside what its plan holds, for what
+    /// its caller makes of its rows until that is sent: in all, whatever
+    /// was said before. `Err`: it may hold no more.
+    pub(crate) fn asks_beside(&mut self, bytes: usize) -> Result<(), Unanswered> {
+        self.beside().try_resize(bytes).map_err(Unanswered::of)
+    }
+
+    /// It holds so much beside, which is there: counted, and not asked for.
+    pub(crate) fn holds_beside(&mut self, bytes: usize) {
+        self.beside().resize(bytes);
+    }
+
+    fn beside(&mut self) -> &mut datafusion::execution::memory_pool::MemoryReservation {
+        let pool = &self.mine.env().memory_pool;
+        self.beside.get_or_insert_with(|| datafusion::execution::memory_pool::MemoryConsumer::new("what is made of the rows until it is sent").register(pool))
+    }
+
     /// The next rows of the answer, never none of them. `None` once it has
     /// ended or been cut at the most rows it might give; after a failure
     /// too, which is given once.
@@ -969,7 +989,7 @@ impl Rows {
     /// question whose time is over, which is told so at once. Once that
     /// wait has run to its end it is not begun again, whoever asks.
     pub async fn given_up(&mut self) {
-        self.stream = None;
+        (self.stream, self.beside) = (None, None);
         self.mine.back(self.until.map(|(at, _)| at)).await;
     }
 }
@@ -2895,7 +2915,7 @@ impl Engine {
             None => begin.await,
         };
         match begun {
-            Ok((columns, schema, stream, first, begun)) => Ok(Rows { columns, schema, stream: Some(stream), first, watched, left: within.rows, until, truncated: false, rows: 0, begun, mine, failed: None, told }),
+            Ok((columns, schema, stream, first, begun)) => Ok(Rows { columns, schema, stream: Some(stream), first, watched, left: within.rows, until, truncated: false, rows: 0, begun, mine, failed: None, told, beside: None }),
             // As a question answered whole is told ([`Engine::run_within`]).
             Err(why) => {
                 let why = why.to_its_asker(whole);
