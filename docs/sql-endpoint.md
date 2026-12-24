@@ -1376,9 +1376,10 @@ of 4,096 row groups or of 65,536. One at the values under a key holds what
 the same question in SQL does to say what it reads: with 65,536 row groups to
 read some 410 MiB, of which 64 were counted, and SQL some 460, of which 61
 were. A look that finds no room for what it is to read is told what makes
-that less. A shorter range (`from`, `to`) does. Fewer `row_groups` do so only
-where more files than those 256 had to be opened to come to as many, or where
-it was the list of the row groups whose rows are read that found no room.
+that less. A shorter range (`from`, `to`) does. Fewer `row_groups` may be
+enough only where more files than those 256 had to be opened to come to as
+many, or where it was the list of the row groups whose rows are read that
+found no room.
 
 What was found is counted once, as it stands in the rows, and is told as
 JSON, which is held more than once until the reply is sent. So how much a
@@ -1391,10 +1392,11 @@ byte of its keys was a control character, which JSON writes in six
 29 MiB of the one and 166 of the other, so a look held two to four times
 what is counted there. In three runs of five 64 looks at once at such keys
 ended a reader of 8 GiB whose caches had been filled, at the default
-settings; with 64 MiB for `--max-answer-bytes` every one was refused (507),
-and the reader went on. The files' footers are counted to no question of
-either kind. Those of the table of 66,000 row groups took 0.9 GiB, and
-`--metadata-cache-mb` says how much of them is kept between questions.
+settings; with 64 MiB for `--max-answer-bytes`, in four runs of four, every
+one was refused (507) and the reader went on. The files' footers are counted
+to no question of either kind. Those of the table of 66,000 row groups took
+0.9 GiB, and `--metadata-cache-mb` says how much of them is kept between
+questions.
 
 **Where SQL is quicker.** The keys are found sooner here, and in a small
 part of the time where the range is long. So are the values under a key
