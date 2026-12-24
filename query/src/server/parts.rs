@@ -93,6 +93,43 @@ fn sealed_for(at: std::net::SocketAddr, asks: &str) -> (Vec<u8>, Opens) {
     ([head.into_bytes(), sealed].concat(), opens)
 }
 
+/// The head of a request for a part, of a body that is said to be `long`
+/// bytes or is not said to be any length, which bears what a peer's does:
+/// as anybody may send it who heard a peer's.
+fn borne_for(at: std::net::SocketAddr, long: Option<usize>) -> String {
+    let (asks, _) = sealed_for(at, "{}");
+    let head = String::from_utf8_lossy(&asks[..asks.windows(4).position(|end| end == b"\r\n\r\n").unwrap()]).into_owned();
+    let lines = head.split("\r\n").filter(|line| !line.starts_with("content-length") && !line.starts_with("connection"));
+    let long = long.map_or("transfer-encoding: chunked".to_string(), |long| format!("content-length: {long}"));
+    lines.chain([long.as_str(), "", ""]).collect::<Vec<_>>().join("\r\n")
+}
+
+/// `sent` on a connection of its own, which stays open.
+fn sent(at: std::net::SocketAddr, sent: &[u8]) -> std::net::TcpStream {
+    let mut asker = std::net::TcpStream::connect(at).unwrap();
+    asker.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    std::io::Write::write_all(&mut asker, sent).unwrap();
+    asker
+}
+
+/// What comes back on `asker` until its connection is closed, of which
+/// there is some.
+fn told_on(asker: &mut std::net::TcpStream) -> String {
+    let mut reply = Vec::new();
+    let _ = std::io::Read::read_to_end(asker, &mut reply);
+    assert!(!reply.is_empty(), "nothing came, and the connection was not closed on a reply");
+    String::from_utf8_lossy(&reply).into_owned()
+}
+
+/// Wait until what `/metrics` says as `name` is `value`.
+fn comes_to(endpoint: &Endpoint, name: &str, value: u64) {
+    let began = Instant::now();
+    while metric(endpoint, name) != value {
+        assert!(began.elapsed() < Duration::from_secs(20), "{name} is {} and does not come to {value}", metric(endpoint, name));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// What has come of a reply sent in chunks after its head, `body`: out of
 /// the chunks that have come whole, each a length in hexadecimal on a line
 /// and as many bytes.
@@ -1549,6 +1586,116 @@ impl datafusion::logical_expr::ScalarUDFImpl for Holds {
         self.0.threads.fetch_sub(1, SeqCst);
         Ok(args.args[0].clone())
     }
+}
+
+/// A request at the readers' own path may be anybody's until it is opened,
+/// whatever it bears. One longer than a part's may be, or that does not say
+/// how long it is, is refused by its head: none of it is waited for.
+#[test]
+fn a_request_for_a_part_is_refused_by_its_length_before_any_of_it_is_read() {
+    let dir = std::env::temp_dir().join(format!("siglake-parts-length-{}", std::process::id()));
+    let engine = tokio::runtime::Runtime::new().unwrap().block_on(reader(&dir));
+    let asked = told(Endpoint::new(Arc::new(engine), None, true, Limits { question_bytes: 1000, ..Limits::default() }));
+    let (at, questions) = served(asked.clone(), 2);
+    let most = 1000 + super::BESIDE_A_QUESTION;
+    for (long, status, nth) in [(Some(most + 1), "413", 1), (Some(usize::MAX >> 1), "413", 2), (None, "411", 3)] {
+        let began = Instant::now();
+        let said = told_on(&mut sent(at, borne_for(at, long).as_bytes()));
+        assert!(said.starts_with(&format!("HTTP/1.1 {status}")), "{long:?}: {said}");
+        assert!(began.elapsed() < super::COMES_WITHIN, "{long:?}: it was waited for");
+        assert_eq!(metric(&asked, r#"siglake_query_peer_requests_refused{why="length"}"#), nth);
+        assert_eq!(metric(&asked, "siglake_query_peer_requests_bytes"), 0);
+    }
+    // One as long as may be is waited for.
+    let waits = sent(at, borne_for(at, Some(most)).as_bytes());
+    comes_to(&asked, "siglake_query_peer_requests_bytes", most as u64);
+    drop(waits);
+    comes_to(&asked, "siglake_query_peer_requests_bytes", 0);
+    questions.shutdown_timeout(Duration::from_secs(5));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Requests that are coming take the room of what they say they are before
+/// any of them is read, and one more than there is room for is refused at
+/// once. So whoever begins thousands of them and ends none has the reader
+/// hold what it was told and no more. The room of one that ends or is let go
+/// of is the next one's.
+#[test]
+fn requests_for_parts_that_are_coming_hold_no_more_than_they_may() {
+    let dir = std::env::temp_dir().join(format!("siglake-parts-room-{}", std::process::id()));
+    let engine = tokio::runtime::Runtime::new().unwrap().block_on(reader(&dir));
+    let asked = told(Endpoint::new(Arc::new(engine), None, true, Limits { peer_requests_bytes: Some(4 << 20), ..Limits::default() }));
+    let (at, questions) = served(asked.clone(), 2);
+    let (bytes, refused) = ("siglake_query_peer_requests_bytes", r#"siglake_query_peer_requests_refused{why="room"}"#);
+    // Of a mebibyte each and not a byte of it sent: four are let in.
+    let mut coming: Vec<_> = (0..4).map(|_| sent(at, borne_for(at, Some(1 << 20)).as_bytes())).collect();
+    comes_to(&asked, bytes, 4 << 20);
+    for nth in 1..=3 {
+        let began = Instant::now();
+        let said = told_on(&mut sent(at, borne_for(at, Some(1 << 20)).as_bytes()));
+        assert!(said.starts_with("HTTP/1.1 503") && said.contains(r#""kind":"busy""#), "{said}");
+        assert!(began.elapsed() < super::COMES_WITHIN, "it was waited for");
+        assert_eq!((metric(&asked, bytes), metric(&asked, refused)), (4 << 20, nth));
+    }
+    // A short one takes no less than its connection does.
+    drop(coming.pop());
+    comes_to(&asked, bytes, 3 << 20);
+    let short = sent(at, borne_for(at, Some(1)).as_bytes());
+    comes_to(&asked, bytes, (3 << 20) + super::LEAST_OF_A_REQUEST);
+    drop(short);
+    comes_to(&asked, bytes, 3 << 20);
+    // A peer's is answered in what is left, and its room given back before it is.
+    let asks = |sql: &str| sealed_for(at, &body(sql, &said(0, 2, when(), &BTreeMap::new()))).0;
+    let said_to_a_peer = told_on(&mut sent(at, &asks(GATHERED[1].1)));
+    assert!(said_to_a_peer.starts_with("HTTP/1.1 200"), "{said_to_a_peer}");
+    assert_eq!((metric(&asked, bytes), metric(&asked, refused)), (3 << 20, 3));
+    // The reader's own askers have nothing to do with it.
+    let own = over_the_wire(at, post("application/json", &json!({"query": GATHERED[1].1}).to_string()));
+    assert!(own.starts_with("HTTP/1.1 200"), "{own}");
+    drop(coming);
+    comes_to(&asked, bytes, 0);
+    questions.shutdown_timeout(Duration::from_secs(5));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Where the reader is told of less room than one request may need, there is
+/// room for one: no question's parts are refused for their length alone.
+#[test]
+fn there_is_room_for_one_request_for_a_part_however_little_is_told() {
+    let served = Arc::new(super::Served::default());
+    let most = (Limits::default().question_bytes + super::BESIDE_A_QUESTION) as u64;
+    let room = |told: Option<u64>, long: u64| served.room_for(long, super::room_told(told, most as usize));
+    let one = room(Some(1), most).expect("room for one");
+    assert!(room(Some(1), 1).is_none());
+    // And no most is none.
+    let others: Vec<_> = (0..100).map(|_| room(None, most).expect("no most")).collect();
+    drop((one, others));
+    assert!(room(Some(1), most).is_some());
+}
+
+/// A request that does not come to its end is let go of when its time is
+/// over, with its room.
+#[test]
+fn a_request_for_a_part_has_a_time_to_come_in() {
+    let dir = std::env::temp_dir().join(format!("siglake-parts-comes-{}", std::process::id()));
+    let engine = tokio::runtime::Runtime::new().unwrap().block_on(reader(&dir));
+    let asked = told(Endpoint::new(Arc::new(engine), None, true, Limits::default()));
+    *asked.comes_within_told.lock().unwrap() = Some(Duration::from_millis(300));
+    let (at, questions) = served(asked.clone(), 2);
+    let mut slow = sent(at, borne_for(at, Some(1 << 20)).as_bytes());
+    comes_to(&asked, "siglake_query_peer_requests_bytes", 1 << 20);
+    // It goes on coming, a byte at a time.
+    let mut sends = slow.try_clone().unwrap();
+    let drips = std::thread::spawn(move || while std::io::Write::write_all(&mut sends, b"x").is_ok() {
+        std::thread::sleep(Duration::from_millis(20));
+    });
+    let said = told_on(&mut slow);
+    assert!(said.starts_with("HTTP/1.1 408"), "{said}");
+    drips.join().unwrap();
+    comes_to(&asked, "siglake_query_peer_requests_bytes", 0);
+    assert_eq!(metric(&asked, r#"siglake_query_peer_requests_refused{why="late"}"#), 1);
+    questions.shutdown_timeout(Duration::from_secs(5));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Parts of a question whose step keeps its thread for minutes take the

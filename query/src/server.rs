@@ -215,6 +215,53 @@ pub struct Served {
     /// one its asker's token is not for. The reader that asked runs each
     /// in its place.
     parts_refused: AtomicU64,
+    /// What requests for parts hold that are coming, and are not opened.
+    unopened: Unopened,
+}
+
+/// The requests at the readers' own path that are coming or have come, and
+/// were not opened yet ([`a_part`]): until one is, nothing says that a peer
+/// sent it. So what they hold is bounded all together, and each has its
+/// room before any of it is read.
+#[derive(Default)]
+struct Unopened {
+    /// The bytes there is room taken for.
+    bytes: AtomicU64,
+    /// Those that were refused, by why: in the order of [`NotLetIn::ALL`].
+    refused: [AtomicU64; NotLetIn::ALL.len()],
+}
+
+/// Why a request for a part was not read, or not to its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotLetIn {
+    /// It does not say how long it is, or is longer than one may be.
+    Length,
+    /// The others hold what there is room for.
+    Room,
+    /// It had not come when its time was over.
+    Late,
+}
+
+impl NotLetIn {
+    const ALL: [NotLetIn; 3] = [NotLetIn::Length, NotLetIn::Room, NotLetIn::Late];
+
+    /// As `/metrics` names it.
+    fn name(self) -> &'static str {
+        match self {
+            NotLetIn::Length => "length",
+            NotLetIn::Room => "room",
+            NotLetIn::Late => "late",
+        }
+    }
+}
+
+/// The room of one of them, given back when it is let go of.
+struct RoomOfOne(Arc<Served>, u64);
+
+impl Drop for RoomOfOne {
+    fn drop(&mut self) {
+        self.0.unopened.bytes.fetch_sub(self.1, Relaxed);
+    }
 }
 
 /// Whether a question stands aside from those under way, as one does
@@ -706,6 +753,10 @@ fn questions(served: &Served, text: &mut String) {
     let _ = writeln!(text, "siglake_query_parts_for_peers {}", served.parts.load(Relaxed));
     let _ = writeln!(text, "siglake_query_parts_refused {}", served.parts_refused.load(Relaxed));
     let _ = writeln!(text, "siglake_query_parts_refused_without_secret {}", served.parts_without_secret.load(Relaxed));
+    let _ = writeln!(text, "siglake_query_peer_requests_bytes {}", served.unopened.bytes.load(Relaxed));
+    for (why, count) in NotLetIn::ALL.iter().zip(&served.unopened.refused) {
+        let _ = writeln!(text, "siglake_query_peer_requests_refused{{why=\"{}\"}} {}", why.name(), count.load(Relaxed));
+    }
     let _ = writeln!(text, "# TYPE siglake_query_question_seconds histogram");
     for (bound, count) in WITHIN_SECS.iter().zip(within) {
         let _ = writeln!(text, "siglake_query_question_seconds_bucket{{le=\"{bound}\"}} {count}");
@@ -895,6 +946,9 @@ pub struct Limits {
     /// those questions and in none of their places: one more is not taken,
     /// and the reader that asked for it runs it itself.
     pub parts_at_once: Option<u64>,
+    /// The most bytes that requests for parts may hold together which are
+    /// coming and are not opened yet ([`PEER_REQUESTS_BYTES`]).
+    pub peer_requests_bytes: Option<u64>,
     /// How long after a question's time is over its asker has to take what
     /// is left of a reply sent in parts ([`TAKEN`]).
     pub taken: Duration,
@@ -909,9 +963,15 @@ pub struct Limits {
 /// memory.
 pub const ANSWER_BYTES: usize = 512 << 20;
 
+/// The most bytes of requests for parts that are coming and are not opened
+/// yet, where no other most is told. A request is some thousand bytes, for the
+/// words of its question and the versions of its tables: this is room for
+/// two thousand of them at a time, and for fifty of the longest there may be.
+pub const PEER_REQUESTS_BYTES: u64 = 64 << 20;
+
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { question_bytes: 1 << 20, time: Some(Duration::from_secs(300)), rows: Some(100_000), answer_bytes: Some(ANSWER_BYTES), at_once: None, parts_at_once: None, taken: TAKEN }
+        Limits { question_bytes: 1 << 20, time: Some(Duration::from_secs(300)), rows: Some(100_000), answer_bytes: Some(ANSWER_BYTES), at_once: None, parts_at_once: None, peer_requests_bytes: Some(PEER_REQUESTS_BYTES), taken: TAKEN }
     }
 }
 
@@ -1019,8 +1079,16 @@ where
     B: hyper::body::Body<Data = Bytes>,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
+    body_into(Vec::new(), body, most).await
+}
+
+/// The same, put into `read`, which is empty.
+async fn body_into<B>(mut read: Vec<u8>, body: B, most: usize) -> Result<Option<Bytes>, String>
+where
+    B: hyper::body::Body<Data = Bytes>,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let mut body = std::pin::pin!(body);
-    let mut read = Vec::new();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|err| err.into().to_string())?;
         let Some(data) = frame.data_ref() else { continue };
@@ -1874,6 +1942,9 @@ pub struct Endpoint {
     /// says it.
     #[cfg(test)]
     there_told: std::sync::Mutex<Option<Duration>>,
+    /// How long a request for a part may take to come, as a test says it.
+    #[cfg(test)]
+    comes_within_told: std::sync::Mutex<Option<Duration>>,
     /// The turn of whoever asks what takes work to say ([`diagnosed`]).
     diagnosing: Arc<tokio::sync::Semaphore>,
     /// How long that work takes besides, for a test of where it is done.
@@ -1950,6 +2021,8 @@ impl Endpoint {
             parts_at_work: Arc::default(),
             #[cfg(test)]
             there_told: std::sync::Mutex::default(),
+            #[cfg(test)]
+            comes_within_told: std::sync::Mutex::default(),
             diagnosing: Arc::new(tokio::sync::Semaphore::new(1)),
             #[cfg(test)]
             diagnosing_takes: std::sync::Mutex::default(),
@@ -2074,6 +2147,15 @@ impl Endpoint {
             return every;
         }
         crate::forms::THERE_EVERY
+    }
+
+    /// How long a request for a part may take to come.
+    fn comes_within(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(within) = *self.comes_within_told.lock().expect("a test's time") {
+            return within;
+        }
+        COMES_WITHIN
     }
 
     /// The lines of `/metrics` about the threads that parts are answered
@@ -2414,6 +2496,39 @@ where
 /// for the versions of its tables and what its asker may read.
 const BESIDE_A_QUESTION: usize = 256 << 10;
 
+/// How long a request for a part may take to come once its head has, to the
+/// last of its bytes. Its reader waits for the first of the reply a third of
+/// this unless it is told otherwise ([`crate::asking::SILENT`]).
+const COMES_WITHIN: Duration = Duration::from_secs(10);
+
+/// What a request counts as at the least among those that are coming: about
+/// what a connection takes that sends one.
+const LEAST_OF_A_REQUEST: u64 = 32 << 10;
+
+/// The most that requests which are coming may hold together, of a reader
+/// told `told`: one of the longest there may be, `most` bytes, always has
+/// room when no other is coming.
+fn room_told(told: Option<u64>, most: usize) -> Option<u64> {
+    told.map(|all| all.max(most as u64))
+}
+
+impl Served {
+    /// Room for a request of `long` bytes that is to be read, among `most` of
+    /// them all, where there is as much.
+    fn room_for(self: &Arc<Self>, long: u64, most: Option<u64>) -> Option<RoomOfOne> {
+        let takes = long.max(LEAST_OF_A_REQUEST);
+        let more = |held: u64| Some(held + takes).filter(|all| most.is_none_or(|most| *all <= most));
+        self.unopened.bytes.try_update(Relaxed, Relaxed, more).ok().map(|_| RoomOfOne(self.clone(), takes))
+    }
+
+    /// A request for a part is not let in: what is said to whoever sends it.
+    /// Nothing more of it is read, and its connection is closed.
+    fn not_let_in(&self, why: NotLetIn, status: StatusCode, kind: &str, said: impl std::fmt::Display) -> Response<Body> {
+        self.unopened.refused[why as usize].fetch_add(1, Relaxed);
+        unanswered(status, kind, said)
+    }
+}
+
 /// A request to a reader that has peers which does not show that a peer
 /// sent it.
 fn not_a_peers(served: &Served) -> Response<Body> {
@@ -2425,6 +2540,12 @@ fn not_a_peers(served: &Served) -> Response<Body> {
 /// of a question of another reader's. It is opened first ([`crate::door`]),
 /// and from then on whatever is said of it is sealed for the reader that
 /// sent it.
+///
+/// Until it is opened anybody may have sent it, or begun to: whoever heard
+/// what a peer's request bears may bear it as well. So it is let in by the
+/// length it says, before any of it is read: no longer than one may be, and
+/// where those that are coming hold no more together than they may
+/// ([`Limits::peer_requests_bytes`]); and it has a time to come in.
 async fn a_part<B>(endpoint: &Arc<Endpoint>, peers: &crate::shared::Peers, request: Request<B>, closing: Option<(Closing, bool)>) -> Response<Body>
 where
     B: hyper::body::Body<Data = Bytes> + Send + 'static,
@@ -2441,16 +2562,29 @@ where
         return shut(why);
     }
     let most = limits.question_bytes.saturating_add(BESIDE_A_QUESTION);
-    let sealed = match body_within(request.into_body(), most).await {
-        Ok(Some(sealed)) => sealed,
-        Ok(None) => return unanswered(StatusCode::PAYLOAD_TOO_LARGE, "size", format!("the body may be {most} bytes at most")),
-        Err(err) => return unanswered(StatusCode::BAD_REQUEST, "request", err),
+    let too_long = || served.not_let_in(NotLetIn::Length, StatusCode::PAYLOAD_TOO_LARGE, "size", format!("the body may be {most} bytes at most"));
+    let Some(long) = request.body().size_hint().exact() else {
+        return served.not_let_in(NotLetIn::Length, StatusCode::LENGTH_REQUIRED, "request", "a request for a part says how long it is (content-length)");
+    };
+    if long > most as u64 {
+        return too_long();
+    }
+    let Some(room) = served.room_for(long, room_told(limits.peer_requests_bytes, most)) else {
+        return served.not_let_in(NotLetIn::Room, StatusCode::SERVICE_UNAVAILABLE, "busy", "as many requests of other readers are coming as this reader has room for: ask again");
+    };
+    let within = endpoint.comes_within();
+    let sealed = match tokio::time::timeout(within, body_into(Vec::with_capacity(long as usize), request.into_body(), long as usize)).await {
+        Ok(Ok(Some(sealed))) => sealed,
+        Ok(Ok(None)) => return too_long(),
+        Ok(Err(err)) => return unanswered(StatusCode::BAD_REQUEST, "request", err),
+        Err(_) => return served.not_let_in(NotLetIn::Late, StatusCode::REQUEST_TIMEOUT, "request", format!("the request had not come after {} s", within.as_secs_f64())),
     };
     let (asks, seals) = match peers.door().opens(&borne, &sealed, Instant::now()) {
         Ok(opened) => opened,
         Err(why) => return shut(why),
     };
     drop(sealed);
+    drop(room);
     let (mut head, body) = part_answered(endpoint, &asks, closing).await.into_parts();
     head.headers.insert(hyper::header::CONTENT_TYPE, hyper::header::HeaderValue::from_static(crate::shared::SEALED));
     let status = head.status;

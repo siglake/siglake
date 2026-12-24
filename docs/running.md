@@ -1348,6 +1348,7 @@ For `siglake query`:
 | `--peer-secret` | `SIGLAKE_PEER_SECRET_FILE`, or none | The file of the secret every reader of a deployment is started with: one line of 32 bytes or more (`openssl rand -hex 32`), read once, when the reader starts. With it a reader answers a part of another reader's question to a reader that shows that it has the same; it is sent to nobody, and whoever has it may read every table ([what readers say to each other](#what-readers-say-to-each-other)). Without it the reader answers no part and asks for none. |
 | `--parts-threads` | half of `--threads` | Threads that the parts of other readers' questions are planned and read on, beside those the reader answers its own askers with. No part is given one of those, so whatever its peers ask of a reader, its own askers have every one of them ([a part](#a-part)). They share the processors. More of them give the peers' questions more of this reader and its own askers less. |
 | `--parts-at-once` | four for each of `--parts-threads` | Parts of other readers' questions answered at once, in places of their own beside those of `--max-questions`. One more is not taken: the reader that asked for it runs it itself, and nobody is refused for it. 0 is no most. |
+| `--peer-requests-mib` | 64 | What requests of other readers for parts may hold together while they come, before they are opened: until then nothing says that a reader of this deployment sent one. One counts as the length it says it is, and as 32 KiB at the least; one there is no room for is refused before any of it is read (`busy`), and the reader that sent it runs the part itself. A request is some thousand bytes, and a quarter of a mebibyte more than `--max-question-bytes` at the most: that much there is always room for. 0 is no most. |
 | `--parts-versions-mib` | 256 | What the versions of all tables may hold together that a reader keeps for parts of other readers' questions, beside those it answers its own from: a reader that has followed a table less far or further asks at another version. A list of 190,000 files takes 100 MiB ([what it costs](#what-it-costs-and-what-is-not-known-of-it)). A part asked at a version there is no room for is refused, and the reader that asked runs it. 0 is no most. |
 | `--peers` | none | The other readers of the deployment by their addresses (`http://host:port`, with commas between them or the flag given again), not this reader's own: it asks them for parts of its questions. Needs the secret. Without this and `--peers-name` every question is the reader's own. |
 | `--peers-name` | none | In place of `--peers`, a name that answers the address of every reader (`http://name:port`), as a headless Service's does, for readers that are added and taken away. It is looked up every 5 seconds, and each address is asked which reader it is before it is asked for a part, so the name may answer this reader too. |
@@ -2039,7 +2040,10 @@ What readers say to each other is their own and no part of the API: `GET
 /peer` and `POST /peer`, which may change from one release to the next. What
 does not show that it is a peer is refused there (403, the kind `part`)
 before anything it says is looked at; a reader that was not given a secret
-does not know the path at all.
+does not know the path at all. A request for a part says how long it is, has
+its room before any of it is read (`--peer-requests-mib`) and has 10 seconds
+to come: whoever begins thousands of them has a reader hold no more than it
+was told.
 
 A reader that was told the names it is asked under (`--allow`) holds its
 peers to them as it holds anyone. One that asks it for a part by a name
@@ -2073,6 +2077,8 @@ And of what it answered for them:
 | `siglake_query_parts_for_peers` | parts of other readers' questions among `siglake_query_questions`: those that ended here, answered or not |
 | `siglake_query_parts_refused` | parts among `siglake_query_questions_refused`: no place for one, a table that the question's asker may not read, another release, a version it no longer has |
 | `siglake_query_parts_refused_without_secret` | requests at `/peer` that did not show that they were a peer's: begun as nothing, and counted nowhere else |
+| `siglake_query_peer_requests_bytes` | what requests for parts hold now that are coming and are not opened yet, by the lengths they say (`--peer-requests-mib` at the most) |
+| `siglake_query_peer_requests_refused{why="..."}` | requests for parts that were not read, or not to their end, and are counted nowhere else: `length` (longer than one may be, or it does not say how long it is), `room` (the others that are coming hold what they may), `late` (it had not come 10 seconds after its head). Peers send none that is `length` or `late` over a network that works |
 
 `/stats` says of each table how parts were asked at other versions than the
 one the reader held: `versions_read_for_parts` is the versions it read for

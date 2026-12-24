@@ -578,6 +578,15 @@ enum Command {
         /// nothing: four for each of --parts-threads. 0: no most.
         #[arg(long)]
         parts_at_once: Option<u64>,
+        /// Mebibytes that requests of other readers for parts may hold
+        /// together while they come, before they are opened: until then
+        /// nothing says that a reader of this deployment sent one. One that
+        /// there is no room for is refused before any of it is read, and the
+        /// reader that sent it runs the part itself. One is some thousand
+        /// bytes, and a quarter of a mebibyte more than --max-question-bytes
+        /// at the most: that much there is always room for. 0: no most.
+        #[arg(long, default_value_t = siglake_query::server::PEER_REQUESTS_BYTES >> 20)]
+        peer_requests_mib: u64,
         /// Mebibytes that the versions of all tables may hold together which
         /// are kept for parts of other readers' questions: the version this
         /// reader left last, and those that readers which have followed a
@@ -776,7 +785,7 @@ fn main() -> Result<()> {
         }
     }
     match cli.command {
-        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow, spare_threads, unwell_at, peer_secret, parts_threads, parts_at_once, parts_versions_mib, peers: asks_of, peers_name, peers_silent_seconds, parts_from_mib } => {
+        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow, spare_threads, unwell_at, peer_secret, parts_threads, parts_at_once, peer_requests_mib, parts_versions_mib, peers: asks_of, peers_name, peers_silent_seconds, parts_from_mib } => {
             let mut limits = siglake_query::server::Limits {
                 question_bytes: max_question_bytes,
                 time: (max_seconds > 0.0).then(|| std::time::Duration::from_secs_f64(max_seconds)),
@@ -784,6 +793,7 @@ fn main() -> Result<()> {
                 answer_bytes: (max_answer_bytes > 0).then_some(max_answer_bytes),
                 at_once: None,
                 parts_at_once: None,
+                peer_requests_bytes: (peer_requests_mib > 0).then(|| peer_requests_mib.saturating_mul(1 << 20)),
                 taken: siglake_query::server::TAKEN,
             };
             let tokens = siglake::tokens::Tokens::named(tokens.as_deref())?;
