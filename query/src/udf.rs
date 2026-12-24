@@ -522,5 +522,9 @@ mod tests {
                 }
             }
         }
+        // One length and one filling for all rows are taken as they are only where no filling could be too much.
+        let of = |rows: usize| padded_to("lpad", &[column(vec![Some("a"); rows]), ColumnarValue::Scalar(ScalarValue::Int64(Some(16_384))), ColumnarValue::Scalar(ScalarValue::from("😀"))], rows);
+        assert!(of(8_192).unwrap().is_none());
+        assert!(of(40_000).unwrap_err().to_string().contains("offset overflow"));
     }
 }
