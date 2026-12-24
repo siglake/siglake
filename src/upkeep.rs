@@ -343,26 +343,26 @@ async fn retired_meanwhile(store: &Store, version: u64) -> Result<bool> {
 
 /// The files `version` names through those of its gathered manifests that
 /// `which` says, and their sizes. An error when something it names could not
-/// be read, or it names a file twice, which no sound version does: what it
-/// does not name may then be a file it was written to name.
+/// be read, or it names a file twice or one outside the table, which no
+/// sound version does: what it does not name may then be a file it was written to name.
 async fn named_by(store: &Store, shape: Shape, version: &VersionRefs, which: impl Fn(&str) -> bool) -> Result<HashMap<String, u64>> {
     if version.partial {
         bail!("version {} of {} names objects that are not in the store", version.version, store.url);
     }
-    let (mut named, mut twice) = (HashMap::new(), version.twice.clone());
+    let (mut named, mut wrong) = (HashMap::new(), version.wrong.clone());
     for manifest in version.gathered.iter().filter(|manifest| which(&manifest.path)) {
         let Some(files) = iceberg::gathered_refs(store, shape, manifest).await? else {
             bail!("version {} of {} names {}, which is not in the store", version.version, store.url, manifest.path);
         };
         for (path, _, size) in files {
             if version.objects.contains_key(&path) || named.insert(path.clone(), size).is_some() {
-                twice.get_or_insert(path);
+                wrong.get_or_insert(format!("{path} twice"));
             }
         }
     }
-    match twice {
+    match wrong {
         None => Ok(named),
-        Some(path) => bail!("version {} of {} names {path} twice: the table is damaged, and nothing of it is deleted", version.version, store.url),
+        Some(wrong) => bail!("version {} of {} names {wrong}: the table is damaged, and nothing of it is deleted", version.version, store.url),
     }
 }
 

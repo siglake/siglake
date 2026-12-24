@@ -3997,9 +3997,10 @@ pub struct VersionRefs {
     /// not, see [`gathered_refs`]. A gathered manifest never changes, so two
     /// versions that both have one both name every file of it.
     pub gathered: Vec<GatheredRef>,
-    /// A data file or an index that the snapshot has twice, which no sound
-    /// one has.
-    pub twice: Option<String>,
+    /// What it names that no sound version does, as it is to be said: an
+    /// object outside the table's location, which no reader would read, or
+    /// a data file or an index twice.
+    pub wrong: Option<String>,
     /// Its list of files has no sum, and its manifests were read.
     pub unsummed: bool,
 }
@@ -4012,13 +4013,22 @@ impl VersionRefs {
     /// One data file and its index, by their locations.
     fn name(&mut self, store: &Store, file: &str, size: u64, index: Option<(&str, u64)>) {
         for (url, kind, size) in [Some((file, RefKind::Data, size)), index.map(|(index, size)| (index, RefKind::Index, size))].into_iter().flatten() {
-            // What lies outside the table's location is not the table's to
-            // keep or to delete.
-            let path = shorten(store, url);
-            if !path.contains("://") && self.objects.insert(path.clone(), (kind, size)).is_some() {
-                self.twice.get_or_insert(path);
+            let Some(path) = self.within(store, url) else { continue };
+            if self.objects.insert(path.clone(), (kind, size)).is_some() {
+                self.wrong.get_or_insert(format!("{path} twice"));
             }
         }
+    }
+
+    /// A location under the table's own, relative to it. One outside is
+    /// kept as what is wrong with the version.
+    fn within(&mut self, store: &Store, url: &str) -> Option<String> {
+        let path = shorten(store, url);
+        if path.contains("://") {
+            self.wrong.get_or_insert(format!("{path}, which is outside the table"));
+            return None;
+        }
+        Some(path)
     }
 
     fn name_gathered(&mut self, manifest: GatheredRef) {
@@ -4041,16 +4051,11 @@ pub struct ManifestsRead(HashMap<String, Arc<Vec<LiveFile>>>);
 /// the manifest is not in the store.
 pub async fn gathered_refs(store: &Store, shape: Shape, manifest: &GatheredRef) -> Result<Option<Vec<(String, RefKind, u64)>>> {
     let Some(files) = gathered_files(store, manifest, shape, Lists::Summed).await? else { return Ok(None) };
-    let inside = |url: &str| -> Option<String> { Some(shorten(store, url)).filter(|path| !path.contains("://")) };
     let mut named = Vec::with_capacity(files.len() * 2);
     for file in files.iter() {
-        if let Some(path) = inside(&file.path) {
-            named.push((path, RefKind::Data, file.size));
-        }
+        named.push((inside(store, &file.path)?, RefKind::Data, file.size));
         if let Some(index) = &file.index {
-            if let Some(path) = inside(&index.path) {
-                named.push((path, RefKind::Index, index.size));
-            }
+            named.push((inside(store, &index.path)?, RefKind::Index, index.size));
         }
     }
     Ok(Some(named))
@@ -4084,33 +4089,30 @@ pub async fn version_refs_after(store: &Store, shape: Shape, version: u64, objec
         .and_then(Value::as_array)
         .map(|all| all.iter().map(|s| (s["snapshot-id"].as_i64().unwrap_or(-1), s["timestamp-ms"].as_i64().unwrap_or(0))).collect())
         .unwrap_or_default();
-    let mut refs = VersionRefs { version, written_ms: state.i64_field("last-updated-ms"), made_from_ms: made_from_ms(&state.doc), snapshot_id: -1, snapshots, objects: HashMap::new(), partial: false, gathered: Vec::new(), twice: None, unsummed: false };
+    let mut refs = VersionRefs { version, written_ms: state.i64_field("last-updated-ms"), made_from_ms: made_from_ms(&state.doc), snapshot_id: -1, snapshots, objects: HashMap::new(), partial: false, gathered: Vec::new(), wrong: None, unsummed: false };
     let Some(snapshot) = state.its_snapshot(&store.url)? else { return Ok(Some(refs)) };
     refs.snapshot_id = snapshot.get("snapshot-id").and_then(Value::as_i64).unwrap_or(-1);
     if !objects {
         return Ok(Some(refs));
     }
-    // A location under the table's own, relative to it. What lies outside
-    // is not the table's to keep or to delete.
-    let inside = |url: &str| -> Option<String> { Some(shorten(store, url)).filter(|path| !path.contains("://")) };
     let list = snapshot.get("manifest-list").and_then(Value::as_str).context("snapshot without a manifest list")?;
-    let list_path = inside(list).with_context(|| format!("{list} is outside the table location"))?;
+    let list_path = inside(store, list)?;
     refs.objects.insert(list_path.clone(), (RefKind::Metadata, 0));
-    if let Some(path) = snapshot.get("summary").and_then(|summary| summary.get(SUMMARY_KEY)).and_then(Value::as_str).and_then(inside) {
+    if let Some(path) = snapshot.get("summary").and_then(|summary| summary.get(SUMMARY_KEY)).and_then(Value::as_str).and_then(|url| refs.within(store, url)) {
         refs.objects.insert(path, (RefKind::Metadata, 0));
     }
     // The index files gathered commit by commit are named by the table for
     // as long as it lives, not by one snapshot.
     for entry in state.doc.get("statistics").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
-        if let Some(path) = entry.get("statistics-path").and_then(Value::as_str).and_then(inside) {
+        if let Some(path) = entry.get("statistics-path").and_then(Value::as_str).and_then(|url| refs.within(store, url)) {
             refs.objects.insert(path, (RefKind::Metadata, entry.get("file-size-in-bytes").and_then(Value::as_u64).unwrap_or(0)));
         }
     }
 
     // The term packs the version names.
     for pack in term_packs(&state.doc) {
-        if !pack.path.contains("://") {
-            refs.objects.insert(pack.path, (RefKind::Index, pack.size));
+        if let Some(path) = refs.within(store, &pack.path) {
+            refs.objects.insert(path, (RefKind::Index, pack.size));
         }
     }
 
@@ -4128,7 +4130,7 @@ pub async fn version_refs_after(store: &Store, shape: Shape, version: u64, objec
             let listed = list.manifests.iter().map(|m| m.apart.map_or_else(|| m.files.iter().map(|f| f.rows).sum::<u64>(), |(_, rows)| rows)).sum::<u64>();
             if readable(list.format) && list.version == version && list.snapshot_id == refs.snapshot_id && listed == list.rows && listed == state.total("total-records") {
                 for manifest in list.manifests {
-                    if let Some(path) = inside(&manifest.path) {
+                    if let Some(path) = refs.within(store, &manifest.path) {
                         if let Some((files, rows)) = manifest.apart.filter(|_| is_gathered(&path)) {
                             refs.name_gathered(GatheredRef { path: path.clone(), files, rows, length: None });
                         }
@@ -4155,7 +4157,7 @@ pub async fn version_refs_after(store: &Store, shape: Shape, version: u64, objec
     read.0.retain(|path, _| of_version.contains(path.as_str()));
     let mut fetches: Vec<BoxFuture<'static, Result<Option<(String, Arc<Vec<LiveFile>>)>>>> = Vec::new();
     for manifest in &manifests {
-        let Some(path) = inside(&manifest.path) else { continue };
+        let Some(path) = refs.within(store, &manifest.path) else { continue };
         refs.objects.insert(path.clone(), (RefKind::Metadata, manifest.length.max(0) as u64));
         if is_gathered(&path) {
             refs.name_gathered(GatheredRef::of(store, manifest)?);
@@ -6212,12 +6214,12 @@ mod tests {
 
     /// The same where the changed character is one of the table's own
     /// location, so that a name leads out of the table: of a file or its
-    /// index in a manifest, gathered since or not, and in a version's
-    /// metadata of the statistics of its rows. Such a name was passed over
-    /// as none of the table's, and the file of that name deleted.
+    /// index in a manifest, gathered since or not, and of the manifest list
+    /// in a version's metadata. Such a file was passed over as none of the
+    /// table's, and the table's own of that name deleted.
     #[tokio::test(flavor = "current_thread")]
     async fn upkeep_deletes_nothing_by_a_version_that_names_what_lies_outside_the_table() {
-        for (gathered, of) in [("", "data"), ("", "index"), ("gathered", "data"), ("gathered", "index"), ("", "aggregates")] {
+        for (gathered, of) in [("", "data"), ("", "index"), ("gathered", "data"), ("gathered", "index"), ("", "snap")] {
             let what = format!("the {of} {gathered}");
             let dir = std::env::temp_dir().join(format!("siglake-iceberg-outside-test-{}", uuid::Uuid::now_v7().simple()));
             let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
@@ -6234,7 +6236,7 @@ mod tests {
                 }
                 std::fs::write(&object, &bytes).unwrap();
             };
-            if of != "aggregates" {
+            if of != "snap" {
                 lead_out(dir.join(inside(&store, &sixth.path).unwrap()), &format!("{of}/01a2a7f6332ebe7feb37-00-000006."));
             }
             if !gathered.is_empty() {
@@ -6242,8 +6244,8 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             table.expire(now_ms()).await.unwrap().unwrap();
-            if of == "aggregates" {
-                lead_out(dir.join(format!("metadata/v{}.metadata.json", table.version())), "metadata/agg-");
+            if of == "snap" {
+                lead_out(dir.join(format!("metadata/v{}.metadata.json", table.version())), "metadata/snap-");
             }
             for name in stored(&dir).iter().filter(|name| name.ends_with(".files.json.zst") && !name.contains("-g0.")) {
                 std::fs::remove_file(dir.join(name)).unwrap();
