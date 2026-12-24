@@ -23,6 +23,13 @@ import base
 PYTHON = [sys.executable] + ["-O"] * sys.flags.optimize
 
 
+def handed(path):
+    """A directory that is the suite's to work in, by a person's word."""
+    os.makedirs(path, exist_ok=True)
+    open(f"{path}/{base.MARK}", "w").close()
+    return path
+
+
 def victim(path):
     os.makedirs(path, exist_ok=True)
     with open(f"{path}/keep-me.txt", "w") as f:
@@ -68,6 +75,27 @@ class Removing(unittest.TestCase):
             self.refused(base.given, path)
         os.symlink(given, f"{self.at}/by-a-link")
         self.refused(base.given, f"{self.at}/by-a-link")
+
+    def test_a_directory_without_the_mark(self):
+        kept = victim(f"{self.at}/theirs/run"), victim(f"{self.at}/theirs")
+        self.refused(base.given, f"{self.at}/theirs")
+        self.refused(base.gone, f"{self.at}/theirs/run", f"{self.at}/theirs")
+        self.assertFalse(os.path.exists(f"{self.at}/theirs/{base.MARK}"))
+        for of, under in ((base.root(), None), (base.given(f"{self.at}/disk"), f"{self.at}/disk")):
+            kept += victim(f"{of}/thing-of-{len(kept)}"),
+            os.rename(f"{of}/{base.MARK}", f"{of}/elsewhere")
+            try:
+                self.refused(base.gone, os.path.dirname(kept[-1]), under)
+            finally:
+                os.rename(f"{of}/elsewhere", f"{of}/{base.MARK}")
+            self.assertTrue(all(map(os.path.exists, kept)))
+            base.gone(os.path.dirname(kept[-1]), under)
+            self.assertFalse(os.path.exists(kept[-1]))
+            kept = kept[:-1]
+        handed(f"{self.at}/theirs")
+        base.given(f"{self.at}/theirs")
+        self.refused(base.make, "run", f"{self.at}/theirs")  # which has no mark of its own
+        self.assertTrue(all(map(os.path.exists, kept)))
 
     def test_a_name(self):
         given = base.given(f"{self.at}/disk")
@@ -146,9 +174,11 @@ class Drivers(unittest.TestCase):
         for name, slow, label, of in (("empty", "", "", "project"), ("up", "/sub", "..", "beside"), ("absolute", "", f"{self.at}/elsewhere", None), ("there", "", "project", "project")):
             at = f"{self.at}/{name}"
             kept = [victim(f"{at}{slow}/project"), victim(f"{at}/beside"), victim(f"{self.at}/elsewhere")]
-            code, said = drive("slowfold.py", "/nowhere", f"{self.at}/out", "--slow", at + slow, "--label", label)
-            self.assertEqual([k for k in kept if not os.path.exists(k)], [], f"{name}: {said[-300:]}")
-            self.assertNotEqual(code, 0)
+            for _ in range(2):  # as a person has it, and handed to the suite
+                code, said = drive("slowfold.py", "/nowhere", f"{self.at}/out", "--slow", at + slow, "--label", label)
+                self.assertEqual([k for k in kept if not os.path.exists(k)], [], f"{name}: {said[-300:]}")
+                self.assertNotEqual(code, 0)
+                handed(at + slow)
 
     def test_stuck(self):
         mnt = f"{self.at}/mnt"
@@ -160,7 +190,7 @@ class Drivers(unittest.TestCase):
                 os.makedirs(f"{of}/{part}", exist_ok=True)
             with open(f"{of}/what.json", "w") as f:
                 json.dump({"table": table, "slow": slow, "on": on, "flags": [], "limit": "3G"}, f)
-            code, said = drive("stuck.py", of, "starts", "/nowhere", "--slow", mnt)
+            code, said = drive("stuck.py", of, "starts", "/nowhere", "--slow", handed(mnt))
             self.assertEqual([k for k in kept if not os.path.exists(k)], [], f"{name}: {said[-300:]}")
             self.assertNotEqual(code, 0)
 

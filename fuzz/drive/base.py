@@ -49,12 +49,14 @@ def _plain(path):
 
 def gone(path, under=None):
     """The only place in this suite that removes a file or a directory. It has to lie below ROOT, or below `under`, a directory this run was
-    given (`given`); everything else ends the run, and nothing is removed."""
+    given (`given`), and that one has to have the mark of the suite; everything else ends the run, and nothing is removed."""
     under = ROOT if under is None else under
     if under != ROOT and under not in GIVEN:
         raise Refused(f"{under!r} is not a directory this run was given: nothing removed")
     if not _plain(path) or not _plain(under) or path == under or os.path.commonpath([path, under]) != under:
         raise Refused(f"{path!r} is not a plain path below {under!r}: nothing removed")
+    if not _marked(under):
+        raise Refused(f"{under} is not the suite's own, for there is no {MARK} in it: nothing removed")
     if os.path.isdir(path):
         shutil.rmtree(path)
     elif os.path.lexists(path):
@@ -62,13 +64,27 @@ def gone(path, under=None):
 
 
 def given(path):
-    """A directory a person named for this run to work in, made if it is not there. What `make` makes under it may be removed, and nothing else."""
+    """A directory a person named for this run to work in, made if it is not there. It is the suite's own from then on, as ROOT is: beside things
+    of a person's a file of theirs that has one of the suite's names would be written over."""
     path = path.rstrip("/") if isinstance(path, str) else path
     if not _plain(path) or path.count("/") < 2:
         raise Refused(f"{path!r} has to be an absolute path of two names or more, with no link in it: nothing made, nothing removed")
-    os.makedirs(path, exist_ok=True)
+    _claim(path, path)
     GIVEN.add(path)
     return path
+
+
+def _marked(path):
+    return os.path.isfile(f"{path}/{MARK}")
+
+
+def _claim(path, words):
+    """Make a directory the suite's own, unless it has things in it and no mark: then it is somebody else's, until that one says otherwise."""
+    if not _marked(path):
+        if os.path.isdir(path) and os.listdir(path):
+            raise Refused(f"{words} has things in it and was not made by this suite: name a directory that is empty or not there yet, or put a file {MARK} in it, by which it is the suite's to write in and to empty. Nothing made, nothing removed")
+        os.makedirs(path, exist_ok=True)
+        _mark(path)
 
 
 def _mark(path):
@@ -90,18 +106,14 @@ def remove(name, under=None):
     """Remove the directory of a run, if it is one: it has the mark that `make` puts there."""
     path = place(name, under)
     if os.path.lexists(path):
-        if not os.path.isfile(f"{path}/{MARK}"):
+        if not _marked(path):
             raise Refused(f"{path} was not made by this suite, which leaves {MARK} in what is its own: nothing removed")
         gone(path, under)
 
 
 def root():
-    """ROOT, made if it is not there. One that has other things in it and not the mark is somebody else's."""
-    if not os.path.isfile(f"{ROOT}/{MARK}"):
-        if os.path.isdir(ROOT) and os.listdir(ROOT):
-            raise Refused(f"SIGLAKE_FUZZ_ROOT is {ROOT}, which has things in it and was not made by this suite: name a directory that is empty or not there yet")
-        os.makedirs(ROOT, exist_ok=True)
-        _mark(ROOT)
+    """ROOT, made if it is not there."""
+    _claim(ROOT, f"SIGLAKE_FUZZ_ROOT is {ROOT}, which")
     return ROOT
 
 

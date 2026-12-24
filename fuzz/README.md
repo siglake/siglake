@@ -70,18 +70,23 @@ One driver alone is `python3 answers.py /path/to/programs OUT --minutes 10`,
 and `--help` has the rest.
 
 **What it removes.** Directories and files that it made. They lie under
-`SIGLAKE_FUZZ_ROOT`, under OUT, or in a directory that an option names, each
-directory with a file `.siglake-fuzz` in it that says whose it is; one without
-that file is refused, and so is a root that has things in it and was not made
-by the suite. Two runs cannot use one name at a time. In a Postgres
-`catalog.py` makes databases named `siglake_fuzz_...` and drops those it made;
-after a `kill -9` they stay, and `OUT/databases-...` has their names.
-The one thing of a person's that is moved is an input in the directory that
-`decoders.py --corpus` names: one that ends its target goes to
-`OUT/aside/TARGET`. `python3 test_base.py` holds the suite to this, in a few
-seconds, and `python3 test_judging.py` to what it calls new. A night leaves its
-tables under the root, for the next question; the next night makes them anew
-under the same names.
+`SIGLAKE_FUZZ_ROOT`, under OUT, or in a directory that an option names
+(`--slow`, `--keep`, `--scratch-on`, `--corpus`), each directory with a file
+`.siglake-fuzz` in it that says whose it is. A root, an OUT of `decoders.py`
+and a directory so named are refused where they have things in them and not
+that file, because a file of yours that had one of the suite's names would be
+written over: name one that is empty or not there yet, or put the file there
+yourself, and it is the suite's from then on. An OUT of the other drivers is
+not looked at: nothing is removed from it, and what they write goes over files
+of the same names. Two runs cannot use one name at a time.
+
+An input in the directory that `--corpus` names and that ends its target is
+moved to `OUT/aside/TARGET`. In a Postgres `catalog.py` makes databases named
+`siglake_fuzz_...` and drops those it made; after a `kill -9` they stay, and
+`OUT/databases-...` has their names. A night leaves its tables under the root,
+for the next question; the next night makes them anew under the same names.
+`python3 test_base.py` holds the suite to all this, in a few seconds, and
+`python3 test_judging.py` to what it calls new.
 
 **Ending it.** Ctrl-c, `kill` or a closed terminal ends a night, or one driver,
 with every reader, server and search it had started, within a few seconds; what
