@@ -3208,7 +3208,8 @@ impl Table {
     ///
     /// The files of each manifest written are listed once more in an
     /// object beside it, see [`FilePart`], before the snapshot is
-    /// committed. Fails if another writer has taken any of the sources out
+    /// committed. Fails if a source names a file outside the table, which no
+    /// sound one does, and if another writer has taken any of the sources out
     /// of the table meanwhile.
     pub async fn regather(&mut self, sources: &[ManifestRef], per: usize, gone: &(dyn Fn(&LiveFile) -> bool + Send + Sync)) -> Result<Option<CommitOutcome>> {
         let (snapshot_id, tag) = (new_snapshot_id(), uuid::Uuid::now_v7().simple().to_string());
@@ -3231,6 +3232,10 @@ impl Table {
             let (indexed, listed) = manifest_entries(&read_container(bytes)?, shape)?;
             source.counts(listed.iter().map(|entry| &entry.file))?;
             for entry in listed {
+                // The list beside what is written here has a checksum, and is believed whatever it names.
+                for url in std::iter::once(&entry.file.path).chain(entry.file.index.as_ref().map(|index| &index.path)) {
+                    inside(&self.store, url)?;
+                }
                 // An entry that added its file left its numbers to the list.
                 let kept = Kept {
                     snapshot: entry.snapshot.unwrap_or(source.added_snapshot_id),
@@ -5575,6 +5580,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("siglake-iceberg-gather-test-{}", uuid::Uuid::now_v7().simple()));
         let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
         let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let file = |n: u64| DataFile { path: store.url_for(&format!("data/f{n}.parquet")), ..file(n) };
         // Three commits: two plain files; one with its index and what its
         // footer says of a column; and one more plain file.
         let mut indexed = file(4);

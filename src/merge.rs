@@ -7002,6 +7002,16 @@ pub(crate) mod tests {
                 assert!(said.contains("index/s1.puffin"), "{what}: {said}");
             }
         }
+        // And anywhere in its terms and what they list, however far the merge has come by then.
+        for eighth in 1..8 {
+            let damage = |file: &mut Vec<u8>| {
+                let at = within(file, index::puffin_blob(file).unwrap().1) + (trailer_at(file) - within(file, index::puffin_blob(file).unwrap().1)) * eighth / 8;
+                file[at] ^= 1;
+            };
+            for said in refusals(set, "the terms", damage).await {
+                assert!(said.contains("index/s1.puffin"), "{eighth} eighths on: {said}");
+            }
+        }
     }
 
     /// The end of an index says where its directory is, with no checksum. It
