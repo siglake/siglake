@@ -916,6 +916,58 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A reader answers for every table it has read while the catalog cannot
+    /// be asked, those it let go of too: from the last version it saw. One
+    /// it never read it cannot find, and the catalog's word that a table is
+    /// gone counts when it is there to give it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_let_go_of_is_answered_for_while_the_catalog_is_away() {
+        let dir = scratch("let-go-away");
+        let catalog = Catalog::memory();
+        let mut one = written(&catalog, &dir, "one.logs").await;
+        write(&mut one, "first", 3).await;
+        for name in ["two.logs", "three.logs", "never.logs"] {
+            made(Some(&catalog), &dir, name, siglake::batch::Shape::Otel).await;
+        }
+        for (tables_kept, file_list) in [(1, true), (2, true), (1, false)] {
+            let engine = Engine::with_catalog(&[], &Options { tables_kept, file_list, ..Options::default() }, Some(catalog.clone())).unwrap();
+            for name in ["one.logs", "two.logs", "three.logs"] {
+                count(&engine, name).await.unwrap();
+                assert!(has(&engine).await.len() <= tables_kept);
+            }
+            assert!(!has(&engine).await.contains(&"one.logs".to_string()));
+            catalog.go_away(true);
+            for _ in 0..2 {
+                for (name, rows) in [("one.logs", 3), ("two.logs", 0), ("three.logs", 0)] {
+                    let answer = count(&engine, name).await.unwrap_or_else(|why| panic!("{name} with {tables_kept} kept: {why}"));
+                    assert!(answer.contains(&format!(r#""n":{rows}"#)), "{name}: {answer}");
+                    assert!(has(&engine).await.len() <= tables_kept);
+                }
+            }
+            assert!(matches!(engine.run_within("select count(*) from never.logs", Within::default()).await, Err(Unanswered::Away(_))));
+            catalog.go_away(false);
+            assert!(count(&engine, "never.logs").await.unwrap().contains(r#""n":0"#));
+        }
+        // Back, it is asked again: a table has moved on, and one is gone.
+        let engine = Engine::with_catalog(&[], &Options { tables_kept: 1, ..Options::default() }, Some(catalog.clone())).unwrap();
+        for name in ["one.logs", "two.logs", "three.logs"] {
+            count(&engine, name).await.unwrap();
+        }
+        write(&mut one, "second", 2).await;
+        catalog.go_away(true);
+        assert!(count(&engine, "one.logs").await.unwrap().contains(r#""n":3"#));
+        count(&engine, "three.logs").await.unwrap();
+        has(&engine).await;
+        catalog.go_away(false);
+        assert!(count(&engine, "one.logs").await.unwrap().contains(r#""n":5"#));
+        catalog.forget(&TableName::parse("two.logs").unwrap()).await.unwrap();
+        let gone = |why| matches!(why, Err(Unanswered::Table(_)));
+        assert!(gone(engine.run_within("select count(*) from two.logs", Within::default()).await));
+        catalog.go_away(true);
+        assert!(matches!(engine.run_within("select count(*) from two.logs", Within::default()).await, Err(Unanswered::Away(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_tables_let_go_of_are_those_asked_about_longest_ago_and_none_a_question_holds() {
         let dir = scratch("let-go-order");

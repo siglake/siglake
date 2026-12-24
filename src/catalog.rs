@@ -136,7 +136,7 @@ enum Kept {
     /// A Postgres database. The connection is made when first needed and
     /// again when it is lost.
     Postgres { url: String, client: RwLock<Option<Arc<Client>>> },
-    Memory { tables: Mutex<HashMap<TableName, String>>, keepers: Mutex<HashMap<TableName, (String, i64)>>, compactors: Mutex<HashMap<(String, String), i64>> },
+    Memory { tables: Mutex<HashMap<TableName, String>>, keepers: Mutex<HashMap<TableName, (String, i64)>>, compactors: Mutex<HashMap<(String, String), i64>>, away: std::sync::atomic::AtomicBool },
 }
 
 fn now_ms() -> i64 {
@@ -380,7 +380,24 @@ impl Catalog {
 
     /// A catalog that lives and dies with the program.
     pub fn memory() -> Arc<Catalog> {
-        Arc::new(Catalog { kept: Kept::Memory { tables: Mutex::new(HashMap::new()), keepers: Mutex::new(HashMap::new()), compactors: Mutex::new(HashMap::new()) }, silent: Default::default() })
+        Arc::new(Catalog { kept: Kept::Memory { tables: Mutex::new(HashMap::new()), keepers: Mutex::new(HashMap::new()), compactors: Mutex::new(HashMap::new()), away: Default::default() }, silent: Default::default() })
+    }
+
+    /// For tests: whether a catalog held in memory is away from now on, as
+    /// one in a database is that cannot be reached. It is asked where
+    /// tables are, and says nothing.
+    #[doc(hidden)]
+    pub fn go_away(&self, gone: bool) {
+        if let Kept::Memory { away, .. } = &self.kept {
+            away.store(gone, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn there(away: &std::sync::atomic::AtomicBool) -> Result<()> {
+        match away.load(std::sync::atomic::Ordering::SeqCst) {
+            true => Err(anyhow::Error::new(Away::said("connect to the catalog: refused"))),
+            false => Ok(()),
+        }
     }
 
     /// The same catalog over a connection of its own, as another program
@@ -496,7 +513,7 @@ impl Catalog {
     /// such table.
     pub async fn current(&self, table: &TableName) -> Result<Option<String>> {
         match &self.kept {
-            Kept::Memory { tables, .. } => Ok(tables.lock().expect("the catalog").get(table).cloned()),
+            Kept::Memory { tables, away, .. } => Self::there(away).map(|()| tables.lock().expect("the catalog").get(table).cloned()),
             Kept::Postgres { url, client } => {
                 let client = self.client(url, client).await?;
                 let row = client
@@ -581,7 +598,7 @@ impl Catalog {
     /// many a second as it has tables, twice over.
     pub async fn currents(&self, namespaces: &[String]) -> Result<Vec<(TableName, String)>> {
         match &self.kept {
-            Kept::Memory { tables, .. } => Ok(tables.lock().expect("the catalog").iter().filter(|(name, _)| namespaces.contains(&name.namespace)).map(|(name, at)| (name.clone(), at.clone())).collect()),
+            Kept::Memory { tables, away, .. } => Self::there(away).map(|()| tables.lock().expect("the catalog").iter().filter(|(name, _)| namespaces.contains(&name.namespace)).map(|(name, at)| (name.clone(), at.clone())).collect()),
             Kept::Postgres { url, client } => {
                 let client = self.client(url, client).await?;
                 let rows = client
