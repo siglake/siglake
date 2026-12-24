@@ -261,7 +261,7 @@ impl Held {
     /// way is among the others.
     async fn of(store: &Store, shape: Shape, newest: u64, read: &mut ManifestsRead, report: &mut Report) -> Result<Option<Held>> {
         let Some(version) = read_version(store, shape, newest, read, report).await? else { return Ok(None) };
-        let named = named_by(store, shape, &version, |_| true).await?;
+        let Some(named) = named_by(store, shape, &version, |_| true).await? else { return Ok(None) };
         let mut held = Held { version: newest, live: HashSet::new(), others: HashMap::new() };
         let root = store.prefix.trim_matches('/');
         for dir in ["data", "index", "metadata"] {
@@ -327,14 +327,17 @@ impl Held {
 
 /// Whether another keeper is taking `version` out of the store: it deletes
 /// what the version names before the version, so a file that is gone is
-/// given a few seconds to be one of those. Never the newest version.
+/// given a few seconds to be one of those. Never the newest version: one
+/// that is there while none after it is.
 async fn retired_meanwhile(store: &Store, version: u64) -> Result<bool> {
+    let there = async || iceberg::version_refs(store, Shape::Otel, version, false).await.map(|refs| refs.is_some());
     if !iceberg::has_version(store, version + 1).await? {
-        return Ok(false);
+        // Or the keeper is past that one too.
+        return Ok(!there().await?);
     }
     for wait in [0, 250, 500, 1000, 2000] {
         tokio::time::sleep(Duration::from_millis(wait)).await;
-        if iceberg::version_refs(store, Shape::Otel, version, false).await?.is_none() {
+        if !there().await? {
             return Ok(true);
         }
     }
@@ -345,13 +348,20 @@ async fn retired_meanwhile(store: &Store, version: u64) -> Result<bool> {
 /// `which` says, and their sizes. An error when something it names could not
 /// be read, or it names a file twice or one outside the table, which no
 /// sound version does: what it does not name may then be a file it was written to name.
-async fn named_by(store: &Store, shape: Shape, version: &VersionRefs, which: impl Fn(&str) -> bool) -> Result<HashMap<String, u64>> {
+/// `None` when what could not be read is gone with the version, see [`retired_meanwhile`].
+async fn named_by(store: &Store, shape: Shape, version: &VersionRefs, which: impl Fn(&str) -> bool) -> Result<Option<HashMap<String, u64>>> {
     if version.partial {
+        if retired_meanwhile(store, version.version).await? {
+            return Ok(None);
+        }
         bail!("version {} of {} names objects that are not in the store", version.version, store.url);
     }
     let (mut named, mut wrong) = (HashMap::new(), version.wrong.clone());
     for manifest in version.gathered.iter().filter(|manifest| which(&manifest.path)) {
         let Some(files) = iceberg::gathered_refs(store, shape, manifest).await? else {
+            if retired_meanwhile(store, version.version).await? {
+                return Ok(None);
+            }
             bail!("version {} of {} names {}, which is not in the store", version.version, store.url, manifest.path);
         };
         for (path, _, size) in files {
@@ -361,7 +371,7 @@ async fn named_by(store: &Store, shape: Shape, version: &VersionRefs, which: imp
         }
     }
     match wrong {
-        None => Ok(named),
+        None => Ok(Some(named)),
         Some(wrong) => bail!("version {} of {} names {wrong}: the table is damaged, and nothing of it is deleted", version.version, store.url),
     }
 }
@@ -493,7 +503,7 @@ async fn retire_by(store: &Store, shape: Shape, keep: Duration, dry_run: bool, r
         // What the next version has in gathered manifests this one has
         // not: a file this version names by itself may be listed there
         // now, and a gathered manifest written again lists what it kept.
-        let moved = named_by(store, shape, &next, |manifest| !this.gathers(manifest)).await?;
+        let Some(moved) = named_by(store, shape, &next, |manifest| !this.gathers(manifest)).await? else { break };
         if held.is_none() {
             *held = Held::of(store, shape, newest, &mut read.clone(), report).await?;
         }
@@ -621,7 +631,7 @@ async fn sweep_by(store: &Store, shape: Shape, older: Duration, dry_run: bool, r
     let mut horizon_ms = unix_ms() as i64;
     for version in [Some(oldest), Some(newest).filter(|newest| *newest > held.version)].into_iter().flatten() {
         let Some(refs) = read_version(store, shape, version, &mut read, report).await? else { return Ok(()) };
-        let through = named_by(store, shape, &refs, |manifest| !held.live.contains(manifest)).await?;
+        let Some(through) = named_by(store, shape, &refs, |manifest| !held.live.contains(manifest)).await? else { return Ok(()) };
         if !held.bears_out(store, &refs, &through).await? {
             return Ok(());
         }
@@ -1378,16 +1388,30 @@ mod tests {
             put(&store, &format!("index/{name}.puffin")).await;
             table.append(&[file(&store, name, 10)], None).await.unwrap();
         }
-        // One keeper has read version 2, and another retires it, and those after it.
-        let whole = iceberg::version_refs(&store, Shape::Otel, 2, true).await.unwrap().unwrap();
+        // One keeper has read version 2, whole, and once more when what it
+        // names had begun to go. Another retires it, and those after it.
+        let read = async || iceberg::version_refs(&store, Shape::Otel, 2, true).await.unwrap().unwrap();
+        let whole = read().await;
+        let second: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("metadata/v2.metadata.json")).unwrap()).unwrap();
+        let list = second["snapshots"][0]["manifest-list"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
+        let away = |name: &str| (dir.join("metadata").join(name), dir.join(name));
+        for (at, away) in ["v2.files.json.zst", &list].map(away) {
+            std::fs::rename(at, away).unwrap();
+        }
+        let partial = read().await;
+        assert!(partial.partial && !whole.partial);
+        for (at, away) in ["v2.files.json.zst", &list].map(away) {
+            std::fs::rename(away, at).unwrap();
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
         table.expire(unix_ms() as i64).await.unwrap().unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         retire(&store, Shape::Otel, Duration::ZERO, false, &mut Report::default()).await.unwrap();
         assert_eq!(iceberg::versions(&store).await.unwrap(), [5]);
         let held = Held { version: 2, live: HashSet::new(), others: HashMap::new() };
-        let named = named_by(&store, Shape::Otel, &whole, |_| true).await.unwrap();
+        let named = named_by(&store, Shape::Otel, &whole, |_| true).await.unwrap().unwrap();
         assert!(!held.bears_out(&store, &whole, &named).await.unwrap());
+        assert!(named_by(&store, Shape::Otel, &partial, |_| true).await.unwrap().is_none());
         std::fs::remove_dir_all(dir).ok();
     }
 
