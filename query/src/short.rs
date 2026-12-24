@@ -30,7 +30,7 @@ use std::sync::Arc;
 use arrow::array::{new_null_array, Array, AsArray, MapArray, RecordBatch, StructArray};
 use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion::common::ScalarValue;
+use datafusion::common::{JoinSide, ScalarValue};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::ParquetFileReaderFactory;
@@ -46,6 +46,8 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::joins::utils::{build_join_schema, ColumnIndex};
+use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::projection::ProjectionExec;
@@ -185,6 +187,18 @@ fn mark(expr: &Arc<dyn PhysicalExpr>, reads: &mut [Read]) {
     }
 }
 
+/// One column of a join is read as `read` says: so is the column it is of
+/// one of its two sides, if of either.
+fn of_a_side(below: &mut [Vec<Read>; 2], of: &ColumnIndex, read: &Read) -> Option<()> {
+    let side = match of.side {
+        JoinSide::Left => &mut below[0],
+        JoinSide::Right => &mut below[1],
+        JoinSide::None => return Some(()),
+    };
+    side.get_mut(of.index)?.and(read);
+    Some(())
+}
+
 /// How `node`, whose own columns are read as `read` says, reads the
 /// columns of each node below it. A scan hands a map on whole when what
 /// takes a value of it by a key is not the scan's to work out: DataFusion
@@ -279,6 +293,29 @@ fn reads_below(node: &Arc<dyn ExecutionPlan>, read: &[Read]) -> Option<Vec<Vec<R
     }
     if node.downcast_ref::<CoalescePartitionsExec>().is_some() || node.downcast_ref::<CooperativeExec>().is_some() || node.downcast_ref::<GlobalLimitExec>().is_some() || node.downcast_ref::<LocalLimitExec>().is_some() {
         return one(handed()?);
+    }
+    if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+        let (left, right) = (join.left().schema(), join.right().schema());
+        let mut below = [vec![Read::No; left.fields().len()], vec![Read::No; right.fields().len()]];
+        // A join's columns are those of its sides, and which of whose each is.
+        let given = build_join_schema(&left, &right, join.join_type()).1;
+        for (at, read) in read.iter().enumerate() {
+            let of = join.projection.as_ref().map_or(Some(at), |kept| kept.get(at).copied())?;
+            of_a_side(&mut below, given.get(of)?, read)?;
+        }
+        for (one, other) in join.on() {
+            mark(one, &mut below[0]);
+            mark(other, &mut below[1]);
+        }
+        // What else a pair of rows is held to is said of columns of its own.
+        if let Some(filter) = join.filter() {
+            let mut own = vec![Read::No; filter.column_indices().len()];
+            mark(filter.expression(), &mut own);
+            for (of, read) in filter.column_indices().iter().zip(&own) {
+                of_a_side(&mut below, of, read)?;
+            }
+        }
+        return Some(below.into());
     }
     if node.downcast_ref::<UnionExec>().is_some() {
         return children.iter().map(|child| (child.schema().fields().len() == read.len()).then(|| read.to_vec())).collect();
@@ -969,9 +1006,15 @@ pub(crate) mod tests {
                 (format!("select {res}['host.name'] as host, k, count(*) as n from (select {res}, unnest(map_keys({own})) as k from {name}) group by 1, 2 order by 1, 2"), true),
                 (format!("select k, count(*) as n from (select unnest(map_keys({own})) as k from {name} union all select unnest(map_keys({res})) from {name}) group by 1 order by 1"), true),
                 (format!("select count(next) as n, count(distinct next) as d from (select lead(array_to_string(map_keys({own}), ',')) over (order by {time}) as next from {name})"), true),
-                // A value of the map beside its keys, the map itself, and its keys of some rows alone.
+                // Above a join: of either side, where one side only chooses the other's rows, and where a pair is held to
+                // more than what the sides are joined by.
+                (format!("select k, count(*) as n from (select unnest(map_keys({own})) as k from {name} where {time} in (select {time} from {name} where {time} % 3 = 0)) group by 1 order by 1"), true),
+                (format!("select k, count(*) as n from (select unnest(map_keys({own})) as k from {name} where {time} not in (select {time} from {name} where {time} % 3 = 0)) group by 1 order by 1"), true),
+                (format!("select k, sum(n) as n from (select unnest(map_keys(a.{own})) as k, b.n from {name} a join (select {time}, count(*) as n from {name} group by 1) b on a.{time} = b.{time}) group by 1 order by 1"), true),
+                (format!("select k, count(*) as n, count(other) as others from (select unnest(map_keys(a.{own})) as k, array_to_string(map_keys(b.{own}), ',') as other from {name} a left join {name} b on a.{time} = b.{time} + 1000 and cardinality(map_keys(a.{own})) <= cardinality(map_keys(b.{own}))) group by 1 order by 1"), true),
                 (format!("select {own}['tool'] as tool, map_keys({own}) as k, count(*) as n from {name} group by 1, 2 order by 1, 3, array_to_string(k, ',')"), false),
                 (format!("select {own}, map_keys({own}) as k from {name} order by {time}, array_to_string(map_values({own}), ',') limit 20"), false),
+                (format!("select k, count(*) as n, max(tool) as tool from (select unnest(map_keys(a.{own})) as k, b.{own}['tool'] as tool from {name} a join {name} b on a.{time} = b.{time} and coalesce(a.{own}['tool'], '') <= coalesce(b.{own}['tool'], '')) group by 1 order by 1"), false),
                 (format!("select count(*) as n, sum(cardinality(map_keys(case when {res}['host.name'] <> 'host-1' then {own} end))) as entries from {name}"), false),
             ] {
                 let ((answer, stats), (wanted, all)) = (answered(&keys, &sql).await, answered(&whole, &sql).await);
@@ -981,12 +1024,12 @@ pub(crate) mod tests {
                 assert!(read <= of, "{sql}: {read} bytes read, and {of} with the values");
                 // The long values of a log record's own attributes are most of the table. Short ones may be
                 // fetched all the same, with what lies on both sides of them.
-                if alone && shape == Shape::Otel && sql.contains(&format!("map_keys({own})")) && !sql.contains("host") {
+                if alone && shape == Shape::Otel && [format!("map_keys({own})"), format!("map_keys(a.{own})")].iter().any(|keys| sql.contains(keys)) && !sql.contains("host") {
                     assert!(read * 20 < of, "{sql}: {read} bytes read, and {of} with the values");
                     fewer += 1;
                 }
             }
-            assert_eq!(fewer, if shape == Shape::Otel { 6 } else { 0 });
+            assert_eq!(fewer, if shape == Shape::Otel { 10 } else { 0 });
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
