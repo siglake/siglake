@@ -74,12 +74,14 @@ and `--help` has the rest.
 directory with a file `.siglake-fuzz` in it that says whose it is; one without
 that file is refused, and so is a root that has things in it and was not made
 by the suite. Two runs cannot use one name at a time. In a Postgres
-`catalog.py` makes databases named `siglake_fuzz_...` and drops those it made.
+`catalog.py` makes databases named `siglake_fuzz_...` and drops those it made;
+after a `kill -9` they stay, and `OUT/databases-...` has their names.
 The one thing of a person's that is moved is an input in the directory that
 `decoders.py --corpus` names: one that ends its target goes to
 `OUT/aside/TARGET`. `python3 test_base.py` holds the suite to this, in a few
-seconds. A night leaves its tables under the root, for the next question; the
-next night makes them anew under the same names.
+seconds, and `python3 test_judging.py` to what it calls new. A night leaves its
+tables under the root, for the next question; the next night makes them anew
+under the same names.
 
 **Ending it.** Ctrl-c, `kill` or a closed terminal ends a night, or one driver,
 with every reader, server and search it had started, within a few seconds; what
@@ -134,7 +136,8 @@ every time it was seen. `OUT/STEP.log` is what the step said as it went.
   it is a fault. A night with `--beside PROGRAMS` gives both builds each
   finding of the first two rows above, for 25 minutes at the most, and says
   `NEW` where this one does worse: it ends or fails where the other does not, or
-  takes over a quarter more time or memory. What `burst`, `three`, `frames`,
+  takes over a quarter more time or memory. What looks new is tried three times,
+  since a fault may come at one time and not at the next. What `burst`, `three`, `frames`,
   `stopq` and `cases` found is not given to the other build, since each is a
   measure of a whole run and not of one input, nor is an input of a target,
   which would need the other build's source: they are said to be not given
