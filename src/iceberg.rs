@@ -804,6 +804,9 @@ pub struct Snapshot {
     /// The table's term packs, see [`crate::pack`]: where each is, in full,
     /// and what the table says of it.
     pub packs: Vec<PackRef>,
+    /// Where the version's metadata is, in full, of a table kept in a
+    /// catalog: what the catalog named.
+    pub metadata: Option<String>,
 }
 
 /// The layout of a file list this code writes: one that may name the files
@@ -1232,7 +1235,7 @@ impl FileList {
             return Ok(None);
         }
         let packs = self.packs.into_iter().map(|pack| PackRef { path: lengthen(store, &pack.path), ..pack }).collect();
-        Ok(Some(Snapshot { version: self.version, snapshot_id: self.snapshot_id, rows: self.rows, files, positions: self.positions, fields: self.fields, listed: true, packs }))
+        Ok(Some(Snapshot { version: self.version, snapshot_id: self.snapshot_id, rows: self.rows, files, positions: self.positions, fields: self.fields, listed: true, packs, metadata: None }))
     }
 }
 
@@ -1378,6 +1381,11 @@ pub async fn read_snapshot_from_manifests(store: &Store, shape: Shape) -> Result
 /// a commit has landed since it was written. Then the version's own list,
 /// and where there is none, or `lists` is false, its manifests.
 async fn read_snapshot_cataloged(store: &Store, pointer: &crate::catalog::Pointer, shape: Shape, lists: bool) -> Result<Option<Snapshot>> {
+    let Some((snapshot, at)) = read_snapshot_named(store, pointer, shape, lists).await? else { return Ok(None) };
+    Ok(Some(Snapshot { metadata: Some(at.location), ..snapshot }))
+}
+
+async fn read_snapshot_named(store: &Store, pointer: &crate::catalog::Pointer, shape: Shape, lists: bool) -> Result<Option<(Snapshot, crate::catalog::At)>> {
     let current_key = current_list_key(store);
     let (at, first) = match lists {
         true => tokio::join!(pointer.current(), get(store, &current_key)),
@@ -1394,14 +1402,14 @@ async fn read_snapshot_cataloged(store: &Store, pointer: &crate::catalog::Pointe
         };
         if let Some(list) = list {
             if let Some(snapshot) = list.checked(store, shape).await? {
-                return Ok(Some(snapshot));
+                return Ok(Some((snapshot, at)));
             }
         }
     }
     let relative = inside(store, &at.location)?;
     let bytes = get(store, &store.key(&relative)).await?.with_context(|| format!("the catalog names {} for {}, which is not in the store", at.location, pointer.table))?;
     pointer.note(at.version, &relative);
-    manifests_snapshot(store, shape, Some((at.version, bytes))).await
+    Ok(manifests_snapshot(store, shape, Some((at.version, bytes))).await?.map(|snapshot| (snapshot, at)))
 }
 
 /// The ids and names of a schema's columns.
@@ -1496,7 +1504,7 @@ async fn manifests_snapshot(store: &Store, shape: Shape, newest: Option<(u64, By
     let packs: Vec<PackRef> = term_packs(&doc).into_iter().map(|pack| PackRef { path: lengthen(store, &pack.path), ..pack }).collect();
     let state = TableState { version, doc, manifests: Vec::new(), aggregates: None, location: None };
     let Some(snapshot) = state.its_snapshot(&store.url)? else {
-        return Ok(Some(Snapshot { version, snapshot_id: -1, rows: 0, files: Vec::new(), positions, fields, listed: false, packs }));
+        return Ok(Some(Snapshot { version, snapshot_id: -1, rows: 0, files: Vec::new(), positions, fields, listed: false, packs, metadata: None }));
     };
     let snapshot_id = snapshot.get("snapshot-id").and_then(Value::as_i64).unwrap_or(-1);
     let relative = |url: &str| -> Result<String> {
@@ -1517,7 +1525,7 @@ async fn manifests_snapshot(store: &Store, shape: Shape, newest: Option<(u64, By
     if rows != state.total("total-records") {
         bail!("the manifests of {} list {rows} rows and its snapshot says {}", store.url, state.total("total-records"));
     }
-    Ok(Some(Snapshot { version, snapshot_id, rows, files, positions, fields, listed: false, packs }))
+    Ok(Some(Snapshot { version, snapshot_id, rows, files, positions, fields, listed: false, packs, metadata: None }))
 }
 
 fn new_snapshot_id() -> i64 {
@@ -6236,12 +6244,22 @@ mod tests {
                 }
                 std::fs::write(&object, &bytes).unwrap();
             };
-            if of != "snap" {
-                lead_out(dir.join(inside(&store, &sixth.path).unwrap()), &format!("{of}/01a2a7f6332ebe7feb37-00-000006."));
-            }
+            let mut manifest = inside(&store, &sixth.path).unwrap();
             if !gathered.is_empty() {
+                let stood = table.manifests().to_vec();
                 table.regather(&[sixth], 10, &|_| false).await.unwrap().unwrap();
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                manifest = inside(&store, &table.manifests().iter().find(|of| stood.iter().all(|stood| stood.path != of.path)).unwrap().path).unwrap();
+                std::fs::remove_file(dir.join(part_name(&manifest).unwrap())).unwrap();
+            }
+            if of != "snap" {
+                lead_out(dir.join(manifest), &format!("{of}/01a2a7f6332ebe7feb37-00-000006."));
+            }
+            if of == "data" && gathered.is_empty() {
+                // Nor is what such a manifest lists put into a new one, which has a list with a checksum.
+                let (before, sources) = (stored(&dir), table.manifests()[2..4].to_vec());
+                let said = format!("{:#}", table.regather(&sources, 10, &|_| false).await.err().expect("gathered"));
+                assert!(said.contains("000006.parquet") && said.contains("is outside the table"), "{said}");
+                assert_eq!(stored(&dir), before);
             }
             table.expire(now_ms()).await.unwrap().unwrap();
             if of == "snap" {
