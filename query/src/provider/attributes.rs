@@ -1214,7 +1214,7 @@ impl Look {
         let of_files = wanted.iter().map(|file| file.begins.capacity() * std::mem::size_of::<u64>() + file.times.capacity() * std::mem::size_of::<Option<(i64, i64)>>() + file.asked.values().map(|asked| asked.capacity() * (std::mem::size_of::<usize>() + std::mem::size_of::<Range<u64>>())).sum::<usize>()).sum();
         let _of_files = {
             let of = held.new_empty();
-            of.try_grow(of_files).map_err(|refused| crate::held::less_by(refused, LESS_BY_TIME))?;
+            of.try_grow(of_files).map_err(|refused| crate::held::less_by(refused, LESS_BY_EITHER))?;
             of
         };
         let came_with: usize = sieves.iter().map(Sieve::size).sum();
@@ -2126,29 +2126,33 @@ pub(crate) mod tests {
     }
 
     /// A look that is refused past the files it opened first says that fewer
-    /// row groups may be enough, and is answered of fewer: at the keys, and
-    /// not at the values under one, which are looked for in as many row
-    /// groups however few are to be read. A shorter range is enough for each.
+    /// row groups may be enough, and is answered of fewer where they are. One
+    /// refused at those files is told that fewer take as much: the values
+    /// under a key are looked for in as many row groups however few are to be
+    /// read. A shorter range is enough for each.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_look_refused_for_what_it_is_to_read_says_what_makes_it_less() {
         let dir = scratch("less");
-        let of = |i: usize| [json!({"k": format!("v{}", i % 100)}), json!({}), json!({})];
+        let one = |i: usize| [json!({"k": format!("v{}", i % 100)}), json!({}), json!({})];
+        let three = |i: usize| [json!({"k": format!("v{}", i % 100)}), json!({"k": "r"}), json!({"k": "s"})];
         let to_read = "what a look at attributes is to read";
         // 3,000 row groups in all. Of two files one is opened at a time, and there is room for the
         // row groups of one. Of one file there is room to look at all of them, and not to say of as
-        // many which rows are read: fewer are then asked of the indexes, for which there may be none.
+        // many which rows are read: the others are asked of the indexes, for which there may be none
+        // however few are read; and where the key is in three maps there is, of few enough.
         let keys = |row_groups: usize| json!({"table": "logs", "row_groups": row_groups});
         let values = |row_groups: usize| json!({"table": "logs", "key": "k", "row_groups": row_groups});
         let indexes = "the dictionaries of a look at attributes";
-        for (files, kib, looks) in [
-            (2, 448, vec![(keys(3_000), Some((to_read, LESS_BY_EITHER))), (keys(1_500), None), (values(3_000), Some((to_read, LESS_BY_TIME))), (values(1), Some((to_read, LESS_BY_TIME)))]),
-            (1, 640, vec![(values(3_000), Some((to_read, LESS_BY_EITHER))), (values(1_500), Some((to_read, LESS_BY_EITHER))), (values(10), Some((indexes, LESS_BY_TIME))), (values(0), Some((indexes, LESS_BY_TIME)))]),
-            (1, 900, vec![(values(3_000), Some((to_read, LESS_BY_EITHER))), (values(10), None)]),
+        for (files, maps, kib, looks) in [
+            (2, 1, 448, vec![(keys(3_000), Some((to_read, LESS_BY_EITHER))), (keys(1_500), None), (values(3_000), Some((to_read, LESS_BY_TIME))), (values(1), Some((to_read, LESS_BY_TIME)))]),
+            (1, 1, 640, vec![(values(3_000), Some((to_read, LESS_BY_EITHER))), (values(1_500), Some((to_read, LESS_BY_EITHER))), (values(10), Some((indexes, LESS_BY_EITHER))), (values(0), Some((indexes, LESS_BY_EITHER)))]),
+            (1, 1, 900, vec![(values(3_000), Some((to_read, LESS_BY_EITHER))), (values(10), None)]),
+            (1, 3, 2_000, vec![(values(3_000), Some((to_read, LESS_BY_EITHER))), (values(2_500), Some((indexes, LESS_BY_EITHER))), (values(10), None)]),
         ] {
             let (location, store, mut table) = made_as(&dir.join(format!("{files}-{kib}")), "logs", TableOptions::default()).await;
             let each = 3_000 / files;
             for n in 0..files {
-                put_with(&store, &mut table, &format!("f{n}"), &records(each * n..each * (n + 1), of), Shape::Otel, false, &groups_of(1), NO_MAP).await;
+                put_with(&store, &mut table, &format!("f{n}"), &records(each * n..each * (n + 1), |i| if maps == 1 { one(i) } else { three(i) }), Shape::Otel, false, &groups_of(1), NO_MAP).await;
             }
             let engine = Engine::with_catalog(&[("logs".to_string(), location)], &Options { questions_memory_bytes: kib << 10, lookups: 1, target_partitions: 1, ..Options::default() }, None).unwrap();
             let look = |of: &Value| {
@@ -2592,6 +2596,31 @@ pub(crate) mod tests {
         let engine = Engine::with_catalog(&[("logs".to_string(), location)], &Options::default(), None).unwrap();
         let told = answer(&engine, json!({"key": "k", "row_groups": 0})).await;
         assert_eq!((values(&told), &told["incomplete"]), (vec![json!("v0"), json!("v2")], &json!([{"why": "rows", "row_groups": 0, "of_row_groups": 3}, {"why": "index", "row_groups": 2}])));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An index that is damaged is a failure of the reader's, and is not
+    /// told as a want of memory, as one that finds no room is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_damaged_index_is_no_want_of_memory() {
+        let dir = scratch("damaged");
+        let rows = records(0..1_000, |i| [json!({"k": format!("v{}", i % 10)}), json!({}), json!({})]);
+        let (location, store, mut table) = made_as(&dir, "logs", TableOptions::default()).await;
+        put_with(&store, &mut table, "f0", &rows, Shape::Otel, false, &groups_of(1_000), EVERY_MAP).await;
+        let path = dir.join("logs/index/f0.puffin");
+        let whole = std::fs::read(&path).unwrap();
+        let zeroed = |from: usize, to: usize| [&whole[..from], &vec![0; to - from], &whole[to..]].concat();
+        let (half, end) = (whole.len() / 2, whole.len());
+        for (damaged, bytes) in [(false, whole.clone()), (true, zeroed(0, half)), (true, zeroed(half, end)), (true, zeroed(0, end))] {
+            std::fs::write(&path, bytes).unwrap();
+            // A reader that has opened nothing of it yet.
+            let engine = Engine::with_catalog(&[("logs".to_string(), location.clone())], &Options::default(), None).unwrap();
+            let asked = Asked::read(br#"{"table": "logs", "key": "k", "row_groups": 0}"#, true).unwrap().0;
+            match engine.attributes_within(&Arc::new(asked), Within::default()).await {
+                Ok(told) => assert!(!damaged && values(&serde_json::from_str(&told).unwrap()).len() == 10, "{told}"),
+                Err(why) => assert!(damaged && matches!(&why, crate::Unanswered::Failed(_)), "{why:?}"),
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
