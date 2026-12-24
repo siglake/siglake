@@ -2576,15 +2576,20 @@ before), and none failed.
 loads of 64 words wrote a file for every 48,000 records where a batch is
 524,288. The merges behind ingest put them together as they do any
 files, and slowly, since a merged file's index is built of every term of
-its rows on one processor, and each term is asked of every file the
-merge has: the time a term takes grows with the files merged. In the
-merges measured here the index took 0.33 microseconds for each of the
+its rows on one processor. The merges measured here are those of 1.0.2,
+which asked every file the merge had for each term, so that the time a
+term took grew with the files merged: 0.33 microseconds for each of the
 records' own words where 32 files were merged and 0.49 where 73 were
 (rows of 16 words), 1.17 with 182 files and 1.34 with 215 (64 words of
 sixteen digits), 1.75 with 254 and 2.08 with 305 (64 words of 32 digits,
 each counted as one), and 5.04 with 749 (the same, each counted as
-four). So files that are cut small are merged more slowly, and not only
-in greater number. After a load of 20 million records of 64 words of
+four). So files that were cut small were merged more slowly, and not only
+in greater number. Since then the next term comes from a heap of the
+files' row groups, and a term's time hardly grows with their number: of
+made-up rows of 64 words each, 0.27 microseconds with 300 files and 0.29
+with 738 for words of sixteen digits, and 0.40 and 0.42 for words of 32,
+where it was 1.42 and 3.55, and 1.57 and 3.75. The loads that follow were
+not made again. After a load of 20 million records of 64 words of
 sixteen digits with nine workers in 32 GiB the first merge, of 11.2
 million records, took 974 s and the second, of 8.8 million, 664 s; on
 the machine's memory 1,163 s for 11.4 million and 593 s for 8.6 million;
