@@ -33,6 +33,11 @@
 - **`map_keys(log_attributes)` reads the keys of a map and not its
   values**, where a question takes nothing else of the map.
 
+### Fixed
+
+- `map_entries` of a table's column ended the question with a fault of the
+  reader's own (500). It is answered.
+
 ## 1.0.2, not yet released
 
 ### Moving from 1.0.1

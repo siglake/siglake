@@ -1159,6 +1159,10 @@ values are not read for it where a question takes nothing else of that map:
 select key, count(*) from (select unnest(map_keys(log_attributes)) as key from acme.logs) group by 1 order by 2 desc
 ```
 
+`map_values(log_attributes)` is the list of the values, and
+`map_entries(log_attributes)` that of both, `{"key": ..., "value": ...}`
+for each entry. Each is null where the row has no such map.
+
 **The newest rows**, or the oldest, are found without reading the others:
 `order by timestamp desc limit 100`, by `timestamp_ns` as well, with
 conditions an index or the time answers. Rows of one time come in no order

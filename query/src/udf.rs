@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, ListArray, StructArray};
 use arrow::datatypes::DataType;
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
@@ -29,7 +29,50 @@ impl TextFunction {
 /// Every text search function, and the one that reads an attribute
 /// whichever type it was sent as.
 pub fn all() -> Vec<ScalarUDF> {
-    FUNCTIONS.iter().map(|name| ScalarUDF::new_from_impl(TextFunction::new(name))).chain([attribute()]).collect()
+    FUNCTIONS.iter().map(|name| ScalarUDF::new_from_impl(TextFunction::new(name))).chain([attribute(), map_entries()]).collect()
+}
+
+/// `map_entries(map)`: the map's entries, a list of `{key, value}`.
+/// DataFusion's (56.0.0) puts the list together of the map's own entries
+/// and of fields it names itself, and a table's are not those: they carry
+/// the numbers of their columns. It then ended the question with a fault.
+/// Here the entries are given the fields that the answer is said to have.
+fn map_entries() -> ScalarUDF {
+    ScalarUDF::new_from_impl(MapEntries { inner: datafusion::functions_nested::map_entries::map_entries_udf() })
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct MapEntries {
+    inner: Arc<ScalarUDF>,
+}
+
+impl ScalarUDFImpl for MapEntries {
+    fn name(&self) -> &str {
+        "map_entries"
+    }
+
+    fn signature(&self) -> &Signature {
+        self.inner.signature()
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        self.inner.return_type(arg_types)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [maps] = args.args.as_slice() else { return Err(DataFusionError::Plan("map_entries is of one map".to_string())) };
+        let maps = maps.to_array(args.number_rows)?;
+        let Some(maps) = maps.as_map_opt() else { return Err(DataFusionError::Plan("map_entries is of a map".to_string())) };
+        let said = self.inner.return_type(&[maps.data_type().clone()])?;
+        let DataType::List(entry) = &said else { return Err(DataFusionError::Internal(format!("the entries of a map are said to be {said}"))) };
+        let DataType::Struct(fields) = entry.data_type() else { return Err(DataFusionError::Internal(format!("an entry of a map is said to be {}", entry.data_type()))) };
+        let entries = StructArray::try_new(fields.clone(), maps.entries().columns().to_vec(), None)?;
+        Ok(ColumnarValue::Array(Arc::new(ListArray::try_new(entry.clone(), maps.offsets().clone(), Arc::new(entries), maps.nulls().cloned())?)))
+    }
+
+    fn documentation(&self) -> Option<&datafusion::logical_expr::Documentation> {
+        self.inner.documentation()
+    }
 }
 
 /// `attribute(map, 'key')`: the value a row holds under `key` among the

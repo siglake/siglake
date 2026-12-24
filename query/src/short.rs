@@ -1032,6 +1032,35 @@ pub(crate) mod tests {
         }
     }
 
+    /// The entries of a map of a table: the keys and the values, in their
+    /// order. The function was the engine's, and a column of a table ended
+    /// the question with a fault.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_entries_of_a_map_of_a_table_are_a_list_of_keys_and_values() {
+        let dir = std::env::temp_dir().join(format!("siglake-short-entries-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (at, store, mut table) = made(&dir, "logs").await;
+        put(&store, &mut table, "f0", &records(0, 1_200, "prompt"), true).await;
+        let own = col::LOG_ATTRIBUTES;
+        let engine = Engine::with_catalog(&[("logs".to_string(), at)], &Options::default(), None).unwrap();
+        let sql = format!("select map_entries({own}) as e, map_keys({own}) as k, map_values({own}) as v from logs order by timestamp_ns desc limit 3");
+        let (rows, _) = answered(&engine, &sql).await;
+        let rows: serde_json::Value = serde_json::from_str(&rows).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 3);
+        for row in rows.as_array().unwrap() {
+            let entries: Vec<serde_json::Value> = row["k"].as_array().unwrap().iter().zip(row["v"].as_array().unwrap()).map(|(key, value)| serde_json::json!({"key": key, "value": value})).collect();
+            assert_eq!(entries.len(), 4, "{row}");
+            assert_eq!(row["e"], serde_json::Value::Array(entries));
+        }
+        // One of them, and entries that a grouping and a filter go by.
+        let (rows, _) = answered(&engine, &format!("select e['key'] as key, count(*) as n from (select unnest(map_entries({own})) as e from logs) where e['value'] <> 's' group by 1 order by 1")).await;
+        assert_eq!(rows, r#"[{"key":"model","n":1200},{"key":"prompt","n":1200},{"key":"sometimes","n":240},{"key":"tool","n":1200}]"#);
+        // Of a map a question makes itself, a map without a value and no map.
+        let (rows, _) = answered(&engine, "select map_entries(map(['a', 'b'], [1, null])) as e, map_entries(case when n > 1 then map(['a'], [n]) end) as c from (values (1), (2)) as t(n) order by n").await;
+        assert_eq!(rows, r#"[{"e":[{"key":"a","value":1},{"key":"b"}]},{"c":[{"key":"a","value":2}],"e":[{"key":"a","value":1},{"key":"b"}]}]"#);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Spans and data points asked by a key of their own attributes are
     /// read from the copy of the short ones, as log records are, and by a
     /// key a value is long under from the map.
