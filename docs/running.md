@@ -1878,7 +1878,8 @@ no asking. Above it, what is first done with the table's rows decides:
 
 | the question | |
 |---|---|
-| an aggregate: `count`, `sum`, `count(distinct ...)`, with or without `group by` | In parts. Each reader works out the groups of its part, and only groups cross to the asked reader (`"cut": "states"`); where the indexes give the counts by value, those cross (`"cut": "counts"`). |
+| an aggregate: `count`, `sum`, one `count(distinct ...)` alone or beside `count(*)`, `approx_distinct`, `approx_percentile_cont`, with or without `group by` | In parts. Each reader works out the groups of its part, and only groups cross to the asked reader (`"cut": "states"`); where the indexes give the counts by value, those cross (`"cut": "counts"`). |
+| an aggregate one of whose functions keeps the values it is given: two distinct counts, or one beside a mean (`count(distinct trace_id), avg(duration_ns)`); `median`, `array_agg`, `string_agg` | The asked reader's own. What a part hands on of a group is then a list as long as the group's rows, in one piece, and the asked reader would hold that of every part at once: asked in parts, such questions ended readers of 8 GiB that refuse them alone (507). |
 | a sort that keeps a few rows, by anything but the table's time: `order by duration_ns desc limit 20` | In parts. Each reader keeps the few of its part (`"cut": "sorted"`). |
 | the latest or the earliest few rows by the table's time; a few rows whichever come first (`limit` with no order) | The asked reader's own. It reads only the files that can hold them, or stops when it has them, where every part would find as many of its own. |
 | rows with no count to stop at, sorted or not; a window; an aggregate that takes its rows in an order (`array_agg(body order by timestamp)`) | The asked reader's own: every row would cross to it. |

@@ -228,6 +228,7 @@ fn asked_in_parts() -> Vec<(&'static str, String)> {
         ("states", STATES.to_string()),
         ("states", format!("select service_name, severity_text, count(*) as n, min(timestamp_ns) as first from logs where {between} group by service_name, severity_text")),
         ("states", "select count(distinct trace_id) as traces, count(*) as n from logs where log_attributes['model'] = 'm1'".to_string()),
+        ("states", "select service_name, approx_distinct(trace_id) as traces, approx_percentile_cont(severity_number, 0.5) as middle, count(*) as n from logs group by service_name".to_string()),
         // The table's rows set against rows given in the question: nothing is told of it before its plan is made.
         ("states", "select v.label, count(*) as n from logs join (values ('svc-0', 'zero'), ('svc-2', 'two')) as v(service, label) on logs.service_name = v.service group by v.label order by v.label".to_string()),
         ("sorted", "select l.body from logs as l join (values ('svc-0'), ('svc-2')) as v(service) on l.service_name = v.service order by l.body desc limit 10".to_string()),
@@ -302,6 +303,12 @@ async fn a_question_that_gains_nothing_by_parts_is_asked_of_nobody() {
             "select body, row_number() over (order by timestamp_ns) as nth from logs where service_name = 'svc-2'",
             "select count(*) as n from logs",
             "select count(*) as n, min(timestamp_ns) as oldest, max(timestamp_ns) as newest from logs",
+            // An aggregate whose groups are lists as long as their rows are: two distinct counts, and one beside a
+            // mean; a middle value; and the values themselves.
+            "select service_name, count(distinct body) as bodies, count(distinct trace_id) as traces from logs group by service_name",
+            "select count(distinct trace_id) as traces, avg(severity_number) as mean from logs where log_attributes['model'] = 'm1'",
+            "select service_name, median(timestamp_ns) as middle from logs group by service_name",
+            "select service_name, array_length(array_agg(body)) as bodies from logs group by service_name",
         ];
         for sql in before_asking {
             let ((rows, stats), (whole, _)) = (answered(&asker, sql).await, answered(&alone, sql).await);
@@ -1229,7 +1236,7 @@ async fn a_question_with_no_room_for_its_parts_is_asked_of_the_reader_alone() {
             peer(engine)
         };
         // What it holds at the most alone, of a reader that holds it to nothing.
-        for (cut, sql) in [("sorted", "select body, trace_id from logs order by trace_id, body limit 1000"), ("states", "select service_name, count(distinct body) as bodies, count(distinct trace_id) as traces from logs group by service_name order by service_name")] {
+        for (cut, sql) in [("sorted", "select body, trace_id from logs order by trace_id, body limit 1000"), ("states", "select trace_id, body, count(*) as n, max(timestamp_ns) as last from logs group by trace_id, body order by trace_id, body")] {
             let (alone, asker) = (peer(held_to(0).await), asking(held_to(0).await, readers.clients()));
             let (whole, _) = answered(&alone, sql).await;
             let (rows, stats) = answered(&asker, sql).await;

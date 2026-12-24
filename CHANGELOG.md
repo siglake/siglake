@@ -9,8 +9,10 @@
   gibibyte or more: each reads a part of the table's rows, and the reader
   that was asked puts the parts together. Aggregates are asked so, and
   sorts that keep a few rows by anything but the table's time; the latest
-  rows, rows that would all cross to one reader, and questions of two
-  tables stay the asked reader's. The answer is the one a reader gives
+  rows, rows that would all cross to one reader, aggregates that keep
+  every value they are given (two distinct counts, `median`,
+  `array_agg`), and questions of two tables stay the asked reader's. The
+  answer is the one a reader gives
   alone. A part that a peer refuses, or that is lost before its rows were
   taken, is run by the reader that asked; a question whose part is lost
   later, or that has no room for its parts together, is answered again by

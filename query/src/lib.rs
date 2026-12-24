@@ -2149,7 +2149,7 @@ impl Engine {
         // What its scan would be left with, as the plan's own rules leave
         // it: from that and the table's list, the most it could read.
         let arranged = state.optimize(&logical).map_err(Unanswered::of)?;
-        if written::arranged(&arranged, few).is_err() {
+        if written::arranged(&arranged, few).is_err() || shared::alone_as_arranged(&arranged).map_err(Unanswered::of)?.is_some() {
             return Ok(None);
         }
         let mut filters = Vec::new();

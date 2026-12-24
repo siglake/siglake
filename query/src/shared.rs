@@ -110,6 +110,10 @@
 //! start of an answer that is in no order. What is above the cut (a HAVING,
 //! a second aggregate, a window, the limit) is run once, over what was put
 //! together.
+//!
+//! A reader that asks leaves some questions to itself though they have a
+//! cut, for what they cost in parts ([`alone`], [`alone_as_arranged`],
+//! [`Cut::alone`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -117,20 +121,23 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arrow::array::{ArrayRef, Int64Array, RecordBatch, UInt32Array};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, FieldRef, SchemaRef};
 use arrow::row::{RowConverter, SortField};
 use datafusion::catalog::Session;
 use datafusion::common::alias::AliasGenerator;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::utils::memory::get_record_batch_memory_size;
-use datafusion::common::JoinType;
+use datafusion::common::{DFSchema, JoinType};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
-use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan};
+use datafusion::logical_expr::expr::AggregateFunction;
+use datafusion::logical_expr::function::StateFieldsArgs;
+use datafusion::logical_expr::{Aggregate, Expr, ExprSchemable, LogicalPlan};
+use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, PhysicalExpr};
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -716,7 +723,14 @@ impl Cut {
             }
             // And one that keeps every row.
             (Kind::Sorted, _) => Some(Alone::EveryRow),
-            (Kind::States | Kind::Counts, _) => None,
+            // The states of its groups, unless one of them is a list of
+            // what the group's rows held.
+            (Kind::States, _) => {
+                let first = self.below.downcast_ref::<AggregateExec>()?;
+                let keeps = |of: &Arc<AggregateFunctionExpr>| of.state_fields().map_or(true, |state| keeps_what_it_is_given(of.fun().name(), of.expressions().len(), &state));
+                first.aggr_expr().iter().any(keeps).then_some(Alone::EveryValue)
+            }
+            (Kind::Counts, _) => None,
         }
     }
 
@@ -1546,6 +1560,12 @@ pub(crate) enum Alone {
     /// no count to stop at, sorted or not, and the rows a window, or an
     /// aggregate that takes its rows in an order, is worked out of.
     EveryRow,
+    /// What crosses of a group is every value its rows held, or a list as
+    /// long as they are: an aggregate one of whose functions keeps what it
+    /// is given ([`keeps_what_it_is_given`]). The asked reader would take
+    /// from every part, in one row for each group, what one reader keeps
+    /// once.
+    EveryValue,
     /// It asks how the reader that is asked would answer a question, or
     /// how it does (`EXPLAIN`, `EXPLAIN ANALYZE`): what is told is of that
     /// reader's plan.
@@ -1558,6 +1578,7 @@ impl fmt::Display for Alone {
             Alone::NotOneTable => "not one table read once",
             Alone::AFewRows => "a few rows of the table",
             Alone::EveryRow => "every row found crosses",
+            Alone::EveryValue => "every value of a group crosses",
             Alone::OfAPlan => "of a plan",
         })
     }
@@ -1585,7 +1606,9 @@ impl fmt::Display for Alone {
 ///   order: the rows cross sorted, and what is worked out of them is the
 ///   asked reader's work as before.
 /// - Any other aggregate: its first step is every part's own, and only the
-///   groups cross. Not left alone.
+///   groups cross. Not left alone from here; one that keeps every value it
+///   is given is, once the plan's own rules have arranged the question
+///   ([`alone_as_arranged`]).
 ///
 /// Where the table's rows are set against rows given in the question, or
 /// the table is read by a question within the question, nothing is told
@@ -1637,6 +1660,83 @@ pub(crate) fn alone(question: &LogicalPlan) -> Result<Option<Alone>> {
 /// it, and a plan of it is cut at that sort.
 fn takes_rows_in_an_order(aggregate: &Aggregate) -> bool {
     aggregate.aggr_expr.iter().any(|expr| expr.exists(|expr| Ok(matches!(expr, Expr::AggregateFunction(function) if !function.params.order_by.is_empty()))).unwrap_or(true))
+}
+
+/// The functions of an aggregate that hand on a list for a group and keep
+/// no more in it than so much, whatever the group has of rows, each with
+/// the most it may be given for that: the sketch a quantile is told from is
+/// of 100 values at the most unless the question says another number, which
+/// is one more thing given.
+const KEEPS_SO_MUCH: [(&str, usize); 3] = [("approx_percentile_cont", 2), ("approx_percentile_cont_with_weight", 3), ("approx_median", 1)];
+
+/// Whether what an aggregate's first step hands on for a group grows with
+/// the group's rows, for the function `name`, which is given `given` things
+/// and whose state is of the columns `state`: a list of the values it was
+/// given, or of those that differ (`count(distinct ..)` beside another
+/// aggregate, `array_agg`, `median`). Told from the state's own type, so
+/// that a function nobody thought of here is told with the others, but for
+/// the texts that `string_agg` puts together, whose state is one text.
+///
+/// Such a state is one value in one row of a batch, as long as all the rows
+/// of its group in the part. Nothing counts it while it is made ready to be
+/// sent, or while it is read, and the reader that asked holds that of every
+/// part at once: over 125 million rows, questions of two distinct counts by
+/// a few groups that one reader of 8 GiB refuses ended the asked reader of
+/// three, and peers with it.
+fn keeps_what_it_is_given(name: &str, given: usize, state: &[FieldRef]) -> bool {
+    fn a_list(of: &DataType) -> bool {
+        match of {
+            DataType::List(_) | DataType::LargeList(_) | DataType::ListView(_) | DataType::LargeListView(_) | DataType::FixedSizeList(..) | DataType::Map(..) => true,
+            DataType::Struct(of) => of.iter().any(|of| a_list(of.data_type())),
+            DataType::Dictionary(_, of) => a_list(of),
+            DataType::RunEndEncoded(_, of) => a_list(of.data_type()),
+            _ => false,
+        }
+    }
+    let keeps_so_much = KEEPS_SO_MUCH.iter().any(|(of, most)| *of == name && given <= *most);
+    !keeps_so_much && (name == "string_agg" || state.iter().any(|of| a_list(of.data_type())))
+}
+
+/// [`alone`], of a question as the plan's own rules have arranged it: for
+/// what is not told from it as it was asked. A single distinct count is a
+/// grouping by then, whose groups cross and no list, and two of them are
+/// what they were ([`Alone::EveryValue`]). Looked at is the aggregate that
+/// is over the table's rows; what is above it is worked out by the reader
+/// that was asked, in parts as alone.
+pub(crate) fn alone_as_arranged(arranged: &LogicalPlan) -> Result<Option<Alone>> {
+    let mut found = None;
+    arranged.apply_with_subqueries(|node| {
+        let LogicalPlan::Aggregate(aggregate) = node else { return Ok(TreeNodeRecursion::Continue) };
+        if aggregate.input.exists(|under| Ok(matches!(under, LogicalPlan::Aggregate(_))))? {
+            return Ok(TreeNodeRecursion::Continue);
+        }
+        let mut keeps = false;
+        for expr in &aggregate.aggr_expr {
+            expr.apply(|expr| {
+                if let Expr::AggregateFunction(function) = expr {
+                    keeps |= keeps_by_its_words(function, aggregate.input.schema())?;
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
+        if keeps {
+            found = Some(Alone::EveryValue);
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(found)
+}
+
+/// [`keeps_what_it_is_given`], of a function as the question calls it, over
+/// rows of `rows`.
+fn keeps_by_its_words(function: &AggregateFunction, rows: &DFSchema) -> Result<bool> {
+    let of = &function.params;
+    let given = of.args.iter().map(|arg| Ok(arg.to_field(rows)?.1)).collect::<Result<Vec<_>>>()?;
+    let ordered = of.order_by.iter().map(|by| Ok(by.expr.to_field(rows)?.1)).collect::<Result<Vec<_>>>()?;
+    let gives = function.func.return_field(&given)?;
+    let state = function.func.state_fields(StateFieldsArgs { name: function.func.name(), input_fields: &given, return_field: gives, ordering_fields: &ordered, is_distinct: of.distinct })?;
+    Ok(keeps_what_it_is_given(function.func.name(), given.len(), &state))
 }
 
 /// Whether the question asks one row of a whole table that the table's
@@ -5269,7 +5369,9 @@ pub(crate) mod tests {
                 let first = reads.split("by [").nth(1).and_then(|by| by.split('@').next()).unwrap_or_default();
                 crate::newest::is_a_time(first).then_some(Alone::AFewRows)
             }
-            Kind::States | Kind::Counts => None,
+            // By the names of the columns of its groups' states, which say of a list what it is of.
+            Kind::States => ["[count distinct]", "[array_agg]", "[percentile_cont]", "[string_agg]", "Int64(100000))[centroids]"].iter().any(|list| reads.contains(list)).then_some(Alone::EveryValue),
+            Kind::Counts => None,
         }
     }
 
@@ -5277,7 +5379,7 @@ pub(crate) mod tests {
     async fn what_is_told_of_a_question_before_it_is_planned_is_what_its_cut_says() {
         let dir = std::env::temp_dir().join(format!("siglake-shared-alone-{}", std::process::id()));
         let engine = reader(&dir).await;
-        let (few, every) = (Some(Alone::AFewRows), Some(Alone::EveryRow));
+        let (few, every, values) = (Some(Alone::AFewRows), Some(Alone::EveryRow), Some(Alone::EveryValue));
         // Questions said here one by one, with what is told of each; then every shape the cut is
         // tested on. Of each, what is told from the question is held to where a part's plan is cut.
         let mut questions: Vec<(String, Option<Option<Alone>>)> = [
@@ -5308,6 +5410,20 @@ pub(crate) mod tests {
             ("select max(n) from (select trace_id, count(*) as n from logs group by trace_id)", None),
             ("select service_name, n, rank() over (order by n desc) as nth from (select service_name, count(*) as n from logs group by service_name)", None),
             ("select trace_id, count(*) as n from logs group by trace_id order by n desc limit 5", None),
+            // One that keeps every value it is given, for a group or for all: two distinct counts, and one
+            // beside a mean. A distinct count alone or beside a count of rows is a grouping, and one above a
+            // grouping is the asked reader's to work out of the groups.
+            ("select severity_text, count(distinct body) as bodies, count(distinct trace_id) as traces from logs group by severity_text", values),
+            ("select count(distinct trace_id) as traces, avg(severity_number) as mean from logs", values),
+            ("select count(distinct trace_id) as traces, count(*) as n from logs", None),
+            ("select service_name, median(severity_number) as middle from logs group by service_name", values),
+            ("select service_name, array_agg(trace_id) as traces from logs group by service_name", values),
+            ("select service_name, string_agg(body, ' ') as bodies from logs group by service_name", values),
+            ("select service_name, count(distinct trace_id) as traces from logs group by service_name", None),
+            ("select count(distinct service_name) as services, count(distinct n) as counts from (select service_name, trace_id, count(*) as n from logs group by service_name, trace_id)", None),
+            // The sketch of a quantile is of so many values and no more, unless it is told how many.
+            ("select service_name, approx_percentile_cont(severity_number, 0.95) as high from logs group by service_name", None),
+            ("select service_name, approx_percentile_cont(severity_number, 0.95, 100000) as high from logs group by service_name", values),
             // An aggregate over a few rows is of those rows.
             ("select count(*) as n from (select body from logs limit 50)", few),
             ("select count(*) as n, min(body) as first from (select body from logs order by timestamp desc limit 50)", few),
@@ -5327,7 +5443,9 @@ pub(crate) mod tests {
         let (mut wrong, mut cut_at) = (Vec::new(), BTreeMap::new());
         for (sql, expected) in &questions {
             let frame = asked(&engine, sql).await;
-            let told = alone(frame.logical_plan()).unwrap();
+            // As it was asked, and then as the plan's own rules arrange it: as a reader looks that asks.
+            let (state, question) = frame.clone().into_parts();
+            let told = alone(&question).unwrap().or_else(|| alone_as_arranged(&state.optimize(&question).unwrap()).unwrap());
             if expected.is_some_and(|expected| expected != told) {
                 wrong.push(format!("{sql}\n  told {told:?} and not {:?}", expected.unwrap()));
             }
@@ -5379,7 +5497,81 @@ pub(crate) mod tests {
         assert!(wrong.is_empty(), "{} of {} questions:\n\n{}", wrong.len(), questions.len(), wrong.join("\n\n"));
         // Every kind of cut was met, left alone and not.
         let met = |kind: Kind, told: Option<Alone>| cut_at.contains_key(&(kind.to_string(), told.map(|told| told.to_string())));
-        assert!(met(Kind::Rows, few) && met(Kind::Rows, every) && met(Kind::Sorted, few) && met(Kind::Sorted, every) && met(Kind::Sorted, None) && met(Kind::States, None) && met(Kind::Counts, None), "{cut_at:?}");
+        assert!(met(Kind::Rows, few) && met(Kind::Rows, every) && met(Kind::Sorted, few) && met(Kind::Sorted, every) && met(Kind::Sorted, None) && met(Kind::States, None) && met(Kind::States, values) && met(Kind::Counts, None), "{cut_at:?}");
+    }
+
+    /// Every function an aggregate may be of, by what the first step of one
+    /// hands on for one group of so many rows and of ten times as many:
+    /// where that grows with the rows, the question is left to the reader it
+    /// was asked of, whatever the function is called.
+    #[tokio::test]
+    async fn an_aggregate_whose_groups_grow_with_their_rows_is_left_to_one_reader() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-grows-{}", std::process::id()));
+        let engine = reader(&dir).await;
+        // Rows that all differ, in columns of whole numbers, of others, of texts and of yes and no.
+        let rows = |many: usize| format!("(select value as i, cast(value as double) / 7 as f, concat('text ', cast(value as varchar)) as s, value % 2 = 0 as b from generate_series(1, {many}))");
+        const GIVEN: [&str; 11] = ["i", "f", "s", "b", "i, f", "f, i", "f, 0.5", "f, i, 0.5", "f, 0.5, 5000", "s, ','", "i, 2"];
+        let ctx = datafusion::prelude::SessionContext::new_with_state(engine.ctx.state());
+        // `grouping` says which columns a row is grouped by, and is worked out of the groups.
+        let mut names: Vec<String> = ctx.state().aggregate_functions().keys().filter(|name| *name != "grouping").cloned().collect();
+        names.sort();
+        let (mut grows, mut left, mut met) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        for name in &names {
+            for given in GIVEN {
+                for distinct in ["", "distinct "] {
+                    let called = format!("{name}({distinct}{given})");
+                    // The bytes the first step hands on, and whether the question is left alone for it.
+                    let mut held = Vec::new();
+                    for many in [1_000, 10_000] {
+                        // Beside another, or a distinct count alone would be a grouping, whose groups cross.
+                        let Ok(frame) = ctx.sql(&format!("select {called} as a, bool_or(b) as n from {}", rows(many))).await else { break };
+                        let (state, question) = frame.into_parts();
+                        let Ok(arranged) = state.optimize(&question) else { break };
+                        let Ok(plan) = state.query_planner().create_physical_plan(&arranged, &state).await else { break };
+                        let mut first = None;
+                        plan.apply(|node| {
+                            if let Some(aggregate) = node.downcast_ref::<AggregateExec>() {
+                                first = Some(match aggregate.mode() {
+                                    AggregateMode::Single | AggregateMode::SinglePartitioned => {
+                                        Arc::new(AggregateExec::try_new(AggregateMode::Partial, aggregate.group_expr().clone(), aggregate.aggr_expr().to_vec(), aggregate.filter_expr().to_vec(), aggregate.input().clone(), aggregate.input_schema())?) as Arc<dyn ExecutionPlan>
+                                    }
+                                    _ => node.clone(),
+                                });
+                            }
+                            Ok(TreeNodeRecursion::Continue)
+                        })
+                        .unwrap();
+                        let Some(first) = first else { break };
+                        let Ok(states) = datafusion::physical_plan::collect(first.clone(), ctx.task_ctx()).await else { break };
+                        // As they are sent: what a batch holds beside its rows is not of them.
+                        let mut sent = arrow::ipc::writer::StreamWriter::try_new(Vec::new(), &first.schema()).unwrap();
+                        states.iter().for_each(|states| sent.write(states).unwrap());
+                        held.push((sent.get_ref().len(), alone_as_arranged(&arranged).unwrap() == Some(Alone::EveryValue)));
+                    }
+                    let [(few, alone), (many, alone_too)] = held.as_slice() else { continue };
+                    assert_eq!(alone, alone_too, "{called}");
+                    met.insert(name.clone());
+                    if *many > 4 * few {
+                        grows.insert(called.clone());
+                    }
+                    if *alone {
+                        left.insert(called);
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        // None that grows is asked in parts, and among them are those known to.
+        assert_eq!(grows.difference(&left).collect::<Vec<_>>(), Vec::<&String>::new(), "left alone: {left:?}");
+        for known in ["count(distinct s)", "array_agg(s)", "string_agg(s, ',')", "median(i)", "approx_percentile_cont(f, 0.5, 5000)"] {
+            assert!(grows.contains(known), "{known} does not grow: {grows:?}");
+        }
+        // Those everyone asks are not left alone, and each function was tried.
+        for plain in ["count(i)", "sum(i)", "avg(f)", "min(s)", "max(i)", "stddev(f)", "bool_and(b)", "approx_distinct(s)", "approx_percentile_cont(f, 0.5)", "approx_median(f)", "first_value(s)"] {
+            assert!(!left.contains(plain) && met.contains(plain.split('(').next().unwrap()), "{plain}: {left:?}");
+        }
+        let untried: Vec<&String> = names.iter().filter(|name| !met.contains(*name)).collect();
+        assert!(untried.is_empty(), "never tried, for no way it is called here: {untried:?}");
     }
 
     #[tokio::test]
