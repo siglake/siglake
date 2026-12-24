@@ -20,6 +20,7 @@ pub mod forms;
 mod given_up;
 mod giving;
 pub mod held;
+pub mod home;
 pub mod index;
 pub mod kept;
 pub mod lanes;
@@ -2372,14 +2373,17 @@ impl Engine {
 
     /// The rows of `plan`, which is `question`'s: read on the long
     /// questions' threads where it is a long one and they have their own.
+    /// Those are the reader's own askers' as its other threads are: the
+    /// rows of a part of another reader's question (`of_a_part`) are read
+    /// where the part is answered ([`home`]), long or not.
     /// When they are let go of, the reading the plan's scans are of is
     /// marked as gone, and has no turn from then on at the scans' room or
     /// at a table's pace ([`parquet_io::Reading`]).
-    fn rows_of(&self, plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>, context: Arc<datafusion::execution::TaskContext>, question: &lanes::Question) -> datafusion::error::Result<datafusion::execution::SendableRecordBatchStream> {
+    fn rows_of(&self, plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>, context: Arc<datafusion::execution::TaskContext>, question: &lanes::Question, of_a_part: bool) -> datafusion::error::Result<datafusion::execution::SendableRecordBatchStream> {
         // The reading of the plan just made, which is this one.
         let reading = question.share().reading();
         let (plan, context) = provider::few_at_once(plan, context, self.best_groups)?;
-        let rows = match self.lanes.threads().filter(|_| question.is_long()) {
+        let rows = match self.lanes.threads().filter(|_| question.is_long() && !of_a_part) {
             Some(threads) => lanes::Lanes::stream_on(threads, plan, context),
             None => match datafusion::physical_plan::execute_stream(plan, context) {
                 Ok(rows) => rows,
@@ -2424,9 +2428,10 @@ impl Engine {
                 None => vec![table.table().to_string()],
             })
             .collect();
-        for (name, table) in &self.tables() {
-            if named.contains(name) {
-                table.load().await?;
+        for (name, table) in self.tables() {
+            if named.contains(&name) {
+                // Other questions wait for the one that reads it.
+                home::at_home(async move { table.load().await }).await??;
             }
         }
         Ok(())
@@ -2681,7 +2686,7 @@ impl Engine {
                 let (plan, context, parts) = parquet_io::PLANNED_FOR.scope(share.clone(), self.planned_for(frame, &question, mine, asking.as_ref())).await?;
                 divided = parts;
                 let planned = started.elapsed();
-                let gathered = gathered(self.rows_of(plan, context, &question).map_err(Unanswered::of)?, within, started).await?;
+                let gathered = gathered(self.rows_of(plan, context, &question, false).map_err(Unanswered::of)?, within, started).await?;
                 Ok::<_, Unanswered>((columns, gathered, framed, planned))
             }
             .await;
@@ -2820,8 +2825,8 @@ impl Engine {
                 // given cannot be taken back. Of the tables the plan
                 // scans, as in [`Engine::answer`].
                 let mut moved = false;
-                for (_, table) in &scanned {
-                    moved |= table.settle().await.map_err(Unanswered::failed)?;
+                for (_, table) in scanned {
+                    moved |= home::at_home(async move { table.settle().await }).await.map_err(|gone| Unanswered::failed(gone.into()))?.map_err(Unanswered::failed)?;
                 }
                 if moved {
                     begun.again += 1;
@@ -2839,7 +2844,7 @@ impl Engine {
                     mine = self.mine();
                     continue;
                 }
-                let mut stream = self.rows_of(plan, context, &question).map_err(Unanswered::of)?;
+                let mut stream = self.rows_of(plan, context, &question, part.is_some()).map_err(Unanswered::of)?;
                 // The first rows of a question asked in parts are waited
                 // for here, where the question can still be begun again:
                 // a part lost when some of it had been worked into the

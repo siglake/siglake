@@ -1514,7 +1514,7 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
     #[cfg(test)]
     let writing_fails_at = *endpoint.writing_fails_at.lock().expect("a test's failure");
     let text = asked.query.clone();
-    let work = endpoint.begin_asked(text, Some(question.stands_aside()), async move {
+    let work = endpoint.begin_asked(text, Some(question.stands_aside()), form == Form::Part, async move {
         // A part of another reader's question says its columns as soon as
         // its plan is made, with the terms it was planned on and the words
         // of its cut, and its rows when they come. The reader that asked
@@ -1733,6 +1733,14 @@ pub struct Endpoint {
     taking: OnceLock<tokio::runtime::Handle>,
     /// The threads questions are answered on, looked at ([`at_work`]).
     at_work: Arc<at_work::AtWork>,
+    /// How many threads parts of other readers' questions are answered with
+    /// ([`Endpoint::threads_of_parts`]), and those threads once the endpoint
+    /// of a reader that has peers is served ([`crate::home`]).
+    parts_threads: OnceLock<usize>,
+    parts_on: OnceLock<tokio::runtime::Handle>,
+    /// Those threads, looked at as the others are and counted apart: a part
+    /// left at work holds none of a thread the reader's own askers have.
+    parts_at_work: Arc<at_work::AtWork>,
     /// The turn of whoever asks what takes work to say ([`diagnosed`]).
     diagnosing: Arc<tokio::sync::Semaphore>,
     /// How long that work takes besides, for a test of where it is done.
@@ -1804,6 +1812,9 @@ impl Endpoint {
             questions: OnceLock::new(),
             taking: OnceLock::new(),
             at_work: Arc::default(),
+            parts_threads: OnceLock::new(),
+            parts_on: OnceLock::new(),
+            parts_at_work: Arc::default(),
             diagnosing: Arc::new(tokio::sync::Semaphore::new(1)),
             #[cfg(test)]
             diagnosing_takes: std::sync::Mutex::default(),
@@ -1844,6 +1855,14 @@ impl Endpoint {
         self.at_work.told(threads);
     }
 
+    /// How many threads parts of other readers' questions are answered
+    /// with, beside those the reader answers its own askers with: said
+    /// once, before the endpoint is served. Told nothing, half as many
+    /// ([`crate::home::threads_for`]). A reader without peers has none.
+    pub fn threads_of_parts(&self, threads: usize) {
+        let _ = self.parts_threads.set(threads);
+    }
+
     fn allowed(&self) -> &Allowed {
         self.allowed.get_or_init(|| Allowed::of("reader", Vec::new(), self.tokens.is_some()))
     }
@@ -1878,16 +1897,29 @@ impl Endpoint {
 
     /// [`Endpoint::begin`], of the work of a question whose words are `text`:
     /// known from then on, should it not end when its asker is gone.
-    /// `aside` takes it out of the questions under way.
-    fn begin_asked<W>(&self, text: String, aside: Option<Arc<dyn Fn(bool) + Send + Sync>>, work: W) -> Work<W::Output>
+    /// `aside` takes it out of the questions under way. The work of a
+    /// `part` of another reader's question is begun on the threads that
+    /// parts are answered on ([`crate::home`]).
+    fn begin_asked<W>(&self, text: String, aside: Option<Arc<dyn Fn(bool) + Send + Sync>>, part: bool, work: W) -> Work<W::Output>
     where
         W: Future + Send + 'static,
         W::Output: Send + 'static,
     {
         let asked = at_work::Asked::of(text, aside);
-        let mut work = self.begin(asked.clone().known(work));
-        work.2 = Some((self.at_work.clone(), asked));
+        let known = asked.clone().known(work);
+        let (mut work, at_work) = match self.parts_on.get().filter(|_| part) {
+            Some(parts) => (Work::on(Some(parts), known), &self.parts_at_work),
+            None => (self.begin(known), &self.at_work),
+        };
+        work.2 = Some((at_work.clone(), asked));
         work
+    }
+
+    /// The lines of `/metrics` about the threads that parts are answered
+    /// with, of a reader that has some.
+    fn threads_counted(&self) -> String {
+        let threads = self.parts_on.get().map_or(0, |parts| parts.metrics().num_workers());
+        format!("siglake_query_parts_threads {threads}\nsiglake_query_parts_left_at_work {}\n", self.parts_at_work.left())
     }
 
     /// Do `work` on the threads requests are taken on, whichever threads
@@ -2024,7 +2056,7 @@ where
         // tables, which are for whoever may be told of every workspace.
         (&Method::GET, "/metrics") => {
             let tables = of_itself(tokens.as_deref(), request.headers().get(hyper::header::AUTHORIZATION).map(|value| value.as_bytes())).is_ok();
-            reply(StatusCode::OK, "text/plain; version=0.0.4", prometheus(&engine, &served, tables) + &endpoint.at_work.counted() + &endpoint.allowed().counted("siglake_query") + &endpoint.mcp.counted(&endpoint))
+            reply(StatusCode::OK, "text/plain; version=0.0.4", prometheus(&engine, &served, tables) + &endpoint.at_work.counted() + &endpoint.threads_counted() + &endpoint.allowed().counted("siglake_query") + &endpoint.mcp.counted(&endpoint))
         }
         (&Method::GET, "/held") => diagnosed(&endpoint, "application/json", move || engine.held().to_string()).await,
         (&Method::GET, "/heap") => diagnosed(&endpoint, "text/plain", || siglake::heap::sites(80)).await,
@@ -2150,7 +2182,7 @@ where
                 let within = asked.within.time.unwrap_or(Duration::MAX);
                 let text = asked.query.clone();
                 let plan = async move { engine.explained(&asked.query, asked.within.workspaces.as_deref()).await };
-                return Ok(match tokio::time::timeout(within, endpoint.begin_asked(text, None, plan)).await {
+                return Ok(match tokio::time::timeout(within, endpoint.begin_asked(text, None, false, plan)).await {
                     Ok(Ok(Ok(plan))) => reply(StatusCode::OK, "text/plain", plan),
                     // A plan is of a question: why there is none is said as it is of the question,
                     // with the same status and the same kind. A plan is not counted as a question
@@ -2205,7 +2237,7 @@ where
             let known = Known::of(&endpoint);
             let (knowing, counted) = (known.clone(), served.clone());
             let text = asked.query.clone();
-            let ran = endpoint.begin_asked(text, Some(question.stands_aside()), async move {
+            let ran = endpoint.begin_asked(text, Some(question.stands_aside()), false, async move {
                 let in_time = |question: &Question| limit.is_none_or(|limit| question.began.elapsed() <= limit);
                 let answer = crate::lanes::ASIDE.scope(question.stands_aside(), engine.run_known(&asked.query, asked.within, &|why| knowing.tell(&counted, why))).await;
                 #[cfg(test)]
@@ -2257,11 +2289,12 @@ where
 /// the next request.
 pub const HTTP_THREADS: usize = 2;
 
-/// The threads requests are taken on, let go of without waiting for them
-/// wherever the serving ends.
-struct HttpSide(Option<tokio::runtime::Runtime>);
+/// Threads of the serving's own, let go of without waiting for them
+/// wherever the serving ends: those requests are taken on, and those that
+/// parts are answered on.
+struct Side(Option<tokio::runtime::Runtime>);
 
-impl Drop for HttpSide {
+impl Drop for Side {
     fn drop(&mut self) {
         if let Some(threads) = self.0.take() {
             threads.shutdown_background();
@@ -2275,7 +2308,9 @@ impl Drop for HttpSide {
 /// process is told to end and the answers under way have been sent.
 ///
 /// The threads this is asked on are the ones questions are answered on.
-/// Requests are taken on [`HTTP_THREADS`] others, started here.
+/// Requests are taken on [`HTTP_THREADS`] others, started here, and parts of
+/// other readers' questions are answered on others again, where the reader
+/// was told that it has peers ([`crate::home`]).
 pub async fn serve(endpoint: Arc<Endpoint>, listen: SocketAddr) -> Result<()> {
     serve_and_say(endpoint, listen, None).await
 }
@@ -2300,9 +2335,24 @@ async fn serve_and_say(endpoint: Arc<Endpoint>, listen: SocketAddr, bound: Optio
     }
     // A question is parsed here too, to see what a token may ask.
     let http = tokio::runtime::Builder::new_multi_thread().worker_threads(HTTP_THREADS).thread_name("siglake-http").thread_stack_size(crate::chains::STACK_BYTES).enable_all().build()?;
-    let http = HttpSide(Some(http));
+    let http = Side(Some(http));
     let _ = endpoint.taking.set(http.0.as_ref().expect("the threads").handle().clone());
     let engine = endpoint.engine.clone();
+    let home = tokio::runtime::Handle::current();
+    let parts = match endpoint.peers.get() {
+        Some(_) => {
+            let threads = *endpoint.parts_threads.get_or_init(|| crate::home::threads_for(None, home.metrics().num_workers()));
+            Some(Side(Some(crate::home::for_parts(threads, home)?)))
+        }
+        None => None,
+    };
+    let _parts_looked = parts.as_ref().and_then(|parts| parts.0.as_ref()).map(|parts| {
+        let _ = endpoint.parts_on.set(parts.handle().clone());
+        // None to spare, and never a reason to start the reader again: its own askers are answered.
+        endpoint.parts_at_work.told(Threads { spare: 0, unwell: 0 });
+        let engine = endpoint.engine.clone();
+        endpoint.parts_at_work.begin(parts.handle().clone(), http.0.as_ref().expect("the threads").handle(), move |text| engine.workspaces_asked(text).unwrap_or_default())
+    });
     let _looked = endpoint.at_work.begin(tokio::runtime::Handle::current(), http.0.as_ref().expect("the threads").handle(), move |text| engine.workspaces_asked(text).unwrap_or_default());
     let taking = http.0.as_ref().expect("the threads").spawn(take(endpoint, listen, bound));
     taking.await?
@@ -3612,7 +3662,7 @@ mod tests {
     /// moment. Then this waited for ever for the second to begin, which
     /// was seen once. A task that waits alone on the shared queue, with a
     /// thread free, is found: that much tokio does promise.
-    fn every_thread_of(questions: &tokio::runtime::Handle, threads: usize) -> Taken {
+    pub(super) fn every_thread_of(questions: &tokio::runtime::Handle, threads: usize) -> Taken {
         let taken = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let begun = Arc::new(AtomicU64::new(0));
         for nth in 1..=threads as u64 {

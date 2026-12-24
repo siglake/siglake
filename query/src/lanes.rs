@@ -1237,7 +1237,7 @@ mod tests {
         }
         let schema = Arc::new(arrow::datatypes::Schema::empty());
         let plan = Arc::new(Fails(Arc::new(PlanProperties::new(EquivalenceProperties::new(schema), Partitioning::UnknownPartitioning(1), EmissionType::Incremental, Boundedness::Bounded))));
-        match engine.rows_of(plan, engine.ctx.task_ctx(), &question) {
+        match engine.rows_of(plan, engine.ctx.task_ctx(), &question, false) {
             Err(why) => assert!(why.to_string().contains("cannot be begun"), "{why}"),
             Ok(_) => panic!("rows of a plan that cannot be begun"),
         }

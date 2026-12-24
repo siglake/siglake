@@ -924,6 +924,8 @@ impl LogsTable {
             settling.held = Some(Unsettled::Later);
         }
         let read = async {
+            #[cfg(test)]
+            assert!(!crate::home::is_away(), "a table that others may wait for is read at home");
             let _one = self.reading.lock().await;
             let (loaded, _) = self.read(&self.plain, false).await?;
             self.hold(loaded);
@@ -957,6 +959,8 @@ impl LogsTable {
         if let Some(loaded) = self.current() {
             return Ok(loaded);
         }
+        #[cfg(test)]
+        assert!(!crate::home::is_away(), "a table that others may wait for is read at home");
         let _one = self.reading.lock().await;
         if let Some(loaded) = self.current() {
             return Ok(loaded);
@@ -1451,7 +1455,7 @@ impl LogsTable {
     async fn with_pages(&self, units: Vec<Unit>) -> Result<Vec<(Unit, Option<Pages>)>> {
         let mut out = Vec::with_capacity(units.len());
         for unit in units {
-            let footer = self.footers.get(self.asking().as_ref(), &unit.file.key, unit.file.size).await.with_context(|| format!("read the footer of {}", unit.file.key)).map_err(df)?;
+            let footer = self.footers.of_file(self.asking(), &unit.file.key, unit.file.size).await.with_context(|| format!("read the footer of {}", unit.file.key)).map_err(df)?;
             let pages = Pages::of(&footer, unit.row_group);
             out.push((unit, pages));
         }
@@ -1589,7 +1593,7 @@ impl LogsTable {
                 if fetched >= self.options.read_times_from {
                     break;
                 }
-                let footer = self.footers.get(self.asking().as_ref(), &unit.file.key, unit.file.size).await.with_context(|| format!("read the footer of {}", unit.file.key)).map_err(df)?;
+                let footer = self.footers.of_file(self.asking(), &unit.file.key, unit.file.size).await.with_context(|| format!("read the footer of {}", unit.file.key)).map_err(df)?;
                 fetched += crate::parquet_io::fetched_reading(&footer, unit.row_group, &unit.access, columns);
             }
             if fetched < self.options.read_times_from {
@@ -1802,7 +1806,7 @@ impl LogsTable {
             let (footers, store, of) = (self.footers.clone(), self.asking(), of.clone());
             async move {
                 tokio::spawn(async move {
-                    let footer = footers.get(store.as_ref(), &file.key, file.size).await.with_context(|| format!("read the footer of {}", file.key))?;
+                    let footer = footers.of_file(store.clone(), &file.key, file.size).await.with_context(|| format!("read the footer of {}", file.key))?;
                     let sizes: Vec<u64> = footer.row_groups().iter().map(|group| group.num_rows() as u64).collect();
                     // The row groups that are the part's, each by the row it
                     // begins at: told only where the scan is of a part.
@@ -2070,7 +2074,7 @@ impl LogsTable {
         } else {
             let unit_ns = self.time_unit_ns().filter(|_| self.options.row_group_times);
             let pages: Vec<u64> = futures::future::try_join_all(wanted.iter().map(|(file, chosen, _)| async move {
-                let footer = self.footers.get(self.asking().as_ref(), &file.key, file.size).await.with_context(|| format!("read the footer of {}", file.key)).map_err(df)?;
+                let footer = self.footers.of_file(self.asking(), &file.key, file.size).await.with_context(|| format!("read the footer of {}", file.key)).map_err(df)?;
                 let column = footer.file_metadata().schema_descr().columns().iter().position(|column| column.path().string() == col::TIMESTAMP);
                 let groups: Vec<(u64, Place)> = footer
                     .row_groups()

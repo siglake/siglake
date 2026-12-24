@@ -18,7 +18,7 @@ use hyper::{Request, StatusCode};
 use serde_json::{json, Value};
 use siglake::tokens::Tokens;
 
-use super::tests::{endpoint, every_thread_taken, metric, served, settled};
+use super::tests::{endpoint, every_thread_of, get, metric, over_the_wire, post, served, settled};
 use super::{handle, Endpoint, Limits};
 use crate::forms::tests::frames_of;
 use crate::shared::tests::{an_hour_on, asked, asked_at, at, at_three_versions, gave, given, held_to, of_streams, opened, order_of, planned, planned_of, reader, said, sorted, time, uncut, work, Order, GATHERED, ROWS};
@@ -804,7 +804,8 @@ fn a_part_out_of_time_is_a_question_that_failed_however_late_its_reading_ends() 
         assert!(reply.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&reply));
         // The reply has begun. From here no thread is free to end the reading: the time is said to be over,
         // and counted so, before the reading is ended for it, and it was not yet said when both were taken.
-        let taken = every_thread_taken(&questions, 2);
+        let parts = peer.parts_on.get().unwrap();
+        let taken = every_thread_of(parts, parts.metrics().num_workers());
         let in_time = metric(&peer, "siglake_query_questions_out_of_time") == 0;
         asker.read_to_end(&mut reply).unwrap();
         let said = String::from_utf8_lossy(&reply);
@@ -1340,6 +1341,111 @@ fn a_part_whose_asker_went_while_its_reply_came_gives_back_every_place_it_had() 
     assert_eq!((metric(&reader, "siglake_query_questions"), metric(&reader, "siglake_query_questions_failed"), metric(&reader, "siglake_query_questions_refused")), (2, 0, 2));
     questions.shutdown_timeout(Duration::from_secs(2));
     std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `holds(text)`, which gives its text back once it is let: a step that
+/// keeps its thread for as long as the test says, as one does whose work
+/// over a batch of rows takes minutes.
+#[derive(Debug, Clone, Default)]
+struct Holds(Arc<Held>);
+
+#[derive(Debug, Default)]
+struct Held {
+    /// How many threads are held now, and whether they are let go.
+    threads: std::sync::atomic::AtomicUsize,
+    let_go: std::sync::atomic::AtomicBool,
+}
+
+impl PartialEq for Holds {
+    fn eq(&self, other: &Holds) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Holds {}
+
+impl std::hash::Hash for Holds {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for Holds {
+    fn name(&self) -> &str {
+        "holds"
+    }
+
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        static ANY: std::sync::LazyLock<datafusion::logical_expr::Signature> = std::sync::LazyLock::new(|| datafusion::logical_expr::Signature::any(1, datafusion::logical_expr::Volatility::Immutable));
+        &ANY
+    }
+
+    fn return_type(&self, of: &[datafusion::arrow::datatypes::DataType]) -> datafusion::error::Result<datafusion::arrow::datatypes::DataType> {
+        Ok(of[0].clone())
+    }
+
+    fn invoke_with_args(&self, args: datafusion::logical_expr::ScalarFunctionArgs) -> datafusion::error::Result<datafusion::logical_expr::ColumnarValue> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.0.threads.fetch_add(1, SeqCst);
+        while !self.0.let_go.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.0.threads.fetch_sub(1, SeqCst);
+        Ok(args.args[0].clone())
+    }
+}
+
+/// Parts of a question whose step keeps its thread for minutes take the
+/// threads that parts have at the reader they are asked of, and none of
+/// those it answers its own askers with, long questions and others: those
+/// are answered meanwhile, by what the parts were reading as well, and what
+/// the reader says of itself says which threads are held.
+#[test]
+fn parts_that_do_not_give_their_threads_back_take_none_of_the_readers_own_askers() {
+    let dir = std::env::temp_dir().join(format!("siglake-parts-hold-{}", std::process::id()));
+    drop(tokio::runtime::Runtime::new().unwrap().block_on(reader(&dir)));
+    for threads_of_parts in [1, 2] {
+        // Nothing of the table is read yet, and long questions have a thread of their own.
+        let lanes = crate::lanes::Settings { long_rows: 1, threads: 1, ..crate::lanes::Settings::default() };
+        let logs = format!("file://{}", dir.join("logs").display());
+        let engine = Engine::with_catalog(&[("logs".to_string(), logs)], &crate::Options { lanes, ..of_streams(4) }, None).unwrap();
+        let holds = Holds::default();
+        engine.ctx.register_udf(holds.clone().into());
+        let asked = told(Endpoint::new(Arc::new(engine), None, true, Limits::default()));
+        asked.threads_of_parts(threads_of_parts);
+        let (at, questions) = served(asked.clone(), 2);
+        let held = "select service_name, count(*) as n from logs where holds(body) <> 'x' group by service_name";
+        let mut askers = Vec::new();
+        for part in 0..2 {
+            let asks = body(held, &said(part, 2, when(), &BTreeMap::new()));
+            let mut asker = std::net::TcpStream::connect(at).unwrap();
+            std::io::Write::write_all(&mut asker, format!("POST /api/v1/sql HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n{PEER}: {SECRET}\r\ncontent-length: {}\r\n\r\n{asks}", asks.len()).as_bytes()).unwrap();
+            askers.push(asker);
+        }
+        // Every thread that parts have is held, and no other comes to be.
+        let threads = || holds.0.threads.load(std::sync::atomic::Ordering::SeqCst);
+        let began = Instant::now();
+        while threads() < threads_of_parts && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(threads(), threads_of_parts);
+        // The reader's own askers are answered: a short question and a long one, of the rows the parts read.
+        for sql in ["select count(*) as n from logs where body <> 'x'", "select service_name, count(*) as n from logs where body <> 'x' group by service_name"] {
+            let reply = over_the_wire(at, post("application/json", &json!({"query": sql, "timeout_ms": 10_000}).to_string()));
+            assert!(reply.starts_with("HTTP/1.1 200"), "with {threads_of_parts} threads for parts: {sql}: {reply}");
+        }
+        assert!(over_the_wire(at, get("/healthz")).starts_with("HTTP/1.1 200"));
+        // Those that asked for the parts go, and the parts' threads are held as they were.
+        drop(askers);
+        let said = over_the_wire(at, get("/metrics"));
+        for line in [format!("siglake_query_parts_threads {threads_of_parts}"), "siglake_query_questions_left_at_work 0".into()] {
+            assert!(said.lines().any(|said| said == line), "{line} in {said}");
+        }
+        holds.0.let_go.store(true, std::sync::atomic::Ordering::SeqCst);
+        questions.shutdown_timeout(Duration::from_secs(5));
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

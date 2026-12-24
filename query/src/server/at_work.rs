@@ -414,7 +414,7 @@ mod tests {
         for _ in 0..3 {
             let question = endpoint.served.begin(endpoint.limits.at_once).unwrap();
             let (kept, begun) = (kept.0.clone(), begun.clone());
-            asked.push(endpoint.begin_asked("select 1".to_string(), Some(question.stands_aside()), async move {
+            asked.push(endpoint.begin_asked("select 1".to_string(), Some(question.stands_aside()), false, async move {
                 let _question = question;
                 begun.fetch_add(1, SeqCst);
                 while kept.load(SeqCst) {
@@ -454,7 +454,7 @@ mod tests {
         let asked: Vec<_> = (0..2)
             .map(|_| {
                 let (kept, begun) = (kept.0.clone(), begun.clone());
-                endpoint.begin_asked("select 1".to_string(), None, async move {
+                endpoint.begin_asked("select 1".to_string(), None, false, async move {
                     begun.fetch_add(1, SeqCst);
                     while kept.load(SeqCst) {
                         std::thread::sleep(Duration::from_millis(1));

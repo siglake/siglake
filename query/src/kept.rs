@@ -20,7 +20,7 @@
 //! question's words before that).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
@@ -140,7 +140,7 @@ impl CatalogProvider for Namespaces {
                     if asked.len() >= UNFOUND {
                         asked.retain(|_, known| Arc::strong_count(known) > 1 || !known.found.lock().expect("the namespace's tables").is_empty());
                     }
-                    let made = Arc::new(Namespace { name: name.to_string(), finder: self.finder.clone(), found: Mutex::new(HashMap::new()), finding: tokio::sync::Mutex::new(()) });
+                    let made = Arc::new_cyclic(|me| Namespace { me: me.clone(), name: name.to_string(), finder: self.finder.clone(), found: Mutex::new(HashMap::new()), finding: tokio::sync::Mutex::new(()) });
                     asked.insert(name.to_string(), made.clone());
                     made
                 }
@@ -207,6 +207,7 @@ impl SchemaProvider for Both {
 
 /// One namespace of the catalog, as a question's schema.
 struct Namespace {
+    me: Weak<Namespace>,
     name: String,
     finder: Arc<Finder>,
     found: Mutex<HashMap<String, Arc<LogsTable>>>,
@@ -226,7 +227,21 @@ impl Namespace {
         self.found.lock().expect("the namespace's tables").get(table).cloned()
     }
 
+    /// [`Namespace::find`], for a question: another that names the table
+    /// waits for the one that looks for it ([`crate::home`]).
+    async fn found_at_home(&self, table: &str) -> anyhow::Result<Option<Arc<LogsTable>>> {
+        match self.me.upgrade().filter(|_| crate::home::is_away()) {
+            Some(me) => {
+                let table = table.to_string();
+                crate::home::at_home(async move { me.find(&table).await }).await?
+            }
+            None => self.find(table).await,
+        }
+    }
+
     async fn find(&self, table: &str) -> anyhow::Result<Option<Arc<LogsTable>>> {
+        #[cfg(test)]
+        assert!(!crate::home::is_away(), "a table that others may wait for is looked for at home");
         let _finding = self.finding.lock().await;
         if let Some(table) = self.had(table) {
             return Ok(Some(table));
@@ -256,7 +271,7 @@ impl SchemaProvider for Namespace {
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>, DataFusionError> {
         let table = match self.had(name) {
             Some(table) => Some(table),
-            None => match self.find(name).await {
+            None => match self.found_at_home(name).await {
                 Ok(table) => table,
                 Err(err) => {
                     // Said in full, and still known for the catalog being
@@ -277,8 +292,8 @@ impl SchemaProvider for Namespace {
         // first, forty-eight at once of a reader just started, each scanned
         // its 500 million rows, and a reader given 8 GiB was killed within
         // four seconds. Read once, whoever asks first; the others wait.
-        if let Some(table) = &table {
-            table.load().await?;
+        if let Some(table) = table.clone() {
+            crate::home::at_home(async move { table.load().await }).await.map_err(|gone| DataFusionError::External(Box::new(gone)))??;
         }
         Ok(table.map(|table| table as Arc<dyn TableProvider>))
     }

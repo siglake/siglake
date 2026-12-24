@@ -525,6 +525,11 @@ pub struct Counted {
     /// Ranged reads out at once, over every question: a read past so many
     /// waits for one of them to finish. `None`: as many as are asked for.
     gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// As many again for what parts of other readers' questions read where
+    /// they are answered ([`crate::home`]): one that is being read when
+    /// the threads of the parts are all in long turns keeps its place
+    /// until they are not.
+    gate_of_parts: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 /// A table's store as one question's scan reads it: each read says whose
@@ -1172,7 +1177,7 @@ impl Drop for Giving {
 
 impl Counted {
     pub fn new(inner: Arc<dyn ObjectStore>, reads: Arc<Reads>) -> Self {
-        Counted { inner, reads, second_after: None, allowance: AtomicI64::new(ALLOWANCE_MAX), earns: READ_EARNS, most: ALLOWANCE_MAX, sooner: None, pace: None, gate: None }
+        Counted { inner, reads, second_after: None, allowance: AtomicI64::new(ALLOWANCE_MAX), earns: READ_EARNS, most: ALLOWANCE_MAX, sooner: None, pace: None, gate: None, gate_of_parts: None }
     }
 
     /// Send ranged reads no faster than `bytes_a_second`, after a first
@@ -1183,7 +1188,8 @@ impl Counted {
 
     /// Keep no more than `reads` ranged reads out at once. 0: no bound.
     pub fn with_at_once(self, reads: usize) -> Self {
-        Counted { gate: (reads > 0).then(|| Arc::new(tokio::sync::Semaphore::new(reads))), ..self }
+        let gate = || (reads > 0).then(|| Arc::new(tokio::sync::Semaphore::new(reads)));
+        Counted { gate: gate(), gate_of_parts: gate(), ..self }
     }
 
     /// Send a ranged read again when it has not finished after `after`.
@@ -1353,7 +1359,7 @@ impl ObjectStore for Counted {
         // turned away there, or let go of while it waits there, is not
         // sent, and is no request.
         self.reads.gets.fetch_add(1, Relaxed);
-        let _turn = match &self.gate {
+        let _turn = match if crate::home::is_away() { &self.gate_of_parts } else { &self.gate } {
             Some(gate) if ranged => gate.acquire().await.ok(),
             _ => None,
         };
