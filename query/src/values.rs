@@ -489,6 +489,12 @@ mod tests {
                 (1.0, format!("select count(*) from range(0, 9) where value in ({})", (1..=30_000).map(|n| format!("${n}")).collect::<Vec<_>>().join(", ")), (1..=30_000).map(|n| number(&n.to_string())).collect(), Some("too large to be planned")),
                 // A text that is put into another at every step.
                 (10.0, withs(14, "a || $1 || a", "select max(length(a)) from").replace("value as a", "cast(value as varchar) as a"), vec![text("x")], Some("texts or lists that each hold what a column has")),
+                // A text as long as it is told to be, by itself, of each row and under a digest.
+                (10.0, "select length(repeat($1, $2)) as n".to_string(), vec![text("x"), number("2147483648")], Some("string size overflow on repeat")),
+                (10.0, "select max(length(repeat($1, value + $2))) as n from range(0, 9)".to_string(), vec![text("x"), number("2147483648")], Some("string size overflow on repeat")),
+                (10.0, "select length(lpad($1, $2, $3)) as n".to_string(), vec![text("x"), number("2147483648"), text("y")], Some("lpad requested length")),
+                (10.0, "select md5(repeat(repeat($1, $2), $3)) as d".to_string(), vec![text("x"), number("65536"), number("32768")], Some("string size overflow on repeat")),
+                (10.0, "select length(repeat($1, $2)) as n".to_string(), vec![text("x"), number("20000")], None),
             ] {
                 let engine = engine(seconds);
                 let (apart, whole) = (asked(&engine, &sql, &values).await, asked(&engine, &written(&sql, &values), &[]).await);
