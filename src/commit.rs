@@ -358,6 +358,11 @@ pub fn spawn_committer(
                                     }
                                 }
                             }
+                            // And the lists of its files an earlier release
+                            // left without a sum have one from here on.
+                            if let Err(err) = table.seal().await {
+                                eprintln!("the table's lists of files stay as they are for now: {err:#}");
+                            }
                             let (store, cfg, metrics, shape) = (store.clone(), cfg.clone(), metrics.clone(), table.options().shape);
                             upkeep = Some(tokio::spawn(async move { crate::upkeep::run_counted(&store, shape, &cfg, &metrics).await }));
                         }

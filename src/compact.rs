@@ -948,6 +948,11 @@ async fn tidy(table: &mut Table, cfg: &UpkeepConfig, merger: &Merger, metrics: &
             }
         }
     }
+    // And the lists of its files an earlier release left without a sum have
+    // one from here on.
+    if let Err(err) = table.seal().await {
+        eprintln!("the table's lists of files stay as they are for now: {err:#}");
+    }
     let (store, cfg, metrics, shape) = (table.store().clone(), cfg.clone(), metrics.clone(), table.options().shape);
     *look_over = Some(tokio::spawn(async move { crate::upkeep::run_counted(&store, shape, &cfg, &metrics).await }));
 }

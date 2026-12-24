@@ -345,14 +345,44 @@ pub struct ManifestRef {
 impl ManifestRef {
     /// Refuse the bytes read of this manifest when they are not as many as
     /// its list says. A manifest the store gives short, ending where its
-    /// header ends, is a whole container of no files. Not held to it yet: a
-    /// gathered manifest whose list of files beside it is gone or cannot be
-    /// read, which [`gathered_files`] reads with no look at its length.
+    /// header ends, is a whole container of no files.
     fn whole(&self, bytes: &[u8]) -> Result<()> {
-        if bytes.len() as i64 != self.length {
-            bail!("the manifest {} is {} bytes and its manifest list says {}", self.path, bytes.len(), self.length);
-        }
-        Ok(())
+        whole(&self.path, bytes, self.length)
+    }
+
+    /// Refuse `files` as those the manifest lists when they are not as many,
+    /// or not of as many rows, as its list says.
+    fn counts<'a>(&self, files: impl IntoIterator<Item = &'a LiveFile>) -> Result<()> {
+        let (count, rows) = (i64::from(self.added_files) + i64::from(self.existing_files), self.added_rows + self.existing_rows);
+        counts(&self.path, files, count as u64, rows as u64)
+    }
+}
+
+/// What the store has under a manifest's name is not what the version that
+/// names it says of it.
+#[derive(Debug)]
+struct NotAsSaid(String);
+
+impl std::fmt::Display for NotAsSaid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotAsSaid {}
+
+fn whole(manifest: &str, bytes: &[u8], length: i64) -> Result<()> {
+    match bytes.len() as i64 == length {
+        true => Ok(()),
+        false => Err(NotAsSaid(format!("the manifest {manifest} is {} bytes and its manifest list says {length}", bytes.len())).into()),
+    }
+}
+
+fn counts<'a>(manifest: &str, files: impl IntoIterator<Item = &'a LiveFile>, count: u64, rows: u64) -> Result<()> {
+    let (listed, of) = files.into_iter().fold((0u64, 0u64), |(files, rows), file| (files + 1, rows.wrapping_add(file.rows)));
+    match (listed, of) == (count, rows) {
+        true => Ok(()),
+        false => Err(NotAsSaid(format!("the manifest {manifest} lists {listed} files of {of} rows, and the version that names it says {count} of {rows}")).into()),
     }
 }
 
@@ -857,13 +887,33 @@ struct FilePart {
 /// frame of zstd that ends with a sum of what it holds. Whatever reads such
 /// a frame compares the two, every release of this program among it, so a
 /// list with a bit of it changed is no list to anyone. Up to 1.0.2 there was
-/// no sum, and a changed bit could make a file's smallest time another: the
-/// file was then passed over by the questions that wanted it. Such a list is
-/// read as it was, and has a sum once it is written again.
+/// no sum, and a changed bit could make a file's smallest time another, and
+/// the questions that wanted the file passed it over; or its name, and
+/// upkeep deleted the file as one no version names. Who may go by such a
+/// list is [`Lists`].
 fn list_frame(json: &[u8]) -> Result<Vec<u8>> {
     let mut frame = zstd::bulk::Compressor::new(3)?;
     frame.set_parameter(zstd::zstd_safe::CParameter::ChecksumFlag(true))?;
     Ok(frame.compress(json)?)
+}
+
+/// Whether a list of files ends with a sum, by the bit of the frame's
+/// header that says so. A list that has the bit by damage has no sum behind
+/// it, and cannot be read.
+fn has_sum(frame: &[u8]) -> bool {
+    frame.get(4).is_some_and(|header| header & 4 != 0)
+}
+
+/// Which lists of files are gone by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Lists {
+    /// Any that can be read: a reader, which writes nothing and deletes
+    /// nothing. The list is what spares it the table's manifests.
+    Any,
+    /// Those with a sum: upkeep, whose word a delete is, and a writer, whose
+    /// next list has a sum and would vouch for what it took from one that
+    /// has none. Where there is no such list the manifests are read.
+    Summed,
 }
 
 /// The text of a stored list of files. A list says the name of each of its
@@ -890,7 +940,18 @@ fn sound<T>(store: &Store, what: std::fmt::Arguments<'_>, decoded: Result<T>) ->
     decoded.map_err(|err| LISTS_PASSED_OVER.more(format_args!("{what} of {} cannot be read, and what else says the same is read instead: {err:#}", store.url))).ok()
 }
 
+/// A list without a sum and the manifest it is of are both there, and say
+/// different things: counted and said, and the manifest's word is taken,
+/// which is what every other program that reads the table goes by.
+fn differ(store: &Store, manifest: &str) {
+    LISTS_PASSED_OVER.more(format_args!("a list of the files of {manifest} that an earlier release wrote, without a sum, and the manifest itself do not say the same, in {}: one of the two is damaged, and the manifest is gone by", store.url));
+}
+
 impl FilePart {
+    fn of(store: &Store, files: &[LiveFile]) -> FilePart {
+        FilePart { format: FILE_LIST_FORMAT, files: files.iter().map(|file| ListedFile::of(store, file)).collect() }
+    }
+
     fn encode(&self) -> Result<Vec<u8>> {
         list_frame(&serde_json::to_vec(self)?)
     }
@@ -919,7 +980,50 @@ pub fn part_name(manifest: &str) -> Option<String> {
     manifest.strip_suffix(".avro").filter(|_| is_gathered(manifest)).map(|name| format!("{name}.files.json.zst"))
 }
 
-type GatheredFiles = std::sync::Mutex<HashMap<String, Arc<Vec<LiveFile>>>>;
+/// A gathered manifest as a version names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatheredRef {
+    /// Relative to the table's location.
+    pub path: String,
+    /// The files it lists and their rows, as the version says.
+    pub files: u64,
+    pub rows: u64,
+    /// Its bytes, where the version's manifest list was read: a file list
+    /// does not say.
+    pub length: Option<i64>,
+}
+
+impl GatheredRef {
+    fn of(store: &Store, manifest: &ManifestRef) -> Result<GatheredRef> {
+        Ok(GatheredRef {
+            path: inside(store, &manifest.path)?,
+            files: (i64::from(manifest.added_files) + i64::from(manifest.existing_files)) as u64,
+            rows: (manifest.added_rows + manifest.existing_rows) as u64,
+            length: Some(manifest.length),
+        })
+    }
+}
+
+/// The files of a gathered manifest, as this process has read them.
+#[derive(Clone)]
+struct Gathered {
+    files: Arc<Vec<LiveFile>>,
+    beside: Beside,
+}
+
+/// What the store has beside a gathered manifest, see [`FilePart`].
+#[derive(Clone, Copy, PartialEq)]
+enum Beside {
+    /// A list with a sum, which the files are from.
+    Summed,
+    /// A list without one, which the files are from: a reader's.
+    Unsummed,
+    /// None that is gone by. The files are from the manifest, and whoever
+    /// writes the table writes the list again, see [`Table::seal_gathered`].
+    Wanting,
+}
+
+type GatheredFiles = std::sync::Mutex<HashMap<String, Gathered>>;
 
 /// The files of the gathered manifests this process has read, by each
 /// manifest's location. A manifest never changes.
@@ -928,27 +1032,43 @@ fn gathered_cache() -> &'static GatheredFiles {
     READ.get_or_init(Default::default)
 }
 
-/// The files of the gathered manifest at `path`, its location in full:
-/// from what this process has read, else from the list beside it, else
-/// from the manifest itself. `None` when the store has neither.
-async fn gathered_files(store: &Store, path: &str, shape: Shape) -> Result<Option<Arc<Vec<LiveFile>>>> {
-    if let Some(files) = gathered_cache().lock().expect("gathered files").get(path) {
-        return Ok(Some(files.clone()));
+/// The files of a gathered manifest: from what this process has read, else
+/// from the list beside it, if that is one of `lists`, else from the
+/// manifest itself. `None` when the store has neither, and an error
+/// ([`NotAsSaid`]) when what it has is not of as many files and rows as
+/// `manifest` says.
+async fn gathered_files(store: &Store, manifest: &GatheredRef, shape: Shape, lists: Lists) -> Result<Option<Arc<Vec<LiveFile>>>> {
+    let url = store.url_for(&manifest.path);
+    let as_said = |files: &[LiveFile]| counts(&manifest.path, files, manifest.files, manifest.rows);
+    if let Some(read) = gathered_cache().lock().expect("gathered files").get(&url).filter(|read| lists == Lists::Any || read.beside != Beside::Unsummed) {
+        return as_said(&read.files).map(|()| Some(read.files.clone()));
     }
-    let relative = inside(store, path)?;
-    let part = match part_name(&relative) {
-        Some(part) => get(store, &store.key(&part)).await?.and_then(|bytes| sound(store, format_args!("the list {part}"), FilePart::decode(&bytes))).filter(|part| readable(part.format)),
+    // What the list beside it says, and whether it has a sum.
+    let part = match part_name(&manifest.path) {
+        Some(part) => get(store, &store.key(&part)).await?.and_then(|bytes| {
+            let listed = sound(store, format_args!("the list {part}"), FilePart::decode(&bytes)).filter(|part| readable(part.format))?;
+            Some((has_sum(&bytes), listed.files.into_iter().map(|file| file.live(store)).collect::<Vec<_>>()))
+        }),
         None => None,
     };
-    let files: Vec<LiveFile> = match part {
-        Some(part) => part.files.into_iter().map(|file| file.live(store)).collect(),
-        None => match get(store, &store.key(&relative)).await? {
-            Some(bytes) => decode_manifest(&bytes, shape)?,
-            None => return Ok(None),
-        },
+    let read = match part {
+        Some((true, files)) => Gathered { files: Arc::new(files), beside: Beside::Summed },
+        Some((false, files)) if lists == Lists::Any => Gathered { files: Arc::new(files), beside: Beside::Unsummed },
+        part => {
+            let Some(bytes) = get(store, &store.key(&manifest.path)).await? else { return Ok(None) };
+            if let Some(length) = manifest.length {
+                whole(&manifest.path, &bytes, length)?;
+            }
+            let files = decode_manifest(&bytes, shape)?;
+            if part.is_some_and(|(_, said)| said != files) {
+                differ(store, &manifest.path);
+            }
+            Gathered { files: Arc::new(files), beside: Beside::Wanting }
+        }
     };
-    let files = Arc::new(files);
-    gathered_cache().lock().expect("gathered files").insert(path.to_string(), files.clone());
+    as_said(&read.files)?;
+    let files = read.files.clone();
+    gathered_cache().lock().expect("gathered files").insert(url, read);
     Ok(Some(files))
 }
 
@@ -1060,21 +1180,30 @@ impl FileList {
     /// gathered manifest are read from the object beside it unless this
     /// process has read them. `None` when they are not to be had, or are
     /// not as many files and rows as the list says.
-    async fn groups(&mut self, store: &Store, shape: Shape) -> Result<Option<Vec<(String, Arc<Vec<LiveFile>>)>>> {
+    async fn groups(&mut self, store: &Store, shape: Shape, lists: Lists) -> Result<Option<Vec<(String, Arc<Vec<LiveFile>>)>>> {
         let manifests = std::mem::take(&mut self.manifests);
         let mut fetches: Vec<BoxFuture<'static, Result<Option<Arc<Vec<LiveFile>>>>>> = Vec::new();
-        for manifest in manifests.iter().filter(|manifest| manifest.apart.is_some()) {
-            let (store, path) = (store.clone(), lengthen(store, &manifest.path));
-            fetches.push(async move { gathered_files(&store, &path, shape).await }.boxed());
+        for manifest in &manifests {
+            let Some((files, rows)) = manifest.apart else { continue };
+            let (store, gathered) = (store.clone(), GatheredRef { path: inside(store, &manifest.path)?, files, rows, length: None });
+            fetches.push(
+                async move {
+                    match gathered_files(&store, &gathered, shape, lists).await {
+                        Err(err) if err.is::<NotAsSaid>() => Ok(None),
+                        read => read,
+                    }
+                }
+                .boxed(),
+            );
         }
         let mut apart = stream::iter(fetches).buffered(64).try_collect::<Vec<_>>().await?.into_iter();
         let mut groups = Vec::with_capacity(manifests.len());
         for manifest in manifests {
             let path = lengthen(store, &manifest.path);
             let files = match manifest.apart {
-                Some((count, rows)) => match apart.next().flatten() {
-                    Some(files) if files.len() as u64 == count && files.iter().map(|f| f.rows).sum::<u64>() == rows => files,
-                    _ => return Ok(None),
+                Some(_) => match apart.next().flatten() {
+                    Some(files) => files,
+                    None => return Ok(None),
                 },
                 None => Arc::new(manifest.files.into_iter().map(|f| f.live(store)).collect()),
             };
@@ -1092,7 +1221,7 @@ impl FileList {
         if self.shape != shape.to_string() {
             bail!("the table at {} does not have the columns of the {shape} shape", store.url);
         }
-        let Some(groups) = self.groups(store, shape).await? else {
+        let Some(groups) = self.groups(store, shape, Lists::Any).await? else {
             eprintln!("the file list of version {} of {} names files listed apart that cannot be read, reading the manifests instead", self.version, store.url);
             return Ok(None);
         };
@@ -1366,7 +1495,7 @@ async fn manifests_snapshot(store: &Store, shape: Shape, newest: Option<(u64, By
     let (positions, fields) = (index_positions(&doc), index_fields(&doc));
     let packs: Vec<PackRef> = term_packs(&doc).into_iter().map(|pack| PackRef { path: lengthen(store, &pack.path), ..pack }).collect();
     let state = TableState { version, doc, manifests: Vec::new(), aggregates: None, location: None };
-    let Some(snapshot) = state.current_snapshot() else {
+    let Some(snapshot) = state.its_snapshot(&store.url)? else {
         return Ok(Some(Snapshot { version, snapshot_id: -1, rows: 0, files: Vec::new(), positions, fields, listed: false, packs }));
     };
     let snapshot_id = snapshot.get("snapshot-id").and_then(Value::as_i64).unwrap_or(-1);
@@ -1445,6 +1574,22 @@ impl TableState {
     fn current_snapshot(&self) -> Option<&Value> {
         let id = self.doc.get("current-snapshot-id").and_then(Value::as_i64).filter(|&id| id >= 0)?;
         self.doc.get("snapshots")?.as_array()?.iter().find(|s| s.get("snapshot-id").and_then(Value::as_i64) == Some(id))
+    }
+
+    /// The current snapshot, or `None` of a table that has none yet. A
+    /// version that names snapshots and not the one it says is its current,
+    /// or that says it has one and names none, is refused: a changed bit in
+    /// its document makes one, and taken for an empty table it has upkeep
+    /// delete every file the table holds, and a writer begin it anew.
+    fn its_snapshot(&self, url: &str) -> Result<Option<&Value>> {
+        let current = self.current_snapshot();
+        let says = self.doc.get("current-snapshot-id").and_then(Value::as_i64).filter(|&id| id >= 0);
+        let names = self.doc.get("snapshots").and_then(Value::as_array).map_or(0, Vec::len);
+        match (current, says) {
+            (None, Some(id)) => bail!("version {} of {url} says its snapshot is {id}, and names {names} and not that one", self.version),
+            (None, None) if names > 0 => bail!("version {} of {url} names {names} snapshots, and does not say which is its current", self.version),
+            _ => Ok(current),
+        }
     }
 
     fn total(&self, key: &str) -> u64 {
@@ -1703,6 +1848,13 @@ pub struct Table {
     /// The files of the manifests this handle has written or read, by the
     /// manifest's location. A manifest never changes.
     listed: HashMap<String, Arc<Vec<LiveFile>>>,
+    /// What a list without a sum says of the manifests this handle has not
+    /// read yet, by each manifest's location: held against the manifest
+    /// when that is read, and gone by for nothing else.
+    unsummed: HashMap<String, Vec<LiveFile>>,
+    /// The version whose lists of files this handle has written, or found
+    /// to have a sum, see [`Table::seal`].
+    sealed: Option<u64>,
     /// The most files a file list is written for, see [`FILE_LIST_MAX_FILES`].
     list_max: usize,
     /// How long a snapshot stays in the metadata after another has taken
@@ -1945,7 +2097,7 @@ impl Table {
                 if stored != partition_fields {
                     bail!("the table at {} is not divided the way --partition {partition} divides it", store.url);
                 }
-                let mut table = Table { store, state, options, listed: HashMap::new(), list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None };
+                let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None };
                 table.take_file_list().await;
                 return Ok(table);
             }
@@ -1983,7 +2135,7 @@ impl Table {
             match made.landed {
                 true => {
                     let state = TableState { version: 1, doc, manifests: Vec::new(), aggregates: None, location: made.location };
-                    let mut table = Table { store, state, options, listed: HashMap::new(), list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None };
+                    let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None };
                     table.publish().await;
                     return Ok(table);
                 }
@@ -2604,7 +2756,7 @@ impl Table {
                 .map(|r| r.trim_start_matches('/').to_string())
                 .with_context(|| format!("{url} is outside the table location"))
         };
-        let list = state.current_snapshot().and_then(|s| s.get("manifest-list")?.as_str().map(str::to_owned));
+        let list = state.its_snapshot(&store.url)?.and_then(|s| s.get("manifest-list")?.as_str().map(str::to_owned));
         let aggregates = state.current_snapshot().and_then(|s| s.get("summary")?.get(SUMMARY_KEY)?.as_str().map(str::to_owned));
         let manifests = async {
             match &list {
@@ -2659,7 +2811,7 @@ impl Table {
                         // fraction of its size, and once for this process
                         // however many handles ask.
                         match is_gathered(&manifest.path) {
-                            true => gathered_files(&store, &manifest.path, shape).await?.with_context(|| format!("manifest {} is missing", manifest.path)),
+                            true => gathered_files(&store, &GatheredRef::of(&store, &manifest)?, shape, Lists::Summed).await?.with_context(|| format!("manifest {} is missing", manifest.path)),
                             false => manifest_files(&store, &manifest, shape).await.map(Arc::new),
                         }
                     }
@@ -2668,8 +2820,12 @@ impl Table {
             }
             let fetched: Vec<Arc<Vec<LiveFile>>> = stream::iter(fetches).buffered(256).try_collect().await?;
             for (manifest, files) in missing.into_iter().zip(fetched) {
+                if self.unsummed.remove(&manifest.path).is_some_and(|said| said != *files) {
+                    differ(&self.store, &manifest.path);
+                }
                 self.listed.insert(manifest.path, files);
             }
+            self.unsummed = HashMap::new();
         }
         if self.listed.len() > self.state.manifests.len() {
             let current: HashSet<&str> = self.state.manifests.iter().map(|m| m.path.as_str()).collect();
@@ -2690,6 +2846,9 @@ impl Table {
     /// Returns its size: zero when the table has too many files for one.
     pub async fn put_file_list(&mut self) -> Result<u64> {
         let groups = self.list_files().await?;
+        if let Err(err) = self.seal_gathered().await {
+            eprintln!("the lists beside the gathered manifests of {} were not looked at: {err:#}", self.store.url);
+        }
         // What the list holds itself: the files of a gathered manifest are
         // listed beside the manifest, and the list says how many.
         let held: usize = self.state.manifests.iter().zip(&groups).filter(|(m, _)| !is_gathered(&m.path)).map(|(_, files)| files.len()).sum();
@@ -2703,6 +2862,7 @@ impl Table {
             if let (Err(err), true) = (said, self.store.again.is_some()) {
                 eprintln!("the name of the file list was not made to say that version {} has none: {err:#}", self.state.version);
             }
+            self.sealed = Some(self.state.version);
             return Ok(0);
         }
         let store = &self.store;
@@ -2737,24 +2897,81 @@ impl Table {
         if let Err(err) = current {
             eprintln!("the file list of version {} was not written under its fixed name: {err:#}", self.state.version);
         }
+        self.sealed = Some(self.state.version);
         Ok(size)
     }
 
+    /// Write again the list beside each gathered manifest of the current
+    /// version that has none, or one that has no sum or cannot be read
+    /// ([`FilePart`]). Says how many it wrote. One that the store does not
+    /// take is said, and tried again by whoever asks next.
+    async fn seal_gathered(&self) -> Result<u64> {
+        let (store, shape) = (&self.store, self.options.shape);
+        let mut puts: Vec<BoxFuture<'static, bool>> = Vec::new();
+        for manifest in self.state.manifests.iter().filter(|manifest| is_gathered(&manifest.path)) {
+            let gathered = GatheredRef::of(store, manifest)?;
+            let files = gathered_files(store, &gathered, shape, Lists::Summed).await?.with_context(|| format!("manifest {} is missing", manifest.path))?;
+            if gathered_cache().lock().expect("gathered files").get(&manifest.path).is_none_or(|read| read.beside == Beside::Summed) {
+                continue;
+            }
+            let (body, name) = (FilePart::of(store, &files).encode()?, part_name(&gathered.path).expect("the name of a gathered manifest"));
+            let (store, url) = (store.clone(), manifest.path.clone());
+            puts.push(
+                async move {
+                    let put = store.store.put(&store.key(&name), PutPayload::from(body)).await;
+                    match &put {
+                        Ok(_) => {
+                            if let Some(read) = gathered_cache().lock().expect("gathered files").get_mut(&url) {
+                                read.beside = Beside::Summed;
+                            }
+                        }
+                        Err(err) => eprintln!("the list {name} of {} was not written again: {err:#}", store.url),
+                    }
+                    put.is_ok()
+                }
+                .boxed(),
+            );
+        }
+        let written = stream::iter(puts).buffer_unordered(16).collect::<Vec<bool>>().await;
+        Ok(written.into_iter().filter(|written| *written).count() as u64)
+    }
+
+    /// See that the lists of the table's newest version have a sum, those
+    /// beside its gathered manifests too, where a release up to 1.0.2 wrote
+    /// them: [`Table::republish`] on the newest version, once for each
+    /// version this handle has not written the lists of itself. For the
+    /// looks of whoever keeps the table.
+    pub async fn seal(&mut self) -> Result<bool> {
+        if self.sealed == Some(self.state.version) {
+            return Ok(false);
+        }
+        self.refresh().await?;
+        let wrote = self.republish().await?;
+        if !wrote {
+            self.sealed = Some(self.state.version);
+        }
+        Ok(wrote)
+    }
+
     /// Start from the file list of the version this handle has loaded, when
-    /// there is one and it agrees with the manifest list on every manifest's
-    /// files and rows. Otherwise the manifests are read when they are needed.
+    /// there is one, it has a sum and it agrees with the manifest list on
+    /// every manifest's files and rows. Otherwise the manifests are read
+    /// when they are needed.
     async fn take_file_list(&mut self) {
         let Ok(Some(bytes)) = get(&self.store, &file_list_key(&self.store, self.state.version)).await else { return };
         let Some(mut list) = sound(&self.store, format_args!("the file list of version {}", self.state.version), FileList::decode(&bytes)) else { return };
         if !readable(list.format) || list.version != self.state.version || list.manifests.len() != self.state.manifests.len() {
             return;
         }
-        let Ok(Some(groups)) = list.groups(&self.store, self.options.shape).await else { return };
+        if !has_sum(&bytes) {
+            let said = |manifest: ListedManifest| (lengthen(&self.store, &manifest.path), manifest.files.into_iter().map(|file| file.live(&self.store)).collect());
+            self.unsummed = list.manifests.into_iter().filter(|manifest| manifest.apart.is_none()).map(said).collect();
+            return;
+        }
+        let Ok(Some(groups)) = list.groups(&self.store, self.options.shape, Lists::Summed).await else { return };
         let mut listed = HashMap::with_capacity(groups.len());
         for (manifest, (path, files)) in self.state.manifests.iter().zip(groups) {
-            let rows: u64 = files.iter().map(|f| f.rows).sum();
-            let agrees = path == manifest.path && files.len() as i64 == i64::from(manifest.added_files) + i64::from(manifest.existing_files) && rows as i64 == manifest.added_rows + manifest.existing_rows;
-            if !agrees {
+            if path != manifest.path || manifest.counts(files.iter()).is_err() {
                 return;
             }
             listed.insert(manifest.path.clone(), files);
@@ -2763,10 +2980,14 @@ impl Table {
     }
 
     /// Write the hint and the file list again if the list under its fixed
-    /// name is not this version's: a writer that stopped between a commit
-    /// and its file list left an earlier one there, and a table written
-    /// before there was such a list has none. Says whether it wrote.
+    /// name is not this version's, or has no sum: a writer that stopped
+    /// between a commit and its file list left an earlier one there, and a
+    /// table written before there was such a list has none. The lists
+    /// beside the version's gathered manifests first
+    /// ([`Table::seal_gathered`]). Says whether it wrote.
     pub async fn republish(&mut self) -> Result<bool> {
+        let beside = self.seal_gathered().await? > 0;
+        let this_version = |bytes: &[u8]| has_sum(bytes) && FileList::decode(bytes).is_ok_and(|list| readable(list.format) && list.version == self.state.version);
         let key = current_list_key(&self.store);
         if self.store.again.is_none() {
             // In S3 and in a directory, as it has been done since 1.0.0:
@@ -2776,8 +2997,8 @@ impl Table {
             // its hint written again each time, which another writer's
             // may have come after.
             let current = get(&self.store, &key).await?;
-            if current.and_then(|bytes| FileList::decode(&bytes).ok()).is_some_and(|list| readable(list.format) && list.version == self.state.version) {
-                return Ok(false);
+            if current.is_some_and(|bytes| this_version(&bytes)) {
+                return Ok(beside);
             }
             self.publish().await;
             return Ok(true);
@@ -2786,11 +3007,11 @@ impl Table {
         // go: the name is judged when it has gone, which whoever closes
         // the table waits for, and is not written a second time meanwhile.
         if self.store.rewrite_on_its_way(&key).is_some_and(|version| version >= self.state.version) {
-            return Ok(false);
+            return Ok(beside);
         }
         let current = get(&self.store, &key).await?;
         let as_it_should_be = match &current {
-            Some(bytes) if !no_list(bytes) => FileList::decode(bytes).ok().is_some_and(|list| readable(list.format) && list.version == self.state.version),
+            Some(bytes) if !no_list(bytes) => this_version(bytes),
             // It says there is none: so it should, if this version has
             // none. Where the files cannot be counted the name is written
             // again, which counts them itself and says what fails.
@@ -2798,7 +3019,7 @@ impl Table {
             None => false,
         };
         if as_it_should_be {
-            return Ok(false);
+            return Ok(beside);
         }
         // What is there is not what this handle last wrote there, or it
         // would be this version's: the handle asks what is there before it
@@ -2973,6 +3194,7 @@ impl Table {
         for (source, bytes) in sources.iter().zip(&fetched) {
             source.whole(bytes)?;
             let (indexed, listed) = manifest_entries(&read_container(bytes)?, shape)?;
+            source.counts(listed.iter().map(|entry| &entry.file))?;
             for entry in listed {
                 // An entry that added its file left its numbers to the list.
                 let kept = Kept {
@@ -3028,7 +3250,7 @@ impl Table {
             };
             let files: Vec<LiveFile> = group.into_iter().map(|(_, file)| file).collect();
             let path = gathered_name(&tag, n);
-            let part = FilePart { format: FILE_LIST_FORMAT, files: files.iter().map(|f| ListedFile::of(&self.store, f)).collect() }.encode()?;
+            let part = FilePart::of(&self.store, &files).encode()?;
             let (store, manifest_key, part_key) = (self.store.clone(), self.store.key(&path), self.store.key(&part_name(&path).expect("the name of a gathered manifest")));
             stores.push(
                 async move {
@@ -3178,7 +3400,8 @@ impl Table {
                     let Some(live) = live else { continue };
                     self.listed.insert(entry.path.clone(), live.clone());
                     if is_gathered(&entry.path) {
-                        gathered_cache().lock().expect("gathered files").insert(entry.path.clone(), live.clone());
+                        // The list beside it is in the store, written before the snapshot.
+                        gathered_cache().lock().expect("gathered files").insert(entry.path.clone(), Gathered { files: live.clone(), beside: Beside::Summed });
                     }
                 }
                 let (file_list_ns, file_list_bytes) = self.publish().await;
@@ -3537,7 +3760,9 @@ async fn manifest_files(store: &Store, manifest: &ManifestRef, shape: Shape) -> 
     let relative = path.strip_prefix(store.url.trim_end_matches('/')).map(|r| r.trim_start_matches('/')).with_context(|| format!("{path} is outside the table location"))?;
     let bytes = get(store, &store.key(relative)).await?.with_context(|| format!("manifest {path} is missing"))?;
     manifest.whole(&bytes)?;
-    decode_manifest(&bytes, shape)
+    let files = decode_manifest(&bytes, shape)?;
+    manifest.counts(&files)?;
+    Ok(files)
 }
 
 /// A commit, or a reload after one, that failed and is tried again until
@@ -3643,6 +3868,9 @@ pub enum RefKind {
     /// A manifest, a manifest list, an aggregates object, or the gathered
     /// index files of a commit.
     Metadata,
+    /// The list of a gathered manifest's files beside it, which the table is
+    /// whole without.
+    List,
 }
 
 /// One metadata version of the table and what its current snapshot needs in
@@ -3669,19 +3897,55 @@ pub struct VersionRefs {
     /// Some of what the version names is not in the store, so `objects`
     /// is short of it.
     pub partial: bool,
-    /// The gathered manifests the snapshot has, by their paths relative to
-    /// the location. Each is among `objects`, and so is the list of its
-    /// files beside it; the files themselves are not, see
-    /// [`gathered_refs`]. A gathered manifest never changes, so two
+    /// The gathered manifests the snapshot has. Each is among `objects`,
+    /// and so is the list of its files beside it; the files themselves are
+    /// not, see [`gathered_refs`]. A gathered manifest never changes, so two
     /// versions that both have one both name every file of it.
-    pub gathered: Vec<String>,
+    pub gathered: Vec<GatheredRef>,
+    /// A data file or an index that the snapshot has twice, which no sound
+    /// one has.
+    pub twice: Option<String>,
+    /// Its list of files has no sum, and its manifests were read.
+    pub unsummed: bool,
 }
 
-/// The data files the gathered manifest at `path`, relative to the table's
-/// location, lists and their indexes, as [`VersionRefs::objects`] has the
-/// other files of a version. `None` when the manifest is not in the store.
-pub async fn gathered_refs(store: &Store, shape: Shape, path: &str) -> Result<Option<Vec<(String, RefKind, u64)>>> {
-    let Some(files) = gathered_files(store, &store.url_for(path), shape).await? else { return Ok(None) };
+impl VersionRefs {
+    pub fn gathers(&self, path: &str) -> bool {
+        self.gathered.iter().any(|manifest| manifest.path == path)
+    }
+
+    /// One data file and its index, by their locations.
+    fn name(&mut self, store: &Store, file: &str, size: u64, index: Option<(&str, u64)>) {
+        for (url, kind, size) in [Some((file, RefKind::Data, size)), index.map(|(index, size)| (index, RefKind::Index, size))].into_iter().flatten() {
+            // What lies outside the table's location is not the table's to
+            // keep or to delete.
+            let path = shorten(store, url);
+            if !path.contains("://") && self.objects.insert(path.clone(), (kind, size)).is_some() {
+                self.twice.get_or_insert(path);
+            }
+        }
+    }
+
+    fn name_gathered(&mut self, manifest: GatheredRef) {
+        if let Some(part) = part_name(&manifest.path) {
+            self.objects.insert(part, (RefKind::List, 0));
+        }
+        self.gathered.push(manifest);
+    }
+}
+
+/// The files of the manifests that a look over versions has read, by their
+/// paths. Versions that follow one another have nearly all their manifests
+/// in common, so where a table's lists of files are not gone by each
+/// manifest is still read once.
+#[derive(Clone, Default)]
+pub struct ManifestsRead(HashMap<String, Arc<Vec<LiveFile>>>);
+
+/// The data files a gathered manifest lists and their indexes, as
+/// [`VersionRefs::objects`] has the other files of a version. `None` when
+/// the manifest is not in the store.
+pub async fn gathered_refs(store: &Store, shape: Shape, manifest: &GatheredRef) -> Result<Option<Vec<(String, RefKind, u64)>>> {
+    let Some(files) = gathered_files(store, manifest, shape, Lists::Summed).await? else { return Ok(None) };
     let inside = |url: &str| -> Option<String> { Some(shorten(store, url)).filter(|path| !path.contains("://")) };
     let mut named = Vec::with_capacity(files.len() * 2);
     for file in files.iter() {
@@ -3701,6 +3965,12 @@ pub async fn gathered_refs(store: &Store, shape: Shape, path: &str) -> Result<Op
 /// version. With `objects` false only the metadata is read, and `objects`
 /// is left empty.
 pub async fn version_refs(store: &Store, shape: Shape, version: u64, objects: bool) -> Result<Option<VersionRefs>> {
+    version_refs_after(store, shape, version, objects, &mut ManifestsRead::default()).await
+}
+
+/// The same for one of several versions that follow one another, with the
+/// manifests read of the one before in `read`.
+pub async fn version_refs_after(store: &Store, shape: Shape, version: u64, objects: bool, read: &mut ManifestsRead) -> Result<Option<VersionRefs>> {
     let key = match &store.pointer {
         // Under a catalog a version's file is known once [`versions`] has
         // walked back to it.
@@ -3719,8 +3989,8 @@ pub async fn version_refs(store: &Store, shape: Shape, version: u64, objects: bo
         .and_then(Value::as_array)
         .map(|all| all.iter().map(|s| (s["snapshot-id"].as_i64().unwrap_or(-1), s["timestamp-ms"].as_i64().unwrap_or(0))).collect())
         .unwrap_or_default();
-    let mut refs = VersionRefs { version, written_ms: state.i64_field("last-updated-ms"), made_from_ms: made_from_ms(&state.doc), snapshot_id: -1, snapshots, objects: HashMap::new(), partial: false, gathered: Vec::new() };
-    let Some(snapshot) = state.current_snapshot() else { return Ok(Some(refs)) };
+    let mut refs = VersionRefs { version, written_ms: state.i64_field("last-updated-ms"), made_from_ms: made_from_ms(&state.doc), snapshot_id: -1, snapshots, objects: HashMap::new(), partial: false, gathered: Vec::new(), twice: None, unsummed: false };
+    let Some(snapshot) = state.its_snapshot(&store.url)? else { return Ok(Some(refs)) };
     refs.snapshot_id = snapshot.get("snapshot-id").and_then(Value::as_i64).unwrap_or(-1);
     if !objects {
         return Ok(Some(refs));
@@ -3750,33 +4020,28 @@ pub async fn version_refs(store: &Store, shape: Shape, version: u64, objects: bo
     }
 
     // The version's file list says it all in one object, when it is there,
-    // is this version's and lists the rows its snapshot says the table
-    // holds. A list written from a manifest list the store gave short names
-    // no file, and upkeep would take a file it does not name out of the
-    // store: the manifests are read in its place, as where there is none.
+    // has a sum, is this version's and lists the rows its snapshot says the
+    // table holds. One without a sum may name another file than was
+    // written, and a list written from a manifest list the store gave short
+    // names no file, and upkeep would take a file it does not name out of
+    // the store: the manifests are read in its place, as where there is none.
     // Beside a file list that is believed the manifest list is not read:
     // one that is short is refused below, where the manifests are read.
     if let Some(bytes) = get(store, &file_list_key(store, version)).await? {
-        if let Some(list) = sound(store, format_args!("the file list of version {version}"), FileList::decode(&bytes)) {
+        refs.unsummed = !has_sum(&bytes);
+        if let Some(list) = sound(store, format_args!("the file list of version {version}"), FileList::decode(&bytes)).filter(|_| has_sum(&bytes)) {
             let listed = list.manifests.iter().map(|m| m.apart.map_or_else(|| m.files.iter().map(|f| f.rows).sum::<u64>(), |(_, rows)| rows)).sum::<u64>();
             if readable(list.format) && list.version == version && list.snapshot_id == refs.snapshot_id && listed == list.rows && listed == state.total("total-records") {
                 for manifest in list.manifests {
                     if let Some(path) = inside(&manifest.path) {
-                        if let Some(part) = part_name(&path) {
-                            refs.objects.insert(part, (RefKind::Metadata, 0));
-                            refs.gathered.push(path.clone());
+                        if let Some((files, rows)) = manifest.apart.filter(|_| is_gathered(&path)) {
+                            refs.name_gathered(GatheredRef { path: path.clone(), files, rows, length: None });
                         }
                         refs.objects.insert(path, (RefKind::Metadata, 0));
                     }
-                    for file in manifest.files {
-                        if let Some(path) = inside(&file.path) {
-                            refs.objects.insert(path, (RefKind::Data, file.size));
-                        }
-                        if let Some(ListedIndex::Sized(index, size) | ListedIndex::Tailed(index, size, _)) = file.index {
-                            if let Some(path) = inside(&index) {
-                                refs.objects.insert(path, (RefKind::Index, size));
-                            }
-                        }
+                    for file in &manifest.files {
+                        let index = file.index.as_ref().map(|(ListedIndex::Sized(index, size) | ListedIndex::Tailed(index, size, _))| (index.as_str(), *size));
+                        refs.name(store, &file.path, file.size, index);
                     }
                 }
                 return Ok(Some(refs));
@@ -3791,41 +4056,37 @@ pub async fn version_refs(store: &Store, shape: Shape, version: u64, objects: bo
     };
     let manifests = decode_manifest_list(&bytes)?;
     state.lists_its_rows(&manifests, &store.url)?;
-    let mut fetches: Vec<BoxFuture<'static, Result<Option<Vec<LiveFile>>>>> = Vec::with_capacity(manifests.len());
+    let of_version: HashSet<&str> = manifests.iter().map(|manifest| manifest.path.as_str()).collect();
+    read.0.retain(|path, _| of_version.contains(path.as_str()));
+    let mut fetches: Vec<BoxFuture<'static, Result<Option<(String, Arc<Vec<LiveFile>>)>>>> = Vec::new();
     for manifest in &manifests {
         let Some(path) = inside(&manifest.path) else { continue };
         refs.objects.insert(path.clone(), (RefKind::Metadata, manifest.length.max(0) as u64));
-        if let Some(part) = part_name(&path) {
-            refs.objects.insert(part, (RefKind::Metadata, 0));
-            refs.gathered.push(path);
+        if is_gathered(&path) {
+            refs.name_gathered(GatheredRef::of(store, manifest)?);
+            continue;
+        }
+        if read.0.contains_key(&manifest.path) {
             continue;
         }
         let (store, manifest) = (store.clone(), manifest.clone());
         fetches.push(
             async move {
-                match get(&store, &store.key(&path)).await? {
-                    Some(bytes) => manifest.whole(&bytes).and_then(|()| decode_manifest(&bytes, shape)).map(Some),
-                    None => Ok(None),
-                }
+                let Some(bytes) = get(&store, &store.key(&path)).await? else { return Ok(None) };
+                manifest.whole(&bytes)?;
+                let files = decode_manifest(&bytes, shape)?;
+                manifest.counts(&files)?;
+                Ok(Some((manifest.path, Arc::new(files))))
             }
             .boxed(),
         );
     }
-    let fetched: Vec<Option<Vec<LiveFile>>> = stream::iter(fetches).buffered(64).try_collect().await?;
-    for files in fetched {
-        let Some(files) = files else {
-            refs.partial = true;
-            continue;
-        };
-        for file in files {
-            if let Some(path) = inside(&file.path) {
-                refs.objects.insert(path, (RefKind::Data, file.size));
-            }
-            if let Some(index) = file.index {
-                if let Some(path) = inside(&index.path) {
-                    refs.objects.insert(path, (RefKind::Index, index.size));
-                }
-            }
+    let fetched: Vec<Option<(String, Arc<Vec<LiveFile>>)>> = stream::iter(fetches).buffered(64).try_collect().await?;
+    refs.partial = fetched.iter().any(Option::is_none);
+    read.0.extend(fetched.into_iter().flatten());
+    for files in manifests.iter().filter_map(|manifest| read.0.get(&manifest.path)) {
+        for file in files.iter() {
+            refs.name(store, &file.path, file.size, file.index.as_ref().map(|index| (index.path.as_str(), index.size)));
         }
     }
     Ok(Some(refs))
@@ -5279,7 +5540,7 @@ mod tests {
         // list beside it.
         let refs = version_refs(&store, Shape::Otel, 5, true).await.unwrap().unwrap();
         let relative = inside(&store, &gathered.path).unwrap();
-        assert_eq!(refs.gathered, [relative.clone()]);
+        assert_eq!(refs.gathered.iter().map(|manifest| &manifest.path).collect::<Vec<_>>(), [&relative]);
         assert!(refs.objects.contains_key(&relative) && refs.objects.contains_key(&part));
 
         // A file is taken out from among the others: the manifest is
