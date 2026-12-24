@@ -31,7 +31,7 @@
 //! thousand million rows it may keep ten. It counts what it holds as it goes, and
 //! what it hands on is asked for by [`crate::handed`]. The grouping that takes
 //! that is given fewer rows at a time, for a row is a list of all that one
-//! thread found.
+//! thread found. One that holds its groups alone is [`crate::grown`]'s.
 //!
 //! And a window that gathers makes of each row all that was gathered up to it,
 //! or all its partition has ([`Window`]).
@@ -477,8 +477,13 @@ pub(crate) fn few_rows(plan: Arc<dyn ExecutionPlan>, task: &TaskContext) -> Resu
                 asks &= crate::distinct::is_ours(aggregate);
             }
         }
+        // What it holds is its groups alone: each part of it has as many as the next.
+        let grows = match grouping.filter(|step| !step.group_expr().is_empty()) {
+            Some(step) => step.aggr_expr().iter().map(|aggregate| Ok(!gathers(aggregate) && holds(aggregate)?.is_empty())).collect::<Result<Vec<_>>>()?.iter().all(|plain| *plain),
+            None => false,
+        };
         let mut input = match step.children().as_slice() {
-            [input] if few.is_some() || all.is_some() || hands => Arc::clone(input),
+            [input] if few.is_some() || all.is_some() || hands || grows => Arc::clone(input),
             // The step over it keeps the one it had of one that is not said to be another.
             _ => return Ok(if counted_here { Transformed::yes(step) } else { Transformed::no(step) }),
         };
@@ -493,6 +498,9 @@ pub(crate) fn few_rows(plan: Arc<dyn ExecutionPlan>, task: &TaskContext) -> Resu
             let rooms: Rooms = (0..input.output_partitioning().partition_count()).map(|_| Mutex::default()).collect();
             input = Arc::new(Gathered { input, makes: Arc::new(makes), times, held, left: left.clone(), rooms: rooms.clone() });
             return done(Arc::new(Gathers { grouping: replace_children_if_necessary(step, vec![input])?, rooms }));
+        }
+        if grows {
+            return Ok(Transformed::yes(crate::grown::asks(step, input, &left)?));
         }
         done(replace_children_if_necessary(step, vec![input])?)
     })

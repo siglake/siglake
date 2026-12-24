@@ -16,7 +16,7 @@
 //! What was promised is taken back once it is made or let go of ([`Room`]):
 //! from then on the process is seen to hold it.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -47,6 +47,9 @@ pub fn longest_for(told_mib: Option<u64>, may_count_on: u64) -> u64 {
 /// No more often than this is the allocator asked for what was freed.
 const EVERY: Duration = Duration::from_millis(100);
 
+/// So long is a turn waited for at the most ([`Left::room_in_turn`]).
+const IN_TURN: Duration = Duration::from_secs(5);
+
 /// What a reader has left: one for all its questions.
 #[derive(Debug)]
 pub(crate) struct Left {
@@ -64,11 +67,16 @@ pub(crate) struct Left {
     /// When the allocator was asked last.
     given: Mutex<Option<Instant>>,
     refused: AtomicU64,
+    /// The steps that have room in turn, and what is told when one is done.
+    in_turn: AtomicUsize,
+    done: tokio::sync::Notify,
+    /// Held by the one of them that looks whether there is room.
+    looks: Mutex<()>,
 }
 
 impl Left {
     pub(crate) fn of(full: u64, longest: u64, batch: u64, read: fn() -> u64, give: fn()) -> Arc<Left> {
-        Arc::new(Left { full, read, give, longest, batch, promised: AtomicU64::new(0), given: Mutex::new(None), refused: AtomicU64::new(0) })
+        Arc::new(Left { full, read, give, longest, batch, promised: AtomicU64::new(0), given: Mutex::new(None), refused: AtomicU64::new(0), in_turn: AtomicUsize::new(0), done: tokio::sync::Notify::new(), looks: Mutex::new(()) })
     }
 
     /// The most bytes one value may be of; 0: any.
@@ -100,9 +108,60 @@ impl Left {
     /// Room for `bytes` that `what` is about to make, for as long as what is
     /// given is held. A question that is over is given none.
     pub(crate) fn room(self: &Arc<Self>, what: &str, bytes: u64) -> Result<Room> {
-        let mut room = Room { left: self.clone(), bytes: 0, looked: 0 };
+        let mut room = Room { left: self.clone(), bytes: 0, looked: 0, in_turn: 0 };
         room.more(what, bytes)?;
         Ok(room)
+    }
+
+    /// Room as [`Left::room`] gives it to a step that is one of several alike.
+    /// Where there is none beside what others of them were promised, it is waited
+    /// for until those have made theirs: that takes them milliseconds, and what
+    /// they were promised was the most it could be. One looks at a time, for what is
+    /// asked counts as promised while it is looked whether it is there, and so many
+    /// that look together would each find the others' in the way. It is refused
+    /// where none of them is at it, or [`IN_TURN`] is over.
+    pub(crate) async fn room_in_turn(self: &Arc<Self>, what: &str, bytes: u64) -> Result<Room> {
+        let began = Instant::now();
+        loop {
+            // It is told of whoever is done from before the look on.
+            let done = self.done.notified();
+            let mut room = Room { left: self.clone(), bytes: 0, looked: 0, in_turn: 0 };
+            let (tried, others) = {
+                // Not held while it waits: whoever had it next might wait for a thread to run on.
+                let _looks = self.looks.lock().unwrap_or_else(PoisonError::into_inner);
+                let (tried, others) = (room.tried(bytes)?, self.in_turn.load(SeqCst));
+                if tried.is_ok() {
+                    room.in_turn = 1;
+                    self.in_turn.fetch_add(1, SeqCst);
+                }
+                (tried, others)
+            };
+            match tried {
+                Ok(()) => return Ok(room),
+                Err(_) if others > 0 && began.elapsed() < IN_TURN => {
+                    let _ = tokio::time::timeout(Duration::from_millis(5), done).await;
+                }
+                Err((held, promised)) => return Err(self.refuses(what, bytes, held, promised)),
+            }
+        }
+    }
+
+    fn refuses(&self, what: &str, bytes: u64, held: u64, promised: u64) -> DataFusionError {
+        self.refused.fetch_add(1, Relaxed);
+        DataFusionError::External(Box::new(Refused::Memory(format!(
+            "{what} was to make {} MiB at one time, and the reader has not so much memory left: ask for fewer rows, or for less of each{}the reader holds {} MiB, has promised {} MiB, and may hold {} MiB",
+            bytes.div_ceil(1 << 20),
+            crate::held::OF_ALL,
+            held >> 20,
+            promised >> 20,
+            self.full >> 20
+        ))))
+    }
+
+    /// Whether `bytes` more are there beside what is held and promised, with
+    /// nothing promised for them.
+    pub(crate) fn has(&self, bytes: u64) -> bool {
+        self.full == 0 || (self.read)().saturating_add(self.promised.load(SeqCst)).saturating_add(bytes) <= self.full
     }
 
     /// Whether `promised` bytes are there beside what the process holds. Where
@@ -182,13 +241,21 @@ pub(crate) struct Room {
     bytes: u64,
     /// So many when it was last seen whether they are there.
     looked: u64,
+    /// 1 where others may be waiting for it to be taken back.
+    in_turn: usize,
 }
 
 impl Room {
     /// `bytes` more of it.
     pub(crate) fn more(&mut self, what: &str, bytes: u64) -> Result<()> {
+        self.tried(bytes)?.map_err(|(held, promised)| self.left.refuses(what, bytes, held, promised))
+    }
+
+    /// `bytes` more of it; or what the process holds, and what others were
+    /// promised, where there is not so much beside those.
+    fn tried(&mut self, bytes: u64) -> Result<std::result::Result<(), (u64, u64)>> {
         if self.left.full == 0 || bytes == 0 {
-            return Ok(());
+            return Ok(Ok(()));
         }
         if crate::whose::is_over() {
             return Err(DataFusionError::External(Box::new(crate::held::LetGo)));
@@ -200,21 +267,13 @@ impl Room {
         self.bytes += bytes;
         // What is little is given, and counted, for it adds up.
         if self.bytes < self.looked + LEAST {
-            return Ok(());
+            return Ok(Ok(()));
         }
         self.looked = self.bytes;
-        self.left.fits(promised).map_err(|held| {
-            self.left.refused.fetch_add(1, Relaxed);
+        Ok(self.left.fits(promised).map_err(|held| {
             self.less(bytes);
-            DataFusionError::External(Box::new(Refused::Memory(format!(
-                "{what} was to make {} MiB at one time, and the reader has not so much memory left: ask for fewer rows, or for less of each{}the reader holds {} MiB, has promised {} MiB, and may hold {} MiB",
-                bytes.div_ceil(1 << 20),
-                crate::held::OF_ALL,
-                held >> 20,
-                promised.saturating_sub(bytes) >> 20,
-                self.left.full >> 20
-            ))))
-        })
+            (held, promised.saturating_sub(bytes))
+        }))
     }
 
     /// `bytes` of it are seen to be held by now, or are not needed.
@@ -229,6 +288,10 @@ impl Room {
 impl Drop for Room {
     fn drop(&mut self) {
         self.less(self.bytes);
+        if self.in_turn > 0 {
+            self.left.in_turn.fetch_sub(self.in_turn, SeqCst);
+            self.left.done.notify_waiters();
+        }
     }
 }
 
@@ -317,5 +380,36 @@ mod tests {
     #[test]
     fn the_most_one_value_may_be_of_is_told_or_a_part_of_the_memory() {
         assert_eq!((longest_for(None, 8 << 30), longest_for(Some(0), 8 << 30), longest_for(Some(3), 8 << 30), longest_for(None, 0)), ((8 << 30) / 5, 0, 3 << 20, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn steps_that_take_turns_are_refused_only_where_there_is_no_room_for_one_alone() {
+        static MOST: AtomicU64 = AtomicU64::new(0);
+        static HAVE: AtomicU64 = AtomicU64::new(0);
+        let left = Left::of(100 * MIB, 0, 32 * MIB, || 0, || {});
+        let steps = (0..16).map(|_| {
+            let left = left.clone();
+            tokio::spawn(async move {
+                for _ in 0..20 {
+                    let room = left.room_in_turn("a step", 40 * MIB).await?;
+                    MOST.fetch_max(HAVE.fetch_add(1, SeqCst) + 1, SeqCst);
+                    tokio::time::sleep(Duration::from_micros(200)).await;
+                    HAVE.fetch_sub(1, SeqCst);
+                    drop(room);
+                }
+                Ok::<_, DataFusionError>(())
+            })
+        });
+        for step in steps.collect::<Vec<_>>() {
+            step.await.unwrap().unwrap();
+        }
+        assert_eq!((MOST.load(SeqCst), left.promised(), left.refused(), left.in_turn.load(SeqCst)), (2, 0, 0, 0));
+        // What is promised for longer than a turn is not waited for.
+        let long = left.room("a list", 70 * MIB).unwrap();
+        let began = Instant::now();
+        assert!(left.room_in_turn("a step", 40 * MIB).await.is_err());
+        assert!(began.elapsed() < IN_TURN / 2);
+        drop(long);
+        assert_eq!((left.promised(), left.refused()), (0, 1));
     }
 }

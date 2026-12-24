@@ -1155,6 +1155,32 @@ pub(crate) fn task_of(state: &dyn datafusion::catalog::Session) -> Arc<datafusio
     }
 }
 
+/// One like `task`, whose steps ask `memory` for theirs.
+pub(crate) fn with_memory(task: &datafusion::execution::TaskContext, memory: Arc<dyn MemoryPool>) -> Arc<datafusion::execution::TaskContext> {
+    let env = task.runtime_env();
+    let env = datafusion::execution::runtime_env::RuntimeEnv {
+        memory_pool: memory,
+        disk_manager: env.disk_manager.clone(),
+        cache_manager: env.cache_manager.clone(),
+        object_store_registry: env.object_store_registry.clone(),
+    };
+    Arc::new(like(task, Arc::new(env)))
+}
+
+/// One like `task`, with the parts of a question's making that `env` has.
+fn like(task: &datafusion::execution::TaskContext, env: Arc<datafusion::execution::runtime_env::RuntimeEnv>) -> datafusion::execution::TaskContext {
+    datafusion::execution::TaskContext::new(
+        task.task_id(),
+        task.session_id(),
+        task.session_config().clone(),
+        task.scalar_functions().clone(),
+        task.higher_order_functions().clone(),
+        task.aggregate_functions().clone(),
+        task.window_functions().clone(),
+        env,
+    )
+}
+
 /// `task`, with what is run with it counted to the question `own` is of.
 fn of_question(task: Arc<datafusion::execution::TaskContext>, own: Arc<Own>) -> Arc<datafusion::execution::TaskContext> {
     let env = env_of(&own, &task.runtime_env());
@@ -1163,16 +1189,7 @@ fn of_question(task: Arc<datafusion::execution::TaskContext>, own: Arc<Own>) -> 
     // counted to the question either way.
     Arc::new(match Arc::try_unwrap(task) {
         Ok(task) => task.with_runtime(env),
-        Err(task) => datafusion::execution::TaskContext::new(
-            task.task_id(),
-            task.session_id(),
-            task.session_config().clone(),
-            task.scalar_functions().clone(),
-            task.higher_order_functions().clone(),
-            task.aggregate_functions().clone(),
-            task.window_functions().clone(),
-            env,
-        ),
+        Err(task) => like(&task, env),
     })
 }
 
