@@ -121,9 +121,15 @@
   it, or Kubernetes starts the reader again about every minute. Why is under
   Fixed.
 - **A server holds its `--wal-dir`**, by a lock on the directory and on a
-  file `held` that it makes there. A server of 1.0.1 or 1.0.0 on the same
-  directory takes no hold and is not stopped by one: do not run the two
-  releases on one directory at once, which was never safe.
+  file `held` that it makes there. Beside a server of this release at work,
+  a second one of this release refuses to start. A server of 1.0.1 or 1.0.0
+  takes no hold and is not stopped by one, and this release does not see one
+  that is already at work: a second server started on the directory of one at
+  work, where either of the two is of 1.0.1, starts, says nothing of the
+  other and commits again the rows then in the log. In three trials of
+  827,472 rows sent to the first, 127,072 to 129,072 were stored twice. Stop
+  the old server before the new one is started: the two on one directory at
+  once were never safe.
 - **A start says what is damaged in its log, keeps the file and goes on
   with every request it can read**, where 1.0.1 went on without a word
   and without the rest of the file. Damaged files are kept under
@@ -271,6 +277,27 @@
   one segment an ingest thread: on its defaults (as many ingest threads
   as workers, segments of 32 MiB) that changes nothing for a server with
   2 GiB or more a thread. A server says both at its start.
+- **The move was tried there and back, with senders and askers at work**,
+  on one machine, its tables in a catalog. A server of 1.0.1, its
+  compactors and its reader were replaced by this release's while logs,
+  spans and metric points were sent and questions asked: the server stopped
+  in order in one pass and killed in another; this release's server killed
+  and 1.0.1's started on its log in a third; all three replaced in order and
+  put back in two more. In every pass each row acknowledged was in its table
+  once: 33 to 115 million log records, as many metric points and 0.13 to
+  0.50 million spans a pass, counted by the senders, by DuckDB and by each
+  release's reader, every row compared with every other. No sender was told
+  an error. A server was away for 0.4 to 0.7 s at a change, and for 3.4 to
+  7.6 s where its stop waited for a merge, as a stop does in both releases:
+  the rows were all in their tables half a second after the signal. A reader
+  was away for 0.4 to 0.7 s and no question was cut off; 38 fixed questions
+  had the same answers from both releases' readers, one sum of decimals to
+  its last digits, which 1.0.1 gives differently from one asking to the
+  next. Each release starts on the other's log and reads the other's tables,
+  this release's compactor merged 70 files that 1.0.1 had written, and a
+  request sent again a second later was known by either release, whichever
+  had logged it. Not tried: tables without a catalog, and a server short of
+  memory.
 
 ### New
 
@@ -485,7 +512,12 @@
   time and one a sixth less. A row can cost more than it did where eight rows
   are asked for and are not there, or are found and few of them are read: by 7
   to 52 per cent in the two lists made for it; in the phrases measured eight
-  were asked for and not found once in 379 askings and once in 34.** A phrase
+  were asked for and not found once in 379 askings and once in 34. Of the
+  questions timed for each release one takes longer by it: the count of the
+  rows of a billion that hold their commonest pair of words as a phrase took
+  464 to 474 ms in five builds before it and 512 with it. 1.0.1 takes 469 ms
+  for it and this release 554: eight builds of the changes made since took
+  517 to 554, this release's the most.** A phrase
   is looked for at the rows of its rarest word: each of its other words is
   asked whether it has the row and which of its rows that is, the rows asked
   for one after another in the order of the file. A word whose rows are kept
@@ -3140,6 +3172,14 @@
     most). `--memory-ahead-ms 150` held made-up text gathered in a list in 10
     of 10 runs and this join in none of 10; `--memory-full-mib 5632`,
     `--questions-memory-mib 2048` and `--threads 4` did not hold it either.
+    Very many made columns do it too: `select severity_number + 0 as c0,
+    severity_number + 1 as c1, ...` of 5,000 such over 200,000 rows ended a
+    reader of 8 GiB in 9 of 10 runs, within 2.5 s, and 1.0.1 in 3 of 3; of
+    4,000 and of 3,000 it was refused (507) in 10 of 10, and 3,000 ended
+    1.0.1 in 3 of 3. A reader of 14 GiB refused the 5,000 in 10 of 10, where
+    they ended 1.0.1 in 10 of 10; with the allocator's huge pages allowed
+    (`MIMALLOC_ALLOW_THP` not set to 0) they ended that reader too, in 6 of
+    6.
   - What is made while a question is planned, which can be given up and does
     not stop for it.
   - Many questions at once that take much as they begin: 48 that each count
@@ -3291,12 +3331,14 @@
     asker of them kept sixteen processors at work for 38 to 52 s, holding 3.3
     to 5.9 GiB; in four kinds of select of sixteen it was not done in 60 s and
     was told so, and the reader lived. 1.0.1 took as long over seventeen and
-    was ended by eighteen, which are refused now. At `--max-planning-seconds 3`
-    fifteen pass, in 9 to 20 s.
+    was ended by eighteen, which are refused now. Four askers of the seventeen
+    at once filled the reader and ended none: seven of eight were told 507. At
+    `--max-planning-seconds 3` fifteen pass, in 9 to 20 s.
   - 17 steps of `nullif(a, a + 1)` and then the `max` held 2.2 to 2.6 GiB, and
     2.3 to 3.9 over 64 files in sixteen kinds of select. 1.0.1 passed eighteen,
-    at 6.8 GiB, and was ended by nineteen; eighteen are refused now. Four askers of it at once held 3.6 to 5.6 there and were
-    answered, the slowest in 21 s.
+    at 6.8 GiB, and was ended by nineteen; eighteen are refused now. Four
+    askers of it at once held 3.6 to 5.6 GiB over 64 files and were answered,
+    the slowest in 21 s.
   - What a plan holds is not counted to its question: 16 askers at once of 18
     `coalesce`s in one another, a GiB each, ended the reader, as did 16 of ten
     steps of `case when a > 1 then a + 1 else a end` under a condition made a
@@ -3305,7 +3347,14 @@
 
   When its time is over (`--max-seconds`, `timeout_ms`) an asker is told, and
   the making of its plan, or of a file's filter, goes on to its end, as in
-  1.0.1. A lower `--max-questions` is what there is against many at once.
+  1.0.1. After seventeen lists in one another were told so, the reader worked
+  on at them for 7.7 s with up to sixteen processors (1.0.1: 7.7 and 9.4 s).
+  Ordinary questions asked while they were at work, before that and in those
+  seconds, waited 5 to 19 s for their answers, and some of four a second were
+  told 503, the reader's places being full of those that waited. Those asked
+  after were answered as fast as ever, and `/healthz` and `/readyz` said yes
+  throughout. A lower `--max-questions` is what there is against many at
+  once.
 - **A filter on a column that is cleaned many times over takes long on a file
   of thousands of groups of rows.** It is asked of each group whether what is
   known of it answers the filter, and all of the filter is gone through for
