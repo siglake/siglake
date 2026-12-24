@@ -1,0 +1,1 @@
+{"why": "stored, and no reader could read it", "request": {"signal": "logs", "kind": "part", "said": [[1, ["resource", "attributes", "value", "string_value"], 1]], "size": 1048576, "rows": 50000, "split": 1, "parts": [900000, "l"]}}

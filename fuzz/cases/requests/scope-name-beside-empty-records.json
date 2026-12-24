@@ -1,0 +1,1 @@
+{"why": "a name said once was written out for each of a million records, 4 GiB of it, and again at every start", "request": {"signal": "logs", "kind": "once", "said": [[2, ["scope", "name"], 1]], "size": 4096, "rows": 1048576, "times": 1}}

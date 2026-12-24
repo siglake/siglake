@@ -1,0 +1,1 @@
+{"why": "a schema's address said once was written out for each record", "request": {"signal": "logs", "kind": "once", "said": [[1, ["schema_url"], 1]], "size": 4096, "rows": 1048576, "times": 1}}

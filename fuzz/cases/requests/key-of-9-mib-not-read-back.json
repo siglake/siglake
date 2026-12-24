@@ -1,0 +1,1 @@
+{"why": "the same of an attribute's key", "request": {"signal": "logs", "kind": "once", "said": [[1, ["resource", "attributes", "key"], 1]], "size": 9437184, "rows": 300, "times": 1}}
