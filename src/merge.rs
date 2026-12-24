@@ -999,20 +999,33 @@ pub struct FileListArgs {
     pub shape: Shape,
     #[arg(long, default_value = "none")]
     pub partition: Partition,
+    /// For a table without a catalog whose newest metadata file is lost,
+    /// which every other command refuses: go on from this version, the
+    /// newest that is left. What was committed since is out of the table,
+    /// and upkeep deletes its files in time.
+    #[arg(long)]
+    pub go_on_from: Option<u64>,
 }
 
 /// Write the list of the files of the table's current version, which a
-/// commit writes after itself: for a table committed to before there was one.
+/// commit writes after itself: for a table committed to before there was
+/// one, or by a release up to 1.0.2, whose lists have no sum.
 pub fn run_file_list(args: FileListArgs) -> Result<()> {
     let Some(store) = Store::open(&args.table, &args.region)? else { bail!("give the table's location, not null") };
     // Whichever way this ends, the list's write under its fixed name is waited for first, where it was put off.
     let report = tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(crate::sink::settling(async {
         let started = Instant::now();
         let options = TableOptions { shape: args.shape, partition: args.partition, ..Default::default() };
+        let lost = match args.go_on_from {
+            Some(version) => Some(Table::go_on_from(&store, version).await?),
+            None => None,
+        };
         let Some(mut table) = Table::open(store.clone(), options).await? else { bail!("there is no table at {}", store.url) };
         let files: usize = table.list_files().await?.iter().map(|files| files.len()).sum();
         let bytes = table.put_file_list().await?;
+        crate::iceberg::raise_hint(&store, table.version()).await?;
         Ok(json!({
+            "lost_version": lost,
             "table": store.url,
             "version": table.version(),
             "manifests": table.manifests().len(),

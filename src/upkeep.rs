@@ -438,7 +438,7 @@ pub async fn retire(store: &Store, shape: Shape, keep: Duration, dry_run: bool, 
 /// [`retire`], with what the table's newest version was found to name left
 /// in `held` when that had to be asked.
 async fn retire_by(store: &Store, shape: Shape, keep: Duration, dry_run: bool, report: &mut Report, held: &mut Option<Held>) -> Result<()> {
-    let versions = iceberg::versions(store).await?;
+    let versions = iceberg::versions_to_the_newest(store).await?;
     let (Some(&oldest), Some(&newest)) = (versions.first(), versions.last()) else { return Ok(()) };
     (report.oldest_version, report.newest_version) = (oldest, newest);
     let apart = if store.pointer.is_none() { iceberg::versions_apart(&versions) } else { 0 };
@@ -595,7 +595,7 @@ pub async fn sweep(store: &Store, shape: Shape, older: Duration, dry_run: bool, 
 /// [`sweep`], by what the retiring before it found of the newest version
 /// and the store, if it had to ask.
 async fn sweep_by(store: &Store, shape: Shape, older: Duration, dry_run: bool, report: &mut Report, held: Option<Held>) -> Result<()> {
-    let versions = iceberg::versions(store).await?;
+    let versions = iceberg::versions_to_the_newest(store).await?;
     let (Some(&oldest), Some(&newest)) = (versions.first(), versions.last()) else { return Ok(()) };
     let held = match held {
         Some(held) => held,
@@ -1439,7 +1439,14 @@ mod tests {
         // names.)
         let outcome = behind.append(&[file(&store, "e", 50)], None).await.unwrap();
         assert_eq!((outcome.version, outcome.conflicts), (8, 1));
+        // Neither the hint nor a list of files says 8 meanwhile.
+        let listed_8 = std::fs::read(dir.join("metadata/v8.files.json.zst")).unwrap();
+        let unsaid = || {
+            std::fs::remove_file(dir.join("metadata/v8.files.json.zst")).unwrap();
+            std::fs::write(&hint, "7").unwrap();
+        };
         std::fs::rename(at(8), at(6)).unwrap();
+        unsaid();
         for ms in [3_600_000, -1, -3_600_000] {
             written(6, ms);
             let mut report = Report::default();
@@ -1449,6 +1456,7 @@ mod tests {
         // The writer looks at last, takes its 6 away and makes the commit
         // again on the newest version: nothing it names there is gone.
         std::fs::rename(at(6), at(8)).unwrap();
+        std::fs::write(dir.join("metadata/v8.files.json.zst"), listed_8).unwrap();
         let committed = iceberg::version_refs(&store, Shape::Otel, 8, true).await.unwrap().unwrap();
         assert!(!committed.partial && names(&dir, "data").contains(&"e.parquet".to_string()));
         let read = iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
@@ -1460,6 +1468,7 @@ mod tests {
         // written before it goes as an old version does, with what it
         // alone names.
         std::fs::rename(at(8), at(6)).unwrap();
+        unsaid();
         let mut newest: serde_json::Value = serde_json::from_slice(&std::fs::read(at(7)).unwrap()).unwrap();
         newest["metadata-log"] = serde_json::Value::Array(Vec::new());
         std::fs::write(at(7), newest.to_string()).unwrap();

@@ -934,7 +934,7 @@ pub fn run_catalog(args: CatalogArgs) -> Result<()> {
                     Some(name) => TableName::parse(&name)?,
                     None => TableName::of_location(&store.url)?,
                 };
-                let Some(newest) = crate::iceberg::versions(&store).await?.last().copied() else { bail!("{} holds no table kept by its own directory", store.url) };
+                let Some(newest) = crate::iceberg::versions_to_the_newest(&store).await?.last().copied() else { bail!("{} holds no table kept by its own directory", store.url) };
                 if catalog.current(&table).await?.is_some() {
                     bail!("the catalog at {} has a table {table} already", catalog.place());
                 }

@@ -2030,6 +2030,39 @@ impl Table {
         Ok(Some(MadeAs { shape, partition, index }))
     }
 
+    /// Have a table whose newest metadata is lost
+    /// ([`versions_to_the_newest`]) go on from `version`, the newest that is
+    /// left: the hint of the version that is lost, and the lists of its
+    /// files, are taken away. Says which version is lost. Nobody but an
+    /// operator asks for this: what was committed since `version` is out of
+    /// the table from here on, and upkeep deletes its files in time.
+    pub async fn go_on_from(store: &Store, version: u64) -> Result<u64> {
+        if store.pointer.is_some() {
+            bail!("the table at {} is kept in a catalog, which says what its newest version is", store.url);
+        }
+        let hinted = read_hint(store).await?;
+        let listed = Listed::of(store).await?;
+        let Some(newest) = listed.versions.last() else { bail!("no version of the table at {} is in the store", store.url) };
+        let Some(lost) = listed.lost(hinted) else { bail!("the table at {} has its newest version, {newest}: none after it is lost", store.url) };
+        if *newest != version {
+            bail!("the newest version of the table at {} that is left is {newest}, and not {version}", store.url);
+        }
+        // Read before anything is taken away.
+        if version_refs(store, Shape::Otel, version, false).await?.is_none() {
+            bail!("version {version} of the table at {} left the store while it was read", store.url);
+        }
+        let lists = listed.lists.iter().filter(|of| **of > version).map(|of| file_list_key(store, *of));
+        // The hint last: until it is gone the table is refused as before.
+        for name in lists.chain([current_list_key(store), hint_key(store)]) {
+            store.look_again(&name).await;
+            match store.store.delete(&name).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(err) => return Err(anyhow!(err).context(format!("delete {name}"))),
+            }
+        }
+        Ok(lost)
+    }
+
     /// Open the table at the store's location. `None` when there is none.
     pub async fn open(store: Store, options: TableOptions) -> Result<Option<Table>> {
         if Self::load_latest(&store, None).await?.is_none() {
@@ -2660,14 +2693,8 @@ impl Table {
                         return Self::load_from(store, hinted, bytes, None).await.map(Some);
                     }
                 }
-                let prefix = store.key("metadata");
-                let listed: Vec<_> = store.store.list(Some(&prefix)).try_collect().await.context("list table metadata")?;
-                let newest = listed
-                    .iter()
-                    .filter_map(|o| o.location.filename()?.strip_prefix('v')?.strip_suffix(".metadata.json")?.parse::<u64>().ok())
-                    .max();
-                match newest {
-                    Some(v) => v,
+                match versions_to_the_newest(store).await?.last() {
+                    Some(newest) => *newest,
                     None => return Ok(None),
                 }
             }
@@ -2707,7 +2734,7 @@ impl Table {
     /// made between two of them.
     async fn load_listed(store: &Store) -> Result<Option<TableState>> {
         LISTED.0.fetch_add(1, Relaxed);
-        let Some(newest) = versions(store).await?.last().copied() else { return Ok(None) };
+        let Some(newest) = versions_to_the_newest(store).await?.last().copied() else { return Ok(None) };
         match get(store, &Self::metadata_key(store, newest)).await? {
             Some(bytes) => Self::load_from(store, newest, bytes, None).await.map(Some),
             None => bail!("version {newest} of the table at {} left the store while it was read", store.url),
@@ -3838,11 +3865,79 @@ pub async fn versions(store: &Store) -> Result<Vec<u64>> {
     if let Some(pointer) = &store.pointer {
         return lineage(store, pointer).await;
     }
-    let prefix = store.key("metadata");
-    let listed: Vec<_> = store.store.list(Some(&prefix)).try_collect().await.context("list table metadata")?;
-    let mut versions: Vec<u64> = listed.iter().filter_map(|o| o.location.filename()?.strip_prefix('v')?.strip_suffix(".metadata.json")?.parse::<u64>().ok()).collect();
-    versions.sort_unstable();
-    Ok(versions)
+    Ok(Listed::of(store).await?.versions)
+}
+
+/// What a listing of the metadata of a table kept by its own directory
+/// says of its versions.
+#[derive(Default)]
+struct Listed {
+    /// Those whose metadata is there, oldest first.
+    versions: Vec<u64>,
+    /// Those whose list of files is there.
+    lists: Vec<u64>,
+    /// Whether anything is there but the two names that every commit
+    /// writes again, which can outlast a table that was deleted.
+    more: bool,
+    /// Whether metadata is there under a name a catalog's table has.
+    cataloged: bool,
+}
+
+impl Listed {
+    async fn of(store: &Store) -> Result<Listed> {
+        let (hint, current) = (hint_key(store), current_list_key(store));
+        let (mut all, mut listed) = (Listed::default(), store.store.list(Some(&store.key("metadata"))));
+        while let Some(object) = listed.try_next().await.context("list table metadata")? {
+            let Some(name) = object.location.filename() else { continue };
+            let of = |suffix: &str| name.strip_prefix('v')?.strip_suffix(suffix)?.parse::<u64>().ok();
+            all.versions.extend(of(".metadata.json"));
+            all.lists.extend(of(".files.json.zst"));
+            all.more |= object.location != hint && object.location != current;
+            all.cataloged |= !name.starts_with('v') && crate::catalog::version_of(name).is_some();
+        }
+        all.versions.sort_unstable();
+        Ok(all)
+    }
+
+    /// The version this table was at, where that is a later one than any
+    /// here: by its hint, or by the list of that version's files. A
+    /// catalog's table has such lists too, and its versions elsewhere.
+    fn lost(&self, hinted: Option<u64>) -> Option<u64> {
+        let list = self.lists.iter().max().copied().filter(|_| !self.cataloged);
+        hinted.max(list).filter(|was| self.more && Some(was) > self.versions.last())
+    }
+}
+
+/// The same for whoever goes on from the newest, to commit or to delete:
+/// refused where a table kept by its own directory was at a later version
+/// than any in the store. Its hint says so, or the list of that version's
+/// files. Both are written when the version's metadata is in the store, and
+/// upkeep never takes the newest version away, so the metadata of that
+/// version was there and is lost. Gone on from the version before, or begun
+/// anew where a table at rest had but that one, the rows committed since
+/// would be out of the table without a word, and their files deleted as
+/// files no version names.
+///
+/// The hint is read before the listing: what it named then may have been
+/// retired since, and then a later version is there. A listing is pages
+/// read one after another, so one that shows none is made a second time.
+pub async fn versions_to_the_newest(store: &Store) -> Result<Vec<u64>> {
+    if store.pointer.is_some() {
+        return versions(store).await;
+    }
+    for last in [false, true] {
+        let hinted = read_hint(store).await?;
+        let listed = Listed::of(store).await?;
+        let Some(lost) = listed.lost(hinted) else { return Ok(listed.versions) };
+        if last {
+            let (there, act) = match listed.versions.last() {
+                Some(newest) => (format!("the newest there is version {newest}"), format!("have the table go on from version {newest}, without what was committed since, by `siglake file-list --go-on-from {newest}`")),
+                None => ("no version is there".to_string(), "take away what is left of the table, for another to be made in its place".to_string()),
+            };
+            bail!("metadata/v{lost}.metadata.json of the table at {} is not in the store, and the table was at version {lost}: {there}. Nothing is committed to the table, and nothing of it is deleted. Put the file back; or {act}", store.url);
+        }
+    }
+    unreachable!("the second listing is the last")
 }
 
 /// How many of `versions`, the names in the store of a table kept by its own
@@ -5399,12 +5494,17 @@ mod tests {
         // its commit and its hint: the versions after it are walked.
         std::fs::write(&hint, "2").unwrap();
         assert_eq!(opened(store.clone()).await, 4);
-        // One that names a version the store does not have, and none at
+        // One whose version is gone, with later ones there, and none at
         // all: the table's metadata is listed, as it was before.
-        std::fs::write(&hint, "99").unwrap();
+        std::fs::write(&hint, "1").unwrap();
+        std::fs::remove_file(dir.join("metadata/v1.metadata.json")).unwrap();
         assert_eq!(opened(store.clone()).await, 4);
         std::fs::remove_file(&hint).unwrap();
         assert_eq!(opened(store.clone()).await, 4);
+        // One above them all says that the newest is lost.
+        std::fs::write(&hint, "5").unwrap();
+        let lost = format!("{:#}", Table::open(store.clone(), TableOptions::default()).await.err().unwrap());
+        assert!(lost.contains("metadata/v5.metadata.json"), "{lost}");
         // And where there is no table there is none, hint or no hint.
         let nowhere = std::env::temp_dir().join(format!("siglake-iceberg-hint-test-{}", uuid::Uuid::now_v7().simple()));
         std::fs::create_dir_all(nowhere.join("metadata")).unwrap();
@@ -6235,12 +6335,51 @@ mod tests {
         lost(read_snapshot(&store, Shape::Otel).await.unwrap_err());
         lost(read_snapshot_first(&store, Shape::Otel).await.map(|_| ()).unwrap_err());
         lost(one_look(&store, false).await.0.unwrap_err());
-        // And no table is made anew where nothing is left but the hint.
+        // And no table is made anew over one that had that version alone.
         for name in stored(&dir).iter().filter(|name| name.ends_with(".metadata.json")) {
             std::fs::remove_file(dir.join(name)).unwrap();
         }
         nobody().await;
         assert_eq!(stored(&dir), before.into_iter().filter(|name| !name.ends_with(".metadata.json")).collect::<Vec<_>>());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// What an operator does about it: the version to go on from is named,
+    /// and must be the newest that is left. From there the table is as any.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_table_goes_on_from_an_older_version_when_told_which() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-go-on-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let mut table = table_at_rest(&dir, &store).await;
+        let before = stored(&dir);
+        let told = |version: u64| {
+            let store = store.clone();
+            async move { format!("{:#}", Table::go_on_from(&store, version).await.unwrap_err()) }
+        };
+        assert!(told(11).await.contains("none after it is lost"));
+        stored_file(&dir, &store, 10);
+        table.append(&[counted(&store, 10)], None).await.unwrap();
+        let stays: Vec<String> = stored(&dir).into_iter().filter(|name| name != "metadata/v12.metadata.json").collect();
+        std::fs::remove_file(dir.join("metadata/v12.metadata.json")).unwrap();
+        for not in [10, 12] {
+            assert!(told(not).await.contains("is 11, and not"));
+        }
+        assert_eq!(stored(&dir), stays);
+        assert_eq!(Table::go_on_from(&store, 11).await.unwrap(), 12);
+        gathered_cache().lock().unwrap().clear();
+        let mut table = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        assert_eq!((table.version(), table.total_rows()), (11, 80));
+        assert!(table.republish().await.unwrap());
+        let now = read_snapshot_first(&store, Shape::Otel).await.unwrap().unwrap().0;
+        assert_eq!((now.version, now.rows, now.listed), (11, 80, true));
+        // What is there beside what was before the commit is what the commit stored; its lists are gone.
+        assert!(before.iter().all(|name| stored(&dir).contains(name)));
+        assert!(!stored(&dir).contains(&"metadata/v12.files.json.zst".to_string()));
+        stored_file(&dir, &store, 11);
+        table.append(&[counted(&store, 11)], None).await.unwrap();
+        let now = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((now.version, now.rows, now.files.len()), (12, 90, 8));
+        assert!(now.files.iter().all(|file| file.path != counted(&store, 10).path));
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -7834,7 +7973,9 @@ mod tests {
     /// tells nothing, and nothing is taken away on it. And a version that
     /// is gone was retired only where a name above it is there, upkeep
     /// never retiring the newest: with none above in three listings,
-    /// another hand took it, and the commit is made on what is left.
+    /// another hand took it. Where it took the version before as well,
+    /// which held the rows of an earlier commit, the commit waits until
+    /// that one is back, and is not made on what is left.
     #[tokio::test(flavor = "current_thread")]
     async fn a_look_after_a_put_reads_the_next_name_and_asks_for_one_above() {
         let (store, asked) = Asked::over();
@@ -7871,8 +8012,8 @@ mod tests {
 
         // Gone, and no name above it: the version put and the one before
         // it were taken out of the store by another hand. The versions are
-        // listed three times, and the commit is made on the newest of
-        // what is left.
+        // listed three times, and the hint names the one before, which held
+        // the second file.
         let (store, asked) = Asked::over();
         let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
         for n in 1..=2 {
@@ -7880,11 +8021,18 @@ mod tests {
         }
         asked.said();
         *asked.then.lock().unwrap() = Some(Box::new(|_| vec![(4, None), (3, None)]));
-        let outcome = table.append(&[file(3)], Some(&delta(3, "api"))).await.unwrap();
-        assert_eq!((outcome.version, outcome.conflicts), (3, 1));
-        assert_eq!(asked.said(), ["put 4", "get 3", "list", "list", "list", "delete 4", "get 4", "get 3", "list", "get 2", "get 3", "put 3", "get 2"]);
+        let third = asked.bytes(3).await;
+        let (files, delta) = ([file(3)], delta(3, "api"));
+        let mut commit = Box::pin(table.append(&files, Some(&delta)));
+        assert!(tokio::time::timeout(Duration::from_millis(1200), &mut commit).await.is_err());
+        let said = asked.said();
+        assert_eq!(said[..12], ["put 4", "get 3", "list", "list", "list", "delete 4", "get 4", "get 3", "list", "list", "get 4", "get 3"]);
+        assert!(!said[1..].iter().any(|said| said.starts_with("put")), "{said:?}");
+        asked.arrive(3, third).await;
+        let outcome = commit.await.unwrap();
+        assert_eq!((outcome.version, outcome.conflicts), (4, 1));
         let read = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
-        assert_eq!((read.version(), read.total_rows()), (3, 40));
+        assert_eq!((read.version(), read.total_rows()), (4, 60));
     }
 
     /// A put whose answer is lost is found at its name when the try is made
