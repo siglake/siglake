@@ -676,12 +676,30 @@ impl Unanswered {
         if no_such_table(&err) {
             return Unanswered::Table(said);
         }
+        if let E::Internal(own) = err.find_root() {
+            if let Some((_, words)) = SAID_AS_ITS_OWN.iter().find(|(part, _)| own.contains(part)) {
+                return Unanswered::Question(anyhow::Error::msg(if words.is_empty() { own.clone() } else { words.to_string() }));
+            }
+        }
         match askers {
             true => Unanswered::Question(said),
             false => Unanswered::Failed(said),
         }
     }
 }
+
+/// What DataFusion says of a question's fault as of a fault of its own, by a
+/// part of its words, and what the asker is told: its words without what it
+/// adds of where to report it, or, where those are of its insides, others.
+/// Each was met by a question that is at fault however it is asked again. An
+/// error of its own that is not one of these stays a failure of the reader's.
+const SAID_AS_ITS_OWN: [(&str, &str); 5] = [
+    ("Failed to coerce types ", ""),
+    ("array_slice got invalid stride", ""),
+    ("Nth value indices are 1 based", "nth_value counts from 1 at the first value, or from -1 at the last: there is none at 0"),
+    ("Min/Max accumulator not implemented for type ", "min and max want values that have an order, and those of a map have none: ask for one of its entries (`max(m['key'])`)"),
+    ("ScalarSubqueryExpr evaluated before the subquery was executed", "a query in the place of one value is not taken where the value is wanted before the question is run, as in a row of `values`: write `select (select ...)`, with `union all` between the rows"),
+];
 
 /// Told of a question that failed because a step of it put more text into one
 /// column of a batch than its 2 GiB ([`too_much_text`]).
@@ -1039,6 +1057,7 @@ async fn gathered(stream: datafusion::execution::SendableRecordBatchStream, with
             (stream, truncated) = (None, true);
         }
         have += batch.num_rows();
+        forms::as_json_may(&batch)?;
         // Rows whose texts alone are too many bytes are not begun with: the
         // writer makes a row whole before it gives any of it. A look at the
         // batch's own memory says of nearly every batch that it is none. But

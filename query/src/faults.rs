@@ -16,6 +16,41 @@ async fn reader(what: &str) -> (Arc<Engine>, std::path::PathBuf) {
     (Arc::new(Engine::with_catalog(&[("logs".to_string(), location)], &Options::default(), None).unwrap()), dir)
 }
 
+/// A fault of the question's is told as one, in words that say what it is,
+/// also where DataFusion says of it that it is a fault of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_at_fault_is_told_what_its_fault_is() {
+    let (engine, dir) = reader("at-fault").await;
+    for (sql, words) in [
+        ("select severity_number between false and true as x from logs", "Failed to coerce types"),
+        ("select body from logs where timestamp between 1 and 2", "BETWEEN"),
+        ("select log_attributes between 1 and 2 as x from logs", "BETWEEN"),
+        ("select [1] between 1 and 2 as x", "BETWEEN"),
+        ("select array_slice([1, 2, 3], 1, 3, 2147483648) as x", "array_slice got invalid stride"),
+        ("select array_slice([1, 2, 3], 1, 3, cast(severity_number as bigint) * 1000000000) as x from logs", "array_slice got invalid stride"),
+        ("select nth_value(severity_number, 0) as x from logs", "nth_value counts from 1"),
+        ("select nth_value(body, 0 order by timestamp) as x from logs group by service_name", "nth_value counts from 1"),
+        ("select max(log_attributes) as x from logs", "want values that have an order"),
+        ("select service_name, min(log_attributes) as x from logs group by service_name", "want values that have an order"),
+        ("select min(map([1], [2])) as x", "want values that have an order"),
+        ("select * from (values ((select 1)), (1)) t", "a query in the place of one value"),
+        ("select * from (values ((select count(*) from logs)), (1)) t", "a query in the place of one value"),
+        ("select map([1], ['a']) as m", "\"m\" has a map whose keys are Int64"),
+        ("select map([severity_number], [body]) as m from logs", "whose keys are"),
+        ("select [map([true], ['a'])] as m", "whose keys are Boolean"),
+        ("select named_struct('of', map([1], ['a'])) as m", "whose keys are Int64"),
+        ("select map(['a'], [map([1], ['b'])]) as m", "whose keys are Int64"),
+    ] {
+        for _ in 0..2 {
+            let why = engine.run_within(sql, Within::default()).await.err().unwrap_or_else(|| panic!("{sql} was answered"));
+            assert!(matches!(why, Unanswered::Question(_)), "{sql}: {why:?}");
+            let said = why.to_string();
+            assert!(said.contains(words) && !said.contains("DataFusion's code"), "{sql}: {said}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Nothing is wrong with these, and each was told that it had failed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_in_order_is_answered_whatever_its_functions_are_given() {

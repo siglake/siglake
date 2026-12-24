@@ -1344,10 +1344,13 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
         let begun = Written::begin(form, &rows.columns, &rows.schema);
         #[cfg(test)]
         let begun = if writing_fails_at == Some(0) { Err(anyhow::anyhow!("a test's failure of the writing")) } else { begun };
-        let (mut written, first) = match begun {
+        let may = match &next {
+            Some(Ok(batch)) if form == Form::Lines => crate::forms::as_json_may(batch),
+            _ => Ok(()),
+        };
+        let (mut written, first) = match may.and_then(|()| begun.map_err(Unanswered::Failed)) {
             Ok(begun) => begun,
-            Err(err) => {
-                let why = Unanswered::Failed(err);
+            Err(why) => {
                 knowing.tell(&counted, &why);
                 rows.given_up().await;
                 return drop(head.send(Err(why)));
@@ -4266,6 +4269,25 @@ mod tests {
                 }
             }
             assert_eq!(counted(&endpoint), [before[0] + 1, before[1], before[2]], "{accept}");
+        }
+    }
+
+    /// A name in JSON is text: a map that is keyed by something else is given
+    /// in the forms that have it, and refused as the question's in the two of
+    /// JSON, before anything of a reply is sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_map_that_json_has_no_names_for_is_given_in_the_other_forms() {
+        let endpoint = endpoint(Limits::default());
+        let body = json!({"query": "select value, map([value], ['a']) as m from generate_series(1, 3)"}).to_string();
+        for accept in ["application/json", "application/x-ndjson"] {
+            let (status, is, _, reply) = formed(&endpoint, accept, false, &body).await;
+            let said: Value = serde_json::from_slice(&reply.unwrap().0).unwrap();
+            assert_eq!((status, is.as_str(), &said["kind"]), (StatusCode::BAD_REQUEST, "application/json", &json!("question")), "{accept}: {said}");
+            assert!(said["error"].as_str().unwrap().contains("whose keys are Int64"), "{accept}: {said}");
+        }
+        for accept in [CSV, ARROW, PARQUET] {
+            let (status, _, _, reply) = formed(&endpoint, accept, false, &body).await;
+            assert!(status == StatusCode::OK && reply.is_ok(), "{accept}");
         }
     }
 

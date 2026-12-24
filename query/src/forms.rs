@@ -223,6 +223,36 @@ fn taken(writer: &mut ArrowWriter<Vec<u8>>) -> Result<Bytes> {
     Ok(Bytes::from(std::mem::take(writer.inner_mut())))
 }
 
+/// Whether the rows of `batch` can be written as JSON: not where one of its
+/// columns has a map whose keys are no text, which is for the question to
+/// make so, or for its asker to ask for in another form.
+pub(crate) fn as_json_may(batch: &RecordBatch) -> std::result::Result<(), crate::Unanswered> {
+    fn keyed_by(of: &DataType) -> Option<&DataType> {
+        match of {
+            DataType::Map(entries, _) => match entries.data_type() {
+                DataType::Struct(entry) => match entry.first()?.data_type() {
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => keyed_by(entry.get(1)?.data_type()),
+                    other => Some(other),
+                },
+                _ => None,
+            },
+            DataType::List(item) | DataType::LargeList(item) | DataType::ListView(item) | DataType::LargeListView(item) | DataType::FixedSizeList(item, _) => keyed_by(item.data_type()),
+            DataType::Struct(fields) => fields.iter().find_map(|field| keyed_by(field.data_type())),
+            DataType::Dictionary(_, value) => keyed_by(value),
+            _ => None,
+        }
+    }
+    if batch.num_rows() == 0 {
+        return Ok(());
+    }
+    match batch.schema().fields().iter().find_map(|field| Some((field.name().clone(), keyed_by(field.data_type())?.clone()))) {
+        None => Ok(()),
+        Some((column, key)) => Err(crate::Unanswered::Question(anyhow::anyhow!(
+            "the column {column:?} has a map whose keys are {key}, and a name in JSON is text: make the map with keys that are (`map([cast(k as varchar)], [v])`), or ask for the answer as an Arrow stream (`Accept: application/vnd.apache.arrow.stream`)"
+        ))),
+    }
+}
+
 /// The schema an Arrow stream or a Parquet file is sent with. Text and
 /// bytes that DataFusion made as views (`Utf8View`, `BinaryView`), which
 /// `cast(x as varchar)` gives, are sent as `Utf8` and `Binary`: older
