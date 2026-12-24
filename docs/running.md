@@ -2127,6 +2127,13 @@ release, not reached).
   it is given, and a question that is long to plan ([which
   questions](#which-questions)). Where the askers are not all known, readers
   without peers keep what one of them asks to one reader.
+- **What a question holds is not all counted, in parts as in one reader.**
+  The parts' replies are, and the steps that put them together hold more
+  than they count: a grouping of 125 million rows by `trace_id` had the asked
+  reader of three hold 2.0 GiB where 1.2 were counted, and one reader alone
+  3.2 where 1.6 were. So the aggregates that hold the most so are asked of no
+  peer, and for the others `--questions-memory-mib` is to leave that much
+  room, with peers and without.
 - **Give the readers of a deployment the same settings.** Each holds its
   part to its own (`--max-planning-seconds`, `--questions-memory-mib`,
   `--max-seconds`, `--parts-at-once`); one that allows less
@@ -2138,11 +2145,20 @@ release, not reached).
   little by few readers of few processors. Of 114 timed questions over a
   billion rows, the 86 that are asked in parts took 11.8 s in all of one
   reader of five processors, 11.6 s of three such with two threads for
-  parts, which is the half, and 9.7 s with five. What the peers' own askers
+  parts, which is the half, and 9.7 s with five: at the half, three small
+  readers gain next to nothing by parts. What the peers' own askers
   pay: beside parts of a question that reads every row, asked without a
   pause, 95 in 100 of a short question's answers came within 4 ms with two
   threads for parts, within 8 ms with five, and within 1 ms with no parts.
-  Give parts more threads where the readers have processors to spare.
+  And a crowd: 90 askers of three readers on one machine of 16 processors,
+  whose short questions were all made to be asked in parts
+  (`--parts-from-mib 0`), had nine tenths of the answers they have without
+  peers where parts had half as many threads, and a third where they had as
+  many. So the half is what leaves a deployment no worse with peers than
+  without. Give parts more threads where the readers have processors to
+  spare and few askers at a time. Rows are dealt evenly among the parts,
+  however many threads each is read with: to deal them by the threads that
+  each reader gives is likely to be the better mend, and is not made yet.
 - **A reader holds more than one version of a table.** Readers follow a
   table each by itself, so while it is written parts are asked at versions a
   little before and after the one a reader holds. It keeps the lists of files

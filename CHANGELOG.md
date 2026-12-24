@@ -47,6 +47,19 @@
   of a question asked in parts ("A question answered by several readers"
   in docs/running.md).
 
+  **What is still open:**
+
+  - Three small readers gain next to nothing by parts as they are set: a peer
+    answers them with half its threads, so that its own askers lose nothing,
+    and the rows are dealt evenly whatever each reader gives. As many threads
+    for parts as for a reader's own askers give the time back, and cost a
+    crowd of short questions most of its answers. To deal the rows by the
+    threads that each reader gives is likely to be the better mend.
+  - An aggregate's steps hold more than is counted to its question, in parts
+    as in one reader: near twice as much in a grouping of 125 million rows
+    by `trace_id`. The aggregates that keep every value they are given hold
+    the most so, and ended readers: they are asked of one reader.
+
 ### Fixed
 
 - An answer of rows without columns (`select from logs limit 3`) that was
