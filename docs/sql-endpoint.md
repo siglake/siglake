@@ -901,6 +901,10 @@ Parquet file, and curl and `http.client` both said the reply ended short.
     KB over a cross join, a gigabyte on each thread, ends one of 8 GiB, and
     `array_agg` or `string_agg` of more long texts than the reader has memory
     for can end one;
+  - distinct counts of tens of millions of short values: `count(distinct
+    trace_id)` and `count(distinct span_id)` by `severity_text` over 125
+    million rows end one of 8 GiB, and no `--memory-full-mib` that was tried
+    (5632 to 7168) kept it from that;
   - what is made while a question is planned, which can be marked as given up
     and is not stopped by it: calls of a function in one another through many
     `with`s;

@@ -2845,8 +2845,10 @@
   files, `order by a limit 5`, a `max`, `where a = 7` and `a = 7 as f` with
   `where f` among them, and `explain` of nine by itself. What is long there is
   now said in a few words: the same is asked, and as many files and rows are
-  left unread. 16 of the 18 are answered in about a second with 0.3 GiB, and
-  two, which compare the column in a `where`, are refused. And the filter
+  left unread. It costs the planning of a question with so long a filter a
+  sixth to a quarter more of its time (under "Not in it yet"). 16 of the 18
+  are answered in about a second with 0.3 GiB, and two, which compare the
+  column in a `where`, are refused. And the filter
   itself is made anew for each file, on every thread at once:
   `cast(a between a - 1 and a + 1 as int)` in each of ten `with`s and then a
   `max` ended 1.0.1 at 8 GiB, and so did `a + a` in each of 21. That is counted
@@ -3188,6 +3190,21 @@
     they ended 1.0.1 in 10 of 10; with the allocator's huge pages allowed
     (`MIMALLOC_ALLOW_THP` not set to 0) they ended that reader too, in 6 of
     6.
+  - Distinct counts of tens of millions of short values. `select
+    severity_text, count(distinct trace_id) as a, count(distinct span_id) as
+    b from logs group by 1 order by 1` over 125 million rows ended a reader
+    of 8 GiB in 6 askings of 6, within eleven seconds, and 1.0.1 as often.
+    No mark that was tried kept the reader from it (`--memory-full-mib` from
+    5632 to 7168, where 7680 is what such a reader has unless told
+    otherwise). `count(distinct body)` and `count(distinct trace_id)` under
+    the same grouping, over a quarter of those rows, ended it in 28 askings
+    of 30, and 1.0.1 in 25 of 30. Over six tenths of the rows and over all
+    of them that question is refused (507) in 6 of 6, where it ended 1.0.1
+    in 6 of 6. A reader of 16 GiB answered the quarter in 6 of 6.
+  - A pattern that is each row's own text. `where regexp_like(body, body)`
+    makes a pattern of every row, and those are counted to no question: 1.9
+    to 2.9 GiB on 16 threads over 64 files. It ended a reader of 2 GiB in 8
+    of 12 runs, and 1.0.1 in 7 of 12; none of 3 or of 4 GiB.
   - What is made while a question is planned, which can be given up and does
     not stop for it.
   - Many questions at once that take much as they begin: 48 that each count
@@ -3300,6 +3317,90 @@
   until then it holds processors: of the `group by`s over 1,000 rows, every
   one there is. In 1.0.1 the `group by`s did the same, and 120 such joins
   ended the reader.
+- **Planning as quick as 1.0.1's where a question's filter is very long.**
+  Saying a long filter in a few words (under "Fixed") is paid for when the
+  question is planned: with that one step taken out of this release's
+  program, planning takes what 1.0.1's does. Where every step of a question
+  uses the step before it twice, six and eight steps take 16 to 27 in 100
+  longer to plan than in 1.0.1: `case when a > 1 then a + 1 else a end` over
+  itself 26.7 and 347 ms where 1.0.1 took 21.1 and 276, and
+  `nvl2([length(a)], length(a), a)` 36.6 and 469 ms where 1.0.1 took 30.3
+  and 386 (the published programs of both, asked in turn on an AWS
+  m9gd.4xlarge, the middle of 30 askings, a table of 200,000 rows in two
+  files). `--max-planning-seconds 0` changes nothing of it. Where planning
+  is most of an answer the whole answer takes as much longer: the `case` of
+  eight steps 388 ms where 1.0.1 took 318. The answers are the same. Apart
+  from that, three ordinary questions took 0.1 to 0.2 ms longer to plan than
+  in 1.0.1 (1.0 ms for 0.8, 1.7 for 1.5 and 2.4 for 2.3), and their whole
+  answers 1 to 5 in 100 longer; the cause of that is not known. Planned for
+  1.0.3.
+- **A changed bit in what a table keeps of its files, noticed before
+  anything is deleted by it.** A table's lists of files
+  (`vN.files.json.zst`, `current.files.json.zst` and the list beside a
+  gathered manifest) are stored without a checksum of their own, and so are
+  a manifest and the JSON that closes an index file. What follows takes a
+  store that gives back an object with a bit changed, which is damage in
+  the store and not a write cut short. Most such bits make a list that
+  cannot be read, and it is passed over. Some make another list: of the
+  5,648 bits of the list of a table of 12 files, 230 gave one that passes
+  every check and names another data file, and 1,168 one that names another
+  manifest. A reader answers by such a list, with a count that is short, or
+  right with other rows in it, with 200 and no word; and upkeep deletes by
+  it. On a server's own settings, one bit changed in the list of the newest
+  version had all 12 live data files of the table deleted at upkeep's next
+  look, the versions before being past their keep time
+  (`--upkeep-keep-secs`), and the table could not be read; one bit in an
+  older version's list had 8 of the 12 deleted, which a merge had just
+  copied, so that no row was lost. Nothing was said in the log, and a twin
+  of each table with no bit changed lost nothing. One bit in the list
+  beside a gathered manifest had `siglake upkeep --orphan-secs 86400` delete
+  every live data file of a table of 125. One bit in a data file's path in
+  a commit's manifest is carried into the list when the manifests are
+  gathered, and the upkeep after that deletes the file. And one bit in the
+  JSON that closes an index file has `siglake merge` write, with no word, an
+  index that names no columns: a condition that index answered is refused
+  from then on, over the whole table (none of 886 such bits gave a wrong
+  answer). The published 1.0.1 did the same in each of these four runs.
+  Planned for 1.0.3: lists with a checksum, and nothing deleted or carried
+  on by a list that has none.
+- **A table without a catalog whose newest metadata file is gone, refused
+  by a writer.** Where `vN.metadata.json` is no longer in the store and the
+  version hint still names N, a writer opens the table at the version
+  before, of which its log says only the version it opened at, and commits
+  a new version N. The rows of the lost version are out of the table (50 of
+  400 in a run), and upkeep deletes their file a day later
+  (`--upkeep-orphan-secs`); until then it is in the store. Planned for
+  1.0.3.
+- **A changed bit in a term pack's trailer, refused by the pack's name.**
+  Of the 200 bits of the last 25 bytes of a small pack, 5 have the thread
+  that reads it panic: the question is answered 500, the reader goes on,
+  answers what needs no pack, and answers that question rightly once the
+  pack is whole again. 45 more are refused without the pack's name. A pack
+  that has lost 26 bytes or more from its middle is read past its end, and
+  the questions that go by it are answered 500 in the same way (4 of 13 in
+  a run); `--no-term-packs` answers them. 1.0.1 does the same in both. A
+  reader whose address space was held to 12 GB ended once in 160 spoiled
+  packs. `siglake pack` makes a damaged pack anew. Planned for 1.0.3.
+- **Every question at fault told so.** Some are answered 500, in the words
+  of a fault of the reader's own, where a function of the engine or its
+  planner fails over what it was given: `select lpad(s, (-16), s) as x from
+  (select 'a' as s) q0`; `select count(*) from logs where
+  map_entries(log_attributes) is not null`; `select max(log_attributes)
+  from logs`; `select map([1], ['a'])` asked for as JSON; and a subquery
+  without columns as an argument of an aggregate (`select regr_count(a,
+  (select from (select 1 as a) g2)) as a from (select 1 as a) g1`). The
+  reader goes on after each. 1.0.1 answers them the same. Planned for
+  1.0.3.
+- **What the requests under way hold, bounded together.** A server takes
+  several requests at once and holds each while it is unpacked, and a zstd
+  body in one frame that does not say how long it is unpacked holds more
+  than one that does. Four senders at once of bodies that unpack to 250 MiB
+  were taken by a server of 3 GiB where the frame says its size, at 2.1 GiB,
+  and where the body is a frame for each MiB without one, at 2.9 GiB; they
+  ended it where one frame holds the body and says no size. Three such
+  senders ended it too, and two and one were taken, at 2.6 and 3.0 GiB.
+  1.0.1 was ended by one such sender, and by four senders of bodies of 60
+  MiB in six of seven ways of packing them. Planned for 1.0.3.
 - **A question may still end a reader, or hold it for long, that the bounds on
   planning let through.** They reckon by how a question is written ("What a
   question may take" in
