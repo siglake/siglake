@@ -318,14 +318,16 @@ fn ask(reader: &Started, lines: &[&str], sql: &str) -> (String, String) {
 /// 1.0.1 a sum of 1,000 terms did. One that is too long is refused, and the
 /// longest there may be are answered, by one program that goes on. With
 /// tokens a question is parsed on the threads that take connections, to see
-/// what it asks of before it waits for its turn.
+/// what it asks of before it waits for its turn. The readers are told to plan
+/// for ten seconds: at what they do untold, some of these are refused for how
+/// long they take, before they are as deep as they may be.
 #[test]
 fn a_long_chain_is_refused_or_answered_and_the_program_goes_on() {
     let tokens = directory("chains-tokens");
     let file = tokens.join("tokens.json");
     std::fs::write(&file, r#"{"tokens": [{"name": "operators", "token": "all of it", "ask": ["*"]}]}"#).unwrap();
-    let open = started("chains", &["--listen", "127.0.0.1:0", "--long-threads", "1"], &[]);
-    let held = started("chains-held", &["--listen", "127.0.0.1:0", "--long-threads", "1", "--tokens", file.to_str().unwrap()], &[]);
+    let open = started("chains", &["--listen", "127.0.0.1:0", "--long-threads", "1", "--max-planning-seconds", "10"], &[]);
+    let held = started("chains-held", &["--listen", "127.0.0.1:0", "--long-threads", "1", "--max-planning-seconds", "10", "--tokens", file.to_str().unwrap()], &[]);
     let few = "from range(0, 10)";
     for (reader, bearer) in [(&open, &[] as &[&str]), (&held, &["authorization: Bearer all of it"])] {
         let ask = |sql: &str| ask(reader, bearer, sql);
