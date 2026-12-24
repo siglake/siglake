@@ -6192,6 +6192,100 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// A table without a catalog whose newest metadata file is gone, its
+    /// hint still naming that version, or a list of that version's files
+    /// still there: no writer, and no merge, goes on from the version
+    /// before, and upkeep deletes nothing, in words that name the file.
+    /// What the lost version added would be nobody's a day later. A reader
+    /// answers by the lists of the lost version, and where they are gone
+    /// too it is told the same.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_table_whose_newest_metadata_is_gone_is_not_gone_on_from() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-newest-gone-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let table = table_at_rest(&dir, &store).await;
+        std::fs::remove_file(dir.join("metadata/v11.metadata.json")).unwrap();
+        let before = stored(&dir);
+        let lost = |said: anyhow::Error| {
+            let said = format!("{said:#}");
+            assert!(said.contains("metadata/v11.metadata.json"), "{said}");
+        };
+        let nobody = || async {
+            lost(Table::open(store.clone(), TableOptions::default()).await.err().expect("opened"));
+            lost(Table::open_or_create(store.clone(), TableOptions::default()).await.err().expect("opened"));
+            lost(Table::made_as(&store).await.unwrap_err());
+            lost(read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap_err());
+        };
+        nobody().await;
+        lost(one_look(&store, false).await.0.unwrap_err());
+        assert_eq!(stored(&dir), before);
+        gathered_cache().lock().unwrap().clear();
+        let read = read_snapshot_first(&store, Shape::Otel).await.unwrap().unwrap().0;
+        assert_eq!((read.version, read.rows), (11, table.total_rows()));
+        // The hint fell behind: upkeep has the version's list to tell by.
+        std::fs::write(dir.join("metadata/version-hint.text"), "10").unwrap();
+        lost(one_look(&store, false).await.0.unwrap_err());
+        assert_eq!(stored(&dir), before);
+        std::fs::write(dir.join("metadata/version-hint.text"), "11").unwrap();
+        for name in ["metadata/v11.files.json.zst", CURRENT_LIST] {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        let before = stored(&dir);
+        nobody().await;
+        lost(read_snapshot(&store, Shape::Otel).await.unwrap_err());
+        lost(read_snapshot_first(&store, Shape::Otel).await.map(|_| ()).unwrap_err());
+        lost(one_look(&store, false).await.0.unwrap_err());
+        // And no table is made anew where nothing is left but the hint.
+        for name in stored(&dir).iter().filter(|name| name.ends_with(".metadata.json")) {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        nobody().await;
+        assert_eq!(stored(&dir), before.into_iter().filter(|name| !name.ends_with(".metadata.json")).collect::<Vec<_>>());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// No honest state of a table has its hint above its newest version:
+    /// three writers commit as fast as they can beside an upkeep that keeps
+    /// no version, so that names are freed under them, and whoever opens
+    /// the table meanwhile, by its hint or with the hint far behind, finds
+    /// it whole every time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_table_under_commits_and_upkeep_is_never_taken_for_one_that_lost_its_newest() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-hint-order-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        for sub in ["data", "index"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let writers: Vec<_> = (0..3u64)
+            .map(|writer| {
+                let (dir, store) = (dir.clone(), store.clone());
+                tokio::spawn(async move {
+                    let mut table = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+                    for n in 0..40 {
+                        let n = 100 * (writer + 1) + n;
+                        stored_file(&dir, &store, n);
+                        table.append(&[counted(&store, n)], None).await.unwrap();
+                    }
+                })
+            })
+            .collect();
+        let mut looks = 0;
+        while writers.iter().any(|writer| !writer.is_finished()) {
+            let mut report = crate::upkeep::Report::default();
+            crate::upkeep::retire(&store, Shape::Otel, Duration::ZERO, false, &mut report).await.unwrap();
+            assert!(Table::load_latest(&store, None).await.unwrap().is_some());
+            read_snapshot_from_manifests(&store, Shape::Otel).await.ok();
+            looks += 1;
+        }
+        for writer in writers {
+            writer.await.unwrap();
+        }
+        assert!(looks > 3, "{looks}");
+        assert_eq!(Table::open(store, TableOptions::default()).await.unwrap().unwrap().total_rows(), 1200);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// A gathered manifest the store gives short, ending where its header
     /// ends, whose list of files beside it fails its sum: it lists no file,
     /// and is refused by its name. Upkeep that took it for a manifest of no
