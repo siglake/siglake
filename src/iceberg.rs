@@ -6419,6 +6419,10 @@ mod tests {
         assert_eq!(stored(&dir), stays);
         assert_eq!(Table::go_on_from(&store, 11).await.unwrap(), 12);
         gathered_cache().lock().unwrap().clear();
+        // Before anyone writes the newest list again a reader finds none, and goes by the version's own.
+        assert!(!dir.join(CURRENT_LIST).exists());
+        let read = read_snapshot_first(&store, Shape::Otel).await.unwrap().unwrap().0;
+        assert_eq!((read.version, read.rows), (11, 80));
         let mut table = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
         assert_eq!((table.version(), table.total_rows()), (11, 80));
         assert!(table.republish().await.unwrap());
@@ -7072,6 +7076,10 @@ mod tests {
         assert_eq!(versions(&store).await.unwrap(), [1, 2, 3, 4]);
         assert_eq!(version_refs(&store, Shape::Otel, 3, true).await.unwrap().unwrap().version, 3);
         assert_eq!(version_objects(&store, 3).0, format!("metadata/{}", names[2]));
+        // Asked without the catalog, its directory is said to be a catalog's table's: no version of it is lost.
+        let alone = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let said = format!("{:#}", Table::open_or_create(alone, TableOptions::default()).await.err().expect("opened"));
+        assert!(said.contains("holds a table whose metadata is kept in a catalog"), "{said}");
         assert!(catalog.forget(&name).await.unwrap());
         std::fs::remove_dir_all(&dir).ok();
     }
