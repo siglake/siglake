@@ -885,12 +885,22 @@ mod tests {
     /// the pack's tally or through the pack is then refused, or answered
     /// as the whole ones answer it: never otherwise, and never with a
     /// panic. The damage is the plan the formats' own tests go by
-    /// (`src/damaged.rs`), an eighth of it and every place named. Left out:
+    /// (`src/damaged.rs`), an eighth of it and every place named.
+    ///
+    /// Which guard refuses a copy is not told apart here. Most changed bits
+    /// are met as a section is unpacked or its parts are counted, so this
+    /// passes with any one of the formats' checksums taken out, and with
+    /// five of them. Those are held by the core's own tests, one a format
+    /// (`.._cut_short_or_changed_..`). What this holds is the reader's own
+    /// part: where it reads, which a damaged copy says of itself, and that
+    /// what it cannot read is a refusal on each of the four ways.
+    ///
+    /// Left out:
     /// a bit changed in the pack's trailer. Some of its bits, where it says
     /// its directory is, are met with a panic and not a refusal today, and
     /// the test that holds them belongs to the mend of that.
     #[tokio::test]
-    async fn a_damaged_index_file_or_pack_is_refused_or_answers_as_the_whole_one() {
+    async fn a_damaged_index_file_or_pack_ends_in_no_panic_and_no_other_answer() {
         use futures::FutureExt as _;
         let leaf = |function: &str, argument: &str| Node::Leaf(Text::parse(function, argument).unwrap());
         let value = |column: &str, value: &str| Node::Value { column: column.to_string(), value: value.to_string() };

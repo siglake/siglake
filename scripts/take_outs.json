@@ -1332,7 +1332,7 @@
   {
     "name": "an-index-directory-outside-its-index-is-read",
     "file": "query/src/index.rs",
-    "by": "reader: a_damaged_index_file_or_pack",
+    "by": "reader: a_damaged_index_file_or_pack_ends",
     "old": [
       "        ensure!(dir.end <= blob_end - TRAILER_LEN as u64, \"the index directory of {key} is outside the index\");",
       ""
@@ -1342,7 +1342,7 @@
   {
     "name": "nothing-is-damaged-for-the-reader",
     "file": "src/damaged.rs",
-    "by": "reader: a_damaged_index_file_or_pack",
+    "by": "reader: a_damaged_index_file_or_pack_ends",
     "old": [
       "                copy[at] ^= bit;",
       ""
