@@ -158,6 +158,19 @@ pub(crate) fn of_its_own(said: &str) -> &str {
     said.split_once(OF_ALL).map_or(said, |(own, _)| own)
 }
 
+/// `refused`, where it is a refusal of memory, with `how` the question may
+/// be asked to take less of what it was refused. That is of the question
+/// itself, and stands before what is said of every question's.
+pub(crate) fn less_by(refused: DataFusionError, how: &str) -> DataFusionError {
+    match refused {
+        DataFusionError::ResourcesExhausted(said) => {
+            let (own, of_all) = said.split_at(of_its_own(&said).len());
+            DataFusionError::ResourcesExhausted(format!("{own} ({how}){of_all}"))
+        }
+        err => err,
+    }
+}
+
 /// What a question is told of a refusal of memory that was not worded
 /// here, when the words it came with list who holds the most.
 pub(crate) const NO_MORE: &str = "the questions under way hold as much memory together as they may: this one asked for more";
@@ -1368,6 +1381,10 @@ mod tests {
         let own = of_its_own(&said);
         assert!(own.contains("asked for ExternalSorter[2]") && own.ends_with("may hold no more together") && !own.contains("4 MiB") && !own.contains("3 MiB"), "{own}");
         assert_eq!(of_its_own("words of another kind"), "words of another kind");
+        // What makes it less is of the question, and is told to whom that alone is told.
+        let how = less_by(DataFusionError::ResourcesExhausted(said.clone()), "ask for less").to_string();
+        assert!(of_its_own(&how).ends_with("hold no more together (ask for less)") && how.ends_with(said.split_once(OF_ALL).unwrap().1), "{how}");
+        assert!(matches!(less_by(DataFusionError::Plan("no".into()), "ask for less"), DataFusionError::Plan(said) if said == "no"));
         // What DataFusion says of the same refusal, which the reader's log has, is what would have been said.
         let plain: Arc<dyn MemoryPool> = Arc::new(TrackConsumersPool::new(GreedyMemoryPool::new(4 << 20), std::num::NonZeroUsize::new(5).expect("five")));
         let theirs = MemoryConsumer::new("GroupedHashAggregateStream[0] (max(payroll.salary))").register(&plain);

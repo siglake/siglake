@@ -1375,7 +1375,10 @@ look at the keys held 14 MiB at its most, 11 of them counted, whether it was
 of 4,096 row groups or of 65,536. One at the values under a key holds what
 the same question in SQL does to say what it reads: with 65,536 row groups to
 read some 410 MiB, of which 64 were counted, and SQL some 460, of which 61
-were.
+were. A look that finds no room for what it is to read is told what makes
+that less. A shorter range (`from`, `to`) does. Fewer `row_groups` do so only
+where more files than those 256 had to be opened to come to as many, or where
+it was the list of the row groups whose rows are read that found no room.
 
 What was found is held about three times over while it is told, and is
 counted once. The most there can be, 10,000 keys of 250 bytes in each of the

@@ -848,6 +848,13 @@ fn room_to_say(state: &dyn Session) -> MemoryReservation {
     MemoryConsumer::new("what a look at attributes is to read").register(crate::held::task_of(state).memory_pool())
 }
 
+/// How a look is asked to have less to read, told with a refusal of the
+/// memory it takes to say what that is. Every row group of the files that
+/// are opened is counted, so a look that was at the first of them has less
+/// only of a shorter range.
+const LESS_BY_TIME: &str = "ask for a shorter range, with \"from\" and \"to\": fewer \"row_groups\" take as much";
+const LESS_BY_EITHER: &str = "ask for fewer \"row_groups\", or for a shorter range, with \"from\" and \"to\"";
+
 /// The bytes a list of row groups takes, with room for `row_groups` of them.
 /// The name of each one's file and its footer are shared.
 fn listing(row_groups: usize) -> usize {
@@ -880,14 +887,17 @@ impl LogsTable {
     /// are asked at once. What they take is counted where `held` is, those
     /// of each lot before the footers of the next are read: twice over until
     /// they stand in their order, since they come as a list of their own and
-    /// are put in order beside themselves.
-    async fn latest(&self, time: TimeRange, most: usize, held: MemoryReservation) -> Result<Reached> {
+    /// are put in order beside themselves. Where there is no room for them the
+    /// asker is told what makes them fewer: `least` is the fewest a look of
+    /// this kind asks for, however few `row_groups` its asker names, and one
+    /// that had as many before it was refused would have ended there.
+    async fn latest(&self, time: TimeRange, most: usize, least: usize, held: MemoryReservation) -> Result<Reached> {
         let loaded = self.loaded().await?;
         let mut files: Vec<File> = loaded.files.iter().filter(|file| time.overlaps(file)).cloned().collect();
         files.sort_by(|a, b| (b.max_ts_ns, &a.key).cmp(&(a.max_ts_ns, &b.key)));
         let of_files = files.len();
         let named = files.capacity() * std::mem::size_of::<File>() + files.iter().map(|file| file.key.as_ref().len() + file.index.as_ref().map_or(0, |(index, _)| index.as_ref().len())).sum::<usize>();
-        held.try_resize(named)?;
+        held.try_resize(named).map_err(|refused| crate::held::less_by(refused, LESS_BY_TIME))?;
         let placing = self.time_unit_ns().map(|unit_ns| (time, unit_ns, false));
         let mut left = files.into_iter();
         let mut units = Vec::new();
@@ -896,8 +906,9 @@ impl LogsTable {
             if lot.is_empty() {
                 break;
             }
+            let how = if units.len() < least { LESS_BY_TIME } else { LESS_BY_EITHER };
             units.extend(self.placed_units(lot, placing, None).await?.0.into_iter().map(|(_, unit)| unit));
-            held.try_resize(named + 2 * listing(units.capacity()))?;
+            held.try_resize(named + 2 * listing(units.capacity())).map_err(|refused| crate::held::less_by(refused, how))?;
         }
         units.sort_by_key(|unit| std::cmp::Reverse(self.ends(unit)));
         let cut = units.split_off(most.min(units.len()));
@@ -986,7 +997,7 @@ impl Look {
     async fn look(&self, state: &dyn Session) -> Result<Found> {
         let (asked, values) = (&self.asked, self.asked.values_of.is_some());
         let most = asked.row_groups.map_or(KEYS_IN, |row_groups| if values { row_groups.max(KEYS_IN) } else { row_groups });
-        let Reached { units, files, of_files, past, held: _reached } = self.table.latest(asked.time(), most, room_to_say(state)).await?;
+        let Reached { units, files, of_files, past, held: _reached } = self.table.latest(asked.time(), most, if values { KEYS_IN } else { 1 }, room_to_say(state)).await?;
         let mut why = Vec::new();
         if past.is_some() {
             why.push(Why::Range { row_groups: units.len(), files, of_files });
@@ -1021,7 +1032,7 @@ impl Look {
                 break;
             }
             (bytes, opened) = (bytes + more.0, opened + more.1);
-            to_read.try_grow(listing(2 * places.len()))?;
+            to_read.try_grow(listing(2 * places.len())).map_err(|refused| crate::held::less_by(refused, LESS_BY_EITHER))?;
             for &place in places {
                 read[place].push(units[*at].clone());
             }
@@ -2066,10 +2077,12 @@ pub(crate) mod tests {
         let engine = engine_of(Options { questions_memory_bytes: 256 << 10, target_partitions: 1, ..Options::default() });
         for of in [json!({"table": "logs"}), json!({"table": "logs", "key": "k"}), json!({"table": "logs", "key": "of no row"})] {
             let told = engine.attributes_within(&look(of.clone()), Within::default()).await;
-            assert!(matches!(&told, Err(crate::Unanswered::Memory(why)) if format!("{why:#}").contains("what a look at attributes is to read")), "{of}: {told:?}");
+            let refused = |told: &Result<String, crate::Unanswered>| matches!(told, Err(crate::Unanswered::Memory(why)) if format!("{why:#}").contains("what a look at attributes is to read") && format!("{why:#}").contains(LESS_BY_TIME));
+            assert!(refused(&told), "{of}: {told:?}");
+            // As it says, fewer row groups take as much.
             if of.get("key").is_none() {
                 let ten = engine.attributes_within(&look(json!({"table": "logs", "row_groups": 10})), Within::default()).await;
-                assert!(matches!(&ten, Err(crate::Unanswered::Memory(_))), "{ten:?}");
+                assert!(refused(&ten), "{ten:?}");
             }
             let mut few = of;
             few["from"] = json!(FIRST + 2_990 * SECOND);
@@ -2098,6 +2111,36 @@ pub(crate) mod tests {
                 }
             }
             assert!(matches!(&told, Err(crate::Unanswered::Memory(_))), "{told:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A look that is refused past the files it opened first says that fewer
+    /// row groups help, and is answered of fewer: at the keys, and not at
+    /// the values under one, which are looked for in as many row groups
+    /// however few are to be read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_look_refused_for_what_it_is_to_read_says_what_makes_it_less() {
+        let dir = scratch("less");
+        let of = |i: usize| [json!({"k": format!("v{}", i % 100)}), json!({}), json!({})];
+        let (location, store, mut table) = made_as(&dir, "logs", TableOptions::default()).await;
+        for n in 0..2 {
+            put_with(&store, &mut table, &format!("f{n}"), &records(1_500 * n..1_500 * (n + 1), of), Shape::Otel, false, &groups_of(1), NO_MAP).await;
+        }
+        // One file is opened at a time, and there is room for the row groups of one.
+        let engine = Engine::with_catalog(&[("logs".to_string(), location)], &Options { questions_memory_bytes: 448 << 10, lookups: 1, target_partitions: 1, ..Options::default() }, None).unwrap();
+        for (of, how) in [
+            (json!({"table": "logs"}), Some(LESS_BY_EITHER)),
+            (json!({"table": "logs", "row_groups": 1_500}), None),
+            (json!({"table": "logs", "key": "k"}), Some(LESS_BY_TIME)),
+            (json!({"table": "logs", "key": "k", "row_groups": 1}), Some(LESS_BY_TIME)),
+        ] {
+            let asked = Asked::read(of.to_string().as_bytes(), of.get("key").is_some()).unwrap().0;
+            match (engine.attributes_within(&Arc::new(asked), Within::default()).await, how) {
+                (Err(crate::Unanswered::Memory(why)), Some(how)) => assert!(format!("{why:#}").contains("what a look at attributes is to read") && format!("{why:#}").contains(how), "{of}: {why:#}"),
+                (told, how) => assert!(told.is_ok() && how.is_none(), "{of}: {told:?}"),
+            }
+            assert_eq!(engine.questions_memory(), 0);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
