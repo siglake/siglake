@@ -512,9 +512,9 @@ pub struct Indexes {
     /// are, is read from there and not from its dictionary block.
     own_terms: bool,
     /// The dictionary blocks kept, which may be those of other tables as
-    /// well, and which of them are this one's.
+    /// well, and where this one's files are, by which its own are known.
     kept: Arc<DictionaryBlocks>,
-    table: u64,
+    at: Box<str>,
     /// What is read of index files beyond their dictionary blocks, a term's
     /// rows and positions, kept between questions.
     slices: Option<Arc<Slices>>,
@@ -536,22 +536,40 @@ pub struct Indexes {
 /// blocks pass `limit` bytes, those kept longest are let go, whichever
 /// table they are of: a reader's tables share one of these
 /// ([`Indexes::sharing_dictionary_blocks`]), and the limit is the reader's.
-/// Those of a table the reader let go of go as newer ones push them out.
+/// A block is known by its file's place, which holds the same bytes for as
+/// long as it is there: a table the reader let go of finds its blocks again.
 #[derive(Debug, Default)]
-pub struct DictionaryBlocks(Mutex<KeptBlocks>);
+pub struct DictionaryBlocks {
+    kept: Mutex<KeptBlocks>,
+    /// What a file's place is made two numbers with, by which its blocks are
+    /// known: drawn as the reader starts, so that nobody who names a table
+    /// can name one whose numbers are another's.
+    known_by: [std::hash::RandomState; 2],
+}
 
 impl DictionaryBlocks {
     pub fn of(bytes: usize) -> Arc<DictionaryBlocks> {
-        Arc::new(DictionaryBlocks(Mutex::new(KeptBlocks { limit: bytes, ..KeptBlocks::default() })))
+        Arc::new(DictionaryBlocks { kept: Mutex::new(KeptBlocks { limit: bytes, ..KeptBlocks::default() }), known_by: Default::default() })
     }
 
     fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, KeptBlocks>> {
-        self.0.lock()
+        self.kept.lock()
+    }
+
+    /// What the index file at `key` of the table at `at` is known by: no two
+    /// of any number of files have the same.
+    fn file_of(&self, at: &str, key: &Path) -> [u64; 2] {
+        self.known_by.each_ref().map(|by| std::hash::BuildHasher::hash_one(by, (at, key.as_ref())))
     }
 }
 
-/// A block, by table, index, row group and its place there.
-type BlockOf = (u64, u64, usize, usize);
+/// A block, by its index file ([`DictionaryBlocks::file_of`]), row group and its
+/// place there.
+type BlockOf = ([u64; 2], u32, u32);
+
+fn block_of(file: [u64; 2], group: usize, block: usize) -> BlockOf {
+    (file, group as u32, block as u32)
+}
 
 #[derive(Debug, Default)]
 struct KeptBlocks {
@@ -562,18 +580,31 @@ struct KeptBlocks {
 }
 
 impl KeptBlocks {
+    /// What a block of `stored` bytes takes in memory: its bytes as the
+    /// allocator rounds them, and what it is known by, which for a block of
+    /// a small file is more. That is a place in a table that is filled to
+    /// seven in thirty-two at the least, since what is taken out of it leaves
+    /// a mark until it is made again; one in a ring filled to a half at the
+    /// least; and the count of who holds the bytes.
+    fn takes(stored: usize) -> usize {
+        const PLACE: usize = (std::mem::size_of::<(BlockOf, Bytes)>() + 1) * 32 / 7;
+        const TURN: usize = std::mem::size_of::<BlockOf>() * 2;
+        const HELD: usize = 32;
+        (stored + 8) * 9 / 8 + PLACE + TURN + HELD
+    }
+
     fn keep(&mut self, block: BlockOf, stored: &[u8]) {
-        if stored.len() > self.limit || self.blocks.contains_key(&block) {
+        if Self::takes(stored.len()) > self.limit || self.blocks.contains_key(&block) {
             return;
         }
         // A copy: what was read holds the block's neighbours as well.
         self.blocks.insert(block, Bytes::copy_from_slice(stored));
         self.order.push_back(block);
-        self.bytes += stored.len();
+        self.bytes += Self::takes(stored.len());
         while self.bytes > self.limit {
             let Some(oldest) = self.order.pop_front() else { break };
             if let Some(gone) = self.blocks.remove(&oldest) {
-                self.bytes -= gone.len();
+                self.bytes -= Self::takes(gone.len());
             }
         }
     }
@@ -609,7 +640,7 @@ fn join(a: &[u8], b: &[u8]) -> Vec<u8> {
 impl Indexes {
     pub fn new(tail_bytes: u64) -> Self {
         static TABLES: AtomicU64 = AtomicU64::new(0);
-        Indexes { table: TABLES.fetch_add(1, Relaxed), open: Mutex::new(HashMap::new()), tail_bytes: tail_bytes.max(64), tails: Mutex::default(), open_by: Open::Whole, first: AtomicBool::new(false), runs: false, block_characters: true, own_terms: true, kept: Arc::default(), slices: None, room: None, work: IndexWork::default(), #[cfg(test)] made_again: Mutex::default() }
+        Indexes { at: TABLES.fetch_add(1, Relaxed).to_string().into(), open: Mutex::new(HashMap::new()), tail_bytes: tail_bytes.max(64), tails: Mutex::default(), open_by: Open::Whole, first: AtomicBool::new(false), runs: false, block_characters: true, own_terms: true, kept: Arc::default(), slices: None, room: None, work: IndexWork::default(), #[cfg(test)] made_again: Mutex::default() }
     }
 
     /// The same, counting in `pool` what answering holds: the sets of rows
@@ -652,8 +683,14 @@ impl Indexes {
         Indexes { kept, ..self }
     }
 
-    /// How many dictionary blocks are kept, and their bytes, with those of
-    /// the tables they are kept with.
+    /// The same, of the table at `url`: what is kept of its files' blocks is
+    /// found by whoever reads the table there next.
+    pub fn at(self, url: &str) -> Self {
+        Indexes { at: url.into(), ..self }
+    }
+
+    /// How many dictionary blocks are kept, and what they take in memory,
+    /// with those of the tables they are kept with.
     pub fn kept(&self) -> (usize, usize) {
         let kept = self.kept.lock().expect("kept dictionary blocks");
         (kept.blocks.len(), kept.bytes)
@@ -1328,12 +1365,13 @@ impl Indexes {
         // needs, and the round after this one fetches exactly those.
         let mut to_read: Vec<(usize, usize)> = Vec::new();
         let mut kept_here = 0u64;
+        let file = self.kept.file_of(&self.at, key);
         {
             let kept = self.kept.lock().expect("kept dictionary blocks");
             let wanted: Vec<Section> = fetch.wanted.keys().copied().collect();
             for section in wanted {
                 let Section::Dictionary(g, b) = section else { continue };
-                match kept.blocks.get(&(self.table, index.id, g, b)) {
+                match kept.blocks.get(&block_of(file, g, b)) {
                     Some(stored) => {
                         fetch.wanted.remove(&section);
                         fetch.held.insert(section, stored.clone());
@@ -1359,7 +1397,7 @@ impl Indexes {
             if kept.limit > 0 {
                 for (g, b) in &to_read {
                     if let Some(stored) = fetch.held.get(&Section::Dictionary(*g, *b)) {
-                        kept.keep((self.table, index.id, *g, *b), stored);
+                        kept.keep(block_of(file, *g, *b), stored);
                     }
                 }
             }
@@ -2150,7 +2188,7 @@ mod tests {
             let mut kept = KeptBlocks { limit, ..KeptBlocks::default() };
             let mut most = 0;
             for n in 0..blocks {
-                kept.keep((n, 1, (n % 7) as usize, n as usize), &vec![1; of]);
+                kept.keep(block_of([n, 1], (n % 7) as usize, n as usize), &vec![1; of]);
                 // A table of places filled to seven in eight at the most and a byte beside each, a
                 // ring that doubles, and each block's own bytes and what counts who holds them.
                 let places = (kept.blocks.capacity() * 8 / 7).next_power_of_two() * (std::mem::size_of::<(BlockOf, Bytes)>() + 1);

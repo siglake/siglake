@@ -1249,7 +1249,7 @@ impl Maker {
         let i = self.made.fetch_add(1, Relaxed);
         let second_after = (options.second_request_ms > 0).then(|| std::time::Duration::from_millis(options.second_request_ms));
         let counted: Arc<dyn ObjectStore> = Arc::new(Counted::new(store.store.clone(), reads.clone()).with_second_after(second_after).with_second_share(options.second_request_share).with_second_sooner(options.second_request_percent).with_pace(Some(options.store_bytes_a_second), options.store_burst_bytes).with_at_once(options.gets_at_once));
-        let plain = store.clone();
+        let (plain, store_at) = (store.clone(), store.url.clone());
         let store = Store { store: counted.clone(), ..store };
         let url = ObjectStoreUrl::parse(format!("siglake://table{i}"))?;
         let registered = Registered::of(self.env.object_store_registry.clone(), url.clone(), counted);
@@ -1274,6 +1274,7 @@ impl Maker {
                     Some(false) => index::Open::Whole,
                     None => index::Open::FirstPast(options.index_first_past_bytes),
                 })
+                .at(&store_at)
                 .sharing_dictionary_blocks(self.dictionaries.clone())
                 .keeping_slices(slices.clone())
                 .counting(self.env.memory_pool.clone()),
