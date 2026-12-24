@@ -1385,7 +1385,7 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
         #[cfg(test)]
         let begun = if writing_fails_at == Some(0) { Err(anyhow::anyhow!("a test's failure of the writing")) } else { begun };
         let may = match &next {
-            Some(Ok(batch)) if form == Form::Lines => crate::forms::as_json_may(batch),
+            Some(Ok(batch)) if matches!(form, Form::Lines | Form::Csv) => crate::forms::as_text_may(batch, form == Form::Lines),
             _ => Ok(()),
         };
         let (mut written, first) = match may.and_then(|()| begun.map_err(Unanswered::Failed)) {

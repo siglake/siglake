@@ -357,7 +357,33 @@ async fn plan_in(state: &mut datafusion::execution::session_state::SessionState,
     }
     let plan = state.optimize(plan)?;
     written::arranged(&plan, chains::Room::of(state))?;
-    state.query_planner().create_physical_plan(&plan, state).await
+    let made = state.query_planner().create_physical_plan(&plan, state).await;
+    made.map_err(|err| if wants_a_query_first(&err, &plan) { datafusion::error::DataFusionError::Plan(VALUE_OF_A_QUERY.to_string()) } else { err })
+}
+
+/// Told of a row of `values` with a query in the place of a value.
+const VALUE_OF_A_QUERY: &str = "a query in the place of one value is not taken where the value is wanted before the question is run, as in a row of `values`: write `select (select ...)`, with `union all` between the rows";
+
+/// Whether `err` is that `plan` has such a row. DataFusion works out the
+/// rows of `values` as it makes a plan, before any query is run, and says of
+/// a query's value that is wanted before it was run no more than that: so it
+/// would of a plan of our making that asked for one too early, and then it is
+/// no fault of the question's.
+fn wants_a_query_first(err: &datafusion::error::DataFusionError, plan: &datafusion::logical_expr::LogicalPlan) -> bool {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::error::DataFusionError as E;
+    use datafusion::logical_expr::{Expr, LogicalPlan};
+    if !matches!(err.find_root(), E::Internal(said) if said.starts_with("ScalarSubqueryExpr evaluated before the subquery was executed")) {
+        return false;
+    }
+    let mut found = false;
+    let _ = plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Values(rows) = node {
+            found |= rows.values.iter().flatten().any(|value| value.exists(|part| Ok(matches!(part, Expr::ScalarSubquery(_)))).unwrap_or(false));
+        }
+        Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    });
+    found
 }
 
 /// Why a reader does not start with a table named `<workspace>.<table>`.
@@ -685,7 +711,7 @@ impl Unanswered {
             return Unanswered::Table(said);
         }
         if let E::Internal(own) = err.find_root() {
-            if let Some((_, words)) = SAID_AS_ITS_OWN.iter().find(|(part, _)| own.contains(part)) {
+            if let Some((_, words)) = SAID_AS_ITS_OWN.iter().find(|(says, _)| says(own)) {
                 return Unanswered::Question(anyhow::Error::msg(if words.is_empty() { own.clone() } else { words.to_string() }));
             }
         }
@@ -696,17 +722,21 @@ impl Unanswered {
     }
 }
 
-/// What DataFusion says of a question's fault as of a fault of its own, by a
-/// part of its words, and what the asker is told: its words without what it
-/// adds of where to report it, or, where those are of its insides, others.
-/// Each was met by a question that is at fault however it is asked again. An
-/// error of its own that is not one of these stays a failure of the reader's.
-const SAID_AS_ITS_OWN: [(&str, &str); 5] = [
-    ("Failed to coerce types ", ""),
-    ("array_slice got invalid stride", ""),
-    ("Nth value indices are 1 based", "nth_value counts from 1 at the first value, or from -1 at the last: there is none at 0"),
-    ("Min/Max accumulator not implemented for type ", "min and max want values that have an order, and those of a map have none: ask for one of its entries (`max(m['key'])`)"),
-    ("ScalarSubqueryExpr evaluated before the subquery was executed", "a query in the place of one value is not taken where the value is wanted before the question is run, as in a row of `values`: write `select (select ...)`, with `union all` between the rows"),
+/// Whether what DataFusion says as of a fault of its own is of a question's
+/// fault, by its words, and what the asker is told: its words without what
+/// it adds of where to report it, or, where those are of its insides, others.
+/// Each was met by a question that is at fault however it is asked again,
+/// and is said in one place of DataFusion's, of nothing but what the
+/// question gave: the types of the sides of its `between`; its stride; the
+/// place it asks `nth_value` for; the map it asks the most or the least of.
+/// An error of its own that is not one of these stays a failure of the
+/// reader's.
+type Says = fn(&str) -> bool;
+const SAID_AS_ITS_OWN: [(Says, &str); 4] = [
+    (|said| said.starts_with("Failed to coerce types ") && said.ends_with(" in BETWEEN expression"), ""),
+    (|said| said.strip_prefix("array_slice got invalid stride: ").is_some_and(|stride| stride.parse::<i64>().is_ok()), ""),
+    (|said| said.ends_with("Nth value indices are 1 based. 0 is invalid index"), "nth_value counts from 1 at the first value, or from -1 at the last: there is none at 0"),
+    (|said| said.starts_with("Min/Max accumulator not implemented for type Map("), "min and max want values that have an order, and those of a map have none: ask for one of its entries (`max(m['key'])`)"),
 ];
 
 /// Told of a question that failed because a step of it put more text into one
@@ -1065,7 +1095,7 @@ async fn gathered(stream: datafusion::execution::SendableRecordBatchStream, with
             (stream, truncated) = (None, true);
         }
         have += batch.num_rows();
-        forms::as_json_may(&batch)?;
+        forms::as_text_may(&batch, true)?;
         // Rows whose texts alone are too many bytes are not begun with: the
         // writer makes a row whole before it gives any of it. A look at the
         // batch's own memory says of nearly every batch that it is none. But

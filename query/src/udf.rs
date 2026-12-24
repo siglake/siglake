@@ -10,6 +10,7 @@ use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, MapArray, StructArray
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Int64Type};
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::type_coercion::binary::string_coercion;
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 
 use crate::text::{Text, ATTRIBUTE, FUNCTIONS};
@@ -50,12 +51,17 @@ enum What {
     /// value: a table's say which fields of the table they are, and what
     /// `map_entries` made of them was of another type than it had said.
     PlainMap,
+    /// `levenshtein` of two texts of one type: it goes by the first one's,
+    /// and gave another number type than it had said, or none, where the
+    /// second was of a longer kind.
+    Alike,
 }
 
 fn given() -> Vec<ScalarUDF> {
+    use datafusion::functions::string::levenshtein;
     use datafusion::functions::unicode::{lpad, rpad};
     use datafusion::functions_nested::map_entries::map_entries_udf;
-    [(lpad(), What::Pad), (rpad(), What::Pad), (map_entries_udf(), What::PlainMap)].into_iter().map(|(function, what)| ScalarUDF::new_from_impl(Given { function, what })).collect()
+    [(lpad(), What::Pad), (rpad(), What::Pad), (map_entries_udf(), What::PlainMap), (levenshtein(), What::Alike)].into_iter().map(|(function, what)| ScalarUDF::new_from_impl(Given { function, what })).collect()
 }
 
 /// The length `args` pads its texts to, where it is not to be the one given:
@@ -195,6 +201,17 @@ impl ScalarUDFImpl for Given {
                             }
                         }
                         _ => {}
+                    }
+                }
+            }
+            What::Alike => {
+                if let [a, b] = &mut args.args[..] {
+                    if let Some(one) = string_coercion(&a.data_type(), &b.data_type()) {
+                        for text in [a, b] {
+                            if text.data_type() != one {
+                                *text = text.cast_to(&one, None)?;
+                            }
+                        }
                     }
                 }
             }

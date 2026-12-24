@@ -150,12 +150,14 @@
   failed** (400 in the place of 500): `between` whose sides cannot be
   compared, a stride of `array_slice` past what it takes, `nth_value(x, 0)`,
   `min` and `max` of a map, a query in the place of a value in a row of
-  `values`, and an answer in JSON with a map whose keys are no text, which is
-  given as before as an Arrow stream, CSV or Parquet. The words name the
-  fault and mostly what to write instead.
+  `values`, an answer in JSON with a map whose keys are no text, which is
+  given as before as an Arrow stream, CSV or Parquet, and times of a zone
+  that does not exist, as `from_unixtime(n, 'Europe/Pariss')` makes them,
+  in JSON or CSV. The words name the fault and mostly what to write instead.
 - **Questions that are in order are answered** where they were told that the
   reader had failed: `map_entries` of a table's column of attributes; `lpad`
-  and `rpad` by a length below nothing, which is no text at all; and
+  and `rpad` by a length below nothing, which is no text at all;
+  `levenshtein` of two texts of which one is `LargeUtf8`; and
   `cast(cast(n as JSON) as bigint)` where rows are grouped or counted.
   `cast(x as JSON)` is text, and an Arrow stream no longer says that it is
   JSON.
