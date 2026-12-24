@@ -190,6 +190,12 @@ impl Slices {
         (kept.by_turn.len(), kept.bytes)
     }
 
+    /// Keep none of them.
+    pub(crate) fn let_go(&self) {
+        let kept = std::mem::take(&mut *self.kept.lock().expect("kept ranges"));
+        drop(kept);
+    }
+
     fn get(&self, object: &str, range: &Range<u64>) -> Option<Bytes> {
         let mut kept = self.kept.lock().expect("kept ranges");
         let kept = &mut *kept;

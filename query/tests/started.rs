@@ -279,7 +279,7 @@ fn told_nothing_and_listening_beyond_its_machine_the_program_says_what_a_page_ca
     let open: Vec<&String> = said.iter().filter(|line| line.contains("no token is asked for")).collect();
     assert_eq!(open.len(), 1, "{said:#?}");
     // What is read, what closes it, and what tokens leave open.
-    assert!(open[0].contains("can read by GET") && open[0].contains("(--allow)") && open[0].contains("(--tokens)") && open[0].contains("/readyz, /api/v1/version and /metrics"), "{said:#?}");
+    assert!(open[0].contains("can read by GET") && open[0].contains("(--allow)") && open[0].contains("(--tokens)") && open[0].contains("/readyz, /healthz, /api/v1/version and /metrics"), "{said:#?}");
     assert!(!said.iter().any(|line| line.contains("listed (--allow)")), "{said:#?}");
 }
 
@@ -420,7 +420,8 @@ fn every_thread_that_reads_a_question_has_the_stack_for_it() {
     let mut seen = std::collections::BTreeSet::new();
     for thread in std::fs::read_dir(format!("{process}/task")).unwrap() {
         let thread = thread.unwrap().path();
-        let name = std::fs::read_to_string(thread.join("comm")).unwrap().trim().to_string();
+        let named = || std::fs::read_to_string(thread.join("comm")).map(|name| name.trim().to_string()).unwrap_or_default();
+        let name = named();
         if !["siglake-http", "siglake-long", "tokio-rt-worker"].contains(&name.as_str()) {
             continue;
         }
@@ -434,6 +435,10 @@ fn every_thread_that_reads_a_question_has_the_stack_for_it() {
             }
             at
         });
+        // A thread that has only begun has the name of the one that began it.
+        if named() != name {
+            continue;
+        }
         let at = at.unwrap_or_else(|| panic!("{name} never waits"));
         let maps = std::fs::read_to_string(format!("{process}/maps")).unwrap();
         let mapped = maps.lines().find_map(|line| {
@@ -469,6 +474,106 @@ fn an_answer_too_long_to_be_sent_whole_is_refused_before_its_memory_is_taken() {
     }
     let reply = ask(20_000, 1_000);
     assert!(status(&reply) == "200" && reply.len() > 20_000_000, "{} bytes: {}", reply.len(), &reply[..reply.len().min(1000)]);
+}
+
+/// A question that takes more memory than the reader may hold is refused,
+/// and the reader goes on: it answers the others, or refuses one that asks
+/// for more in that moment, and has its memory back after. The greedy one
+/// here makes lists of 4 GB of text, which its steps do not count as they
+/// take it. The watch of the reader's memory gives it up, unless a step of
+/// it asks for more between two looks and is refused first, so it is asked
+/// until the watch has: without the watch it never is.
+///
+/// How much the reader held at the most is printed and not judged. The
+/// watch looks every few milliseconds, and no step is stopped in the
+/// middle: what sixteen threads take meanwhile, and what the step they are
+/// in takes to its end, has no bound that holds on every machine. Of runs
+/// with the mark at 1 GiB most held 1.2, and some over 3.
+#[test]
+fn a_question_that_takes_more_than_the_reader_may_hold_is_given_up_and_the_others_go_on() {
+    let reader = started("watched", &["--listen", "127.0.0.1:0", "--memory-full-mib", "1024", "--memory-ahead-ms", "150"], &[]);
+    // Texts of 1,000 letters in lists that are handed on whole.
+    let greedy = "select k, array_agg(v) as l from (select value % 7 as k, repeat('x', 1000 + value % 9) as v from range(0, 4000000)) group by k";
+    let short = "select sum(value) as n from range(0, 100000)";
+    let answered = |(status, said): &(String, String)| status == "200" && said.contains("4999950000");
+    // In the reader's words, or in those of the step that asked.
+    let refused = |(status, said): &(String, String)| status == "507" && said.contains("\"kind\":\"memory\"");
+    std::thread::scope(|threads| {
+        let others = threads.spawn(|| (0..200).map(|_| ask(&reader, &[], short)).collect::<Vec<_>>());
+        let given_up = (0..10).any(|_| {
+            let told = ask(&reader, &[], greedy);
+            assert!(refused(&told), "{}: {}", told.0, &told.1[..told.1.len().min(1000)]);
+            told.1.contains("the question was given up: it held")
+        });
+        assert!(given_up, "refused ten times, and given up by the watch in none");
+        for told in others.join().unwrap() {
+            assert!(answered(&told) || refused(&told), "{told:?}");
+        }
+    });
+    // What it held comes back as its tasks end.
+    let began = Instant::now();
+    loop {
+        let told = ask(&reader, &[], short);
+        if answered(&told) {
+            break;
+        }
+        assert!(refused(&told) && began.elapsed() < Duration::from_secs(20), "{told:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let counted = asked(reader.at, "GET /metrics HTTP/1.1", &["host: localhost"], "");
+    assert!(counted.contains("\nsiglake_query_memory_full_given_up ") && !counted.contains("\nsiglake_query_memory_full_given_up 0\n"), "{counted}");
+    // As Linux says it.
+    if let Ok(said) = std::fs::read_to_string(format!("/proc/{}/status", reader.child.as_ref().unwrap().id())) {
+        eprintln!("the most the reader held, with its mark at 1024 MiB: {}", said.lines().find_map(|line| line.strip_prefix("VmHWM:")).unwrap_or_default().trim());
+    }
+}
+
+/// The making of a plan is one turn of a thread, and is not ended when its
+/// asker is gone: in 1.0.1 as many plans without an end as a reader had
+/// threads kept it from every answer after them. Here are eight,
+/// as many as it answers at once, of a reader with four threads and eight
+/// to spare. Half of their askers go, and the others are told that their
+/// time is over.
+#[test]
+fn questions_whose_plans_have_no_end_keep_no_other_from_its_answer_and_the_reader_says_how_many_they_are() {
+    let reader = started("endless", &["--listen", "127.0.0.1:0", "--threads", "4", "--max-questions", "8", "--spare-threads", "8", "--unwell-at", "8"], &[]);
+    let steps = chain(20, &|i| format!("t{} as (select cast(cast(a as varchar) in ('1', '2') as int) as a, b from t{i})", i + 1), ", ");
+    let endless = format!("with t0 as (select 1 as a, 2 as b), {steps} select a from t20 where a = 1 or false limit 1");
+    let get = |path: &str| asked(reader.at, &format!("GET {path} HTTP/1.1"), &["host: localhost"], "");
+    assert_eq!(status(&get("/healthz")), "200");
+    std::thread::scope(|threads| {
+        for goes in [true, false].repeat(4) {
+            let (endless, at) = (&endless, reader.at);
+            threads.spawn(move || {
+                let lines = ["host: localhost", "content-type: application/json"];
+                if goes {
+                    let body = format!("{{\"query\": \"{endless}\"}}");
+                    let mut stream = TcpStream::connect_timeout(&at, Duration::from_secs(10)).unwrap();
+                    stream.write_all(format!("POST /api/v1/sql HTTP/1.1\r\n{}\r\ncontent-length: {}\r\n\r\n{body}", lines.join("\r\n"), body.len()).as_bytes()).unwrap();
+                    std::thread::sleep(Duration::from_secs(3));
+                } else {
+                    let reply = asked(at, "POST /api/v1/sql HTTP/1.1", &lines, &format!("{{\"query\": \"{endless}\", \"timeout_ms\": 3000}}"));
+                    assert_eq!(status(&reply), "504", "{reply}");
+                }
+            });
+        }
+    });
+    // Their places are given back, and there is a thread for others.
+    let began = Instant::now();
+    while ask(&reader, &[], "select sum(value) as n from range(0, 100000)").1 != "n\n4999950000\n" {
+        assert!(began.elapsed() < Duration::from_secs(20), "no other question is answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    while !get("/metrics").contains("\nsiglake_query_questions_left_at_work 8\n") {
+        assert!(began.elapsed() < Duration::from_secs(20), "{}", get("/metrics"));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!((status(&get("/healthz")), status(&get("/readyz"))), ("503", "503"));
+    // The log says how long the first of them is, and nothing that it asked.
+    let said = reader.ended();
+    let of_them: Vec<&String> = said.iter().filter(|line| line.contains("whose asker is gone is still at work")).collect();
+    assert!(of_them.len() == 1 && of_them[0].contains(&format!("{} bytes, sha256 ", endless.len())), "{said:#?}");
+    assert!(!said.iter().any(|line| line.contains("varchar")), "{said:#?}");
 }
 
 /// The seconds of a processor that the process `pid` has had since it

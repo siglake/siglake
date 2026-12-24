@@ -1,6 +1,9 @@
 //! The HTTP endpoint.
 //!
 //! ```text
+//! GET  /healthz       "ok", unless so many questions whose askers are gone
+//!                     are still at work that the reader is to be started
+//!                     again: 503 then, here and at /readyz
 //! GET  /readyz        "ok" once each table's version and list of files are
 //!                     read, which starts with the process, and with a
 //!                     catalog, once it has answered; 503 until then.
@@ -111,8 +114,11 @@ use siglake::tokens::{Denied, Right, Tokens};
 use crate::forms::{Form, Written};
 use crate::{Engine, Unanswered, Within};
 
+mod at_work;
 mod listening;
 pub mod mcp;
+
+pub use at_work::Threads;
 
 /// The seconds the buckets of `siglake_query_question_seconds` end at.
 const WITHIN_SECS: [f64; 12] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
@@ -490,6 +496,9 @@ fn prometheus(engine: &Engine, served: &Served, tables: bool) -> String {
     let (full, refused) = engine.memory_full();
     let _ = writeln!(text, "siglake_query_memory_full_bytes {full}");
     let _ = writeln!(text, "siglake_query_memory_full_refusals {refused}");
+    let (given_up, let_go) = engine.given_up();
+    let _ = writeln!(text, "siglake_query_memory_full_given_up {given_up}");
+    let _ = writeln!(text, "siglake_query_memory_full_let_go {let_go}");
     if let Some(scans) = engine.scans_memory() {
         let _ = writeln!(text, "siglake_query_scans_memory_bytes {}", scans.held);
         let _ = writeln!(text, "siglake_query_scans_memory_limit_bytes {}", scans.most);
@@ -860,7 +869,10 @@ where
 /// is ended when it is let go of: so a request that is let go of, as one is
 /// whose asker has gone, ends what was begun for it, at the end of its turn
 /// on a thread.
-struct Work<T>(tokio::task::JoinHandle<T>, Arc<crate::held::Leave>);
+struct Work<T>(tokio::task::JoinHandle<T>, Arc<crate::held::Leave>, Option<Left>);
+
+/// What is told of a question that is still at work when its asker is gone.
+type Left = (Arc<at_work::AtWork>, Arc<at_work::Asked>);
 
 impl<T> Work<T> {
     /// `work` begun on `threads`, or on those of whoever asks.
@@ -875,12 +887,12 @@ impl<T> Work<T> {
             Some(threads) => threads.spawn(work),
             None => tokio::spawn(work),
         };
-        Work(task, question)
+        Work(task, question, None)
     }
 
     /// What ends the work without holding it.
     fn ending(&self) -> Ending {
-        Ending { task: self.0.abort_handle(), question: self.1.clone() }
+        Ending { task: self.0.abort_handle(), question: self.1.clone(), left: self.2.clone() }
     }
 }
 
@@ -900,12 +912,16 @@ impl<T> Drop for Work<T> {
 struct Ending {
     task: tokio::task::AbortHandle,
     question: Arc<crate::held::Leave>,
+    left: Option<Left>,
 }
 
 impl Ending {
     fn end(&self) {
         self.question.gone();
         self.task.abort();
+        if let Some((at_work, asked)) = &self.left {
+            at_work.gone(asked.clone(), self.task.clone());
+        }
     }
 }
 
@@ -1301,7 +1317,8 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
     let waits_after = endpoint.reading_waits.lock().expect("a test's wait").filter(|(words, _)| asked.query.contains(*words)).map(|(_, batches)| batches);
     #[cfg(test)]
     let writing_fails_at = *endpoint.writing_fails_at.lock().expect("a test's failure");
-    let work = endpoint.begin(async move {
+    let text = asked.query.clone();
+    let work = endpoint.begin_asked(text, Some(question.stands_aside()), async move {
         #[cfg(test)]
         if waits_after == Some(0) {
             std::future::pending::<()>().await;
@@ -1475,6 +1492,8 @@ pub struct Endpoint {
     questions: OnceLock<tokio::runtime::Handle>,
     /// The threads requests are taken on, once the endpoint is served.
     taking: OnceLock<tokio::runtime::Handle>,
+    /// The threads questions are answered on, looked at ([`at_work`]).
+    at_work: Arc<at_work::AtWork>,
     /// The turn of whoever asks what takes work to say ([`diagnosed`]).
     diagnosing: Arc<tokio::sync::Semaphore>,
     /// How long that work takes besides, for a test of where it is done.
@@ -1544,6 +1563,7 @@ impl Endpoint {
             held_to,
             questions: OnceLock::new(),
             taking: OnceLock::new(),
+            at_work: Arc::default(),
             diagnosing: Arc::new(tokio::sync::Semaphore::new(1)),
             #[cfg(test)]
             diagnosing_takes: std::sync::Mutex::default(),
@@ -1577,6 +1597,13 @@ impl Endpoint {
         let _ = self.allowed.set(Allowed::of("reader", listed, self.tokens.is_some()));
     }
 
+    /// The spare threads of the runtime it is served on, and with how many
+    /// questions left at work it is not well ([`at_work`]): said once, before
+    /// the endpoint is served. Told nothing, there are none to spare.
+    pub fn threads(&self, threads: Threads) {
+        self.at_work.told(threads);
+    }
+
     fn allowed(&self) -> &Allowed {
         self.allowed.get_or_init(|| Allowed::of("reader", Vec::new(), self.tokens.is_some()))
     }
@@ -1601,6 +1628,20 @@ impl Endpoint {
         };
         // Not served: asked as it is, on the threads of whoever asks.
         Work::on(self.questions.get(), work)
+    }
+
+    /// [`Endpoint::begin`], of the work of a question whose words are `text`:
+    /// known from then on, should it not end when its asker is gone.
+    /// `aside` takes it out of the questions under way.
+    fn begin_asked<W>(&self, text: String, aside: Option<Arc<dyn Fn(bool) + Send + Sync>>, work: W) -> Work<W::Output>
+    where
+        W: Future + Send + 'static,
+        W::Output: Send + 'static,
+    {
+        let asked = at_work::Asked::of(text, aside);
+        let mut work = self.begin(asked.clone().known(work));
+        work.2 = Some((self.at_work.clone(), asked));
+        work
     }
 
     /// Do `work` on the threads requests are taken on, whichever threads
@@ -1645,7 +1686,7 @@ const BY_GET: &str = "what the reader says of itself and the names of its tables
 
 /// What of that a reader with tokens says to anyone, without a token:
 /// what tokens do not close.
-const WITHOUT_A_TOKEN: &str = "/readyz, /api/v1/version and /metrics less its lines that name tables";
+const WITHOUT_A_TOKEN: &str = "/readyz, /healthz, /api/v1/version and /metrics less its lines that name tables";
 
 /// Answer `request`, unless it bears an origin the reader was not told of
 /// or asks under a name the reader does not know, where the reader holds
@@ -1713,6 +1754,9 @@ where
         }
     }
     Ok(match (request.method(), path.as_str()) {
+        // One that is to be started again is given no more questions meanwhile.
+        (&Method::GET, "/healthz" | "/readyz") if let Some(why) = endpoint.at_work.unwell() => reply(StatusCode::SERVICE_UNAVAILABLE, "text/plain", why),
+        (&Method::GET, "/healthz") => reply(StatusCode::OK, "text/plain", "ok\n".into()),
         (&Method::GET, "/readyz") if *ready_unread || engine.tables_read() => reply(StatusCode::OK, "text/plain", "ok\n".into()),
         (&Method::GET, "/readyz") => reply(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "reading the tables, or waiting for the catalog\n".into()),
         (&Method::GET, "/stats") => reply(StatusCode::OK, "application/json", engine.totals().to_string()),
@@ -1720,7 +1764,7 @@ where
         // tables, which are for whoever may be told of every workspace.
         (&Method::GET, "/metrics") => {
             let tables = of_itself(tokens.as_deref(), request.headers().get(hyper::header::AUTHORIZATION).map(|value| value.as_bytes())).is_ok();
-            reply(StatusCode::OK, "text/plain; version=0.0.4", prometheus(&engine, &served, tables) + &endpoint.allowed().counted("siglake_query") + &endpoint.mcp.counted(&endpoint))
+            reply(StatusCode::OK, "text/plain; version=0.0.4", prometheus(&engine, &served, tables) + &endpoint.at_work.counted() + &endpoint.allowed().counted("siglake_query") + &endpoint.mcp.counted(&endpoint))
         }
         (&Method::GET, "/held") => diagnosed(&endpoint, "application/json", move || engine.held().to_string()).await,
         (&Method::GET, "/heap") => diagnosed(&endpoint, "text/plain", || siglake::heap::sites(80)).await,
@@ -1812,8 +1856,9 @@ where
                 // counts rows the indexes do not, as its question would read them while its plan is made: this
                 // work is told what those are read by, and lets go of them when it is let go of.
                 let within = asked.within.time.unwrap_or(Duration::MAX);
+                let text = asked.query.clone();
                 let plan = async move { engine.explained(&asked.query, asked.within.workspaces.as_deref()).await };
-                return Ok(match tokio::time::timeout(within, endpoint.begin(plan)).await {
+                return Ok(match tokio::time::timeout(within, endpoint.begin_asked(text, None, plan)).await {
                     Ok(Ok(Ok(plan))) => reply(StatusCode::OK, "text/plain", plan),
                     // A plan is of a question: why there is none is said as it is of the question,
                     // with the same status and the same kind. A plan is not counted as a question
@@ -1865,7 +1910,8 @@ where
             let writing_takes = *endpoint.writing_takes.lock().expect("a test's delay");
             let known = Known::of(&endpoint);
             let (knowing, counted) = (known.clone(), served.clone());
-            let ran = endpoint.begin(async move {
+            let text = asked.query.clone();
+            let ran = endpoint.begin_asked(text, Some(question.stands_aside()), async move {
                 let in_time = |question: &Question| limit.is_none_or(|limit| question.began.elapsed() <= limit);
                 let answer = crate::lanes::ASIDE.scope(question.stands_aside(), engine.run_known(&asked.query, asked.within, &|why| knowing.tell(&counted, why))).await;
                 #[cfg(test)]
@@ -1962,6 +2008,8 @@ async fn serve_and_say(endpoint: Arc<Endpoint>, listen: SocketAddr, bound: Optio
     let http = tokio::runtime::Builder::new_multi_thread().worker_threads(HTTP_THREADS).thread_name("siglake-http").thread_stack_size(crate::chains::STACK_BYTES).enable_all().build()?;
     let http = HttpSide(Some(http));
     let _ = endpoint.taking.set(http.0.as_ref().expect("the threads").handle().clone());
+    let engine = endpoint.engine.clone();
+    let _looked = endpoint.at_work.begin(tokio::runtime::Handle::current(), http.0.as_ref().expect("the threads").handle(), move |text| engine.workspaces_asked(text).unwrap_or_default());
     let taking = http.0.as_ref().expect("the threads").spawn(take(endpoint, listen, bound));
     taking.await?
 }
@@ -3958,7 +4006,7 @@ mod tests {
                 form: Form::Lines,
                 parts: parts.downgrade(),
                 kept: held.clone(),
-                reading: Ending { task: reading.abort_handle(), question: Arc::default() },
+                reading: Ending { task: reading.abort_handle(), question: Arc::default(), left: None },
                 closing: None,
                 taken: Duration::from_millis(40),
                 timed: timed.clone(),
@@ -4272,7 +4320,7 @@ mod tests {
                     form,
                     parts: parts.downgrade(),
                     kept: Arc::default(),
-                    reading: Ending { task: tokio::spawn(std::future::pending::<()>()).abort_handle(), question: Arc::default() },
+                    reading: Ending { task: tokio::spawn(std::future::pending::<()>()).abort_handle(), question: Arc::default(), left: None },
                     closing: None,
                     taken: Duration::from_secs(5),
                     timed: Arc::default(),
@@ -4430,7 +4478,7 @@ mod tests {
             form: Form::Csv,
             parts: parts.downgrade(),
             kept: held.clone(),
-            reading: Ending { task: reading.abort_handle(), question: Arc::default() },
+            reading: Ending { task: reading.abort_handle(), question: Arc::default(), left: None },
             closing: Some((closing.clone(), true)),
             taken: Duration::from_millis(40),
             timed: Arc::default(),
@@ -4577,14 +4625,12 @@ mod tests {
             assert_eq!(sent(&closed, Request::post(path), "").await.0, StatusCode::NOT_FOUND, "{path}");
         }
         // What Kubernetes and Prometheus read, and which release it is, are open either way.
-        for path in ["/readyz", "/metrics", "/api/v1/version"] {
+        for path in ["/readyz", "/healthz", "/metrics", "/api/v1/version"] {
             for endpoint in [&open, &closed] {
                 assert_eq!(got(endpoint, None, path).await.0, StatusCode::OK, "{path}");
             }
             assert_eq!(got(&closed, Some("ask-acme"), path).await.0, StatusCode::OK, "{path}");
         }
-        // A reader has no /healthz: that it is up is what /readyz says.
-        assert_eq!(got(&closed, None, "/healthz").await.0, StatusCode::NOT_FOUND);
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -4939,8 +4985,9 @@ mod tests {
     /// Every address of the reader and the method it takes, the
     /// protocol's among them, one that is none of its addresses, and
     /// methods it takes nowhere.
-    const ADDRESSES: [(&str, &str); 16] = [
+    const ADDRESSES: [(&str, &str); 17] = [
         ("GET", "/readyz"),
+        ("GET", "/healthz"),
         ("GET", "/stats"),
         ("GET", "/metrics"),
         ("GET", "/held"),
@@ -5099,7 +5146,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(compared, 18 * 7 * 3);
+        assert_eq!(compared, 19 * 7 * 3);
         // Among them a page's question with a token is answered, and one without is asked for the token: nothing is refused for what shows a page.
         let (status, headers, body) = replied(&closed, Request::post("/api/v1/sql").header("origin", "https://evil.example").header("host", "evil.example").header("authorization", "Bearer all of it").header("accept", "text/csv"), QUESTION).await;
         assert_eq!((status, body.as_str(), headers.contains_key("vary"), headers.contains_key("access-control-allow-origin")), (StatusCode::OK, "n\n1\n", false, false));
@@ -5176,7 +5223,7 @@ mod tests {
         let token = |request: hyper::http::request::Builder| request.header("authorization", "Bearer all of it").header("accept", "text/csv");
         // What it says to anyone without a token is what a page under a name pointed at it would read by GET: refused under such a name, with a
         // token or without, and nothing in the reply lets a page read it.
-        for at in ["/readyz", "/metrics", "/api/v1/version"] {
+        for at in ["/readyz", "/healthz", "/metrics", "/api/v1/version"] {
             for with_a_token in [false, true] {
                 let request = Request::get(at).header("host", "evil.example:7280");
                 let (status, headers, said) = replied(&closed, if with_a_token { token(request) } else { request }, "").await;
@@ -5203,7 +5250,7 @@ mod tests {
         assert_eq!(replied(&closed, Request::post("/api/v1/sql").header("host", "reader.internal").header("origin", "https://evil.example"), QUESTION).await.0, StatusCode::UNAUTHORIZED);
         // What was refused for its name is counted, and said in a scrape that bears no token; there is no line for origins.
         let (_, _, metrics) = replied(&closed, Request::get("/metrics"), "").await;
-        assert!(metrics.contains("siglake_query_requests_refused{why=\"name\"} 9\n") && !metrics.contains("siglake_query_requests_refused{why=\"origin\"}"), "{metrics}");
+        assert!(metrics.contains("siglake_query_requests_refused{why=\"name\"} 11\n") && !metrics.contains("siglake_query_requests_refused{why=\"origin\"}"), "{metrics}");
         std::fs::remove_file(&path).unwrap();
     }
 

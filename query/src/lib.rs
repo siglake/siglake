@@ -16,6 +16,7 @@ pub mod bound;
 pub mod chains;
 pub mod counts;
 pub mod forms;
+mod given_up;
 mod giving;
 pub mod held;
 pub mod index;
@@ -36,7 +37,13 @@ pub mod soon;
 pub mod store;
 pub mod text;
 pub mod udf;
+pub mod whose;
 mod written;
+
+/// The tests' own: as the program's, over the system's allocator.
+#[cfg(test)]
+#[global_allocator]
+static GLOBAL: whose::Apart<std::alloc::System> = whose::Apart(std::alloc::System);
 
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -111,6 +118,18 @@ pub struct Options {
     /// every question it has under way. 0: no such mark. The program gives
     /// a share of its memory unless told ([`held::full_for`]).
     pub memory_full_bytes: u64,
+    /// The bytes of text a batch of long rows is to hold: as many rows are
+    /// put together as hold so many, where a question reads many long ones.
+    pub batch_text_bytes: u64,
+    /// The most groups that a question that wants the best few of them by
+    /// their order keeps alone; one that wants more keeps every group.
+    pub best_groups: usize,
+    /// Give a question up once the reader is past that mark, the one that
+    /// holds the most, whether it asks for more or not ([`given_up`]).
+    pub memory_watch: bool,
+    /// How many milliseconds ahead the reader's memory is reckoned for it,
+    /// at the pace it grows. 0: as it is.
+    pub memory_ahead_ms: u64,
     /// The bytes a row group's reader may keep of the columns a pushed
     /// filter looked at, so as not to read them a second time for the
     /// answer. `None`: the Parquet reader's own, 100 MB a row group being
@@ -240,7 +259,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default() }
+        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, batch_text_bytes: parquet_io::BATCH_TEXT, best_groups: 10_000, memory_watch: true, memory_ahead_ms: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default() }
     }
 }
 
@@ -635,6 +654,17 @@ impl Unanswered {
             }
             return Unanswered::Memory(said);
         }
+        let too_much = match err.find_root() {
+            E::ArrowError(arrow, _) => too_much_text(arrow),
+            // One column of a row group, of a file that does not say which of its rows are the long ones.
+            E::ParquetError(parquet) => parquet.to_string().contains(TOO_MUCH_READ),
+            // As some functions say it that put text together.
+            E::Execution(said) => said.ends_with("offset overflow"),
+            _ => false,
+        };
+        if too_much {
+            return Unanswered::Memory(anyhow::Error::msg(format!("{TOO_MUCH_TEXT} ({said})")));
+        }
         if no_such_table(&err) {
             return Unanswered::Table(said);
         }
@@ -642,6 +672,35 @@ impl Unanswered {
             true => Unanswered::Question(said),
             false => Unanswered::Failed(said),
         }
+    }
+}
+
+/// Told of a question that failed because a step of it put more text into one
+/// column of a batch than its 2 GiB ([`too_much_text`]).
+const TOO_MUCH_TEXT: &str = "a step of the question had more than 2 GiB of text to hold in one column at one time, which is more than it can: ask for fewer rows, or for less of each";
+
+/// What Parquet's reader says where the rows it reads at one time hold more
+/// of a column than that.
+const TOO_MUCH_READ: &str = "index overflow decoding byte array";
+
+/// Whether `why` is that a column of a batch came to more text than its
+/// offsets can tell apart, 2 GiB.
+///
+/// Which rows go into a batch is the reader's doing: a step that puts the
+/// lists of `array_agg` together, or the rows a thread is to be given, asks
+/// no one how long they are. So it is said as the refusal of memory it is.
+/// A function that is asked for a text of more than that, as
+/// `repeat('x', 3000000000)` is, refuses in words of its own, which are of
+/// the question. The one text that cannot be told from a batch is what
+/// `a || b` makes: Arrow says the same of either.
+fn too_much_text(why: &arrow::error::ArrowError) -> bool {
+    use arrow::error::ArrowError;
+    match why {
+        ArrowError::OffsetOverflowError(_) => true,
+        ArrowError::ArithmeticOverflow(said) => said.ends_with("offset overflow"),
+        ArrowError::ParquetError(said) => said.contains(TOO_MUCH_READ),
+        ArrowError::ComputeError(said) => said.starts_with("Failed to concatenate column") && said.contains("ffset overflow"),
+        _ => false,
     }
 }
 
@@ -749,6 +808,8 @@ pub struct Rows {
     pub schema: arrow::datatypes::SchemaRef,
     /// Let go once the answer has ended, been cut or failed.
     stream: Option<datafusion::execution::SendableRecordBatchStream>,
+    /// The question as it is watched: its rows are read as its work.
+    watched: Arc<given_up::Question>,
     /// The rows it may still give, when there is a most.
     left: Option<usize>,
     /// When it is given up, and how long that was from its beginning.
@@ -786,31 +847,26 @@ impl Rows {
             let next = match self.until {
                 // Rows that are ready are given without the clock being
                 // looked at by the wait for them: so it is looked at here.
-                Some((at, limit)) if tokio::time::Instant::now() >= at => {
-                    self.stream = None;
-                    return Some(Err(Unanswered::Time(limit)));
-                }
-                Some((at, limit)) => match tokio::time::timeout_at(at, stream.next()).await {
-                    Ok(next) => next,
-                    Err(_) => {
-                        self.stream = None;
-                        return Some(Err(Unanswered::Time(limit)));
-                    }
-                },
-                None => stream.next().await,
+                Some((at, limit)) if tokio::time::Instant::now() >= at => Err(Unanswered::Time(limit)),
+                Some((at, limit)) => tokio::time::timeout_at(at, self.watched.or_over(async { Ok(stream.next().await) })).await.unwrap_or(Err(Unanswered::Time(limit))),
+                None => self.watched.or_over(async { Ok(stream.next().await) }).await,
             };
-            let batch = match next {
-                Some(Ok(batch)) => batch,
-                Some(Err(err)) => {
+            let batch = match next.and_then(|next| next.transpose().map_err(Unanswered::of)) {
+                Ok(Some(batch)) => batch,
+                Err(why @ Unanswered::Time(_)) => {
                     self.stream = None;
-                    let why = Unanswered::of(err).to_its_asker(self.begun.whole);
+                    return Some(Err(why));
+                }
+                Err(why) => {
+                    self.stream = None;
+                    let why = why.to_its_asker(self.begun.whole);
                     if let Some(told) = &self.told {
                         told(&why);
                     }
                     self.failed = Some(why);
                     continue;
                 }
-                None => {
+                Ok(None) => {
                     self.stream = None;
                     return None;
                 }
@@ -1042,8 +1098,13 @@ pub struct Engine {
     /// What the questions under way hold together, the most they may and
     /// the most they have.
     held: Arc<held::Watched>,
+    /// See [`Options::best_groups`].
+    best_groups: usize,
     /// The questions let go of that hold something of it still.
     gone: Arc<held::Gone>,
+    /// What gives questions up as the process comes near the most memory it
+    /// may hold, whatever was counted ([`given_up`]).
+    watch: Arc<given_up::Watch>,
     /// The room the scans have for the row groups they are reading, where
     /// it is bounded.
     scan_room: Option<Arc<parquet_io::ScanRoom>>,
@@ -1140,7 +1201,7 @@ impl Maker {
                 footers.keeping_slices(slices.clone()).keeping_ranges_up_to(options.storage_cache_range_bytes)
             }),
             Arc::new(pack::Packs::new().keeping_slices(slices.clone())),
-            ScanOptions { room: self.room.clone(), predicate_cache: options.predicate_cache_bytes, term_packs: options.term_packs && options.own_terms, tallies: options.tallies, index_tails: options.index_tails, partitions: options.scan_partitions, lookups: options.lookups, file_list: options.file_list, severity: options.severity_index, row_group_times: options.row_group_times, page_times: options.page_times, read_times: options.read_times, read_times_from: options.read_times_from_bytes, first_list: options.first_list, footers_ahead: options.footers_ahead, minute_ranges: options.minute_ranges },
+            ScanOptions { room: self.room.clone(), predicate_cache: options.predicate_cache_bytes, term_packs: options.term_packs && options.own_terms, tallies: options.tallies, index_tails: options.index_tails, partitions: options.scan_partitions, batch_text: options.batch_text_bytes, best_groups: options.best_groups, lookups: options.lookups, file_list: options.file_list, severity: options.severity_index, row_group_times: options.row_group_times, page_times: options.page_times, read_times: options.read_times, read_times_from: options.read_times_from_bytes, first_list: options.first_list, footers_ahead: options.footers_ahead, minute_ranges: options.minute_ranges },
         ));
         Ok(table)
     }
@@ -1296,8 +1357,20 @@ impl Engine {
         if options.newest_first {
             ctx.add_optimizer_rule(Arc::new(NewestFirst::over(registry.clone())));
         }
+        let watch = {
+            let (registry, slices) = (registry.clone(), slices.clone());
+            given_up::Watch::new(if options.memory_watch { options.memory_full_bytes } else { 0 }, Duration::from_millis(options.memory_ahead_ms), siglake::metrics::rss_bytes, move |kept| {
+                if kept {
+                    for (_, table) in &registry.all() {
+                        drop((table.packs.forget(), table.indexes.retain(|_| false), table.footers.retain(|_| false)));
+                    }
+                    slices.iter().for_each(|slices| slices.let_go());
+                }
+                siglake::heap::collect(siglake::heap::Give::All);
+            })
+        };
         let settling = settle::Settling::of(registry.clone(), options.keep_data, options.metadata_cache_bytes, giving::Giving::new());
-        Ok(Engine { lanes, scan_room, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, settling, tables_read: Default::default(), io, held, gone: Arc::new(held::Gone::past(options.memory_full_bytes)), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] slow_to_begin: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default() })
+        Ok(Engine { lanes, scan_room, watch, best_groups: options.best_groups, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, settling, tables_read: Default::default(), io, held, gone: Arc::new(held::Gone::past(options.memory_full_bytes)), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] slow_to_begin: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default() })
     }
 
     /// See that each table's store can be reached, [`LogsTable::reach`],
@@ -1828,6 +1901,13 @@ impl Engine {
         self.held.full()
     }
 
+    /// How many questions were given up for what the process held, whatever
+    /// was counted, and how many times what the reader keeps was let go of
+    /// for it ([`given_up`]).
+    pub fn given_up(&self) -> (u64, u64) {
+        self.watch.counted()
+    }
+
     /// What the scans hold of the row groups they are reading, and how
     /// they have waited. `None` where their room is not bounded
     /// ([`Options::scans_memory_bytes`]).
@@ -1951,7 +2031,7 @@ impl Engine {
     fn rows_of(&self, plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>, context: Arc<datafusion::execution::TaskContext>, question: &lanes::Question) -> datafusion::error::Result<datafusion::execution::SendableRecordBatchStream> {
         // The reading of the plan just made, which is this one.
         let reading = question.share().reading();
-        let (plan, context) = provider::few_at_once(plan, context)?;
+        let (plan, context) = provider::few_at_once(plan, context, self.best_groups)?;
         let rows = match self.lanes.threads().filter(|_| question.is_long()) {
             Some(threads) => lanes::Lanes::stream_on(threads, plan, context),
             None => match datafusion::physical_plan::execute_stream(plan, context) {
@@ -2017,6 +2097,12 @@ impl Engine {
     /// a workspace not among them is refused as the question would be
     /// ([`Within::workspaces`]).
     pub async fn explained(&self, sql: &str, may: Option<&[String]>) -> Result<String, Unanswered> {
+        let (question, mine) = (self.watch.begin(), self.mine());
+        question.counts(&mine.own());
+        question.or_over(self.plan_told(sql, may)).await
+    }
+
+    async fn plan_told(&self, sql: &str, may: Option<&[String]>) -> Result<String, Unanswered> {
         #[cfg(test)]
         self.fault();
         // Making a plan reads of the files' metadata as a question does,
@@ -2097,11 +2183,14 @@ impl Engine {
         self.fault();
         let until = within.time.and_then(|limit| tokio::time::Instant::now().checked_add(limit));
         let mut mine = self.mine();
+        let question = self.watch.begin();
+        question.counts(&mine.own());
+        let answer = question.or_over(self.answer(sql, &within, &mut mine));
         let answer = match within.time {
             // Letting the question go ends the reading for it; what it has
             // asked of a file's index by then is answered and kept or let go.
-            Some(limit) => tokio::time::timeout(limit, self.answer(sql, &within, &mut mine)).await.unwrap_or(Err(Unanswered::Time(limit))),
-            None => self.answer(sql, &within, &mut mine).await,
+            Some(limit) => tokio::time::timeout(limit, answer).await.unwrap_or(Err(Unanswered::Time(limit))),
+            None => answer.await,
         };
         // A question refused or failed, for whatever reason but its time:
         // the reading for it is let go of, and what it held is given back
@@ -2130,6 +2219,10 @@ impl Engine {
     /// together.
     pub(crate) fn mine(&self) -> held::Mine {
         let mine = held::Mine::of(self.held.clone(), &self.ctx.runtime_env(), self.gone.clone());
+        // Of a question begun again.
+        if let Some(question) = whose::here() {
+            question.counts(&mine.own());
+        }
         #[cfg(test)]
         {
             let held_after = *self.held_after.lock().expect("a test's memory");
@@ -2286,7 +2379,9 @@ impl Engine {
         let until = within.time.map(|limit| (tokio::time::Instant::now() + limit, limit));
         let whole = within.of_every_workspace();
         let mut mine = self.mine();
-        let begin = async {
+        let watched = self.watch.begin();
+        watched.counts(&mine.own());
+        let begin = watched.or_over(async {
             let mut begun = self.begin(&within);
             let started = begun.started;
             self.load_named(sql).await.map_err(Unanswered::failed)?;
@@ -2332,13 +2427,13 @@ impl Engine {
             let stream = self.rows_of(plan, context, &question).map_err(Unanswered::of)?;
             begun.question = Some(question);
             Ok((columns, stream, begun))
-        };
+        });
         let begun = match until {
             Some((at, limit)) => tokio::time::timeout_at(at, begin).await.unwrap_or(Err(Unanswered::Time(limit))),
             None => begin.await,
         };
         match begun {
-            Ok((columns, stream, begun)) => Ok(Rows { columns, schema: stream.schema(), stream: Some(stream), left: within.rows, until, truncated: false, rows: 0, begun, mine, failed: None, told }),
+            Ok((columns, stream, begun)) => Ok(Rows { columns, schema: stream.schema(), stream: Some(stream), watched, left: within.rows, until, truncated: false, rows: 0, begun, mine, failed: None, told }),
             // As a question answered whole is told ([`Engine::run_within`]).
             Err(why) => {
                 let why = why.to_its_asker(whole);
@@ -2496,6 +2591,34 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// More text than a column of a batch can hold is the reader's to say
+    /// as a refusal of memory, wherever Arrow says it of a batch; a text of
+    /// more than that which a question asks a function for is the asker's.
+    #[tokio::test]
+    async fn a_batch_of_more_text_than_a_column_can_hold_is_refused_for_memory() {
+        use arrow::error::ArrowError;
+        use datafusion::error::DataFusionError;
+        let of = |why: ArrowError| Unanswered::of(DataFusionError::from(why).context("while the rows were put together"));
+        for why in [ArrowError::OffsetOverflowError(2_240_440_400), ArrowError::ComputeError("Failed to concatenate column 'array_agg(t.body)': Offset overflow error: 2240440400".into())] {
+            let said = of(why);
+            assert!(matches!(said, Unanswered::Memory(_)) && said.to_string().starts_with(TOO_MUCH_TEXT) && said.to_string().contains("2240440400"), "{said:?}");
+        }
+        let read = || parquet::errors::ParquetError::General("index overflow decoding byte array".into());
+        for why in [DataFusionError::from(ArrowError::ArithmeticOverflow("byte array offset overflow".into())), DataFusionError::from(ArrowError::from(read())), DataFusionError::from(read()), DataFusionError::Execution("byte array offset overflow".into())] {
+            let said = Unanswered::of(why);
+            assert!(matches!(said, Unanswered::Memory(_)) && said.to_string().starts_with(TOO_MUCH_TEXT), "{said:?}");
+        }
+        for why in [ArrowError::ComputeError("Failed to concatenate column 'b': Dictionary key bigger than the key type".into()), ArrowError::ComputeError("Offset overflow error".into()), ArrowError::DivideByZero] {
+            assert!(matches!(of(why), Unanswered::Question(_)));
+        }
+        let ctx = datafusion::prelude::SessionContext::new();
+        for own in ["repeat('x', 2999999999 + value)", "rpad('x', 2999999999 + value, 'y')"] {
+            let why = ctx.sql(&format!("select length({own}) from generate_series(1, 1)")).await.unwrap().collect().await.unwrap_err();
+            let said = Unanswered::of(why);
+            assert!(matches!(said, Unanswered::Question(_)), "{own}: {said:?}");
+        }
+    }
 
     /// Whatever holds a text, and however often: an answer is of no fewer
     /// bytes than are counted before it is written, and of few more where

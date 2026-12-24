@@ -81,9 +81,15 @@ spec:
             httpGet: {path: /readyz, port: http}
             periodSeconds: 2
             failureThreshold: 2
+          # Says no once questions that no one asks any longer have so many
+          # of its threads that it is to be started again (docs/running.md,
+          # "Questions left at work"), and not of a reader that is busy.
+          # /readyz says no with it, so that others are asked meanwhile. A
+          # reader of 1.0.1 has no /healthz: it asked for the port alone.
           livenessProbe:
-            tcpSocket: {port: http}
+            httpGet: {path: /healthz, port: http}
             periodSeconds: 10
+            timeoutSeconds: 5
             failureThreshold: 6
           lifecycle:
             preStop:
@@ -92,7 +98,12 @@ spec:
           # 500 MiB of the files' metadata, 1,500 of the ranges it has read
           # and 256 of dictionary blocks. What its questions hold together
           # is bounded at half of the rest (2,968 MiB), and a question past
-          # that is given up, not the pod.
+          # that is given up, not the pod. Some steps of a question take
+          # what they do not count, so past 7,680 MiB of the pod's own
+          # memory the question that holds the most is given up
+          # (--memory-full-mib). That is the last line and no bound: what
+          # can end the pod all the same is in docs/sql-endpoint.md, "What
+          # a question may take".
           resources:
             requests: {cpu: "8", memory: 8Gi}
             limits: {memory: 8Gi}

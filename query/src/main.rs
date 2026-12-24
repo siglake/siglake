@@ -6,7 +6,7 @@ use clap::{Args, Parser, Subcommand};
 use siglake_query::{Engine, Options};
 
 #[global_allocator]
-static GLOBAL: siglake::heap::Counted = siglake::heap::Counted::new();
+static GLOBAL: siglake_query::whose::Apart<siglake::heap::Counted> = siglake_query::whose::Apart(siglake::heap::Counted::new());
 
 #[derive(Parser)]
 #[command(name = "siglake-query", version = siglake::version::version(), about = "SQL over the tables siglake writes")]
@@ -129,6 +129,33 @@ struct Common {
     /// such mark.
     #[arg(long)]
     memory_full_mib: Option<usize>,
+    /// Do not give a question up once the reader is past that mark. Without
+    /// this the question that holds the most is (507, kind `memory`), as the
+    /// allocator tells it, whether it asks for more or not: some steps take
+    /// memory that they do not count, and the system ends a reader that
+    /// goes past its limit, with every question it is answering. With this
+    /// only a question that asks for more is refused past the mark.
+    #[arg(long)]
+    no_memory_watch: bool,
+    /// Milliseconds ahead that the reader's memory is reckoned for that, at
+    /// the pace it grows, once it holds half the mark: a question that is
+    /// given up stops a moment later, and takes more until then. With more
+    /// than 0 questions are given up that would have fitted.
+    #[arg(long, default_value_t = 0)]
+    memory_ahead_ms: u64,
+    /// MiB of text that a batch of long rows is to hold, where a question
+    /// reads many: rows of 100 KB are then read and put together some 300 at
+    /// a time, and not by the 8,192 that others are, of which no count is
+    /// kept. Less holds less and is slower.
+    #[arg(long, default_value_t = 32)]
+    batch_text_mib: u64,
+    /// The most groups that a question with a grouping, an order and a limit
+    /// (the latest 100 different messages) keeps alone: what they take is
+    /// reserved before the first row, on every thread, whether there are as
+    /// many or not. One with a higher limit keeps every group there is, and
+    /// is counted what they take. 0: every such question does.
+    #[arg(long, default_value_t = 10_000)]
+    best_groups: usize,
     /// MiB a row group's reader may keep of the columns a filter looked
     /// at, so as not to read them again for the answer. It is kept for
     /// each row group being read and counted nowhere; measured, a question
@@ -499,6 +526,21 @@ enum Command {
         /// names, and without either no workspace is held to anything.
         #[arg(long)]
         limits: Option<std::path::PathBuf>,
+        /// Threads beside those it answers with, which sleep until some of
+        /// those have been in one turn of a question for half a second, as
+        /// the making of a costly plan is one, and are let in for them then,
+        /// so that others are answered meanwhile. As many more plans may be
+        /// made at once, and nothing counts what they hold: a reader of 8 GiB
+        /// with 64 was ended for its memory where one with none lived. Told
+        /// nothing, none.
+        #[arg(long)]
+        spare_threads: Option<usize>,
+        /// Say at `/healthz` that the reader is not well (503), to be started
+        /// again, once so many questions whose askers are gone are still at
+        /// work, each with a thread. Told nothing: one more than three
+        /// quarters of the threads it answers with. 0: never.
+        #[arg(long)]
+        unwell_at: Option<usize>,
     },
     /// Run one query and print its reply.
     Sql {
@@ -576,6 +618,10 @@ fn engine(common: &Common) -> Result<(Engine, usize)> {
         ),
         memory_high_bytes: siglake_query::held::high_for(common.memory_high_mib, siglake::metrics::memory_bytes()),
         memory_full_bytes: siglake_query::held::full_for(common.memory_full_mib, siglake::metrics::memory_bytes()),
+        batch_text_bytes: common.batch_text_mib.max(1).saturating_mul(1 << 20),
+        best_groups: common.best_groups,
+        memory_watch: !common.no_memory_watch,
+        memory_ahead_ms: common.memory_ahead_ms,
         predicate_cache_bytes: Some(common.predicate_cache_mib << 20),
         addresses_kept_ms: common.addresses_kept_ms,
         idle_connections: common.idle_connections,
@@ -645,7 +691,7 @@ fn main() -> Result<()> {
         }
     }
     match cli.command {
-        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow } => {
+        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow, spare_threads, unwell_at } => {
             let mut limits = siglake_query::server::Limits {
                 question_bytes: max_question_bytes,
                 time: (max_seconds > 0.0).then(|| std::time::Duration::from_secs_f64(max_seconds)),
@@ -686,7 +732,8 @@ fn main() -> Result<()> {
             if !no_mcp {
                 eprintln!("the Model Context Protocol is answered at /mcp, to whoever a question is answered");
             }
-            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).thread_stack_size(siglake_query::chains::STACK_BYTES).enable_all().build()?;
+            let at_work = siglake_query::server::Threads::of(threads, spare_threads, unwell_at);
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(threads + at_work.spare).thread_stack_size(siglake_query::chains::STACK_BYTES).enable_all().build()?;
             let served = runtime.block_on(async {
                 if store_check {
                     let (took, said) = engine.reach_stores().await;
@@ -701,6 +748,7 @@ fn main() -> Result<()> {
                 let endpoint = siglake_query::server::Endpoint::held_to(engine.clone(), tokens, ready_unread, limits, held_to);
                 endpoint.mcp.told(siglake_query::server::mcp::Settings::of(!no_mcp, mcp_max_rows, mcp_max_bytes, limits.time));
                 endpoint.allows(allowed);
+                endpoint.threads(at_work);
                 siglake_query::server::serve(endpoint, listen).await
             });
             if served.is_ok() {

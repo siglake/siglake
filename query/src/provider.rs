@@ -44,7 +44,7 @@ use arrow::array::{AsArray, RecordBatch, RecordBatchOptions, StringArray};
 use arrow::datatypes::{DataType, Int64Type, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType};
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue, Statistics};
 use datafusion::common::stats::Precision;
 use datafusion::datasource::listing::PartitionedFile;
@@ -54,16 +54,20 @@ use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::TableType;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::expr::{Cast, InList, TryCast};
 use datafusion::logical_expr::{BinaryExpr, Expr, Operator, TableProviderFilterPushDown};
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::empty::EmptyExec;
-use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::execution_plan::{replace_children_if_necessary, Boundedness, EmissionType};
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::union::UnionExec;
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties};
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning, PlanProperties};
 use futures::StreamExt;
 use object_store::path::Path;
 use object_store::ObjectMeta;
@@ -79,7 +83,7 @@ use siglake::sink::Store;
 use crate::bound::{Counted, Said, TimesRead, TimesUnread};
 use crate::index::{Bitmap, Indexes, Matched, Node};
 use crate::pack::{Overlays, PackAt, Packs, Tallied};
-use crate::parquet_io::{Factory, Footers, Reads, RoomShare};
+use crate::parquet_io::{long_texts, rows_holding, short_texts, Factory, Footers, Reads, RoomShare, LONGEST_SHORT, LONG_KEY};
 use crate::text::{Indexed, Text, ATTRIBUTE, FUNCTIONS};
 use crate::udf::literal_string;
 
@@ -182,6 +186,11 @@ pub struct ScanOptions {
     /// The bytes a row group's reader may keep of the columns a pushed
     /// filter looked at ([`crate::Options::predicate_cache_bytes`]).
     pub predicate_cache: Option<usize>,
+    /// The text that a batch of long rows is to hold ([`crate::Options::batch_text_bytes`]).
+    pub batch_text: u64,
+    /// The most groups that are kept as the best of a grouping
+    /// ([`crate::Options::best_groups`]).
+    pub best_groups: usize,
     /// Index files asked at once.
     pub lookups: usize,
     /// Take the table's files from the version's file list when it has one.
@@ -791,14 +800,14 @@ impl LogsTable {
                 scans.push((unit.rows, scan, counted.split(held_reading(unit.rows, newest.rows))));
             }
             let context = task.clone();
-            reading.spawn(async move {
+            reading.spawn(crate::whose::done_for_this(async move {
                 let mut found: Vec<Counted> = Vec::with_capacity(scans.len());
                 for (rows, scan, count) in scans {
                     let kept = Counted::reading(newest.rows, newest.latest, rows, count);
                     found.push(read_times(scan.execute(0, context.clone())?, rows, newest, floor, kept).await?);
                 }
                 Ok::<_, DataFusionError>((stream, found))
-            });
+            }));
         }
         let mut found: Vec<Option<Counted>> = units.iter().map(|_| None).collect();
         while let Some(read) = reading.join_next().await {
@@ -1215,7 +1224,8 @@ impl LogsTable {
             let (bytes, most) = units.iter().map(|unit| unit.bytes(columns.as_ref())).fold((0u64, 0u64), |sum, each| (sum.0 + each.0, sum.1 + each.1));
             self.plans([0, 0, 0, bytes, most]);
         }
-        let at_once = units.iter().map(|unit| unit.at_once(columns.as_ref())).min().unwrap_or(READ_ROWS);
+        let long = LongRows::of(&units, columns.as_ref(), &self.footers, self.options.batch_text);
+        let texts = Arc::new(ShortTexts { groups: units.iter().filter_map(|unit| Some((Arc::downgrade(unit.footer.as_ref()?), unit.row_group))).collect(), columns: columns.clone(), said: Default::default() });
         let held = match of_the_plan.and_then(|state| crate::held::own_of(state.config())) {
             Some(own) => {
                 let held = datafusion::execution::memory_pool::MemoryConsumer::new("what a scan is to read").register(&(own as Arc<dyn datafusion::execution::memory_pool::MemoryPool>));
@@ -1232,7 +1242,7 @@ impl LogsTable {
                 RowGroupAccess::Selection(rows) => Some(rows.row_count() as u64),
                 _ => None,
             };
-            let file = PartitionedFile::new_from_meta(meta).with_extension(ParquetRowSelection::new(unit.selection()?)).with_extension(Reads { row_group: unit.row_group, chosen });
+            let file = PartitionedFile::new_from_meta(meta).with_extension(ParquetRowSelection::new(unit.selection()?)).with_extension(Reads { row_group: unit.row_group, chosen, long: long.clone(), texts: texts.clone() });
             let file = match times {
                 Some(Said::Read(read)) => file.with_extension(read),
                 Some(Said::Unread(unread)) => file.with_extension(unread),
@@ -1260,7 +1270,7 @@ impl LogsTable {
             .with_file_groups(groups.into_iter().map(FileGroup::new).collect())
             .with_projection_indices(projection)?
             .with_limit(limit)
-            .with_batch_size((at_once < READ_ROWS).then_some(at_once))
+            .with_batch_size(long.and_then(|long| long.read()))
             .with_statistics(said);
         Ok(DataSourceExec::from_data_source(config.build()))
     }
@@ -1685,7 +1695,7 @@ impl LogsTable {
             }
             let plan = self.read_checked(state, files, wanted.clone(), time_filters, &[]).await?;
             // What the reading holds is counted to the question the plan is made for.
-            let (plan, task) = few_at_once(plan, crate::held::task_of(state))?;
+            let (plan, task) = few_at_once(plan, crate::held::task_of(state), self.options.best_groups)?;
             // The plan's streams are counted as their rows arrive, by twice
             // as many tasks as the session has processors for, each with
             // the streams dealt to it: no rows are held, and the counting
@@ -1702,14 +1712,14 @@ impl LogsTable {
             }
             let mut counting = tokio::task::JoinSet::new();
             for streams in dealt {
-                counting.spawn(async move {
+                counting.spawn(crate::whose::done_for_this(async move {
                     let mut tally = T::default();
                     let mut rows = futures::stream::select_all(streams);
                     while let Some(batch) = rows.next().await {
                         tally.add(&batch?)?;
                     }
                     Ok::<_, DataFusionError>(tally)
-                });
+                }));
             }
             while let Some(tally) = counting.join_next().await {
                 tally.map_err(spawned)??.into_totals(&mut totals)?;
@@ -1930,40 +1940,546 @@ impl Unit {
         }
     }
 
-    /// The rows of it to read at one time for `columns`, every column without
-    /// a list: fewer than [`READ_ROWS`] where one of them would hold more of
-    /// so many than a column can ([`siglake::room::rows_at_once`]).
-    fn at_once(&self, columns: Option<&HashSet<String>>) -> usize {
-        let wide = |footer: &&Arc<ParquetMetaData>| footer.file_metadata().key_value_metadata().is_some_and(|said| said.iter().any(|said| said.key == siglake::room::WIDE_KEY));
-        self.footer.as_ref().filter(wide).map_or(READ_ROWS, |footer| siglake::room::rows_at_once(footer, self.row_group, |column| columns.is_none_or(|wanted| wanted.contains(column)), READ_ROWS))
+    /// Whether it may have rows that are read fewer at a time than others:
+    /// its footer, where that is said beside it ([`LONG_KEY`],
+    /// [`siglake::room::WIDE_KEY`]).
+    fn long(&self) -> Option<&Arc<ParquetMetaData>> {
+        let long = |said: &parquet::file::metadata::KeyValue| said.key == LONG_KEY || said.key == siglake::room::WIDE_KEY;
+        self.footer.as_ref().filter(|footer| footer.file_metadata().key_value_metadata().is_some_and(|said| said.iter().any(long)))
     }
 }
 
-/// `plan` and what it is run with, where a scan of it reads fewer rows at a
-/// time than others do ([`Unit::at_once`]): the steps over it put rows
-/// together until they have a batch of them, and are told that so few are
-/// one, or the column the scan reads so few of would be more than a column
-/// can hold there. Any other plan is run as it is.
-pub(crate) fn few_at_once(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>) -> Result<(Arc<dyn ExecutionPlan>, Arc<TaskContext>)> {
-    let mut at_once = READ_ROWS;
+/// What is known of the long rows of a scan, and how many rows are read and
+/// put together at one time for them. None is made for a scan without any,
+/// as nearly every one is.
+///
+/// It is kept beside the scan's files ([`Reads`]), for what comes after the
+/// scan was made: the rule that finds that a map is read by its keys alone,
+/// and so from a copy that holds no long value ([`LongRows::asked`]), and
+/// the steps over the scan ([`few_at_once`]).
+#[derive(Debug)]
+pub(crate) struct LongRows {
+    /// The row groups that may have some, each with its file's footer and
+    /// which of its rows are read, where not all are; and the rows of all
+    /// row groups.
+    groups: Vec<(Path, Arc<ParquetMetaData>, usize, Option<RowSelection>)>,
+    rows: u64,
+    columns: Option<HashSet<String>>,
+    footers: Arc<Footers>,
+    /// The text a batch of them is to hold.
+    batch_text: u64,
+    batches: Batches,
+}
+
+impl LongRows {
+    /// Of a scan of `units` for `columns`, every column without a list.
+    fn of(units: &[Unit], columns: Option<&HashSet<String>>, footers: &Arc<Footers>, batch_text: u64) -> Option<Arc<LongRows>> {
+        let chosen = |unit: &Unit| match &unit.access {
+            RowGroupAccess::Selection(chosen) => Some(chosen.clone()),
+            _ => None,
+        };
+        let groups: Vec<_> = units.iter().filter_map(|unit| Some((unit.file.key.clone(), unit.long()?.clone(), unit.row_group, chosen(unit)))).collect();
+        if groups.is_empty() {
+            return None;
+        }
+        LongRows { groups, rows: units.iter().map(|unit| unit.rows).sum(), columns: columns.cloned(), footers: footers.clone(), batch_text, batches: Batches::default() }.reckoned()
+    }
+
+    /// The same of a scan that reads maps of attributes as `asked` says: in
+    /// a file that keeps a copy of a map's short entries, by what the copy
+    /// holds where it is read in the map's place.
+    pub(crate) fn asked(&self, asked: &crate::short::Asked) -> Option<Arc<LongRows>> {
+        // Of each file once: that is a look at all its row groups.
+        let mut seen: HashMap<&Path, Arc<ParquetMetaData>> = HashMap::new();
+        let mut by_key = |file, footer: &Arc<ParquetMetaData>| seen.entry(file).or_insert_with(|| self.footers.by_key(file, footer.clone(), asked)).clone();
+        let groups = self.groups.iter().map(|(file, footer, group, chosen)| (file.clone(), by_key(file, footer), *group, chosen.clone())).collect();
+        LongRows { groups, rows: self.rows, columns: self.columns.clone(), footers: self.footers.clone(), batch_text: self.batch_text, batches: Batches::default() }.reckoned()
+    }
+
+    fn reckoned(mut self) -> Option<Arc<LongRows>> {
+        self.batches = Batches::of(self.rows, BATCHES, self.batch_text, self.texts());
+        // The steps over the scan put no more of such rows together again
+        // than it hands on: as few as it reads they cost no more than that does.
+        for (_, footer, group, chosen) in &self.groups {
+            if let Some(fits) = self.fits(footer, *group, chosen.as_ref()) {
+                (self.batches.read, self.batches.steps) = (self.batches.read.min(fits), self.batches.steps.min(fits));
+            }
+        }
+        (self.batches != Batches::default()).then(|| Arc::new(self))
+    }
+
+    /// The most rows of a row group that can be read at one time, where a
+    /// column would hold more of a batch than it can. That is asked only of
+    /// one that holds a gibibyte of text in the pages that are read, or does
+    /// not say: one of less has no batch that a column cannot hold. The latest
+    /// five rows are in a page or two, and were looked for seven at a time for
+    /// long ones in the others.
+    fn fits(&self, footer: &ParquetMetaData, group: usize, chosen: Option<&RowSelection>) -> Option<usize> {
+        let columns = self.columns.as_ref();
+        let asked = crate::parquet_io::text_of(footer, group, columns, chosen).is_none_or(|text| text > 1 << 30);
+        asked.then(|| siglake::room::rows_at_once(footer, group, |column| columns.is_none_or(|wanted| wanted.contains(column)), READ_ROWS)).filter(|fits| *fits < READ_ROWS)
+    }
+
+    /// The long texts of each of its row groups, by its pages; and of one
+    /// that is read so many rows at one time for them, by that: the long ones
+    /// may lie together among many that are not, and a page says only how long
+    /// they are on the average.
+    fn texts(&self) -> impl Iterator<Item = Vec<(u64, u64)>> + '_ {
+        self.groups.iter().map(|(_, footer, group, chosen)| {
+            let its = long_texts(footer, *group, self.columns.as_ref(), chosen.as_ref());
+            match self.fits(footer, *group, chosen.as_ref()) {
+                Some(fits) if !its.is_empty() => {
+                    let text = its.iter().map(|(_, bytes)| bytes).sum::<u64>();
+                    vec![((text / ((64 << 20) / fits as u64)).max(1), text)]
+                }
+                _ => its,
+            }
+        })
+    }
+
+    /// The rows the scan reads at one time, where they are fewer than any
+    /// scan does.
+    pub(crate) fn read(&self) -> Option<usize> {
+        (self.batches.read < READ_ROWS).then_some(self.batches.read)
+    }
+
+    /// The most rows it hands on at one time.
+    pub(crate) fn at_once(&self) -> usize {
+        self.batches.read.min(self.batches.steps)
+    }
+}
+
+/// The texts a scan reads that are not long, for a grouping that keeps some
+/// of them ([`few_at_once`]): told by the footers of its files, and looked at
+/// only when it is asked, which few questions do. The footers are not kept for
+/// it: of one that is let go of by then nothing is known.
+#[derive(Debug)]
+pub(crate) struct ShortTexts {
+    groups: Vec<(std::sync::Weak<ParquetMetaData>, usize)>,
+    columns: Option<HashSet<String>>,
+    said: std::sync::OnceLock<(u64, u64)>,
+}
+
+impl ShortTexts {
+    /// How long one is at the most, on the average of a page, and what all of
+    /// them hold.
+    fn said(&self) -> (u64, u64) {
+        let of_one = |(footer, group): &(std::sync::Weak<ParquetMetaData>, usize)| footer.upgrade().map_or((LONGEST_SHORT, u64::MAX), |footer| short_texts(&footer, *group, self.columns.as_ref()));
+        *self.said.get_or_init(|| self.groups.iter().map(of_one).fold((0, 0), |(longest, all), (long, bytes)| (longest.max(long), all.saturating_add(bytes))))
+    }
+}
+
+/// `scan`, which reads its maps of attributes as `asked` says, with what is
+/// known of its long rows by that.
+pub(crate) fn asked_of_long_rows(scan: FileScanConfig, asked: &crate::short::Asked) -> FileScanConfig {
+    let Some(long) = scan.file_groups.iter().flat_map(|files| files.iter()).next().and_then(|file| file.extension::<Reads>()?.long.clone()) else { return scan };
+    let long = long.asked(asked);
+    let told = |file: &PartitionedFile| match file.extension::<Reads>() {
+        Some(reads) => file.clone().with_extension(Reads { long: long.clone(), ..reads.clone() }),
+        None => file.clone(),
+    };
+    let files = scan.file_groups.iter().map(|files| FileGroup::new(files.iter().map(told).collect())).collect();
+    let read = long.as_ref().and_then(|long| long.read());
+    FileScanConfigBuilder::from(scan).with_file_groups(files).with_batch_size(read).build()
+}
+
+/// Into how many batches a scan's rows are put for its long ones, at the most
+/// and for each GiB of their texts.
+const BATCHES: u64 = 4096;
+
+/// How many rows are read and put together at one time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Batches {
+    /// By the scan,
+    read: usize,
+    /// and by the steps over it.
+    steps: usize,
+    /// The text of its longest rows, on the average of a page, and that of
+    /// all its long rows together.
+    longest: u64,
+    text: u64,
+}
+
+impl Default for Batches {
+    fn default() -> Batches {
+        Batches { read: READ_ROWS, steps: READ_ROWS, longest: 0, text: 0 }
+    }
+}
+
+impl Batches {
+    /// Of a scan of `rows` rows in row groups that each have such `long` ones:
+    /// so many rows, and what they hold.
+    ///
+    /// A step that shares rows out among threads, or puts what a filter or a
+    /// join leaves into batches again, holds some of them where no count of the
+    /// questions' sees them, and goes by how many rows they are: of rows of 100
+    /// KB a batch of 8,192 is 800 MB. So where rows are long a batch is of as
+    /// many as hold `batch_text` bytes ([`crate::Options::batch_text_bytes`]).
+    ///
+    /// But one long row among a million others is not to have the million read
+    /// and grouped a few at a time. One row of 9 MB had, by sevens, and every
+    /// question that read its column took from six times as long to two hundred.
+    /// So nothing is changed for long texts that are few: those of a row group
+    /// that has twice that of them or less, for its reading, or eight
+    /// times of all of them, for the steps. And for what is changed, the
+    /// scan's rows are to be no more than some 4,000 batches ([`BATCHES`]), and
+    /// as many again for each GiB of the long texts, which are to be read too
+    /// and take longer than the batches. A quarter of that for the steps over
+    /// several scans ([`few_at_once`]): most of what they are given may be the
+    /// rows of the one that has no long ones, which had to wait for no text.
+    ///
+    /// A batch of the steps' may then hold more long texts than a column can
+    /// ([`crate::Unanswered`] says what is told then), and is to be of fewer
+    /// rows as long as they do not come to 65,536 batches by that.
+    fn of(rows: u64, batches: u64, batch_text: u64, long: impl Iterator<Item = Vec<(u64, u64)>>) -> Batches {
+        let (mut read, mut all) = (READ_ROWS as u64, Vec::new());
+        for mut its in long {
+            if its.iter().map(|(_, bytes)| bytes).sum::<u64>() > batch_text.saturating_mul(2) {
+                read = read.min(rows_holding(&mut its, batch_text));
+            }
+            all.append(&mut its);
+        }
+        let text: u64 = all.iter().map(|(_, bytes)| bytes).sum();
+        let least = (rows / (batches + text / ((1 << 30) / batches))).min(READ_ROWS as u64);
+        let mut steps = READ_ROWS as u64;
+        if text > batch_text.saturating_mul(8) {
+            let held = rows_holding(&mut all, 1 << 30).max(rows / (1 << 16));
+            steps = rows_holding(&mut all, batch_text).max(least.min(held)).min(READ_ROWS as u64);
+        }
+        let longest = all.iter().map(|(rows, bytes)| bytes / rows.max(&1)).max().unwrap_or(0);
+        Batches { read: read.max(least) as usize, steps: steps as usize, longest, text }
+    }
+}
+
+/// What one of the best groups of a grouping is reckoned to take on a thread
+/// beside its texts ([`few_at_once`]): 550 bytes before the first row, not
+/// all of which are touched.
+const BEST_GROUP: u64 = 576;
+
+/// What is known of the scans under a step.
+#[derive(Default)]
+struct Under {
+    /// Their rows, at the most, and what is known of those that have long ones.
+    rows: u64,
+    long: Vec<Arc<LongRows>>,
+    /// Their other texts. None of a scan that says nothing of them.
+    texts: Vec<Option<Arc<ShortTexts>>>,
+    /// How many rows the step puts together, and how long they may be: of
+    /// one scan what is known of it, and of several what would be of one of
+    /// all their rows.
+    batches: Batches,
+}
+
+/// `plan` and what it is run with, where not as it was planned.
+///
+/// Where a scan of it has many long rows ([`Batches`]), the steps over it,
+/// which put rows together until they have a batch of them, are told that
+/// fewer are one. Those over it alone: where a join, a union or a question
+/// within the question has another scan beside it, that one's steps go by
+/// their own rows ([`BatchesOf`]), and the steps over both by the rows of
+/// both. Three hundred values of 3 MB had ten million rows of another table
+/// numbered eleven at a time. What such a scan hands on has no room left
+/// over for texts it does not hold ([`Fitted`]).
+///
+/// And where a grouping is to keep only its best groups, as in `select
+/// distinct v ... order by v limit k` and `select v, max(t) ... group by v
+/// order by max(t) desc limit k`, what they may take is counted to the
+/// question for as long as it is run ([`BestGroups`]). DataFusion counts
+/// nothing of it (`GroupedTopKAggregateStream`): room for all `k` of them,
+/// those of an offset too, on each stream before the first row, 550 bytes
+/// each, whatever the table holds, and then each one's text twice. A limit of
+/// 10 past an offset of a million over a few hundred services ended a reader
+/// of 8 GiB, and 6,000 values of 3 MB one of 48 GiB. A text is reckoned as
+/// long as those are that the scan reads ([`short_of`]): ten thousand of 3,900
+/// bytes, one question's, ended a reader of 4 GiB. They are kept on no more
+/// streams than they need ([`on_fewer`]). Where they are too many, or there is
+/// not that much room, or all the groups may take less ([`worth_keeping`]),
+/// the grouping keeps its groups as any other does, all of them and counted,
+/// and the sort over it chooses. The best alone are worth having: the latest
+/// hundred of ten million different texts are found in 0.4 GiB, and in 3 GiB
+/// where every group is kept.
+///
+/// Any other plan is run as it is.
+pub(crate) fn few_at_once(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>, best_groups: usize) -> Result<(Arc<dyn ExecutionPlan>, Arc<TaskContext>)> {
+    let mut any = false;
     plan.apply(|step| {
-        let scan = step.downcast_ref::<DataSourceExec>().and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>());
-        at_once = at_once.min(scan.and_then(|scan| scan.batch_size).unwrap_or(READ_ROWS));
-        Ok(TreeNodeRecursion::Continue)
+        any |= long_rows_of(step).is_some() || best_of(step) > 0;
+        Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     })?;
-    if at_once == READ_ROWS {
+    if !any {
         return Ok((plan, task));
     }
-    // A filter was told when it was made, and the others ask what they are run with.
-    let told = |step: Arc<dyn ExecutionPlan>| match step.downcast_ref::<FilterExec>().filter(|filter| filter.batch_size() > at_once) {
-        Some(filter) => Ok(Transformed::yes(Arc::new(filter.with_batch_size(at_once)?) as Arc<dyn ExecutionPlan>)),
-        None => Ok(Transformed::no(step)),
-    };
-    let config = task.session_config().clone().with_batch_size(at_once);
-    let functions = (task.scalar_functions().clone(), task.higher_order_functions().clone(), task.aggregate_functions().clone(), task.window_functions().clone());
-    let task = TaskContext::new(task.task_id(), task.session_id(), config, functions.0, functions.1, functions.2, functions.3, task.runtime_env());
-    Ok((plan.transform_up(told).data()?, Arc::new(task)))
+    let how = How { room: task.memory_pool(), best_groups, threads: task.session_config().target_partitions() };
+    let (plan, under) = each_by_its_own(plan, &how)?;
+    let rows = under.batches.steps;
+    Ok((plan, if rows == READ_ROWS { task } else { in_batches_of(rows, &task) }))
 }
+
+/// What the question is counted by, the most groups it may keep as the best
+/// of a grouping, and the threads it is planned for.
+struct How<'a> {
+    room: &'a Arc<dyn MemoryPool>,
+    best_groups: usize,
+    threads: usize,
+}
+
+/// `step` over its own scans, and what is known of them.
+fn each_by_its_own(step: Arc<dyn ExecutionPlan>, how: &How) -> Result<(Arc<dyn ExecutionPlan>, Under)> {
+    let below = step.children().into_iter().map(|child| each_by_its_own(child.clone(), how)).collect::<Result<Vec<_>>>()?;
+    if below.is_empty() {
+        let long = long_rows_of(&step);
+        let rows = match &long {
+            Some(long) => long.rows,
+            None => StatisticsContext::new().compute(step.as_ref(), &StatisticsArgs::new()).ok().and_then(|said| said.num_rows.get_value().copied()).unwrap_or(0) as u64,
+        };
+        let batches = long.as_ref().map_or(Batches::default(), |long| long.batches);
+        let texts = vec![reads_of(&step).map(|reads| reads.texts.clone())];
+        let step = match &long {
+            Some(long) => Arc::new(Fitted { input: step, most: usize::try_from(long.batch_text).unwrap_or(usize::MAX) }) as Arc<dyn ExecutionPlan>,
+            None => step,
+        };
+        return Ok((step, Under { rows, long: long.into_iter().collect(), texts, batches }));
+    }
+    let under = match below.as_slice() {
+        [(_, one)] => Under { rows: one.rows, long: one.long.clone(), texts: one.texts.clone(), batches: one.batches },
+        several => {
+            let rows = several.iter().map(|(_, under)| under.rows).fold(0, u64::saturating_add);
+            let long: Vec<_> = several.iter().flat_map(|(_, under)| under.long.iter().cloned()).collect();
+            let batches = match long.iter().map(|long| long.batch_text).min() {
+                Some(text) => Batches::of(rows, BATCHES / 4, text, long.iter().flat_map(|long| long.texts())),
+                None => Batches::default(),
+            };
+            let texts = several.iter().flat_map(|(_, under)| under.texts.iter().cloned()).collect();
+            Under { rows, long, texts, batches }
+        }
+    };
+    let rows = under.batches.steps;
+    let children = below.into_iter().map(|(child, its)| if its.batches.steps == rows { child } else { BatchesOf::over(child, its.batches.steps) }).collect();
+    let step = replace_children_if_necessary(step, children)?;
+    // A filter was told when it was made, and the others ask what they are run with.
+    if let Some(filter) = step.downcast_ref::<FilterExec>().filter(|filter| filter.batch_size() > rows) {
+        return Ok((Arc::new(filter.with_batch_size(rows)?), under));
+    }
+    let kept = best_of(&step);
+    if kept == 0 {
+        return Ok((step, under));
+    }
+    if kept <= how.best_groups {
+        let best = on_fewer(step.clone(), kept, how.threads)?;
+        let streams = best.output_partitioning().partition_count();
+        let bytes = worth_keeping(kept, streams, under.rows, &under.batches).map(|bytes| bytes.saturating_add(short_of(&best, kept as u64 * streams as u64, &under.texts)));
+        let count = MemoryConsumer::new("the best groups of a grouping").register(how.room);
+        if bytes.is_some_and(|bytes| count.try_grow(bytes).is_ok()) {
+            return Ok((Arc::new(BestGroups { grouping: best, count: Arc::new(count) }), under));
+        }
+    }
+    // Every group, and as it was planned: its streams are for the rows there are.
+    let Some(groups) = step.downcast_ref::<AggregateExec>() else { return Ok((step, under)) };
+    #[allow(deprecated)]
+    let every = groups.with_new_limit_options(None);
+    Ok((Arc::new(every), under))
+}
+
+/// `step`, a grouping that keeps its best `kept` groups, over fewer streams
+/// where that is worth it: the first over a scan over three quarters as many
+/// as there are `threads`, and the one that puts what those kept together
+/// over an eighth.
+///
+/// Such a grouping makes room for all it may keep on each stream of its input
+/// before the first row comes, and a scan has many more streams than there
+/// are threads to follow them. The first 10,000 of six million values took
+/// 0.7 GiB so on the 128 of one, and sixteen that asked for them at once ended
+/// a reader of 8 GiB in a tenth of a second.
+fn on_fewer(step: Arc<dyn ExecutionPlan>, kept: usize, threads: usize) -> Result<Arc<dyn ExecutionPlan>> {
+    let Some(mode) = step.downcast_ref::<AggregateExec>().map(|groups| *groups.mode()) else { return Ok(step) };
+    let input = step.children()[0].clone();
+    let streams = input.output_partitioning().partition_count();
+    if (kept as u64).saturating_mul(streams as u64).saturating_mul(BEST_GROUP) < FEWER_FROM || input.output_ordering().is_some() {
+        return Ok(step);
+    }
+    let (first, last) = ((threads - threads / 4).max(1), threads.div_ceil(8).max(1));
+    let gathered = match (mode, input.downcast_ref::<RepartitionExec>()) {
+        (AggregateMode::Partial, _) if streams > first => RepartitionExec::try_new(input, Partitioning::RoundRobinBatch(first))?,
+        (AggregateMode::FinalPartitioned, Some(shared)) => match shared.partitioning() {
+            Partitioning::Hash(by, streams) if *streams > last => RepartitionExec::try_new(shared.input().clone(), Partitioning::Hash(by.clone(), last))?,
+            _ => return Ok(step),
+        },
+        _ => return Ok(step),
+    };
+    replace_children_if_necessary(step, vec![Arc::new(gathered)])
+}
+
+/// What the best groups are to take on the streams a grouping has for them to
+/// be kept on fewer ([`on_fewer`]).
+const FEWER_FROM: u64 = 32 << 20;
+
+/// What the scan `step` is knows of its long rows, where it is one and has some.
+fn long_rows_of(step: &Arc<dyn ExecutionPlan>) -> Option<Arc<LongRows>> {
+    reads_of(step)?.long.clone()
+}
+
+/// What the scan `step` is reads, by the first of its files: what is said of
+/// all of it is beside every one.
+fn reads_of(step: &Arc<dyn ExecutionPlan>) -> Option<&Reads> {
+    let scan = step.downcast_ref::<DataSourceExec>()?.data_source().downcast_ref::<FileScanConfig>()?;
+    scan.file_groups.iter().flat_map(|files| files.iter()).next()?.extension::<Reads>()
+}
+
+/// How many groups `step` keeps, where it is a grouping that keeps the best
+/// alone: none where it is not.
+fn best_of(step: &Arc<dyn ExecutionPlan>) -> usize {
+    step.downcast_ref::<AggregateExec>().and_then(|groups| groups.limit_options()).filter(|kept| kept.descending().is_some()).map_or(0, |kept| kept.limit())
+}
+
+/// What the best `kept` groups may take on `threads` threads, where they are
+/// to be kept alone: over so many `rows`, of which some are `long`. Of the
+/// long texts they may be as many as there are groups, each on one thread,
+/// and each is there twice; where every group is kept it is there once, with
+/// all the short ones.
+fn worth_keeping(kept: usize, threads: usize, rows: u64, long: &Batches) -> Option<usize> {
+    let all = (kept as u64).saturating_mul(threads as u64);
+    let texts = long.text.min(all.saturating_mul(long.longest)).saturating_mul(2);
+    let every = rows.saturating_mul(256).saturating_add(long.text);
+    (texts == 0 || texts <= every).then(|| usize::try_from(all.saturating_mul(BEST_GROUP).saturating_add(texts)).unwrap_or(usize::MAX))
+}
+
+/// What the best groups of `step`, `all` of them on all its streams, may take
+/// for the texts they have that are not long: the key, and what is the most
+/// or the least of it, where they are texts. Each is there twice, and is as
+/// long as the longest on the average of a page. A scan that says nothing of
+/// its texts may have any.
+fn short_of(step: &Arc<dyn ExecutionPlan>, all: u64, under: &[Option<Arc<ShortTexts>>]) -> usize {
+    let of_step = step.schema().fields().iter().filter(|field| matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)).count() as u64;
+    if of_step == 0 {
+        return 0;
+    }
+    let said = under.iter().map(|texts| texts.as_ref().map_or((LONGEST_SHORT, u64::MAX), |texts| texts.said()));
+    let (longest, bytes) = said.fold((0, 0u64), |(longest, all), (long, bytes)| (longest.max(long), all.saturating_add(bytes)));
+    usize::try_from(all.saturating_mul(longest).min(bytes).saturating_mul(2 * of_step)).unwrap_or(usize::MAX)
+}
+
+/// `task` with batches of `rows` rows.
+fn in_batches_of(rows: usize, task: &TaskContext) -> Arc<TaskContext> {
+    let config = task.session_config().clone().with_batch_size(rows);
+    let functions = (task.scalar_functions().clone(), task.higher_order_functions().clone(), task.aggregate_functions().clone(), task.window_functions().clone());
+    Arc::new(TaskContext::new(task.task_id(), task.session_id(), config, functions.0, functions.1, functions.2, functions.3, task.runtime_env()))
+}
+
+/// A step that is its input in all but one thing.
+macro_rules! as_its_input {
+    ($step:ident, $input:ident, |$the:ident, $its:ident| $over:expr) => {
+        impl DisplayAs for $step {
+            fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                write!(f, stringify!($step))
+            }
+        }
+
+        impl ExecutionPlan for $step {
+            fn name(&self) -> &str {
+                stringify!($step)
+            }
+
+            fn properties(&self) -> &Arc<PlanProperties> {
+                self.$input.properties()
+            }
+
+            fn maintains_input_order(&self) -> Vec<bool> {
+                vec![true]
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![&self.$input]
+            }
+
+            fn apply_expressions(&self, _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> {
+                Ok(TreeNodeRecursion::Continue)
+            }
+
+            fn with_new_children(self: Arc<Self>, mut children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
+                match children.pop() {
+                    Some($its) if children.is_empty() => {
+                        let $the = self;
+                        Ok(Arc::new($over))
+                    }
+                    _ => Err(DataFusionError::Internal(concat!(stringify!($step), " has one input").to_string())),
+                }
+            }
+
+            fn execute(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+                self.run(partition, context)
+            }
+        }
+    };
+}
+
+/// Its input, run in batches of so many rows whatever the step over it is
+/// run in: see [`few_at_once`].
+#[derive(Debug)]
+struct BatchesOf {
+    input: Arc<dyn ExecutionPlan>,
+    rows: usize,
+}
+
+impl BatchesOf {
+    fn over(input: Arc<dyn ExecutionPlan>, rows: usize) -> Arc<dyn ExecutionPlan> {
+        Arc::new(BatchesOf { input, rows })
+    }
+
+    fn run(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        self.input.execute(partition, in_batches_of(self.rows, &context))
+    }
+}
+
+as_its_input!(BatchesOf, input, |this, input| BatchesOf { input, rows: this.rows });
+
+/// A scan with long rows, whose batches of more than `most` bytes give back
+/// the room they have no text in before a step over it counts them.
+///
+/// Parquet's reader makes room for the texts of a batch before it reads
+/// them, for as many bytes as are left of the page on the average. Four
+/// hundred and eighty rows of 8 MB in the pages of 355,000 short ones had
+/// batches without a long one take up to 700 MB each, all of it empty, and a
+/// step that counts what it is given (`RepartitionExec`) was refused memory
+/// that nobody held.
+#[derive(Debug)]
+struct Fitted {
+    input: Arc<dyn ExecutionPlan>,
+    most: usize,
+}
+
+impl Fitted {
+    fn run(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        let (read, most) = (self.input.execute(partition, context)?, self.most);
+        Ok(Box::pin(RecordBatchStreamAdapter::new(read.schema(), read.map(move |batch| {
+            let batch = batch?;
+            if batch.get_array_memory_size() <= most {
+                return Ok(batch);
+            }
+            let rows = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+            let (schema, mut columns, _) = batch.into_parts();
+            columns.iter_mut().for_each(arrow::array::Array::shrink_to_fit);
+            Ok(RecordBatch::try_new_with_options(schema, columns, &rows)?)
+        }))))
+    }
+}
+
+as_its_input!(Fitted, input, |this, input| Fitted { input, most: this.most });
+
+/// A grouping that keeps its best groups alone, with what they may take
+/// counted until the plan is let go of: see [`few_at_once`].
+#[derive(Debug)]
+struct BestGroups {
+    grouping: Arc<dyn ExecutionPlan>,
+    count: Arc<MemoryReservation>,
+}
+
+impl BestGroups {
+    fn run(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        self.grouping.execute(partition, context)
+    }
+}
+
+as_its_input!(BestGroups, grouping, |this, grouping| BestGroups { grouping, count: this.count.clone() });
 
 /// Of `units` and `checked`, those that can hold a row `newest` keeps. Every
 /// row of `units` is one the query's filters choose; a row of `checked` may
@@ -3813,6 +4329,7 @@ mod tests {
     use std::ops::Not;
 
     use datafusion::logical_expr::{col as column, lit, ScalarUDF};
+    use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 
     use super::*;
 
@@ -4699,7 +5216,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let (location, store, mut table) = crate::short::tests::made(&dir, "wide").await;
         crate::short::tests::put_as(&store, &mut table, "wide0", &rows, Shape::Otel, false, &siglake::parquet_out::ParquetOptions::default()).await;
-        let engine = crate::Engine::with_catalog(&[("wide".to_string(), location)], &crate::Options::default(), None).unwrap();
+        let (beside, store, mut other) = crate::short::tests::made(&dir, "other").await;
+        crate::short::tests::put_as(&store, &mut other, "f0", &crate::short::tests::records(0, 3_000, "prompt"), Shape::Otel, true, &siglake::parquet_out::ParquetOptions::default()).await;
+        let engine = crate::Engine::with_catalog(&[("wide".to_string(), location), ("other".to_string(), beside)], &crate::Options::default(), None).unwrap();
         for (sql, answer) in [
             ("select count(*) as n, max(length(resource_attributes['k'])) as l from wide", r#"[{"n":2100,"l":1048576}]"#),
             // Through a step that puts rows together before it hands them on: a filter, and a join.
@@ -4714,6 +5233,413 @@ mod tests {
             let said: serde_json::Value = serde_json::from_str(&said).unwrap();
             assert_eq!(said["rows"], serde_json::from_str::<serde_json::Value>(answer).unwrap(), "{sql}");
         }
+        // The steps put as many of them together as hold 32 MiB, and as many
+        // rows as ever where the long column is not read.
+        let (rows, kept, _) = run_with(&engine, "select distinct resource_attributes['k'] as k from wide order by k limit 20").await;
+        assert!(rows == 32 && !kept.is_empty(), "{rows}, {kept:?}");
+        let (rows, kept, _) = run_with(&engine, "select distinct body from wide order by body limit 20").await;
+        assert!(rows == READ_ROWS && !kept.is_empty(), "{rows}, {kept:?}");
+        // Another table beside it goes by its own rows, whatever puts the two together; so does this one.
+        let long = "select length(resource_attributes['k']) as l from wide where random() < 2";
+        for sql in [
+            format!("select count(*) as n, (select max(l) from ({long})) as l from (select row_number() over (partition by service_name order by timestamp_ns desc) as rn from other) where rn = 1"),
+            format!("select count(*) as n, max(l) as l from (select row_number() over (partition by service_name order by timestamp_ns desc) as rn from other) o left join ({long}) w on o.rn = w.l"),
+            format!("select count(*) as n, max(l) as l from (select row_number() over (partition by service_name order by timestamp_ns desc) as l from other union all {long})"),
+        ] {
+            let mine = engine.mine();
+            let (state, question) = crate::Engine::of_question(engine.asked(&sql, None).await.unwrap(), &mine).into_parts();
+            let (plan, task) = few_at_once(state.create_physical_plan(&question).await.unwrap(), crate::held::task_of(&state), 10_000).unwrap();
+            let mut its = Vec::new();
+            plan.apply(|step| {
+                if let Some(apart) = step.downcast_ref::<BatchesOf>() {
+                    let of = datafusion::physical_plan::displayable(apart.input.as_ref()).indent(false).to_string();
+                    its.push((apart.rows, of.contains("WindowAggExec"), of.contains("random()")));
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+            let both = task.session_config().batch_size();
+            assert!(both < 100 && its == [(READ_ROWS, true, false)], "{sql}: {both}, {its:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rows_are_read_fewer_at_a_time_as_they_are_longer_and_not_for_a_few_among_many() {
+        // `n` row groups of `rows` each, all of them long.
+        let of = |n: usize, rows: u64, each: u64| std::iter::repeat_n((rows, if each > 0 { vec![(rows, rows * each)] } else { vec![] }), n);
+        let both = |groups: &mut dyn Iterator<Item = (u64, Vec<(u64, u64)>)>| {
+            let groups: Vec<_> = groups.collect();
+            let batches = Batches::of(groups.iter().map(|(rows, _)| rows).sum(), BATCHES, crate::parquet_io::BATCH_TEXT, groups.into_iter().map(|(_, long)| long));
+            (batches.read, batches.steps)
+        };
+        const MB: u64 = 1_000_000;
+        assert_eq!((both(&mut of(0, 0, 0)), both(&mut of(10_000, 100_000, 0))), ((READ_ROWS, READ_ROWS), (READ_ROWS, READ_ROWS)));
+        // As many as hold 32 MiB, and a long one by itself.
+        assert_eq!(both(&mut of(14, 71_428, 8 << 10)), (4_096, 4_096));
+        assert_eq!(both(&mut of(20, 9_000, MB / 10)), (335, 335));
+        assert_eq!(both(&mut of(33, 180, 3 * MB)), (11, 11));
+        assert_eq!(both(&mut of(2, 10, 1 << 30)), (1, 1));
+        // One a row group: each is read by itself, and few are put together.
+        assert_eq!(both(&mut of(6_000, 1, 3 * MB)), (READ_ROWS, 11));
+        // One long row among a million, and some tens of them.
+        assert_eq!(both(&mut of(10, 100_000, 0).chain(of(1, 1, 9 * MB))), (READ_ROWS, READ_ROWS));
+        assert_eq!(both(&mut of(10, 100_000, 0).chain(of(25, 1, 9 * MB))), (READ_ROWS, READ_ROWS));
+        // Many among a million: no more batches than are worth their reading,
+        let (read, steps) = both(&mut of(10, 100_000, 0).chain(of(1, 180, 3 * MB)));
+        assert!((150..=200).contains(&read) && read == steps, "{read}, {steps}");
+        // and as many as a column can hold, where that is not too few for a large table.
+        assert_eq!(both(&mut of(10, 1_000_000, 0).chain(of(6, 180, 3 * MB))), (607, 357));
+        assert_eq!(both(&mut of(1_000, 1_000_000, 0).chain(of(6, 180, 3 * MB))), (READ_ROWS, READ_ROWS));
+        let few = Batches::of(1_000_002, BATCHES, crate::parquet_io::BATCH_TEXT, [vec![(1, 9 * MB)], vec![(1, 9 * MB)]].into_iter());
+        assert_eq!(few, Batches { longest: 9 * MB, text: 18 * MB, ..Batches::default() });
+        // Which groups are kept alone, and what they are reckoned to take.
+        let long = |longest, text| Batches { longest, text, ..Batches::default() };
+        assert_eq!((worth_keeping(10_000, 16, 300, &long(0, 0)), worth_keeping(usize::MAX, 16, 300, &long(MB, MB))), (Some(92_160_000), None));
+        // Two hundred texts of 150 KB among ten million: a hundred groups may be of any of them on each of many threads;
+        assert_eq!(worth_keeping(100, 16, 10_000_000, &long(150_000, 30 * MB)), Some(921_600 + 60_000_000));
+        assert_eq!(worth_keeping(1, 16, 10_000_000, &long(150_000, 30 * MB)), Some(9_216 + 4_800_000));
+        // two hundred of 3 MB among ten thousand are less when each is held once;
+        assert_eq!((worth_keeping(200, 16, 10_000, &long(3 * MB, 600 * MB)), worth_keeping(5, 16, 10_000, &long(3 * MB, 600 * MB))), (None, Some(46_080 + 480_000_000)));
+        assert_eq!(worth_keeping(1, 1, u64::MAX, &long(u64::MAX, u64::MAX)), Some(usize::MAX));
+    }
+
+    /// `rows` with the text `body` gives each one's number in place of its body.
+    fn with_bodies(rows: &RecordBatch, body: impl Fn(usize) -> String) -> RecordBatch {
+        let at = rows.schema().index_of(col::BODY).unwrap();
+        let mut columns = rows.columns().to_vec();
+        let texts = arrow::array::StringArray::from_iter_values((0..rows.num_rows()).map(body));
+        columns[at] = arrow::compute::cast(&texts, columns[at].data_type()).unwrap();
+        RecordBatch::try_new(rows.schema(), columns).unwrap()
+    }
+
+    /// What `sql` is run with: how many rows a batch is of, and of how many
+    /// groups each step that keeps the best of a grouping, or any few of
+    /// one, is to keep.
+    async fn run_with(engine: &crate::Engine, sql: &str) -> (usize, Vec<usize>, Vec<usize>) {
+        let mine = engine.mine();
+        let (state, question) = crate::Engine::of_question(engine.asked(sql, None).await.unwrap(), &mine).into_parts();
+        let plan = state.create_physical_plan(&question).await.unwrap();
+        let (plan, task) = few_at_once(plan, crate::held::task_of(&state), 10_000).unwrap();
+        let (mut best, mut any) = (Vec::new(), Vec::new());
+        plan.apply(|step| {
+            if let Some(kept) = step.downcast_ref::<AggregateExec>().and_then(|groups| groups.limit_options()) {
+                if kept.descending().is_some() { best.push(kept.limit()) } else { any.push(kept.limit()) }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        (task.session_config().batch_size(), best, any)
+    }
+
+    /// The best groups of a grouping are kept alone where they are few and
+    /// short, and with all the others, which are counted, where they are
+    /// not. The answers are the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_best_groups_alone_are_kept_where_they_are_few_and_short() {
+        use crate::short::tests::{made, put_as, records};
+        let dir = std::env::temp_dir().join(format!("siglake-best-groups-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let how = siglake::parquet_out::ParquetOptions { row_group_rows: 1_000, ..Default::default() };
+        let mut at = Vec::new();
+        let (short, long) = (records(0, 300, "prompt"), with_bodies(&records(0, 3_000, "prompt"), |i| format!("{i:06}{}", "x".repeat(16 << 10))));
+        for (name, rows) in [("short", &short), ("long", &long)] {
+            let (location, store, mut table) = made(&dir, name).await;
+            put_as(&store, &mut table, "f0", rows, Shape::Otel, true, &how).await;
+            at.push((name.to_string(), location));
+        }
+        let reader = |questions_memory_bytes| crate::Engine::with_catalog(&at, &crate::Options { target_partitions: 4, questions_memory_bytes, ..crate::Options::default() }, None).unwrap();
+        let engine = reader(0);
+        let services = "select distinct service_name as v from short order by v limit";
+        let last_seen = "select service_name as v, max(timestamp_ns) as m from short group by 1 order by m desc limit";
+        for best in [services, last_seen] {
+            for few in [1, 20, 10_000] {
+                let (rows, kept, _) = run_with(&engine, &format!("{best} {few}")).await;
+                assert!(rows == READ_ROWS && !kept.is_empty() && kept.iter().all(|kept| *kept == few), "{best} {few}: {kept:?}");
+            }
+            // An offset's are kept too.
+            for many in ["10001", "10 offset 9991", "10 offset 1000000", "1000000000000", "9223372036854775807", "9223372036854775807 offset 9223372036854775807"] {
+                assert_eq!(run_with(&engine, &format!("{best} {many}")).await, (READ_ROWS, vec![], vec![]), "{best} {many}");
+            }
+        }
+        // Any few groups, in no order, take no room before they are there.
+        let (_, best, any) = run_with(&engine, "select distinct service_name from short limit 1000000000").await;
+        assert!(best.is_empty() && any.iter().all(|kept| *kept == 1_000_000_000) && !any.is_empty(), "{any:?}");
+        // Long texts: where the best of them, twice, are less than all of them, once. Of a column that is not long as of any.
+        let longest = "select distinct body as v from long order by v limit";
+        for (sql, are) in [(format!("{longest} 300"), true), (format!("{longest} 800"), false), ("select distinct service_name as v from long order by v limit 800".to_string(), true)] {
+            let (rows, kept, _) = run_with(&engine, &sql).await;
+            assert!(rows == READ_ROWS && kept.is_empty() != are, "{sql}: {rows}, {kept:?}");
+        }
+        // What they may take is the question's until it is over, and where there is not that much every group is kept, and counted.
+        let small = reader(100 << 20);
+        for (few, held, are) in [(300, 40 << 20..80 << 20, true), (20, 2 << 20..10 << 20, true), (800, 0..1 << 20, false)] {
+            let mine = small.mine();
+            let (state, question) = crate::Engine::of_question(small.asked(&format!("{longest} {few}"), None).await.unwrap(), &mine).into_parts();
+            let before = small.questions_memory();
+            let (plan, _) = few_at_once(state.create_physical_plan(&question).await.unwrap(), crate::held::task_of(&state), 10_000).unwrap();
+            let best = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string().contains("BestGroups");
+            let its = small.questions_memory() - before;
+            assert!(best == are && held.contains(&its), "{few}: {best}, {its} bytes");
+            drop((plan, question, state, mine));
+        }
+        assert_eq!(small.questions_memory(), 0);
+        let (_, kept, _) = run_with(&reader(20 << 20), &format!("{longest} 300")).await;
+        assert!(kept.is_empty(), "{kept:?}");
+
+        let services_of = r#"[{"v":"svc-0"},{"v":"svc-1"},{"v":"svc-2"}]"#;
+        let seen = r#"[{"v":"svc-2","m":1700000299000000000},{"v":"svc-1","m":1700000298000000000},{"v":"svc-0","m":1700000297000000000}]"#;
+        let joined = "select distinct v from (select a.service_name as v from short a join short b on a.body = b.body where b.severity_number * 2 = 18) order by v limit";
+        for (sql, answer) in [
+            (format!("{services} 10000"), services_of),
+            (format!("{services} 1000000000"), services_of),
+            (format!("{services} {}", i64::MAX), services_of),
+            (format!("{joined} 5"), services_of),
+            (format!("{joined} 1000000000"), services_of),
+            (format!("{last_seen} 10000"), seen),
+            (format!("{last_seen} {}", i64::MAX), seen),
+            ("select count(*) as n, min(l) as l from (select length(v) as l from (select distinct body as v from long order by v limit 700))".into(), r#"[{"n":700,"l":16390}]"#),
+            ("select count(*) as n, min(l) as l from (select length(v) as l from (select distinct body as v from long order by v limit 2900))".into(), r#"[{"n":2900,"l":16390}]"#),
+            ("select substr(max(v), 1, 6) as v from (select distinct body as v from long where length(body) % 2 = 0 order by v limit 2900)".into(), r#"[{"v":"002899"}]"#),
+        ] {
+            let said = engine.run(&sql).await.unwrap_or_else(|err| panic!("{sql}: {err:#}")).to_json().unwrap();
+            let said: serde_json::Value = serde_json::from_str(&said).unwrap();
+            assert_eq!(said["rows"], serde_json::from_str::<serde_json::Value>(answer).unwrap(), "{sql}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn many_best_groups_are_kept_on_no_more_streams_than_there_are_threads() {
+        use crate::short::tests::{made, put_as, records};
+        let dir = std::env::temp_dir().join(format!("siglake-fewer-streams-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let how = siglake::parquet_out::ParquetOptions { row_group_rows: 100, ..Default::default() };
+        let (location, store, mut table) = made(&dir, "many").await;
+        for file in 0..4 {
+            put_as(&store, &mut table, &format!("f{file}"), &with_bodies(&records(0, 1_000, "prompt"), |i| format!("{:06}", i * 4 + file)), Shape::Otel, true, &how).await;
+        }
+        let at = [("many".to_string(), location)];
+        let engine = crate::Engine::with_catalog(&at, &crate::Options { target_partitions: 4, questions_memory_bytes: 1 << 30, ..crate::Options::default() }, None).unwrap();
+        let first = "select distinct body as v from many order by v limit";
+        for (few, streams, last, gathered) in [(4_000, 3, 4, true), (100, 40, 4, false)] {
+            let mine = engine.mine();
+            let (state, question) = crate::Engine::of_question(engine.asked(&format!("{first} {few}"), None).await.unwrap(), &mine).into_parts();
+            let before = engine.questions_memory();
+            let (plan, _) = few_at_once(state.create_physical_plan(&question).await.unwrap(), crate::held::task_of(&state), 10_000).unwrap();
+            let steps = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
+            // What the scan's streams keep, and what is kept of all of theirs,
+            // with each of the 4,000 texts of six letters twice; and a little
+            // for what the scan reads.
+            let of = |streams: usize| few * streams * BEST_GROUP as usize + 2 * 6 * (few * streams).min(4_000);
+            let (held, most) = (engine.questions_memory() - before, of(streams) + of(last));
+            assert!((most..most + (1 << 20)).contains(&held), "{held} bytes: {steps}");
+            assert_eq!(steps.contains("RoundRobinBatch(3), input_partitions=40"), gathered, "{steps}");
+        }
+        // Where every group is kept, for their number or for want of room, it is on the streams it was planned for.
+        let small = crate::Engine::with_catalog(&at, &crate::Options { target_partitions: 4, questions_memory_bytes: 1 << 20, ..crate::Options::default() }, None).unwrap();
+        for (engine, few) in [(&engine, 10_001), (&small, 4_000)] {
+            let mine = engine.mine();
+            let (state, question) = crate::Engine::of_question(engine.asked(&format!("{first} {few}"), None).await.unwrap(), &mine).into_parts();
+            let plan = state.create_physical_plan(&question).await.unwrap();
+            let streams = |plan: &Arc<dyn ExecutionPlan>| {
+                let mut each = Vec::new();
+                plan.apply(|step| {
+                    each.extend(step.is::<AggregateExec>().then(|| step.output_partitioning().partition_count()));
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .unwrap();
+                each
+            };
+            let planned = streams(&plan);
+            let (plan, _) = few_at_once(plan, crate::held::task_of(&state), 10_000).unwrap();
+            let steps = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
+            assert!(streams(&plan) == planned && planned.contains(&40) && !steps.contains("BestGroups") && !steps.contains("RoundRobin"), "{few}: {planned:?}: {steps}");
+        }
+        let said = engine.run(&format!("select count(*) as n, min(v) as l, max(v) as m from ({first} 3900)")).await.unwrap().to_json().unwrap();
+        assert!(said.contains(r#"[{"n":3900,"l":"000000","m":"003899"}]"#), "{said}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Rows are read few at a time for the long ones in the pages that are
+    /// read, and not for those in the others.
+    #[tokio::test]
+    async fn long_rows_in_pages_that_are_not_read_do_not_count() {
+        use crate::short::tests::{made, put_as, records};
+        const ROWS: usize = 3_000;
+        let dir = std::env::temp_dir().join(format!("siglake-long-elsewhere-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (location, store, mut table) = made(&dir, "t").await;
+        // The oldest 300 are long.
+        let rows = with_bodies(&records(0, ROWS, "prompt"), |i| if i < 300 { format!("{i:06}{}", "x".repeat(40_000)) } else { format!("{i:06}") });
+        let how = siglake::parquet_out::ParquetOptions { page_rows: 100, map_page_rows: 100, ..Default::default() };
+        put_as(&store, &mut table, "f0", &rows, Shape::Otel, true, &how).await;
+        let engine = crate::Engine::with_catalog(&[("t".to_string(), location)], &crate::Options { target_partitions: 4, batch_text_bytes: 1 << 20, ..crate::Options::default() }, None).unwrap();
+        for (sql, long) in [("select * from t order by timestamp_ns desc limit 5", false), ("select * from t order by timestamp_ns limit 5", true), ("select max(length(body)) as n from t", true), ("select max(length(service_name)) as n from t", false)] {
+            let mine = engine.mine();
+            let (state, question) = crate::Engine::of_question(engine.asked(sql, None).await.unwrap(), &mine).into_parts();
+            let plan = state.create_physical_plan(&question).await.unwrap();
+            let mut read = Vec::new();
+            plan.apply(|step| {
+                read.extend(step.downcast_ref::<DataSourceExec>().and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>()).map(|scan| scan.batch_size.unwrap_or(READ_ROWS)));
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+            assert!(read.len() == 1 && if long { read[0] < 100 } else { read[0] == READ_ROWS }, "{sql}: {read:?}");
+        }
+        let said = engine.run("select body from t order by timestamp_ns desc limit 2").await.unwrap().to_json().unwrap();
+        assert!(said.contains(r#"[{"body":"002999"},{"body":"002998"}]"#), "{said}");
+        // And of a row group's texts those of the pages with a row chosen.
+        let footer = engine_footer(&dir);
+        let of = |chosen: Option<Vec<RowSelector>>| {
+            let (chosen, body) = (chosen.map(RowSelection::from), HashSet::from([col::BODY.to_string()]));
+            let long: Vec<_> = long_texts(&footer, 0, Some(&body), chosen.as_ref()).iter().map(|(_, bytes)| *bytes).collect();
+            (crate::parquet_io::text_of(&footer, 0, Some(&body), chosen.as_ref()).unwrap(), long)
+        };
+        let all = (300 * 40_006 + 2_700 * 6) as u64;
+        assert!(of(None).0 == all && of(None).1 == of(Some(vec![RowSelector::select(ROWS)])).1);
+        assert_eq!(of(Some(vec![RowSelector::skip(ROWS)])), (0, vec![]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A batch of a scan with long rows is counted as what it holds, also
+    /// one of the short rows before them in their page.
+    #[tokio::test]
+    async fn a_batch_has_no_room_for_long_texts_that_are_not_in_it() {
+        use crate::short::tests::{made, put_as, records};
+        const ROWS: usize = 3_000;
+        let dir = std::env::temp_dir().join(format!("siglake-fitted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (location, store, mut table) = made(&dir, "t").await;
+        // In the midst of a page, and each written in full.
+        let rows = with_bodies(&records(0, ROWS, "prompt"), |i| if (1_400..1_700).contains(&i) { format!("{i:06}{}", "x".repeat(40_000)) } else { format!("{i:06}") });
+        let how = siglake::parquet_out::ParquetOptions { page_rows: ROWS, map_page_rows: ROWS, dictionary_page_bytes: 1, ..Default::default() };
+        put_as(&store, &mut table, "f0", &rows, Shape::Otel, true, &how).await;
+        let engine = crate::Engine::with_catalog(&[("t".to_string(), location)], &crate::Options { target_partitions: 4, batch_text_bytes: 1 << 20, ..crate::Options::default() }, None).unwrap();
+        let mine = engine.mine();
+        let (state, question) = crate::Engine::of_question(engine.asked("select * from t", None).await.unwrap(), &mine).into_parts();
+        let (plan, task) = few_at_once(state.create_physical_plan(&question).await.unwrap(), crate::held::task_of(&state), 10_000).unwrap();
+        let (mut all, mut text) = (0, 0);
+        for partition in 0..plan.output_partitioning().partition_count() {
+            let mut read = plan.execute(partition, task.clone()).unwrap();
+            while let Some(batch) = read.next().await {
+                let batch = batch.unwrap();
+                let its = batch.column_by_name(col::BODY).unwrap().as_string::<i32>().value_data().len();
+                let counted = batch.get_array_memory_size();
+                assert!(counted <= (1 << 20) || counted < its + (1 << 20), "{} rows: {counted} counted, {its} of text", batch.num_rows());
+                (all, text) = (all + batch.num_rows(), text + its);
+            }
+        }
+        assert_eq!((all, text), (ROWS, 300 * 40_006 + 2_700 * 6));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A number of rows that is made for the longest of a row group is the
+    /// most of them that are read at one time, and fewer are where the reader
+    /// is told to put less text in a batch.
+    #[test]
+    fn the_readers_own_setting_bounds_a_number_that_is_said_of_a_row_group() {
+        use arrow::array::{DictionaryArray, Int32Array};
+        use arrow::datatypes::Int32Type;
+        // Two hundred of 8 MB among forty thousand, each stored once.
+        let keys = Int32Array::from_iter_values((0..40_200).map(|row| i32::from((20_000..20_200).contains(&row))));
+        let texts = arrow::array::StringArray::from(vec!["short".to_string(), "x".repeat(8_000_000)]);
+        let big: arrow::array::ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(keys, Arc::new(texts)).unwrap());
+        let rows = RecordBatch::try_from_iter([("big", big)]).unwrap();
+        let how = parquet::file::properties::WriterProperties::builder().set_write_batch_size(10).set_data_page_row_count_limit(1_000).set_dictionary_page_size_limit(64 << 20).build();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(Vec::new(), rows.schema(), Some(how)).unwrap();
+        writer.write(&rows).unwrap();
+        let file = bytes::Bytes::from(writer.into_inner().unwrap());
+        let footer = Arc::new(ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Required).parse_and_finish(&file).unwrap());
+        let of = |chosen: Option<Vec<RowSelector>>, batch_text| {
+            let groups = vec![(Path::from("f"), footer.clone(), 0, chosen.map(RowSelection::from))];
+            LongRows { groups, rows: 40_200, columns: None, footers: Arc::new(Footers::new(1 << 20)), batch_text, batches: Batches::default() }.reckoned().map(|long| (long.batches.read, long.batches.steps))
+        };
+        let said = siglake::room::rows_at_once(&footer, 0, |_| true, READ_ROWS);
+        assert!(said < READ_ROWS);
+        assert_eq!(of(None, 1 << 30), Some((said, said)));
+        // It is of 64 MiB.
+        let [(half, steps), (least, _)] = [32 << 20, 1 << 20].map(|batch_text| of(None, batch_text).unwrap());
+        assert!((said / 2 - 1..=said / 2).contains(&half) && (half..=said).contains(&steps) && least < half / 8, "{said}: {half}, {steps}, {least}");
+        // It is for the pages that hold them: not where others alone are read,
+        assert_eq!(of(Some(vec![RowSelector::skip(30_000), RowSelector::select(10_200)]), 32 << 20), None);
+        // and those that are read of few of them go by the text of a batch.
+        let (read, _) = of(Some(vec![RowSelector::skip(20_100), RowSelector::select(50), RowSelector::skip(20_050)]), 32 << 20).unwrap();
+        assert!((1..READ_ROWS).contains(&read), "{read}");
+    }
+
+    /// The footer of the only data file under `dir`.
+    fn engine_footer(dir: &std::path::Path) -> ParquetMetaData {
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for at in std::fs::read_dir(dir).unwrap().map(|at| at.unwrap().path()) {
+                if at.is_dir() {
+                    dirs.push(at);
+                } else if at.extension().is_some_and(|kind| kind == "parquet") {
+                    return ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Required).parse_and_finish(&std::fs::File::open(at).unwrap()).unwrap();
+                }
+            }
+        }
+        panic!("no data file")
+    }
+
+    /// The best groups of a text are reckoned as long as the texts are, of any
+    /// length, before one of them is read: where there is not that much every
+    /// group is kept, and counted. The answer is the same.
+    #[tokio::test]
+    async fn the_best_groups_are_reckoned_as_long_as_their_texts() {
+        use crate::short::tests::{made, put_as, records};
+        const ROWS: usize = 2_000;
+        let dir = std::env::temp_dir().join(format!("siglake-best-texts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut at = Vec::new();
+        let widths = [24, 250, 3_900, 64_000];
+        for width in widths {
+            let (location, store, mut table) = made(&dir, &format!("t{width}")).await;
+            let rows = with_bodies(&records(0, ROWS, "prompt"), |i| format!("{i:06}{}", "x".repeat(width - 6)));
+            put_as(&store, &mut table, "f0", &rows, Shape::Otel, true, &Default::default()).await;
+            at.push((format!("t{width}"), location));
+        }
+        let reader = |questions_memory_bytes| crate::Engine::with_catalog(&at, &crate::Options { target_partitions: 1, questions_memory_bytes, ..crate::Options::default() }, None).unwrap();
+        let (engine, small) = (reader(1 << 30), reader(8 << 20));
+        // What each step that keeps the best of `sql` is counted.
+        async fn counted(engine: &crate::Engine, sql: &str) -> Vec<usize> {
+            let mine = engine.mine();
+            let (state, question) = crate::Engine::of_question(engine.asked(sql, None).await.unwrap(), &mine).into_parts();
+            let (plan, _) = few_at_once(state.create_physical_plan(&question).await.unwrap(), crate::held::task_of(&state), 10_000).unwrap();
+            let mut counts = Vec::new();
+            plan.apply(|step| {
+                counts.extend(step.downcast_ref::<BestGroups>().map(|best| best.count.size()));
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+            counts
+        }
+        for width in widths {
+            for (sql, texts) in [("select distinct body as v from t order by v limit", 1), ("select severity_number % 1 as v, max(body) as m from t group by 1 order by m desc limit", 1), ("select body as v, max(body) as m from t group by 1 order by m desc limit", 2)] {
+                for few in [10, 10_000] {
+                    let sql = format!("{} {few}", sql.replace("from t", &format!("from t{width}")));
+                    let each = counted(&engine, &sql).await;
+                    let most = few * (BEST_GROUP as usize + 2 * texts * width);
+                    if width > LONGEST_SHORT as usize {
+                        // Long ones are, once more, where they are worth it: see above.
+                        assert!(few > 10 || each.iter().all(|its| (few * width * 2..=few * (BEST_GROUP as usize + 2 * texts * width) + (1 << 20)).contains(its)), "{sql}: {each:?}");
+                    } else {
+                        let all = few * BEST_GROUP as usize + 2 * texts * ROWS * width;
+                        assert!(!each.is_empty() && each.iter().all(|its| *its == most.min(all)), "{sql}: {each:?}, not {most} or {all}");
+                    }
+                    let kept = counted(&small, &sql).await;
+                    assert!(kept.iter().sum::<usize>() <= 8 << 20 && (few > 10 || width > 24 || !kept.is_empty()), "{sql}: {kept:?}");
+                    let whole = format!("select count(*) as n, min(l) as l, max(l) as m from (select length(m) as l from ({}))", if sql.contains(" as m ") { sql.clone() } else { sql.replace(" as v from", " as m from").replace("by v", "by m") });
+                    let groups = if sql.contains("% 1") { 1 } else { few.min(ROWS) };
+                    let said = engine.run(&whole).await.unwrap().to_json().unwrap();
+                    assert!(said.contains(&format!(r#"[{{"n":{groups},"l":{width},"m":{width}}}]"#)), "{sql}: {said}");
+                }
+            }
+        }
+        // Of a scan that says nothing, or whose footers are no longer there, as long as one can be that is not long.
+        let gone = ShortTexts { groups: vec![(std::sync::Weak::new(), 0)], columns: None, said: Default::default() };
+        assert_eq!(gone.said(), (LONGEST_SHORT, u64::MAX));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

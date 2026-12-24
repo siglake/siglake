@@ -287,8 +287,9 @@ fn told(node: Arc<dyn ExecutionPlan>, read: &[Read]) -> Result<Arc<dyn Execution
     if let Some(scan) = node.downcast_ref::<DataSourceExec>() {
         let Some((config, source)) = scan.downcast_to_file_source::<ParquetSource>() else { return Ok(node) };
         let (Some(asked), Some(inner)) = (asked_of(source, &node.schema(), read), source.parquet_file_reader_factory().cloned()) else { return Ok(node) };
+        let config = crate::provider::asked_of_long_rows(config.clone(), &asked);
         let source = source.clone().with_parquet_file_reader_factory(Arc::new(Telling { inner, asked: Arc::new(asked) }));
-        let config = FileScanConfigBuilder::from(config.clone()).with_source(Arc::new(source)).build();
+        let config = FileScanConfigBuilder::from(config).with_source(Arc::new(source)).build();
         return Ok(Arc::new(scan.clone().with_data_source(Arc::new(config))));
     }
     let children: Vec<Arc<dyn ExecutionPlan>> = node.children().into_iter().cloned().collect();
@@ -630,6 +631,27 @@ pub(crate) mod tests {
         let answer = engine.run(sql).await.unwrap_or_else(|err| panic!("{sql}: {err:#}"));
         let reply: serde_json::Value = serde_json::from_str(&answer.to_json().unwrap()).unwrap();
         (reply["rows"].to_string(), answer.stats)
+    }
+
+    /// What a file says of its copies and of how many rows of a long column
+    /// to read at one time stays with its footer, before the marks that the
+    /// reader puts there, and nothing else it says.
+    #[tokio::test]
+    async fn what_a_file_says_of_how_to_read_it_is_kept_of_its_footer() {
+        let props = writer_properties(&ParquetOptions::default(), Shape::Otel).unwrap();
+        let said = [("another's", "large"), (siglake::room::WIDE_KEY, "0 7 body"), (siglake::batch::SHORT_FOOTER_KEY, "{}")].map(|(key, said)| (key.to_string(), said.to_string()));
+        let rows = records(0, 10, "prompt");
+        let (at, mut columns) = (rows.schema().index_of(col::BODY).unwrap(), rows.columns().to_vec());
+        columns[at] = Arc::new(arrow::array::StringArray::from(vec!["x".repeat(100_000); 10]));
+        for (rows, marks) in [(RecordBatch::try_new(rows.schema(), columns).unwrap(), vec![siglake::room::WIDE_KEY, crate::parquet_io::LONG_KEY]), (rows, vec![])] {
+            let file = encode_as(&rows, &props, 0, said.to_vec(), false).unwrap();
+            let (store, path) = (object_store::memory::InMemory::new(), object_store::path::Path::from("data/a.parquet"));
+            store.put(&path, file.bytes.clone().into()).await.unwrap();
+            let footer = crate::parquet_io::Footers::new(1 << 10).get(&store, &path, file.bytes.len() as u64).await.unwrap();
+            let kept: Vec<_> = footer.file_metadata().key_value_metadata().unwrap().iter().filter(|said| said.key != "ARROW:schema").map(|said| (said.key.clone(), said.value.clone())).collect();
+            let asked: Vec<_> = said[1..].iter().map(|(key, said)| (key.clone(), Some(said.clone()))).chain(marks.iter().map(|key| (key.to_string(), None))).collect();
+            assert_eq!(kept, asked);
+        }
     }
 
     /// A footer as scans by key read it is kept beside the footer it was
