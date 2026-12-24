@@ -7153,9 +7153,13 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("siglake-merge-heads-{}", uuid::Uuid::now_v7().simple()));
         let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
         let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
-        for (set, keyed) in [("time-buckets,group-counts,seg3,positions,fields,minutes,attributes", true), ("time-buckets,group-counts,seg3,positions,fields,minutes", false)] {
+        const KEYED: &str = "time-buckets,group-counts,seg3,positions,fields,minutes,attributes";
+        const UNKEYED: &str = "time-buckets,group-counts,seg3,positions,fields,minutes";
+        // Two row groups of each source: a walk of six for every term, and a heap of ten.
+        for (set, keyed, sources) in [(KEYED, true, 3), (UNKEYED, false, 3), (KEYED, true, 5), (UNKEYED, false, 5)] {
+            assert_eq!(walked(2 * sources), sources == 3);
             let (mut indexes, mut ends) = (Vec::new(), Vec::new());
-            for i in 0..3 {
+            for i in 0..sources {
                 let sidecar = source_of_groups(&batch(i * 3000, 3000), set, 2000).index.unwrap();
                 let index = format!("index/s{i}.puffin");
                 store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
@@ -7171,8 +7175,9 @@ pub(crate) mod tests {
             let before = Arc::strong_count(&store.store);
             tokio::task::spawn_blocking(move || {
                 let heads: Vec<Head<'_>> = indexes.iter_mut().map(|at| Head::of(at, 3000, &of, &runtime, (1, 300)).unwrap()).collect();
+                assert_eq!(heads.iter().map(|head| head.directory.groups.len()).sum::<usize>(), 2 * sources);
                 assert!(ends.iter().all(|end| end.is_unique()), "a file's end is held with the directory read from it");
-                assert_eq!(Arc::strong_count(&of.store), before + 3);
+                assert_eq!(Arc::strong_count(&of.store), before + sources);
                 let sent = send_merged_index(heads, Shape::Otel, out, None).unwrap();
                 assert!(sent.terms > 0 && sent.wait_ns > 0);
             })
