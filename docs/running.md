@@ -2154,9 +2154,9 @@ release, not reached).
   whose short questions were all made to be asked in parts
   (`--parts-from-mib 0`), had nine tenths of the answers they have without
   peers where parts had half as many threads, and a third where they had as
-  many. So the half is what leaves a deployment no worse with peers than
-  without. Give parts more threads where the readers have processors to
-  spare and few askers at a time. Rows are dealt evenly among the parts,
+  many. The half is the default since it costs the readers' own askers the
+  least of the two. Give parts more threads where the readers have processors
+  to spare and few askers at a time. Rows are dealt evenly among the parts,
   however many threads each is read with: to deal them by the threads that
   each reader gives is likely to be the better mend, and is not made yet.
 - **A reader holds more than one version of a table.** Readers follow a
