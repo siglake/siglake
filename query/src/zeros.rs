@@ -12,7 +12,9 @@ use siglake::parquet_out::ParquetOptions;
 use crate::short::tests::{made_as, put_with};
 use crate::{Engine, Options};
 
-const ROWS: usize = 64;
+/// Twenty rows of each ratio: an index lists the rows of a value of an
+/// attribute under a term where sixteen hold it.
+const ROWS: usize = 160;
 const FIRST_NS: i64 = 1_700_000_000_000_000_000;
 /// What a row's attribute `ratio` is: the next of these, and in every eighth
 /// row there is none.
