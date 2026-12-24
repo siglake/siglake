@@ -35,15 +35,15 @@
   row the conditions left, where `order by timestamp desc limit 100` reads
   those of a few row groups. Both now do. The newest 100 of a billion rows
   in an object store, asked again and again of a reader with 16
-  processors, take 75 to 100 ms where they took 260 to 270, and 65 to 70
+  processors, take 75 to 100 ms where they took 260 to 270, and about 70
   by the time alone. Three kinds of list are slower by what it takes to
   look at the newest first, as a list by the time alone is: one whose
   conditions leave some thousands of rows (24 ms for 19), one of few
   columns or of rows spread over every file, which are read as quickly
   whole (8.4 ms for 6.3, 26 for 24), and one whose conditions no row holds
-  (13.5 ms for 9.8; asked first of a reader just started, 190 ms for 110
-  and 8 requests to the store more). `--no-newest-first` is the way back,
-  for lists by the time alone with them.
+  (13.5 ms for 9.8; asked first of a reader just started, about 200 ms for
+  110, and 8 requests to the store more). `--no-newest-first` is the way
+  back, for lists by the time alone with them.
 - **`map_keys(log_attributes)` reads the keys of a map and not its
   values**, where a question takes nothing else of the map: in a join by
   an equality too, and not above a window of an aggregate, an `unnest` of
