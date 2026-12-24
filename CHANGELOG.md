@@ -3259,21 +3259,25 @@
   are light on some that name a column several times in each of many steps. Of
   a table of 44 files, on 16 threads and 8 GiB, unless it says otherwise:
   - **One question can end a reader of 8 GiB, as in 1.0.1, and no setting
-    closes that.** It has a `case` that names its column several times in each
-    of many steps, takes a second column along, and asks for the `max` of both,
-    or for the first few in the order of the second and then of the first. Ten
-    steps of `case when a > 1 then a + 1 else a end` did, over 64 files
-    whatever was in `a`, and over 44 where it has one value in each; so did
-    eight of `case when a > 1 then a + 1 when a <= 1 then a end`, and seven of
-    `coalesce(case when a > 1 then a + 1 end, a)`. 1.0.1 was ended by eight of
-    the first and seven of the second. A step less is answered, and one asker
-    of nine of the first held 3.1 to 3.9 GiB over 64 files.
+    closes that.** It names its column several times in each of many steps, by
+    a `case`, or by a `coalesce` or a `nullif`, which are planned as one, takes
+    a second column along, and asks for the `max` of both, or for the first few
+    in the order of the second and then of the first. Ten steps of `case when a
+    > 1 then a + 1 else a end` did, over 64 files whatever was in `a`, and over
+    44 where it has one value in each; so did ten of `coalesce(nullif(a, 1),
+    a)`, which has no `case` as it is written, eight of `case when a > 1 then a
+    + 1 when a <= 1 then a end`, and seven of `coalesce(case when a > 1 then a
+    + 1 end, a)`. 1.0.1 was ended by eight of the first, seven or eight of the
+    second and seven of the third. A step less is answered, and one asker of
+    nine of the first held 3.1 to 3.9 GiB over 64 files, and of nine of the
+    second 3.5 to 6.2.
 
-    A lower `--max-planning-seconds` refuses some of these. At 3 none of 26
+    A lower `--max-planning-seconds` refuses some of these. At 3 none of 28
     spellings ended such a reader when one asked alone, at the most steps that
-    pass, and none of the six largest when four asked at once. One asker held
-    up to 5.3 GiB, and four can take all there is: of 48 such tries three came
-    to 8 GiB, and askers of theirs were told 507. More at once were not tried.
+    pass, and none of seven of them, the largest among them, when four asked at
+    once. One asker held up to 6.2 GiB, and four can take all there is: of 60
+    such tries eight filled the reader and had askers told 507, all four of
+    them in some. More at once were not tried.
     A reader
     whose askers are not all known is better started with 3; the default stays
     10 in this release. What passes at each setting, what one asker of it held
@@ -3283,9 +3287,15 @@
     (`a > 7 as f` ... `where f`) took 26 s, twelve of `coalesce(cast(a = 1 as
     int), b)` and then how many different 21 s, and 15 of `[a, a + 1][1]` and
     then the `max` 16 s. They hold processors: a question asked beside the last
-    waited for 10 s.
+    waited for 10 s. Seventeen steps of the last pass, and over 64 files one
+    asker of them kept sixteen processors at work for 38 to 52 s, holding 3.3
+    to 5.9 GiB; in four kinds of select of sixteen it was not done in 60 s and
+    was told so, and the reader lived. 1.0.1 took as long over seventeen and
+    was ended by eighteen, which are refused now. At `--max-planning-seconds 3`
+    fifteen pass, in 9 to 20 s.
   - 17 steps of `nullif(a, a + 1)` and then the `max` held 2.2 to 2.6 GiB, and
-    3.2 over 64 files. Four askers of it at once held 3.6 to 5.6 there and were
+    2.3 to 3.9 over 64 files in sixteen kinds of select. 1.0.1 passed eighteen,
+    at 6.8 GiB, and was ended by nineteen; eighteen are refused now. Four askers of it at once held 3.6 to 5.6 there and were
     answered, the slowest in 21 s.
   - What a plan holds is not counted to its question: 16 askers at once of 18
     `coalesce`s in one another, a GiB each, ended the reader, as did 16 of ten
@@ -3301,13 +3311,16 @@
   known of it answers the filter, and all of the filter is gone through for
   each. Over one file of 200,000 rows in 4,000 groups six steps, each a `case`
   of two `when`s, take 1.5 s, and 4 s where the filter is a list of three
-  values, at 0.3 GiB. A file is one group of rows unless `--row-group-rows`
+  values, at 0.3 GiB; and over 15,000 rows in 5,000 groups nine steps of
+  `coalesce(nullif(a, 'x'), 'none')` under such a list, which pass there, took
+  14 s of one processor. A file is one group of rows unless `--row-group-rows`
   says less, and merges put small ones together.
 
   This is why a chain of `case`s that is filtered or joined by is not let have
   a step more. With the bound off, the first step that it refuses took 0.1 to 3.3
   s over 25 files of one group each, the longest with ten `when`s in a join,
-  with 0.3 GiB at the most. Over one file of 4,000 groups the same steps took 4
+  with 0.3 GiB at the most, and 0.8 for four askers at once. Over one file of
+  4,000 groups the same steps took 4
   to 15 s with two `when`s, 7 to 24 s with three and 11 to 40 s with five, of
   one asker, at up to 1.5 GiB; with more `when`s they were not run to their
   end. One number cannot be right for both. 1.0.3 is to count the groups of rows.
@@ -3323,14 +3336,34 @@
   are planned for 1.0.3. Before them comes what one question can end a reader
   by, above: what a filter with a `case` holds that is made anew for each file
   is to be counted for what it is, or not made anew.
-- **A question whose `where` no row can answer may be refused, where no rows
-  are its answer.** One was found: it groups by two expressions, the first of
-  which its `where` holds to a value that it never has (`select
-  severity_number % 5 as k, ... where severity_number % 5 = 5 group by 1, 2
-  having count(*) > 1 order by ... limit 10`). It is refused with 400 and the
-  words of DataFusion's own check of its plan (`SanityCheckPlan`), and is
-  answered where the value is one that the expression can have. 1.0.1 refuses
-  it too.
+- **A question that groups by an expression and holds it equal to a number
+  or a text that stands in the expression itself is refused.** `select
+  severity_number / 4 as k, count(*) as n from logs where severity_number / 4
+  = 4 group by 1` is refused with 400 and the words of DataFusion's own check
+  of its plan (`SanityCheckPlan`), where 14,249 rows answer it; with `= 3`, or
+  by `/ 5`, it is answered. So are refused `least(severity_number, 10) = 10`,
+  `severity_number % 2 + 1 = 1`, `round(severity_number, 0) = 0` and
+  `replace(service_name, 's1', 'api') = 'api'`, in a `where` or a `having`,
+  grouped by or under `partition by`; not `severity_number % 2 = 0`, nor
+  `coalesce(x, 'none') = 'none'`, nor any of them under `order by`, `distinct`
+  or a join. Naming the expression in a `with` and holding the name to the
+  value answers it: 24 of 26 such questions tried were answered so, and the
+  other two fail by a cast of theirs however they are asked. It is loud and
+  gives no wrong answer, and 1.0.1 refuses the same.
+- **A `union` whose second part makes a column by `coalesce` is refused with
+  500, where what is above it groups or adds up.** `select distinct x from
+  (select coalesce(log_attributes['m'], 'none') as x from logs union all
+  select coalesce(log_attributes['m'], 'none') as x from logs) q` is told
+  "Physical input schema should be the same as the one converted from logical
+  input schema". It was seen of a value out of a map of attributes, and of a
+  table of metrics' `value_double`, under a plain `union`, `distinct`, `group
+  by`, `max`, `sum`, `count(x)` and `last_value`, and of `nvl` as of
+  `coalesce`. A `union all` with nothing above it, `count(*)`, `except` and
+  `intersect` are answered. The `coalesce` put outside the union (`select
+  distinct coalesce(x, 'none') from (...)`) answers it with the right rows,
+  and so does `case when ... is not null then ... else 'none' end` in its
+  place. It gives no wrong answer, and 1.0.1 refuses the same. Planned for
+  1.0.3.
 - **What a log has committed, once it made no commit for more than
   thirty days.** A table keeps a log's entry for thirty days after the
   log's last commit, and the next commit of another log takes it out

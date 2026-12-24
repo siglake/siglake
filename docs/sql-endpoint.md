@@ -384,7 +384,7 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   | `cast(a between a - 1 and a + 1 as int) as a` | in a `max` | 8 | 1.5 s, 1.1 GiB |
   | `case when a = '' then null else a end as a`, of a table's column | under a `where` | 7 | 0.1 s |
   | the same | in a `max`, or an `order by` with a `limit` | 15 | 6.7 s, 0.9 GiB |
-  | the same, with `a` in two branches or in two `when`s | under a `where` | 6 | 0.1 s, 0.1 GiB |
+  | the same, with `a` in two branches or in two `when`s; in both | under a `where` | 6; 5 | 0.1 s, 0.1 GiB |
   | the same, with `a` in two branches; in two `when`s; in both | in a `max` | 9 or 10; 10; 8 | 5.6 s, 1.2 GiB; 6.8 s, 1.1 GiB; 4.7 s, 1.0 GiB |
   | `coalesce(nullif(a, 'x'), 'none') as a`, of a table's column | under a `where` | 7 | 0.1 s |
   | a `case`, of an attribute (`log_attributes['k']`) | under a `where` | 15 | 4.3 s, 0.9 GiB |
@@ -494,9 +494,9 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   steps, and more files take longer and hold more. Over 44 files, nine steps of
   `coalesce(nullif(a, 1), a)`, counted where `a > 7 as f` is true, took 26 s.
 
-  **One question can end a reader, and no setting closes that.** It has a
-  `case` that names its column several times in each of many `with`s, takes a
-  second column along, and asks the last for `max(a), max(b)` or for `order by
+  **One question can end a reader, and no setting closes that.** It names its
+  column several times in each of many `with`s, by a `case`, or by a `coalesce`
+  or a `nullif`, which are planned as one, takes a second column along, and asks the last for `max(a), max(b)` or for `order by
   b, a limit 5`: the filter that these ask the files by is made anew for each,
   on every thread at once. What one asker held, in GiB, of a reader of 8, over
   64 files on 16 threads, by the most steps that pass at each
@@ -510,19 +510,21 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   | `case when a > 5 then a + 1 when a < 0 then a - 1 else a end` | 7: ended | 7: ended | 6: 1.4 to 2.0 | 6: 1.4 to 2.0 |
   | `case when a > 5 then a + 1 when a < 0 then a - 1 when a <= 5 then a end` | 6: 3.5 to 5.3 | 6: 3.5 to 5.3 | 6: 3.5 to 5.3 | 5: 0.5 to 0.7 |
   | `coalesce(case when a > 1 then a + 1 end, a)` | 7: ended | 6: 3.9 to 4.2 | 6: 3.9 to 4.2 | 5: 0.4 to 0.6* |
+  | `coalesce(nullif(a, 1), a)` | 10: ended | 9: 3.5 to 6.2 | 9: 3.5 to 6.2 (8 at 2: 1.1 to 1.6) | 8: 1.1 to 1.6 |
 
-  1.0.1 was ended by eight steps of the first and seven of the third. Up to
+  1.0.1 was ended by eight steps of the first, seven of the third and seven or
+  eight of the last. Up to
   47,000 mentions of the column in all, those of one step multiplied by
   themselves for each step, all were answered, and from 59,000 on most ended
   the reader: that is what was seen, and no rule. These are the spellings that
   were run, and another may count for less.
 
   **Start a reader whose askers you do not all know with
-  `--max-planning-seconds 3`.** At 3 none of 26 spellings of this kind ended a
+  `--max-planning-seconds 3`.** At 3 none of 28 spellings of this kind ended a
   reader of 8 GiB when one asked alone, at the most steps that pass, and none
-  of the six above when four asked at once. Four at once can take all of it: of
-  48 such tries three came to 8 GiB, and askers of theirs were told 507. More
-  at once were not tried. It refuses other questions too. Of each row that was
+  of the seven above when four asked at once. Four at once can take all of it:
+  of 60 such tries eight filled it and had askers told 507, all four of them in
+  some. More at once were not tried. It refuses other questions too. Of each row that was
   tried of the two tables above, one or two steps fewer pass, or as many: five
   of a `case` of two `when`s under a `where`, for six, and 14 and 16 of `a +
   a`, for 16 and 18. A list that rows are filtered by may have 19,300 values,
