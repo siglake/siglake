@@ -8,12 +8,13 @@
 //!
 //! What a step makes of a row is told by what it is asked for ([`Row`]): the
 //! numbers by how many there are, the texts by those they are made of, which
-//! the batch in hand has. So the batches given to a step that may make much are
+//! the batch in hand has, and by the functions that make more than they are
+//! given ([`Call`]). So the batches given to a step that may make much are
 //! cut to as many rows as it makes [`crate::asked::Left::batch`] bytes of
 //! ([`FewRows`]). That copies nothing, and it is asked for besides where it is
 //! much still, as one row's may be ([`crate::asked::Left::room`]).
 //!
-//! Functions that make more than they are given ask themselves
+//! Those functions ask themselves for what each makes, where it is much
 //! ([`crate::reckoned`]).
 //!
 //! A grouping that gathers, as `string_agg` and `array_agg` do, holds what it
@@ -63,9 +64,9 @@ enum Makes {
 impl Makes {
     /// Of `rows`, which come after those that `so_far` was told of; and what it
     /// is with them.
-    fn of(&self, rows: &RecordBatch, so_far: &SoFar) -> Result<(u64, SoFar)> {
+    fn of(&self, rows: &RecordBatch, so_far: &SoFar, look: Look) -> Result<(u64, SoFar)> {
         match self {
-            Makes::OfEach(row) => Ok((row.of(rows), SoFar::default())),
+            Makes::OfEach(row) => Ok((row.of(rows, look), SoFar::default())),
             Makes::OfAllBefore(window) => window.of(rows, so_far),
         }
     }
@@ -101,7 +102,7 @@ impl Window {
             if so_far.partition != partition {
                 so_far = SoFar { partition, ..SoFar::default() };
             }
-            let (many, bytes) = (part.len() as f64, self.row.of(&rows.slice(part.start, part.len())) as f64);
+            let (many, bytes) = (part.len() as f64, self.row.of(&rows.slice(part.start, part.len()), Look::All) as f64);
             made += match self.whole {
                 true => (so_far.rows + many) * (so_far.bytes + bytes) - so_far.rows * so_far.bytes,
                 false => many * (so_far.bytes + bytes),
@@ -129,7 +130,7 @@ fn windows_of(step: &Arc<dyn ExecutionPlan>) -> Result<Option<(Window, bool)>> {
         whole |= !matches!(gathers.get_window_frame().end_bound, WindowFrameBound::CurrentRow | WindowFrameBound::Preceding(_));
     }
     let partition = windows.first().map_or_else(Vec::new, |window| window.partition_by().to_vec());
-    Ok((row != Row::default()).then_some((Window { row, partition, whole }, all)))
+    Ok((!row.is_nothing()).then_some((Window { row, partition, whole }, all)))
 }
 
 fn gathers(aggregate: &AggregateFunctionExpr) -> bool {
@@ -137,11 +138,37 @@ fn gathers(aggregate: &AggregateFunctionExpr) -> bool {
 }
 
 /// What a step makes of a row: so many bytes whatever the row holds, and so
-/// many times what it holds in some of its columns.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// many times what it holds in some of its columns; and what some calls make of
+/// it, so many times.
+#[derive(Debug, Clone, Default)]
 struct Row {
     bytes: f64,
     of: BTreeMap<usize, f64>,
+    calls: Vec<(Arc<Call>, f64)>,
+}
+
+/// A call that makes more than it is given.
+#[derive(Debug)]
+struct Call {
+    call: Arc<dyn PhysicalExpr>,
+    /// What it makes of a row at the most, as far as its constants tell.
+    most: Row,
+    /// What it is given is worked out to see how much it makes. Where another
+    /// such call is in it that is as much work as the step's own, and of ten in
+    /// one another each would be worked out for all those around it: so some
+    /// rows tell of all of them.
+    alone: bool,
+}
+
+/// How a batch is looked at for what the calls make of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Look {
+    /// Not at all: for the most it can be.
+    No,
+    /// So that it is seen where a step makes much.
+    Some,
+    /// All of it.
+    All,
 }
 
 impl Row {
@@ -150,12 +177,39 @@ impl Row {
         for (column, of) in &other.of {
             *self.of.entry(*column).or_default() += of * times;
         }
+        for (call, of) in &other.calls {
+            match self.calls.iter_mut().find(|(ours, _)| Arc::ptr_eq(ours, call)) {
+                Some((_, ours)) => *ours += of * times,
+                None => self.calls.push((call.clone(), of * times)),
+            }
+        }
+    }
+
+    fn times(&self, times: f64) -> Row {
+        let mut row = Row::default();
+        row.add(self, times);
+        row
+    }
+
+    /// The same without a call, each at its most.
+    fn at_most(&self) -> Row {
+        let mut row = Row { calls: Vec::new(), ..self.clone() };
+        self.calls.iter().for_each(|(call, times)| row.add(&call.most, *times));
+        row
+    }
+
+    fn is_nothing(&self) -> bool {
+        self.bytes == 0.0 && self.of.is_empty() && self.calls.is_empty()
     }
 
     /// Of `batch`, all its rows together.
-    fn of(&self, batch: &RecordBatch) -> u64 {
+    fn of(&self, batch: &RecordBatch, look: Look) -> u64 {
+        if batch.num_rows() == 0 {
+            return 0;
+        }
         let texts: f64 = self.of.iter().map(|(column, times)| batch.columns().get(*column).map_or(0.0, |column| bytes_of(column) as f64 * times)).sum();
-        (self.bytes * batch.num_rows() as f64 + texts) as u64
+        let calls: f64 = self.calls.iter().map(|(call, times)| call.of(batch, look) * times).sum();
+        (self.bytes * batch.num_rows() as f64 + texts + calls) as u64
     }
 }
 
@@ -206,13 +260,13 @@ pub(crate) fn long(one: &ScalarValue) -> f64 {
 
 /// What the value of `expr` is made of for a row of `schema`; and to `all`,
 /// what is made on the way to it, itself with it unless it is a column as it
-/// came.
+/// came or what a call makes that asks for that itself.
 fn made_of(expr: &Arc<dyn PhysicalExpr>, schema: &Schema, all: &mut Row) -> Result<Row> {
     if let Some(column) = expr.downcast_ref::<Column>() {
         let fixed = schema.fields().get(column.index()).and_then(|field| width(field.data_type()));
         return Ok(match fixed {
             Some(width) => Row { bytes: width as f64, ..Row::default() },
-            None => Row { bytes: 0.0, of: [(column.index(), 1.0)].into() },
+            None => Row { of: [(column.index(), 1.0)].into(), ..Row::default() },
         });
     }
     if let Some(one) = expr.downcast_ref::<Literal>() {
@@ -223,6 +277,9 @@ fn made_of(expr: &Arc<dyn PhysicalExpr>, schema: &Schema, all: &mut Row) -> Resu
     match width(&expr.data_type(schema)?) {
         // It is kept no longer than the next is made of it.
         Some(width) => its.bytes = width as f64,
+        None if crate::reckoned::makes_more(expr).is_some() => {
+            its.calls.push((Arc::new(Call::given(expr, &given)), 1.0));
+        }
         None => {
             let name = expr.downcast_ref::<ScalarFunctionExpr>().map_or("", |call| call.name());
             let first = |its: &mut Row, times| given.first().map_or((), |first| its.add(first, times));
@@ -236,6 +293,51 @@ fn made_of(expr: &Arc<dyn PhysicalExpr>, schema: &Schema, all: &mut Row) -> Resu
         }
     }
     Ok(its)
+}
+
+/// The rows that tell of a batch where some do, and in how many places of it.
+const TELL: (usize, usize) = (32, 2);
+
+impl Call {
+    /// `expr`, which is one, where `given` is what is made of a row to be given
+    /// to it.
+    fn given(expr: &Arc<dyn PhysicalExpr>, given: &[Row]) -> Call {
+        let one = |at: usize| Some(expr.children().get(at)?.downcast_ref::<Literal>()?.value().clone());
+        let number = |at: usize| match one(at)? {
+            ScalarValue::Int64(Some(number)) => Some(number.max(0) as f64),
+            _ => None,
+        };
+        let text = |at: usize| one(at)?.try_as_str().flatten().map(str::to_string);
+        let alone = given.iter().all(|given| given.calls.is_empty());
+        let first = given.first().map(Row::at_most).unwrap_or_default();
+        let most = match crate::reckoned::makes_more(expr).map_or("", |call| call.fun().name()) {
+            "repeat" => number(1).map(|times| first.times(times)),
+            "lpad" | "rpad" => number(1).map(|letters| Row { bytes: letters * text(2).map_or(1, |fill| fill.chars().map(char::len_utf8).max().unwrap_or(1)) as f64, ..Row::default() }),
+            "replace" => text(1).filter(|from| !from.is_empty()).zip(text(2)).map(|(from, to)| first.times((to.len() as f64 / from.len() as f64).max(1.0))),
+            // Of what it finds each is of a letter, or lies between two.
+            "regexp_replace" => text(2).map(|to| first.times(1.0 + to.len() as f64 + to.matches(['\\', '$']).count() as f64)),
+            "encode" => Some(first.times(2.0)),
+            "translate" => text(2).map(|to| first.times(if to.is_ascii() { 1.0 } else { 4.0 })),
+            "concat_ws" => {
+                let mut all = first.times(given.len().saturating_sub(2) as f64);
+                given.iter().skip(1).for_each(|given| all.add(&given.at_most(), 1.0));
+                Some(all)
+            }
+            _ => None,
+        };
+        // Of one that is told how much by a column nothing tells but a look.
+        Call { call: expr.clone(), alone, most: most.unwrap_or(Row { bytes: f64::INFINITY, ..Row::default() }) }
+    }
+
+    fn of(&self, batch: &RecordBatch, look: Look) -> f64 {
+        let Some(call) = crate::reckoned::makes_more(&self.call).filter(|_| look != Look::No) else { return self.most.of(batch, look) as f64 };
+        let (rows, (few, places)) = (batch.num_rows(), TELL);
+        if self.alone || look == Look::All || rows <= few * places {
+            return crate::reckoned::makes(call, batch) as f64;
+        }
+        let made: u64 = (0..places).map(|at| crate::reckoned::makes(call, &batch.slice((rows - few) * at / (places - 1), few))).sum();
+        made as f64 * rows as f64 / (few * places) as f64
+    }
 }
 
 /// The bytes at the most of a text that is cut to so many letters.
@@ -271,8 +373,8 @@ fn made_by(step: &Arc<dyn ExecutionPlan>) -> Result<Option<Row>> {
     let (schema, mut all) = (step.children()[0].schema(), Row::default());
     for asked in &asked {
         let its = made_of(asked, &schema, &mut all)?;
-        // A text is in it by now; a number, or a constant put beside each row, is not.
-        if asked.is::<Literal>() || width(&asked.data_type(&schema)?).is_some() {
+        // A text is in it by now; a number, a constant put beside each row and what a call makes are not.
+        if asked.is::<Literal>() || crate::reckoned::makes_more(asked).is_some() || width(&asked.data_type(&schema)?).is_some() {
             all.add(&its, 1.0);
         }
     }
@@ -297,13 +399,13 @@ fn gathered_by(step: &Arc<dyn ExecutionPlan>) -> Result<Option<(Row, u64)>> {
                     all.add(&made_of(of, &schema, &mut Row::default())?, 1.0);
                 }
             } else {
-                all.add(&Row { bytes: 0.0, of: (state..state + states).map(|column| (column, 1.0)).collect() }, 1.0);
+                all.add(&Row { of: (state..state + states).map(|column| (column, 1.0)).collect(), ..Row::default() }, 1.0);
             }
         }
         state += states;
     }
     let more = if step.mode().output_mode() == AggregateOutputMode::Partial { 2 } else { 1 };
-    Ok((all != Row::default()).then_some((all, more)))
+    Ok((!all.is_nothing()).then_some((all, more)))
 }
 
 /// `plan`, with fewer rows at a time given to the steps that may make more
@@ -314,7 +416,7 @@ pub(crate) fn few_rows(plan: Arc<dyn ExecutionPlan>, task: &TaskContext) -> Resu
     let rows = task.session_config().batch_size();
     plan.transform_up(|step| {
         let most = left.batch(step.output_partitioning().partition_count());
-        let mut few = made_by(&step)?.filter(|row| !row.of.is_empty() || row.bytes * rows as f64 > most as f64).map(Makes::OfEach);
+        let mut few = made_by(&step)?.filter(|row| !row.of.is_empty() || !row.calls.is_empty() || row.bytes * rows as f64 > most as f64).map(Makes::OfEach);
         // What it makes, how many times over it is asked for, and how many of those are held by the time it asks for more.
         let mut all = gathered_by(&step)?.map(|(row, more)| (Makes::OfEach(row), more + 1, 1));
         match windows_of(&step)? {
@@ -357,12 +459,23 @@ impl FewRows {
         // What is left of the batch in hand; and the room for what the step is
         // making of the rows it was given last, until it asks for more.
         let (mut rest, mut _room, mut so_far) = (None::<RecordBatch>, None, SoFar::default());
+        // As many rows as are looked at first: no more than twice those that
+        // were given last, or each cut would go through all that are left.
+        let mut first = usize::MAX;
         let mut cut = move |batch: RecordBatch, rest: &mut Option<RecordBatch>| -> Result<(RecordBatch, Room)> {
-            let (mut rows, mut made) = (batch.num_rows(), makes.of(&batch, &so_far)?);
+            let tried = batch.num_rows().min(first);
+            let mut rows = tried;
+            let mut made = makes.of(&batch.slice(0, rows), &so_far, Look::No)?;
+            if made.0 > most {
+                made = makes.of(&batch.slice(0, rows), &so_far, Look::Some)?;
+            }
             // By halves: the long rows may lie together.
             while made.0 > most && rows > 1 {
                 rows = rows.div_ceil(2);
-                made = makes.of(&batch.slice(0, rows), &so_far)?;
+                made = makes.of(&batch.slice(0, rows), &so_far, Look::Some)?;
+            }
+            if rows < tried || rows == first {
+                first = rows.saturating_mul(2);
             }
             so_far = made.1;
             let room = left.room("a step of the question", made.0)?;
@@ -417,7 +530,7 @@ impl Gathered {
         let (mut last, mut so_far) = (0, SoFar::default());
         let gathered = input.map(move |batch| {
             let batch = batch?;
-            let (bytes, with) = makes.of(&batch, &so_far)?;
+            let (bytes, with) = makes.of(&batch, &so_far, Look::All)?;
             so_far = with;
             let mut room = rooms[partition].lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(room) = room.as_mut() {
@@ -487,6 +600,7 @@ mod tests {
     /// plan they were made by.
     async fn rows(sql: &str, left: &Arc<Left>, streams: usize) -> (Result<Vec<RecordBatch>>, String) {
         let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(streams).with_extension(left.clone()));
+        crate::reckoned::register(&ctx, left).unwrap();
         let asked = ctx.sql(sql).await.unwrap();
         let task = Arc::new(asked.task_ctx());
         let plan = few_rows(asked.create_physical_plan().await.unwrap(), &task).unwrap();
@@ -519,6 +633,34 @@ mod tests {
             assert_eq!(whole(&got), whole(&plain(&sql).await));
             assert_eq!(left.promised(), 0);
         }
+        // What a call makes is told by its constants, or by what it is given:
+        // of a hundred columns that hold a letter and are to be of a thousand.
+        for (call, most) in [
+            ("repeat(#, 1000)", 10),
+            ("repeat(#, 1000 + value % 9)", 10),
+            ("lpad(#, 1000)", 10),
+            ("replace(#, #, repeat('y', 1000))", 10),
+            // It is found in five of the hundred.
+            ("replace(#, chr(cast(97 + value % 20 as int)), repeat('y', 1000))", 200),
+            ("regexp_replace(#, '[a-z]', repeat('y', 1000))", 10),
+            ("array_to_string([#, #], repeat('y', 1000))", 10),
+            ("concat_ws(repeat('y', 1000), #, #)", 10),
+            ("range(ascii(#), ascii(#) + 125)", 10),
+            // The same of each of the hundred is made once.
+            ("range(value, value + 125)", 1024),
+            ("translate(repeat(#, 1000), 'a', 'b')", 10),
+            ("upper(repeat(#, 1000))", 10),
+            // Little, though each of ten could be a thousand times the last by its words.
+            ("replace(replace(replace(#, 'A', repeat('y', 1000)), 'B', repeat('y', 1000)), 'C', repeat('y', 1000))", 1024),
+            ("repeat(#, 1)", 2048),
+        ] {
+            let sql = format!("select {} from range(0, 2048)", (0..100).map(|at| format!("{} as c{at}", call.replace('#', &format!("chr(cast(97 + (value + {at}) % 20 as int))")))).collect::<Vec<_>>().join(", "));
+            let got = rows(&sql, &left, 1).await.0.unwrap();
+            let given = got.iter().map(|rows| rows.num_rows()).max().unwrap();
+            assert!(given <= most && given * 4 > most, "{call}: {given}");
+            assert_eq!(whole(&got), whole(&plain(&sql).await), "{call}");
+            assert_eq!(left.promised(), 0);
+        }
         // One that makes little of them is given what it was, and so is one that hands on what it is given.
         for sql in ["select value + 1 as a, value + 2 as b from range(0, 20000)", "select value as a from range(0, 20000)", "select count(*) as n from range(0, 20000)"] {
             let (got, plan) = rows(sql, &left, 1).await;
@@ -543,8 +685,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn what_a_grouping_gathers_is_asked_for_before_it_is_held_and_until_it_is_handed_on() {
         // Forty million bytes of text, of seven groups.
-        const TEXTS: &str = "(select value, value % 7 as k, repeat(chr(cast(97 + value % 20 as int)), 1000) as t from range(0, 40000))";
-        for (gathers, streams) in [("string_agg(t, ',')", 1), ("string_agg(t, ',')", 4), ("array_agg(t)", 1), ("array_agg(t)", 4)] {
+        const TEXTS: &str = "(select value, value % 7 as k, repeat(chr(cast(97 + value % 20 as int)), 1000) as t, chr(cast(97 + value % 20 as int)) as c from range(0, 40000))";
+        // The last makes them itself.
+        for (gathers, streams) in [("string_agg(t, ',')", 1), ("string_agg(t, ',')", 4), ("array_agg(t)", 1), ("array_agg(t)", 4), ("string_agg(repeat(c, 1000), ',')", 2)] {
             let sql = |by: &str| format!("select max({}) as n from (select k, {gathers} as l from {TEXTS} group by {by})", if gathers.starts_with("array") { "array_length(l)" } else { "length(l)" });
             for by in ["k", "k, k + 1"] {
                 let sql = sql(by);

@@ -44,7 +44,7 @@ use datafusion::logical_expr::type_coercion::binary::BinaryTypeCoercer;
 use datafusion::logical_expr::{ColumnarValue, Documentation, Expr, ExpressionPlacement, LogicalPlan, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, StructFieldMapping, Volatility};
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column};
-use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::prelude::SessionContext;
 use datafusion::scalar::ScalarValue;
 
@@ -234,7 +234,7 @@ impl ScalarUDFImpl for Joined {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let rows = if constant(&args.args) { 1 } else { args.number_rows };
-        let _room = match asked(&self.left, "||", grown("||", &args.args, rows), args.return_field.data_type(), &args.args)? {
+        let _room = match asked(&self.left, "||", grown("||", &args.args, rows, much(rows)), args.return_field.data_type(), &args.args)? {
             Asked::Nothing(nothing) => return Ok(ColumnarValue::Scalar(nothing)),
             Asked::Made(room) => room,
         };
@@ -249,6 +249,22 @@ impl ScalarUDFImpl for Joined {
     }
 }
 
+/// Whether `expr` is a call of a function that makes more than it is given, of
+/// which only what it is given tells how much: all of [`TOLD`] and [`GROW`] but
+/// those that put together what they are given.
+pub(crate) fn makes_more(expr: &Arc<dyn PhysicalExpr>) -> Option<&ScalarFunctionExpr> {
+    const AS_MUCH: [&str; 8] = ["arrow_cast", "arrow_try_cast", "make_array", "concat", "overlay", "array_concat", "array_append", "array_prepend"];
+    expr.downcast_ref::<ScalarFunctionExpr>().filter(|call| call.fun().inner().is::<Reckoned>() && !AS_MUCH.contains(&call.fun().name()))
+}
+
+/// The bytes that such a call makes of all of `rows`: what it is given is
+/// worked out for it. 0 where that fails, which whoever makes it will find.
+pub(crate) fn makes(call: &ScalarFunctionExpr, rows: &RecordBatch) -> u64 {
+    let Ok(args) = call.args().iter().map(|arg| arg.evaluate(rows)).collect::<Result<Vec<_>>>() else { return 0 };
+    let name = call.fun().name();
+    if GROW.contains(&name) { grown(name, &args, rows.num_rows(), 0) } else { made(name, &args, rows.num_rows()) }.bytes
+}
+
 /// Whether nothing but constants is given: one value is made of them, whatever
 /// the rows.
 fn constant(args: &[ColumnarValue]) -> bool {
@@ -258,7 +274,7 @@ fn constant(args: &[ColumnarValue]) -> bool {
 impl ScalarUDFImpl for Reckoned {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let rows = if constant(&args.args) { 1 } else { args.number_rows };
-        let made = if GROW.contains(&self.name()) { grown(self.name(), &args.args, rows) } else { made(self.name(), &args.args, rows) };
+        let made = if GROW.contains(&self.name()) { grown(self.name(), &args.args, rows, much(rows)) } else { made(self.name(), &args.args, rows) };
         match asked(&self.left, self.name(), made, args.return_field.data_type(), &args.args)? {
             Asked::Nothing(nothing) => Ok(ColumnarValue::Scalar(nothing)),
             Asked::Made(_room) => self.of.inner().invoke_with_args(args),
@@ -530,10 +546,16 @@ fn made(name: &str, args: &[ColumnarValue], rows: usize) -> Made {
     }
 }
 
+/// What is looked at row by row for how much it will be: for one value, or for
+/// a batch.
+fn much(rows: usize) -> u64 {
+    if rows > 1 { LEAST } else { LITTLE }
+}
+
 /// What function `name` of [`GROW`] makes of `args` for `rows` rows. None
-/// where that is little at the most, which is seen without a look at each
-/// row.
-fn grown(name: &str, args: &[ColumnarValue], rows: usize) -> Made {
+/// where that is less than `much` at the most, which is seen without a look at
+/// each row.
+fn grown(name: &str, args: &[ColumnarValue], rows: usize, much: u64) -> Made {
     let given = args.iter().map(|arg| at_most(arg, rows)).fold(0, u64::saturating_add);
     let long = |at: usize| match args.get(at) {
         Some(ColumnarValue::Scalar(one)) => one.try_as_str().flatten().map_or(0, |text| text.len() as u64),
@@ -548,7 +570,7 @@ fn grown(name: &str, args: &[ColumnarValue], rows: usize) -> Made {
         "translate" => given.saturating_mul(4),
         _ => given.saturating_mul(2),
     };
-    if most < LITTLE || rows > 1 && most < LEAST {
+    if most < much {
         return Made::default();
     }
     // By the rows' own values from here on: a part of an array may be a
@@ -579,7 +601,7 @@ fn grown(name: &str, args: &[ColumnarValue], rows: usize) -> Made {
         })
         .as_it_grows(),
         // The pattern is looked for twice, so only of what may be very much.
-        ("regexp_replace", [text, ColumnarValue::Scalar(pattern), to, flags @ ..]) if most >= 4 * LEAST || rows == 1 => {
+        ("regexp_replace", [text, ColumnarValue::Scalar(pattern), to, flags @ ..]) if most >= 4 * LEAST || rows == 1 || much == 0 => {
             let flags = match flags.first() {
                 Some(ColumnarValue::Scalar(flags)) => flags.try_as_str().flatten().unwrap_or(""),
                 _ => "",
@@ -603,7 +625,7 @@ fn grown(name: &str, args: &[ColumnarValue], rows: usize) -> Made {
         }
         // As many letters, each of up to four bytes.
         ("translate", [text, ..]) => {
-            let bytes = held(text, rows).saturating_mul(if most < 4 * LEAST { 1 } else { widest(&args[2]) });
+            let bytes = held(text, rows).saturating_mul(if most < 4 * LEAST && much > 0 { 1 } else { widest(&args[2]) });
             Made { bytes, beside: 0, longest: bytes / rows.max(1) as u64 }.as_it_grows()
         }
         // One after another: the texts are put where they are to stay, and of
@@ -1013,7 +1035,7 @@ mod tests {
         }
         for (name, args) in cases {
             let rows = if constant(&args) { 1 } else { 3 };
-            let reckoned = if GROW.contains(&name) { grown(name, &args, rows) } else { made(name, &args, rows) };
+            let reckoned = if GROW.contains(&name) { grown(name, &args, rows, much(rows)) } else { made(name, &args, rows) };
             let of = ctx.udf(name).unwrap();
             let fields: Vec<FieldRef> = args.iter().map(|arg| Arc::new(Field::new("a", arg.data_type(), true))).collect();
             let scalars: Vec<Option<&ScalarValue>> = args.iter().map(|arg| if let ColumnarValue::Scalar(one) = arg { Some(one) } else { None }).collect();
