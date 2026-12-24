@@ -2544,8 +2544,8 @@
   come to more than 16 KiB together are counted so too, though a batch keeps
   them once: whoever reads the file goes through them in every row. 1.0.0 and
   1.0.1 took and stored some of these: an attribute of 200 KiB over a million
-  rows is refused now. The refusal says which limit it was, what the request
-  comes to and what is allowed. A start replays what an earlier release left
+  rows is refused now. The refusal says which limit it was and what is
+  allowed. A start replays what an earlier release left
   in its log but for a request past that or with a row of 2 GiB: it is said
   with its rows, counted as damage, its file kept under `damaged/`, and every
   other request is replayed (`--wal-stop-at-damage` stops there instead).
@@ -3034,9 +3034,11 @@
   without an end stop the reader until it is started again. A reader may be
   given threads to spare (`--spare-threads`), which have it go on answering
   meanwhile, and let more plans be made at once than its memory may bear: it
-  has none unless told ("Questions left at work" in docs/running.md). Ordinary
+  has none unless told, and they are to be tried and not relied on in this
+  release: with them an ordinary question was seen to stand still until its
+  time was over ("Questions left at work" in docs/running.md). Ordinary
   questions take as long as they did: of four kinds, asked by 16 and by 64 at
-  once, the answers a second are the same within 2 in 100, and the middle
+  once, the answers a second are the same within 3 in 100, and the middle
   answer took no more than 2 in 100 longer.
 - **The question that holds the most is given up before the system ends the
   reader for it.** Some steps of a question take memory that they do not
@@ -3175,8 +3177,6 @@
   logs group by 1, 2` was refused (507) by a reader of 6 GiB with nobody else
   asking, over 40,000 rows in 3 files, merged, with two service names of 2
   MiB. It was seen four times, only where a service's name is megabytes long.
-  It is as if a text that a file has once were counted for every row that has
-  it.
 - **A reader that is asked about many workspaces and stays as quick.** What
   every question costs grows with the workspaces the reader was asked about
   since it started, whatever the size of the catalog. One asker's `select 1`

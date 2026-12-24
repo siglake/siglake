@@ -2087,16 +2087,23 @@ watch the gauge there, and start the reader again when it stays above none.
 Questions whose askers still wait are not counted, however long they take: a
 reader that is busy is well. Counted is a question's own work and not that of
 its scans, which ends by itself: many askers of a costly question over many
-files, gone at once, can have `/healthz` and `/readyz` say no for a second or
-so, which is less than either probe of the manifest asks for.
+files, gone at once, can have `/healthz` and `/readyz` say no for as long as their
+plans take, some seconds at the most. On a reader of one or two threads that
+can be long enough for `/readyz` to take it out of service meanwhile (one
+asker of a question whose plan took five seconds, gone after one: no from
+0.5 s to 5.4 s), and not for the liveness probe; on 16 threads, sixteen such
+askers had them say no for under a second.
 
 **Spare threads** (`--spare-threads`, none unless told) have the reader go on
 answering meanwhile. They sleep until threads have been half a second in their
 turns while questions wait for one, and as many as those are let in;
 `siglake_query_spare_threads_let_in` says how many are, of
 `siglake_query_spare_threads`. `/healthz` says no from the same number of
-questions on, with them or without. Give a reader few of them, and only one
-that has memory to spare. What they are worth, and what they cost, on 16
+questions on, with them or without. **They are to be tried, and not for
+production in this release**: with them an ordinary question may, seldom,
+stand still until its time is over, and many askers of a costly plan can end
+the reader (the fifth and seventh lines below). Give a reader few of them,
+and only one that has memory to spare. What they are worth, and what they cost, on 16
 processors:
 
 | | none | 64 spare threads |
@@ -2107,6 +2114,7 @@ processors:
 | An answer beside 32 questions left at work whose plans have no end | none | 0.01 s |
 | 64 askers at once of one of nine steps (2 s and 0.3 to 0.4 GiB for one asker), a reader of 8 GiB | lives, 3.4 and 4.8 GiB held | **ended for its memory in 4 to 5 s**, in 4 of 4 runs |
 | The middle answer to a short question, 64 askers of it at once and nothing else | 1.02 and 14.5 ms | 1.09 and 15.7 ms, none let in |
+| Three ordinary questions of a table of many small row groups, four askers, 20 s allowed: on a quiet machine, and on one whose processors other programs had all taken | 278 of 278 answered, the slowest in 1.3 s; 180 of 180, the slowest in 15 s | 276 of 277, **one not answered in 20 s** while the others took 1.3 s at the most; **26 of 88 not answered in 20 s** |
 
 The fifth line is why a reader has none unless told. The making of a plan is
 one turn, so no more plans are made at once than there are threads, and
@@ -3111,8 +3119,7 @@ the system says it), whatever is counted:
   held is given back. That is so of a short question too that asks in that
   moment. Its asker is told in the reader's words ("no question is given more
   while the reader holds what it does") or in those of the step that asked,
-  which begin `Resources exhausted`; the next release is to say the reader's
-  in every case.
+  which begin `Resources exhausted`: go by the kind.
 - Past it the question that holds the most is given up as well, whether it
   asks or not (`--no-memory-watch` does without). A thread of the reader's
   own looks every 10 ms while questions are under way, every 2 ms past three
