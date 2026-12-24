@@ -80,7 +80,7 @@
   With 0 it answers all that 1.0.1 did but what is too deep, and what ended
   1.0.1 may end it. The bounds are in "What a question may take" in
   docs/sql-endpoint.md, and why is under Fixed.
-- **A question that takes nearly all of a reader's memory may be refused**
+- **A question that takes much of a reader's memory may be refused**
   (507, kind `memory`), where 1.0.1 answered it or was ended by it: more of
   what questions take is counted, a sort is counted at about twice what it
   holds, and the question that holds the most is given up where the reader
@@ -226,9 +226,11 @@
   table's line and, as far as the table says, not in it, stops. It
   prints `commit failed: version … of the table at … was put for this
   commit and is not the table's newest …` and ends, the whole program
-  with every table it serves, as it does at every commit that fails, and
-  as at a kill: under `--wal-sync none` what was answered and not yet
-  written to the log is lost. Started again, it reads its log and
+  with every table it serves, as it does wherever it gives a commit up
+  (a write the store refuses is tried again each half second, and is
+  not given up), and as at a kill: under `--wal-sync none` what was
+  answered and not yet written to the log is lost. Started again, it
+  reads its log and
   commits those rows, but for an older writer beside: whatever starts a
   server again where it has ended does all there is to do, and "Not held
   yet" there says what an older writer changes in that, and what to look
@@ -1117,10 +1119,10 @@
   not make the commit again from there, and takes nothing away. The
   files of the commit lay under a version that an upkeep may have taken
   for an old one, and retired with the files it alone named: those very
-  files. So the commit fails, and the server stops as it does at every
-  commit that fails: the whole program, with every table it serves, and
-  as at a kill, so that under `--wal-sync none` what was answered and
-  not yet written to the log is lost. It prints `commit failed: version
+  files. So the commit is given up, and the server stops as it does
+  wherever it gives one up: the whole program, with every table it
+  serves, and as at a kill, so that under `--wal-sync none` what was
+  answered and not yet written to the log is lost. It prints `commit failed: version
   16 of the table at … was put for this commit and is not the table's
   newest, and the newest, version 61, does not name the commit's
   segments under siglake.wal.…: the commit is not made again of the same
@@ -2823,7 +2825,8 @@
   times. Those five are moved together by `--max-planning-seconds`, and lifted
   by 0. A refusal says what was too much, what to ask instead and which setting
   it is. Most of what comes near a bound takes two to nine seconds on an AWS
-  m9gd.4xlarge and holds a GiB or less. It is reckoned by how a question is
+  m9gd.4xlarge and holds a GiB or less, with the allocator's huge pages off
+  (`MIMALLOC_ALLOW_THP=0`). It is reckoned by how a question is
   written, and some forms take several times that (under "Not in it yet"). A
   plan holds some 2 kB beside that for each row group of each scan in it, as in
   1.0.1, and no bound here counts them: 500 `select`s over a table of 5,000 row
@@ -3368,9 +3371,9 @@
   values, at 0.3 GiB; and over 15,000 rows in 5,000 groups nine steps of
   `coalesce(nullif(a, 'x'), 'none')` under such a list, which pass there, took
   14 s of one processor. A file is one group of rows unless `--row-group-rows`
-  says less or long values of its resources end one sooner (some 190 of a
-  million rows where 50,000 pods each said 8,000 bytes, until they are
-  merged), and merges put small ones together.
+  says less or long values of its resources or scopes end one sooner (some
+  190 of a million rows where 50,000 pods each said 8,000 bytes, until they
+  are merged), and merges put small ones together.
 
   This is why a chain of `case`s that is filtered or joined by is not let have
   a step more. With the bound off, the first step that it refuses took 0.1 to 3.3

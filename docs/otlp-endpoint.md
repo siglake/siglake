@@ -167,9 +167,10 @@ together with what its resource, its scope and its metric say
 (`--max-row-mb`): rows are written so many at a time as a worker has memory
 for, and one is not cut in two. More than 2,032 MiB no setting allows, since a
 column holds no more than 2 GiB. The whole request is refused, its other rows
-with it, and the answer says in one line which of the two it is, how large
-what it met is and how much is allowed. Both are counted as the table's columns
-would hold them, and not as they were sent:
+with it, and the answer says in one line which of the two it is and how much
+is allowed, and of a row which one of the request it is and how many bytes it
+was sent as. Both are counted as the table's columns would hold them, and not
+as they were sent:
 
 - in tables of logs, traces and metrics the attributes of a resource and
   those of a scope are kept once in a batch. Where they are no more than 16 KiB
@@ -209,8 +210,9 @@ nothing of it has been taken.
 Before a request is acknowledged, and all of it or none of it:
 
 - its kind, by the path; its content type and its encoding (415); its length
-  as it arrives and decompressed, the number of its rows, and what they
-  repeat of what is said once for them (413); that it decompresses (400);
+  as it arrives and decompressed, the number of its rows, what they repeat
+  of what is said once for them, and how large each row is (413); that it
+  decompresses (400);
 - the workspace or the table it names (400, 404), and its token (401, 403);
 - as protobuf, its framing from the request down to each record, every tag
   and every length (400). The door reads no value of a record, which is
