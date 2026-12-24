@@ -7,10 +7,12 @@ siglake 0.5's benchmark runs them against siglake.
 
 For each round and each query: the server process is stopped and started
 again, so that it holds nothing; it is asked the query --tries times. The
-first try is the cold one. Nothing is read from the table before it: the
-server's own counters are checked for that. As in siglake 0.5's benchmark,
-a query's cold time is the median of its first tries, and its hot time the
-fastest of its later tries. Times are taken here, around the HTTP request.
+first try is the cold one. Before it the reader has read the table's version
+and its list of files, and nothing of the files; with --ready-unread it has
+read nothing, and its counters are checked for that. As in siglake 0.5's
+benchmark, a query's cold time is the median of its first tries, and its hot
+time the fastest of its later tries. Times are taken here, around the HTTP
+request.
 
 Each first answer is compared with DuckDB's (scripts/hippo_truth.py). Appends
 one line per try to /data/results/hippo-bench.jsonl and one line per query to

@@ -27,8 +27,8 @@ Every record says in a note that begins `Clock:` what its figures held, and
 that note is carried as the engine's `clock`. A record without one stops
 this script: a figure by a clock nobody has stated goes on no page.
 
-A record of CloudPrem is not read: this project publishes no measurement of
-its own of that system.
+A record whose name has `cloudprem` in it is passed over: the page's figures
+of Datadog BYOC are its publisher's.
 """
 import glob
 import json

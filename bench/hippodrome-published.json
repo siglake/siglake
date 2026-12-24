@@ -1,12 +1,16 @@
 {
- "source": "Datadog's Hippodrome benchmark as its publisher gives it (https://hippodrome.datadoghq.com/): CloudPrem v0.1.36 on one m8gd.4xlarge with its table in S3, measured 2026-11-04. The figures are from the result files of quickwit-oss/searchbench at revision 1c980fe76da93132c3010d974e5746df7d276b10; nothing in this file was measured by this project.",
+ "source": "Datadog's Hippodrome benchmark as its publisher gives it (https://hippodrome.datadoghq.com/): Datadog BYOC 0.1.36 (the image datadog/cloudprem:v0.1.36) on one m8gd.4xlarge with its table in S3, measured 2026-11-04. The figures are from the result files of quickwit-oss/searchbench at revision 1c980fe76da93132c3010d974e5746df7d276b10; nothing in this file was measured by this project.",
  "result_file": "https://raw.githubusercontent.com/quickwit-oss/searchbench/1c980fe76da93132c3010d974e5746df7d276b10/runs/hippo-20261105/datadog-byoc/results/datadog-byoc_s3-cloudprem0136-ingestapi-c30-64s-public_otel_logs_1b.json",
  "load_file": "https://raw.githubusercontent.com/quickwit-oss/searchbench/1c980fe76da93132c3010d974e5746df7d276b10/runs/hippo-20261105/datadog-byoc/results/load/otel_logs_1b.ingestapi-cloudprem0136-rust16-shards48-stl20mb-commit30-split10m-stablelog-m8gd4x-64g-s3-1b-20261106T-cloudprem-0136-ingestapi-1b-c30-v2.json",
  "statistic": "cold_ms: the first try after the engine was started again and the page cache dropped, the median across the published rounds. hot_ms: the faster of tries two and three, each the median across the rounds.",
  "rows": 1000000000,
  "load": {
-  "seconds_through_final_merge": 2363.68,
-  "rows_per_second": 423069,
+  "seconds_until_searchable": 2152.3,
+  "rows_per_second_until_searchable": 464619,
+  "seconds_through_final_merge": 2183.68,
+  "rows_per_second": 457943,
+  "load_time_as_published": 2363.68,
+  "note": "load_time_as_published ends with a check of 180 s in which nothing is loaded or merged; seconds_through_final_merge is without it",
   "live_bytes": 45221338141
  },
  "queries": [

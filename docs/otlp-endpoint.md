@@ -148,8 +148,8 @@ sent, counts as 64. And what a request's rows come to beside the request is
 written so much at a time: a worker holds no more of it than 256 MiB beside
 what was sent. The request itself is held decompressed until it is in the log,
 and that is bounded by its own limit only: a server whose senders are not all
-trusted can be given a smaller `--max-decompressed-mb` than the default, which
-is Quickwit's.
+trusted can be given a smaller `--max-decompressed-mb` than the default of
+256.
 
 Nor do bytes bound what a resource, a scope or a metric says: it is said
 once, and written in every row under it. A name of 4,096 bytes over a

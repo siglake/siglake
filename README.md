@@ -30,17 +30,19 @@ One 16-core Graviton machine (m8gd.4xlarge) writing to S3:
 
 | | Hippodrome logs, 1 billion rows | hard 90-day corpus, 1 billion rows | the same corpus, 10 billion rows |
 |---|---|---|---|
-| ingest, to a fully merged table | 5.53M rows/s (2,265 MiB/s of OTLP) | 3.03M rows/s (2,378 MiB/s) | 3.07M rows/s (2,412 MiB/s) |
+| ingest, until every row is in the table | 5.53M rows/s (2,265 MiB/s of OTLP) | 3.03M rows/s (2,378 MiB/s) | 3.07M rows/s (2,412 MiB/s) |
+| ingest, until nothing is left to merge (release 1.0.1) | 4.69M rows/s (1,923 MiB/s) | 2.70M rows/s (2,115 MiB/s) | 2.46M rows/s (1,932 MiB/s) |
 | stored, data and index together | 29.8 bytes a row | 54.1 bytes a row | 53.0 bytes a row |
 | benchmark questions: cold / warm / fully cached | 140 / 68 / 21 ms | 124 / 27 / 6.6 ms | 208 / 94 / 11.3 ms |
 
 Times are geometric means over a benchmark's questions: 57 for Hippodrome,
 16 operations for the hard corpus. Cold is the first ask of a reader that
 has just started; warm is asked again with data caches off; fully cached
-keeps everything. [docs/benchmarks.md](docs/benchmarks.md) has every
-question, the published figures of other systems they are set beside, the
-same release on an x86 machine, and the commands to run each benchmark
-again.
+keeps everything. These are release 1.0.0's figures, but for the row that
+names 1.0.1. [docs/benchmarks.md](docs/benchmarks.md) has the rule behind
+each word, the figures of other systems they are set beside and who
+measured those, the same release on an x86 machine, and the commands to run
+each benchmark again; the questions are under `bench/`.
 
 ## Try it
 
