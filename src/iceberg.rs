@@ -6188,21 +6188,23 @@ mod tests {
     /// What is in it: the times of its rows, in order, and a text as long
     /// as no other file's.
     fn contents(n: u64) -> Vec<u8> {
-        contents_in(n, true)
+        contents_in(n, Some((0, false)))
     }
 
-    /// The same, and whether its footer says that they are in order.
-    fn contents_in(n: u64, order: bool) -> Vec<u8> {
+    /// The same, and by which of its columns its footer says that they are
+    /// in order, and whether from the last to the first.
+    fn contents_in(n: u64, order: Option<(i32, bool)>) -> Vec<u8> {
         use arrow::array::{Int64Array, RecordBatch, StringArray};
         use arrow::datatypes::{DataType, Field, Schema};
         let rows = if n == 9 { 20 } else { 10 };
-        let schema = Arc::new(Schema::new(vec![Field::new("timestamp_ns", DataType::Int64, false), Field::new("body", DataType::Utf8, false)]));
+        let schema = Arc::new(Schema::new(vec![Field::new("timestamp_ns", DataType::Int64, false), Field::new("body", DataType::Utf8, false), Field::new("timestamp", DataType::Int64, false)]));
         let times: Int64Array = (0..rows).map(|row| Some(first_of(n) + row * 3_000_000_000_000 / (rows - 1))).collect();
         let texts: StringArray = (0..rows).map(|row| Some("x".repeat(if row == 0 { n as usize } else { 0 }))).collect();
-        let sorting = parquet::file::metadata::SortingColumn { column_idx: 0, descending: false, nulls_first: false };
-        let how = parquet::file::properties::WriterProperties::builder().set_sorting_columns(order.then(|| vec![sorting])).set_dictionary_enabled(false).build();
+        let micros: Int64Array = times.iter().map(|at| at.map(|at| at / 1000)).collect();
+        let sorting = order.map(|(column_idx, descending)| vec![parquet::file::metadata::SortingColumn { column_idx, descending, nulls_first: false }]);
+        let how = parquet::file::properties::WriterProperties::builder().set_sorting_columns(sorting).set_dictionary_enabled(false).build();
         let mut file = parquet::arrow::ArrowWriter::try_new(Vec::new(), schema.clone(), Some(how)).unwrap();
-        file.write(&RecordBatch::try_new(schema, vec![Arc::new(times), Arc::new(texts)]).unwrap()).unwrap();
+        file.write(&RecordBatch::try_new(schema, vec![Arc::new(times), Arc::new(texts), Arc::new(micros)]).unwrap()).unwrap();
         file.into_inner().unwrap()
     }
 
@@ -6406,6 +6408,8 @@ mod tests {
         std::fs::write(dir.join(&name), b"damaged").unwrap();
         let files: Vec<LiveFile> = opened.list_files().await.unwrap().iter().flat_map(|files| files.iter().cloned()).collect();
         assert_eq!(files, truth);
+        // The store bears the list out, so it may be written on with a sum.
+        assert!(opened.doubted.is_empty());
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -6448,10 +6452,14 @@ mod tests {
         for file in &not_so {
             assert!(!is_so(&store, file, None).await.unwrap(), "{file:?}");
         }
-        // Of a file whose footer says no order, that it is in one.
-        std::fs::write(dir.join("data/no-order.parquet"), contents_in(4, false)).unwrap();
-        let no_order = of(&|f| (f.path, f.size) = (store.url_for("data/no-order.parquet"), contents_in(4, false).len() as u64));
-        assert!(!is_so(&store, &no_order, None).await.unwrap() && is_so(&store, &LiveFile { sorted: false, ..no_order.clone() }, None).await.unwrap());
+        // That it is in order of time, of files whose footers say none, another, or that of either column of times.
+        for (order, so) in [(None, false), (Some((1, false)), false), (Some((0, true)), false), (Some((0, false)), true), (Some((2, false)), true)] {
+            let bytes = contents_in(4, order);
+            std::fs::write(dir.join("data/other.parquet"), &bytes).unwrap();
+            let file = of(&|f| (f.path, f.size) = (store.url_for("data/other.parquet"), bytes.len() as u64));
+            assert_eq!(is_so(&store, &file, None).await.unwrap(), so, "{order:?}");
+            assert!(is_so(&store, &LiveFile { sorted: false, ..file }, None).await.unwrap(), "{order:?}");
+        }
         // What the other says and this does not: it is there, or it is not.
         let bare = of(&|f| f.index = None);
         let theirs = of(&|f| f.index = Some(IndexFile { path: store.url_for("index/none.puffin"), ..index.clone() }));
