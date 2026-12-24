@@ -29,7 +29,7 @@ of what is kept here is of "today" on the day it is made and of a day past on ev
 
 Keep it small: what all the releases leave is to stay under a megabyte, and it says how much it wrote.
 """
-import datetime, json, pathlib, shutil, signal, subprocess, sys, tempfile, time
+import datetime, json, pathlib, re, shutil, signal, subprocess, sys, tempfile, time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import end_to_end as e
@@ -71,6 +71,9 @@ def need(what, ok, got=None):
 
 def main():
     version, programs = sys.argv[1], pathlib.Path(sys.argv[2]).resolve()
+    # The version is a part of the path of what is removed below: three numbers, and nothing that leads elsewhere.
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        sys.exit(f"released_make: {version!r} is not the version of a release, as 1.0.1 is")
     e.SIGLAKE = str(programs / "siglake")
     root, last = e.PLACE / version, e.RELEASED / version
     if last.exists():
