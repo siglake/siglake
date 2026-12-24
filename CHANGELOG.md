@@ -3086,9 +3086,10 @@
   has none unless told, and they are to be tried and not relied on in this
   release: with them an ordinary question was seen to stand still until its
   time was over ("Questions left at work" in docs/running.md). Ordinary
-  questions take as long as they did: of four kinds, asked by 16 and by 64 at
-  once, the answers a second are the same within 3 in 100, and the middle
-  answer took no more than 2 in 100 longer.
+  questions pay nothing for this that was measured: of four kinds, asked by
+  16 and by 64 at once, the answers a second are within 3 in 100 of the same
+  reader's without it, and the middle answer took no more than 2 in 100
+  longer.
 - **The question that holds the most is given up where a reader's memory is
   nearly full, if the reader sees it in time.** Some steps of a question take memory that they do not
   count. In 1.0.0 and 1.0.1 one question at such a step (`array_agg` of long
@@ -3323,23 +3324,45 @@
   until then it holds processors: of the `group by`s over 1,000 rows, every
   one there is. In 1.0.1 the `group by`s did the same, and 120 such joins
   ended the reader.
-- **Planning as quick as 1.0.1's where a question's filter is very long.**
-  Saying a long filter in a few words (under "Fixed") is paid for when the
-  question is planned: with that one step taken out of this release's
-  program, planning takes what 1.0.1's does. Where every step of a question
-  uses the step before it twice, six and eight steps take 16 to 27 in 100
-  longer to plan than in 1.0.1: `case when a > 1 then a + 1 else a end` over
-  itself 26.7 and 347 ms where 1.0.1 took 21.1 and 276, and
-  `nvl2([length(a)], length(a), a)` 36.6 and 469 ms where 1.0.1 took 30.3
-  and 386 (the published programs of both, asked in turn on an AWS
-  m9gd.4xlarge, the middle of 30 askings, a table of 200,000 rows in two
-  files). `--max-planning-seconds 0` changes nothing of it. Where planning
-  is most of an answer the whole answer takes as much longer: the `case` of
-  eight steps 388 ms where 1.0.1 took 318. The answers are the same. Apart
-  from that, three ordinary questions took 0.1 to 0.2 ms longer to plan than
-  in 1.0.1 (1.0 ms for 0.8, 1.7 for 1.5 and 2.4 for 2.3), and their whole
-  answers 1 to 5 in 100 longer; the cause of that is not known. Planned for
-  1.0.3.
+- **Planning as quick as 1.0.1's.** Two things take longer to plan than they
+  did there. The answers are the same.
+
+  The first is a question whose every step uses the step before it twice.
+  Saying a long filter in a few words (under "Fixed") is paid for when such a
+  question is planned: six and eight steps take 16 to 27 in 100 longer than
+  in 1.0.1, and with the saying taken out of this release's program they take
+  what 1.0.1's do. `case when a > 1 then a + 1 else a end` over itself took
+  some 26 and 346 ms where 1.0.1 took 21 and 276, and
+  `nvl2([length(a)], length(a), a)` some 36 and 469 ms where 1.0.1 took 30
+  and 385 (the published programs of this release's last candidate and of
+  1.0.1, asked in turn on an AWS m9gd.4xlarge, the middle of 30 askings, a
+  table of 200,000 rows in two files). `--max-planning-seconds 0` changes
+  nothing of it. Where planning is most of an answer the whole answer takes
+  as much longer: the `case` of eight steps 388 ms where 1.0.1 took 318.
+
+  The second is every ordinary question that was timed for this, and its
+  cause is not known. Over those two files three of them took 0.1 to 0.2 ms
+  longer to plan, with the saying above or without it, and their whole
+  answers 1 to 5 in 100 longer. Over tables of more files it is more. Of 64,
+  512 and 4,096 files of 200 rows each, all of them in the question's range,
+  `select max(body) as n from logs` took 0.6, 1.8 and 12.2 ms to plan where
+  1.0.1 took 0.5, 1.3 and 7.7; the first row by `body`,
+  `select body as a from logs order by a limit 1`, 0.6, 1.9 and 13.4 where
+  1.0.1 took 0.5, 1.5 and 9.1; and the greatest `body` and the count of each
+  service among a filter's rows 1.1, 3.9 and 29.5 where 1.0.1 took 0.9, 3.2
+  and 22.9: 1.15 to 1.6 times as long, and at 4,096 files 4.3 to 6.6 ms
+  more, of which some 0.15 ms is time that 1.0.1 leaves out of its figure
+  (`begin_ms`, under "Changed"). Their whole answers at 4,096 files took
+  56.2, 56.4 and 78.2 ms where 1.0.1's took 51.9, 52.2 and 69.5 (the same
+  programs and kind of machine, three readers of each in turn, the middle of
+  75 askings by the reader's own clock, nearly all of them answered with
+  nothing read from the disk). Of eight other forms at 4,096 files, asked of
+  a program built from the candidate's source and of the published 1.0.1,
+  three took 4.2 to 4.6 ms longer to plan, three 1.3 to 1.5, and a count of
+  all rows and one row in no order 0.25 at the most. Not measured: a
+  question whose range holds few of a table's files, larger or merged files,
+  more than 4,096 files, a table in an object store, x86, and many askers at
+  once. Planned for 1.0.3.
 - **A changed bit in what a table keeps of its files, noticed before
   anything is deleted by it.** A table's lists of files
   (`vN.files.json.zst`, `current.files.json.zst` and the list beside a
