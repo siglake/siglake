@@ -28,7 +28,7 @@ use datafusion::common::{Column, DFSchema, DFSchemaRef, DataFusionError, JoinTyp
 use datafusion::logical_expr::utils::grouping_set_to_exprlist;
 use datafusion::logical_expr::{ColumnarValue, Distinct, Expr, LogicalPlan, Operator, SortExpr, Subquery};
 use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, DynamicFilterPhysicalExpr, InListExpr, LikeExpr, Literal};
-use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::{split_conjunction, PhysicalExpr};
 use datafusion::physical_optimizer::{PhysicalOptimizerContext, PhysicalOptimizerRule};
 use datafusion::physical_plan::ExecutionPlan;
 use std::cell::OnceCell;
@@ -2181,7 +2181,7 @@ impl SaidShort {
     fn said(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
         plan.transform_down(|node| {
             let Some((scan, (config, source))) = node.downcast_ref::<DataSourceExec>().and_then(|scan| Some((scan, scan.downcast_to_file_source::<ParquetSource>()?))) else { return Ok(Transformed::no(node)) };
-            let Some(asked) = source.filter().map(|asked| shorter(&asked)).transpose()?.flatten() else { return Ok(Transformed::no(node)) };
+            let Some(asked) = source.filter().map(|asked| shorter(&asked, &equal_to(&asked))).transpose()?.flatten() else { return Ok(Transformed::no(node)) };
             let told = FileScanConfigBuilder::from(config.clone()).with_source(Arc::new(source.with_predicate(asked)));
             Ok(Transformed::yes(Arc::new(scan.clone().with_data_source(Arc::new(told.build())))))
         })
@@ -2213,9 +2213,10 @@ impl PhysicalOptimizerRule for SaidShort {
 }
 
 /// `asked`, a filter, with what it compares said in a few words where that is
-/// long. None where nothing of it is, and the filter stays as it is.
-fn shorter(asked: &Arc<dyn PhysicalExpr>) -> Result<Option<Arc<dyn PhysicalExpr>>> {
-    let of = |one: fn(&Arc<dyn PhysicalExpr>) -> Result<Option<Arc<dyn PhysicalExpr>>>| -> Result<Option<Arc<dyn PhysicalExpr>>> {
+/// long. None where nothing of it is, and the filter stays as it is. `values` are
+/// those that the filter holds something equal to ([`equal_to`]).
+fn shorter(asked: &Arc<dyn PhysicalExpr>, values: &HashSet<ScalarValue>) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+    let of = |one: &dyn Fn(&Arc<dyn PhysicalExpr>) -> Result<Option<Arc<dyn PhysicalExpr>>>| -> Result<Option<Arc<dyn PhysicalExpr>>> {
         let children = asked.children();
         let made = children.iter().map(|child| one(child)).collect::<Result<Vec<_>>>()?;
         if made.iter().all(Option::is_none) {
@@ -2224,36 +2225,43 @@ fn shorter(asked: &Arc<dyn PhysicalExpr>) -> Result<Option<Arc<dyn PhysicalExpr>
         let children = made.into_iter().zip(children).map(|(made, child)| made.unwrap_or_else(|| child.clone())).collect();
         asked.clone().with_new_children(children).map(Some)
     };
-    if asked.downcast_ref::<BinaryExpr>().is_some_and(is_equal_to_a_part) {
+    if asked.downcast_ref::<BinaryExpr>().is_some_and(|asked| is_equal_beside_a_part(asked, values)) {
         return Ok(Some(Arc::new(Whole(asked.clone()))));
     }
     match asked.downcast_ref::<BinaryExpr>().map(BinaryExpr::op) {
-        Some(Operator::And | Operator::Or) => of(shorter),
-        Some(_) => of(whole),
-        None if asked.is::<LikeExpr>() || asked.is::<InListExpr>() || asked.is::<DynamicFilterPhysicalExpr>() => of(whole),
+        Some(Operator::And | Operator::Or) => of(&|asked| shorter(asked, values)),
+        Some(_) => of(&whole),
+        None if asked.is::<LikeExpr>() || asked.is::<InListExpr>() || asked.is::<DynamicFilterPhysicalExpr>() => of(&whole),
         // Each branch of one that says true or false is a filter of its own.
-        None if asked.is::<CaseExpr>() => of(shorter),
+        None if asked.is::<CaseExpr>() => of(&|asked| shorter(asked, values)),
         // Of any other a file is asked nothing.
         None => Ok(None),
     }
 }
 
-/// Whether `asked` holds what is made of columns equal to a value that stands in
-/// it as well: `a / 4 = 4`.
+/// The values that `asked`, a filter, holds something equal to in every row.
+fn equal_to(asked: &Arc<dyn PhysicalExpr>) -> HashSet<ScalarValue> {
+    let equal = split_conjunction(asked).into_iter().filter_map(|held| held.downcast_ref::<BinaryExpr>()).filter(|held| *held.op() == Operator::Eq);
+    equal.flat_map(|held| [held.left(), held.right()]).filter_map(|side| side.downcast_ref::<Literal>()).map(|value| value.value().clone()).collect()
+}
+
+/// Whether `asked` holds what is made of columns equal to a value, and one of
+/// `values` stands in it: `a / 4 = 4`, or `a % 5 = 2` beside `a % 7 = 5`.
 ///
 /// A scan says of the rows it gives that the two sides of such a comparison are
 /// equal, and DataFusion then puts the one for the other wherever it meets it, a
-/// value in an expression among them: `a / 4` becomes `a / (a / 4)`. What rows
-/// are grouped by is looked for so and not found where the scan's rows were
-/// divided by it, and the plan, which was right, was refused by the last look at
-/// it (`SanityCheckPlan`). A filter over a scan says nothing of such a pair, for
-/// that reason. Nor does the scan if it is not told: the comparison is given to
-/// it as a [`Whole`], which is no comparison to whoever looks at it, and is
-/// asked of the same rows. A file is asked nothing by it either way, since one
-/// side is neither a column nor a cast of one.
-fn is_equal_to_a_part(asked: &BinaryExpr) -> bool {
-    let within = |value: &Arc<dyn PhysicalExpr>, of: &Arc<dyn PhysicalExpr>| value.is::<Literal>() && of.exists(|part| Ok(part == value)).unwrap_or(true);
-    *asked.op() == Operator::Eq && (within(asked.right(), asked.left()) || within(asked.left(), asked.right()))
+/// value in an expression among them: `a / 4` becomes `a / (a / 4)`, and `a % 5`
+/// `a % (a % 7)`. What rows are grouped by is looked for so and not found where
+/// the scan's rows were divided by it, and the plan, which was right, was refused
+/// by the last look at it (`SanityCheckPlan`). A filter over a scan says nothing
+/// of `a / 4 = 4`, for that reason. Nor does the scan if it is not told: the
+/// comparison is given to it as a [`Whole`], which is no comparison to whoever
+/// looks at it, and is asked of the same rows. A file is asked nothing by it
+/// either way, since one side is neither a column nor a cast of one.
+fn is_equal_beside_a_part(asked: &BinaryExpr, values: &HashSet<ScalarValue>) -> bool {
+    let stands = |of: &Arc<dyn PhysicalExpr>| of.exists(|part| Ok(part.downcast_ref::<Literal>().is_some_and(|value| values.contains(value.value())))).unwrap_or(true);
+    let made = |value: &Arc<dyn PhysicalExpr>, of: &Arc<dyn PhysicalExpr>| value.is::<Literal>() && !of.is::<Literal>() && stands(of);
+    *asked.op() == Operator::Eq && (made(asked.right(), asked.left()) || made(asked.left(), asked.right()))
 }
 
 /// The same of what a filter compares. Nothing is asked of a file by one that is
@@ -3044,7 +3052,7 @@ mod tests {
         // of six hundred comparisons, and one of a few steps.
         let many = (0..600).fold(of_two(b(), Operator::Gt, lit(4i64)), |asked, n| of_two(asked, Operator::And, of_two(b(), Operator::NotEq, lit(100 + n as i64))));
         for asked in [many.clone(), of_two(a(3), Operator::Eq, lit(6i64)), b()] {
-            assert!(shorter(&asked).unwrap().is_none(), "{asked}");
+            assert!(shorter(&asked, &equal_to(&asked)).unwrap().is_none(), "{asked}");
         }
 
         // Seven steps are millions of letters: each is the one before it six
@@ -3060,17 +3068,17 @@ mod tests {
             case(None, vec![(of_two(b(), Operator::Gt, lit(4i64)), long.clone())], Some(lit(false))).unwrap(),
         ];
         for asked in &within {
-            let told = shorter(asked).unwrap().unwrap_or_else(|| panic!("as long as it was: {asked}"));
+            let told = shorter(asked, &equal_to(asked)).unwrap().unwrap_or_else(|| panic!("as long as it was: {asked}"));
             assert!(said(&told) < 4_000, "{}", said(&told));
             assert_eq!(kept(&told, &rows), kept(asked, &rows), "{asked}");
             assert_eq!(told.to_string(), asked.to_string());
-            assert!(shorter(&told).unwrap().is_none(), "said twice: {told:?}");
+            assert!(shorter(&told, &equal_to(&told)).unwrap().is_none(), "said twice: {told:?}");
         }
         assert_eq!(kept(&long, &rows), [Some(false), Some(false), Some(true), Some(false), None]);
 
         // Beside six hundred others only the long one is, before them or after.
         for asked in [of_two(many.clone(), Operator::And, long.clone()), of_two(long.clone(), Operator::And, many.clone())] {
-            let told = shorter(&asked).unwrap().unwrap();
+            let told = shorter(&asked, &equal_to(&asked)).unwrap().unwrap();
             let told = told.downcast_ref::<BinaryExpr>().unwrap();
             let (short, others) = if format!("{:?}", told.left()).contains("there is use in saying") { (told.left(), told.right()) } else { (told.right(), told.left()) };
             assert!(said(short) < 1_000);
@@ -3120,7 +3128,7 @@ mod tests {
         let (a, late) = (cleaned(7, &table), col("late", &table).unwrap());
         let sort = Arc::new(DynamicFilterPhysicalExpr::new(vec![a.clone(), late.clone()], lit(true)));
         let asked: Arc<dyn PhysicalExpr> = sort.clone();
-        let scan = shorter(&asked).unwrap().unwrap();
+        let scan = shorter(&asked, &equal_to(&asked)).unwrap().unwrap();
         sort.update(of_two(of_two(a, Operator::Lt, lit(9i64)), Operator::And, of_two(late, Operator::Gt, lit(1i64)))).unwrap();
         let now = scan.downcast_ref::<DynamicFilterPhysicalExpr>().unwrap().current().unwrap();
         assert!(format!("{now:?}").len() < 2_000);
@@ -3295,7 +3303,7 @@ mod tests {
     }
 
     /// Rows grouped by what is held equal to a value that stands in it: the plan
-    /// was right, and was refused by the last look at it ([`is_equal_to_a_part`]).
+    /// was right, and was refused by the last look at it ([`is_equal_beside_a_part`]).
     /// What each group has is what it has where nothing is held equal.
     #[tokio::test]
     async fn rows_are_grouped_by_what_is_equal_to_a_part_of_it() {
@@ -3325,6 +3333,14 @@ mod tests {
             }
         }
         assert!(met >= 3, "{met} of the values stand in what they are held equal to");
+        // The value of one stands in the other.
+        let (some, others) = ("length(body) % 5", "timestamp_ns % 7");
+        for group in rows(&format!("select {some} as j, {others} as k, count(*) as n from logs group by 1, 2 order by 1, 2")).await {
+            for (first, then) in [(some, others), (others, some)] {
+                let sql = format!("select {some} as j, {others} as k, count(*) as n from logs where {first} = {} and {then} = {} group by 1, 2", group[if first == some { "j" } else { "k" }], group[if then == some { "j" } else { "k" }]);
+                assert_eq!(rows(&sql).await, [group.clone()], "{sql}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
