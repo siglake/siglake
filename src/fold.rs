@@ -51,7 +51,7 @@ use crate::batch::{col, Shape, DAY_NS, THIN_PREFIX};
 use crate::iceberg::{ColumnStats, DataFile, IndexFile};
 use crate::index::{self, IndexSet};
 use crate::merge::{fetch_footer, footer_of, in_memory, key_of, scratch, span_of, MergeSource, Merged, Window, FOOTER_READ};
-use crate::parquet_out::{encode, in_order, writer_properties_builder, ParquetOptions};
+use crate::parquet_out::{encode_in, in_order, said_once, writer_properties_builder, Groups, ParquetOptions};
 use crate::room::held;
 use crate::sink::{put_multipart, Store};
 
@@ -615,9 +615,12 @@ fn build(day: Option<i64>, spill: Spill, shape: Shape, how: &Fold, properties: &
         let ts = batch.column_by_name(col::TIMESTAMP_NS).context("timestamp_ns column")?.as_primitive::<Int64Type>().values();
         let (min_ts_ns, max_ts_ns) = ts.iter().fold((i64::MAX, i64::MIN), |(min, max), &t| (min.min(t), max.max(t)));
         let indexing = Instant::now();
-        let indexes = index::build(&batch, shape, &how.index, how.parquet.row_group_rows, buffers)?;
+        let said = said_once(&batch, how.parquet.dictionary_page_bytes)?;
+        let groups = Groups::of(&said, properties);
+        let (indexes, _) = index::build_within(&batch, shape, &how.index, &groups.ends, 0, buffers)?;
         let index_ns = indexing.elapsed().as_nanos() as u64;
-        let file = encode(&batch, properties, batch.num_rows() * 256, indexes.footer)?;
+        let file = encode_in(&said, &groups, batch.num_rows() * 256, indexes.footer, crate::batch::short_copies_made())?;
+        drop(said);
         let built = Built {
             thin: day.is_none(),
             data: file.bytes,
@@ -820,7 +823,7 @@ mod tests {
     use crate::iceberg::{LiveFile, Table, TableOptions};
     use crate::merge::Policy;
     use crate::merger::{MergeConfig, Merger};
-    use crate::parquet_out::{writer_properties, RowOrder};
+    use crate::parquet_out::{encode, writer_properties, RowOrder};
     use crate::sink::SinkSpec;
 
     const DAY0: i64 = 20_000;
@@ -986,25 +989,49 @@ mod tests {
         assert_eq!((rows.iter().sum::<usize>(), rows.iter().max()), (1_000, Some(&335)));
     }
 
-    /// And it is once in the files a fold makes of such, as far as a dictionary
-    /// is let be.
+    /// And it is once in the files a fold makes of such: past what a
+    /// dictionary may mostly be as well, and in as many row groups as that
+    /// takes, which are those of the index.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn what_the_sources_say_once_a_fold_says_once() {
+        use crate::room::tests::{attribute, message, saying, text};
         let (dir, store) = a_store();
+        // An index that has something of each row group by itself.
         let mut how = how();
-        how.parquet.dictionary_page_bytes = 100_000;
-        let mut sources = Vec::new();
-        for (n, letters) in [b"ab", b"cd"].into_iter().enumerate() {
-            let (file, ..) = stored_file(&store, &how, &format!("late-ab12-{n:02}-000000"), &crate::room::tests::said_by_resources(Shape::Otel, letters, 20_000, 100)).await;
-            let file = LiveFile { path: file.path, rows: file.rows, size: file.size, min_ts_ns: file.min_ts_ns, max_ts_ns: file.max_ts_ns, sorted: false, day: None, index: file.index };
-            sources.push(MergeSource { file, kept: None });
+        how.index.trigram = Some(index::Flavor::Fast);
+        // The rows of each of so many resources, with a text of their own.
+        let rows_of = |whose: &[u8], long: usize, rows: usize| {
+            let mut held = crate::otlp::Rows::new(Shape::Otel);
+            held.note_sources();
+            for letter in whose {
+                let resource = message(&[(1, &message(&[(1, &attribute(b"k", &text(&[*letter].repeat(long))))]))]);
+                held.decode(&saying(Shape::Otel, &[&[], &resource, &[], &[]], rows, &message(&[(5, &text(&[*letter].repeat(5)))])));
+            }
+            held.finish().0
+        };
+        // 8 MB as they are read, of 80 kB; 16 of 160; and 18 of 16.
+        let cases: [(usize, [&[u8]; 2], usize, usize, &[i64]); 3] =
+            [(100_000, [b"ab", b"cd"], 20_000, 100, &[400]), (100_000, [b"abcd", b"efgh"], 20_000, 100, &[800]), (10_000, [b"abcd", b"efgh"], 2_000, 1_100, &[4_400, 4_400])];
+        for (case, (limit, letters, long, each, groups)) in cases.into_iter().enumerate() {
+            how.parquet.dictionary_page_bytes = limit;
+            how.parquet.order = RowOrder::Arrival;
+            let mut sources = Vec::new();
+            for (n, letters) in letters.into_iter().enumerate() {
+                let (file, ..) = stored_file(&store, &how, &format!("late-ab{case}2-{n:02}-000000"), &rows_of(letters, long, each)).await;
+                let file = LiveFile { path: file.path, rows: file.rows, size: file.size, min_ts_ns: file.min_ts_ns, max_ts_ns: file.max_ts_ns, sorted: false, day: None, index: file.index };
+                sources.push(MergeSource { file, kept: None });
+            }
+            let files = fold_files(&store, sources, Shape::Otel, true, &how).await.unwrap();
+            let data = stored(&store, &files[0].file.path).await;
+            let footer = footer_of(&data, "the fold's").unwrap();
+            assert_eq!((files.len(), footer.row_groups().iter().map(|group| group.num_rows()).collect::<Vec<_>>()), (1, groups.to_vec()));
+            let unpacked: i64 = footer.row_groups().iter().map(|group| group.total_byte_size()).sum();
+            assert!(unpacked < 400_000, "{unpacked} bytes");
+            let ends: Vec<usize> = groups.iter().scan(0, |end, rows| { *end += *rows as usize; Some(*end) }).collect();
+            let (built, _) = index::build_within(&read(&data), Shape::Otel, &how.index, &ends, 0, &mut index::Scratch::default()).unwrap();
+            assert!(built.footer.iter().any(|(key, _)| key == index::TRIGRAM_ROWGROUP_BLOOMS_KEY));
+            assert!(built.footer.iter().all(|(key, value)| footer.file_metadata().key_value_metadata().unwrap().iter().any(|said| said.key == *key && said.value.as_ref() == Some(value))));
         }
-        let files = fold_files(&store, sources, Shape::Otel, true, &how).await.unwrap();
-        let footer = footer_of(&stored(&store, &files[0].file.path).await, "the fold's").unwrap();
-        assert_eq!((files.len(), footer.file_metadata().num_rows()), (1, 400));
-        // Of 8 MB as they are read.
-        let unpacked: i64 = footer.row_groups().iter().map(|group| group.total_byte_size()).sum();
-        assert!(unpacked < 400_000, "{unpacked} bytes");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

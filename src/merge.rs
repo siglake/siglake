@@ -3105,6 +3105,120 @@ fn write_none(column: &mut parquet::file::writer::SerializedColumnWriter<'_>, ro
     Ok(())
 }
 
+/// The columns whose strings a writer keeps once in each row group, however
+/// often the rows say them, and ends a row group for
+/// ([`crate::parquet_out::Groups::of`]): what a resource and a scope say.
+const KEPT: [[&str; 3]; 4] = [
+    [crate::batch::col::RESOURCE_ATTRIBUTES, "key_value", "key"],
+    [crate::batch::col::RESOURCE_ATTRIBUTES, "key_value", "value"],
+    [crate::batch::col::SCOPE_ATTRIBUTES, "key_value", "key"],
+    [crate::batch::col::SCOPE_ATTRIBUTES, "key_value", "value"],
+];
+
+/// The most bytes of strings that a row group a merge puts together keeps
+/// once of a column: what a writer lets one keep where its rows say too
+/// little again within less.
+const LONGEST_KEPT: u64 = (8 << 20) * crate::parquet_out::LONGER as u64;
+
+/// Of a source's row group, each of [`KEPT`] that it does keep once: where it
+/// is among the columns, and its bytes unpacked, which its strings are no more
+/// than. Not one that says them in full, or each about once.
+fn kept_once(footer: &ParquetMetaData, group: usize) -> [Option<(usize, u64)>; 4] {
+    let columns = footer.row_group(group).columns();
+    let mut kept = [None; 4];
+    for (at, in_full) in room::held(footer, group, |column| KEPT.iter().any(|path| path[0] == column)) {
+        let Some(which) = KEPT.iter().position(|path| columns[at].column_path().parts() == path) else { continue };
+        let unpacked = columns[at].uncompressed_size().max(0) as u64;
+        if in_full.is_some_and(|in_full| in_full >= crate::parquet_out::REPEATED as u64 * unpacked) {
+            kept[which] = Some((at, unpacked));
+        }
+    }
+    kept
+}
+
+/// What the row group being put together keeps once of each of [`KEPT`].
+///
+/// A dictionary past its limit is given up, and the strings after it are
+/// written each in its row. The writer ended its row groups before that
+/// ([`crate::parquet_out::Groups::of`]), and a merge that puts them together
+/// again undid it: 1,000 pods with 10,000 bytes of their own each were files
+/// of 9.5 MB and a merged one of 240. So it ends one where the next would
+/// have it keep more than one may: the strings that both have are kept once,
+/// and there are never more row groups than there were.
+#[derive(Default)]
+struct Once {
+    /// Whether each of the sources' row groups is of a row group that may
+    /// come to keep more than it may: of any other nothing is looked at.
+    looked: Vec<bool>,
+    /// The most bytes a dictionary may be: what is let mostly, or more where
+    /// a source's is longer already.
+    most: u64,
+    /// The strings met, their bytes, and how many of those are of long ones.
+    met: [HashSet<u64>; 4],
+    bytes: [u64; 4],
+    long: [u64; 4],
+}
+
+impl Once {
+    fn of(footers: &[&ParquetMetaData], layout: &Layout, most: usize) -> Once {
+        let kept = footers.iter().flat_map(|f| (0..f.num_row_groups()).map(|g| kept_once(f, g)));
+        let kept: Vec<_> = kept.zip(&layout.again).map(|(kept, again)| if *again { kept } else { [None; 4] }).collect();
+        let longest = kept.iter().flatten().flatten().map(|&(_, bytes)| bytes).max().unwrap_or(0);
+        let mut once = Once { looked: vec![false; kept.len()], most: longest.max(most as u64), ..Once::default() };
+        let mut begins = 0;
+        for end in (0..kept.len()).filter(|&i| layout.ends[i]) {
+            let all = |column: usize| kept[begins..=end].iter().filter_map(|kept| kept[column]).map(|(_, bytes)| bytes).sum::<u64>();
+            let may = end > begins && (0..KEPT.len()).any(|column| all(column) >= once.most);
+            once.looked[begins..=end].fill(may);
+            begins = end + 1;
+        }
+        once
+    }
+
+    /// Takes in what the sources' `i`th row group keeps once, the `group`th
+    /// of its file. Says whether the one being put together is to end before
+    /// it, which then begins the next.
+    fn ends_before(&mut self, i: usize, footer: &ParquetMetaData, group: usize, window: &Window) -> Result<bool> {
+        if !self.looked.get(i).is_some_and(|looked| *looked) {
+            return Ok(false);
+        }
+        let mut ends = false;
+        let mut kept: [Vec<(u64, u64)>; 4] = Default::default();
+        for (column, at) in kept_once(footer, group).into_iter().enumerate().filter_map(|(column, kept)| Some((column, kept?.0))) {
+            kept[column] = room::kept_once(Arc::new(window.view()), footer, group, at)?.iter().map(|string| (hash_of(string), string.len() as u64 + 4)).collect();
+            let more = |least: u64| kept[column].iter().filter(|(string, bytes)| *bytes >= least && !self.met[column].contains(string)).map(|(_, bytes)| bytes).sum::<u64>();
+            let (all, long) = (self.bytes[column] + more(0), self.long[column] + more(crate::parquet_out::LONG as u64));
+            // Names and ids, however many, are little when they are written
+            // in full, and pack well: they are, as a writer does.
+            ends |= self.bytes[column] > 0 && all >= self.most && long >= all / 2;
+        }
+        if ends {
+            self.ended();
+        }
+        for (column, strings) in kept.into_iter().enumerate() {
+            for (string, bytes) in strings {
+                if self.met[column].insert(string) {
+                    self.bytes[column] += bytes;
+                    self.long[column] += if bytes >= crate::parquet_out::LONG as u64 { bytes } else { 0 };
+                }
+            }
+        }
+        Ok(ends)
+    }
+
+    /// The row group ended.
+    fn ended(&mut self) {
+        (self.met, self.bytes, self.long) = Default::default();
+    }
+}
+
+fn hash_of(string: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write(string);
+    hasher.finish()
+}
+
 /// What a merge makes of its sources' row groups, in their order.
 struct Layout {
     /// Those written again: a small one beside a small one ([`Together`]).
@@ -3126,7 +3240,10 @@ impl Layout {
         let stored: Vec<u64> = footers.iter().flat_map(|f| f.row_groups()).map(|g| g.compressed_size().max(0) as u64).collect();
         // And what the widest column of each is once it is read.
         let held_read: Vec<u64> = footers.iter().flat_map(|f| (0..f.num_row_groups()).map(|g| room::widest_read(f, g).unwrap_or(u64::MAX))).collect();
-        let small = |i: usize| rows[i] < together.small_rows && stored[i] < together.small_bytes && held_read[i] <= together.held / 2;
+        // One that keeps once more than any row group is let is copied: put
+        // beside others it would keep more, or be written in full.
+        let long: Vec<bool> = footers.iter().flat_map(|f| (0..f.num_row_groups()).map(|g| kept_once(f, g).iter().flatten().any(|&(_, bytes)| bytes > LONGEST_KEPT))).collect();
+        let small = |i: usize| rows[i] < together.small_rows && stored[i] < together.small_bytes && held_read[i] <= together.held / 2 && !long[i];
         let again: Vec<bool> = (0..rows.len()).map(|i| small(i) && ((i > 0 && small(i - 1)) || (i + 1 < rows.len() && small(i + 1)))).collect();
         // The rows written again that follow each row group with none copied
         // between, and their stored bytes.
@@ -3228,6 +3345,17 @@ thread_local! {
     static READ_AT_ONCE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Ends the row group that was put together of several, written by `columns`.
+fn end_together<W: Write + Send>(writer: &mut SerializedFileWriter<W>, copies: &mut Copies, schema: &arrow::datatypes::Schema, mut columns: Vec<ArrowColumnWriter>) -> Result<()> {
+    copies.end(schema, &mut columns)?;
+    let mut row_group = writer.next_row_group()?;
+    for column in columns {
+        column.close()?.append_to_row_group(&mut row_group)?;
+    }
+    row_group.close()?;
+    Ok(())
+}
+
 /// Write to `out` one Parquet file holding the row groups of every source,
 /// in order, from the part of its file that `part` gives for a source's
 /// row group: their column chunks copied as they are, but for the small
@@ -3239,14 +3367,16 @@ thread_local! {
 fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&str], shape: Shape, together: Together, copying: Copying, part: &mut dyn FnMut(usize, usize) -> Result<Arc<Window>>) -> Result<(ParquetMetaData, u64)> {
     let first = *footers.first().context("nothing to merge")?;
     // Which of the row groups are written again, and which are put together.
-    let Layout { again, ends, .. } = Layout::of(footers, together);
+    let layout = Layout::of(footers, together);
+    let (again, ends) = (&layout.again, &layout.ends);
+    let mut once = Once::default();
     // The file's columns: its sources', and one for the copy of the short
     // attributes where a source has one, where the rows written again were
     // found to be due one ([`Copying::Given`]), and where the footers tell
     // it: never for the asking of a process told to make no copies.
     let with_copy = match copying {
         Copying::None => false,
-        Copying::Found => copy_told(footers, shape, &again),
+        Copying::Found => copy_told(footers, shape, again),
         Copying::Given => true,
     };
     let joined = Joined::of(footers, paths, shape, with_copy)?;
@@ -3268,6 +3398,11 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
             let mut properties = crate::parquet_out::writer_properties_builder(&options, shape)?;
             if let Some(column) = first.row_groups().first().and_then(|g| g.columns().first()) {
                 properties = properties.set_compression(column.compression());
+            }
+            // One is as long as a source's is, or as one mostly may be.
+            once = Once::of(footers, &layout, options.dictionary_page_bytes);
+            for path in KEPT {
+                properties = properties.set_column_dictionary_page_size_limit(parquet::schema::types::ColumnPath::from(path.map(str::to_string).to_vec()), once.most as usize);
             }
             properties.build()
         }
@@ -3294,6 +3429,13 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
             // group it is written to.
             let fits = room::fits_of(|| window.view(), footer, g);
             if again[i] {
+                // What the rows before it keep once and what it does may be
+                // more than one row group keeps.
+                if once.ends_before(i, footer, g, &window)? {
+                    if let (Some(columns), Some((_, schema))) = (open.take(), &encoders) {
+                        end_together(&mut writer, &mut copies, schema, columns)?;
+                    }
+                }
                 if readers[s].is_none() {
                     readers[s] = Some(ArrowReaderMetadata::try_new(Arc::new(ParquetMetaData::clone(footer)), ArrowReaderOptions::new()).with_context(|| format!("read the columns of {}", paths[s]))?);
                 }
@@ -3334,13 +3476,8 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
                 again_rows += group.num_rows() as u64;
                 long.push((writer.flushed_row_groups().len(), fits));
                 if ends[i] {
-                    let mut columns = open.take().context("no row group to end")?;
-                    copies.end(schema, &mut columns)?;
-                    let mut row_group = writer.next_row_group()?;
-                    for column in columns {
-                        column.close()?.append_to_row_group(&mut row_group)?;
-                    }
-                    row_group.close()?;
+                    end_together(&mut writer, &mut copies, schema, open.take().context("no row group to end")?)?;
+                    once.ended();
                 }
             } else {
                 long.push((writer.flushed_row_groups().len(), fits));
@@ -4699,31 +4836,6 @@ pub(crate) mod tests {
         RecordBatch::try_new(std::sync::Arc::new(Schema::new(fields)), columns).unwrap()
     }
 
-    /// `batch` with the strings of its resource's and its scope's maps kept
-    /// once each and an entry the numbers of its two, as a decoder that
-    /// notes sources hands them on.
-    fn strings_kept_once(batch: &RecordBatch) -> RecordBatch {
-        use arrow::array::{Array, ArrayRef, MapArray, StructArray};
-        use arrow::datatypes::{DataType, Field, Fields, Schema};
-        use std::sync::Arc;
-        let kept = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
-        let mut fields: Vec<Arc<Field>> = batch.schema().fields().iter().cloned().collect();
-        let mut columns = batch.columns().to_vec();
-        for name in [col::RESOURCE_ATTRIBUTES, col::SCOPE_ATTRIBUTES] {
-            let at = batch.schema().index_of(name).unwrap();
-            let map = batch.column(at).as_map();
-            let DataType::Map(entries, sorted) = map.data_type() else { unreachable!() };
-            let DataType::Struct(of) = entries.data_type() else { unreachable!() };
-            let of: Fields = of.iter().map(|field| Arc::new(field.as_ref().clone().with_data_type(kept.clone()))).collect();
-            let strings: Vec<ArrayRef> = [map.keys(), map.values()].into_iter().map(|array| arrow::compute::cast(array, &kept).unwrap()).collect();
-            let entries = Arc::new(entries.as_ref().clone().with_data_type(DataType::Struct(of.clone())));
-            let column = MapArray::new(entries, map.offsets().clone(), StructArray::new(of, strings, None), None, *sorted);
-            fields[at] = Arc::new(fields[at].as_ref().clone().with_data_type(column.data_type().clone()));
-            columns[at] = Arc::new(column);
-        }
-        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
-    }
-
     /// Checks that the index file of `batches`, each the rows of one file a
     /// worker wrote, finds every row of every attribute: under a term or
     /// under a key, by how many rows of its batch hold it. Returns how many
@@ -4821,7 +4933,7 @@ pub(crate) mod tests {
         // data is the same file.
         for repeating in [true, false] {
             let noted = sources_noted(&batches[0], repeating);
-            let files: Vec<Source> = [noted.clone(), strings_kept_once(&noted)].iter().map(|batch| source(batch, set)).collect();
+            let files: Vec<Source> = [noted.clone(), crate::parquet_out::said_once(&noted, 0).unwrap()].iter().map(|batch| source(batch, set)).collect();
             for noted in &files {
                 assert_eq!(check_attributes(noted.index.as_deref().unwrap(), &batches[..1], Shape::Otel), check_attributes(sources[0].index.as_deref().unwrap(), &batches[..1], Shape::Otel));
                 assert_eq!(noted.data.len(), sources[0].data.len());
@@ -6494,14 +6606,28 @@ pub(crate) mod tests {
         assert_eq!(build_as(&sources, Shape::Otel, Together::default()).unwrap().again_rows, 800);
 
         // Each value is once in the row group, as its source has it, as far as
-        // a dictionary is let be (8 MiB), and in full from there on.
-        for (letters, most) in [(b"abcdefg".as_slice(), 8 << 20), (b"abcdefghij", 1_000 << 20)] {
+        // a dictionary is let be (8 MiB), and it ends there: at the eighth of
+        // a megabyte and what counts them, though not where the next has one
+        // that is there already.
+        for (letters, ends) in [(b"abcdefg".as_slice(), vec![700]), (b"abcdefghij", vec![700, 300]), (b"abcdefgabc", vec![1_000]), (b"abcdefgabh", vec![900, 100])] {
             let sources: Vec<Source> = letters.iter().map(|letter| source(&[*letter], 1 << 20, 100)).collect();
             let built = build_as(&sources, Shape::Otel, Together::default()).unwrap();
-            let rows = 100 * letters.len();
-            assert_eq!((groups(&built), read(&built.data, &built.metadata)), (vec![rows as i64], rows));
-            let unpacked = built.metadata.row_group(0).total_byte_size();
-            assert!(unpacked < most, "{unpacked} bytes");
+            assert_eq!((groups(&built), read(&built.data, &built.metadata), built.again_rows), (ends, 100 * letters.len(), 100 * letters.len() as u64));
+            for group in built.metadata.row_groups() {
+                assert!(group.total_byte_size() < 8 << 20, "{} bytes", group.total_byte_size());
+            }
+        }
+        // One that keeps more than any row group is let is copied, and a
+        // longer one than is mostly let has as long a one made beside it.
+        let props = |mib: usize| writer_properties(&ParquetOptions { dictionary_page_bytes: mib << 20, ..ParquetOptions::default() }, Shape::Otel).unwrap();
+        let keeping = |letters: std::ops::Range<u8>, mib| {
+            let batch = crate::room::tests::said_by_resources(Shape::Otel, &letters.collect::<Vec<u8>>(), 1 << 20, 10);
+            Source { data: encode(&batch, &props(mib), 0, Vec::new()).unwrap().bytes, ..self::source(&batch, "") }
+        };
+        for (first, made, again) in [(b'A'..b'A' + 33, vec![330, 40], 40), (b'A'..b'A' + 12, vec![120, 40], 160)] {
+            let sources = [keeping(first, 64), keeping(b'a'..b'a' + 2, 64), keeping(b'c'..b'c' + 2, 64)];
+            let built = build_as(&sources, Shape::Otel, Together::default()).unwrap();
+            assert_eq!((groups(&built), built.again_rows), (made, again));
         }
 
         // It is the rows read at one time that are looked at, and not the
@@ -6523,6 +6649,27 @@ pub(crate) mod tests {
             let whole: Vec<Arc<Window>> = few.iter().map(|source| Arc::new(Window::whole(source.data.clone()))).collect();
             let (_, again) = splice_into(Vec::new(), &footers, &["a", "b"], Shape::Otel, Together::default(), Copying::None, &mut |source, _| Ok(whole[source].clone())).unwrap();
             assert_eq!(again, if says { 200 } else { 0 });
+        }
+    }
+
+    /// A row group that a merge puts together ends for what it keeps once
+    /// where that is long strings, and not for names and ids.
+    #[test]
+    fn a_row_group_put_together_ends_for_the_long_strings_it_keeps_once() {
+        for (long, ends) in [(600, true), (400, false)] {
+            // 13 letters each, and 1,000 bytes a row group may keep.
+            let sources = [b"abcdefghijklm", b"nopqrstuvwxyz"].map(|letters| source(&crate::room::tests::said_by_resources(Shape::Otel, letters, long, 100), ""));
+            let footers = sources.each_ref().map(|source| footer_of(&source.data, "").unwrap());
+            let footers: Vec<&ParquetMetaData> = footers.iter().collect();
+            let layout = Layout::of(&footers, Together::default());
+            assert_eq!((&layout.again, &layout.ends), (&vec![true; 2], &vec![false, true]));
+            let mut once = Once::of(&footers, &layout, 1_000);
+            assert_eq!(once.looked, [true; 2]);
+            let mut before = |i: usize| once.ends_before(i, footers[i], 0, &Window::whole(sources[i].data.clone())).unwrap();
+            assert_eq!([before(0), before(1)], [false, ends], "{long}");
+            assert_eq!(once.bytes[1], (if ends { 13 } else { 26 }) * (long as u64 + 4));
+            // What has room for all of it is not looked at.
+            assert_eq!(Once::of(&footers, &layout, 1 << 20).looked, [false; 2]);
         }
     }
 

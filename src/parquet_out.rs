@@ -782,11 +782,11 @@ pub fn even(rows: usize, each: usize) -> Vec<usize> {
 /// that is mostly of such. The names, versions and ids of a fleet, however many
 /// they are, are written in full past the limit as they always were: that is
 /// little, and packs well.
-const LONG: usize = 512;
+pub(crate) const LONG: usize = 512;
 
 /// How many times the limit of a dictionary one may be, at most, where rows
 /// say again too little within the limit and enough within more.
-const LONGER: usize = 4;
+pub(crate) const LONGER: usize = 4;
 
 /// The fewest rows a row group has on average where row groups end for what a
 /// dictionary holds and could be larger if it were given up.
@@ -901,6 +901,33 @@ impl<'a> Said<'a> {
     }
 }
 
+/// `batch` with what its resources and scopes say kept once each, as a
+/// worker's batch has it, where that may be long strings which a file is to
+/// say once ([`Groups::of`]): for whoever has read the rows from files, each
+/// with its strings in full. As it is where a file says them in full past a
+/// dictionary of `limit` bytes all the same, which nothing is looked up for.
+pub fn said_once(batch: &RecordBatch, limit: usize) -> Result<RecordBatch> {
+    let schema = batch.schema();
+    let (mut fields, mut columns) = (schema.fields().to_vec(), batch.columns().to_vec());
+    for (at, column) in batch.columns().iter().enumerate() {
+        let field = &schema.fields()[at];
+        let Some(map) = column.as_map_opt().filter(|_| [col::RESOURCE_ATTRIBUTES, col::SCOPE_ATTRIBUTES].contains(&field.name().as_str())) else { continue };
+        let may_be_long = [map.keys(), map.values()].into_iter().filter_map(|strings| strings.as_string_opt::<i32>()).any(|strings| {
+            let lengths = || strings.value_offsets().windows(2).map(|ends| (ends[1] - ends[0]) as usize);
+            let in_full = lengths().sum::<usize>() + 4 * strings.len();
+            in_full >= limit && (!in_full_is_little(in_full, batch.num_rows()) || lengths().filter(|&bytes| bytes >= LONG).sum::<usize>() >= limit / 2)
+        });
+        let (DataType::Map(entries, ordered), true) = (field.data_type(), may_be_long) else { continue };
+        let kept = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let strings = [map.keys(), map.values()].map(|strings| arrow::compute::cast(strings, &kept)).into_iter().collect::<Result<Vec<ArrayRef>, _>>()?;
+        let leaves: arrow::datatypes::Fields = map.entries().fields().iter().map(|leaf| leaf.as_ref().clone().with_data_type(kept.clone())).collect();
+        let entry = Arc::new(entries.as_ref().clone().with_data_type(DataType::Struct(leaves.clone())));
+        fields[at] = Arc::new(field.as_ref().clone().with_data_type(DataType::Map(entry.clone(), *ordered)));
+        columns[at] = Arc::new(MapArray::try_new(entry, map.offsets().clone(), StructArray::try_new(leaves, strings, None)?, map.nulls().cloned(), *ordered)?);
+    }
+    Ok(RecordBatch::try_new(Arc::new(arrow::datatypes::Schema::new_with_metadata(fields, schema.metadata().clone())), columns)?)
+}
+
 /// What a file of the rows of `batch` in row groups with these ends says of
 /// its long columns ([`crate::room::WIDE_KEY`]): of those that a row group
 /// holds more of than a batch does once it is read, how many rows are read at
@@ -927,7 +954,7 @@ fn long_rows(batch: &RecordBatch, ends: &[usize]) -> Vec<(usize, Vec<(String, us
 
 /// How often each string of a column is said on average where a file keeps its
 /// dictionary past the limit of one ([`Groups::of`]).
-const REPEATED: usize = 4;
+pub(crate) const REPEATED: usize = 4;
 
 pub fn encode(batch: &RecordBatch, props: &WriterProperties, size_hint: usize, footer: Vec<(String, String)>) -> Result<EncodedFile> {
     encode_as(batch, props, size_hint, footer, crate::batch::short_copies_made())

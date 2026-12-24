@@ -932,6 +932,21 @@ pub(crate) fn fit_of(mut held: Vec<u64>, most: usize) -> usize {
     fit.count().max(1)
 }
 
+/// The strings that a column chunk keeps once each, those of its dictionary:
+/// none where it has none.
+pub(crate) fn kept_once<R: ChunkReader + 'static>(from: Arc<R>, footer: &ParquetMetaData, group: usize, at: usize) -> Result<Vec<bytes::Bytes>> {
+    let (rows, column) = (footer.row_group(group).num_rows().max(0) as usize, footer.row_group(group).column(at));
+    let Some(Page::DictionaryPage { buf, num_values, .. }) = SerializedPageReader::new(from, column, rows, None)?.get_next_page()? else { return Ok(Vec::new()) };
+    let mut left = &buf[..];
+    (0..num_values)
+        .map(|_| {
+            let bytes = in_full(&mut left)? as usize;
+            let end = buf.len() - left.len();
+            Ok(buf.slice(end - bytes..end))
+        })
+        .collect()
+}
+
 /// The bytes of strings each row of a column chunk holds once it is read.
 fn lengths<R: ChunkReader + 'static>(from: Arc<R>, footer: &ParquetMetaData, group: usize, at: usize) -> Result<Vec<u64>> {
     let (rows, column) = (footer.row_group(group).num_rows().max(0) as usize, footer.row_group(group).column(at));

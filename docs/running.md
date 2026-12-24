@@ -1161,7 +1161,7 @@ For `siglake ingest`:
 | `--wal-sync` | `data` | `data` acknowledges after the sync; `none` once the request is handed to the log's writer, before it is written, which is faster on a slow disk and can lose the last requests acknowledged, at a kill as well as at a loss of power. |
 | `--wal-stop-at-damage` | off | A start that finds a file of its log damaged ends there and says where, with nothing of that file replayed and the file left as it was found, and a table whose log is found so later is not opened. What a loss of power leaves at a file's end is no damage and does not stop it where the file system can be asked which bytes of a file it wrote (ext4, XFS); where it cannot, a start may read as damage what nobody was acknowledged for, and stops at that too. So it does at a request cut short that holds a whole request, which whoever sends requests can bring about with a kill in the middle of its write. Off, the start goes on: it keeps the file as it found it under `damaged` in `--wal-dir`, replays every request it can read, and says and counts what it left out ("A log that is damaged"). |
 | `--index` | the default list | What is built beside each file. The default is what questions are answered from, with the resource's and scope's attribute values for logs and spans (5.8% of the load rate and 7.3 bytes a row at ten billion rows) and every attribute's for metrics. `none` writes Parquet alone, faster, with every question a scan. A table keeps the indexes it was made with. Its words are of letters and digits of any script whatever list is given (`any-script` in the list the table keeps, `siglake.index.list`); a table made by `0.1.0-test.6` or earlier keeps words of ASCII letters and digits, a server of several tables writes it as it was made, and a server given it by `--sink` does not start. |
-| `--dictionary-page-mib` | 8 | The most that the different values of a column may come to in one row group of a file before the rest are written each in full. Of the attributes that a resource or a scope says, where the rows say each four times or more on average, a row group ends there instead, and the next begins with none ("A request that is more than one file"). It is for the files that rows are taken into and for the folds of late rows the server makes; a merge, and `siglake merge`, keep to 8. |
+| `--dictionary-page-mib` | 8 | The most that the different values of a column may come to in one row group of a file before the rest are written each in full. Of the attributes that a resource or a scope says, where the rows say each four times or more on average, a row group ends there instead, and the next begins with none ("A request that is more than one file"). It is for the files that rows are taken into and for the folds of late rows the server makes; a merge, and `siglake merge`, end a row group they put together at 8. |
 | `--max-row-mb` | 128 | The largest row (a log record, a span or a data point), in MiB of all its columns together with what its resource, its scope and its metric say. A request with a larger one is refused whole, with 413. One row is not cut in two, and a text takes a worker up to seventeen times its length while it is written: a server with more memory a worker than 3 GiB can be given more, up to 2,032. What is in the log was taken, and is replayed whatever this says. |
 | `--order` | `service-severity-body` | The order of rows in a file. The default puts rows whose text begins alike together: an index a third smaller and questions that read less, for about 8% of the ingest rate. |
 | `--max-file-terms` | 4,194,304 | The most different terms the text of one row group of a file may hold, in the index of words by row group (`seg2` or `seg3` in `--index`; the default list holds `seg3`); a file is one row group unless `--row-group-rows` is under the rows of a batch, or long values of its resources or scopes end one sooner (`--dictionary-page-mib`). A file is ended where its rows hold as many, and the rows of the batch after them are written as files of their own, in the same commit. Rows whose words are mostly their own (ids, addresses, hashes, encoded bytes) otherwise fill a worker's table of terms by the row: a load of rows with 32 or 64 such words each killed a server within seconds, and one of 16 killed a server of nine workers in 32 GiB 26 s in, which with the bound held 18.86 GiB. A term longer than sixteen bytes counts as four: counted as one, rows of 64 words of 32 hexadecimal digits held 28.61 GiB of such a server's 32, and counted as four 15.53 GiB, in 2.5 times the files, whose first merge took 2.9 times as long (3,331 s against 1,147 s for ten million rows), since a merge's time for a term grows with the files it merges. The default has a cost for rows with eight or more words of their own each (two, where the words are longer than sixteen bytes), which fill it in a batch: nothing with 4 such words a row, 1.9 times the files with 8, and 3 times with 16, whose merges ended 49 to 121 s later. The bound keeps a server alive and its senders waiting; it does not make merges keep up: after 25 minutes of rows of 64 such words at 392,501 a second, 3 of 55 merges had ended and the table was of 11,995 files, and an hour later 14 had. A file of Hippodrome's logs or of the hard corpus's holds a tenth of it or less with every term counted as one, so under four tenths of it however many of its terms are longer than sixteen bytes, and is not cut. `0` is no bound; any other value under 1,048,576 is refused, since a bound near what ordinary files hold ends their files early and shrinks every worker's batches: a file of those logs as full as the fullest would reach 1,048,576 were five in nine of its terms longer than sixteen bytes. It does not bound `--index inverted` or `all`, the filter of a file's terms (`term-bloom` in `--index`, which the default list does not hold) where the file has several row groups, the values of attributes and of fields, the files that a fold makes of late rows, or what a merge holds. See "Rows whose words are mostly their own". |
@@ -2759,29 +2759,54 @@ values come to 8 MiB (`--dictionary-page-mib`), or to up to four times that
 where the rows say too little again within it: a reader of one row reads all
 the different values of its row group first. 1.0.0 and 1.0.1 made one row
 group and wrote what came after the first 8 MiB in every row, and so this
-release does where rows say each fewer times, and **in every merge and every
-fold of late rows**: what is saved is saved until a file is merged. Fleets
+release does where rows say each fewer times. A merge ends its row groups for
+the same reason, and copies those that are as large already; a fold of late rows
+does as a batch. (In 1.0.2 both wrote what came after 8 MiB in every row, so
+that what a batch had saved was lost when its file was merged; a file merged by
+an earlier release stays as it is.) Fleets
 whose pods say what Kubernetes senders mostly put on them (17 attributes, some
 450 bytes a pod) have the row groups they had. One long value a pod beside
 those, here a command line whose class path its service's 40 pods share, is
 what costs. A million rows, each pod's together in a request, bytes of file a
 row and row groups; what a merge made of the same rows after:
 
-| pods, bytes of the long value | as 1.0.1 writes them | this release, as they are taken | 1.0.1's rule, merged | this release, merged |
-|---|---|---|---|---|
-| 2,000, 4,000 | 33.9; 4 | 33.9; 4 | 33.9 | 33.9 |
-| 2,000, 8,000 | 51.0; 4 | 34.2; 8 | 51.0 | 37.9 |
-| 10,000, 4,000 | 59.8; 4 | 38.4; 19 | 59.8 | 47.1 |
-| 10,000, 8,000 | 86.8; 5 | 39.2; 33 | 86.7 | 87.3 |
-| 50,000, 4,000 | 101.8; 6 | 52.3; 78 | 101.8 | 103.4 |
-| 50,000, 8,000 | 127.2; 7 | 61.3; 187 | 127.2 | 128.6 |
+| pods, bytes of the long value | as 1.0.1 writes them | this release |
+|---|---|---|
+| 2,000, 4,000 | 33.9; 4 | 33.9; 4 |
+| 2,000, 8,000 | 51.0; 4 | 34.2; 8 |
+| 10,000, 4,000 | 59.8; 4 | 38.4; 19 |
+| 10,000, 8,000 | 86.8; 5 | 39.2; 33 |
+| 50,000, 4,000 | 101.8; 6 | 52.3; 78 |
+| 50,000, 8,000 | 127.2; 7 | 61.3; 187 |
 
-So files are as little as half as large until they are merged, and a merged
-file has 4 to 8 row groups and is as large as 1.0.1 makes it, to 2%, or
-smaller. Until then, where every row carries a long value of tens of thousands
-of kinds, a million rows are some 190 row groups. Asked by 16 and by 64 at once
-of a reader of 8 GiB, before any merge, the 50,000 pods with 8,000 bytes gave
-(questions a second, the most memory):
+The same rows taken 250,000 to a batch and more, and the four to eight files of
+that merged into one (`siglake merge`):
+
+| pods, bytes of the long value | as they were taken | merged by 1.0.2 | merged by this release |
+|---|---|---|---|
+| 2,000, 8,000 | 33.6; 6 | 33.6; 6 | 33.6; 6 |
+| 10,000, 4,000 | 38.3; 19 | 60.2; 4 | 38.3; 19 |
+| 10,000, 8,000 | 39.4; 40 | 88.8; 4 | 39.4; 40 |
+| 50,000, 4,000 | 61.4; 101 | 113.3; 4 | 61.4; 100 |
+| 50,000, 8,000, each said by few rows of a batch | 139.1; 8 | 139.1; 8 | 139.1; 8 |
+
+So such files are as little as half as large. **What a reader pays** for either
+merged file, one question at a time in seconds and by sixteen at once in
+questions a second, on 16 processors:
+
+| question | 10,000 pods, 8,000 bytes: 1.0.2's | this release's | 50,000, 4,000: 1.0.2's | this release's |
+|---|---|---|---|---|
+| every column of the latest 100 rows | 0.228 s; 35 | 0.088 s; 73 | 0.058 s; 109 | 0.056 s; 107 |
+| the lengths of the long value, summed | 0.560 s | 0.409 s | 0.370 s | 0.240 s |
+| the five pods with the most rows | 0.462 s | 0.272 s | 0.299 s | 0.175 s |
+| the latest 20 rows of one pod | 0.003 s; 3,224 | 0.003 s; 2,033 | 0.003 s; 1,766 | 0.004 s; 766 |
+
+What goes through many rows costs less, and one pod's rows cost a busy reader
+more: it looks in each of the row groups, where there were four. A larger
+`--dictionary-page-mib` makes fewer of them. Where every row carries a long
+value of tens of thousands of kinds, a million rows are some 190 row groups.
+Asked by 16 and by 64 at once of a reader of 8 GiB, before any merge, the 50,000
+pods with 8,000 bytes gave (questions a second, the most memory):
 
 | question | 1.0.1's files | this release's |
 |---|---|---|

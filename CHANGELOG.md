@@ -49,6 +49,21 @@
   `siglake_batches_cut_by_memory`, `siglake_batches_waiting`,
   `siglake_batches_waited_ns`, `siglake_merge_need_bytes` and
   `siglake_memory_given_back`.
+- **A merge, and a fold of late rows, says once what its sources say once.**
+  1.0.2 ends a row group of a batch's file where the different values of a
+  resource's or a scope's attributes fill a dictionary, and so says a long
+  value of each of many pods once in it. A merge put such row groups together
+  again until they were as many rows as a row group may be, and what came after
+  the first 8 MiB was written in every row, in this and every release before: a
+  million rows of 10,000 pods with 8,000 bytes each were 39.4 bytes of file a
+  row as they were taken and 88.8 once merged. Now a merge ends a row group
+  where the next of its sources' would have it keep more than that, so a merged
+  file has no more row groups than its sources had, and a fold writes its files
+  as a batch's are ("A request that is more than one file" in docs/running.md).
+  What reads many rows of such a file takes 0.4 to 0.7 of the time, or as much;
+  a busy reader asked for one pod's latest rows answers 2,033 questions a
+  second for 3,224, since there are more row groups to look in. A file merged
+  by an earlier release stays as it is.
 
 ### Changed
 
