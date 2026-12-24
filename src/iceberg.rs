@@ -5611,6 +5611,300 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// A list of files as releases up to 1.0.2 stored it: the same text, and
+    /// no sum at its end.
+    fn without_a_sum(list: &[u8]) -> Vec<u8> {
+        zstd::bulk::compress(&zstd::stream::decode_all(list).unwrap(), 3).unwrap()
+    }
+
+    /// The names under a table's directory, in order.
+    fn stored(dir: &std::path::Path) -> Vec<String> {
+        let under = |sub: &str| std::fs::read_dir(dir.join(sub)).unwrap().map(|entry| format!("{sub}/{}", entry.unwrap().file_name().to_string_lossy())).collect::<Vec<_>>();
+        let mut names: Vec<String> = ["data", "index", "metadata"].into_iter().flat_map(under).collect();
+        names.sort();
+        names
+    }
+
+    /// The `n`th file of [`table_at_rest`]: named by a count as a server's
+    /// are, of a size no other has, ten rows of an hour of its own.
+    fn counted(store: &Store, n: u64) -> DataFile {
+        let hour = 1_760_000_400_000_000_000 + n as i64 * 3_600_000_000_000;
+        DataFile {
+            path: store.url_for(&format!("data/01a2a7f6332ebe7feb37-00-{n:06}.parquet")),
+            rows: 10,
+            min_ts_ns: hour,
+            max_ts_ns: hour + 3_000_000_000_000,
+            index: Some(IndexFile { path: store.url_for(&format!("index/01a2a7f6332ebe7feb37-00-{n:06}.puffin")), size: 100 + n, tail: 0 }),
+            ..file(n)
+        }
+    }
+
+    /// Store that file and its index.
+    fn stored_file(dir: &std::path::Path, store: &Store, n: u64) {
+        let one = counted(store, n);
+        let index = one.index.unwrap();
+        for (url, size) in [(&one.path, one.size), (&index.path, index.size)] {
+            std::fs::write(dir.join(inside(store, url).unwrap()), vec![b'x'; size as usize]).unwrap();
+        }
+    }
+
+    /// A table at rest as an earlier release leaves one, at version 11: eight
+    /// commits of a file each; the first two files merged into a ninth; the
+    /// manifests of the next three gathered; and no list of its files with a
+    /// sum. The files were stored before any version was, and a stray one
+    /// with them.
+    async fn table_at_rest(dir: &std::path::Path, store: &Store) -> Table {
+        for sub in ["data", "index"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        (1..=9).for_each(|n| stored_file(dir, store, n));
+        std::fs::write(dir.join("data/stray.parquet"), b"stray").unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        for n in 1..=8 {
+            table.append(&[counted(store, n)], None).await.unwrap();
+        }
+        let groups = table.list_files().await.unwrap();
+        let replaced: Vec<(ManifestRef, Vec<LiveFile>)> = table.manifests()[..2].iter().cloned().zip(groups.iter().map(|files| files.as_ref().clone())).collect();
+        table.replace(&replaced, &[DataFile { rows: 20, ..counted(store, 9) }]).await.unwrap();
+        let sources = table.manifests()[1..4].to_vec();
+        table.regather(&sources, 10, &|_| false).await.unwrap().unwrap();
+        assert_eq!((table.version(), table.manifests().len()), (11, 5));
+        for name in stored(dir).iter().filter(|name| name.ends_with(".files.json.zst")) {
+            std::fs::write(dir.join(name), without_a_sum(&std::fs::read(dir.join(name)).unwrap())).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        table
+    }
+
+    /// The list beside the table's gathered manifest, under its directory.
+    fn its_part(store: &Store, table: &Table) -> String {
+        let gathered = table.manifests().iter().find(|manifest| is_gathered(&manifest.path)).unwrap();
+        part_name(&inside(store, &gathered.path).unwrap()).unwrap()
+    }
+
+    /// One look of upkeep that keeps nothing longer than it must: how it
+    /// ended, and the versions it retired, the data files and indexes it
+    /// took with them, and the files it found no version names: in a dry
+    /// run those it only says it would have taken are among the last.
+    async fn one_look(store: &Store, dry_run: bool) -> (Result<()>, [u64; 4]) {
+        gathered_cache().lock().unwrap().clear();
+        let cfg = crate::upkeep::UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: Some(Duration::ZERO), retention: None };
+        let mut report = crate::upkeep::Report::default();
+        let ended = crate::upkeep::run(store, Shape::Otel, &cfg, dry_run, &mut report).await;
+        (ended, [report.versions_retired, report.data_files, report.index_files, report.orphans])
+    }
+
+    /// Whichever bit of a list without a sum is changed, the newest
+    /// version's, an earlier one's or a gathered manifest's, upkeep would
+    /// delete what it would with the list as it was written.
+    ///
+    /// Up to 1.0.2, and before this test, it went by such a list: one bit
+    /// had it delete eleven of a table's twelve files.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_changed_bit_in_a_list_without_a_sum_has_upkeep_delete_nothing_more() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-unsummed-upkeep-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let table = table_at_rest(&dir, &store).await;
+        let truth = [10, 2, 2, 5];
+        assert_eq!(one_look(&store, true).await.1, truth);
+        for name in ["metadata/v11.files.json.zst".to_string(), "metadata/v10.files.json.zst".to_string(), its_part(&store, &table)] {
+            let sound = std::fs::read(dir.join(&name)).unwrap();
+            let says = |bytes: &[u8]| match name.ends_with("-g0.files.json.zst") {
+                true => FilePart::decode(bytes).ok().map(|part| serde_json::to_string(&part).unwrap()),
+                false => FileList::decode(bytes).ok().map(|list| serde_json::to_string(&list).unwrap()),
+            };
+            let (said, mut others) = (says(&sound), 0);
+            for bit in 0..sound.len() * 8 {
+                let bytes = changed(&sound, bit);
+                let another = says(&bytes).is_some_and(|says| Some(says) != said);
+                others += u32::from(another);
+                if another || bit % 97 == 0 {
+                    std::fs::write(dir.join(&name), &bytes).unwrap();
+                    let (ended, found) = one_look(&store, true).await;
+                    assert!(ended.is_ok() && found == truth, "bit {bit} of {name}: {ended:?}, {found:?} and not {truth:?}");
+                }
+            }
+            assert!(others > 100, "{others} bits of {name} make another list");
+            std::fs::write(dir.join(&name), &sound).unwrap();
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A writer that opens a table on lists without a sum goes by the
+    /// manifests: what a changed bit made of a file's times is not in the
+    /// list its commit writes, and drops no file as past the table's
+    /// retention. With that commit every list the newest version needs has
+    /// a sum, the one beside a gathered manifest too.
+    #[tokio::test(flavor = "current_thread")]
+    async fn nothing_is_carried_over_from_a_list_without_a_sum() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-unsummed-writer-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let table = table_at_rest(&dir, &store).await;
+        let part = its_part(&store, &table);
+        let truth = read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap().files;
+        assert_eq!(truth.len(), 7);
+        // In each list the first row of a file an hour late, and the last of another two years early.
+        let moved = |text: String| {
+            let late = [4, 6].into_iter().fold(text, |text, n| text.replace(&counted(&store, n).min_ts_ns.to_string(), &(counted(&store, n).min_ts_ns + 3_600_000_000_000).to_string()));
+            [5, 7].into_iter().fold(late, |text, n| text.replace(&counted(&store, n).max_ts_ns.to_string(), "1700000000000000000"))
+        };
+        for name in ["metadata/v11.files.json.zst", CURRENT_LIST, &part] {
+            let text = String::from_utf8(zstd::stream::decode_all(&std::fs::read(dir.join(name)).unwrap()[..]).unwrap()).unwrap();
+            assert_ne!(moved(text.clone()), text, "{name}");
+            std::fs::write(dir.join(name), zstd::bulk::compress(moved(text).as_bytes(), 3).unwrap()).unwrap();
+        }
+        gathered_cache().lock().unwrap().clear();
+        let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        let since = Duration::from_millis(now_ms() as u64 - 1_750_000_000_000);
+        assert_eq!(crate::upkeep::drop_old(&mut opened, since, &HashSet::new(), true).await.unwrap(), crate::upkeep::Dropped::default());
+        stored_file(&dir, &store, 10);
+        opened.append(&[counted(&store, 10)], None).await.unwrap();
+        gathered_cache().lock().unwrap().clear();
+        let read = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((read.version, read.listed, &read.files[..7]), (12, true, &truth[..]));
+        for name in ["metadata/v12.files.json.zst", CURRENT_LIST, &part] {
+            assert!(std::fs::read(dir.join(name)).unwrap()[4] & 4 != 0, "{name} has no sum");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The lists of a table nobody commits to have a sum after upkeep has
+    /// seen to them, and one of them that was damaged since is as it was.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_table_at_rest_has_its_lists_written_again_with_a_sum() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-unsummed-rest-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let part = its_part(&store, &table_at_rest(&dir, &store).await);
+        let names = ["metadata/v11.files.json.zst", CURRENT_LIST, &part];
+        let open = || async {
+            gathered_cache().lock().unwrap().clear();
+            Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap()
+        };
+        let mut table = open().await;
+        assert!(table.republish().await.unwrap());
+        let written = names.map(|name| std::fs::read(dir.join(name)).unwrap());
+        for (name, bytes) in names.iter().zip(&written) {
+            assert!(bytes[4] & 4 != 0, "{name} has no sum");
+        }
+        assert!(!table.republish().await.unwrap());
+        for (name, bytes) in names.iter().zip(&written).skip(1) {
+            std::fs::write(dir.join(name), changed(bytes, bytes.len() * 4)).unwrap();
+            assert!(open().await.republish().await.unwrap(), "{name}");
+            assert!(std::fs::read(dir.join(name)).unwrap() == *bytes, "{name}");
+        }
+        assert!(!open().await.republish().await.unwrap());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Upkeep deletes nothing by the word of a version that names a file the
+    /// store has not, one of another size than the version says, or one
+    /// file twice, and says which file. Here one character of a commit's
+    /// manifest is another, in the name of the table's sixth file or of its
+    /// index: a name nothing has; the name of a file that is live; the name
+    /// of one that was merged and is still there. The same where the
+    /// manifest was gathered since, into a list that has a sum.
+    #[tokio::test(flavor = "current_thread")]
+    async fn upkeep_deletes_nothing_by_a_version_that_does_not_name_its_files() {
+        for (gathered, dir_of, becomes) in [("", "data", "100006"), ("", "data", "000007"), ("", "data", "000002"), ("", "index", "100006"), ("", "index", "000002"), ("gathered", "data", "100006"), ("gathered", "data", "000002"), ("gathered", "index", "000007")] {
+            let what = format!("the sixth {dir_of} file named {becomes} {gathered}");
+            let dir = std::env::temp_dir().join(format!("siglake-iceberg-misnamed-test-{}", uuid::Uuid::now_v7().simple()));
+            let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+            let mut table = table_at_rest(&dir, &store).await;
+            // No list of a version's files: the manifests are all there is.
+            for name in stored(&dir).iter().filter(|name| name.ends_with(".files.json.zst") && !name.contains("-g0.")) {
+                std::fs::remove_file(dir.join(name)).unwrap();
+            }
+            let sixth = table.manifests()[2].clone();
+            let manifest = dir.join(inside(&store, &sixth.path).unwrap());
+            let mut bytes = std::fs::read(&manifest).unwrap();
+            let named = format!("{dir_of}/01a2a7f6332ebe7feb37-00-000006.");
+            let at: Vec<usize> = (0..bytes.len() - named.len()).filter(|&at| bytes[at..].starts_with(named.as_bytes())).collect();
+            assert!(!at.is_empty(), "{what}");
+            for at in at {
+                bytes[at + named.len() - 7..at + named.len() - 1].copy_from_slice(becomes.as_bytes());
+            }
+            std::fs::write(&manifest, &bytes).unwrap();
+            if !gathered.is_empty() {
+                table.regather(&[sixth], 10, &|_| false).await.unwrap().unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // Snapshots leave the metadata first, as they do before a look.
+            table.expire(now_ms()).await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let live: Vec<String> = stored(&dir).into_iter().filter(|name| !name.starts_with("metadata/")).collect();
+            for _ in 0..2 {
+                let (ended, _) = one_look(&store, false).await;
+                let left = stored(&dir);
+                let lost: Vec<&String> = live.iter().filter(|name| !left.contains(name) && !["1.", "2."].iter().any(|n| name.contains(&format!("00000{n}"))) && !name.contains("stray")).collect();
+                assert!(lost.is_empty(), "{what}: {lost:?} deleted");
+                let said = format!("{:#}", ended.expect_err(&what));
+                assert!(said.contains(&format!("{dir_of}/01a2a7f6332ebe7feb37-00-{becomes}.")), "{what}: {said}");
+            }
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    /// A version whose metadata names snapshots, and not the one it says is
+    /// its current, is no empty table: nothing is deleted by it, and no
+    /// writer goes on from it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_version_without_the_snapshot_it_says_it_has_is_refused() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-snapshot-gone-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let table = table_at_rest(&dir, &store).await;
+        let current = table.state.current_snapshot().unwrap()["snapshot-id"].as_i64().unwrap();
+        let newest = dir.join("metadata/v11.metadata.json");
+        let sound = std::fs::read_to_string(&newest).unwrap();
+        for (from, to) in [(format!("\"current-snapshot-id\":{current}"), format!("\"current-snapshot-id\":{}", current ^ 1)), ("\"current-snapshot-id\"".to_string(), "\"current-snapshot-if\"".to_string())] {
+            assert_eq!(sound.matches(&from).count(), 1);
+            std::fs::write(&newest, sound.replace(&from, &to)).unwrap();
+            let before = stored(&dir);
+            let (ended, _) = one_look(&store, false).await;
+            assert_eq!(stored(&dir), before, "{to}");
+            assert!(format!("{:#}", ended.unwrap_err()).contains("version 11"), "{to}");
+            assert!(Table::open(store.clone(), TableOptions::default()).await.is_err(), "{to}");
+            assert!(read_snapshot_from_manifests(&store, Shape::Otel).await.is_err(), "{to}");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A gathered manifest the store gives short, ending where its header
+    /// ends, whose list of files beside it fails its sum: it lists no file,
+    /// and is refused by its name. Upkeep that took it for a manifest of no
+    /// files would delete those it lists.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_gathered_manifest_the_store_gives_short_is_refused() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-gathered-short-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let mut table = table_at_rest(&dir, &store).await;
+        stored_file(&dir, &store, 10);
+        table.append(&[counted(&store, 10)], None).await.unwrap();
+        let part = its_part(&store, &table);
+        let manifest = part.replace(".files.json.zst", ".avro");
+        let (bytes, list) = (std::fs::read(dir.join(&manifest)).unwrap(), std::fs::read(dir.join(&part)).unwrap());
+        let header = bytes.windows(16).position(|at| at == &bytes[bytes.len() - 16..]).unwrap() + 16;
+        std::fs::write(dir.join(&manifest), &bytes[..header]).unwrap();
+        std::fs::write(dir.join(&part), changed(&list, list.len() * 4)).unwrap();
+        // By a list of the version that has a sum, and by its manifests.
+        for lists in [true, false] {
+            if !lists {
+                std::fs::remove_file(dir.join("metadata/v12.files.json.zst")).unwrap();
+            }
+            let before = stored(&dir);
+            let (ended, _) = one_look(&store, false).await;
+            let left = stored(&dir);
+            assert!(before.iter().filter(|name| name.contains("-00-") && !name.contains("00001.") && !name.contains("00002.")).all(|name| left.contains(name)), "{lists}: {left:?}");
+            let said = format!("{:#}", ended.unwrap_err());
+            assert!(said.contains(&manifest), "{lists}: {said}");
+            gathered_cache().lock().unwrap().clear();
+            let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+            let said = format!("{:#}", opened.list_files().await.unwrap_err());
+            assert!(said.contains(&manifest), "{lists}: {said}");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_table_keeps_the_shape_it_was_created_with() {
         let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
