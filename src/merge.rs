@@ -6852,6 +6852,137 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// `sources`, which are put in the store with the index of the second
+    /// changed there by `damage`, merged at hand, read by their ends and
+    /// read whole: what each ends with, and that nothing was stored.
+    async fn refusals(set: &str, damage: impl Fn(&mut Vec<u8>)) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!("siglake-merge-refusals-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut sources: Vec<Source> = (0..3).map(|i| source(&batch(i * 3000, 3000), set)).collect();
+        for (i, source) in sources.iter_mut().enumerate() {
+            let mut sidecar = source.index.clone().unwrap().to_vec();
+            if i == 1 {
+                damage(&mut sidecar);
+            }
+            let sidecar = Bytes::from(sidecar);
+            let (data, index) = (format!("data/s{i}.parquet"), format!("index/s{i}.puffin"));
+            store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
+            store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+            source.file.path = store.url_for(&data);
+            source.file.index = Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: 0 });
+            source.index = Some(sidecar);
+        }
+        let mut said = Vec::new();
+        for (kept, whole_index_bytes) in [(true, 0), (false, 0), (false, u64::MAX)] {
+            let how = Streaming { whole_index_bytes, ..Streaming::default() };
+            let merging = sources.iter().map(|s| MergeSource { file: s.file.clone(), kept: kept.then(|| (s.data.clone(), s.index.clone())) }).collect();
+            said.push(format!("{:#}", merge_files_as(&store, merging, Shape::Otel, true, 4, &how).await.err().expect("a refusal")));
+            let stored = |of: &str| std::fs::read_dir(dir.join(of)).unwrap().count();
+            assert_eq!((stored("data"), stored("index")), (3, 3), "{said:?}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        said
+    }
+
+    /// Where `what` last stands in an index file: in the words at its end,
+    /// which no checksum is of.
+    fn last_of(file: &[u8], what: &str) -> usize {
+        file.windows(what.len()).rposition(|at| at == what.as_bytes()).unwrap()
+    }
+
+    /// The files of a table all say that they hold the values of the same
+    /// columns, so an index that says another is damaged. Merged with the
+    /// others it made an index that said it held none, and a question that
+    /// goes by a column was refused over the whole table from then on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_merge_of_an_index_that_names_other_columns_is_refused_by_its_name() {
+        let set = "time-buckets,group-counts,seg3,positions,fields,minutes";
+        // Another column, and none, by one bit of either.
+        for (what, bit) in [("service_name,", 1), ("fields\":\"", 0)] {
+            for said in refusals(set, |file| {
+                let at = last_of(file, what) + bit;
+                file[at] ^= 1;
+            })
+            .await
+            {
+                assert!(said.contains("index/s1.puffin") && said.contains("damaged"), "{what}: {said}");
+            }
+        }
+    }
+
+    /// What is wrong with an index that is damaged elsewhere is said with
+    /// its name, wherever a merge comes upon it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_merge_that_meets_a_damaged_index_says_which() {
+        let set = "time-buckets,group-counts,seg3,positions,fields,minutes,attributes";
+        let within = |file: &[u8], part: &[u8]| part.as_ptr() as usize - file.as_ptr() as usize;
+        let trailer_at = |file: &[u8]| {
+            let (_, blob) = index::puffin_blob(file).unwrap();
+            within(file, blob) + blob.len() - TRAILER_LEN
+        };
+        let damages: [(&str, &dyn Fn(&mut Vec<u8>)); 5] = [
+            ("the trailer", &|file| {
+                let at = trailer_at(file);
+                file[at + 2] ^= 1;
+            }),
+            ("the directory", &|file| {
+                let at = trailer_at(file);
+                file[at - 20] ^= 1;
+            }),
+            ("the terms", &|file| {
+                let at = within(file, index::puffin_blob(file).unwrap().1) + 30;
+                file[at] ^= 1;
+            }),
+            ("the table of keys", &|file| {
+                let table = index::puffin_keys(file).unwrap().unwrap().0;
+                let at = within(file, table) + table.len() / 2;
+                file[at] ^= 1;
+            }),
+            ("the buckets of keys", &|file| {
+                let buckets = index::puffin_keys(file).unwrap().unwrap().1;
+                let at = within(file, buckets) + buckets.len() / 2;
+                file[at] ^= 1;
+            }),
+        ];
+        for (what, damage) in damages {
+            for said in refusals(set, damage).await {
+                assert!(said.contains("index/s1.puffin"), "{what}: {said}");
+            }
+        }
+    }
+
+    /// The end of an index says where its directory is, with no checksum. It
+    /// ends where the trailer begins, and a place that does not is refused:
+    /// one that says too little had the whole index read as a directory, and
+    /// one past all measure ended the program where sums are checked.
+    #[test]
+    fn a_directory_that_does_not_end_at_the_trailer_is_not_read() {
+        let sidecar = source(&batch(0, 3000), "time-buckets,group-counts,seg3,positions,fields").index.unwrap();
+        let (_, blob) = index::puffin_blob(&sidecar).unwrap();
+        let (blob_at, trailer) = (blob.as_ptr() as usize - sidecar.as_ptr() as usize, Trailer::parse(blob).unwrap());
+        let trailer_at = blob_at + blob.len() - TRAILER_LEN;
+        let place = (0..TRAILER_LEN - 8).find(|&at| blob[blob.len() - TRAILER_LEN + at..][..8] == trailer.dir_offset.to_le_bytes()).expect("where the trailer has it");
+        let (key, size) = (StorePath::from("index/s.puffin"), sidecar.len() as u64);
+        let end_from = blob_at + trailer.dir_offset as usize;
+        let read = |offset: u64| {
+            let mut file = sidecar.to_vec();
+            file[trailer_at + place..][..8].copy_from_slice(&offset.to_le_bytes());
+            let file = Bytes::from(file);
+            let by_end = end_of_index(&key, &file.slice(end_from..), size).map(|read| read.map(|_| ()));
+            let whole = Head::of_file(&file, 3000).map(|_| ());
+            (by_end, whole)
+        };
+        let (by_end, whole) = read(trailer.dir_offset);
+        assert!(matches!(by_end, Ok(Ok(()))) && whole.is_ok(), "{by_end:?} {whole:?}");
+        for offset in [0, trailer.dir_offset - 1, trailer.dir_offset + 1, u64::MAX, u64::MAX - trailer.dir_len + 1] {
+            let (by_end, whole) = read(offset);
+            for said in [by_end.map(|_| ()), whole] {
+                assert!(said.as_ref().is_err_and(|said| format!("{said:#}").contains("puts its directory where it is not")), "{offset}: {said:?}");
+            }
+        }
+    }
+
     /// A merge that reads its sources from the store a part at a time makes
     /// the file and the index that one holding them whole makes, byte for
     /// byte, whatever the sizes of the parts it reads and sends, and with
