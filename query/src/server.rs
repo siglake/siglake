@@ -571,6 +571,9 @@ fn prometheus(engine: &Engine, served: &Served, tables: bool) -> String {
     let _ = writeln!(text, "siglake_query_tables_kept {found}");
     let _ = writeln!(text, "siglake_query_tables_kept_limit {most}");
     let _ = writeln!(text, "siglake_query_tables_let_go {let_go}");
+    let (held, most) = engine.tables_kept_bytes();
+    let _ = writeln!(text, "siglake_query_tables_kept_bytes {held}");
+    let _ = writeln!(text, "siglake_query_tables_kept_bytes_limit {most}");
     if !tables {
         let _ = writeln!(text, "# {} are left out: they name tables, and this reader says them to a token for every workspace", NAMES_TABLES.join(", "));
         return text;

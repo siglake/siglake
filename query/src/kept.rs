@@ -27,7 +27,7 @@
 //! question's words before that).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::Context;
@@ -47,8 +47,19 @@ use crate::Maker;
 #[derive(Default)]
 pub struct Registry {
     tables: RwLock<Tables>,
-    /// The most tables found in the catalog that are kept. 0: every one.
+    /// The most tables found in the catalog that are kept, and the most
+    /// bytes they may hold together ([`LogsTable::own_bytes`]). 0: every one,
+    /// and any number.
     most: usize,
+    most_bytes: u64,
+    /// What the tables hold together of their files' metadata, and those
+    /// found in the catalog of themselves, as each was last measured
+    /// ([`Registry::measure`]).
+    metadata_bytes: AtomicU64,
+    own_bytes: AtomicU64,
+    /// The tables that may hold something else than when they were last
+    /// measured: those a question has named since, or still holds.
+    touched: Mutex<Vec<Arc<Kept>>>,
     /// How many have been let go of.
     let_go: AtomicU64,
     /// Where each that was let go of was last seen, for as long as the
@@ -98,7 +109,17 @@ pub(crate) struct Kept {
     pub(crate) table: Arc<LogsTable>,
     /// When a question last named it ([`crate::index::asked_now`]).
     asked: AtomicU64,
+    /// Whether it is among [`Registry::touched`], and what it held of its
+    /// files' metadata and of itself when it was last measured.
+    touched: AtomicBool,
+    metadata_bytes: AtomicU64,
+    own_bytes: AtomicU64,
 }
+
+/// The tables asked about last that are kept whatever they hold: past
+/// them the most bytes are held to. A table whose list alone is more than
+/// that would else be read again for every question about it.
+const KEPT_WHATEVER: usize = 16;
 
 impl Tables {
     fn add(&mut self, name: String, workspace: String, found: Option<TableName>, table: Arc<LogsTable>) {
@@ -107,7 +128,7 @@ impl Tables {
         }
         self.placed.insert(Arc::as_ptr(&table) as usize, self.next);
         self.named.entry(name.clone()).or_default().push(self.next);
-        self.kept.insert(self.next, Arc::new(Kept { name, found, workspace, table, asked: AtomicU64::new(crate::index::asked_now()) }));
+        self.kept.insert(self.next, Arc::new(Kept { name, found, workspace, table, asked: AtomicU64::new(crate::index::asked_now()), touched: AtomicBool::new(false), metadata_bytes: AtomicU64::new(0), own_bytes: AtomicU64::new(0) }));
         self.next += 1;
     }
 
@@ -138,9 +159,49 @@ impl Registry {
     }
 
     /// An empty one that keeps no more than `most` of the tables found in
-    /// the catalog once no question holds them. 0: every one.
-    pub(crate) fn keeping(most: usize) -> Registry {
-        Registry { most, ..Registry::default() }
+    /// the catalog once no question holds them, and no more than hold
+    /// `most_bytes` together. 0: every one.
+    pub(crate) fn keeping(most: usize, most_bytes: u64) -> Registry {
+        Registry { most, most_bytes, ..Registry::default() }
+    }
+
+    /// `one` may hold something else from now on.
+    pub(crate) fn touch(&self, one: &Arc<Kept>) {
+        if !one.touched.swap(true, Relaxed) {
+            self.touched.lock().expect("the tables touched").push(one.clone());
+        }
+    }
+
+    /// The tables touched since this was last asked. Each is measured by
+    /// whoever asks ([`Registry::measure`]).
+    pub(crate) fn touched(&self) -> Vec<Arc<Kept>> {
+        let touched = std::mem::take(&mut *self.touched.lock().expect("the tables touched"));
+        for one in &touched {
+            one.touched.store(false, Relaxed);
+        }
+        touched
+    }
+
+    /// Count what each of `tables` holds now in the place of what it held
+    /// when it was last measured. One that something under way holds may
+    /// hold something else by the time that ends, and stays touched.
+    ///
+    /// By a settling alone, of which there is one at a time.
+    pub(crate) fn measure(&self, tables: &[Arc<Kept>]) {
+        for one in tables {
+            if !one.table.still() {
+                self.touch(one);
+            }
+            let counted = [(&one.metadata_bytes, &self.metadata_bytes, one.table.metadata_bytes()), (&one.own_bytes, &self.own_bytes, if one.found.is_some() { one.table.own_bytes() } else { 0 })];
+            for (last, sum, now) in counted {
+                sum.fetch_add(now.wrapping_sub(last.swap(now, Relaxed)), Relaxed);
+            }
+        }
+    }
+
+    /// What the tables hold of their files' metadata, as last measured.
+    pub(crate) fn metadata_bytes(&self) -> u64 {
+        self.metadata_bytes.load(Relaxed)
     }
 
     /// Add `table` under `name`, a table of `workspace` that the reader is
@@ -162,6 +223,7 @@ impl Registry {
         let tables = self.tables.read().expect("the tables");
         let kept = tables.kept.get(tables.found.get(name)?)?;
         kept.asked.store(crate::index::asked_now(), Relaxed);
+        self.touch(kept);
         Some(kept.table.clone())
     }
 
@@ -177,8 +239,9 @@ impl Registry {
     }
 
     /// Take out the tables found in the catalog that are more than are
-    /// kept: those a question named longest ago, and none that a question
-    /// holds. What is returned is freed where it is dropped.
+    /// kept, by their number or by what they hold: those a question named
+    /// longest ago, and none that a question holds. What is returned is freed
+    /// where it is dropped.
     ///
     /// A question holds the tables it reads from when it finds them until it
     /// has ended ([`crate::Begun::tables`]), so none is taken from under it,
@@ -189,18 +252,32 @@ impl Registry {
     /// finds it in the catalog, as it is there then.
     pub(crate) fn let_go(&self) -> Vec<Arc<Kept>> {
         let past = |tables: &Tables| if self.most == 0 { 0 } else { tables.found.len().saturating_sub(self.most) };
-        if past(&self.tables.read().expect("the tables")) == 0 {
-            return Vec::new();
+        let held = self.own_bytes.load(Relaxed);
+        let mut past_bytes = if self.most_bytes == 0 { 0 } else { held.saturating_sub(self.most_bytes) };
+        {
+            let tables = self.tables.read().expect("the tables");
+            if past(&tables) == 0 && (past_bytes == 0 || tables.found.len() <= KEPT_WHATEVER) {
+                return Vec::new();
+            }
         }
         let mut tables = self.tables.write().expect("the tables");
-        let past = past(&tables);
+        let (past, over) = (past(&tables), tables.found.len().saturating_sub(KEPT_WHATEVER));
         let idle = tables.kept.iter().filter(|(_, one)| one.found.is_some() && Arc::strong_count(&one.table) == 1);
-        let mut idle: Vec<(u64, u64)> = idle.map(|(number, one)| (one.asked.load(Relaxed), *number)).collect();
-        if past < idle.len() {
+        let mut idle: Vec<(u64, u64, u64)> = idle.map(|(number, one)| (one.asked.load(Relaxed), *number, one.own_bytes.load(Relaxed))).collect();
+        if past_bytes == 0 && past < idle.len() {
             idle.select_nth_unstable(past);
             idle.truncate(past);
+        } else {
+            idle.sort_unstable();
         }
-        let gone: Vec<Arc<Kept>> = idle.into_iter().filter_map(|(_, number)| tables.take(number)).collect();
+        let mut gone: Vec<Arc<Kept>> = Vec::new();
+        for (_, number, bytes) in idle {
+            if gone.len() >= past && (past_bytes == 0 || gone.len() >= over) {
+                break;
+            }
+            past_bytes = past_bytes.saturating_sub(bytes);
+            gone.extend(tables.take(number));
+        }
         // Before anyone can find a table missing that is not here yet.
         let mut seen = self.seen.lock().expect("the tables seen");
         for one in &gone {
@@ -210,8 +287,16 @@ impl Registry {
         }
         drop(seen);
         drop(tables);
+        for one in &gone {
+            self.metadata_bytes.fetch_sub(one.metadata_bytes.load(Relaxed), Relaxed);
+            self.own_bytes.fetch_sub(one.own_bytes.load(Relaxed), Relaxed);
+        }
         if !gone.is_empty() && self.let_go.fetch_add(gone.len() as u64, Relaxed) == 0 {
-            eprintln!("more than {} tables were found in the catalog (--tables-kept): those asked about longest ago are let go of from here on, and a table found is no longer said", self.most);
+            let why = match gone.len() > past {
+                true => format!("the tables found in the catalog hold {} MiB, more than {} (--tables-kept-mib)", held >> 20, self.most_bytes >> 20),
+                false => format!("more than {} tables were found in the catalog (--tables-kept)", self.most),
+            };
+            eprintln!("{why}: those asked about longest ago are let go of from here on, and a table found is no longer said");
         }
         gone
     }
@@ -230,6 +315,12 @@ impl Registry {
     /// how many there are now, and how many have been let go of.
     pub(crate) fn kept(&self) -> (usize, usize, u64) {
         (self.most, self.tables.read().expect("the tables").found.len(), self.let_go.load(Relaxed))
+    }
+
+    /// What the tables found in the catalog hold of themselves, as last
+    /// measured, and the most they may (0: any number).
+    pub(crate) fn kept_bytes(&self) -> (u64, u64) {
+        (self.own_bytes.load(Relaxed), self.most_bytes)
     }
 
     /// `table`, if it is one of these: the very table, not one of the same
@@ -1261,6 +1352,33 @@ pub(crate) mod tests {
             for (name, table) in engine.tables() {
                 assert_eq!(table.footers.held() + table.indexes.held().0 == 0, keeps_none, "{name}");
             }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The tables found in the catalog hold no more together than they may,
+    /// but for the last few asked about: one whose list alone is more is not
+    /// read again for each question.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tables_kept_are_held_to_their_bytes_as_to_their_number() {
+        let dir = scratch("by-bytes");
+        let catalog = Catalog::memory();
+        let names: Vec<String> = (0..30).map(|n| format!("w{n:02}.logs")).collect();
+        for name in &names {
+            write(&mut written(&catalog, &dir, name).await, "only", 20).await;
+        }
+        let held = |engine: &Engine| engine.registry.all().iter().map(|kept| kept.table.own_bytes()).sum::<u64>();
+        let mut each = 0;
+        for (tables, kept) in [(0, 30), (20, 20), (1, KEPT_WHATEVER)] {
+            let engine = Engine::with_catalog(&[], &Options { tables_kept_bytes: tables * each, ..Options::default() }, Some(catalog.clone())).unwrap();
+            for name in &names {
+                count(&engine, name).await.unwrap();
+            }
+            assert_eq!(has(&engine).await, names[30 - kept..], "room for {tables}");
+            assert_eq!(engine.tables_kept_bytes(), (held(&engine), tables * each));
+            assert_eq!(engine.tables_kept(), (4096, kept, 30 - kept as u64));
+            each = held(&engine).div_ceil(kept as u64);
+            assert!(each > 1 << 10);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

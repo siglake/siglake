@@ -237,6 +237,18 @@ impl Footers {
             .collect()
     }
 
+    /// The bytes of the footers held, in the forms they are held in.
+    pub(crate) fn held_bytes(&self) -> usize {
+        let held = self.held.lock().expect("footer cache");
+        held.values().map(|footer| footer.whole.get().map_or(0, |(_, bytes)| *bytes) + footer.views.iter().map(|(_, _, bytes)| bytes).sum::<usize>() + footer.packed.as_ref().map_or(0, |packed| packed.len())).sum()
+    }
+
+    /// Whether nothing is under way that may yet put a footer here, or a
+    /// packed form of one, but for whoever else holds this.
+    pub(crate) fn still(&self) -> bool {
+        Arc::strong_count(&self.held) == 1
+    }
+
     /// Let go of the footers of the data files `keep` does not want. They
     /// are taken out of the cache here and freed by the caller, where what
     /// is returned is dropped: see [`Parted`].

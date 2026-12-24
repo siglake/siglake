@@ -235,6 +235,11 @@ pub struct Options {
     /// is held of them, and found again when they are asked about again
     /// ([`kept::Registry::let_go`]). 0: every one.
     pub tables_kept: usize,
+    /// The bytes those may hold together of themselves, which is their
+    /// lists of files and their term packs' directories and not what
+    /// `metadata_cache_bytes` counts: past them the same is done, but for the
+    /// sixteen asked about last. 0: any number.
+    pub tables_kept_bytes: u64,
     /// Read with a data file's footer what the file says of the values in
     /// each page, its column index, and let a scan pass pages by with it.
     pub column_index: bool,
@@ -276,7 +281,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, batch_text_bytes: parquet_io::BATCH_TEXT, best_groups: 10_000, memory_watch: true, memory_ahead_ms: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, tables_kept: TABLES_KEPT, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default(), max_planning_seconds: chains::PLANNING_SECONDS }
+        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, batch_text_bytes: parquet_io::BATCH_TEXT, best_groups: 10_000, memory_watch: true, memory_ahead_ms: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, tables_kept: TABLES_KEPT, tables_kept_bytes: 0, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default(), max_planning_seconds: chains::PLANNING_SECONDS }
     }
 }
 
@@ -1403,7 +1408,7 @@ impl Engine {
         let scan_room = (options.scans_memory_bytes > 0).then(|| parquet_io::ScanRoom::watching(options.scans_memory_bytes, options.memory_high_bytes, siglake::metrics::rss_bytes));
         let lanes = lanes::Lanes::new(options.lanes.clone())?;
         let maker = Arc::new(Maker { options: options.clone(), reads: reads.clone(), slices: slices.clone(), dictionaries: index::DictionaryBlocks::of(if options.keep_data { options.dictionary_cache_bytes } else { 0 }), store_options, env: ctx.runtime_env(), room: scan_room.clone(), made: Default::default(), buckets: Default::default() });
-        let registry = Arc::new(Registry::keeping(options.tables_kept));
+        let registry = Arc::new(Registry::keeping(options.tables_kept, options.tables_kept_bytes));
         for (name, location) in tables {
             // A table the reader is started with is of the default
             // workspace and named by one word. A name with a dot in it
@@ -1456,6 +1461,9 @@ impl Engine {
                 if kept {
                     for table in registry.all().iter().map(|kept| &kept.table) {
                         drop((table.packs.forget(), table.indexes.retain(|_| false), table.footers.retain(|_| false)));
+                    }
+                    for kept in &registry.all() {
+                        registry.touch(kept);
                     }
                     slices.iter().for_each(|slices| slices.let_go());
                 }
@@ -1709,6 +1717,9 @@ impl Engine {
         totals["tables_kept_most"] = json!(most);
         totals["tables_kept"] = json!(found);
         totals["tables_let_go"] = json!(let_go);
+        let (held, most) = self.registry.kept_bytes();
+        totals["tables_kept_bytes"] = json!(held);
+        totals["tables_kept_most_bytes"] = json!(most);
         totals["kept_reads"] = json!(self.reads.kept_reads.load(Relaxed));
         totals["kept_bytes"] = json!(self.reads.kept_bytes.load(Relaxed));
         if let Some(slices) = &self.slices {
@@ -1975,6 +1986,12 @@ impl Engine {
     /// every one), how many there are now, and how many were let go of.
     pub fn tables_kept(&self) -> (usize, usize, u64) {
         self.registry.kept()
+    }
+
+    /// What those hold of themselves ([`Options::tables_kept_bytes`]), and
+    /// the most they may (0: any number).
+    pub fn tables_kept_bytes(&self) -> (u64, u64) {
+        self.registry.kept_bytes()
     }
 
     /// The bytes the questions under way hold for what they work with,
@@ -2394,6 +2411,7 @@ impl Engine {
             if let datafusion::logical_expr::LogicalPlan::TableScan(scan) = node {
                 if let Ok(provider) = datafusion::datasource::source_as_provider(&scan.source) {
                     if let Some(kept) = provider.downcast_ref::<LogsTable>().and_then(|table| self.registry.of_these(table)) {
+                        self.registry.touch(&kept);
                         if !scanned.iter().any(|(_, table)| Arc::ptr_eq(table, &kept.table)) {
                             scanned.push((kept.name.clone(), kept.table.clone()));
                         }

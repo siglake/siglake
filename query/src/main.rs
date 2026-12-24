@@ -304,6 +304,17 @@ struct Common {
     /// then, and waits for that. 0: every table that was ever asked about.
     #[arg(long, default_value_t = siglake_query::TABLES_KEPT)]
     tables_kept: usize,
+    /// How much those tables may hold together of themselves, in MiB: what
+    /// every table takes, its list of files, and the directories of its term
+    /// packs, and not what `--metadata-cache-mb` counts. Past it those asked
+    /// about longest ago are let go of as by `--tables-kept`, but for the
+    /// sixteen asked about last, however large. Of a reader with a catalog it
+    /// is counted to what is kept between questions, by which
+    /// `--questions-memory-mib` and `--scans-memory-mib` are chosen where they
+    /// are not told. 0: any number. Default: one part in 32 of the memory the
+    /// reader may use.
+    #[arg(long)]
+    tables_kept_mib: Option<u64>,
     /// Read of a data file's page indexes only where its pages are, and not
     /// what it says of the values in each: a scan then passes pages by on
     /// the rows the index chose alone.
@@ -612,6 +623,11 @@ fn engine(common: &Common) -> Result<(Engine, usize)> {
     if tables.is_empty() && siglake::catalog::Catalog::from_env()?.is_none() {
         anyhow::bail!("no table is told (--table, --traces-table, --metrics-table) and SIGLAKE_CATALOG names no catalog to find tables in");
     }
+    let may_count_on = siglake::metrics::memory_bytes();
+    let tables_kept_bytes = siglake_query::held::tables_most_for(common.tables_kept_mib, may_count_on);
+    // What it keeps between questions, all of it full: of a reader that finds tables in a catalog, them too.
+    let of_tables = if siglake::catalog::Catalog::from_env()?.is_some() { tables_kept_bytes } else { 0 };
+    let kept = of_tables + (common.metadata_cache_mb << 20) + if common.keep_no_data { 0 } else { (common.storage_cache_mb << 20) + ((common.dictionary_cache_mb as u64) << 20) };
     let options = Options {
         region: common.region.clone(),
         scan_partitions: common.scan_partitions,
@@ -624,19 +640,10 @@ fn engine(common: &Common) -> Result<(Engine, usize)> {
         second_request_percent: common.second_request_percent,
         store_retries: common.store_retries,
         io_threads: common.io_threads,
-        questions_memory_bytes: siglake_query::held::most_for(
-            common.questions_memory_mib,
-            siglake::metrics::memory_bytes(),
-            // What it keeps between questions, all of it full.
-            (common.metadata_cache_mb << 20) + if common.keep_no_data { 0 } else { (common.storage_cache_mb << 20) + ((common.dictionary_cache_mb as u64) << 20) },
-        ),
-        scans_memory_bytes: siglake_query::held::scans_most_for(
-            common.scans_memory_mib,
-            siglake::metrics::memory_bytes(),
-            (common.metadata_cache_mb << 20) + if common.keep_no_data { 0 } else { (common.storage_cache_mb << 20) + ((common.dictionary_cache_mb as u64) << 20) },
-        ),
-        memory_high_bytes: siglake_query::held::high_for(common.memory_high_mib, siglake::metrics::memory_bytes()),
-        memory_full_bytes: siglake_query::held::full_for(common.memory_full_mib, siglake::metrics::memory_bytes()),
+        questions_memory_bytes: siglake_query::held::most_for(common.questions_memory_mib, may_count_on, kept),
+        scans_memory_bytes: siglake_query::held::scans_most_for(common.scans_memory_mib, may_count_on, kept),
+        memory_high_bytes: siglake_query::held::high_for(common.memory_high_mib, may_count_on),
+        memory_full_bytes: siglake_query::held::full_for(common.memory_full_mib, may_count_on),
         batch_text_bytes: common.batch_text_mib.max(1).saturating_mul(1 << 20),
         best_groups: common.best_groups,
         memory_watch: !common.no_memory_watch,
@@ -668,6 +675,7 @@ fn engine(common: &Common) -> Result<(Engine, usize)> {
         keep_data: !common.keep_no_data,
         metadata_cache_bytes: common.metadata_cache_mb << 20,
         tables_kept: common.tables_kept,
+        tables_kept_bytes,
         column_index: !common.no_column_index,
         index_runs: common.index_runs,
         whole_footers: common.whole_footers,

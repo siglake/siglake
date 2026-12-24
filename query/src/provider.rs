@@ -177,6 +177,11 @@ struct Loaded {
     metadata: Option<Box<str>>,
 }
 
+/// What a table takes in a reader's memory with nothing read of its files:
+/// its columns, its client of the store, its counters and its caches.
+/// Measured, of 4,096 tables of one small file.
+const TABLE_BYTES: usize = 60 << 10;
+
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
     /// Streams a scan reads its row groups in.
@@ -528,6 +533,32 @@ impl LogsTable {
         let _one = self.reading.lock().await;
         let (loaded, _) = self.read(&self.plain, false).await?;
         Ok(self.hold(loaded).map(|version| (held.version, version)))
+    }
+
+    /// What is held of the table's files that the reader keeps within
+    /// [`crate::Options::metadata_cache_bytes`]: index directories and
+    /// footers.
+    pub(crate) fn metadata_bytes(&self) -> u64 {
+        (self.indexes.held().1 + self.footers.held_bytes()) as u64
+    }
+
+    /// What is held of the table beside that for as long as it is kept:
+    /// what every table takes ([`TABLE_BYTES`]), its list of files, and what
+    /// is kept of its term packs.
+    pub(crate) fn own_bytes(&self) -> u64 {
+        // A text on its own is held in no fewer than its bytes rounded up.
+        let text = |path: &Path| path.as_ref().len() + 16;
+        let listed = |loaded: Arc<Loaded>| {
+            loaded.files.capacity() * std::mem::size_of::<File>() + loaded.files.iter().map(|file| text(&file.key) + file.index.as_ref().map_or(0, |(key, _)| text(key))).sum::<usize>()
+        };
+        (TABLE_BYTES + self.current().map_or(0, listed) + self.packs.held().1) as u64
+    }
+
+    /// Whether nothing under way holds anything of the table, a question or
+    /// what one left to be done after it: then what is held of it stays as
+    /// it is until a question names it again or a later version is found.
+    pub(crate) fn still(self: &Arc<Self>) -> bool {
+        [Arc::strong_count(self), Arc::strong_count(&self.indexes), Arc::strong_count(&self.footers), Arc::strong_count(&self.packs)] == [1; 4] && self.footers.still()
     }
 
     /// Answer from `loaded` from now on, if it is a later version than the
