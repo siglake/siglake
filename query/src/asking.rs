@@ -76,10 +76,11 @@
 //! A peer that works says so. An aggregate's part has nothing to send until
 //! it is done, so its reply says every half second that its reader is there
 //! ([`crate::forms::PART_THERE`]). A peer of which nothing comes for some
-//! seconds ([`SILENT`]) is gone without a word, or stands still: its part is
-//! lost, and is run here as any other that is, and the peer is asked for no
-//! other until it has said again, asked aside from any question, that it is
-//! there ([`Asks::asks_after`]).
+//! seconds ([`SILENT`]), no piece of its reply that is whole and is its own,
+//! is gone without a word, or stands still, or is kept from being heard:
+//! its part is lost, and is run here as any other that is, and the peer is
+//! asked for no other until it has said again, asked aside from any
+//! question, that it is there ([`Asks::asks_after`]).
 //!
 //! What a reader does not do: ask a part a second time of another peer, or
 //! of the same; or tell a peer that works slowly from one that works fast.
@@ -785,12 +786,17 @@ impl Asks {
             }
             let (borne, sealed, opens) = asks.door.seals(&met, &shown, body.to_string().as_bytes());
             drop(body);
-            let reply = heard(silent, client.bearing(HeaderName::from_static(PEER), header(&borne)).send(hyper::Method::POST, WHO, None, Some(sealed), false)).await?.map_err(NoPart::failed)?;
-            // It has shown that it is a peer: one that does not know now what it gave then is another.
-            if reply.status == 403 {
-                return Err(NoPart::of(Lacks::Version, "one reader said which it is, and another was sent the part: an address is to be one reader's, and not one that is shared out between several"));
-            }
-            let mut reply = Opening::of(reply, opens, silent).await?;
+            // Until a piece of the reply was opened nothing says that a peer sent any of it: its head
+            // and its first piece have one time to come in between them.
+            let mut reply = heard(silent, async {
+                let reply = client.bearing(HeaderName::from_static(PEER), header(&borne)).send(hyper::Method::POST, WHO, None, Some(sealed), false).await.map_err(NoPart::failed)?;
+                // It has shown that it is a peer: one that does not know now what it gave then is another.
+                if reply.status == 403 {
+                    return Err(NoPart::of(Lacks::Version, "one reader said which it is, and another was sent the part: an address is to be one reader's, and not one that is shared out between several"));
+                }
+                Opening::of(reply, opens, silent).await
+            })
+            .await??;
             if reply.status() != 200 {
                 let said = reply.first(MOST_SAID).await?;
                 return Err(NoPart::said(reply.status(), &kind_of(&said), format!("it replied {}: {}", reply.status(), String::from_utf8_lossy(&said).trim())));
@@ -807,22 +813,31 @@ fn kind_of(said: &[u8]) -> String {
 }
 
 /// A peer's reply, opened as it comes ([`crate::door`]).
+///
+/// What counts as something of the peer's is a piece of it that has come
+/// whole and was opened. Bytes that are no piece yet may be anybody's who
+/// stands between the two readers: whoever lets one by every so often would
+/// keep the question waiting for as long as it may run.
 struct Opening {
     reply: Reply,
     opens: Opens,
+    /// The first piece of it, until it is taken.
+    first: Option<Vec<u8>>,
     /// How long the peer may give nothing of it.
     silent: Option<Duration>,
 }
 
 impl Opening {
-    /// `reply`, where it is one that a peer sealed. One that is not is
-    /// nobody's word: its status and its words say why there is no part, and
-    /// nothing of the question.
+    /// `reply`, where it is one that a peer sealed, from its first piece on.
+    /// One that is not is nobody's word: its status and its words say why
+    /// there is no part, and nothing of the question.
     async fn of(mut reply: Reply, opens: Opens, silent: Option<Duration>) -> std::result::Result<Opening, NoPart> {
         if reply.content_type() == SEALED {
-            return Ok(Opening { reply, opens, silent });
+            let mut opening = Opening { reply, opens, first: None, silent };
+            opening.first = opening.piece().await?;
+            return Ok(opening);
         }
-        let said = heard(silent, reply.first(MOST_SAID)).await?;
+        let said = reply.first(MOST_SAID).await;
         Err(NoPart::unsealed(reply.status, &said))
     }
 
@@ -830,17 +845,28 @@ impl Opening {
         self.reply.status
     }
 
-    /// What came next, opened: nothing yet, where what came is not a whole
-    /// piece. `None`: the reply has ended.
+    /// What came next, opened. `None`: the reply has ended. No longer is
+    /// waited for it than the peer may be silent, whatever comes meanwhile
+    /// that is no whole piece.
     async fn chunk(&mut self) -> std::result::Result<Option<Vec<u8>>, NoPart> {
-        match heard(self.silent, self.reply.chunk()).await?.map_err(NoPart::failed)? {
-            Some(bytes) => {
-                let mut plain = Vec::with_capacity(bytes.len());
-                self.opens.take(self.reply.status.to_string().as_bytes(), &bytes, &mut plain).map_err(|changed| NoPart::of(Lacks::Secret, changed))?;
-                Ok(Some(plain))
+        match self.first.take() {
+            Some(first) => Ok(Some(first)),
+            None => heard(self.silent, self.piece()).await?,
+        }
+    }
+
+    /// The same, however long it takes.
+    async fn piece(&mut self) -> std::result::Result<Option<Vec<u8>>, NoPart> {
+        let (mut plain, opened) = (Vec::new(), self.opens.opened());
+        while let Some(bytes) = self.reply.chunk().await.map_err(NoPart::failed)? {
+            self.opens.take(self.reply.status.to_string().as_bytes(), &bytes, &mut plain).map_err(|changed| NoPart::of(Lacks::Secret, changed))?;
+            if self.opens.opened() > opened {
+                return Ok(Some(plain));
             }
-            None if self.opens.whole() => Ok(None),
-            None => Err(NoPart::peers("the reply was cut short within what its reader sealed".to_string())),
+        }
+        match self.opens.whole() {
+            true => Ok(None),
+            false => Err(NoPart::peers("the reply was cut short within what its reader sealed".to_string())),
         }
     }
 
@@ -2436,6 +2462,98 @@ mod tests {
         let (gave, ended) = given(part_of(&asked, here).await.0.unwrap()).await;
         assert!(asked_again(&ended.expect("a part that was lost")) && lines(&gave) == lines(&batches[..1]));
         assert_eq!((began.elapsed(), counted(&asked)), (2 * soon + silent, vec![("silent", 1)]));
+    }
+
+    /// What `takes` gives, as it comes through somebody between the two
+    /// readers: which reader it is at once, and of a part's reply the head
+    /// when `head` has gone by and then a byte at a time, each `every` after
+    /// the one before.
+    fn drips(takes: Takes, head: Duration, every: Duration) -> Takes {
+        Arc::new(move |request| {
+            let (whose, coming) = (request.method() == hyper::Method::GET, takes(request));
+            Box::pin(async move {
+                let reply = coming.await;
+                if whose {
+                    return reply;
+                }
+                tokio::time::sleep(head).await;
+                let (parts, body) = reply.into_parts();
+                let bytes = http_body_util::BodyStream::new(body).flat_map(|frame| futures::stream::iter(frame.unwrap().into_data().unwrap_or_default().to_vec()));
+                let slow = bytes.then(move |byte| async move {
+                    tokio::time::sleep(every).await;
+                    Ok::<_, Fault>(Frame::data(Bytes::from(vec![byte])))
+                });
+                hyper::Response::from_parts(parts, BodyExt::boxed_unsync(http_body_util::StreamBody::new(slow)))
+            })
+        })
+    }
+
+    /// Bytes are no word of a peer's until a piece that it sealed has come
+    /// whole: somebody between the two readers who lets the true reply by a
+    /// byte at a time, or begins a piece and never ends it, or gives a head
+    /// and nothing after, keeps a part no longer than a peer that is silent.
+    /// A peer whose pieces come slowly, each whole in that time, is waited
+    /// for.
+    #[tokio::test(start_paused = true)]
+    async fn a_part_is_lost_when_no_whole_piece_comes_of_its_peer_for_a_while() {
+        tokio::time::timeout(Duration::from_secs(3_600), no_whole_piece_comes()).await.expect("no part is waited for without an end");
+    }
+
+    async fn no_whole_piece_comes() {
+        let (silent, soon, now) = (Duration::from_secs(3), Duration::from_millis(500), Duration::ZERO);
+        let asks = |takes: Takes| {
+            let peers = Peers::of(THEIRS.as_bytes()).unwrap();
+            Arc::new(Asks::of(vec![("a reader of the test".to_string(), Client::within(takes, None))], &peers, 0, Duration::from_secs(60)).silent_for(Some(silent)))
+        };
+        let counted = |asks: &Asks| -> Vec<(&str, u64)> { Lacks::ALL.iter().zip(asks.not_given()).filter(|(_, count)| *count > 0).map(|(lacks, count)| (lacks.name(), count)).collect() };
+        let ((frames, batches), there) = (reply(), crate::forms::frame_of_one_there());
+        let here = vec![batches[1].clone()];
+        // The first piece of the true reply, the columns, takes longer than that to come. So does one that is
+        // made up and says that it is long; and a head that comes late is no word either.
+        let whose = answering(says(200, "it begins"));
+        let made: Takes = Arc::new(move |request| {
+            let whose = whose(request);
+            Box::pin(async move {
+                let (parts, body) = whose.await.into_parts();
+                let body = body.collect().await.unwrap().to_bytes();
+                let long = [&200_000u32.to_le_bytes()[..], &[b'x'; 200_000]].concat();
+                let body = if parts.headers.get(hyper::header::CONTENT_TYPE).is_some_and(|is| is == SEALED) { Bytes::from(long) } else { body };
+                hyper::Response::from_parts(parts, http_body_util::Full::new(body).map_err(|never| match never {}).boxed_unsync())
+            })
+        });
+        let whole = || stops(frames.clone(), now, true);
+        for (name, takes) in [
+            ("the true reply", drips(whole(), now, Duration::from_millis(20))),
+            ("one never ended", drips(made, now, Duration::from_secs(2))),
+            ("a late head", drips(whole(), silent - soon, Duration::from_millis(2))),
+        ] {
+            let (asks, began) = (asks(takes), tokio::time::Instant::now());
+            let why = part_of(&asks, here.clone()).await.0.err().unwrap_or_else(|| panic!("{name}: there was a part"));
+            assert!(why.contains("nothing came of it for 3 s"), "{name}: {why}");
+            assert_eq!(began.elapsed(), silent, "{name}");
+        }
+        // It says that it is there, each time whole, and its columns come; then a piece of its rows does not:
+        // the part is run here.
+        let every = Duration::from_millis(5);
+        let tag = 20;
+        let took = |frames: &[Bytes]| every * frames.iter().map(|frame| frame.len() + tag).sum::<usize>() as u32;
+        let long = Bytes::from([&there[..], &frames[1][..]].concat().repeat(4));
+        assert!(took(&frames[..1]) < silent && took(&[there.clone()]) < silent && took(&[long.clone()]) > silent);
+        let slow = [vec![there.clone(); 40], vec![frames[0].clone(), long]].concat();
+        let before = took(&slow[..41]);
+        let (asked, began) = (asks(drips(stops(slow, now, true), now, every)), tokio::time::Instant::now());
+        let (exec, divided) = part_of(&asked, here.clone()).await;
+        assert_eq!(began.elapsed(), before);
+        let (gave, ended) = given(exec.unwrap()).await;
+        assert!(ended.is_none() && before > silent, "{ended:?}");
+        assert_eq!((began.elapsed(), lines(&gave), divided.here.load(Relaxed), counted(&asked)), (before + silent, lines(&here), 1, vec![("silent", 1)]));
+        // And one whose every piece comes whole in the time is a part, however long all of them take.
+        let slow = [vec![there; 40], frames.clone()].concat();
+        let (asked, began) = (asks(drips(replies(slow.clone(), slow.len()), now, every)), tokio::time::Instant::now());
+        let (exec, divided) = part_of(&asked, here).await;
+        let (gave, ended) = given(exec.unwrap()).await;
+        assert!(ended.is_none(), "{ended:?}");
+        assert_eq!((began.elapsed(), lines(&gave), divided.here.load(Relaxed), counted(&asked)), (took(&slow), lines(&batches), 0, vec![]));
     }
 
     /// The time a peer may be silent is over while this reader's own

@@ -362,6 +362,11 @@ impl Opens {
         Ok(())
     }
 
+    /// How many pieces were opened.
+    pub(crate) fn opened(&self) -> u64 {
+        self.nth
+    }
+
     /// Whether what came ends where a piece does.
     pub(crate) fn whole(&self) -> bool {
         self.held.is_empty()

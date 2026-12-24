@@ -1961,6 +1961,10 @@ there are parts.
   taken to be gone: its machine is, or it stands still, or the network
   between the two is cut, or every thread it answers parts with, or every
   thread it answers its own askers with, is in a turn that does not end.
+  What counts is a piece of its reply that has come whole and is sealed by
+  it, not bytes of one: a piece is 256 KiB at the most, so a network that
+  carries less than some 90 KiB a second to one part has the reader answer
+  alone.
   The part is lost then, as below: the question has waited no longer than
   that for the reader, and those that follow are asked of the others only. A
   reader that was not reached or fell silent is asked every 5 seconds, aside
@@ -2070,7 +2074,7 @@ At `/metrics`, of what a reader asked of its peers:
 | `siglake_query_questions_in_parts` | questions it asked in parts |
 | `siglake_query_parts_asked` | the parts of those that it asked of peers: all but its own |
 | `siglake_query_parts_run_here` | those of them it ran itself in a peer's place. Against `parts_asked`, this is how often the peers do not give what they are asked for: some while readers are replaced or one is full, none otherwise |
-| `siglake_query_parts_not_given{why="..."}` | parts that a peer did not give, or not all of, by why. Of the question: `question` (a mistake in it), `memory` (it may hold no more, there or here). Of the peer: `away` (not reached), `silent` (nothing came of it), `certificate` (no TLS session with it), `secret` (one of the two does not show the other that it has the deployment's secret, or was given none, or what came was not sealed by it), `busy` (no place, or not ready), `refused` (another release, or it does not have the table, or not at that version), `time` (the question's time was over there), `failed` (anything else) |
+| `siglake_query_parts_not_given{why="..."}` | parts that a peer did not give, or not all of, by why. Of the question: `question` (a mistake in it), `memory` (it may hold no more, there or here). Of the peer: `away` (not reached), `silent` (nothing came of it, or no whole piece), `certificate` (no TLS session with it), `secret` (one of the two does not show the other that it has the deployment's secret, or was given none, or what came was not sealed by it), `busy` (no place, or not ready), `refused` (another release, or it does not have the table, or not at that version), `time` (the question's time was over there), `failed` (anything else) |
 | `siglake_query_parts_lost` | parts lost when some of their rows had been taken, or that the reader could not run in the peer's place: each a question asked again of this reader alone, or failed |
 
 And of what it answered for them:
