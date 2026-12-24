@@ -271,7 +271,7 @@ pub fn scratch_dir(name: &str) -> std::path::PathBuf {
 }
 
 pub fn asked(max_rows: Option<u64>) -> Asked {
-    Asked { query: "select a, b from t".into(), max_rows, timeout: Some(Duration::from_secs(5)) }
+    Asked { query: "select a, b from t".into(), values: Vec::new(), max_rows, timeout: Some(Duration::from_secs(5)) }
 }
 
 pub fn call(id: u64, name: &str, arguments: Value) -> Value {

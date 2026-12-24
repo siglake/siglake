@@ -15,6 +15,9 @@ use crate::out::Sink;
 #[derive(Debug, Clone)]
 pub struct Asked {
     pub query: String,
+    /// What it names as `$1`, `$2`, in that order: sent beside the SQL and
+    /// never as a part of it.
+    pub values: Vec<serde_json::Value>,
     /// The most rows of the answer; `None` sets no most.
     pub max_rows: Option<u64>,
     /// After which the reader gives the question up.
@@ -25,6 +28,10 @@ impl Asked {
     pub fn body(&self) -> Vec<u8> {
         let mut body = serde_json::Map::new();
         body.insert("query".into(), self.query.clone().into());
+        // A reader before 1.0.3 refuses the key: it is sent where it says anything.
+        if !self.values.is_empty() {
+            body.insert("values".into(), self.values.clone().into());
+        }
         if let Some(rows) = self.max_rows {
             body.insert("max_rows".into(), rows.into());
         }
@@ -898,7 +905,7 @@ pub async fn ready(client: &Client) -> Result<Result<(), String>, Failure> {
 /// when the question could not be asked. A reader says them to every asker
 /// who takes them, so `Some(false)` is something on the way that drops them.
 pub async fn trailers_arrive(client: &Client) -> Option<bool> {
-    let asked = Asked { query: "select 1 as one".into(), max_rows: Some(1), timeout: Some(Duration::from_secs(10)) };
+    let asked = Asked { query: "select 1 as one".into(), values: Vec::new(), max_rows: Some(1), timeout: Some(Duration::from_secs(10)) };
     let mut reply = send(client, http::Method::POST, "/api/v1/sql", Some(Form::Csv.accept()), Some(&asked.body()), true, 0).await.ok()?;
     if reply.content_type() != Form::Csv.accept() {
         return None;
@@ -1094,12 +1101,12 @@ mod tests {
 
     #[test]
     fn a_question_is_the_three_keys_and_no_other() {
-        let asked = Asked { query: "select 1".into(), max_rows: Some(0), timeout: Some(Duration::from_millis(1500)) };
+        let asked = Asked { query: "select 1".into(), values: Vec::new(), max_rows: Some(0), timeout: Some(Duration::from_millis(1500)) };
         let body: serde_json::Value = serde_json::from_slice(&asked.body()).unwrap();
         assert_eq!(body, serde_json::json!({"query": "select 1", "max_rows": 0, "timeout_ms": 1500}));
-        let bare = Asked { query: "select \"a\"\n".into(), max_rows: None, timeout: None };
+        let bare = Asked { query: "select \"a\"\n".into(), values: Vec::new(), max_rows: None, timeout: None };
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&bare.body()).unwrap(), serde_json::json!({"query": "select \"a\"\n"}));
-        let short = Asked { query: "x".into(), max_rows: None, timeout: Some(Duration::from_micros(10)) };
+        let short = Asked { query: "x".into(), values: Vec::new(), max_rows: None, timeout: Some(Duration::from_micros(10)) };
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&short.body()).unwrap()["timeout_ms"], 1, "the reader takes no 0");
     }
 

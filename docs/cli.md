@@ -195,6 +195,8 @@ from standard input. What a question may say is the reader's to tell
 |---|---|
 | `--format <form>` | `table`, `csv`, `json`, `ndjson`, `arrow`, `parquet` |
 | `-o, --output <file>` | write the answer to a file; the file is there only if the answer is whole (below). `-o -` is standard output, as without it |
+| `--value <text>` | a value the question names as `$1`, and with each one more `$2`, `$3` (below) |
+| `--values <json>` | all of them as one list: `'["cart", 20, null]'` |
 | `--max-rows <n\|all>` | the most rows of the answer |
 | `--timeout <time\|none>` | give the question up after `30s`, `500ms`, `2m` |
 | `--retry <n>` | times to ask again when the reader says to (busy, or its catalog or store away); 2 unless said |
@@ -202,6 +204,22 @@ from standard input. What a question may say is the reader's to tell
 | `--max-cell-width <n>` | the widest a table's cell is shown |
 | `--stats` | say on standard error how many rows there were and what answering took |
 | `-q, --quiet` | say nothing on standard error but failures |
+
+**Values** go beside the SQL and are never read as SQL, so a script need not
+quote what it was given:
+
+```bash
+siglake sql 'select count(*) from acme.logs where service_name = $1' --value "$SERVICE"
+siglake sql 'select body from acme.logs where severity_number >= $1 limit $2' --values '[17, 20]'
+```
+
+Each `--value` is a text, one that looks like a number among them; for a
+number, `true`, `false` or `null` give the list in JSON. Write the question
+in single quotes: within double quotes a shell puts its own `$1` there.
+`siglake explain` takes them too. Which places take a value, and how a time
+is sent, is in
+[docs/sql-endpoint.md](sql-endpoint.md#values-beside-the-sql). A reader
+before 1.0.3 refuses a question with values, as kind `request`.
 
 **The form**, unless said: a table on a terminal; **CSV** where standard
 output is not one; with `-o`, what the file's name says (`.csv`, `.json`,

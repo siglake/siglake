@@ -19,13 +19,74 @@ Authorization: Bearer <token>        only where the reader has tokens
 | key | | |
 |---|---|---|
 | `query` | text, required | one SQL statement |
+| `values` | a list of texts, numbers, `true`, `false` and `null` | what the statement names as `$1`, `$2` and so on: [below](#values-beside-the-sql) |
 | `max_rows` | whole number, 0 or more | the most rows of the answer; the rest are left out and the answer says so |
 | `timeout_ms` | whole number above 0 | give the question up after this long |
 
 `max_rows` and `timeout_ms` take less than the reader gives, never more: a
 value above the reader's own is the reader's own. A key that is not one of
-the three is refused, and not passed over: a limit misspelt would be no
+the four is refused, and not passed over: a limit misspelt would be no
 limit.
+
+### Values beside the SQL
+
+A question that a program makes of what a person typed is best sent in two
+parts, the SQL and the values, with each value named where it belongs:
+
+```json
+{"query": "select timestamp, body from acme.logs where service_name = $1 and word_terms(body, $2) and timestamp >= $3 order by timestamp desc limit $4",
+ "values": ["cart", "o'neil", "2026-12-24T07:00:00Z", 100]}
+```
+
+`$1` is the first of the list. One may be named more than once, and in any
+order. A value is never read as SQL: the statement is parsed with the
+places empty, and the values are put into what was parsed. So a value may
+hold a quote, a semicolon, a comment, `$1` or a zero byte, and is compared
+and returned as it was sent, with nothing to escape.
+
+To everything after that, the question is the one with its values written
+out as literals. It is answered by the same indexes, a function that takes
+a literal takes a value, the plan (`/api/v1/explain`) shows it in its
+place, and the bounds on a question ([below](#what-a-question-may-take))
+count what it holds. Its length counts too, each time it is named: a
+question that would be longer written out than one may be
+(`--max-question-bytes`) is refused (413).
+
+| sent as | is in SQL |
+|---|---|
+| a text | a quoted text |
+| a whole number | `BIGINT`, and above 9,223,372,036,854,775,807 an unsigned number of 64 bits |
+| a number with a fraction or an exponent, and a whole one of more than 64 bits | `DOUBLE` |
+| `true`, `false`, `null` | the same |
+
+**A time** has no kind of its own in JSON. Send it as text, as RFC 3339
+has it (`2026-12-24T07:00:00Z`): compared with a column of times it is a
+time, as a quoted text is. Where nothing says that it is one, say so:
+`timestamp $1`, or `cast($1 as timestamp)`. So with an interval:
+`interval $1` with `"5 minutes"`. Of a column that is a whole number of
+nanoseconds (`timestamp_ns`) a whole number is sent, and a program whose
+numbers are floats keeps 53 bits of it, which a time in nanoseconds
+does not fit: send it as text there and write `cast($1 as bigint)`.
+
+What is refused, each with 400 and words that say which value it is:
+
+- **Too few and too many** (kind `question`). `$3` with two values sent,
+  and a value that the question does not name. Within quotes `'$1'` is
+  text and names nothing.
+- **A list or an object** (kind `request`). Name each value by itself:
+  `service_name in ($1, $2, $3)`.
+- **A value that cannot be what it is put for** (kind `question`): a text
+  after `limit`, a word compared with a number. The words are the engine's,
+  and after them what kind each value was.
+- **A place where SQL takes no value** (kind `question`): the name of a
+  table, of a column or of a type, an alias, and a value alone as what to
+  `order by` or `group by`, where a number is the place of a column. An
+  expression that has a value in it is taken there:
+  `group by date_bin($1, timestamp)`.
+- **Another way to name one** (kind `question`): `?`, `:1`, `$name`.
+
+`siglake sql` and `siglake explain` send them with `--value` and `--values`
+([cli.md](cli.md#asking)).
 
 `POST /api/v1/explain` takes the same body and replies with the plan as
 text. It reads no row, but for the one kind of question said below.

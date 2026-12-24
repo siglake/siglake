@@ -381,8 +381,12 @@ pub fn asks(statement: &Statement) -> Result<()> {
 
 /// [`within`], for a question of `state`.
 pub fn held_to(state: &SessionState, sql: &str) -> Result<()> {
-    let dialect = dialect_from_str(state.config_options().sql_parser.dialect.to_string());
-    within(sql, dialect.as_deref().unwrap_or(&GenericDialect {}))
+    within(sql, dialect_of(state).as_ref())
+}
+
+/// The dialect that the questions of `state` are read by.
+pub(crate) fn dialect_of(state: &SessionState) -> Box<dyn Dialect> {
+    dialect_from_str(state.config_options().sql_parser.dialect.to_string()).unwrap_or_else(|| Box::new(GenericDialect {}))
 }
 
 /// Refuse `sql` where it may be parsed or planned to something deeper than a
@@ -475,6 +479,8 @@ pub fn within(sql: &str, dialect: &dyn Dialect) -> Result<()> {
                 }
             }
             Token::Number(..) | Token::SingleQuotedString(_) | Token::EscapedStringLiteral(_) | Token::DollarQuotedString(_) => value = true,
+            // The place of a value that is sent apart is a value ([`crate::values`]). A `?` stands over what is before it.
+            Token::Placeholder(place) if place.starts_with('$') => value = true,
             Token::Comma => level.next(),
             Token::LParen | Token::LBracket | Token::LBrace => {
                 let positions = level.positions + i32::from(after_position);

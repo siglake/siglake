@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.3, not yet released
+
+### New
+
+- **Values are sent beside the SQL.** A question names them `$1`, `$2`, and
+  a fourth key of the request has them in that order: `"values": ["cart",
+  20]`. A program that made a question of what a person typed had to quote
+  it into the SQL, and a value that was quoted wrong was SQL. A value sent
+  so is never read as SQL, whatever it holds. The question is planned,
+  answered by the indexes and held to every bound as the same question
+  with its values written out. `POST /api/v1/explain` takes them, and
+  `siglake sql` and `siglake explain` with `--value` and `--values`. Too
+  few, too many, and one that cannot stand where it is named are refused
+  (400) by its name ("Values beside the SQL" in docs/sql-endpoint.md).
+
 ## 1.0.2, not yet released
 
 ### Moving from 1.0.1
