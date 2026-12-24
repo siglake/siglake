@@ -1,0 +1,96 @@
+"""Does one asker end a reader? Every step that may double, under each last select, at the largest size that is not refused: how long does it take, and what does the reader hold?
+
+    python3 ends.py PROGRAMS OUT --table URL --cells varies:max,varies:order,one:max2
+
+A refusal costs nothing, so the largest size that passes is found by halving, each try given up after a moment; then that size is asked alone of a fresh reader and let run. What is
+smaller holds less. To be run with nothing else on the machine: what runs beside a question slows its growth, and a bound that looks from time to time then sees it in time.
+ways.py goes no further than the first fault, and so not to the size after one that took 5 GiB, which is the one that matters. `varies`: a column of several values in every file;
+`one`: of one value in each file, which a scan puts in as a constant.
+"""
+import argparse
+import json
+import os
+
+import base
+import ways
+
+LASTS = {
+    "max": "select max(a) as n from @",
+    "min": "select min(a) as n from @",
+    "order": "select a from @ order by a limit 5",
+    "max2": "select max(a) as n, max(b) as m from @",
+    "order2": "select a, b from @ order by b, a limit 5",
+    "flag": "select count(*) as n from (select a = 1 as f from @) q where f",
+    "field": "select count(*) as n from (select named_struct('x', a) as s from @) q where s['x'] = 1",
+    "distinct": "select count(distinct a) as n from @ where a is not null",
+}
+FIRST = "select severity_number as a, severity_number + 1 as b from logs"
+COLUMNS = {"varies": FIRST, "one": "select trace_flags as a, timestamp_ns as b from logs"}
+
+
+def question(step, column, last, n):
+    sql = ways.question({"steps": [step], "last": LASTS[last], "shut": "a = 1", "plain": False}, n)
+    assert FIRST in sql
+    return sql.replace(FIRST, COLUMNS[column])
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("programs")
+    p.add_argument("out")
+    p.add_argument("--table", required=True)
+    p.add_argument("--cells", default="varies:max,varies:order,one:max2,one:order2,varies:flag,varies:max2,varies:order2,one:max,one:order,one:flag,varies:field,varies:distinct,one:field,one:distinct,varies:min,one:min")
+    p.add_argument("--forms", default="doubling", choices=["doubling", "others"])
+    p.add_argument("--also", action="append", default=[], help="one more step's form")
+    p.add_argument("--only", help="forms with this in them")
+    p.add_argument("--most", type=int, default=64, help="the largest size tried")
+    p.add_argument("--large", type=float, default=2.5, help="GiB from which on a cell is named at the end")
+    p.add_argument("--seconds", type=float, default=60)
+    p.add_argument("--limit", default="8G")
+    p.add_argument("--flags", default="", help="more for the reader, with blanks between")
+    p.add_argument("--port", type=int, default=28900)
+    args = p.parse_args()
+    os.makedirs(args.out, exist_ok=True)
+    forms = args.also + (ways.SEVERAL + ways.TEXTS if args.forms == "doubling" else ways.ONCE)
+
+    def fresh():
+        return base.Reader(args.programs, f"ends{args.port}", args.port, {"logs": args.table}, limit=args.limit, flags=args.flags.split())
+
+    named, count = [], 0
+    with open(f"{args.out}/ends.jsonl", "a") as f:
+        for cell in args.cells.split(","):
+            column, last = cell.split(":")
+            for form in forms:
+                if args.only and args.only not in form:
+                    continue
+                step, reader, passes, refused, said = f"select {form} as a, b from @", fresh(), 0, args.most + 1, ""
+                while refused - passes > 1:
+                    n = args.most if refused > args.most and not passes else (passes + refused) // 2
+                    a = reader.ask(question(step, column, last, n), seconds=0.3)
+                    if a.status == 400:
+                        refused, said = n, a.body.decode(errors="replace")
+                    else:
+                        passes = n
+                        if a.status != 200:  # what is left of it is not the next one's
+                            reader.program.stop()
+                            reader.start()
+                out = {"cell": cell, "form": form, "passes": passes, "refused": refused if refused <= args.most else None, "said": "" if "too large" in said else said[:160]}
+                reader.stop()
+                if passes:
+                    reader = fresh()
+                    a = reader.ask(question(step, column, last, passes), seconds=args.seconds)
+                    out.update({"status": a.status, "seconds": round(a.seconds, 1), "cpu": a.cpu and round(a.cpu, 1), "gib": a.peak and round(a.peak / base.GIB, 2)})
+                    if a.status not in (200, "ENDED"):
+                        out["said"] = a.body[:160].decode(errors="replace")
+                    if a.status in ("ENDED", 507) or (a.peak or 0) > args.large * base.GIB:
+                        named.append(out)
+                    reader.stop()
+                count += 1
+                f.write(json.dumps(out) + "\n")
+                f.flush()
+                print(json.dumps(out), flush=True)
+    print(json.dumps({"cells": count, "ended, or a 507": sum(x["status"] in ("ENDED", 507) for x in named), "named": named}), flush=True)
+
+
+if __name__ == "__main__":
+    main()
