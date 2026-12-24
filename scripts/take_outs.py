@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""take_outs.py [--list] [--part N/M] [<name> ...]: what the tests are there to catch, tried.
+"""take_outs.py [--list | --find] [--part N/M] [<name> ...]: what the tests are there to catch, tried.
 
 A take-out is one change of the product that a test is there to catch: a guard left out, a count gone
 wrong, a rule turned round. scripts/take_outs.json holds them, each with the file it changes and what is
@@ -20,13 +20,18 @@ is ended from outside, as a job is at its time limit, has said which take-out it
 interrupted, it ends what it had started and says so itself (`ENDED`), with how many it had judged.
 
     scripts/take_outs.py --list                            every take-out and what is to notice it
+    scripts/take_outs.py --find                            whether each still has its text and its tests: at once
     scripts/take_outs.py a-pack-is-stored-and-not-named    one, or several, by name
     scripts/take_outs.py --part 2/8                        every eighth of the list, from the second
     scripts/take_outs.py                                   all of them: hours
 
 Each costs a build of what it changed, minutes on a machine of four processors, so all of them are a job
-of their own, once a week (.github/workflows/take-outs.yml), and no part of what a change is held to.
+of their own, started by hand (.github/workflows/take-outs.yml), and no part of what a change is held to.
 When you write a test for a rule, write the take-out that shows the test bites, and try it by its name.
+
+What a change is held to is `--find`, which builds nothing: the text of every take-out is in its file once,
+and what is to notice it is there by name. It says all that are not, so that the change that moves a rule or
+names a test anew takes the take-outs with it.
 
 An entry of scripts/take_outs.json:
 
@@ -45,12 +50,12 @@ An entry of scripts/take_outs.json:
 The catalog's tests and the part `workspace` need a Postgres (SIGLAKE_TEST_CATALOG): a take-out that only
 they notice does not hold without one, and it is said at the start when none is named.
 
-Exit status 0 when every take-out held, 1 when one went wrong, 2 when the tree as it is does not pass or
+Exit status 0 when every take-out held (or was found), 1 when one went wrong (or was not), 2 when the tree as it is does not pass or
 the list cannot be read. The tree is left as it was, also when this is interrupted or told to end. What
 is under target/ was last built with a change in it: cargo builds the tests again by itself, and the
 programs are built again here, as the tree is, when a take-out had them built and this came to its end.
 """
-import argparse, json, os, pathlib, shlex, shutil, signal, subprocess, sys, time
+import argparse, json, os, pathlib, re, shlex, shutil, signal, subprocess, sys, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 LIST = ROOT / "scripts" / "take_outs.json"
@@ -170,17 +175,48 @@ def as_it_is(takes):
     return None
 
 
+def placed(take):
+    """The file a take-out changes, as it stands, and None; or None, and why the change cannot be made."""
+    try:
+        with open(ROOT / take["file"], encoding="utf-8", newline="") as it:
+            whole = it.read()
+    except (OSError, UnicodeError) as err:
+        return None, f"its file {take['file']} is not read, so its text is not there once: {err}"
+    times = whole.count(text(take["old"]))
+    if times != 1:
+        return None, f"its text is in {take['file']} {times} times, not once"
+    return whole, None
+
+
+def found(takes):
+    """What is the matter with `takes` that can be seen without a build: a line for each take-out whose text
+    is not in its file once, and for each name of a test, a part or a command that is not in the tree."""
+    tests = "\n".join(path.read_text(encoding="utf-8") for crate in ("src", "query/src", "client/src") for path in sorted((ROOT / crate).rglob("*.rs")))
+    tests = set(re.findall(r"\bfn (\w+)", tests))
+    parts = re.search(r"^PARTS = \{(.*)\}$", (ROOT / "scripts" / "end_to_end.py").read_text(encoding="utf-8"), re.M)
+    parts = set(re.findall(r'"(\w+)":', parts.group(1))) if parts else set()
+    matter = []
+    for take in takes:
+        _, why = placed(take)
+        matter += [f"{take['name']}: {why}"] if why else []
+        kind, what = take["by"].partition(":")[0].strip(), take["by"].partition(":")[2]
+        if kind == "run":
+            there = lambda name: (ROOT / name).is_file()
+            names = shlex.split(what)[:1]
+        else:
+            there = (lambda name: name in parts) if kind == "end-to-end" else (lambda name: any(name.rpartition("::")[2] in test for test in tests))
+            names = what.split()
+        matter += [f"{take['name']}: nothing is named {name}, which is to notice it ({kind})" for name in names if not there(name)]
+    return matter
+
+
 def tried(take):
     """One take-out: whether it held, and what to say of it."""
     path = ROOT / take["file"]
-    try:
-        with open(path, encoding="utf-8", newline="") as it:
-            whole = it.read()
-    except (OSError, UnicodeError) as err:
-        return False, f"its file {take['file']} is not read, so its text is not there once: {err}"
+    whole, why = placed(take)
+    if why:
+        return False, why
     old, new = text(take["old"]), text(take["new"])
-    if whole.count(old) != 1:
-        return False, f"its text is in {take['file']} {whole.count(old)} times, not once"
     try:
         with open(path, "w", encoding="utf-8", newline="") as it:
             it.write(whole.replace(old, new))
@@ -198,6 +234,7 @@ def tried(take):
 def main():
     asked = argparse.ArgumentParser(description="Try the take-outs of scripts/take_outs.json: see the head of this file.")
     asked.add_argument("--list", action="store_true", help="say every take-out and what is to notice it, and try none")
+    asked.add_argument("--find", action="store_true", help="say which take-outs no longer have their text in the tree once, or nothing of the name that is to notice them, and try none")
     asked.add_argument("--part", metavar="N/M", help="the take-outs whose place in the list is N of every M")
     asked.add_argument("names", nargs="*", help="the take-outs to try: all where none is named")
     asked = asked.parse_args()
@@ -231,6 +268,10 @@ def main():
         for take in takes:
             print(f"{take['name']}\n    {take['file']}, by {take['by']}")
         return 0
+    if asked.find:
+        matter = found(takes)
+        print("\n".join(matter + [f"{len(takes)} take-outs: " + (f"{len(matter)} things are not in the tree: write each take-out again where its rule is now, or take it out with the rule (the head of this script)" if matter else "all found")]), flush=True)
+        return 1 if matter else 0
     # Told to end, the file being changed is put back first: the same road as an interrupt's.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     if not os.environ.get("SIGLAKE_TEST_CATALOG"):

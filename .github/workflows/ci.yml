@@ -42,6 +42,10 @@ jobs:
       REFUSE_WARNINGS: "target.'cfg(all())'.rustflags=['-Dwarnings']"
     steps:
       - uses: actions/checkout@v4
+      - name: Every take-out finds its text
+        # A take-out is a change of the product that a test is there to catch (scripts/take_outs.json). None is
+        # tried here, which takes hours: this says at once which of them a change has moved.
+        run: scripts/take_outs.py --find
       - name: What the build needs
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang protobuf-compiler
       - name: The compiler rust-toolchain.toml names

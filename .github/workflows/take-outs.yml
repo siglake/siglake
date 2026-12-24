@@ -1,18 +1,21 @@
 name: take-outs
 
-# Once a week, and when it is asked for: every take-out of scripts/take_outs.json, tried by
-# scripts/take_outs.py. A take-out is one change of the product that a test is there to catch. The job
-# fails when a test no longer notices one, and when a take-out's text is no longer in the product: the
-# script's own head says what to do then.
+# When it is asked for, by hand: every take-out of scripts/take_outs.json, tried by scripts/take_outs.py.
+# A take-out is one change of the product that a test is there to catch. The job fails when a test no
+# longer notices one, and when a take-out's text is no longer in the product: the script's own head says
+# what to do then.
 #
-# It is not run for a pull request. Each take-out costs a build of what it changed, and all of them take
+# It is not run for a pull request, which is held only to every take-out's text being there still (a step of
+# ci.yml). Each take-out costs a build of what it changed, and all of them take
 # hours of a runner, so they are tried in parts beside each other, each part on a runner of its own with
 # the Postgres the catalog's tests need.
 on:
-  schedule:
-    # Saturdays, 03:17 UTC.
-    - cron: '17 3 * * 6'
   workflow_dispatch:
+
+# One run at a time of a branch: a second waits for the first, which is not ended for it.
+concurrency:
+  group: take-outs-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
