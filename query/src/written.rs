@@ -665,7 +665,7 @@ fn held_in(expr: &Expr, within: &[(f64, f64)]) -> (f64, f64) {
             "make_array" | "array_append" | "array_prepend" => (all(), most().0),
             "array_element" | "get_field" | "map_extract" => (most().1, most().1),
             // A number, or a few letters.
-            "character_length" | "octet_length" | "bit_length" | "strpos" | "ascii" | "levenshtein" | "cardinality" | "array_length" | "array_position" | "md5" | "sha224" | "sha256" | "sha384" | "sha512" => (1.0, 1.0),
+            "character_length" | "octet_length" | "bit_length" | "strpos" | "ascii" | "levenshtein" | "cardinality" | "array_length" | "array_position" | "md5" | "digest" | "sha224" | "sha256" | "sha384" | "sha512" => (1.0, 1.0),
             // Two digits for each byte.
             "encode" => (2.0 * most().0, 1.0),
             _ => most(),
@@ -2232,6 +2232,10 @@ mod tests {
         for step in ["select a || a as a, b from PREV", "select concat(a, a) as a, b from PREV", "select [a, a] as a, b from PREV"] {
             let sql = withs(20, step, "select count(*), max(b) from LAST where b > 0");
             assert_eq!(said(&if step.contains("[") { sql } else { sql.replacen("value as a", "value::varchar as a", 1) }), "", "{step}");
+        }
+        // A digest is as long whatever it is made of.
+        for step in ["select md5(a || a) as a, b from PREV", "select encode(sha256(a || a), 'hex') as a, b from PREV", "select encode(digest(a || a, 'blake3'), 'hex') as a, b from PREV"] {
+            assert_eq!(said(&withs(16, step, "select max(a) from LAST").replacen("value as a", "value::varchar as a", 1)), "", "{step}");
         }
         // Forty that hold it once, or a value of their own.
         for step in ["select a + a as a, b from PREV", "select [a, a][1] as a, b from PREV", "select length(a || a)::varchar as a, b from PREV", "select (a || a) = 'x' as c, a, b from PREV", "select a || 'x' as a, b from PREV"] {

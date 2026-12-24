@@ -33,7 +33,10 @@ aws-lc-rs = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
-datafusion = { version = "56", default-features = false, features = ["parquet", "sql", "datetime_expressions", "regex_expressions", "string_expressions", "unicode_expressions", "nested_expressions"] }
+# Each family of functions that a question may call is named here: two of them
+# (`math_expressions`, `encoding_expressions`) came only by the defaults of
+# another crate of DataFusion's, which its next version may not have.
+datafusion = { version = "56", default-features = false, features = ["parquet", "sql", "datetime_expressions", "regex_expressions", "string_expressions", "unicode_expressions", "nested_expressions", "math_expressions", "encoding_expressions", "crypto_expressions"] }
 futures = "0.3"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }

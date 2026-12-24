@@ -14,6 +14,10 @@
   `siglake sql` and `siglake explain` with `--value` and `--values`. Too
   few, too many, and one that cannot stand where it is named are refused
   (400) by its name ("Values beside the SQL" in docs/sql-endpoint.md).
+- **Digests in SQL**: `md5`, `sha224`, `sha256`, `sha384` and `sha512`, and
+  `digest(text, 'blake3')`, which takes `blake2b`, `blake2s` and each of
+  the others by name. Of text or of binary, a column or a constant
+  ("Digests" in docs/sql-endpoint.md).
 
 ## 1.0.2, not yet released
 

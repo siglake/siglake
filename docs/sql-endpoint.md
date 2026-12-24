@@ -1152,6 +1152,22 @@ and earlier) is read as it is: its numbers and booleans are text in the map
 of the set's name, the three maps beside it are null, and `attribute()`
 reads it like any other.
 
+**Digests.** `md5(body)` gives text, 32 hexadecimal digits. `sha224`,
+`sha256`, `sha384` and `sha512` give binary, which JSON and CSV show as
+lowercase hex; `encode(sha256(body), 'hex')` is text in SQL too, to
+compare or to group by. `digest(body, 'blake3')` takes the algorithm by
+name: any of these, `blake2b`, `blake2s` or `blake3`. Each takes text or
+binary, and gives null for null. So two rows with one text are told
+without the text, and a value that is not to be shown is shown as its
+digest:
+
+```sql
+select md5(body) as message, count(*) from acme.logs group by 1 order by 2 desc limit 20
+```
+
+A digest hides no value that can be guessed: whoever has a list of names
+can work out the digest of each.
+
 **Long values.** A map is one column of a data file, its values one after
 another: to read the name of the model a span called is to read the
 conversation the span carries beside it. So where long values are most of
