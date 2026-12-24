@@ -447,11 +447,12 @@ impl GroupsAccumulator for Found {
         self.counts.resize(many, 0);
         let lists = lists_of(states)?;
         let of_row = |row: usize| lists.value_offsets()[row] as usize..lists.value_offsets()[row + 1] as usize;
-        if self.groups.is_empty() {
-            // What a step hands on has none of them twice in a group.
+        if self.width == 0 && self.groups.is_empty() {
+            // What a step hands on has none of them twice in a group. Not for ids:
+            // a set of them would be of other sizes ever after, and many alike
+            // hold more together.
             let (from, values) = (lists.value_offsets()[0] as usize, many_in(states)?);
-            let text = if self.width == 0 { crate::made::bytes_of(&lists.values().slice(from, values)) } else { 0 };
-            self.grow(values, text)?;
+            self.grow(values, crate::made::bytes_of(&lists.values().slice(from, values)))?;
         }
         self.all(lists.values(), groups.iter().enumerate().filter(|(row, _)| lists.is_valid(*row)).flat_map(|(row, group)| of_row(row).map(|at| (at, *group))))
     }
