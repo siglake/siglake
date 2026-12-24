@@ -1338,7 +1338,7 @@ go by are not among them.
 
 | | |
 |---|---|
-| `GET /stats` | what the process has read so far, as JSON, a table at a time and in all |
+| `GET /stats` | what the process has read so far, as JSON, in all and a table at a time, of the tables it keeps: one that was let go of (`--tables-kept`) and is asked about again counts from nothing |
 | `GET /held` | what is held of the tables' files |
 | `GET /heap` | the places that hold the most of the heap, for a reader started with `SIGLAKE_HEAP_SITES` |
 | `GET /heap/allocator` | the allocator's own account of its pages |

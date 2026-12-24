@@ -2058,7 +2058,10 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   the most) and `siglake_query_memory_full_let_go` (times what the reader
   keeps was let go of for it). A reader whose scans wait for
   long, or that gives questions up for memory, wants more memory or more
-  readers beside it.
+  readers beside it. Of a reader that finds its tables through the catalog
+  `siglake_query_tables_kept` is how many of those it keeps now,
+  `_tables_kept_limit` the most it does once no question holds more
+  (`--tables-kept`), and `_tables_let_go` how many times it let go of one.
 
 ### Questions left at work
 
