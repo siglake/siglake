@@ -501,8 +501,14 @@ fn sets_of(file: &TallyFile, at: usize, terms: &[TallyTerm], words: usize) -> Re
 /// Tally `files` over `terms`, which are in byte order, with up to `threads`
 /// files worked on at once. `fields` are the columns whose every value is
 /// among the terms. `None` when the rows of some file fall into too many
-/// sets to hold: fewer terms tell fewer sets apart.
+/// sets to hold, or those of all files would take more than [`SETS_BYTES`]:
+/// fewer terms tell fewer sets apart.
 pub fn build(files: &[TallyFile], terms: &[TallyTerm], fields: Vec<String>, threads: usize) -> Result<Option<Tally>> {
+    build_within(files, terms, fields, threads, SETS_BYTES)
+}
+
+/// [`build`], with sets of no more than `sets_bytes`.
+fn build_within(files: &[TallyFile], terms: &[TallyTerm], fields: Vec<String>, threads: usize, sets_bytes: usize) -> Result<Option<Tally>> {
     ensure!(!terms.is_empty(), "a tally is of at least one term");
     ensure!(terms.windows(2).all(|pair| pair[0].term < pair[1].term), "the terms of a tally are in order");
     ensure!(terms.iter().all(|term| term.parts.len() == files.len()), "a term of a tally says what every file holds of it");
@@ -531,7 +537,7 @@ pub fn build(files: &[TallyFile], terms: &[TallyTerm], fields: Vec<String>, thre
     let mut all: Vec<&[u64]> = by_file.iter().flatten().map(|(set, _)| set.as_slice()).collect();
     all.sort_unstable();
     all.dedup();
-    if all.len() * words * 8 > SETS_BYTES {
+    if all.len() * words * 8 > sets_bytes {
         return Ok(None);
     }
     let numbers: AHashMap<&[u64], u32> = all.iter().enumerate().map(|(i, set)| (*set, i as u32)).collect();
@@ -576,6 +582,32 @@ mod tests {
         assert_eq!(read, wide);
         assert_eq!(read.choose(|holds| holds(129)), vec![false, true, false]);
         assert_eq!(read.choose(|holds| holds(64) || holds(63)), vec![false, true, true]);
+    }
+
+    /// Eight words that each row of a file holds or not, every way there is:
+    /// 256 sets, of eight bytes each.
+    #[test]
+    fn a_tally_whose_sets_take_too_much_is_not_made() {
+        let words = ["ant", "bee", "cat", "dog", "eel", "fox", "gnu", "hen"];
+        let rows = 1u32 << 14;
+        let body: Vec<String> = (0..rows)
+            .map(|row| {
+                let holds = row.wrapping_mul(2_654_435_769) >> 24;
+                words.iter().enumerate().filter(|(i, _)| holds >> i & 1 == 1).map(|(_, word)| *word).collect::<Vec<_>>().join(" ")
+            })
+            .collect();
+        let index = crate::index::seg3_index(&arrow::array::StringArray::from(body), rows as usize, crate::index::SEG3_BLOCK_BYTES).unwrap();
+        let trailer = crate::seg2::Trailer::parse(&index).unwrap();
+        let place = trailer.directory_within(index.len() as u64).unwrap();
+        let directory = crate::seg2::Directory::parse(&index[place.start as usize..place.end as usize], &trailer).unwrap();
+        let entries: Vec<Entry> = words.iter().map(|word| directory.groups[0].own_entry(word.as_bytes()).expect("a word of thousands of rows")).collect();
+        let terms: Vec<TallyTerm> = words.iter().zip(&entries).map(|(word, entry)| TallyTerm { term: word.as_bytes(), parts: vec![Some(entry)] }).collect();
+        let postings = (0, Bytes::from(index));
+        let files = [TallyFile { n_rows: rows, postings: &postings }];
+        let made = build_within(&files, &terms, Vec::new(), 1, 256 * 8).unwrap().expect("a tally");
+        assert_eq!((made.n_sets(), made.files[0].1.iter().map(|(_, rows)| rows).sum::<u32>()), (256, rows));
+        assert_eq!(build_within(&files, &terms, Vec::new(), 1, 256 * 8 - 1).unwrap(), None);
+        assert_eq!(build(&files, &terms, Vec::new(), 1).unwrap(), Some(made));
     }
 
     #[test]
