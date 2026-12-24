@@ -62,43 +62,95 @@ fn given() -> Vec<ScalarUDF> {
 /// the function asks for the room of all rows together before it looks at
 /// one, and for a length below nothing, which means no text at all, it took
 /// the room of the greatest number there is. Here such a length is 0; one
-/// that makes nothing, its text or its filling being null, is 0 too, and one
-/// that only cuts, its filling being empty, is no more than its text. What
-/// is left is made, so more of it than a column holds is refused before any
-/// is.
+/// that makes nothing, its text or its filling being null, is 0 too,
+/// whatever it was; and one that only cuts, its filling being empty, is no
+/// more than its text. What is left is made, so more bytes of it than a
+/// column holds are refused before any is: the length counts characters, and
+/// one of a filling may be four bytes.
 fn padded_to(name: &str, args: &[ColumnarValue], rows: usize) -> Result<Option<ColumnarValue>> {
     let (Some(text), Some(length), filling) = (args.first(), args.get(1), args.get(2)) else { return Ok(None) };
-    if matches!(length, ColumnarValue::Scalar(ScalarValue::Int64(Some(..0)))) {
-        return Ok(Some(ColumnarValue::Scalar(ScalarValue::Int64(Some(0)))));
-    }
-    // One text for all rows, or a length the function has a way of its own for.
     let constant = |value: &ColumnarValue| matches!(value, ColumnarValue::Scalar(_));
-    let short = matches!(length, ColumnarValue::Scalar(ScalarValue::Int64(None | Some(..=16_384))));
-    if args.iter().all(constant) || (short && filling.is_none_or(constant)) {
-        return Ok(None);
+    // A length the function has a way of its own for, of rows that come to
+    // less than a column holds whatever they are padded with.
+    let most = |length: i64| length.max(0).saturating_mul(4).saturating_mul(rows as i64);
+    if filling.is_none_or(constant) && matches!(length, ColumnarValue::Scalar(ScalarValue::Int64(length)) if length.is_none_or(|length| length <= 16_384 && most(length) <= i32::MAX as i64)) {
+        return Ok(match length {
+            ColumnarValue::Scalar(ScalarValue::Int64(Some(..0))) => Some(ColumnarValue::Scalar(ScalarValue::Int64(Some(0)))),
+            _ => None,
+        });
     }
-    let (text, length) = (text.to_array(rows)?, length.to_array(rows)?);
-    let filling = filling.map(|filling| filling.to_array(rows)).transpose()?;
-    let bytes = |texts: &ArrayRef| arrow::compute::cast(&arrow::compute::kernels::length::length(texts)?, &DataType::Int64);
-    let (has, fills) = (bytes(&text)?, filling.as_ref().map(bytes).transpose()?);
-    let (has, fills) = (has.as_primitive::<Int64Type>(), fills.as_ref().map(|fills| fills.as_primitive::<Int64Type>()));
+    // One text for all rows is made once.
+    let once = args.iter().all(constant);
+    let rows = if once { 1 } else { rows };
+    let text = text.to_array(rows)?;
+    let (texts, length) = (Texts::of(&text)?, length.to_array(rows)?);
+    let filling = filling.map(|filling| Texts::of(&filling.to_array(rows)?)).transpose()?;
+    let too_large = |length: i64| DataFusionError::Execution(format!("{name} requested length {length} too large, maximum allowed length is {}", i32::MAX));
     let (mut made, mut lengths) = (0i64, Vec::with_capacity(rows));
     for (row, length) in length.as_primitive::<Int64Type>().iter().enumerate() {
-        lengths.push(match length {
-            None => None,
-            Some(length) if length > i32::MAX as i64 => return Err(DataFusionError::Execution(format!("{name} requested length {length} too large, maximum allowed length is {}", i32::MAX))),
-            Some(_) if has.is_null(row) || fills.is_some_and(|fills| fills.is_null(row)) => Some(0),
-            Some(length) if fills.is_some_and(|fills| fills.value(row) == 0) => Some(length.clamp(0, has.value(row))),
-            Some(length) => {
-                made += length.max(0);
-                Some(length.max(0))
+        let filling = filling.as_ref().map_or(Some(" "), |filling| filling.get(row));
+        lengths.push(match (length, texts.get(row), filling) {
+            (None, ..) => None,
+            (_, None, _) | (_, _, None) => Some(0),
+            (Some(length), ..) if length > i32::MAX as i64 => return Err(too_large(length)),
+            (Some(length), Some(text), Some(filling)) => {
+                let length = length.max(0) as usize;
+                let (bytes, characters) = padded(text, length, filling);
+                made += bytes as i64;
+                Some(if filling.is_empty() { length.min(characters) } else { length } as i64)
             }
         });
     }
     if made > i32::MAX as i64 && !matches!(text.data_type(), DataType::LargeUtf8) {
         return Err(DataFusionError::Execution(format!("{name}: {rows} rows of {made} bytes together: byte array offset overflow")));
     }
-    Ok(Some(ColumnarValue::Array(Arc::new(arrow::array::Int64Array::from(lengths)))))
+    Ok(Some(match once {
+        true => ColumnarValue::Scalar(ScalarValue::Int64(lengths[0])),
+        false => ColumnarValue::Array(Arc::new(arrow::array::Int64Array::from(lengths))),
+    }))
+}
+
+/// The bytes of `text` cut or padded to `length` characters with `filling`,
+/// and the characters `text` has.
+fn padded(text: &str, length: usize, filling: &str) -> (usize, usize) {
+    // Of a text's characters, the bytes of the first so many.
+    let first = |text: &str, characters: usize| match text.is_ascii() {
+        true => characters.min(text.len()),
+        false => text.char_indices().nth(characters).map_or(text.len(), |(at, _)| at),
+    };
+    let counted = |text: &str| if text.is_ascii() { text.len() } else { text.chars().count() };
+    let (has, fills) = (counted(text), counted(filling));
+    if length <= has || fills == 0 {
+        return (first(text, length), has);
+    }
+    let more = length - has;
+    (text.len() + more / fills * filling.len() + first(filling, more % fills), has)
+}
+
+/// A column of text of any of the three kinds.
+enum Texts {
+    Utf8(arrow::array::StringArray),
+    Large(arrow::array::LargeStringArray),
+    View(arrow::array::StringViewArray),
+}
+
+impl Texts {
+    fn of(texts: &ArrayRef) -> Result<Texts> {
+        Ok(match texts.data_type() {
+            DataType::LargeUtf8 => Texts::Large(texts.as_string::<i64>().clone()),
+            DataType::Utf8View => Texts::View(texts.as_string_view().clone()),
+            DataType::Utf8 => Texts::Utf8(texts.as_string::<i32>().clone()),
+            _ => Texts::Utf8(arrow::compute::cast(texts, &DataType::Utf8)?.as_string::<i32>().clone()),
+        })
+    }
+
+    fn get(&self, row: usize) -> Option<&str> {
+        match self {
+            Texts::Utf8(texts) => texts.is_valid(row).then(|| texts.value(row)),
+            Texts::Large(texts) => texts.is_valid(row).then(|| texts.value(row)),
+            Texts::View(texts) => texts.is_valid(row).then(|| texts.value(row)),
+        }
+    }
 }
 
 /// `map`, its entries' fields without what a table says of them.
@@ -413,5 +465,45 @@ mod tests {
         assert!(said.contains("a table's own column of attributes"), "{said}");
         let said = format!("{:#}", asked("SELECT attribute(span_attributes, i) FROM spans").await.unwrap_err());
         assert!(said.contains("string literal"), "{said}");
+    }
+
+    /// What a text cut or padded comes to is counted as it is made, to the
+    /// byte, whichever characters it and its filling are of; and the room
+    /// asked for is by no more characters than are made.
+    #[test]
+    fn what_a_padded_text_comes_to_is_counted_before_it_is_made() {
+        use super::*;
+        use arrow::array::{Int64Array, StringArray};
+        let texts = [Some("abc"), Some(""), Some("é"), Some("日本語のabc"), Some("😀😀"), None];
+        let mut rows: Vec<(Option<&str>, Option<i64>, Option<&str>)> = Vec::new();
+        for text in texts {
+            for filling in texts {
+                rows.extend([None, Some(-3), Some(0), Some(1), Some(2), Some(5), Some(11), Some(40)].map(|length| (text, length, filling)));
+            }
+        }
+        let column = |of: Vec<Option<&str>>| ColumnarValue::Array(Arc::new(StringArray::from(of)) as ArrayRef);
+        let (text, filling) = (column(rows.iter().map(|row| row.0).collect()), column(rows.iter().map(|row| row.2).collect()));
+        let length = ColumnarValue::Array(Arc::new(Int64Array::from_iter(rows.iter().map(|row| row.1))) as ArrayRef);
+        for function in given().into_iter().filter(|function| function.name().ends_with("pad")) {
+            let field = |of: DataType| Arc::new(Field::new("x", of, true));
+            let args = ScalarFunctionArgs {
+                args: vec![text.clone(), length.clone(), filling.clone()],
+                arg_fields: vec![field(DataType::Utf8), field(DataType::Int64), field(DataType::Utf8)],
+                number_rows: rows.len(),
+                return_field: field(DataType::Utf8),
+                config_options: Arc::default(),
+            };
+            let asked = padded_to(function.name(), &args.args, rows.len()).unwrap().unwrap().to_array(rows.len()).unwrap();
+            let made = function.invoke_with_args(args).unwrap().to_array(rows.len()).unwrap();
+            let (asked, made) = (asked.as_primitive::<Int64Type>(), made.as_string::<i32>());
+            for (row, (text, length, filling)) in rows.iter().enumerate() {
+                let what = format!("{} of {text:?} to {length:?} with {filling:?}", function.name());
+                assert_eq!(made.is_valid(row), text.is_some() && length.is_some() && filling.is_some(), "{what}");
+                if let (Some(text), Some(length), Some(filling)) = (text, length, filling) {
+                    assert_eq!(padded(text, (*length).max(0) as usize, filling).0, made.value(row).len(), "{what}");
+                    assert!(asked.value(row) as usize >= made.value(row).chars().count() && asked.value(row) <= (*length).max(0), "{what}");
+                }
+            }
+        }
     }
 }

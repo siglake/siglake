@@ -69,7 +69,7 @@ async fn a_question_in_order_is_answered_whatever_its_functions_are_given() {
         ("select lpad('a', -1, null) as x, length(rpad('ä', 20000, 'é')) as l", r#"[{"l":20000}]"#),
         // Of a text that is null there is none to pad, whatever it was to be padded to and with.
         ("select lpad(null, 3000000000 + severity_number) as x, rpad(body, 3000000000 + severity_number, null) as y, body from logs order by timestamp limit 1", r#"[{"body":"call 000000 answered"}]"#),
-        ("select lpad(cast(null as varchar), 3000000000) as x, length(lpad(body, 5, 'é')) as l, rpad(body, 22, '😀é') as r, lpad('aé', 4, '日') as c from logs order by timestamp limit 1", r#"[{"l":5,"r":"call 000000 answered😀é😀","c":"日日aé"}]"#),
+        ("select lpad(cast(null as varchar), 3000000000) as x, length(lpad(body, 5, 'é')) as l, rpad(body, 23, '😀é') as r, lpad('aé', 4, '日') as c from logs order by timestamp limit 1", r#"[{"l":5,"r":"call 000000 answered😀é😀","c":"日日aé"}]"#),
         // As JSON is as text, of a column that is never null and of one that may be.
         ("select x, count(*) as n from (select cast(cast(severity_number as JSON) as bigint) as x from logs) q group by x", r#"[{"x":9,"n":40}]"#),
         ("select distinct cast(cast(severity_number as JSON) as varchar) as x from logs", r#"[{"x":"9"}]"#),
