@@ -929,7 +929,7 @@ pub(crate) enum Lacks {
     /// It has no place for the part, or is not ready.
     Place,
     /// It refuses the part: it is of another release, or does not have the
-    /// table at the version it was told.
+    /// table, or not at the version it was told.
     Version,
     /// It could not be answered in the time its question has.
     Time,
@@ -1034,6 +1034,10 @@ impl NoPart {
     /// place. Whatever it says is wrong is taken to be a lack of the peer's,
     /// and its words are written so that they are one line of a log.
     fn unsealed(status: u16, said: &[u8]) -> NoPart {
+        // A reader that was not given a secret does not know the path a part is asked at.
+        if status == 404 {
+            return NoPart::of(Lacks::Secret, "it answers no reader: was it started with the deployment's secret?");
+        }
         let why = NoPart::said(status, &kind_of(said), format!("it replied {status}: {:?}", String::from_utf8_lossy(said).trim()));
         let lacks = if why.lacks.is_the_questions() { Lacks::Answer } else { why.lacks };
         NoPart { lacks, ..why }
@@ -1048,6 +1052,8 @@ impl NoPart {
             "busy" | "long" => Lacks::Place,
             "part" if status == 403 => Lacks::Secret,
             "part" => Lacks::Version,
+            // This reader has planned the question, so the table is one here.
+            "table" => return NoPart::of(Lacks::Version, "it does not have the question's table: were both told the same tables, or one catalog?"),
             "time" => Lacks::Time,
             _ => Lacks::Answer,
         };
@@ -2503,11 +2509,18 @@ mod tests {
             (409, "part", Lacks::Version),
             (200, "part", Lacks::Version),
             (504, "time", Lacks::Time),
-            (404, "table", Lacks::Answer),
+            (404, "table", Lacks::Version),
             (403, "token", Lacks::Answer),
             (500, "", Lacks::Answer),
         ] {
-            assert_eq!(NoPart::said(status, kind, String::new()).lacks, lacks, "{status} {kind}");
+            let none = NoPart::said(status, kind, "words of the question".to_string());
+            assert_eq!(none.lacks, lacks, "{status} {kind}");
+            assert!(kind != "table" || !none.why.contains("words of the question"), "{none}");
+        }
+        // What was not sealed is said by what does not show that it is a peer: a reader without the
+        // secret, which does not know the path, or one with another; and no mistake of the question's.
+        for (status, said, lacks) in [(404, "{\"kind\": \"path\"}", Lacks::Secret), (404, "none", Lacks::Secret), (403, "{\"kind\": \"part\"}", Lacks::Secret), (507, "{\"kind\": \"memory\"}", Lacks::Answer), (502, "a proxy's", Lacks::Answer)] {
+            assert_eq!(NoPart::unsealed(status, said.as_bytes()).lacks, lacks, "{status} {said}");
         }
         assert_eq!(Lacks::ALL.map(|lacks| Lacks::ALL[lacks as usize]), Lacks::ALL);
         assert_eq!(Lacks::ALL.map(Lacks::is_the_questions), std::array::from_fn(|nth| nth < 2));
