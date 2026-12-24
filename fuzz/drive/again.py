@@ -37,18 +37,25 @@ def asked(programs, sql, table, limit="4G", seconds=8, port=16300, log=None, fla
 MEASURES = {"slow": "cpu", "memory": "gib"}
 
 
+def weight(one):
+    """A process that is gone, before a question with no answer in its time or an error of the program, before time or memory past a bound."""
+    fault = one["fault"] or ""
+    return 0 if not fault else 1 if fault in MEASURES else 3 if fault.startswith("ended") else 2
+
+
 def worse(this, other):
-    """Whether this build does worse than the other. Faults are of three weights: a process that is gone; a question with no answer in its time or
-    an error of the program; and time or memory past a bound. A heavier one is worse than a lighter one or none, and the same is not. Of time
-    and memory it is worse to take over a quarter more than the other does, whatever the other's fault: two builds that lie close together may stand
-    on either side of a bound, and both be past one with hours between them."""
-    def weight(one):
-        fault = one["fault"] or ""
-        return 0 if not fault else 1 if fault in MEASURES else 3 if fault.startswith("ended") else 2
-    if weight(this) != 1 or weight(other) > 1:
-        return weight(this) > weight(other)
-    of = MEASURES[this["fault"]]
-    return this[of] is None or other[of] is None or this[of] > 1.25 * other[of]
+    """Whether this build does worse than the other, by all the times that each was asked: the worst of the one against the worst of the other, for
+    one question may end a reader at one time and not at the next. A heavier fault is worse than a lighter one or none, and the same is not. Of
+    time and memory it is worse to take over a quarter more, whatever the other's fault: two builds that lie close together may stand on either
+    side of a bound, and both be past one with hours between them."""
+    here, there = max(map(weight, this)), max(map(weight, other))
+    if here != 1 or there > 1:
+        return here > there
+    for fault in {x["fault"] for x in this if x["fault"]}:
+        of = MEASURES[fault]  # what could not be measured is not passed over
+        if max(float("inf") if x[of] is None else x[of] for x in this) > 1.25 * max(x[of] or 0 for x in other):
+            return True
+    return False
 
 
 def main():

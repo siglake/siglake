@@ -10,8 +10,8 @@ says one, so that each night sees other questions and any night can be had again
 A run that found nothing may have been told nothing but refusals: OUT/replies.json has how every question and request was
 answered, by status and by the words of a refusal, and the end of the run says every one that was not 200 or 400.
 
-With `--beside` each finding that is not of the allowed list is given once more to both builds, alone: what only this build does is said to be
-new. That takes some seconds for a question and up to a minute or two for a request, and what no driver can give again counts as new.
+With `--beside` each finding that is not of the allowed list is given again to both builds, alone, up to three times: what only this build does is
+said to be new. That takes some seconds for a question and up to a minute or two for a request, and what no driver can give again counts as new.
 
 The first step asks of a table that is not quite what it is said to be, and has to find that out.
 
@@ -69,6 +69,7 @@ SENT = {  # whose findings are given again by the driver itself, which says what
     "answers": "answers.py {p} {o} --again {i}",
 }
 ONCE_MORE = 1500  # the seconds that all of this may take
+TIMES = 3  # how often what looks new is tried on both builds before it is said to be: a fault may come at one time and not at the next
 
 
 def given_again(step, programs, out, path):
@@ -111,15 +112,25 @@ def beside(rows, out, programs, other, table):
         elif step in ASKED:
             with open(path) as f:
                 sql = f.read()
-            does = {name: again.asked(where, sql, table, ASKED[step], 10) for name, where in (("this", programs), ("beside", other))}
-            row["again"] = {name: x["fault"] or x["status"] for name, x in does.items()}
-            row["again"].update({"new": again.worse(does["this"], does["beside"]), "in full": does})
+            does = {"this": [], "beside": []}
+            for _ in range(TIMES):
+                for name, where in (("this", programs), ("beside", other)):
+                    does[name].append(again.asked(where, sql, table, ASKED[step], 10))
+                if not (new := again.worse(does["this"], does["beside"])):
+                    break
+            row["again"] = {name: " and ".join(dict.fromkeys(str(x["fault"] or x["status"]) for x in of)) for name, of in does.items()}
+            row["again"].update({"new": new, "in full": does})
         else:
-            does = {name: given_again(step, where, f"{out}/again/{n}-{name}", path) for name, where in (("this", programs), ("beside", other))}
+            does, same = {}, {}
+            for name, where in (("this", programs), ("beside", other)):
+                for k in range(TIMES):
+                    does[name] = given_again(step, where, f"{out}/again/{n}-{name}-{k}", path)
+                    same[name] = any(x in row["group"] for x in does[name] or ())
+                    if same[name] or does[name] is None:
+                        break
             if None in does.values():
                 row["again"] = {"not given again": "its driver could not"}
                 continue
-            same = {name: any(x in row["group"] for x in faults) for name, faults in does.items()}
             row["again"] = {name: "the same" if same[name] else ", ".join(faults)[:80] or "no fault" for name, faults in does.items()}
             row["again"]["new"] = not same["beside"]
 
