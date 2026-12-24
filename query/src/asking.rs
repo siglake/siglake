@@ -896,7 +896,7 @@ async fn heard<T>(silent: Option<Duration>, waits: impl Future<Output = T>) -> s
         match tokio::time::timeout_at(over, &mut waits).await {
             Ok(came) => return Ok(came),
             Err(_) if over.elapsed() > silent / 10 => {}
-            Err(_) => return Err(NoPart::of(Lacks::Word, format!("nothing came of it for {} s, not even that its reader is there", silent.as_secs_f64()))),
+            Err(_) => return Err(NoPart::of(Lacks::Word, format!("nothing came of it for {} s, no whole piece of a reply and not even that its reader is there", silent.as_secs_f64()))),
         }
     }
 }

@@ -50,6 +50,35 @@
 # may read every table of the readers: it is kept as a token for every
 # workspace is ("What readers say to each other" in docs/running.md).
 #
+# That is all that plain http gives. Whoever can listen or send between two
+# pods can still use once, in a reader's place, what it has just shown of
+# itself, take the room that the readers' requests need, and hold replies
+# back: it changes no answer, and costs time. Where others can do that on the
+# cluster's network, what goes between the pods has to be encrypted, by the
+# network plugin or by a mesh with TLS on both sides, or closed to them by a
+# rule. This component brings neither.
+#
+# Why it ships no NetworkPolicy: a policy tells pods and ports apart and not
+# paths, and the readers ask each other at /peer on port 7280, where they
+# answer everybody. So one for that port has to let in, on the pods
+# {app.kubernetes.io/name: siglake, app.kubernetes.io/component: query},
+#
+#   the readers themselves   pods of the same two labels, in this namespace
+#   whoever asks questions   the ingress controller or gateway, and every
+#                            pod that asks at `siglake-query` itself
+#                            (dashboards, agents, jobs)
+#   what reads /metrics      the scraper's pods, in their namespace
+#
+# (the probes need nothing: a node reaches its own pods whatever a policy
+# says), and what the overlay adds that asks the readers. Whoever is let in
+# to ask questions reaches /peer by the same rule, where without the secret
+# they are refused before anything they send is read.
+#
+# Who the second and third are is known to the cluster and not to this
+# file, and a policy that let in the readers alone would refuse every
+# question. Written with them, it keeps the rest of the cluster from the
+# readers, which is worth having with or without this component.
+#
 # A pod's /metrics says how many readers a question asked of it now would be
 # asked of beside itself (`siglake_query_peers_at_hand`), and how many
 # lookups of the name were not answered

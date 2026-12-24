@@ -2021,12 +2021,21 @@ What that keeps, and what it does not:
 
 - **Whoever answers for the peers' name, or at a peer's address, or stands
   between two readers** learns that they speak, when, and how much, and can
-  keep them from speaking. The asked reader then runs the parts itself, and
-  its log and `siglake_query_parts_not_given{why="secret"}` say so. They
-  learn no secret, token, question or row, and can put no answer in a peer's
-  place: what they change or make up is not opened, and is a part that did
-  not come. They can keep what they heard, and open it if they come by the
-  secret later.
+  keep them from speaking. They learn no secret, token, question or row, and
+  can put no answer in a peer's place: what they change or make up is not
+  opened, and is a part that did not come. The asked reader runs it itself,
+  at once, and its log and `siglake_query_parts_not_given{why="secret"}` say
+  so. Where nothing comes, or bytes that never make a whole piece of a reply,
+  however steadily, it waits for `--peers-silent-seconds` and no longer, and
+  says `silent`; from one who holds back the parts and lets the readers show
+  each other that they are there, the questions of every few seconds wait so
+  anew. One who lets the true pieces of a reply by one at a time, each a little
+  before that time is over, can keep a question waiting so long for every
+  piece, which is not told from a peer that is slow: questions that one
+  reader answered within a second took 17 to 20 seconds so, for seven or
+  eight pieces, and a part that is longer at work sends two more each second,
+  up to the question's own time (`--max-seconds`, `timeout_ms`). They can
+  keep what they heard, and open it if they come by the secret later.
 - **Whoever has the secret** may read every table of every reader of the
   deployment, and may answer in a peer's place: a reader takes the word of
   one that has it for what a question's asker may read. Keep it as a token
@@ -2037,15 +2046,36 @@ What that keeps, and what it does not:
   32 bytes; that they are random is for whoever makes it to see to
   (`openssl rand -hex 32`).
 
-So plain `http` between readers gives nothing of a question away. Where the
-bytes are to go by TLS besides, addresses given with `--peers` may be
-`https://`. A reader answers by http alone, so the TLS ends at a proxy in
+So plain `http` between readers gives nothing of a question away. That is
+all it does. Where anybody else can listen or send between the readers, one of
+two things is **required**: TLS to every reader with its certificate checked,
+or a network that is the readers' own, by a rule that lets none but them reach
+one another there. They keep away whoever would
+
+- take what a reader has just shown of itself and use it first, in its place;
+- begin requests in the place of a peer's and end none. Each holds its room
+  for ten seconds, and all of them `--peer-requests-mib` at the most; while
+  that is full the peers' own requests are refused, and the readers that sent
+  them run the parts themselves.
+
+Neither changes an answer or ends a reader, and both cost time. What TLS does
+not keep away is that who carries the bytes stops them, or lets them by
+slowly, as above.
+
+For TLS the addresses given with `--peers`, at every reader, are `https://`.
+A reader answers by http alone, so the TLS ends at a proxy in
 front of each reader, one for each: an address that leads to one reader now
 and to another a moment later gives no parts, since the request is sealed for
 the reader that said which it is. The certificate is to be for the name in
 the address, of an authority the machine trusts, or one in the PEM file that
 `SSL_CERT_FILE` names where the reader is started. A name given with
-`--peers-name` is asked by http at each address it answers.
+`--peers-name` is asked by http at each address it answers: there the
+network has to see to it, by encrypting what goes between the pods or the
+machines or by such a rule. The readers answer each other on the port they
+answer everybody on, so a rule that knows ports and not paths has to let in
+whatever asks them questions as well
+(`deploy/k8s/components/peers/kustomization.yaml` says what that is on
+Kubernetes).
 
 What readers say to each other is their own and no part of the API: `GET
 /peer` and `POST /peer`, which may change from one release to the next. What

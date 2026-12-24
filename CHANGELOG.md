@@ -32,10 +32,12 @@
   `deploy/k8s/components/peers`), with `--parts-from-mib` for the size
   from which a question is asked in parts. The secret is never sent, nor
   is a token: two readers show each other that they have the secret before
-  anything of a question is said, and seal what they say then. Whoever has
-  it may read every table of the readers. A reader asks only readers of
-  its own release, so a deployment is upgraded with every question
-  answered.
+  anything of a question is said, and seal what they say then. What shows it
+  is good once and for half a minute, and what requests hold before they are
+  known to be a peer's is bounded before any of it is read
+  (`--peer-requests-mib`, 64 unless told). Whoever has the secret may read
+  every table of the readers. A reader asks only readers of its own release,
+  so a deployment is upgraded with every question answered.
 
   A question of nearly as many groups as rows, a count of distinct long
   texts, is slower in parts than in one reader. An answer's `stats` say
@@ -59,6 +61,20 @@
     as in one reader: near twice as much in a grouping of 125 million rows
     by `trace_id`. The aggregates that keep every value they are given hold
     the most so, and ended readers: they are asked of one reader.
+  - Whoever stands between two readers, or answers for the peers' name and
+    reaches one of them, can still cost time, though they change no answer
+    and end no reader. They can let the true pieces of a reply by slowly,
+    each a little before its peer counts as silent: questions of less than a
+    second took 17 to 20 so, and a long one may take until its own time is
+    over. And they can begin requests in a peer's place, and hold the room
+    that the peers' own need, so that the reader that asks runs the parts
+    itself. On a network where others can listen or send, TLS to every reader
+    with its certificate checked, or a rule that lets only the readers reach
+    one another, is required: it keeps away the second.
+  - `deploy/k8s/components/peers` brings neither: the readers ask each other
+    by plain http on the port they answer everybody on, which no
+    NetworkPolicy tells apart. It says what one has to let in. It has not
+    been applied to a cluster.
 
 ### Fixed
 
