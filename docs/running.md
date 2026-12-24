@@ -2131,6 +2131,18 @@ release, not reached).
   part to its own (`--max-planning-seconds`, `--questions-memory-mib`,
   `--max-seconds`, `--parts-at-once`); one that allows less
   refuses parts that the asked reader then runs itself.
+- **What a peer gives a part is `--parts-threads`,** half as many as it
+  answers its own askers with unless it is told. The asked reader works on
+  its own part with all of its threads, and an answer is as late as its last
+  part: a question that is bound by processors and not by the store gains
+  little by few readers of few processors. Of 114 timed questions over a
+  billion rows, the 86 that are asked in parts took 11.8 s in all of one
+  reader of five processors, 11.6 s of three such with two threads for
+  parts, which is the half, and 9.7 s with five. What the peers' own askers
+  pay: beside parts of a question that reads every row, asked without a
+  pause, 95 in 100 of a short question's answers came within 4 ms with two
+  threads for parts, within 8 ms with five, and within 1 ms with no parts.
+  Give parts more threads where the readers have processors to spare.
 - **A reader holds more than one version of a table.** Readers follow a
   table each by itself, so while it is written parts are asked at versions a
   little before and after the one a reader holds. It keeps the lists of files
