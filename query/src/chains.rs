@@ -27,7 +27,7 @@ use datafusion::execution::SessionState;
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast::{
     AccessExpr, ArrayElemTypeDef, BinaryOperator, DataType, Distinct, ExcludeSelectItem, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator, NamedWindowExpr, OrderBy, OrderByExpr, OrderByKind, PipeOperator,
-    Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, Statement as Sql, Subscript, TableAlias, TableFactor, TableWithJoins, Value, Visit, Visitor, WildcardAdditionalOptions, WindowSpec, WindowType,
+    Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, Statement as Sql, Subscript, TableAlias, TableFactor, TableWithJoins, Value, Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, WindowSpec, WindowType,
 };
 use datafusion::sql::sqlparser::dialect::{dialect_from_str, Dialect, GenericDialect};
 use datafusion::sql::sqlparser::keywords::Keyword;
@@ -286,11 +286,76 @@ impl Level {
 /// [`measured`].
 pub fn read(state: &SessionState, sql: &str) -> Result<Statement> {
     held_to(state, sql)?;
-    let statement = state.sql_to_statement(sql, &state.config_options().sql_parser.dialect)?;
+    let mut statement = state.sql_to_statement(sql, &state.config_options().sql_parser.dialect)?;
+    halve(&mut statement);
     if sql.as_bytes().windows(4).any(|word| word.eq_ignore_ascii_case(b"with")) {
         in_one_another(&statement)?;
     }
     Ok(statement)
+}
+
+/// From more than how many terms on a chain of `or`, or of `and`, is halved
+/// ([`halve`]).
+const HALVED: usize = 16;
+
+/// Make `(a or b) or (c or d)` of `a or b or c or d` wherever `statement` has a
+/// long chain of `or`, and the same of `and`.
+///
+/// The parser puts each `or` over all that stand before it. DataFusion asks
+/// every one of them for its type, and to say so each asks the two that it is
+/// of: twice as many took four times as long to plan, and 1,000 of
+/// `coalesce(a, '') = 'x'` took a second. Of a chain in halves each is asked by
+/// as few as there are halves of halves. The terms stand in the order they
+/// stood in, and either way the whole says the same.
+fn halve(statement: &mut Statement) {
+    struct Halves;
+    impl VisitorMut for Halves {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            let of = match expr {
+                Expr::BinaryOp { op: op @ (BinaryOperator::And | BinaryOperator::Or), .. } => op.clone(),
+                _ => return ControlFlow::Continue(()),
+            };
+            let (mut terms, mut at) = (1, &*expr);
+            while let Expr::BinaryOp { left, op, .. } = at {
+                if *op != of {
+                    break;
+                }
+                (terms, at) = (terms + 1, left);
+            }
+            if terms > HALVED {
+                let mut rest = std::mem::replace(expr, Expr::Identifier(Ident::new("")));
+                let mut from_the_last = Vec::with_capacity(terms);
+                *expr = loop {
+                    match rest {
+                        Expr::BinaryOp { left, op, right } if op == of => {
+                            from_the_last.push(*right);
+                            rest = *left;
+                        }
+                        first => break joined(first, &mut from_the_last, terms, &of),
+                    }
+                };
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    /// `first` and the `terms` less one that are the last of `then`, in halves.
+    fn joined(first: Expr, then: &mut Vec<Expr>, terms: usize, op: &BinaryOperator) -> Expr {
+        if terms == 1 {
+            return first;
+        }
+        let left = joined(first, then, terms / 2, op);
+        let next = then.pop().expect("a term for each");
+        let right = joined(next, then, terms - terms / 2, op);
+        Expr::BinaryOp { left: Box::new(left), op: op.clone(), right: Box::new(right) }
+    }
+    match statement {
+        Statement::Explain(explain) => halve(&mut explain.statement),
+        Statement::Statement(statement) => {
+            let _ = statement.visit(&mut Halves);
+        }
+        _ => {}
+    }
 }
 
 /// Refuse a statement whose `with`s stand in one another so deep, or are so
@@ -2344,6 +2409,56 @@ mod tests {
         let sql = sql.to_string();
         let read = std::thread::Builder::new().stack_size(STACK_BYTES).spawn(move || read(&datafusion::prelude::SessionContext::new().state(), &sql).map_err(|err| err.to_string()));
         read.unwrap().join().unwrap()
+    }
+
+    /// A long chain of `or` or `and` is no deeper than it can be halved, reads
+    /// as it was written, and says the same of every row, a null among them.
+    #[test]
+    fn a_long_chain_of_conditions_is_halved_and_says_what_it_said() {
+        fn deep(expr: &Expr) -> usize {
+            match expr {
+                Expr::BinaryOp { left, op: BinaryOperator::And | BinaryOperator::Or, right } => 1 + deep(left).max(deep(right)),
+                Expr::Nested(expr) => deep(expr),
+                _ => 0,
+            }
+        }
+        let chain = |n: usize, one: &dyn Fn(usize) -> String, between: &str| (0..n).map(one).collect::<Vec<_>>().join(between);
+        let equal: &dyn Fn(usize) -> String = &|i| format!("a = {i}");
+        let other: &dyn Fn(usize) -> String = &|i| format!("a <> {i}");
+        let nulls: &dyn Fn(usize) -> String = &|i| if i % 7 == 3 { "a = null".into() } else { format!("a = {i}") };
+        let both: &dyn Fn(usize) -> String = &|i| format!("a = {i} and b < {i}");
+        let nested: &dyn Fn(usize) -> String = &|i| format!("({} and b = {i})", (0..20).map(|k| format!("a <> {}", i + k)).collect::<Vec<_>>().join(" and "));
+        let conditions = [(1_990, equal, " or ", 11), (1_990, other, " and ", 11), (60, nulls, " or ", 6), (60, nulls, " and ", 6), (900, both, " or ", 11), (90, nested, " or ", 12), (17, equal, " or ", 5), (16, equal, " or ", 15), (3, other, " and ", 2)];
+        let made = conditions.map(|(n, one, between, levels)| (format!("select a, {0} from t where {0} or b = 2", chain(n, one, between)), levels));
+        let asked = std::thread::Builder::new().stack_size(STACK_BYTES).spawn(move || {
+            let ctx = datafusion::prelude::SessionContext::new();
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                ctx.sql("create table t as select * from (values (1, 2), (3, 2), (15, 1), (59, 70), (5000, 2), (null, 2), (null, 3)) v(a, b)").await.unwrap().collect().await.unwrap();
+                for (sql, levels) in made {
+                    let statement = read(&ctx.state(), &sql).unwrap();
+                    let Statement::Statement(is) = &statement else { panic!("{sql}") };
+                    let Sql::Query(query) = is.as_ref() else { panic!("{sql}") };
+                    let SetExpr::Select(select) = query.body.as_ref() else { panic!("{sql}") };
+                    let SelectItem::UnnamedExpr(expr) = &select.projection[1] else { panic!("{sql}") };
+                    assert_eq!(deep(expr), levels, "{sql:.80}");
+                    let as_it_was = ctx.state().sql_to_statement(&sql, &ctx.state().config_options().sql_parser.dialect).unwrap();
+                    assert_eq!(statement.to_string(), as_it_was.to_string());
+                    let mut said = Vec::new();
+                    for statement in [statement, as_it_was] {
+                        // As it was typed it is planned here where it is short.
+                        if levels > 6 && !said.is_empty() {
+                            continue;
+                        }
+                        let plan = ctx.state().statement_to_plan(statement).await.unwrap();
+                        let rows = ctx.execute_logical_plan(plan).await.unwrap().collect().await.unwrap();
+                        said.push(arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string());
+                    }
+                    assert!(said.iter().all(|is| *is == said[0]), "{sql:.80}: {said:?}");
+                }
+            });
+        });
+        asked.unwrap().join().unwrap();
     }
 
     #[test]
