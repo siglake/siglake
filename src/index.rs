@@ -5177,9 +5177,7 @@ pub fn puffin_keys(file: &[u8]) -> Result<Option<(&[u8], &[u8])>> {
     let footer: serde_json::Value = serde_json::from_slice(&file[footer_start..n - 12])?;
     let of = |kind: &str| -> Result<Option<&[u8]>> {
         let Some(blob) = footer["blobs"].as_array().and_then(|blobs| blobs.iter().find(|blob| blob["type"] == kind)) else { return Ok(None) };
-        let offset = blob["offset"].as_u64().context("blob offset")? as usize;
-        let length = blob["length"].as_u64().context("blob length")? as usize;
-        Ok(Some(file.get(offset..offset + length).context("blob outside the file")?))
+        Ok(Some(blob_bytes(file, blob)?))
     };
     Ok(of(KEYS_TABLE_BLOB_TYPE)?.zip(of(KEYS_BLOB_TYPE)?))
 }
@@ -5211,10 +5209,15 @@ pub fn puffin_blob(file: &[u8]) -> Result<(serde_json::Value, &[u8])> {
     let footer_start = (n - 12).checked_sub(footer_len).context("Puffin footer longer than the file")?;
     let footer: serde_json::Value = serde_json::from_slice(&file[footer_start..n - 12])?;
     let blob = footer["blobs"].get(0).context("Puffin file without a blob")?.clone();
-    let offset = blob["offset"].as_u64().context("blob offset")? as usize;
-    let length = blob["length"].as_u64().context("blob length")? as usize;
-    let bytes = file.get(offset..offset + length).context("blob outside the file")?;
+    let bytes = blob_bytes(file, &blob)?;
     Ok((blob, bytes))
+}
+
+/// The bytes of the blob that a Puffin file's footer describes as `blob`.
+fn blob_bytes<'a>(file: &'a [u8], blob: &serde_json::Value) -> Result<&'a [u8]> {
+    let (offset, length) = (blob["offset"].as_u64().context("blob offset")?, blob["length"].as_u64().context("blob length")?);
+    let within = offset.checked_add(length).filter(|end| *end <= file.len() as u64);
+    Ok(&file[offset as usize..within.context("blob outside the file")? as usize])
 }
 
 /// How many bytes at the end of an index file, as [`puffin_file`] writes

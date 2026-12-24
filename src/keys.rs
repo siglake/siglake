@@ -452,9 +452,11 @@ fn entry(body: &[u8], at: &mut usize, low: &mut u64, first: &mut bool, rows: &mu
 /// into the vector in place of what it held.
 pub type ReadBuckets<'a> = Box<dyn FnMut(Range<u64>, &mut Vec<u8>) -> Result<()> + 'a>;
 
-/// The keys of one source of a merge: its table, the way to its buckets,
-/// and the rows of its file.
+/// The keys of one source of a merge: whose they are, their table, the
+/// way to the buckets, and the rows of its file.
 pub struct KeysOf<'a> {
+    /// Its name, for whoever is told what is wrong with them.
+    pub named: &'a str,
     pub table: &'a [u8],
     pub read: ReadBuckets<'a>,
     pub rows: u64,
@@ -541,6 +543,7 @@ impl<'t, T: Tape> Reading<'t, T> {
 
 /// One source's keys, read in order a bucket at a time.
 struct Walked<'a> {
+    named: &'a str,
     table: KeyTable,
     read: ReadBuckets<'a>,
     /// Rows of the merged file before this source's first.
@@ -563,6 +566,11 @@ struct Walked<'a> {
 impl Walked<'_> {
     /// On to the next key.
     fn step(&mut self) -> Result<()> {
+        let named = self.named;
+        self.stepped().with_context(|| format!("read the keys of {named}"))
+    }
+
+    fn stepped(&mut self) -> Result<()> {
         while self.at == self.end {
             if self.next_bucket + 1 >= self.table.ends.len() {
                 self.key = None;
@@ -671,15 +679,15 @@ pub fn merge_by_parts<T: Tape>(sources: Vec<Option<KeysOf<'_>>>, mut tape: T) ->
     let mut walked = Vec::with_capacity(sources.len());
     let mut before = 0u64;
     for source in sources {
-        let Some(KeysOf { table, read, rows }) = source else { return Ok(None) };
-        let table = KeyTable::parse(table)?;
+        let Some(KeysOf { named, table, read, rows }) = source else { return Ok(None) };
+        let table = KeyTable::parse(table).with_context(|| format!("read the keys of {named}"))?;
         if table.key_bits != KEY_BITS {
             return Ok(None);
         }
         if table.rows != rows {
-            bail!("a table of keys is of a file of {} rows and its file holds {rows}", table.rows);
+            bail!("the table of keys of {named} is of a file of {} rows and its file holds {rows}", table.rows);
         }
-        walked.push(Walked { table, read, before, next_bucket: 0, body: Vec::new(), end: 0, at: 0, low: 0, first: true, key: None, many: false, rows: Vec::new() });
+        walked.push(Walked { named, table, read, before, next_bucket: 0, body: Vec::new(), end: 0, at: 0, low: 0, first: true, key: None, many: false, rows: Vec::new() });
         before += rows;
     }
     // A row of a file is thirty-two bits to whoever reads its keys.
@@ -746,7 +754,7 @@ pub fn merge_by_parts<T: Tape>(sources: Vec<Option<KeysOf<'_>>>, mut tape: T) ->
 /// file holds. None when a source has no keys, or keys of another length:
 /// the file is then one without keys.
 pub fn merge(sources: &[(Option<(&[u8], &[u8])>, u64)]) -> Result<Option<BuiltKeys>> {
-    let sources = sources.iter().map(|(keys, rows)| keys.map(|(table, buckets)| KeysOf { table, read: lent(buckets), rows: *rows })).collect();
+    let sources = sources.iter().map(|(keys, rows)| keys.map(|(table, buckets)| KeysOf { named: "a source", table, read: lent(buckets), rows: *rows })).collect();
     merge_by_parts(sources, Held::default())?.map(MergedKeys::built).transpose()
 }
 
@@ -890,7 +898,7 @@ mod tests {
                     asked.set((most.max(range.end - range.start), times + 1));
                     read(range, into)
                 });
-                Some(KeysOf { table: &keys.table, read, rows: ids.len() as u64 })
+                Some(KeysOf { named: "a source", table: &keys.table, read, rows: ids.len() as u64 })
             })
             .collect();
         /// A tape that counts how often it is read from its start.
