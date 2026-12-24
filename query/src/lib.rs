@@ -765,19 +765,21 @@ impl Unanswered {
 
 /// What is known of a question when its rows begin to be read.
 struct Begun {
-    /// The tables its plan scans, held until it has ended: a table that a
-    /// question holds is not let go of ([`kept::Registry::let_go`]), and a
-    /// plan that runs finds the table's store for as long as the table is
-    /// held ([`provider::Registered`]). Let go of before the question is
-    /// told to have ended, which is when tables are let go of.
-    #[allow(dead_code)]
-    tables: Vec<Arc<LogsTable>>,
+    /// The tables its plan scans, by the names the reader keeps them under
+    /// ([`Engine::scanned`]): what its figures say of tables is of these.
+    /// Held until it has ended: a table that a question holds is not let
+    /// go of ([`kept::Registry::let_go`]), and a plan that runs finds the
+    /// table's store for as long as the table is held
+    /// ([`provider::Registered`]). Let go of before the question is told to
+    /// have ended, which is when tables are let go of.
+    tables: Vec<(String, Arc<LogsTable>)>,
     /// Dropped with this, which is when the question has ended, however
     /// it ended: the reader then lets go of what it does not keep between
     /// questions ([`settle::Ended`]).
     #[allow(dead_code)]
     ended: settle::Ended,
-    /// The reader's sums before it.
+    /// The reader's sums before it, and what had been counted of each table
+    /// its plan scans when it was first found to ([`Begun::scans`]).
     before: Value,
     /// When it began: before anything was done for it, [`Engine::begin`]
     /// included.
@@ -792,9 +794,6 @@ struct Begun {
     planned: Duration,
     /// How often it was begun again for a table that had moved on.
     again: u64,
-    /// The tables its plan scans, by the names the reader keeps them under
-    /// ([`Engine::scanned`]): what its figures say of tables is of these.
-    scanned: Vec<String>,
     /// Whether its asker may be told what the whole reader did meanwhile:
     /// one whose token is for every workspace, or a reader without tokens.
     whole: bool,
@@ -808,6 +807,22 @@ struct Begun {
     /// The question, as its scans and its reads of the store know it:
     /// what was read for it, and whether it was a long one.
     question: Option<Arc<lanes::Question>>,
+}
+
+impl Begun {
+    /// Its plan scans `tables`, and nothing of them has been read for it
+    /// but their versions, which no figure of a question counts: they are
+    /// held from here on, and its figures of them counted from here. Of a
+    /// question begun again they stay counted from the first time.
+    fn scans(&mut self, tables: &[(String, Arc<LogsTable>)]) {
+        for (name, table) in tables {
+            if self.before["tables"].get(name).is_none() {
+                table.indexes.work.take_longest();
+                self.before["tables"][name] = Engine::counted(table);
+            }
+        }
+        self.tables = tables.to_vec();
+    }
 }
 
 /// What an answer's `stats` say in place of the figures left out of them
@@ -1534,67 +1549,92 @@ impl Engine {
 
     /// What the process has done so far.
     pub fn totals(&self) -> Value {
-        let (gets, bytes) = self.reads.snapshot();
         let mut tables = serde_json::Map::new();
-        for (name, table) in self.registry.all().iter().map(|kept| (&kept.name, &kept.table)) {
+        for kept in &self.registry.all() {
+            let table = &kept.table;
             let (index_files, directory_bytes) = table.indexes.held();
-            let (work, index, packs) = (&table.work, &table.indexes.work, &table.packs.work);
-            tables.insert(
-                name.clone(),
-                json!({
-                    "snapshot": table.snapshot().map(|(version, rows, files)| json!({"metadata_version": version, "rows": rows, "files": files})),
-                    "scans": work.scans.load(Relaxed),
-                    "files_in_range": work.files_in_range.load(Relaxed),
-                    "files_asked": work.files_asked.load(Relaxed),
-                    "files_by_minute": work.files_by_minute.load(Relaxed),
-                    "files_to_read": work.files_to_read.load(Relaxed),
-                    "row_groups_to_read": work.row_groups_to_read.load(Relaxed),
-                    "rows_from_index": work.rows_from_index.load(Relaxed),
-                    "rows_to_read": work.rows_to_read.load(Relaxed),
-                    "bytes_to_read": work.bytes_to_read.load(Relaxed),
-                    "bytes_to_read_at_most": work.bytes_to_read_at_most.load(Relaxed),
-                    "row_groups_out_of_reach": work.row_groups_out_of_reach.load(Relaxed),
-                    "row_groups_read_for_times": work.row_groups_read_for_times.load(Relaxed),
-                    "rows_read_for_times": work.rows_read_for_times.load(Relaxed),
-                    "row_groups_out_of_range": work.row_groups_out_of_range.load(Relaxed),
-                    "row_groups_in_range": work.row_groups_in_range.load(Relaxed),
-                    "lookups_us": work.lookups_ns.load(Relaxed) / 1000,
-                    "footers_us": work.footers_ns.load(Relaxed) / 1000,
-                    "versions_followed": work.versions_followed.load(Relaxed),
-                    "index_files_opened": index.opened.load(Relaxed),
-                    "index_files_opened_first": index.opened_first.load(Relaxed),
-                    "index_first_levels_read_in_two": index.first_more.load(Relaxed),
-                    "index_open_us": index.open_ns.load(Relaxed) / 1000,
-                    "index_lookups": index.lookups.load(Relaxed),
-                    "dictionary_blocks": index.dictionary_blocks.load(Relaxed),
-                    "dictionary_blocks_kept": index.dictionary_blocks_kept.load(Relaxed),
-                    "postings_blocks": index.postings_blocks.load(Relaxed),
-                    "postings_rows": index.rows.load(Relaxed),
-                    "index_directories_held": index_files,
-                    "index_directory_bytes": directory_bytes,
-                    "pack_answered": packs.answered.load(Relaxed),
-                    "pack_passed": packs.passed.load(Relaxed),
-                    "pack_directories_read": packs.directories.load(Relaxed),
-                    "pack_terms": packs.terms.load(Relaxed),
-                    "pack_directory_us": packs.directory_ns.load(Relaxed) / 1000,
-                    "pack_read_us": packs.read_ns.load(Relaxed) / 1000,
-                    "tally_answered": packs.tallied.load(Relaxed),
-                    "tally_passed": packs.tally_passed.load(Relaxed),
-                    "tallies_read": packs.tallies.load(Relaxed),
-                    "tally_us": packs.tally_ns.load(Relaxed) / 1000,
-                    "pack_terms_us": packs.terms_ns.load(Relaxed) / 1000,
-                    "footers_read": table.footers.read.load(Relaxed),
-                    "footers_held": table.footers.held(),
-                    "footer_bytes": table.footers.asked().iter().map(|held| (held.2 + held.3) as u64).sum::<u64>(),
-                    "footers_unpacked": table.footers.unpacked.load(Relaxed),
-                    "footer_pack_us": table.footers.pack_ns.load(Relaxed) / 1000,
-                    "footer_unpack_us": table.footers.unpack_ns.load(Relaxed) / 1000,
-                    "scan_reads": table.footers.scan_reads.load(Relaxed),
-                    "scan_read_us": table.footers.scan_read_ns.load(Relaxed) / 1000,
-                }),
-            );
+            let mut said = Engine::counted(table);
+            for (key, value) in [
+                ("snapshot", json!(table.snapshot().map(|(version, rows, files)| json!({"metadata_version": version, "rows": rows, "files": files})))),
+                ("index_directories_held", json!(index_files)),
+                ("index_directory_bytes", json!(directory_bytes)),
+                ("footers_held", json!(table.footers.held())),
+                ("footer_bytes", json!(table.footers.asked().iter().map(|held| (held.2 + held.3) as u64).sum::<u64>())),
+            ] {
+                said[key] = value;
+            }
+            tables.insert(kept.name.clone(), said);
         }
-        let mut totals = json!({"uptime_s": self.started.elapsed().as_secs_f64(), "gets": gets, "bytes": bytes, "get_wait_us": self.reads.wait_ns.load(Relaxed) / 1000, "tables": tables});
+        let mut totals = self.sums();
+        totals["tables"] = Value::Object(tables);
+        totals
+    }
+
+    /// What has been counted on `table` since the reader has it. A
+    /// question's figures are of these, of the tables it scans and of no
+    /// other: a reader may have thousands, and what a question costs is not
+    /// to go by how many.
+    fn counted(table: &LogsTable) -> Value {
+        let (work, index, packs) = (&table.work, &table.indexes.work, &table.packs.work);
+        json!({
+            "scans": work.scans.load(Relaxed),
+            "files_in_range": work.files_in_range.load(Relaxed),
+            "files_asked": work.files_asked.load(Relaxed),
+            "files_by_minute": work.files_by_minute.load(Relaxed),
+            "files_to_read": work.files_to_read.load(Relaxed),
+            "row_groups_to_read": work.row_groups_to_read.load(Relaxed),
+            "rows_from_index": work.rows_from_index.load(Relaxed),
+            "rows_to_read": work.rows_to_read.load(Relaxed),
+            "bytes_to_read": work.bytes_to_read.load(Relaxed),
+            "bytes_to_read_at_most": work.bytes_to_read_at_most.load(Relaxed),
+            "row_groups_out_of_reach": work.row_groups_out_of_reach.load(Relaxed),
+            "row_groups_read_for_times": work.row_groups_read_for_times.load(Relaxed),
+            "rows_read_for_times": work.rows_read_for_times.load(Relaxed),
+            "row_groups_out_of_range": work.row_groups_out_of_range.load(Relaxed),
+            "row_groups_in_range": work.row_groups_in_range.load(Relaxed),
+            "lookups_us": work.lookups_ns.load(Relaxed) / 1000,
+            "footers_us": work.footers_ns.load(Relaxed) / 1000,
+            "versions_followed": work.versions_followed.load(Relaxed),
+            "index_files_opened": index.opened.load(Relaxed),
+            "index_files_opened_first": index.opened_first.load(Relaxed),
+            "index_first_levels_read_in_two": index.first_more.load(Relaxed),
+            "index_open_us": index.open_ns.load(Relaxed) / 1000,
+            "index_lookups": index.lookups.load(Relaxed),
+            "dictionary_blocks": index.dictionary_blocks.load(Relaxed),
+            "dictionary_blocks_kept": index.dictionary_blocks_kept.load(Relaxed),
+            "postings_blocks": index.postings_blocks.load(Relaxed),
+            "postings_rows": index.rows.load(Relaxed),
+            "pack_answered": packs.answered.load(Relaxed),
+            "pack_passed": packs.passed.load(Relaxed),
+            "pack_directories_read": packs.directories.load(Relaxed),
+            "pack_terms": packs.terms.load(Relaxed),
+            "pack_directory_us": packs.directory_ns.load(Relaxed) / 1000,
+            "pack_read_us": packs.read_ns.load(Relaxed) / 1000,
+            "tally_answered": packs.tallied.load(Relaxed),
+            "tally_passed": packs.tally_passed.load(Relaxed),
+            "tallies_read": packs.tallies.load(Relaxed),
+            "tally_us": packs.tally_ns.load(Relaxed) / 1000,
+            "pack_terms_us": packs.terms_ns.load(Relaxed) / 1000,
+            "footers_read": table.footers.read.load(Relaxed),
+            "footers_unpacked": table.footers.unpacked.load(Relaxed),
+            "footer_pack_us": table.footers.pack_ns.load(Relaxed) / 1000,
+            "footer_unpack_us": table.footers.unpack_ns.load(Relaxed) / 1000,
+            "scan_reads": table.footers.scan_reads.load(Relaxed),
+            "scan_read_us": table.footers.scan_read_ns.load(Relaxed) / 1000,
+        })
+    }
+
+    /// What has been counted on each of `tables`, in the place
+    /// [`Engine::totals`] has it.
+    fn counted_of(tables: &[(String, Arc<LogsTable>)]) -> Value {
+        json!({"tables": tables.iter().map(|(name, table)| (name.clone(), Engine::counted(table))).collect::<serde_json::Map<String, Value>>()})
+    }
+
+    /// What the process has done so far whatever the table: the same work
+    /// however many tables it has.
+    fn sums(&self) -> Value {
+        let (gets, bytes) = self.reads.snapshot();
+        let mut totals = json!({"uptime_s": self.started.elapsed().as_secs_f64(), "gets": gets, "bytes": bytes, "get_wait_us": self.reads.wait_ns.load(Relaxed) / 1000, "tables": {}});
         totals["body_wait_us"] = json!(self.reads.body_ns.load(Relaxed) / 1000);
         totals["pace_wait_us"] = json!(self.reads.pace_ns.load(Relaxed) / 1000);
         totals["pace_late_us"] = json!(self.reads.pace_late_ns.load(Relaxed) / 1000);
@@ -1973,10 +2013,10 @@ impl Engine {
             state.config_mut().options_mut().execution.target_partitions = settings.partitions;
         }
         // What the question has counted of its plan until here is the
-        // first plan's, and so is what the reader has counted of its
-        // tables: what is said of this question's plan is counted from
+        // first plan's, and so is what has been counted of the tables it
+        // scans: what is said of this question's plan is counted from
         // here, and so said once ([`Engine::stats`]).
-        question.planned_again_from(self.totals());
+        question.planned_again_from(Engine::counted_of(&self.scanned(&logical)));
         // Where rows' times were read to make the first plan ([`bound`]),
         // they are read again to make this one: the tables keep nothing of
         // a plan between two makings of it, as they keep nothing of what
@@ -2080,7 +2120,7 @@ impl Engine {
         let named: Vec<_> = named.into_iter().filter(|table| !called.contains(table)).collect();
         // As the tables are kept: a name alone for one the reader was told,
         // `namespace.table` for one found in a catalog.
-        let named: Vec<String> = named
+        let named = named
             .iter()
             .flat_map(|table| match table.schema() {
                 // Named with the default workspace, it is the table the
@@ -2088,12 +2128,9 @@ impl Engine {
                 Some(namespace) if namespace == siglake::server::DEFAULT_WORKSPACE => vec![format!("{namespace}.{}", table.table()), table.table().to_string()],
                 Some(namespace) => vec![format!("{namespace}.{}", table.table())],
                 None => vec![table.table().to_string()],
-            })
-            .collect();
-        for kept in self.registry.all() {
-            if named.contains(&kept.name) {
-                kept.table.load().await?;
-            }
+            });
+        for table in named.flat_map(|name| self.registry.called(&name)) {
+            table.load().await?;
         }
         Ok(())
     }
@@ -2282,13 +2319,10 @@ impl Engine {
             std::thread::sleep(slow);
         }
         let ended = self.settling.begin();
-        for kept in &self.registry.all() {
-            kept.table.indexes.work.take_longest();
-        }
         self.reads.take_longest_gap();
         let whole = within.of_every_workspace();
-        let before = self.totals();
-        Begun { tables: Vec::new(), ended, before, started, beginning: started.elapsed(), loaded: Duration::ZERO, framed: Duration::ZERO, planned: Duration::ZERO, again: 0, scanned: Vec::new(), whole, share: Arc::default(), to_read: Vec::new(), question: None }
+        let before = self.sums();
+        Begun { tables: Vec::new(), ended, before, started, beginning: started.elapsed(), loaded: Duration::ZERO, framed: Duration::ZERO, planned: Duration::ZERO, again: 0, whole, share: Arc::default(), to_read: Vec::new(), question: None }
     }
 
     /// The reader's tables that `plan` scans, wherever in it and in a
@@ -2296,16 +2330,13 @@ impl Engine {
     /// under: the walk [`Engine::reads_within`] holds a token to.
     fn scanned(&self, plan: &datafusion::logical_expr::LogicalPlan) -> Vec<(String, Arc<LogsTable>)> {
         use datafusion::common::tree_node::TreeNodeRecursion;
-        let tables = self.registry.all();
         let mut scanned: Vec<(String, Arc<LogsTable>)> = Vec::new();
         let _ = plan.apply_with_subqueries(|node| {
             if let datafusion::logical_expr::LogicalPlan::TableScan(scan) = node {
                 if let Ok(provider) = datafusion::datasource::source_as_provider(&scan.source) {
-                    if let Some(table) = provider.downcast_ref::<LogsTable>() {
-                        if let Some(kept) = tables.iter().find(|kept| std::ptr::eq(Arc::as_ptr(&kept.table), table)) {
-                            if !scanned.iter().any(|(name, _)| *name == kept.name) {
-                                scanned.push((kept.name.clone(), kept.table.clone()));
-                            }
+                    if let Some(kept) = provider.downcast_ref::<LogsTable>().and_then(|table| self.registry.of_these(table)) {
+                        if !scanned.iter().any(|(_, table)| Arc::ptr_eq(table, &kept.table)) {
+                            scanned.push((kept.name.clone(), kept.table.clone()));
                         }
                     }
                 }
@@ -2335,6 +2366,7 @@ impl Engine {
             let answer = async {
                 let frame = Engine::of_question(self.asked(sql, may).await.map_err(|err| self.unasked(sql, err))?, mine);
                 scanned = self.scanned(frame.logical_plan());
+                begun.scans(&scanned);
                 let framed = started.elapsed();
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
                 let (plan, context) = parquet_io::PLANNED_FOR.scope(share.clone(), self.planned_for(frame, &question, mine)).await?;
@@ -2357,7 +2389,6 @@ impl Engine {
                 let (columns, gathered, framed, planned) = answer?;
                 (begun.framed, begun.planned) = (framed, planned);
                 begun.to_read = scanned.iter().map(|(_, table)| share.planned(Some(table.planned_as()))).collect();
-                (begun.scanned, begun.tables) = scanned.into_iter().unzip();
                 break (columns, gathered);
             }
             begun.again += 1;
@@ -2410,7 +2441,7 @@ impl Engine {
                 share.plans_again();
                 let frame = Engine::of_question(self.asked(sql, within.workspaces.as_deref()).await.map_err(|err| self.unasked(sql, err))?, &mine);
                 let scanned = self.scanned(frame.logical_plan());
-                (begun.scanned, begun.tables) = scanned.iter().cloned().unzip();
+                begun.scans(&scanned);
                 begun.framed = started.elapsed();
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
                 let (plan, context) = parquet_io::PLANNED_FOR.scope(share.clone(), self.planned_for(frame, &question, &mine)).await?;
@@ -2464,10 +2495,14 @@ impl Engine {
 
     /// What answering a question took, from what was counted when it began.
     fn stats(&self, begun: &Begun) -> Value {
-        let Begun { before, started, beginning, loaded, framed, planned, again, scanned, whole, to_read, question, .. } = begun;
+        let Begun { tables, before, started, beginning, loaded, framed, planned, again, whole, to_read, question, .. } = begun;
         let (beginning, loaded, framed, planned, again) = (*beginning, *loaded, *framed, *planned, *again);
         let elapsed = started.elapsed();
-        let after = self.totals();
+        let after = {
+            let mut after = self.sums();
+            after["tables"] = Engine::counted_of(tables)["tables"].take();
+            after
+        };
 
         // What changed while the query ran. With one query at a time, that is
         // what the query did; with others beside it, theirs is in it as
@@ -2520,8 +2555,8 @@ impl Engine {
         // Whether the files of every table the question scanned came from
         // its file list: of a question that scanned none there is nothing
         // to say, and the key is left out.
-        if !scanned.is_empty() {
-            stats.insert("file_list".into(), json!(self.registry.all().iter().filter(|kept| scanned.contains(&kept.name)).all(|kept| kept.table.listed() == Some(true))));
+        if !tables.is_empty() {
+            stats.insert("file_list".into(), json!(tables.iter().all(|(_, table)| table.listed() == Some(true))));
         }
         // What the whole reader asked of the store meanwhile, and its slowest
         // lookups: these count every asker's questions, of whatever
@@ -2556,10 +2591,11 @@ impl Engine {
                     stats.insert(key, value);
                 }
             }
-            // The slowest file's lookup, and the slowest of each of its parts.
+            // The slowest file's lookup, and the slowest of each of its
+            // parts, of the tables it scanned.
             let mut longest = [0u64; index::PARTS.len()];
-            for kept in &self.registry.all() {
-                for (longest, took) in longest.iter_mut().zip(kept.table.indexes.work.take_longest()) {
+            for (_, table) in tables {
+                for (longest, took) in longest.iter_mut().zip(table.indexes.work.take_longest()) {
                     *longest = (*longest).max(took);
                 }
             }
@@ -2584,8 +2620,8 @@ impl Engine {
         // in those, and a question begun again is counted once. The other
         // keys are what was counted on the table while the question ran,
         // other questions' with it.
-        let alone = *whole && self.registry.all().len() == 1;
-        for (name, own) in scanned.iter().zip(to_read.iter().chain(std::iter::repeat(&[0u64; 5]))) {
+        let alone = *whole && self.registry.len() == 1;
+        for ((name, _), own) in tables.iter().zip(to_read.iter().chain(std::iter::repeat(&[0u64; 5]))) {
             for key in ["files_in_range", "files_asked", "files_by_minute", "files_to_read", "row_groups_to_read", "rows_from_index", "rows_to_read", "bytes_to_read", "bytes_to_read_at_most", "row_groups_out_of_reach", "row_groups_read_for_times", "rows_read_for_times", "row_groups_out_of_range", "row_groups_in_range", "lookups_us", "footers_us", "index_files_opened", "index_open_us", "dictionary_blocks", "dictionary_blocks_kept", "postings_blocks", "postings_rows", "footers_read", "scan_reads", "scan_read_us", "pack_answered", "pack_passed", "pack_terms", "pack_directory_us", "pack_read_us", "pack_terms_us", "tally_answered", "tally_passed", "tallies_read", "tally_us"] {
                 let value = match ["files_to_read", "row_groups_to_read", "rows_to_read", "bytes_to_read", "bytes_to_read_at_most"].iter().position(|planned| *planned == key) {
                     Some(nth) => json!(own[nth]),

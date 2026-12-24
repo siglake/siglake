@@ -46,6 +46,9 @@ pub struct Registry {
     most: usize,
     /// How many have been let go of.
     let_go: AtomicU64,
+    /// For tests: how often every table was gone through ([`Registry::all`]).
+    #[cfg(test)]
+    pub(crate) gone_through: AtomicU64,
 }
 
 #[derive(Default)]
@@ -57,6 +60,12 @@ struct Tables {
     /// The number of each found in the catalog, by its name there: not by
     /// the two parts of it put together, which other names may come to too.
     found: HashMap<TableName, u64>,
+    /// The number of each by where its [`LogsTable`] is in memory, which is
+    /// its own for as long as it is kept: how a plan's table is known.
+    placed: HashMap<usize, u64>,
+    /// The numbers of those questions call by each name: one, but where
+    /// two names of the catalog come to the same put together.
+    named: HashMap<String, Vec<u64>>,
 }
 
 /// One of a reader's tables. Whoever goes through them all holds these, and
@@ -80,8 +89,25 @@ impl Tables {
         if let Some(found) = &found {
             self.found.insert(found.clone(), self.next);
         }
+        self.placed.insert(Arc::as_ptr(&table) as usize, self.next);
+        self.named.entry(name.clone()).or_default().push(self.next);
         self.kept.insert(self.next, Arc::new(Kept { name, found, workspace, table, asked: AtomicU64::new(crate::index::asked_now()) }));
         self.next += 1;
+    }
+
+    fn take(&mut self, number: u64) -> Option<Arc<Kept>> {
+        let one = self.kept.remove(&number)?;
+        if let Some(name) = &one.found {
+            self.found.remove(name);
+        }
+        self.placed.remove(&(Arc::as_ptr(&one.table) as usize));
+        if let Some(numbers) = self.named.get_mut(&one.name) {
+            numbers.retain(|of| *of != number);
+            if numbers.is_empty() {
+                self.named.remove(&one.name);
+            }
+        }
+        Some(one)
     }
 }
 
@@ -151,22 +177,14 @@ impl Registry {
             return Vec::new();
         }
         let mut tables = self.tables.write().expect("the tables");
-        let Tables { kept, found, .. } = &mut *tables;
-        let past = if self.most == 0 { 0 } else { found.len().saturating_sub(self.most) };
-        let idle = kept.iter().filter(|(_, one)| one.found.is_some() && Arc::strong_count(&one.table) == 1);
+        let past = past(&tables);
+        let idle = tables.kept.iter().filter(|(_, one)| one.found.is_some() && Arc::strong_count(&one.table) == 1);
         let mut idle: Vec<(u64, u64)> = idle.map(|(number, one)| (one.asked.load(Relaxed), *number)).collect();
         if past < idle.len() {
             idle.select_nth_unstable(past);
             idle.truncate(past);
         }
-        let mut gone = Vec::with_capacity(idle.len());
-        for (_, number) in idle {
-            let Some(one) = kept.remove(&number) else { continue };
-            if let Some(name) = &one.found {
-                found.remove(name);
-            }
-            gone.push(one);
-        }
+        let gone: Vec<Arc<Kept>> = idle.into_iter().filter_map(|(_, number)| tables.take(number)).collect();
         drop(tables);
         if !gone.is_empty() && self.let_go.fetch_add(gone.len() as u64, Relaxed) == 0 {
             eprintln!("more than {} tables were found in the catalog (--tables-kept): those asked about longest ago are let go of from here on, and a table found is no longer said", self.most);
@@ -180,21 +198,42 @@ impl Registry {
         (self.most, self.tables.read().expect("the tables").found.len(), self.let_go.load(Relaxed))
     }
 
-    /// The workspace `table` is of, if it is one of these: the very table,
-    /// not one of the same name or place.
+    /// `table`, if it is one of these: the very table, not one of the same
+    /// name or place.
+    pub(crate) fn of_these(&self, table: &LogsTable) -> Option<Arc<Kept>> {
+        let tables = self.tables.read().expect("the tables");
+        tables.kept.get(tables.placed.get(&(table as *const LogsTable as usize))?).cloned()
+    }
+
+    /// The table of these that `provider` is, if it is one, as a rule that
+    /// looks at a plan's scan asks.
+    pub(crate) fn scanned_by(&self, provider: &Arc<dyn TableProvider>) -> Option<Arc<LogsTable>> {
+        self.of_these(provider.downcast_ref::<LogsTable>()?).map(|kept| kept.table.clone())
+    }
+
+    /// The tables questions call `name`.
+    pub(crate) fn called(&self, name: &str) -> Vec<Arc<LogsTable>> {
+        let tables = self.tables.read().expect("the tables");
+        tables.named.get(name).into_iter().flatten().filter_map(|number| tables.kept.get(number)).map(|kept| kept.table.clone()).collect()
+    }
+
+    /// The workspace `table` is of, if it is one of these.
     pub(crate) fn workspace_of(&self, table: &LogsTable) -> Option<String> {
-        self.tables.read().expect("the tables").kept.values().find(|kept| std::ptr::eq(Arc::as_ptr(&kept.table), table)).map(|kept| kept.workspace.clone())
+        self.of_these(table).map(|kept| kept.workspace.clone())
+    }
+
+    /// How many tables there are.
+    pub(crate) fn len(&self) -> usize {
+        self.tables.read().expect("the tables").kept.len()
     }
 
     /// The tables as they are now, to go through and not to hold: one may be
-    /// let go of meanwhile.
+    /// let go of meanwhile. There may be thousands: no question does this
+    /// while its asker waits.
     pub(crate) fn all(&self) -> Vec<Arc<Kept>> {
+        #[cfg(test)]
+        self.gone_through.fetch_add(1, Relaxed);
         self.tables.read().expect("the tables").kept.values().cloned().collect()
-    }
-
-    /// The tables as they are now.
-    pub(crate) fn tables(&self) -> Vec<Arc<LogsTable>> {
-        self.tables.read().expect("the tables").kept.values().map(|kept| kept.table.clone()).collect()
     }
 }
 
@@ -932,6 +971,67 @@ pub(crate) mod tests {
         assert_eq!(has(&engine).await.len(), 4);
         let (most, found, let_go) = engine.tables_kept();
         assert!((most, found) == (3, 3) && let_go > 12, "{let_go}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a question does goes by the tables it reads and not by how many
+    /// the reader has: it goes through none but its own from its beginning
+    /// to its answer, whatever it is, and its figures are the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_goes_through_no_table_but_its_own() {
+        let dir = scratch("own-tables");
+        let catalog = Catalog::memory();
+        write(&mut written(&catalog, &dir, "one.logs").await, "only", 300).await;
+        let names: Vec<String> = (0..9).map(|n| format!("w{n}.logs")).collect();
+        for name in &names {
+            write(&mut written(&catalog, &dir, name).await, "only", 20).await;
+        }
+        let questions = [
+            "select 1 as n",
+            "select count(*) as n from one.logs",
+            "select service_name, count(*) as n from one.logs group by 1 order by 1",
+            "select date_trunc('minute', timestamp) as m, count(*) as n from one.logs group by 1 order by 1",
+            "select body from one.logs where service_name = 'svc-1' order by timestamp desc limit 3",
+            "select body from one.logs where word_terms(body, '000007')",
+        ];
+        // (Of a question's figures, those that are no times: what was counted.)
+        let counted = |answer: &crate::Answer| -> BTreeMap<String, u64> {
+            let own = |key: &str| key.strip_prefix("one.logs.").unwrap_or(key).to_string();
+            answer.stats.as_object().unwrap().iter().filter(|(key, _)| !key.ends_with("_us") && !key.ends_with("_ms")).filter_map(|(key, value)| Some((own(key), value.as_u64()?))).collect()
+        };
+        let mut answers: Vec<Vec<(serde_json::Value, BTreeMap<String, u64>)>> = Vec::new();
+        for others in [0, names.len()] {
+            let engine = Engine::with_catalog(&[], &Options { target_partitions: 2, ..Options::default() }, Some(catalog.clone())).unwrap();
+            for name in &names[..others] {
+                count(&engine, name).await.unwrap();
+            }
+            count(&engine, "one.logs").await.unwrap();
+            assert_eq!(has(&engine).await.len(), others + 1);
+            // What clears up after a question does, on a thread nobody waits for.
+            let _held = engine.settling.before.closed();
+            let through = engine.registry.gone_through.load(Relaxed);
+            let mut of = Vec::new();
+            for sql in questions {
+                let answer = engine.run(sql).await.unwrap();
+                let rows: serde_json::Value = serde_json::from_str(&answer.to_json().unwrap()).unwrap();
+                of.push((rows["rows"].clone(), counted(&answer)));
+                let mut rows = engine.rows_within(sql, Within::default()).await.unwrap();
+                while let Some(batch) = rows.next().await {
+                    batch.unwrap_or_else(|why| panic!("{why}"));
+                }
+                assert_eq!(engine.registry.gone_through.load(Relaxed), through, "{sql}");
+            }
+            // And the reader's own page still says of every table what was counted on it.
+            let totals = engine.totals();
+            assert_eq!(totals["tables"].as_object().unwrap().len(), others + 1);
+            assert_eq!(totals["tables"]["one.logs"]["snapshot"]["rows"], 300);
+            assert!(names[..others].iter().all(|name| totals["tables"][name]["snapshot"]["rows"] == 20 && totals["tables"][name]["scans"] == 1), "{totals}");
+            answers.push(of);
+        }
+        for ((sql, alone), beside) in questions.iter().zip(&answers[0]).zip(&answers[1]) {
+            assert_eq!(alone, beside, "{sql}");
+        }
+        assert_eq!(answers[1][4].1["files_in_range"], 1, "{:?}", answers[1][4]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

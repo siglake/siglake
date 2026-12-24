@@ -659,8 +659,8 @@ impl Question {
         self.share.plans_again();
     }
 
-    /// Its plan is made again, and `counted` is what the reader had
-    /// counted of its tables until now: what is said of this question's
+    /// Its plan is made again, and `counted` is what had been counted of
+    /// the tables it scans until now: what is said of this question's
     /// plan that is not its own count ([`Question::planned`]) is counted
     /// from there, and so is the second plan's alone.
     pub fn planned_again_from(&self, counted: serde_json::Value) {
@@ -668,8 +668,8 @@ impl Question {
         *self.again_from.lock().expect("again from") = Some(counted);
     }
 
-    /// What the reader had counted of its tables when the plan was begun
-    /// a second time, if it was.
+    /// What had been counted of its tables when the plan was begun a
+    /// second time, if it was.
     pub fn again_from(&self) -> Option<serde_json::Value> {
         self.again_from.lock().expect("again from").clone()
     }

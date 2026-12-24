@@ -228,14 +228,16 @@ impl Settling {
         gone.add(Parted::of(Freeing(self.freeing.clone())));
         // First the tables past those that are kept, whole.
         gone.add(Parted::of(self.registry.let_go()));
-        for kept in &self.registry.all() {
-            let table = &kept.table;
-            if !self.keep_data {
-                gone.add(table.packs.forget());
-            }
-            if self.metadata_cache_bytes == 0 {
-                gone.add(table.indexes.retain(|_| false));
-                gone.add(table.footers.retain(|_| false));
+        if self.keeps_nothing() {
+            for kept in &self.registry.all() {
+                let table = &kept.table;
+                if !self.keep_data {
+                    gone.add(table.packs.forget());
+                }
+                if self.metadata_cache_bytes == 0 {
+                    gone.add(table.indexes.retain(|_| false));
+                    gone.add(table.footers.retain(|_| false));
+                }
             }
         }
         gone.add(self.trim());
