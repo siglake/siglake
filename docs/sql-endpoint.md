@@ -814,7 +814,7 @@ change.
 | 503 | `catalog` | the catalog could not be reached to find or read a table the question names; ask again (`Retry-After: 1`). Tables the reader has read are answered for meanwhile, from the last version it saw |
 | 503 | `store` | a read from the store failed, after as many tries as the store's client makes; nothing is wrong with the question: ask again (`Retry-After: 1`) |
 | 504 | `time` | the question ran as long as it may |
-| 507 | `memory` | the question needs more than questions may hold; or its answer, asked for whole, is of more bytes than the reader holds of one (`--max-answer-bytes`): ask for fewer rows or columns. The words say which |
+| 507 | `memory` | the question needs more than questions may hold; or its answer, asked for whole, is of more bytes than the reader holds of one (`--max-answer-bytes`): ask for fewer rows or columns. The words say which, but where a step that would have written rows to disk was refused more memory: they may be that step's own then (`Resources exhausted: Memory Exhausted while SpillPool (DiskManager is disabled)`), and mean that the questions together, or the reader, hold as much as they may. Go by the kind |
 | 500 | `failed` | the reader itself failed |
 
 A body that says it is too long (`Content-Length`) is refused before it is

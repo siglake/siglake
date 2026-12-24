@@ -2963,9 +2963,13 @@ the system says it), whatever is counted:
 - Past four fifths of the reader's memory (`--memory-high-mib`) no row
   group is started while another is being read. The scans wait for memory
   to be given back, one row group at a time going on.
-- Past fifteen sixteenths (`--memory-full-mib`) no question is counted
-  more: the one that asks for more is given up (507), and what it held is
-  given back.
+- Past fifteen sixteenths (`--memory-full-mib`) no question is counted more:
+  the one that asks for more is given up (507, kind `memory`), and what it
+  held is given back. That is so of a short question too that asks in that
+  moment. Its asker is told in the reader's words ("no question is given more
+  while the reader holds what it does") or in those of the step that asked,
+  which begin `Resources exhausted`; the next release is to say the reader's
+  in every case.
 - Past it the question that holds the most is given up as well, whether it
   asks or not (`--no-memory-watch` does without). A thread of the reader's
   own looks every 10 ms while questions are under way, every 2 ms past three
