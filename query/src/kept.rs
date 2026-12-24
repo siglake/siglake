@@ -1450,6 +1450,40 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What is left under way after a question may put a footer into a table,
+    /// or take one out of it, once the table was let go of: nothing of that
+    /// is counted, or it would be for as long as the reader runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_let_go_of_is_not_measured_again() {
+        let dir = scratch("gone-measured");
+        let catalog = Catalog::memory();
+        for name in ["one.logs", "two.logs"] {
+            write(&mut written(&catalog, &dir, name).await, "only", 50).await;
+        }
+        let engine = Engine::with_catalog(&[], &Options { tables_kept: 1, ..Options::default() }, Some(catalog)).unwrap();
+        let read = async |name: &str| assert_eq!(engine.run(&format!("select max(body) from {name} where word_terms(body, '000007')")).await.unwrap().rows(), 1);
+        let holds = || engine.registry.all().iter().fold((0, 0), |held, kept| (held.0 + kept.table.metadata_bytes(), held.1 + kept.table.own_bytes()));
+        read("one.logs").await;
+        assert_eq!(has(&engine).await, ["one.logs"]);
+        // Something under way holds the footers, and not the table.
+        let footers = engine.registry.all()[0].table.footers.clone();
+        read("one.logs").await;
+        has(&engine).await;
+        read("two.logs").await;
+        assert_eq!(has(&engine).await, ["two.logs"]);
+        assert!(footers.held_bytes() > 0);
+        drop(footers.retain(|_| false));
+        for _ in 0..2 {
+            engine.run("select 1").await.unwrap();
+            has(&engine).await;
+        }
+        drop(footers);
+        engine.run("select 1").await.unwrap();
+        has(&engine).await;
+        assert_eq!((engine.registry.metadata_bytes(), engine.tables_kept_bytes().0), holds());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The tables found in the catalog hold no more together than they may,
     /// but for the last few asked about: one whose list alone is more is not
     /// read again for each question.

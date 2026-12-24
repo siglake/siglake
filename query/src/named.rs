@@ -208,3 +208,35 @@ impl Morsel for Part {
         morsel.into_stream().map(move |rows| rows.map_err(|why| of(&file, why))).boxed()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use datafusion_datasource::morsel::PendingMorselPlanner;
+    use parquet::errors::ParquetError;
+
+    use super::*;
+
+    /// A file whose reading goes wrong where it is waited for.
+    #[derive(Debug)]
+    struct Waits(fn() -> DataFusionError);
+
+    impl MorselPlanner for Waits {
+        fn plan(self: Box<Self>) -> Result<Option<MorselPlan>> {
+            let why = self.0;
+            Ok(Some(MorselPlan::new().with_pending_planner(async move { Err(why()) })))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_is_named_where_it_is_waited_for() {
+        let said = async |why: fn() -> DataFusionError| {
+            let planner = Box::new(Planner { planner: Box::new(Waits(why)), file: "data/one.parquet".into() });
+            let pending: PendingMorselPlanner = planner.plan().unwrap().unwrap().take_pending_planner().unwrap();
+            pending.into_future().await.unwrap_err().to_string()
+        };
+        let damaged = said(|| DataFusionError::ParquetError(Box::new(ParquetError::General("eof".to_string())))).await;
+        assert!(damaged.contains("data/one.parquet cannot be read: ") && damaged.contains("eof"), "{damaged}");
+        let asked = said(|| DataFusionError::Plan("no such column".to_string())).await;
+        assert!(!asked.contains("data/one.parquet"), "{asked}");
+    }
+}
