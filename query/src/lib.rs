@@ -41,6 +41,8 @@ pub mod text;
 pub mod udf;
 pub mod whose;
 mod written;
+#[cfg(test)]
+mod zeros;
 
 /// The tests' own: as the program's, over the system's allocator.
 #[cfg(test)]
