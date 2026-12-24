@@ -64,6 +64,19 @@
   a busy reader asked for one pod's latest rows answers 2,033 questions a
   second for 3,224, since there are more row groups to look in. A file merged
   by an earlier release stays as it is.
+- **A name that a request says once is held once until it is in the file.** In
+  the tables of logs, traces and metrics a batch kept a resource's and a
+  scope's attributes once, and copied into every row the service's name, the
+  scope's name and version, the addresses of their schemas and a metric's
+  description and unit: a scope's name of 126 KiB over 1,048,576 log records,
+  two megabytes sent, was 501 files of one commit and 50 s of a worker. These
+  are kept once now, as the attributes are (`--repeated-maps`, on by default),
+  and a row group ends where their different values fill a dictionary as it
+  does for those. That request is one file now, after 5 s of a processor, and
+  the server holds 0.4 GiB for 0.9; ordinary ones cost what they did, and read
+  as they did. (A question that goes through that name in every row takes 16 s
+  of the one file for 5 s of the 501: it is one row group, which one thread
+  reads.) A metric's name is still written in every row.
 
 ### Changed
 

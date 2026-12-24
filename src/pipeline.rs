@@ -956,7 +956,7 @@ impl Worker {
                             m.files_cut_by_bytes.fetch_add(1, Relaxed);
                             if alone && !self.turns.said_large.swap(true, SeqCst) {
                                 say(format!(
-                                    "table {}: the rows of one request of {} bytes are more than the columns of one batch can hold, and were written as files of their own, in one commit. What a resource, a scope or a metric says once is written in every row under it, and here that is long. Said once each time the table is opened; counted at /metrics as siglake_files_cut_by_bytes.",
+                                    "table {}: the rows of one request of {} bytes are more than the columns of one batch can hold, and were written as files of their own, in one commit. Something it says once is written in every row under it and is long, or its rows are. Said once each time the table is opened; counted at /metrics as siglake_files_cut_by_bytes.",
                                     if self.cfg.table.is_empty() { "(not stored)" } else { &self.cfg.table },
                                     payload.len()
                                 ));
@@ -1439,9 +1439,9 @@ mod tests {
                 permit: None,
                 synced: None,
             };
-            // Four megabytes of names in the second, a quarter of one at a
-            // time; and a segment after it that has nothing to do with it.
-            for (number, payloads) in [(1, vec![request(10, 50)]), (2, vec![request(10, 7), request(4_096, 1_000), request(10, 3)]), (3, vec![request(10, 40)])] {
+            // Four megabytes of texts in the second, one at a time; and a
+            // segment after it that has nothing to do with it.
+            for (number, payloads) in [(1, vec![request(10, 50)]), (2, vec![request(10, 7), crate::room::tests::long_rows(shape, 4_096, 1_000).into(), request(10, 3)]), (3, vec![request(10, 40)])] {
                 metrics.queue_depth.fetch_add(1, Relaxed);
                 tx.send(segment(number, payloads)).unwrap();
             }
@@ -1463,7 +1463,7 @@ mod tests {
             assert_eq!((last.rows, last.tokens.files()), (40, 1));
             // The others are one batch's, which says how many it is, and
             // names both of its segments.
-            assert!((15..=35).contains(&stored.len()) && stored.iter().all(|file| Arc::ptr_eq(&file.tokens, &stored[0].tokens)), "{shape}: {} files", stored.len());
+            assert!((4..=35).contains(&stored.len()) && stored.iter().all(|file| Arc::ptr_eq(&file.tokens, &stored[0].tokens)), "{shape}: {} files", stored.len());
             assert_eq!(stored[0].tokens.files(), stored.len(), "{shape}");
             assert_eq!(stored.iter().map(|file| file.rows).sum::<u64>(), 50 + 7 + 1_000 + 3, "{shape}");
             assert_eq!(stored[0].tokens.wal_paths(), [PathBuf::from("segment-1"), PathBuf::from("segment-2")]);
@@ -1515,13 +1515,13 @@ mod tests {
     }
 
     /// What a request's rows hold more than was sent is cut at a quarter of
-    /// what a batch may hold: a long name that is said once, and links that
-    /// say nothing. What was sent is not, up to that most. And a request that
-    /// there is no room for beside those before it is kept whole: they are
-    /// written before it comes.
+    /// what a batch may hold: a text that is written with escapes, and links
+    /// that say nothing. What was sent is not, up to that most. And a request
+    /// that there is no room for beside those before it is kept whole: they
+    /// are written before it comes.
     #[test]
     fn a_batch_holds_little_more_than_was_sent() {
-        use crate::room::tests::{attribute, message, request, saying, text};
+        use crate::room::tests::{attribute, long_rows, message, saying, text};
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let files_of = |shape, payloads: Vec<Vec<u8>>| {
             let (mut worker, metrics, files) = worker_alone(&rt, PipelineConfig { shape, column_bytes: 1 << 20, ..PipelineConfig::default() });
@@ -1538,14 +1538,19 @@ mod tests {
             (files.iter().map(|file| file.rows).collect::<Vec<_>>(), metrics.files_cut_by_bytes.load(Relaxed))
         };
         for shape in crate::room::tests::SHAPES {
-            // Four megabytes of a name, 66 rows of it at a time and what the
-            // columns say beside.
-            let (rows, _) = files_of(shape, vec![request(shape, 4_096, 1_000, &[])]);
-            assert!(rows.iter().sum::<u64>() == 1_000 && rows.iter().all(|&rows| rows <= 66), "{shape}: {rows:?}");
+            // Texts of four megabytes a thousand rows, a quarter of one and
+            // what was sent at a time.
+            let (rows, _) = files_of(shape, vec![long_rows(shape, 4_096, 200)]);
+            assert!(rows.iter().sum::<u64>() == 200 && rows.iter().all(|&rows| rows <= 100), "{shape}: {rows:?}");
             // Two that are nearly a quarter each: nothing is asked of the
             // allocator for them.
             assert!(GAVE_BACK.take() > 0);
-            assert_eq!(files_of(shape, vec![request(shape, 4_096, 50, &[]), request(shape, 4_096, 50, &[])]), (vec![50, 50], 0), "{shape}");
+            let resource = message(&[(1, &message(&[(1, &attribute(b"long", &text(&b"l".repeat(4_096))))]))]);
+            let (rows, nearly) = match shape {
+                Shape::Events => (50, saying(shape, &[&[], &resource, &[], &[]], 50, &[])),
+                _ => (62, long_rows(shape, 4_096, 62)),
+            };
+            assert_eq!(files_of(shape, vec![nearly.clone(), nearly]), (vec![rows; 2], 0), "{shape}");
             assert_eq!(GAVE_BACK.take(), 0);
         }
         let links = saying(Shape::Traces, &[&[], &[], &[], &[]], 1_000, &message(&[(13, &b""[..])]).repeat(30));
@@ -1606,7 +1611,7 @@ mod tests {
     /// request's rows go to, and is one thing that its sender did.
     #[test]
     fn what_is_mended_in_a_request_is_counted_once_however_many_files_it_is() {
-        use crate::room::tests::{attribute, message, saying, text};
+        use crate::room::tests::{attribute, escaped, message, saying, text};
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         for shape in crate::room::tests::SHAPES {
             let counted = |column_bytes| {
@@ -1615,13 +1620,13 @@ mod tests {
                 let (tx, rx) = flume::bounded(8);
                 worker.rx = rx;
                 // Two resources, each with a text that is none and an
-                // attribute cut short, the second with a long name; a
+                // attribute cut short, the second with rows that are long; a
                 // scope's name that is none; and in every row one more.
                 let resource = |name: &[u8]| message(&[(1, &[message(&[(1, &attribute(b"service.name", &text(name))), (1, &attribute(b"k", &text(b"\xff")))]), b"\x0a\x7fcut".to_vec()].concat())]);
                 let scope = message(&[(1, &message(&[(1, b"scope \xfe")]))]);
                 let key = if shape == Shape::Traces { 9 } else if shape == Shape::Metrics { 7 } else { 6 };
                 let row = message(&[(key, &attribute(b"own", &text(b"\xfd")))]);
-                let body = [saying(shape, &[&[], &resource(b"a"), &scope, b""], 100, &row), saying(shape, &[&[], &resource(&[b'n'; 4_096]), &scope, b""], 1_000, &row)].concat();
+                let body = [saying(shape, &[&[], &resource(b"a"), &scope, b""], 100, &row), saying(shape, &[&[], &resource(b"b"), &scope, b""], 1_000, &[row, message(&[(key, &attribute(b"long", &escaped(4_096)))])].concat())].concat();
                 let (told, untold) = (Arc::new(crate::repairs::Untold::default()), Arc::new(crate::repairs::Untold::default()));
                 metrics.queue_depth.fetch_add(1, Relaxed);
                 let (bytes, whole) = (2 * body.len(), saying(shape, &[&[], &[], &[], &[]], 1, &[]));
@@ -1647,14 +1652,14 @@ mod tests {
     /// the same for the rest of a request that is more than a batch: how
     /// much a batch holds is reckoned so. And a request is no more files than
     /// it takes: a row was let in as six times what is said around it, and
-    /// with 200 MB of it was a file. A scope's name is in every row.
+    /// with 200 MB of it was a file. A scope's name is kept as they are.
     #[test]
     fn a_request_that_is_more_than_a_batch_keeps_a_resource_once_whatever_is_told() {
         use crate::room::tests::{attribute, message, saying, text};
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         // Four megabytes of the attributes of one resource, or of a scope's
         // name, and twenty of longer ones.
-        let cases = [Shape::Otel, Shape::Traces, Shape::Metrics].map(|shape| [(shape, 1, 4_096, 1_000, 1..=1), (shape, 1, 200_000, 100, 1..=1), (shape, 2, 4_096, 1_000, 13..=17), (shape, 2, 200_000, 100, 45..=55)]);
+        let cases = [Shape::Otel, Shape::Traces, Shape::Metrics].map(|shape| [(shape, 1, 4_096, 1_000, 1..=1), (shape, 1, 200_000, 100, 1..=1), (shape, 2, 4_096, 1_000, 1..=1), (shape, 2, 200_000, 100, 1..=1)]);
         for (shape, whose, long, rows, cut) in cases.into_iter().flatten() {
             let (mut worker, metrics, files) = worker_alone(&rt, PipelineConfig { shape, column_bytes: 1 << 20, repeated_maps: false, ..PipelineConfig::default() });
             worker.cfg.index = IndexSet::default();

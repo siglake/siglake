@@ -40,7 +40,7 @@ use arrow::array::{Array, AsArray, MapArray, RecordBatch, StringArray};
 use arrow::datatypes::{Int32Type, Int64Type, TimestampMicrosecondType};
 use bytes::Bytes;
 
-use crate::batch::{col, Shape};
+use crate::batch::{col, same, Shape, Texts};
 use crate::parquet_out::even;
 use crate::keys::{key_hash, seeded_hash, BuiltKeys, KeysBuilder, KEYS_BLOB_TYPE, KEYS_TABLE_BLOB_TYPE, KEY_ROW_BITS};
 
@@ -557,7 +557,7 @@ pub struct FieldTerm {
 
 /// The values of `columns` in `rows` as terms, in byte order. Every row is
 /// under exactly one term of each column.
-pub fn field_terms(columns: &[(&str, &StringArray)], rows: std::ops::Range<usize>) -> Vec<FieldTerm> {
+pub fn field_terms(columns: &[(&str, Texts<'_>)], rows: std::ops::Range<usize>) -> Vec<FieldTerm> {
     let mut out: Vec<FieldTerm> = Vec::new();
     for &(column, values) in columns {
         let first = out.len();
@@ -565,11 +565,12 @@ pub fn field_terms(columns: &[(&str, &StringArray)], rows: std::ops::Range<usize
         let mut last_rows: Vec<u32> = Vec::new();
         let mut rest: Option<usize> = None;
         // Rows come in runs of one value, so most only compare with the row before.
-        let mut previous: Option<(&[u8], usize)> = None;
+        let mut previous: Option<(&str, usize)> = None;
         for (row, i) in rows.clone().enumerate() {
-            let value = values.value(i).as_bytes();
+            let string = values.value(i);
+            let value = string.as_bytes();
             let at = match previous {
-                Some((seen, at)) if seen == value => at,
+                Some((seen, at)) if same(seen, string) => at,
                 _ => {
                     let mut add = |term: Vec<u8>| {
                         out.push(FieldTerm { term, count: 0, rows: Vec::new() });
@@ -583,7 +584,7 @@ pub fn field_terms(columns: &[(&str, &StringArray)], rows: std::ops::Range<usize
                     }
                 }
             };
-            previous = Some((value, at));
+            previous = Some((string, at));
             let row = row as u32;
             let term = &mut out[at];
             put_uvarint(&mut term.rows, u64::from(row - last_rows[at - first]));
@@ -1647,13 +1648,10 @@ pub fn severity_terms(numbers: &[i32], rows: std::ops::Range<usize>) -> Vec<Fiel
 }
 
 /// The columns of `batch`, rows of a table of `shape`, whose values are terms.
-fn field_columns(batch: &RecordBatch, shape: Shape) -> Result<Vec<(&'static str, &StringArray)>> {
+fn field_columns(batch: &RecordBatch, shape: Shape) -> Result<Vec<(&'static str, Texts<'_>)>> {
     field_columns_of(shape)
         .iter()
-        .map(|&name| {
-            let column = batch.column_by_name(name).with_context(|| format!("no {name} column to index the values of"))?;
-            Ok((name, column.as_string_opt::<i32>().with_context(|| format!("the {name} column is not of strings"))?))
-        })
+        .map(|&name| Ok((name, Texts::named(batch, name).context("the values of columns are indexed")?)))
         .collect()
 }
 
@@ -1752,8 +1750,7 @@ fn build_rows(batch: &RecordBatch, shape: Shape, set: &IndexSet, ends: &[usize],
             Shape::Metrics => &[col::SERVICE_NAME, crate::points::col::METRIC_NAME],
         };
         for &name in columns_counted {
-            let array = batch.column_by_name(name).with_context(|| format!("{name} column"))?.as_string::<i32>();
-            counted(name, count_values_by_hour(array.iter(), ts, GROUP_COUNT_CAP));
+            counted(name, count_values_by_hour(Texts::named(batch, name)?.iter(), ts, GROUP_COUNT_CAP));
         }
         if shape != Shape::Events {
             let resources = batch.column_by_name(col::RESOURCE_ATTRIBUTES).context("resource_attributes column")?.as_map();
@@ -2110,7 +2107,7 @@ pub fn count_values<'a>(values: impl Iterator<Item = Option<&'a str>>, cap: usiz
             continue;
         };
         if let Some((current, rows)) = &mut run {
-            if *current == value {
+            if same(current, value) {
                 *rows += 1;
                 continue;
             }
@@ -2184,7 +2181,7 @@ pub fn count_values_by_hour<'a>(
             continue;
         };
         if let Some((current, rows)) = &mut run {
-            if *current == value {
+            if same(current, value) {
                 *rows += 1;
                 continue;
             }
@@ -2223,34 +2220,9 @@ pub fn sum_hours(by_hour: &BTreeMap<i64, ColumnCounts>) -> ColumnCounts {
     total
 }
 
-/// The keys of a map column, or its values: a string for each entry, or
-/// strings kept apart and for each entry the number of its own among them.
-#[derive(Clone, Copy)]
-struct EntryStrings<'a> {
-    strings: &'a StringArray,
-    numbers: Option<&'a arrow::array::Int32Array>,
-}
-
-impl<'a> EntryStrings<'a> {
-    fn of(array: &'a arrow::array::ArrayRef) -> Self {
-        match array.as_dictionary_opt::<Int32Type>() {
-            Some(kept) => EntryStrings { strings: kept.values().as_string::<i32>(), numbers: Some(kept.keys()) },
-            None => EntryStrings { strings: array.as_string::<i32>(), numbers: None },
-        }
-    }
-
-    #[inline]
-    fn get(&self, entry: usize) -> Option<&'a str> {
-        match self.numbers {
-            Some(numbers) => numbers.is_valid(entry).then(|| self.strings.value(numbers.value(entry) as usize)),
-            None => self.strings.is_valid(entry).then(|| self.strings.value(entry)),
-        }
-    }
-}
-
 /// For each row of a string-to-string map column, the value stored under `key`.
 pub fn map_values<'a>(map: &'a MapArray, key: &'a str) -> impl Iterator<Item = Option<&'a str>> + 'a {
-    let (keys, values) = (EntryStrings::of(map.keys()), EntryStrings::of(map.values()));
+    let [keys, values] = [map.keys(), map.values()].map(|strings| Texts::of(strings).expect("a map of strings"));
     // Where the keys are kept apart, which of them are the one sought is
     // found once, and an entry is a number to look up.
     let sought: Vec<bool> = match keys.numbers {
@@ -5012,6 +4984,7 @@ pub fn seg4_index(body: &StringArray, row_group_rows: usize, block_bytes: usize)
 /// [`seg3_index`], or with `positions` [`seg4_index`], in which the values of
 /// `columns` are terms as well.
 pub fn index_with_fields(body: &StringArray, columns: &[(&str, &StringArray)], row_group_rows: usize, block_bytes: usize, positions: bool) -> Result<Vec<u8>> {
+    let columns: Vec<(&str, Texts)> = columns.iter().map(|&(name, strings)| (name, Texts::own(strings))).collect();
     let text = Text::of(body);
     let mut s = InvertedScratch::of_any_script();
     let mut writer = if positions { Seg2Writer::new_v4(block_bytes)? } else { Seg2Writer::new_v3(block_bytes)? };
@@ -5024,7 +4997,7 @@ pub fn index_with_fields(body: &StringArray, columns: &[(&str, &StringArray)], r
             read_terms(text, start..end, false, false, true, &mut s);
         }
         order_terms(&mut s);
-        writer.push_group(end - start, &mut s, &field_terms(columns, start..end))?;
+        writer.push_group(end - start, &mut s, &field_terms(&columns, start..end))?;
         start = end;
     }
     Ok(writer.finish())

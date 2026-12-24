@@ -10,7 +10,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::batch::{LogBatchBuilder, MapCol, MapTemplate, Shape, StrCol};
+use crate::batch::{LogBatchBuilder, MapCol, MapTemplate, Saying, Shape, StrCol};
 use crate::pb::{PbResult, Reader, Value};
 use crate::room::{Counted, Place, Room, COLUMN_BYTES};
 
@@ -186,11 +186,11 @@ impl Rows {
 pub struct Decoder {
     res: Templates,
     scope: MapTemplate,
-    service: Vec<u8>,
-    res_schema_url: Vec<u8>,
-    scope_schema_url: Vec<u8>,
-    scope_name: Vec<u8>,
-    scope_version: Vec<u8>,
+    service: Saying,
+    res_schema_url: Saying,
+    scope_schema_url: Saying,
+    scope_name: Saying,
+    scope_version: Saying,
     scratch: Vec<u8>,
 }
 
@@ -257,11 +257,8 @@ impl Decoder {
         }
         room.under(0, resource.len() + schema_url.len());
         self.res.load(resource, 1, &mut self.scratch);
-        self.service.clear();
-        if let Some(v) = self.res.service() {
-            self.service.extend_from_slice(v);
-        }
-        set_utf8(&mut self.res_schema_url, schema_url);
+        self.service.set(self.res.service().unwrap_or_default());
+        self.res_schema_url.set(schema_url);
 
         let (mut r, mut at) = room.from(1, rl);
         while let Some((f, v)) = r.next_or_end() {
@@ -298,9 +295,9 @@ impl Decoder {
         }
         room.under(1, scope.len() + schema_url.len());
         load_template(&mut self.scope, scope, 3, &mut self.scratch);
-        set_utf8(&mut self.scope_name, name);
-        set_utf8(&mut self.scope_version, version);
-        set_utf8(&mut self.scope_schema_url, schema_url);
+        self.scope_name.set(name);
+        self.scope_version.set(version);
+        self.scope_schema_url.set(schema_url);
 
         let (mut r, mut at) = room.from(2, sl);
         while let Some((f, v)) = r.next_or_end() {
@@ -359,15 +356,15 @@ impl Decoder {
         out.flags.push(flags as i32);
         out.sev_text.push(sev_text);
         out.sev_num.push(sev_num);
-        out.service.push_valid(&self.service);
+        out.service.say(&self.service);
         push_any_as_string(&mut out.body, body, &mut self.scratch);
-        out.res_schema_url.push_valid(&self.res_schema_url);
+        out.res_schema_url.say(&self.res_schema_url);
         let resource = self.res.current();
         out.res_attrs.push_template(resource);
         out.res_typed.push_template(resource);
-        out.scope_schema_url.push_valid(&self.scope_schema_url);
-        out.scope_name.push_valid(&self.scope_name);
-        out.scope_version.push_valid(&self.scope_version);
+        out.scope_schema_url.say(&self.scope_schema_url);
+        out.scope_name.say(&self.scope_name);
+        out.scope_version.say(&self.scope_version);
         out.scope_attrs.push_template(&self.scope);
         out.scope_typed.push_template(&self.scope);
         out.event_name.push(event_name);

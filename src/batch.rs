@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, DictionaryArray, FixedSizeBinaryArray, Int32Array, Int64Array, MapArray, RecordBatch, StringArray,
+    Array, ArrayRef, AsArray, DictionaryArray, FixedSizeBinaryArray, Int32Array, Int64Array, MapArray, RecordBatch, StringArray,
     StructArray, TimestampMicrosecondArray, UInt32Array,
 };
 use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
@@ -1479,6 +1479,174 @@ impl Interned {
     }
 }
 
+/// A string that a request says once for the rows under it, as a decoder holds
+/// it while it reads them: a column knows it again by its stamp.
+#[derive(Default)]
+pub struct Saying {
+    text: Vec<u8>,
+    stamp: u64,
+}
+
+impl Saying {
+    /// It is `s` from here on, mended where it is not UTF-8.
+    pub fn set(&mut self, s: &[u8]) {
+        if self.stamp != 0 && self.text == s {
+            return;
+        }
+        crate::otlp::set_utf8(&mut self.text, s);
+        self.stamp = next_stamp();
+    }
+}
+
+/// A column of strings that a request says once for many rows: the name of
+/// its service, what its scope is called, a metric's unit. Each is kept once
+/// where the rows' sources are noted ([`MapCol::note_sources`]), and a row is
+/// its number: no row copies it, nor is one copied again when the rows are
+/// put in order and written. The finished column is a dictionary then.
+#[derive(Default)]
+pub struct SaidCol {
+    own: StrCol,
+    kept: Option<KeptOnce>,
+}
+
+#[derive(Default)]
+struct KeptOnce {
+    strings: Interned,
+    numbers: Vec<i32>,
+    /// Room for the next batch's numbers ([`StrCol::aside`]).
+    aside: usize,
+    /// The bytes of the last row's string where it is long
+    /// ([`REPEATED_BYTES`]), and what all the rows have of such.
+    long: usize,
+    repeated: usize,
+    /// The stamp of the last row's string, if it was said ([`Saying`]).
+    stamp: u64,
+}
+
+impl SaidCol {
+    /// Keep each string once from here on. Called before any row is put.
+    pub(crate) fn keep_once(&mut self) {
+        debug_assert!(self.own.is_empty());
+        self.kept.get_or_insert_with(KeptOnce::default);
+    }
+
+    /// Append what is said of the row.
+    #[inline]
+    pub fn say(&mut self, said: &Saying) {
+        let Some(kept) = &mut self.kept else { return self.own.push_valid(&said.text) };
+        let number = match kept.numbers.last() {
+            Some(&last) if kept.stamp == said.stamp => last,
+            _ => kept.other(&said.text, said.stamp),
+        };
+        kept.repeated += kept.long;
+        kept.numbers.push(number);
+    }
+
+    /// Append bytes the caller already knows are valid UTF-8.
+    #[inline]
+    pub fn push_valid(&mut self, s: &[u8]) {
+        let Some(kept) = &mut self.kept else { return self.own.push_valid(s) };
+        let number = match kept.numbers.last() {
+            Some(&last) if kept.strings.get(last) == s => last,
+            _ => kept.other(s, 0),
+        };
+        kept.repeated += kept.long;
+        kept.numbers.push(number);
+    }
+
+    /// Append bytes from the wire, replacing invalid UTF-8 sequences.
+    pub fn push(&mut self, s: &[u8]) {
+        match valid_utf8(s) {
+            true => self.push_valid(s),
+            false => self.push_valid(mended_utf8(s).as_bytes()),
+        }
+    }
+
+    /// The bytes of its strings, each as often as it is held.
+    pub fn data_len(&self) -> usize {
+        self.own.data_len() + self.kept.as_ref().map_or(0, |kept| kept.strings.strings.data_len())
+    }
+
+    /// What its rows repeat of long strings that are kept once
+    /// ([`MapCol::beside`]).
+    pub(crate) fn beside(&self) -> usize {
+        self.kept.as_ref().map_or(0, |kept| kept.repeated)
+    }
+
+    pub(crate) fn finish(&mut self) -> ArrayRef {
+        let Some(kept) = &mut self.kept else { return Arc::new(self.own.finish()) };
+        let numbers = std::mem::take(&mut kept.numbers);
+        kept.aside = numbers.len() + numbers.len() / 8;
+        (kept.long, kept.repeated, kept.stamp) = (0, 0, 0);
+        Arc::new(DictionaryArray::<arrow::datatypes::Int32Type>::new(Int32Array::from(numbers), Arc::new(kept.strings.finish())))
+    }
+}
+
+impl KeptOnce {
+    /// The number of a string that may be another than the last row's.
+    #[inline(never)]
+    fn other(&mut self, s: &[u8], stamp: u64) -> i32 {
+        self.stamp = stamp;
+        self.numbers.reserve(std::mem::take(&mut self.aside));
+        self.long = if s.len() > REPEATED_BYTES { s.len() } else { 0 };
+        self.strings.number(s)
+    }
+}
+
+/// The strings of a column, or of the keys or the values of a map: one for
+/// each row, or strings kept apart and for each row the number of its own
+/// among them ([`SaidCol`]).
+#[derive(Clone, Copy)]
+pub struct Texts<'a> {
+    pub strings: &'a StringArray,
+    pub numbers: Option<&'a Int32Array>,
+}
+
+impl<'a> Texts<'a> {
+    /// Those of `array`, if it is one of strings.
+    pub fn of(array: &'a ArrayRef) -> Option<Texts<'a>> {
+        match array.as_dictionary_opt::<arrow::datatypes::Int32Type>() {
+            Some(kept) => Some(Texts { strings: kept.values().as_string_opt::<i32>()?, numbers: Some(kept.keys()) }),
+            None => Some(Texts::own(array.as_string_opt::<i32>()?)),
+        }
+    }
+
+    pub fn own(strings: &'a StringArray) -> Texts<'a> {
+        Texts { strings, numbers: None }
+    }
+
+    /// Those of the column of `batch` that is so called.
+    pub fn named(batch: &'a RecordBatch, name: &str) -> anyhow::Result<Texts<'a>> {
+        use anyhow::Context;
+        let column = batch.column_by_name(name).with_context(|| format!("{name} column"))?;
+        Texts::of(column).with_context(|| format!("the {name} column is not of strings"))
+    }
+
+    /// The string of a row that has one.
+    #[inline]
+    pub fn value(&self, row: usize) -> &'a str {
+        self.strings.value(self.numbers.map_or(row, |numbers| numbers.value(row) as usize))
+    }
+
+    #[inline]
+    pub fn get(&self, row: usize) -> Option<&'a str> {
+        let is = self.numbers.map_or_else(|| self.strings.is_valid(row), |numbers| numbers.is_valid(row));
+        is.then(|| self.value(row))
+    }
+
+    /// Those of all the rows. One that is kept once is the same string for
+    /// each, which [`same`] tells without reading it.
+    pub fn iter(self) -> impl Iterator<Item = Option<&'a str>> {
+        (0..self.numbers.map_or(self.strings.len(), |numbers| numbers.len())).map(move |row| self.get(row))
+    }
+}
+
+/// Whether two strings are alike, at once where they are one in memory.
+#[inline]
+pub fn same(one: &str, other: &str) -> bool {
+    std::ptr::eq(one, other) || one == other
+}
+
 /// Where the rows of a map column came from: a number for each, which two
 /// rows share only when both were given a template and the templates held
 /// the same entries. A template is known again by its entries, which are
@@ -2031,13 +2199,13 @@ pub struct LogBatchBuilder {
     pub flags: Vec<i32>,
     pub sev_text: StrCol,
     pub sev_num: Vec<i32>,
-    pub service: StrCol,
+    pub service: SaidCol,
     pub body: StrCol,
-    pub res_schema_url: StrCol,
+    pub res_schema_url: SaidCol,
     pub res_attrs: MapCol,
-    pub scope_schema_url: StrCol,
-    pub scope_name: StrCol,
-    pub scope_version: StrCol,
+    pub scope_schema_url: SaidCol,
+    pub scope_name: SaidCol,
+    pub scope_version: SaidCol,
     pub scope_attrs: MapCol,
     pub log_attrs: MapCol,
     /// The attributes sent as numbers and booleans ([`TYPED_ENDINGS`]): the
@@ -2080,13 +2248,13 @@ impl LogBatchBuilder {
             flags: Vec::new(),
             sev_text: StrCol::default(),
             sev_num: Vec::new(),
-            service: StrCol::default(),
+            service: SaidCol::default(),
             body: StrCol::default(),
-            res_schema_url: StrCol::default(),
+            res_schema_url: SaidCol::default(),
             res_attrs: MapCol::new(),
-            scope_schema_url: StrCol::default(),
-            scope_name: StrCol::default(),
-            scope_version: StrCol::default(),
+            scope_schema_url: SaidCol::default(),
+            scope_name: SaidCol::default(),
+            scope_version: SaidCol::default(),
             scope_attrs: MapCol::new(),
             log_attrs: MapCol::new(),
             log_typed: crate::otlp::TypedMaps::default(),
@@ -2107,14 +2275,20 @@ impl LogBatchBuilder {
     /// The bytes its strings and the entries of its maps take together,
     /// which are what a batch of any rows grows by ([`crate::room`]).
     pub fn bytes(&self) -> usize {
-        [&self.sev_text, &self.service, &self.body, &self.res_schema_url, &self.scope_schema_url, &self.scope_name, &self.scope_version, &self.event_name].map(StrCol::data_len).iter().sum::<usize>()
+        [&self.sev_text, &self.body, &self.event_name].map(StrCol::data_len).iter().sum::<usize>()
+            + self.said().map(SaidCol::data_len).iter().sum::<usize>()
             + [&self.res_attrs, &self.scope_attrs, &self.log_attrs].map(MapCol::bytes).iter().sum::<usize>()
             + [&self.log_typed, &self.res_typed, &self.scope_typed].map(crate::otlp::TypedMaps::bytes).iter().sum::<usize>()
     }
 
+    /// The columns of what a request says once for many rows.
+    fn said(&self) -> [&SaidCol; 5] {
+        [&self.service, &self.res_schema_url, &self.scope_schema_url, &self.scope_name, &self.scope_version]
+    }
+
     /// See [`MapCol::beside`].
     pub(crate) fn beside(&self) -> usize {
-        [&self.res_attrs, &self.scope_attrs, &self.log_attrs].map(MapCol::beside).iter().sum::<usize>() + [&self.log_typed, &self.res_typed, &self.scope_typed].map(crate::otlp::TypedMaps::beside).iter().sum::<usize>()
+        self.said().map(SaidCol::beside).iter().sum::<usize>() + [&self.res_attrs, &self.scope_attrs, &self.log_attrs].map(MapCol::beside).iter().sum::<usize>() + [&self.log_typed, &self.res_typed, &self.scope_typed].map(crate::otlp::TypedMaps::beside).iter().sum::<usize>()
     }
 
     #[inline]
@@ -2132,10 +2306,12 @@ impl LogBatchBuilder {
 
     /// Note where the rows of the resource's and the scope's maps come from
     /// ([`MapCol::note_sources`]): the batches then say so in a column after
-    /// the table's own for each.
+    /// the table's own for each. And keep once what a request says once for
+    /// many rows ([`SaidCol`]).
     pub fn note_sources(&mut self) {
         self.res_attrs.note_sources();
         self.scope_attrs.note_sources();
+        [&mut self.service, &mut self.res_schema_url, &mut self.scope_schema_url, &mut self.scope_name, &mut self.scope_version].into_iter().for_each(SaidCol::keep_once);
     }
 
     /// Turn the buffered rows into a `RecordBatch` and reset the builder.
@@ -2180,13 +2356,13 @@ impl LogBatchBuilder {
             Arc::new(Int32Array::from(flags)),
             Arc::new(self.sev_text.finish()),
             Arc::new(Int32Array::from(sev_num)),
-            Arc::new(self.service.finish()),
+            self.service.finish(),
             Arc::new(self.body.finish()),
-            Arc::new(self.res_schema_url.finish()),
+            self.res_schema_url.finish(),
             Arc::new(self.res_attrs.finish(&res_entries)),
-            Arc::new(self.scope_schema_url.finish()),
-            Arc::new(self.scope_name.finish()),
-            Arc::new(self.scope_version.finish()),
+            self.scope_schema_url.finish(),
+            self.scope_name.finish(),
+            self.scope_version.finish(),
             Arc::new(self.scope_attrs.finish(&scope_entries)),
             Arc::new(self.log_attrs.finish(&log_entries)),
             Arc::new(self.event_name.finish()),
@@ -2208,6 +2384,43 @@ impl LogBatchBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A string that rows repeat is held once, with a number for each of
+    /// them, and is the column's all the same.
+    #[test]
+    fn a_string_said_for_many_rows_is_kept_once() {
+        let (mut own, mut kept, mut again) = (SaidCol::default(), SaidCol::default(), SaidCol::default());
+        kept.keep_once();
+        again.keep_once();
+        let long = "l".repeat(REPEATED_BYTES + 1);
+        for batch in 0..2 {
+            let rows = [["cart"; 3].as_slice(), &["", "web", "cart"], &[long.as_str(); 4], &["web"; 2]].concat();
+            for row in &rows {
+                own.push_valid(row.as_bytes());
+                kept.push(row.as_bytes());
+            }
+            // And under one stamp for as long as it is said.
+            let mut said = Saying::default();
+            for (at, row) in rows.iter().enumerate() {
+                said.set(row.as_bytes());
+                assert_eq!(said.stamp == again.kept.as_ref().unwrap().stamp, at > 0 && rows[at - 1] == *row);
+                again.say(&said);
+            }
+            assert_eq!((again.data_len(), again.beside()), (kept.data_len(), kept.beside()));
+            assert_eq!(&again.finish(), &{ let mut one = SaidCol::default(); one.keep_once(); rows.iter().for_each(|row| one.push(row.as_bytes())); one.finish() });
+            assert_eq!((own.data_len(), own.beside()), (3 * 4 + 3 + 4 + 4 * long.len() + 6, 0));
+            assert_eq!((kept.data_len(), kept.beside()), (4 + 3 + long.len(), 4 * long.len()), "batch {batch}");
+            let (own, kept) = (own.finish(), kept.finish());
+            assert_eq!(kept.as_dictionary::<arrow::datatypes::Int32Type>().values().len(), 4);
+            for column in [&own, &kept] {
+                assert!(Texts::of(column).unwrap().iter().eq(rows.iter().map(|row| Some(*row))));
+            }
+        }
+        assert!(Texts::of(&(Arc::new(Int32Array::from(vec![1])) as ArrayRef)).is_none());
+        // What is no text is mended as it is anywhere.
+        kept.push(b"a\xffb");
+        assert_eq!(Texts::of(&kept.finish()).unwrap().value(0), "a\u{fffd}b");
+    }
 
     #[test]
     fn room_for_the_next_batch_is_taken_at_its_first_value_and_not_at_finish() {

@@ -2704,28 +2704,28 @@ written as the table above shows.
 
 ### A request that is more than one file
 
-What a resource, a scope or a metric says once in a request is written in
-every row under it: the service's name, the scope's, a metric's name and
-unit, and in the events table (`--shape events`, below) every attribute of the
-resource. So a short request can be many gigabytes of rows, and a column of a
-batch holds 2 GiB at the most. (In the other tables the attributes of a
-resource and of a scope are kept once in a batch, and once in each row group
-of its file where the rows say each four times or more on average.) A worker
-ends a batch before a row that its columns may have no room for: at 1 GiB of
-all of them together, and sooner where they come to 256 MiB more than the
-batch's requests were as they were sent, which ordinary rows do not. It writes
-what it has and goes on with the request from its next row, in another file.
-(What the attributes of a resource say is carried once for all its rows from
-then on, whatever `--repeated-maps` says.) The files are one commit, as a
-segment of the log is always committed whole: a reader sees all of the request
-or none of it, and a server that is killed between two of the files replays
-all of it. The server says once each time it opens the table that a request
-filled a batch by itself, and counts at `/metrics` every batch that was ended
-so, those that many requests filled together among them
-(`siglake_files_cut_by_bytes`):
+What a resource, a scope or a metric says once in a request is every row's
+under it. In the tables of logs, traces and metrics a batch keeps it once, and
+its file once in each row group where the rows say each four times or more on
+average: the attributes of a resource and of a scope, the service's name, the
+scope's name and version, the addresses of their schemas, a metric's
+description and unit. A metric's name is written in every row, and so is every
+attribute of the resource in the events table (`--shape events`, below). So a
+short request can be many gigabytes of rows, and a column of a batch holds 2
+GiB at the most. A worker ends a batch before a row that its columns may have
+no room for: at 1 GiB of all of them together, and sooner where they come to
+256 MiB more than the batch's requests were as they were sent, which ordinary
+rows do not. It writes what it has and goes on with the request from its next
+row, in another file. (What is said once is kept once from then on, whatever
+`--repeated-maps` says.) The files are one commit, as a segment of the log is
+always committed whole: a reader sees all of the request or none of it, and a
+server that is killed between two of the files replays all of it. The server
+says once each time it opens the table that a request filled a batch by itself,
+and counts at `/metrics` every batch that was ended so, those that many
+requests filled together among them (`siglake_files_cut_by_bytes`):
 
 ```
-table s3://my-bucket/tables/logs: the rows of one request of 2101284 bytes are more than the columns of one batch can hold, and were written as files of their own, in one commit. What a resource, a scope or a metric says once is written in every row under it, and here that is long. Said once each time the table is opened; counted at /metrics as siglake_files_cut_by_bytes.
+table s3://my-bucket/tables/logs: the rows of one request of 2101284 bytes are more than the columns of one batch can hold, and were written as files of their own, in one commit. Something it says once is written in every row under it and is long, or its rows are. Said once each time the table is opened; counted at /metrics as siglake_files_cut_by_bytes.
 ```
 
 **Whoever reads such a file** has what is said once in every row again, and a
@@ -2816,23 +2816,25 @@ pods with 8,000 bytes gave (questions a second, the most memory):
 | the ten pods with the most rows | 3, 3; 3.7 GiB | 3, 3; 4.1 GiB |
 
 **What it takes of the server.** Such a request holds one worker until it is
-written, and the others go on. A scope's name of 126 KiB over 1,048,576 rows,
-1.8 MB under gzip, kept it 50 s and was 484 files of one commit. With the batch
-ended as above, a server of one worker in 3 GiB held 0.8 to 1.7 GiB with every
-small request that was tried whose rows are large, and with one row of 127 MiB,
-which is a batch by itself, 2.4 GiB. A text of a megabyte or more over 1,300
-rows behind half a gigabyte of ordinary ones, which ended such a server at
-every start, held 1.7. Sixteen workers with a row of 127 MiB each at once held
-28.4 GiB of 48. In 1.0.0 and 1.0.1 a request of two megabytes ended a server in
-3 GiB, and again at every start. So one that takes requests from senders you do
-not trust has 3 GiB of memory a worker, as any other. **What is not bounded**
-is the requests under way: each may be 256 MiB decompressed
-(`--max-decompressed-mb`), every connection may send one, and none is counted
-before it is in the log. One worker in 3 GiB took two of 256 MiB at once, and
-eight of 120, and was ended by four and by sixteen. A smaller
-`--max-decompressed-mb` is what bounds that until a later release does. The
-requests that are measured before they are taken, two at a time, are beside it
-([the limits of a request](otlp-endpoint.md#the-body)).
+written, and the others go on. A metric's name of 126 KiB over 1,048,576 data
+points, two megabytes sent, kept it 134 s and was 501 files of one commit. A
+scope's name as long over as many log records was 50 s and 501 files until this
+release, and is 5 s and one file. With the batch ended as above, a server of
+one worker in 3 GiB held 0.8 to 1.7 GiB with every small request that was tried
+whose rows are large, and with one row of 127 MiB, which is a batch by itself,
+2.4 GiB. A text of a megabyte or more over 1,300 rows behind half a gigabyte of
+ordinary ones, which ended such a server at every start, held 1.7. Sixteen
+workers with a row of 127 MiB each at once held 28.4 GiB of 48. In 1.0.0 and
+1.0.1 a request of two megabytes ended a server in 3 GiB, and again at every
+start. So one that takes requests from senders you do not trust has 3 GiB of
+memory a worker, as any other. **What is not bounded** is the requests under
+way: each may be 256 MiB decompressed (`--max-decompressed-mb`), every
+connection may send one, and none is counted before it is in the log. One
+worker in 3 GiB took two of 256 MiB at once, and eight of 120, and was ended by
+four and by sixteen. A smaller `--max-decompressed-mb` is what bounds that
+until a later release does. The requests that are measured before they are
+taken, two at a time, are beside it ([the limits of a
+request](otlp-endpoint.md#the-body)).
 
 A request whose rows would repeat more than 128 GiB, or that has a row of
 more than 128 MiB (`--max-row-mb`), is refused (413) before it is logged

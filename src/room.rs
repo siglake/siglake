@@ -1373,6 +1373,17 @@ pub(crate) mod tests {
         message(&[(1, key), (2, value)])
     }
 
+    /// A value that is some `long` bytes in the columns of its row and a sixth
+    /// of them as it is sent: a list of a text that JSON escapes.
+    pub(crate) fn escaped(long: usize) -> Vec<u8> {
+        message(&[(5, &message(&[(1, &text(&vec![1; long / 6]))]))])
+    }
+
+    /// So many rows with such an attribute each.
+    pub(crate) fn long_rows(shape: Shape, long: usize, rows: usize) -> Vec<u8> {
+        saying(shape, &[&[], &[], &[], &[]], rows, &message(&[(attributes(shape), &attribute(b"long", &escaped(long)))]))
+    }
+
     /// `long` bytes and a little said once by a resource, a scope or a
     /// metric, in each place where a table repeats it: as [`saying`] takes
     /// it, and what it is.
@@ -1499,7 +1510,12 @@ pub(crate) mod tests {
                     }
                 }
                 // All but what is kept once, and what events leave out.
-                assert!(in_pieces >= said.len() - 3, "{shape}, noted {noted}: {in_pieces} of {}", said.len());
+                let once = match shape {
+                    Shape::Otel | Shape::Traces if noted => 7,
+                    Shape::Metrics if noted => 9,
+                    _ => 3,
+                };
+                assert!(in_pieces >= said.len() - once, "{shape}, noted {noted}: {in_pieces} of {}", said.len());
             }
         }
     }
@@ -1759,7 +1775,7 @@ pub(crate) mod tests {
                 assert!(repeated <= if shape == Shape::Events { 2 } else { 1 } * held + ROWS * 600, "{what}: {held} bytes are held, and {repeated} were measured");
                 // Between what a request may repeat and may not.
                 assert!(!past(shape, &body, repeated as u64, ROW_BYTES), "{what}");
-                assert!(past(shape, &body, repeated as u64 - 1, ROW_BYTES), "{what}");
+                assert!(repeated == 0 || past(shape, &body, repeated as u64 - 1, ROW_BYTES), "{what}");
             }
         }
         // A few hundred bytes in a row for what is kept once and short, and

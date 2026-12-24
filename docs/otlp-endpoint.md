@@ -152,7 +152,7 @@ trusted can be given a smaller `--max-decompressed-mb` than the default, which
 is Quickwit's.
 
 Nor do bytes bound what a resource, a scope or a metric says: it is said
-once, and written in every row under it. A name of 4,096 bytes over a
+once, and is every row's under it. A metric's name of 4,096 bytes over a
 million rows is two megabytes sent and four gigabytes of one column, which
 no file's column holds. A request is taken all the same, and where its
 rows fill what the columns of one batch may hold (1 GiB together, or 256 MiB
@@ -171,15 +171,14 @@ with it, and the answer says in one line which of the two it is, how large
 what it met is and how much is allowed. Both are counted as the table's columns
 would hold them, and not as they were sent:
 
-- in tables of logs, traces and metrics the attributes of a resource and
-  those of a scope are kept once in a batch. Where they are no more than 16 KiB
-  together they repeat next to nothing, whatever `--repeated-maps` says. Where
-  they are more they are counted in every row, as whoever reads the file has
-  them: one attribute of 50 MB over 20,000 rows is a terabyte, though it is
-  sent as 49 KB. A scope's name and version, the addresses of their schemas and
-  a metric's name, description and unit are counted in every row however long
-  they are, and so is a service's name, once more where it is counted as an
-  attribute;
+- in tables of logs, traces and metrics the attributes of a resource, those of
+  a scope, and each of a service's name, a scope's name and version, the
+  addresses of their schemas and a metric's description and unit are kept once
+  in a batch. One of these that is no more than 16 KiB repeats next to nothing,
+  whatever `--repeated-maps` says. One that is more is counted in every row, as
+  whoever reads the file has it: one attribute of 50 MB over 20,000 rows is a
+  terabyte, though it is sent as 49 KB. A metric's name is counted in every row
+  however long it is;
 - in the events table every row has the resource's attributes, as JSON. A
   byte that is no text (`\u0001`) is six there, and what plain JSON loses
   the type of (bytes, two values under one key, a number that is none) is

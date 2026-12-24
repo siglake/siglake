@@ -4565,7 +4565,8 @@ mod tests {
             // files handed over.
             crate::pipeline::STANDS_STILL_AFTER.lock().unwrap().push((address.clone(), 1 << 20, 2));
             let (metrics, engine, tables, shard) = begun(&flags);
-            let requests = [(10, 7), (4_096, 1_000), (10, 5)].map(|(name, rows)| Bytes::from(crate::room::tests::request(shape, name, rows, &[])));
+            let request = |rows| crate::room::tests::request(shape, 10, rows, &[]);
+            let requests = [request(7), crate::room::tests::long_rows(shape, 4_096, 1_000), request(5)].map(Bytes::from);
             rt.block_on(async {
                 for request in &requests {
                     assert_eq!(take_sent(&shard, to(), request.clone(), Encoding::Identity, request.clone()).await.map_err(|Refusal(status, _)| status), Ok(Took::Now), "{shape}");

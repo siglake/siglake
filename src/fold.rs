@@ -999,25 +999,30 @@ mod tests {
         // An index that has something of each row group by itself.
         let mut how = how();
         how.index.trigram = Some(index::Flavor::Fast);
-        // The rows of each of so many resources, with a text of their own.
-        let rows_of = |whose: &[u8], long: usize, rows: usize| {
+        // The rows of each of so many resources or scopes, with a text of
+        // their own.
+        let rows_of = |whose: &[u8], long: usize, rows: usize, by_scope: bool| {
             let mut held = crate::otlp::Rows::new(Shape::Otel);
             held.note_sources();
             for letter in whose {
-                let resource = message(&[(1, &message(&[(1, &attribute(b"k", &text(&[*letter].repeat(long))))]))]);
-                held.decode(&saying(Shape::Otel, &[&[], &resource, &[], &[]], rows, &message(&[(5, &text(&[*letter].repeat(5)))])));
+                let says = text(&[*letter].repeat(long));
+                let (resource, scope) = match by_scope {
+                    true => (Vec::new(), message(&[(1, &says)])),
+                    false => (message(&[(1, &message(&[(1, &attribute(b"k", &says))]))]), Vec::new()),
+                };
+                held.decode(&saying(Shape::Otel, &[&[], &resource, &scope, &[]], rows, &message(&[(5, &text(&[*letter].repeat(5)))])));
             }
             held.finish().0
         };
         // 8 MB as they are read, of 80 kB; 16 of 160; and 18 of 16.
         let cases: [(usize, [&[u8]; 2], usize, usize, &[i64]); 3] =
             [(100_000, [b"ab", b"cd"], 20_000, 100, &[400]), (100_000, [b"abcd", b"efgh"], 20_000, 100, &[800]), (10_000, [b"abcd", b"efgh"], 2_000, 1_100, &[4_400, 4_400])];
-        for (case, (limit, letters, long, each, groups)) in cases.into_iter().enumerate() {
+        for (case, ((limit, letters, long, each, groups), by_scope)) in cases.into_iter().flat_map(|case| [(case, false), (case, true)]).enumerate() {
             how.parquet.dictionary_page_bytes = limit;
             how.parquet.order = RowOrder::Arrival;
             let mut sources = Vec::new();
             for (n, letters) in letters.into_iter().enumerate() {
-                let (file, ..) = stored_file(&store, &how, &format!("late-ab{case}2-{n:02}-000000"), &rows_of(letters, long, each)).await;
+                let (file, ..) = stored_file(&store, &how, &format!("late-ab{case}2-{n:02}-000000"), &rows_of(letters, long, each, by_scope)).await;
                 let file = LiveFile { path: file.path, rows: file.rows, size: file.size, min_ts_ns: file.min_ts_ns, max_ts_ns: file.max_ts_ns, sorted: false, day: None, index: file.index };
                 sources.push(MergeSource { file, kept: None });
             }

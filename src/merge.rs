@@ -3107,12 +3107,20 @@ fn write_none(column: &mut parquet::file::writer::SerializedColumnWriter<'_>, ro
 
 /// The columns whose strings a writer keeps once in each row group, however
 /// often the rows say them, and ends a row group for
-/// ([`crate::parquet_out::Groups::of`]): what a resource and a scope say.
-const KEPT: [[&str; 3]; 4] = [
-    [crate::batch::col::RESOURCE_ATTRIBUTES, "key_value", "key"],
-    [crate::batch::col::RESOURCE_ATTRIBUTES, "key_value", "value"],
-    [crate::batch::col::SCOPE_ATTRIBUTES, "key_value", "key"],
-    [crate::batch::col::SCOPE_ATTRIBUTES, "key_value", "value"],
+/// ([`crate::parquet_out::Groups::of`]): what a resource and a scope say, and
+/// what a metric does of its points ([`crate::batch::SaidCol`]).
+const KEPT: [&[&str]; 11] = [
+    &[crate::batch::col::RESOURCE_ATTRIBUTES, "key_value", "key"],
+    &[crate::batch::col::RESOURCE_ATTRIBUTES, "key_value", "value"],
+    &[crate::batch::col::SCOPE_ATTRIBUTES, "key_value", "key"],
+    &[crate::batch::col::SCOPE_ATTRIBUTES, "key_value", "value"],
+    &[crate::batch::col::SERVICE_NAME],
+    &[crate::batch::col::RESOURCE_SCHEMA_URL],
+    &[crate::batch::col::SCOPE_SCHEMA_URL],
+    &[crate::batch::col::SCOPE_NAME],
+    &[crate::batch::col::SCOPE_VERSION],
+    &[crate::points::col::METRIC_DESCRIPTION],
+    &[crate::points::col::METRIC_UNIT],
 ];
 
 /// The most bytes of strings that a row group a merge puts together keeps
@@ -3123,11 +3131,11 @@ const LONGEST_KEPT: u64 = (8 << 20) * crate::parquet_out::LONGER as u64;
 /// Of a source's row group, each of [`KEPT`] that it does keep once: where it
 /// is among the columns, and its bytes unpacked, which its strings are no more
 /// than. Not one that says them in full, or each about once.
-fn kept_once(footer: &ParquetMetaData, group: usize) -> [Option<(usize, u64)>; 4] {
+fn kept_once(footer: &ParquetMetaData, group: usize) -> [Option<(usize, u64)>; KEPT.len()] {
     let columns = footer.row_group(group).columns();
-    let mut kept = [None; 4];
+    let mut kept = [None; KEPT.len()];
     for (at, in_full) in room::held(footer, group, |column| KEPT.iter().any(|path| path[0] == column)) {
-        let Some(which) = KEPT.iter().position(|path| columns[at].column_path().parts() == path) else { continue };
+        let Some(which) = KEPT.iter().position(|path| columns[at].column_path().parts() == *path) else { continue };
         let unpacked = columns[at].uncompressed_size().max(0) as u64;
         if in_full.is_some_and(|in_full| in_full >= crate::parquet_out::REPEATED as u64 * unpacked) {
             kept[which] = Some((at, unpacked));
@@ -3154,15 +3162,15 @@ struct Once {
     /// a source's is longer already.
     most: u64,
     /// The strings met, their bytes, and how many of those are of long ones.
-    met: [HashSet<u64>; 4],
-    bytes: [u64; 4],
-    long: [u64; 4],
+    met: [HashSet<u64>; KEPT.len()],
+    bytes: [u64; KEPT.len()],
+    long: [u64; KEPT.len()],
 }
 
 impl Once {
     fn of(footers: &[&ParquetMetaData], layout: &Layout, most: usize) -> Once {
         let kept = footers.iter().flat_map(|f| (0..f.num_row_groups()).map(|g| kept_once(f, g)));
-        let kept: Vec<_> = kept.zip(&layout.again).map(|(kept, again)| if *again { kept } else { [None; 4] }).collect();
+        let kept: Vec<_> = kept.zip(&layout.again).map(|(kept, again)| if *again { kept } else { [None; KEPT.len()] }).collect();
         let longest = kept.iter().flatten().flatten().map(|&(_, bytes)| bytes).max().unwrap_or(0);
         let mut once = Once { looked: vec![false; kept.len()], most: longest.max(most as u64), ..Once::default() };
         let mut begins = 0;
@@ -3183,7 +3191,7 @@ impl Once {
             return Ok(false);
         }
         let mut ends = false;
-        let mut kept: [Vec<(u64, u64)>; 4] = Default::default();
+        let mut kept: [Vec<(u64, u64)>; KEPT.len()] = Default::default();
         for (column, at) in kept_once(footer, group).into_iter().enumerate().filter_map(|(column, kept)| Some((column, kept?.0))) {
             kept[column] = room::kept_once(Arc::new(window.view()), footer, group, at)?.iter().map(|string| (hash_of(string), string.len() as u64 + 4)).collect();
             let more = |least: u64| kept[column].iter().filter(|(string, bytes)| *bytes >= least && !self.met[column].contains(string)).map(|(_, bytes)| bytes).sum::<u64>();
@@ -3402,7 +3410,7 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
             // One is as long as a source's is, or as one mostly may be.
             once = Once::of(footers, &layout, options.dictionary_page_bytes);
             for path in KEPT {
-                properties = properties.set_column_dictionary_page_size_limit(parquet::schema::types::ColumnPath::from(path.map(str::to_string).to_vec()), once.most as usize);
+                properties = properties.set_column_dictionary_page_size_limit(parquet::schema::types::ColumnPath::from(path.iter().map(|part| part.to_string()).collect::<Vec<_>>()), once.most as usize);
             }
             properties.build()
         }
@@ -6582,6 +6590,7 @@ pub(crate) mod tests {
     /// that are read at one time can be held.
     #[test]
     fn small_row_groups_are_put_together_as_far_as_their_rows_can_be_read() {
+        use crate::room::tests::{attribute, message, saying};
         let source = |whose: &[u8], long, rows| source(&crate::room::tests::said_by_resources(Shape::Otel, whose, long, rows), "");
         let read = |data: &Bytes, footer: &ParquetMetaData| -> usize {
             let at_once = (0..footer.num_row_groups()).map(|g| room::rows_at_once(footer, g, |_| true, room::READ_ROWS)).min().unwrap();
@@ -6616,6 +6625,27 @@ pub(crate) mod tests {
             for group in built.metadata.row_groups() {
                 assert!(group.total_byte_size() < 8 << 20, "{} bytes", group.total_byte_size());
             }
+        }
+        // So is what else is said once for many rows, each in its column.
+        let word = |letter: u8| crate::room::tests::text(&[letter].repeat(1 << 20));
+        let says: [(&str, usize, &dyn Fn(u8) -> Vec<u8>); 4] = [
+            (col::SERVICE_NAME, 1, &|letter| message(&[(1, &message(&[(1, &attribute(b"service.name", &word(letter)))]))])),
+            (col::RESOURCE_SCHEMA_URL, 1, &|letter| message(&[(3, &[letter].repeat(1 << 20))])),
+            (col::SCOPE_NAME, 2, &|letter| message(&[(1, &word(letter))])),
+            (col::SCOPE_VERSION, 2, &|letter| message(&[(1, &message(&[(2, &[letter].repeat(1 << 20))]))])),
+        ];
+        for (column, whose, says) in says {
+            let sources: Vec<Source> = b"abcdefghij".map(|letter| {
+                let (said, mut around) = (says(letter), [&[][..]; 4]);
+                around[whose] = &said;
+                let mut rows = crate::otlp::Rows::new(Shape::Otel);
+                rows.note_sources();
+                rows.decode(&saying(Shape::Otel, &around, 100, &[]));
+                self::source(&rows.finish().0, "")
+            }).into();
+            let built = build_as(&sources, Shape::Otel, Together::default()).unwrap();
+            assert_eq!(groups(&built), [700, 300], "{column}");
+            assert!(built.data.len() < 1 << 20, "{column}: {} bytes", built.data.len());
         }
         // One that keeps more than any row group is let is copied, and a
         // longer one than is mostly let has as long a one made beside it.

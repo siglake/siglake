@@ -170,10 +170,11 @@ pub struct EngineArgs {
     /// that row group's values written each in full.
     #[arg(long, default_value_t = ParquetOptions::default().dictionary_page_bytes >> 20)]
     pub dictionary_page_mib: usize,
-    /// Carry the maps of a resource and of a scope from the decoder to the
-    /// file with each of their strings kept once, the rows holding numbers:
-    /// rows of one resource repeat its map, and neither the strings are
-    /// copied for each nor looked up again when the file is written. On
+    /// Carry what a resource and a scope say, their attributes, names and
+    /// versions, and a metric's description and unit, from the decoder to the
+    /// file with each string kept once, the rows holding numbers: the rows of
+    /// one resource repeat it, and the strings are neither copied for each nor
+    /// looked up again when the file is written. On
     /// unless `--repeated-maps=false`; and always for the rest of a request
     /// that is more than one batch holds.
     #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, overrides_with = "repeated_maps")]
