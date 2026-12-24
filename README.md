@@ -284,6 +284,7 @@ and each step under [For agents](#for-agents).
 | `docs/` | running it, the two endpoints' contracts, the client and the MCP server, the benchmarks |
 | `bench/` | the benchmarks' questions and the published figures they are set beside |
 | `scripts/` | the checks and measurements the docs name, as they were run |
+| `fuzz/` | what looks for a request, a question or a stored file that breaks a server or a reader, and the cases it found |
 
 ## Releases
 
