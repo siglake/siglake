@@ -2104,7 +2104,7 @@ At `/metrics`, of what a reader asked of its peers:
 | `siglake_query_questions_in_parts` | questions it asked in parts |
 | `siglake_query_parts_asked` | the parts of those that it asked of peers: all but its own |
 | `siglake_query_parts_run_here` | those of them it ran itself in a peer's place. Against `parts_asked`, this is how often the peers do not give what they are asked for: some while readers are replaced or one is full, none otherwise |
-| `siglake_query_parts_not_given{why="..."}` | parts that a peer did not give, or not all of, by why. Of the question: `question` (a mistake in it), `memory` (it may hold no more, there or here). Of the peer: `away` (not reached), `silent` (nothing came of it, or no whole piece), `certificate` (no TLS session with it), `secret` (one of the two does not show the other that it has the deployment's secret, or was given none, or what came was not sealed by it), `busy` (no place, or not ready), `refused` (another release, or it does not have the table, or not at that version), `time` (the question's time was over there), `failed` (anything else) |
+| `siglake_query_parts_not_given{why="..."}` | parts that a peer did not give, or not all of, by why. Of the question: `question` (a mistake in it), `memory` (it may hold no more, there or here). Of the peer: `away` (not reached), `silent` (nothing came of it, or no whole piece), `certificate` (no TLS session with it), `secret` (one of the two does not show the other that it has the deployment's secret, or was given none, or what came was not sealed by it), `busy` (no place, or not ready), `refused` (another release, or it does not have the table, or not at that version, or its clock is of another time), `time` (the question's time was over there), `failed` (anything else) |
 | `siglake_query_parts_lost` | parts lost when some of their rows had been taken, or that the reader could not run in the peer's place: each a question asked again of this reader alone, or failed |
 
 And of what it answered for them:
@@ -2159,7 +2159,7 @@ one that was gone is there again. When its peers are found by a name, a reader
 says a line when they are
 not those there were: how many there are now, which came, which went, and
 which addresses it asks for no part and why (itself, not ready, another
-release, not reached).
+release, a clock of another time, not reached).
 
 ### What it costs, and what is not known of it
 

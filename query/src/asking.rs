@@ -356,6 +356,9 @@ enum Not {
     Away,
     /// It is a reader that is not ready to answer yet.
     NotReady,
+    /// It has a clock of another time than this reader's, or was asked by
+    /// somebody before with what this reader asked it with.
+    Over,
     /// It is a reader of another build, which would refuse every part.
     Build(String),
     /// What answers there does not say which reader it is: its status.
@@ -380,6 +383,7 @@ impl fmt::Display for Not {
         match self {
             Not::Away => f.write_str("not reached"),
             Not::NotReady => f.write_str("not ready"),
+            Not::Over => f.write_str("its clock and this reader's are not of one time, or somebody asked it first with what this reader sent"),
             Not::Build(build) => write!(f, "of the build [{build}]"),
             Not::NoPeer(status) => write!(f, "no reader of this deployment answers there: {status}"),
             Not::NotShown => f.write_str("what answers there does not show that it has this deployment's secret"),
@@ -593,6 +597,7 @@ impl Asks {
             Ok(Ok((_, shown))) if shown.build != crate::shared::build() => Said::No(Not::Build(shown.build)),
             Ok(Ok((_, shown))) => Said::Peer { id: shown.id, client },
             Ok(Err(NotMet::Said(503, _))) => Said::No(Not::NotReady),
+            Ok(Err(NotMet::Said(409, _))) => Said::No(Not::Over),
             Ok(Err(NotMet::Said(other, _))) => Said::No(Not::NoPeer(other)),
             Ok(Err(NotMet::NotShown)) => Said::No(Not::NotShown),
             Ok(Err(NotMet::Failed(_))) | Err(_) => Said::No(Not::Away),
@@ -746,7 +751,7 @@ impl Asks {
                     // Whichever reader it is: a peer named by its address is the one its
                     // operator named, and what it does not answer it refuses.
                     Said::Itself | Said::Peer { .. } | Said::No(Not::Build(_) | Not::NoPeer(_) | Not::NotShown) => break,
-                    Said::No(Not::Away | Not::NotReady) => {}
+                    Said::No(Not::Away | Not::NotReady | Not::Over) => {}
                 }
             }
             peer.asked_after.store(false, Relaxed);
@@ -2585,7 +2590,7 @@ mod tests {
         let peers = Peers::of(THEIRS.as_bytes()).unwrap();
         let every = Duration::from_millis(5);
         for lacks in [Lacks::Word, Lacks::Reach] {
-            // Not ready, silent, and there again, as the test says.
+            // Not ready, silent, of another time, and there again, as the test says.
             let (state, asked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
             let takes: Takes = {
                 let (state, asked, there) = (state.clone(), asked.clone(), answering(says(500, "")));
@@ -2596,6 +2601,7 @@ mod tests {
                     match state.load(Relaxed) {
                         0 => says(503, "")(request),
                         1 => Box::pin(std::future::pending()),
+                        2 => says(409, r#"{"kind": "part"}"#)(request),
                         _ => there(request),
                     }
                 })
@@ -2606,16 +2612,16 @@ mod tests {
             asks.gave_none(&peer, &NoPart::of(lacks, "gone"));
             asks.gave_none(&peer, &NoPart::of(lacks, "gone"));
             std::thread::sleep(2 * every);
-            for gone in [0, 1] {
+            for gone in [0, 1, 2] {
                 state.store(gone, Relaxed);
                 asked.store(0, Relaxed);
                 tokio::time::sleep(Duration::from_secs(20)).await;
                 // Every so often, and one that does not answer is waited for as long as any that says who it is.
-                let most = Duration::from_secs(20).as_millis() / if gone == 0 { every } else { SAID_WITHIN }.as_millis();
+                let most = Duration::from_secs(20).as_millis() / if gone == 1 { SAID_WITHIN } else { every }.as_millis();
                 let asked = asked.load(Relaxed) as u128;
                 assert!((most / 2..=most + 1).contains(&asked) && asks.at_hand().is_empty(), "{lacks:?}, {gone}: asked {asked} times");
             }
-            state.store(2, Relaxed);
+            state.store(3, Relaxed);
             tokio::time::sleep(Duration::from_secs(20)).await;
             assert_eq!(asks.at_hand().len(), 1, "{lacks:?}");
             // And is asked after no more.

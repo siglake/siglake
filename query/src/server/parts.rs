@@ -1699,8 +1699,15 @@ fn requests_for_parts_that_are_coming_hold_no_more_than_they_may() {
     comes_to(&asked, bytes, (3 << 20) + super::LEAST_OF_A_REQUEST);
     drop(short);
     comes_to(&asked, bytes, 3 << 20);
-    // A peer's is answered in what is left, and its room given back before it is.
+    // A peer's is answered in what is left, and its room given back once it is opened, however long it is
+    // answered.
     let asks = |sql: &str| sealed_for(at, &body(sql, &said(0, 2, when(), &BTreeMap::new()))).0;
+    *asked.engine.slow_to_begin.lock().unwrap() = Some(Duration::from_secs(3));
+    let slow = sent(at, &asks(GATHERED[1].1));
+    comes_to(&asked, "siglake_query_parts_under_way", 1);
+    assert_eq!((metric(&asked, bytes), metric(&asked, "siglake_query_parts_under_way")), (3 << 20, 1));
+    *asked.engine.slow_to_begin.lock().unwrap() = None;
+    drop(slow);
     let said_to_a_peer = told_on(&mut sent(at, &asks(GATHERED[1].1)));
     assert!(said_to_a_peer.starts_with("HTTP/1.1 200"), "{said_to_a_peer}");
     assert_eq!((metric(&asked, bytes), metric(&asked, refused)), (3 << 20, 3));
