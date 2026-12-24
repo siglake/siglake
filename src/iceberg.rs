@@ -1253,9 +1253,10 @@ pub async fn read_snapshot_from_manifests(store: &Store, shape: Shape) -> Result
 pub enum ReadAt {
     /// The version: every data file it holds.
     Read(Snapshot),
-    /// The store has neither the version's list of files nor its metadata:
-    /// there was never such a version, or the table's upkeep has taken it
-    /// out.
+    /// The store does not have the version: there was never such a one, or
+    /// the table's upkeep has taken it out. It has no list of files that is
+    /// the version's, or has one that names a gathered manifest which is no
+    /// longer there, as at the end of a retirement; and no metadata.
     Gone,
     /// The version has no list of files that was read, and this program
     /// cannot name its metadata to look for it: the table is kept in a
@@ -1280,13 +1281,23 @@ impl ReadAt {
 /// data file that version holds, for a reader that answers from a later or
 /// an earlier version and is asked for this one beside it.
 ///
-/// [`ReadAt::Gone`] when the store has neither the version's list of files
-/// nor its metadata: there was never such a version, or the table's upkeep
-/// has taken it out ([`crate::upkeep`]: a version leaves the store once
-/// another has stood in its place for the grace period, what it alone named
-/// first, then its metadata, then its list). The answer is never the files
-/// of another version in its place, and never no files for a version that
-/// held some.
+/// [`ReadAt::Gone`] when the store does not have the version: there was
+/// never such a one, or the table's upkeep has taken it out
+/// ([`crate::upkeep`]: a version leaves the store once another has stood in
+/// its place for the grace period, what it alone named first, then its
+/// metadata, then its list). The answer is never the files of a version of
+/// another number in its place, and never no files for a version that held
+/// some.
+///
+/// **Whoever asks must hold the answer to what it knows of the version**:
+/// how many files it lists and which. A number may be another version's than
+/// the one that was meant. On a table without a catalog a version is
+/// whatever stands at its name, and a writer that was silent for longer than
+/// versions are kept may put one of its own at a name that upkeep has freed,
+/// until it finds that out and takes it away; one that such a writer of an
+/// earlier release left stays. A reader that is asked for a part of a
+/// question is told a digest of the version's list, and refuses the part
+/// where the list it read is another.
 ///
 /// One request where the version has a list of its files and `lists` is
 /// true; otherwise its metadata and its manifests. A table kept in a

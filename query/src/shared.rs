@@ -2887,6 +2887,33 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The number of a version that upkeep has taken out may come to be
+    /// another version's: what a writer that was silent for too long puts at
+    /// the freed name. It is read as that number, and a part that was told
+    /// the version there was is refused, for its list is another.
+    #[tokio::test]
+    async fn a_part_told_a_version_whose_number_is_another_versions_now_is_refused() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-freed-{}", std::process::id()));
+        let (readers, mut table, store) = at_three_versions(&dir).await;
+        let (early, late) = (&readers[0], &readers[2]);
+        let (name, was) = asked_at(early).await;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+        table.expire(now + 1).await.unwrap().unwrap();
+        let newest = table.version();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        siglake::upkeep::retire(&store, Shape::Otel, Duration::ZERO, false, &mut siglake::upkeep::Report::default()).await.unwrap();
+        assert_eq!(siglake::iceberg::versions(&store).await.unwrap(), [newest]);
+        let metadata = dir.join("logs/metadata");
+        std::fs::copy(metadata.join(format!("v{newest}.metadata.json")), metadata.join(format!("v{}.metadata.json", was.version))).unwrap();
+        let read = siglake::iceberg::read_snapshot_at(&store, Shape::Otel, was.version, true).await.unwrap().read().unwrap();
+        assert!(read.version == was.version && read.files.len() != was.files, "{} files, where there were {}", read.files.len(), was.files);
+        for sql in ["select body from logs", "select count(*) from logs", "select service_name, count(*) from logs group by service_name"] {
+            let refused = in_parts_at(late, sql, 2, &name, was).await.unwrap_err().to_string();
+            assert!(refused.contains(REFUSED) && refused.contains("list of that version is another"), "{sql}: {refused}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn a_part_at_a_version_whose_files_are_leaving_fails_and_is_never_short_of_rows() {
         let dir = std::env::temp_dir().join(format!("siglake-shared-leaving-{}", std::process::id()));

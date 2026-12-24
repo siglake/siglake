@@ -343,7 +343,8 @@ type Reading = tokio::sync::watch::Receiver<Option<std::result::Result<Arc<Loade
 enum NotRead {
     /// The store has no such version ([`siglake::iceberg::ReadAt::Gone`]).
     Gone,
-    /// This program cannot name the version's metadata to look for it
+    /// This program cannot name the version's metadata to look for it, and
+    /// does not say whether the store has it
     /// ([`siglake::iceberg::ReadAt::Unnamed`]).
     Unnamed,
     /// The read failed: what the store or the version said, and whether
@@ -467,7 +468,7 @@ fn not_read(why: NotRead, version: u64, held: u64, table: &str) -> DataFusionErr
     match why {
         NotRead::Gone => crate::shared::refused(format!("the question is asked at version {version} of a table that this reader holds at version {held}, and the store has no version {version} for it to read")),
         NotRead::Unnamed => crate::shared::refused(format!(
-            "the question is asked at version {version} of a table that this reader holds at version {held}, and this reader cannot read version {version}: it found no list of that version's files, and the table is kept in a catalog, where it cannot name the metadata of a version it has not held itself. The store may have the version"
+            "the question is asked at version {version} of a table that this reader holds at version {held}, and this reader cannot read version {version}: it found no list of that version's files, and the table is kept in a catalog, where a version's metadata is not named by its number, and this reader does not know its name. The table's upkeep may have taken the version out, or the store may have it"
         )),
         NotRead::Failed(why, away) => {
             let said = format!("version {version} of the table at {table}, which a part of a question is asked at, was not read: {why}");
@@ -1070,8 +1071,10 @@ impl LogsTable {
     /// place for the grace period, or it never was. It is not planned from
     /// another version in its place, and not from no files. It is refused
     /// where this reader cannot name what it would read of the version: a
-    /// table kept in a catalog, and a version without a list of its files
-    /// that this reader has not held itself; the store may hold it. And it
+    /// table kept in a catalog, and a version of which no list of files is
+    /// there and this reader does not know the metadata's name: one that
+    /// upkeep has taken out, whether this reader held it once or not, or
+    /// one the store holds without its list. And it
     /// is refused where the version says other things of its indexes than
     /// the version held does ([`agreed`]), whether the version was kept or
     /// is read now.
@@ -6479,10 +6482,11 @@ mod tests {
         // The store has no such version: refused, and said so.
         let gone = said(NotRead::Gone);
         assert!(gone.contains(crate::shared::REFUSED) && gone.contains("the store has no version 7") && gone.contains("holds at version 9"), "{gone}");
-        // A version this reader cannot name the metadata of: refused, in
-        // words that do not say the store lacks it.
+        // A version this reader cannot name the metadata of, whether it held
+        // the version once and upkeep has taken it out since, or it never
+        // did: refused, in words that are true of both.
         let unnamed = said(NotRead::Unnamed);
-        assert!(unnamed.contains(crate::shared::REFUSED) && unnamed.contains("cannot name the metadata") && unnamed.contains("The store may have the version") && !unnamed.contains("the store has no version"), "{unnamed}");
+        assert!(unnamed.contains(crate::shared::REFUSED) && unnamed.contains("does not know its name") && unnamed.contains("may have taken the version out, or the store may have it") && !unnamed.contains("the store has no version"), "{unnamed}");
         // A read that failed: a failure, with what it failed of.
         let failed = said(NotRead::Failed("the store is away".to_string(), false));
         assert!(!failed.contains(crate::shared::REFUSED) && failed.contains("the store is away") && failed.contains("version 7 of the table at s3://bucket/table"), "{failed}");

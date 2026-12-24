@@ -880,10 +880,16 @@ mod tests {
         all(were.clone()).await;
 
         // A version without its list, or with the list of another version
-        // in its place, is read from its manifests.
+        // in its place, is read from its manifests; and so is one whose list
+        // is of a layout that this program does not know, though it can be
+        // read as one that it does.
         let list = dir.join("metadata/v3.files.json.zst");
         let stored = std::fs::read(&list).unwrap();
-        for other in [None, Some(std::fs::read(dir.join("metadata/v2.files.json.zst")).unwrap()), Some(b"not a file list".to_vec())] {
+        let mut later: serde_json::Value = serde_json::from_slice(&zstd::stream::decode_all(&stored[..]).unwrap()).unwrap();
+        assert!(later["format"].as_u64().is_some_and(|format| format <= 2), "{later}");
+        later["format"] = 3.into();
+        let later = zstd::bulk::compress(&serde_json::to_vec(&later).unwrap(), 3).unwrap();
+        for other in [None, Some(std::fs::read(dir.join("metadata/v2.files.json.zst")).unwrap()), Some(b"not a file list".to_vec()), Some(later)] {
             match other {
                 Some(bytes) => std::fs::write(&list, bytes).unwrap(),
                 None => std::fs::remove_file(&list).unwrap(),
