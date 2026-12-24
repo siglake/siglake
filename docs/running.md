@@ -1122,7 +1122,9 @@ keeper to slow down on the way.
   read once by each reader, so the list a commit writes stays as small as
   the list of manifests (1.9 KiB at 190,000 files, where it was 4.5 MiB).
   Since 1.0.3 both end with a sum of what they say, and one that fails it is
-  read as one that is not there.
+  read as one that is not there. Upkeep and whoever writes to the table go by
+  a list with a sum alone, and read the manifests of a table that has none:
+  they delete files by it, or write the next list from it.
   `scripts/table_files.py <table>` prints the whole list.
 - Retention takes a file out of a gathered manifest once its newest row is
   past, and writes that manifest again without it.
@@ -1933,11 +1935,53 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   the last commit.
 - **Damaged lists of files**: `siglake_file_lists_passed_over`, and of a
   reader `siglake_query_file_lists_passed_over`, count the times a list of a
-  table's files was there and could not be read, or did not count the rows it
-  says, and the manifests were read in its place. The log says which list of
-  which table, once a minute at the most. Nothing is wrong with the answers,
-  and the table's next commit or upkeep writes the list again. A count above
-  nothing says that something the store holds is not what was put there.
+  table's files was there and could not be read, did not count the rows it
+  says, or, having no sum, did not say what the manifest it is of says, and
+  the manifests were read in its place. The log says which list of which
+  table, once a minute at the most, and `siglake upkeep` prints how many it
+  met (`lists_passed_over`). Nothing is wrong with the answers. The newest
+  version's list is written again by the table's next commit or its keeper's
+  next look over the store, and so is a list beside a gathered manifest; an
+  earlier version's stays as it is until the version is retired. A count
+  above nothing says that something the store holds is not what was put
+  there.
+- **Upkeep that deletes nothing**: `siglake_upkeep_failures` that rises at
+  every look, with one of these in the log. No row is lost by it and no
+  question fails for it, but old versions and their files stay in the store
+  until it is seen to. `siglake upkeep` prints the same words as `error`.
+  - `version … names …, which is not in the store`, or `of … bytes, which is
+    … in the store`, or `names … twice`: the table is damaged, a file it
+    holds or the object that names the file. Upkeep deletes what no version
+    names, so before it deletes anything it holds the versions it goes by
+    against a listing of the store, and by one that names what is not there
+    it deletes nothing. If the file was lost, put it back from a copy: every
+    question that needs it fails until then. If the version named is not the
+    table's newest, the table itself is whole, and upkeep goes on once the
+    metadata of that version and of those before it
+    (`metadata/v….metadata.json`) is taken away by hand; it then deletes
+    what they alone named. There is no command yet that takes a file that is
+    lost for good out of a table.
+  - `metadata/v….metadata.json of the table at … is not in the store, and
+    the table was at version …`: the next point.
+- **A table whose newest metadata is lost.** A table kept by its own
+  directory says in two more places which version it is at: its hint
+  (`metadata/version-hint.text`) and the name of its newest list of files.
+  Where either names a later version than any whose metadata is there, that
+  file is lost, and every program says so by its name: a server does not
+  start on the table, or tries its commits again every half second with the
+  rows in its log, and a merge, `siglake upkeep` and `siglake retention` end.
+  Gone on from the version before, the rows committed since would be out of
+  the table and their files deleted a day later. A reader answers for the
+  lost version by its list of files, or, where that is gone too, refuses.
+  Put the file back, from a copy or from an earlier state of the bucket
+  where it keeps those. Only if there is none: `siglake file-list --table …
+  --go-on-from <version>`, with the newest version that is left, which the
+  words name. That takes away the hint and the lists of what came after and
+  writes both for that version. The rows committed since are then not in the
+  table, and upkeep deletes their files once they are a day older than the
+  oldest version kept. Start readers of the table again after it. A table in
+  a catalog has no such state: the catalog says which file is its newest, and
+  whoever wants a file that is not there fails by its name.
 - **The versions of a table without a catalog**:
   `siglake_looks_lost_after_put` counts the commits after which the
   version they began from was not in the store as it had been, and
@@ -4865,6 +4909,32 @@ requests name by their workspace alone has its kind for its name
 itself (`siglake-table: acme.logs`) and is sent to the endpoint for
 traces makes `acme.logs` a table of spans, and nothing in the log's
 directory says which way a table was named.
+
+## Moving to 1.0.3
+
+A list of a table's files that a release up to 1.0.2 wrote has no sum of what
+it says. One changed bit of it can name another file, and upkeep of those
+releases deletes the file that is then not named: a row's only copy
+([the changelog](../CHANGELOG.md) says how that was found). From 1.0.3 nothing
+is deleted by such a list and nothing written from it. So, of a table that
+was written before:
+
+- **Move first the program that runs the table's upkeep**: the compactor
+  where there is one, else the server that keeps the table. Until it is
+  moved, its looks delete by such lists as before. Then the writers, soon
+  after: each commit of an older one writes a list without a sum again,
+  which the keeper mends at its next look. Readers at any time.
+- **There is nothing else to do for a table that a program keeps.** At the
+  keeper's first look over the store, `--upkeep-interval-secs` (ten minutes)
+  after its start, the newest version's list is written again with a sum,
+  and so is the one beside each gathered manifest, before anything is
+  deleted. The lists of earlier versions stay without one, and go with their
+  versions; upkeep reads those versions' manifests meanwhile.
+- **For a table that nothing keeps** (no server and no compactor running on
+  it), `siglake file-list --table …` writes them, or `siglake upkeep --table
+  …`, which also takes old versions away. Either is enough, once.
+- `siglake upkeep --dry-run` prints how many versions have a list without a
+  sum (`lists_without_a_sum`).
 
 ## Moving from 1.0.0
 

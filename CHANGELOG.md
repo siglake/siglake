@@ -52,27 +52,52 @@
   connection of its own.** The tables of a bucket share a client of the
   store: a first `count(*)` took 46 to 47 ms where it took 54 to 55, and the
   first row of a table 92 ms where it took 101.
-- **A list of a table's files that was damaged in the store is noticed.** The
-  list a reader starts from (`metadata/current.files.json.zst` and a
-  version's own) was stored without a sum of what it says. A changed bit
-  mostly left no list, and the reader went by the table's manifests. It could
-  also leave another list: a file's smallest time was another, the file was
-  passed over, and a count over an hour came short with 200 and no word. Of
-  the 4,896 bits of the list of a table of eight files 1,898 made another
-  list, for 1.0.1 and 1.0.2 alike. The lists now end with a sum, four bytes,
-  which every release of this program compares, so writers may be moved to
-  this one in any order: with the published 1.0.1, 1.0.2-rc.4 and this
-  release taking turns as a table's writer and upkeep, in both orders and
-  with a catalog and without, readers of all three counted every row after
-  every turn. A list that fails its sum is as one that is not there. It is
-  said in the log and counted (`siglake_query_file_lists_passed_over` of a
-  reader, `siglake_file_lists_passed_over` of a server or a compactor). A
-  list that does not count the rows it says is passed over too, where it
-  failed the question (500). A list written before is read as it was, until
-  the table's next commit writes one with a sum; that of a gathered
-  manifest's files, until the manifest is gathered again. Nothing notices a
-  changed bit of a manifest or of a version's metadata, and what an earlier
-  release or a manifest said wrongly is carried into the next list.
+- **Upkeep deletes nothing by a list of files that has no sum, and nothing
+  that the store does not bear out.** Beside a version of a table lies the
+  list of its files, and beside each gathered manifest the list of what it
+  names. Up to 1.0.2 such a list was stored without a sum of what it says.
+  **One changed bit in one can name another file, and upkeep of 1.0.0, 1.0.1
+  and 1.0.2 then deletes the file that is no longer named, the only copy of
+  its rows; the next commit writes the mistake on into the table's next
+  list.** Not every bit does it, and an object store keeps sums of its own,
+  which a disk may not. What a reader made of such a list was seen too: a
+  file's smallest time was another, the file was passed over, and a count
+  over an hour came short with 200 and no word.
+  - The lists now end with a sum, four bytes, which every release of this
+    program compares. A list that fails its sum is as one that is not there,
+    and the manifests are read. It is said in the log and counted
+    (`siglake_query_file_lists_passed_over` of a reader,
+    `siglake_file_lists_passed_over` of a server or a compactor), and so is
+    a list that does not count the rows it says, where it failed the
+    question (500).
+  - A list without a sum is gone by neither where files are deleted nor
+    where the next list is written: upkeep, a writer and a merge read the
+    table's manifests in its place, once, and write the list again with a
+    sum. A reader still goes by one.
+  - Before upkeep deletes anything of a table it holds the versions it goes
+    by against a listing of the store: every data file, index and manifest
+    that one names is there, at its size, and named once. Where that is not
+    so the table is damaged, upkeep deletes nothing of it and ends with the
+    name, at every look until it is seen to. So a changed bit of a manifest,
+    of the list of them or of a version's metadata, none of which has a sum,
+    costs no file either.
+  - **What to do**: move what runs a table's upkeep to this release first,
+    the compactor or the server that keeps it. The lists are then written
+    again at its first look, ten minutes after its start unless told
+    otherwise. For a table that no program keeps, run `siglake file-list` or
+    `siglake upkeep` on it once. Until then nothing deletes by its lists but
+    an upkeep of an earlier release. Writers and readers may be moved in any
+    order ([Moving to 1.0.3](docs/running.md#moving-to-103)).
+- **A table whose newest metadata file is lost is not gone on from as if its
+  last commit had not been.** Of a table without a catalog, a server, a merge
+  and upkeep took the version before for the newest, though the table's hint
+  and its newest list named a later one: the next commit took the lost
+  version's name, its rows were out of the table with no word, and upkeep
+  deleted their files a day later. All of them now refuse the table and say
+  which file is missing. Rows that a running server has taken stay in its
+  log until the file is back. Where it is lost for good, `siglake file-list
+  --go-on-from <version>` goes on from the version it is told. A table in a
+  catalog never had the fault. So in every release.
 - **A stored file is not believed about how much it holds.** Room was made
   by the lengths and counts a file gives, before what follows was held to a
   checksum, and by some that have none. Ten bytes in the place of a term
@@ -133,10 +158,14 @@
   smallest and largest value of a group of rows, was seen to change an
   answer once in 2,500. An object store keeps sums of its own and gives back
   what was put there; a disk may not. So in every release.
-- **The newest version of a table found where its metadata is gone.** Where
-  no list of files is read (`--no-file-list`, or both lists gone too) a
-  reader without a catalog answers from the version before and says nothing.
-  With a catalog the question fails. So in every release.
+- **A lost newest version whose hint had fallen behind.** Two writers at once
+  can leave the hint a version or two short, and then only the name of the
+  lost version's list says that there was one. Upkeep looks at that too and
+  refuses the table; a server, and a reader without a catalog, go on from
+  the version before.
+- **A sum of what a manifest and a version's metadata say.** A changed bit of
+  one deletes nothing any more (above), but it can still leave rows out of an
+  answer, or have the next commit begin from what it says, with no word.
 
 ## 1.0.2, not yet released
 
