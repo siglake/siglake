@@ -1356,6 +1356,70 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Nor is a table measured again for a question that named another: one
+    /// the reader was started with no more than one found in the catalog.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_nothing_holds_is_measured_once_after_a_question() {
+        let dir = scratch("measured-once");
+        let catalog = Catalog::memory();
+        let mut given = Vec::new();
+        for name in ["one.logs", "two.logs"] {
+            write(&mut written(&catalog, &dir, name).await, "only", 50).await;
+            given.push((name.replace('.', "_"), format!("file://{}", dir.join(name.replace('.', "/")).display())));
+        }
+        for (tables, catalog, names) in [(&[][..], Some(catalog.clone()), ["one.logs", "two.logs"]), (&given[..], None, ["one_logs", "two_logs"])] {
+            let engine = Engine::with_catalog(tables, &Options::default(), catalog).unwrap();
+            for name in names {
+                assert_eq!(engine.run(&format!("select max(body) from {name} where word_terms(body, '000007')")).await.unwrap().rows(), 1);
+            }
+            assert!(engine.registry.all().iter().all(|kept| kept.table.metadata_bytes() > 0));
+            // What a question holds may be let go of after it has ended, so the next ones look too.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                engine.run("select 1").await.unwrap();
+                has(&engine).await;
+                if engine.registry.touched.lock().unwrap().is_empty() {
+                    break;
+                }
+                assert!(std::time::Instant::now() < until, "measured again after every question: {names:?}");
+            }
+            assert_eq!(engine.registry.metadata_bytes(), engine.registry.all().iter().map(|kept| kept.table.metadata_bytes()).sum::<u64>());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A table that is written to grows in a reader that asks nothing about
+    /// it, which follows it all the same, and what it holds is counted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_that_grows_unasked_is_measured_again() {
+        let dir = scratch("grows");
+        let catalog = Catalog::memory();
+        let mut table = written(&catalog, &dir, "one.logs").await;
+        write(&mut table, "first", 3).await;
+        let engine = Engine::with_catalog(&[], &Options::default(), Some(catalog.clone())).unwrap();
+        count(&engine, "one.logs").await.unwrap();
+        has(&engine).await;
+        engine.run("select 1").await.unwrap();
+        has(&engine).await;
+        let before = engine.tables_kept_bytes().0;
+        let following = engine.follow(std::time::Duration::from_millis(5));
+        for n in 0..8 {
+            write(&mut table, &format!("more{n}"), 3).await;
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while engine.registry.all()[0].table.snapshot().is_none_or(|(_, _, files)| files < 9) {
+            assert!(std::time::Instant::now() < until, "not followed");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        following.abort();
+        while engine.tables_kept_bytes().0 <= before {
+            assert!(std::time::Instant::now() < until, "{before} bytes held before and after");
+            engine.run("select 1").await.unwrap();
+            has(&engine).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The tables found in the catalog hold no more together than they may,
     /// but for the last few asked about: one whose list alone is more is not
     /// read again for each question.
