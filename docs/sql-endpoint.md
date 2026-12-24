@@ -379,16 +379,16 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 
   | each `with` | asked of the last | passes | and took |
   |---|---|---|---|
-  | `a + a as a` | under a `where` | 16 | 1.6 s, 0.4 GiB |
+  | `a + a as a`, of a table's column | under a `where` | 16 | 1.6 s, 0.4 GiB |
   | the same | in a `max`, or an `order by` with a `limit` | 18 | 2.2 s, 1.1 GiB |
   | `cast(a between a - 1 and a + 1 as int) as a` | in a `max` | 8 | 1.5 s, 1.1 GiB |
   | `case when a = '' then null else a end as a`, of a table's column | under a `where` | 7 | 0.1 s |
   | the same | in a `max`, or an `order by` with a `limit` | 15 | 6.7 s, 0.9 GiB |
-  | the same, with `a` in two branches or in two `when`s | under a `where` | 6 | 0.3 s, 0.2 GiB |
-  | the same, with `a` in two branches; in two `when`s | in a `max` | 8; 10 | 4.7 s; 6.8 s, 1.1 GiB |
+  | the same, with `a` in two branches or in two `when`s | under a `where` | 6 | 0.1 s, 0.1 GiB |
+  | the same, with `a` in two branches; in two `when`s; in both | in a `max` | 9 or 10; 10; 8 | 5.6 s, 1.2 GiB; 6.8 s, 1.1 GiB; 4.7 s, 1.0 GiB |
   | `coalesce(nullif(a, 'x'), 'none') as a`, of a table's column | under a `where` | 7 | 0.1 s |
   | a `case`, of an attribute (`log_attributes['k']`) | under a `where` | 15 | 4.3 s, 0.9 GiB |
-  | the same, with `a` in two branches; in two `when`s | under a `where` | 7; 9 | 0.6 s; 1.0 s, 0.3 GiB |
+  | the same, with `a` in two `when`s and in two branches; in two `when`s | under a `where` | 7; 9 | 0.6 s; 1.0 s, 0.3 GiB |
   | `coalesce(nullif(a, 'x'), 'none') as a`, of an attribute | under a `where` | 9 | 2.7 s, 0.1 GiB |
   | `coalesce(a, b) as a`, of two attributes | under a `where` | 14 | 3.2 s, 0.7 GiB |
   | `coalesce(nullif(trim(a), ''), b) as a`, of two attributes | under a `where` | 9 | 2.0 s, 0.1 GiB |
@@ -519,8 +519,10 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 
   **Start a reader whose askers you do not all know with
   `--max-planning-seconds 3`.** At 3 none of 26 spellings of this kind ended a
-  reader of 8 GiB when one asked alone, at the most steps that pass; two of the
-  largest at once may. It refuses other questions too. Of each row that was
+  reader of 8 GiB when one asked alone, at the most steps that pass, and none
+  of the six above when four asked at once. Four at once can take all of it: of
+  48 such tries three came to 8 GiB, and askers of theirs were told 507. More
+  at once were not tried. It refuses other questions too. Of each row that was
   tried of the two tables above, one or two steps fewer pass, or as many: five
   of a `case` of two `when`s under a `where`, for six, and 14 and 16 of `a +
   a`, for 16 and 18. A list that rows are filtered by may have 19,300 values,

@@ -57,7 +57,8 @@
   names its column, in a `when` and in a `then` alike: seven with one `when`
   (`case when a = '' then null else a end`), six with two, or five in a join,
   four with five, and **two with twenty**, as one that maps names to names may
-  have. 1.0.1 answered one step more of each, or two with one `when`, in 0.2 to
+  have; a list of 20 values that rows are filtered by takes one step more off
+  each of these but the last. 1.0.1 answered one step more of each, or two with one `when`, in 0.2 to
   2.2 s and with 0.4 to 3.1 GiB over 44 files of one row group each; the step
   after that ended it, at 8 GiB. This release would answer those too, with less
   (under Fixed), but over one file of thousands of row groups they hold a
@@ -65,8 +66,8 @@
   yet"). So it refuses them everywhere.
   Write the rules as one `case` of more `when`s, which may be thousands; or as
   `case a when 'x' then 'y' ... else a end`, which names its column once for
-  all its `when`s, and of which seven steps pass; or join a small table of the
-  names. It is so whatever the filter asks of the column: a comparison, a list,
+  all its `when`s, and of which seven steps pass, six in a join; or join a
+  small table of the names. It is so whatever the filter asks of the column: a comparison, a list,
   `like`, a join, and what is made one of these, as `starts_with(a, 'x')`,
   `regexp_like`, `array_has`, `a = any([...])`, `coalesce(a = 'x', false)` and
   `(a = 'x') is true` are. Another is a funnel each of whose steps asks the one
@@ -2842,7 +2843,8 @@
     in 7 s with 0.9 GiB;
   - by a filter on attributes or on two columns, with a `with` for each step:
     16 that clean an attribute by a `case` (10 s and 1.8 GiB), 8 by one that
-    names it in two branches (3.2 s and 0.7 GiB; ten ended it), 15 by
+    names it in two `when`s and in two branches (3.2 s and 0.7 GiB; ten ended
+    it), 15 by
     `coalesce(a, b)` (7.7 s and 1.3 GiB), 10 by `coalesce(nullif(trim(a), ''),
     b)` (9.7 s) and 14 by a `case` of `trim` (26 s);
   - a number made of a comparison of a text made of a number, 12 one upon
@@ -3040,8 +3042,8 @@
   questions take as long as they did: of four kinds, asked by 16 and by 64 at
   once, the answers a second are the same within 3 in 100, and the middle
   answer took no more than 2 in 100 longer.
-- **The question that holds the most is given up before the system ends the
-  reader for it.** Some steps of a question take memory that they do not
+- **The question that holds the most is given up where a reader's memory is
+  nearly full, if the reader sees it in time.** Some steps of a question take memory that they do not
   count. In 1.0.0 and 1.0.1 one question at such a step (`array_agg` of long
   texts) could have a reader of 8 GiB ended by the kernel within seconds, and
   every other asker's question with it. A thread of the reader's own looks at
@@ -3049,14 +3051,19 @@
   holds the most, as the allocator tells it, is given up: 507, kind `memory`,
   with what it held. The others go on. It is the last line and no bound ("Not
   in it yet"): `array_agg` of 180,000 texts of 100 KB was given up on 8
-  readers of 8 GiB and ended 3. `--no-memory-watch` does without it,
+  readers of 8 GiB and ended 3, and a step that makes gigabytes within a tenth
+  of a second is not seen in time at all: it ends a reader as it did in 1.0.1.
+  `--no-memory-watch` does without it,
   `--memory-ahead-ms` has it look ahead, and `/metrics` counts what it does
   (`siglake_query_memory_full_given_up`, `siglake_query_memory_full_let_go`).
 - **Many long rows are read and put together by the text they hold.** A
   question read 8,192 rows at a time however long they were, in 1.0.0 and
   1.0.1 as well: rows of 8 MB, 960 of them among a million, had one question
   for all that one user's rows say hold 6 GiB, and four askers of it ended a
-  reader of 8 GiB. As many rows are read and put together now as hold 32 MiB
+  reader of 8 GiB; and where 200,000 of 712,000 rows repeat one value of 64
+  KiB, one asker of the longest of that column (`select
+  max(octet_length(resource_schema_url)), count(*) from logs`) ended 1.0.1 at
+  6 and at 8 GiB, and is answered in a second at 1 GiB. As many rows are read and put together now as hold 32 MiB
   of long text (`--batch-text-mib`), by what the file says of the pages that
   are read, and as many as ever where long texts are few. And a batch is
   counted as what it holds: Parquet's reader makes room for one by the average
@@ -3121,7 +3128,18 @@
   - Another step that takes gigabytes in one go. `a.b || c.b` of texts of 60
     KB over a cross join takes a gigabyte on each thread and ends one of 8
     GiB, and `array_agg` or `string_agg` of more long texts than the reader
-    has memory for can end one.
+    has memory for can end one. An honest mistake does it: a table joined with
+    itself by a column that has one value in every row, the time condition
+    forgotten, and the other side's texts gathered (`select a.service_name,
+    string_agg(b.body, ', ') from logs a join logs b on a.severity_number =
+    b.severity_number group by 1`, over 200,000 rows and 22 MB of text) ended
+    a reader of 8 GiB in 9 of 10 runs, within 2.5 s, and 1.0.1 in 3 of 3.
+    Joined by a column of nine values it was refused (507) in 10 of 10. No
+    setting was found for it short of a mark at half of the reader's memory
+    (`--memory-full-mib 4096`: given up in 3 of 3 runs, at 4.6 GiB at the
+    most). `--memory-ahead-ms 150` held made-up text gathered in a list in 10
+    of 10 runs and this join in none of 10; `--memory-full-mib 5632`,
+    `--questions-memory-mib 2048` and `--threads 4` did not hold it either.
   - What is made while a question is planned, which can be given up and does
     not stop for it.
   - Many questions at once that take much as they begin: 48 that each count
@@ -3253,7 +3271,10 @@
 
     A lower `--max-planning-seconds` refuses some of these. At 3 none of 26
     spellings ended such a reader when one asked alone, at the most steps that
-    pass, though one held up to 5.3 GiB, so that two at once may. A reader
+    pass, and none of the six largest when four asked at once. One asker held
+    up to 5.3 GiB, and four can take all there is: of 48 such tries three came
+    to 8 GiB, and askers of theirs were told 507. More at once were not tried.
+    A reader
     whose askers are not all known is better started with 3; the default stays
     10 in this release. What passes at each setting, what one asker of it held
     and what else 3 refuses is in "What a question may take". They are the
@@ -3268,7 +3289,9 @@
     answered, the slowest in 21 s.
   - What a plan holds is not counted to its question: 16 askers at once of 18
     `coalesce`s in one another, a GiB each, ended the reader, as did 16 of ten
-    steps of a `case` that asks of a second column.
+    steps of `case when a > 1 then a + 1 else a end` under a condition made a
+    column (`a = 7 as f` ... `where f`), in 2 runs of 2: eight of them at once
+    were answered, at 5.6 GiB.
 
   When its time is over (`--max-seconds`, `timeout_ms`) an asker is told, and
   the making of its plan, or of a file's filter, goes on to its end, as in
@@ -3282,11 +3305,12 @@
   says less, and merges put small ones together.
 
   This is why a chain of `case`s that is filtered or joined by is not let have
-  a step more. With the bound off, the first step that it refuses took 0.7 s at
-  the most over 44 files of one group each, with 0.3 GiB. Over one file of
-  4,000 groups the same steps took 4 to 15 s with two `when`s, 7 to 24 s with
-  three and 11 to 40 s with five, of one asker, at up to 1.5 GiB. One number
-  cannot be right for both. 1.0.3 is to count the groups of rows.
+  a step more. With the bound off, the first step that it refuses took 0.1 to 3.3
+  s over 25 files of one group each, the longest with ten `when`s in a join,
+  with 0.3 GiB at the most. Over one file of 4,000 groups the same steps took 4
+  to 15 s with two `when`s, 7 to 24 s with three and 11 to 40 s with five, of
+  one asker, at up to 1.5 GiB; with more `when`s they were not run to their
+  end. One number cannot be right for both. 1.0.3 is to count the groups of rows.
 - **Two causes of these are in DataFusion, and are met here and not mended.**
   It puts a filter into words for an error that it then drops, where the least
   and the most of a file cannot answer it: the reader keeps those words short.
@@ -3299,6 +3323,14 @@
   are planned for 1.0.3. Before them comes what one question can end a reader
   by, above: what a filter with a `case` holds that is made anew for each file
   is to be counted for what it is, or not made anew.
+- **A question whose `where` no row can answer may be refused, where no rows
+  are its answer.** One was found: it groups by two expressions, the first of
+  which its `where` holds to a value that it never has (`select
+  severity_number % 5 as k, ... where severity_number % 5 = 5 group by 1, 2
+  having count(*) > 1 order by ... limit 10`). It is refused with 400 and the
+  words of DataFusion's own check of its plan (`SanityCheckPlan`), and is
+  answered where the value is one that the expression can have. 1.0.1 refuses
+  it too.
 - **What a log has committed, once it made no commit for more than
   thirty days.** A table keeps a log's entry for thirty days after the
   log's last commit, and the next commit of another log takes it out
