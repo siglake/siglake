@@ -4990,6 +4990,11 @@ mod tests {
         assert_eq!((Retention::Unsaid.seconds(), Retention::Forever.seconds(), Retention::For(Duration::from_secs(60)).seconds()), (None, Some(0), Some(60)));
     }
 
+    /// That file as a list gives it.
+    fn live(f: &DataFile) -> LiveFile {
+        LiveFile { path: f.path.clone(), rows: f.rows, size: f.size, min_ts_ns: f.min_ts_ns, max_ts_ns: f.max_ts_ns, sorted: f.sorted, day: f.day, index: f.index.clone() }
+    }
+
     fn file(n: u64) -> DataFile {
         DataFile {
             path: format!("file:///tmp/t/data/f{n}.parquet"),
@@ -5261,7 +5266,6 @@ mod tests {
         let stats = ColumnStats { sizes: vec![(1, 40), (10, 4000)], values: vec![(1, 10), (10, 10)], nulls: vec![(10, 0)], lower: vec![(9, b"api".to_vec())], upper: vec![(9, b"web".to_vec())] };
         let mut indexed = DataFile { stats: Some(stats), ..file(1) };
         indexed.index = Some(IndexFile { path: "file:///tmp/t/index/f1.puffin".into(), size: 77, tail: 0 });
-        let live = |f: &DataFile| LiveFile { path: f.path.clone(), rows: f.rows, size: f.size, min_ts_ns: f.min_ts_ns, max_ts_ns: f.max_ts_ns, sorted: f.sorted, day: f.day, index: f.index.clone() };
         for partition in [Partition::None, Partition::Day] {
             let day = (partition == Partition::Day).then_some(20_354);
             for files in [vec![file(3), file(2)], vec![indexed.clone(), DataFile { sorted: false, ..file(2) }]] {
@@ -6182,6 +6186,11 @@ mod tests {
     /// What is in it: the times of its rows, in order, and a text as long
     /// as no other file's.
     fn contents(n: u64) -> Vec<u8> {
+        contents_in(n, true)
+    }
+
+    /// The same, and whether its footer says that they are in order.
+    fn contents_in(n: u64, order: bool) -> Vec<u8> {
         use arrow::array::{Int64Array, RecordBatch, StringArray};
         use arrow::datatypes::{DataType, Field, Schema};
         let rows = if n == 9 { 20 } else { 10 };
@@ -6189,7 +6198,7 @@ mod tests {
         let times: Int64Array = (0..rows).map(|row| Some(first_of(n) + row * 3_000_000_000_000 / (rows - 1))).collect();
         let texts: StringArray = (0..rows).map(|row| Some("x".repeat(if row == 0 { n as usize } else { 0 }))).collect();
         let sorting = parquet::file::metadata::SortingColumn { column_idx: 0, descending: false, nulls_first: false };
-        let how = parquet::file::properties::WriterProperties::builder().set_sorting_columns(Some(vec![sorting])).set_dictionary_enabled(false).build();
+        let how = parquet::file::properties::WriterProperties::builder().set_sorting_columns(order.then(|| vec![sorting])).set_dictionary_enabled(false).build();
         let mut file = parquet::arrow::ArrowWriter::try_new(Vec::new(), schema.clone(), Some(how)).unwrap();
         file.write(&RecordBatch::try_new(schema, vec![Arc::new(times), Arc::new(texts)]).unwrap()).unwrap();
         file.into_inner().unwrap()
@@ -6385,6 +6394,61 @@ mod tests {
             }
             assert!(others > 50, "{others} bits of {name} make other files");
         }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// What may be said of a file that another list says otherwise, one
+    /// thing at a time: only what the store and the file's footer bear out
+    /// is so, and of what is left unsaid, that there is nothing to say.
+    #[tokio::test(flavor = "current_thread")]
+    async fn what_is_said_of_a_file_is_held_to_the_file() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-is-so-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        table_at_rest(&dir, &store).await;
+        let file = |n: u64| live(&counted(&store, n));
+        let (it, other) = (file(4), file(5));
+        let day = it.min_ts_ns.div_euclid(crate::batch::DAY_NS) as i32;
+        let index = it.index.clone().unwrap();
+        let of = |change: &dyn Fn(&mut LiveFile)| {
+            let mut file = it.clone();
+            change(&mut file);
+            file
+        };
+        let with_day = of(&|f| f.day = Some(day));
+        let so = [it.clone(), with_day.clone(), of(&|f| f.sorted = false), of(&|f| f.index = None)];
+        for file in &so {
+            assert!(is_so(&store, file, None).await.unwrap(), "{file:?}");
+        }
+        let not_so = [
+            of(&|f| f.path = store.url_for("data/none.parquet")),
+            of(&|f| f.path = "file:///elsewhere/f.parquet".to_string()),
+            of(&|f| f.path = other.path.clone()),
+            of(&|f| (f.path, f.size) = (index.path.clone(), index.size)),
+            of(&|f| f.size += 1),
+            of(&|f| f.rows += 1),
+            of(&|f| f.min_ts_ns -= 1),
+            of(&|f| f.max_ts_ns += 1),
+            of(&|f| f.day = Some(day + 1)),
+            of(&|f| f.index = other.index.clone().map(|other| IndexFile { size: index.size, ..other })),
+            of(&|f| f.index = Some(IndexFile { size: index.size + 1, ..index.clone() })),
+            of(&|f| f.index = Some(IndexFile { path: store.url_for("index/none.puffin"), ..index.clone() })),
+        ];
+        for file in &not_so {
+            assert!(!is_so(&store, file, None).await.unwrap(), "{file:?}");
+        }
+        // Of a file whose footer says no order, that it is in one.
+        std::fs::write(dir.join("data/no-order.parquet"), contents_in(4, false)).unwrap();
+        let no_order = of(&|f| (f.path, f.size) = (store.url_for("data/no-order.parquet"), contents_in(4, false).len() as u64));
+        assert!(!is_so(&store, &no_order, None).await.unwrap() && is_so(&store, &LiveFile { sorted: false, ..no_order.clone() }, None).await.unwrap());
+        // What the other says and this does not: it is there, or it is not.
+        let bare = of(&|f| f.index = None);
+        let theirs = of(&|f| f.index = Some(IndexFile { path: store.url_for("index/none.puffin"), ..index.clone() }));
+        assert!(!is_so(&store, &bare, Some(&it)).await.unwrap() && is_so(&store, &bare, Some(&theirs)).await.unwrap());
+        assert!(!is_so(&store, &it, Some(&with_day)).await.unwrap() && is_so(&store, &it, Some(&of(&|f| f.day = Some(day + 1)))).await.unwrap());
+        // One named twice, as itself and by an index.
+        assert!(borne_out(&store, &[it.clone(), other.clone()], None).await.unwrap() && borne_out(&store, &[of(&|f| f.rows += 1)], Some(&[of(&|f| f.rows += 1)])).await.unwrap());
+        assert!(!borne_out(&store, &[it.clone(), it.clone()], Some(&[it.clone(), other.clone()])).await.unwrap());
+        assert!(!borne_out(&store, &[it.clone(), LiveFile { index: Some(index), ..other.clone() }], Some(&[it.clone(), it.clone()])).await.unwrap());
         std::fs::remove_dir_all(dir).ok();
     }
 
