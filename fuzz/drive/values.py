@@ -292,9 +292,14 @@ KINDS = {"logs": ("otel", "/v1/logs", "ExportLogsServiceRequest", None), "traces
 WAVES, REQUESTS = 12, 5  # a table's
 
 
-def body_of(sig, said, way, rng):
-    """The bytes of a request sent one of the ways there are, and its headers."""
-    form, _, by = way.partition(" ")
+WAYS = "protobuf", "protobuf", "JSON", "JSON", "protobuf in gzip", "JSON in gzip"
+
+
+def body_of(sig, said, way):
+    """The bytes of a request sent one of the ways there are, and its headers. JSON has several ways of its own to write a number or a name, which
+    are drawn by the number that `way` ends with: the same request is the same bytes when it is sent again."""
+    way, _, drawn = way.partition(", drawn by ")
+    (form, _, by), rng = way.partition(" "), random.Random(int(drawn))
     body = json.dumps(as_json(KINDS[sig][2], said, rng), ensure_ascii=rng.random() < 0.5).encode() if form == "JSON" else r.encoded(KINDS[sig][2], said)
     return gzip.compress(body, 1) if by else body, {**({"content-type": "application/json"} if form == "JSON" else {}), **({"content-encoding": "gzip"} if by else {})}
 
@@ -319,44 +324,45 @@ def table_of(args, name, port, seed, sent=None):
         compared += len(want)
         return {f"{sig}: {what}{when}": detail for what, detail in differences(said["rows"], want).items()}
 
+    reader, taken, before = None, 0, ()
     try:
         if not server.start():
             raise RuntimeError(f"the server did not start: {server.program.said()}")
-        reader, taken = None, 0
         for wave in range(WAVES if not sent else 1):
             now = []
-            for _ in range(rng.randrange(1, REQUESTS + 1) if not sent else 1):
-                said, way = drawing.request(sig) if not sent else sent["request"], rng.choice(("protobuf", "protobuf", "JSON", "JSON", "protobuf in gzip", "JSON in gzip")) if not sent else sent["way"]
-                body, headers = body_of(sig, said, way, rng)
+            for k in range(rng.randrange(1, REQUESTS + 1) if not sent else len(sent["requests"])):
+                said, way = (drawing.request(sig), f"{rng.choice(WAYS)}, drawn by {rng.getrandbits(32)}") if not sent else (sent["requests"][k]["request"], sent["requests"][k]["way"])
+                before = (said, way), *before[:1]
+                body, headers = body_of(sig, said, way)
                 status, words = server.send(body, headers, path)
                 if status != 200 or words.strip() not in (b"", b"{}"):
-                    faults.setdefault(f"{sig}: a request that is whole is told {status}{' and more' if status == 200 else ''}", (len(body), words[:300].decode(errors="replace"), said, way))
+                    faults.setdefault(f"{sig}: a request that is whole is told {status}{' and more' if status == 200 else ''}", (len(body), words[:300].decode(errors="replace"), before))
                     if status != 200:
                         continue
-                now.append((rows_of(sig, said), said, way, len(body)))
+                now.append((rows_of(sig, said), way, len(body), before))
             taken += sum(len(x[0]) for x in now)
             if not now:
                 continue
             if server.committed(taken, 40, 120) != taken:
-                faults.setdefault(f"{sig}: rows acknowledged and not committed", (0, server.program.said()[-300:], now[0][1], now[0][2]))
+                faults.setdefault(f"{sig}: rows acknowledged and not committed", (0, server.program.said()[-300:], now[0][3]))
                 return sig, faults, compared
             if reader is None:
                 reader = base.Reader(args.programs, f"{name}-r", port + 1, {} if kind else {"logs": server.table}, limit="4G", flags=[kind, f"logs={server.table}"] if kind else [], log=f"{run}/reader.log")
             time.sleep(1.2 if wave else 0)  # a reader looks for a newer version once a second
-            for want, said, way, size in now:
-                for fault, detail in look(want, f", sent as {way.split()[0]}", way).items():
+            for want, way, size, sent_so in now:
+                for fault, detail in look(want, f", sent as {re.split('[ ,]', way)[0]}", way).items():
                     if fault not in faults or size < faults[fault][0]:
-                        faults[fault] = (size, detail, said, way)
+                        faults[fault] = (size, detail, sent_so)
             every.append(now)
         end = time.time() + 5
         while every and time.time() < end and not server.metric("siglake_merge_commits"):
             time.sleep(0.1)
         time.sleep(1.2)
         for now in every if not sent else ():
-            for want, said, way, size in now:
+            for want, way, size, sent_so in now:
                 for fault, detail in look(want, "", way).items():
                     if not any(f.startswith(fault) for f in faults):
-                        faults[fault + ", after a merge"] = (size, detail, said, way)
+                        faults[fault + ", after a merge"] = (size, detail, sent_so)
     finally:
         if hasattr(server, "program"):
             server.stop()
@@ -366,11 +372,12 @@ def table_of(args, name, port, seed, sent=None):
     return sig, faults, compared
 
 
-def kept(sig, said, way):
-    """A request as a file has it: bytes as {"hex": ...}."""
+def kept(sig, sent):
+    """A request as a file has it, bytes as {"hex": ...}, and before it the one that was sent before it: what a server keeps from the one may be
+    what is wrong with the other."""
     def one(x):
         return {"hex": x.hex()} if isinstance(x, bytes) else {k: one(v) for k, v in x.items()} if isinstance(x, dict) else [one(v) for v in x] if isinstance(x, list) else x
-    return json.dumps({"signal": sig, "way": way, "request": one(said)})
+    return json.dumps({"signal": sig, "requests": [{"way": way, "request": one(said)} for said, way in reversed(sent)]})
 
 
 def given_back(text):
@@ -385,7 +392,7 @@ def work(k, args, todo, done):
         try:
             done.put((seed, *table_of(args, f"{args.label}-{k}", args.port + 2 * k, seed)))
         except Exception as e:
-            done.put((seed, None, {"DRIVER": (0, repr(e)[:300], {}, "")}, 0))
+            done.put((seed, None, {"DRIVER": (0, repr(e)[:300], ())}, 0))
 
 
 def main():
@@ -397,14 +404,14 @@ def main():
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--port", type=int, default=31700)
     p.add_argument("--label", default="values")
-    p.add_argument("--again", help="the `input` of a finding: this request alone")
+    p.add_argument("--again", help="the `input` of a finding: this request, after the one that was sent before it")
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)
     if args.again:
         r.load()
         with open(args.again) as f:
             sig, faults, compared = table_of(args, args.label, args.port, 0, given_back(f.read()))
-        print(json.dumps({"rows": compared, "faults": {fault: detail for fault, (_, detail, _, _) in faults.items()}}, indent=1))
+        print(json.dumps({"rows": compared, "faults": {fault: detail for fault, (_, detail, _) in faults.items()}}, indent=1))
         raise SystemExit(1 if faults else 0)
     found, end, context = base.Found(args.out, "values"), time.time() + args.minutes * 60, multiprocessing.get_context("fork")
     todo, done = context.Queue(), context.Queue()
@@ -420,12 +427,12 @@ def main():
             break
         of, sig, faults, compared = base.heard(done, people)
         out, tables, rows = out - 1, tables + (compared > 0), rows + compared
-        print(json.dumps({"table": of, "of": sig, "rows": compared, "faults": {fault: detail for fault, (_, detail, _, _) in faults.items()}}), flush=True)
-        for fault, (size, detail, said, way) in faults.items():
+        print(json.dumps({"table": of, "of": sig, "rows": compared, "faults": {fault: detail for fault, (_, detail, _) in faults.items()}}), flush=True)
+        for fault, (size, detail, sent) in faults.items():
             if fault == "DRIVER":
                 found.broke(detail)
             else:
-                found.add(fault, size, {"table": of, "detail": detail}, kept(sig, said, way))
+                found.add(fault, size, {"table": of, "detail": detail}, kept(sig, sent))
     for _ in people:
         todo.put(None)
     print(json.dumps({"tables": tables, "rows compared": rows, "kinds of fault": {g: v[3] for g, v in sorted(found.groups.items())}}), flush=True)
