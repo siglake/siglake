@@ -1307,6 +1307,11 @@ pub fn arranged(plan: &LogicalPlan, room: Room) -> Result<f64> {
             "Make such an expression a column in a `select` of its own, with none of the columns it is made of beside it, and sort or group by that",
         ),
         (
+            arranged.keys,
+            "with each of the keys its rows are sorted, joined or, by `partition by`, parted by looked for among all the others",
+            "Name fewer of them: `group by` takes thousands, and `partition by` a few hundred",
+        ),
+        (
             arranged.asked,
             "with a `cast` of what is compared, upon another, asked for its type three times as often as the one in it",
             "Make a number of a comparison by `case when a in ('1', '2') then 1 else 0 end` instead of `cast(a in ('1', '2') as int)`",
@@ -1336,6 +1341,9 @@ struct Arranged {
     /// The fields within what its steps make: a type is gone through wherever
     /// an expression is looked for among others.
     fields: f64,
+    /// The pairs of keys that rows are sorted, parted or joined by
+    /// ([`Arranged::pairs`]).
+    keys: f64,
     /// The parts of the `case`s that have others in them, as often as each is
     /// made ([`Cases`]).
     made: f64,
@@ -1360,6 +1368,16 @@ const CARRIED: f64 = 0.018;
 const CARRIED_MADE: f64 = 0.085;
 const CARRIED_EQUAL: f64 = 0.23;
 const CARRIED_JOINED: f64 = 0.17;
+
+/// What each two keys count for that are looked for among one another, and each
+/// part of one of them ([`Arranged::pairs`]): of a sort, of the order of a window,
+/// of what a window parts the rows by, and of a join. In three seconds that is
+/// some 4,300 columns to sort by and 2,400 functions of them, and 350 columns to
+/// part the rows by: 1,000 of those took more than 20 s, in one go.
+const SORTED: (f64, f64) = (0.12, 0.12);
+const IN_A_WINDOW: (f64, f64) = (0.6, 0.12);
+const PARTED: (f64, f64) = (36.0, 0.0);
+const JOINED: (f64, f64) = (0.0, 3.3);
 
 /// What is known of a column of a step.
 #[derive(Clone, Copy)]
@@ -1554,6 +1572,13 @@ impl Arranged {
         }
     }
 
+    /// Each of `keys` is looked for among the others, and two are told apart by
+    /// all that is in them.
+    fn pairs<'e>(&mut self, keys: impl ExactSizeIterator<Item = &'e Expr>, (pair, part): (f64, f64)) {
+        let others = keys.len() as f64;
+        self.keys += others * keys.map(|key| pair + part * size(key, &|_| COLUMN, &mut Met { optimized: true, ..Met::default() }).parts).sum::<f64>();
+    }
+
     /// How long the order of `key` is to go through.
     fn long(key: &Expr) -> f64 {
         let size = size(key, &|_| COLUMN, &mut Met { optimized: true, ..Met::default() });
@@ -1567,10 +1592,7 @@ impl Arranged {
 
     /// The keys of a sort, and of an aggregate over rows in an order.
     fn sorted(&mut self, keys: &[SortExpr], under: &Under<'_>) {
-        // Each is looked for among those before it, and two functions are told
-        // apart by all they are given: of 8,000 attributes that is 9 s.
-        let calls = keys.iter().filter(|key| key.expr.exists(|part| Ok(matches!(part, Expr::ScalarFunction(_)))).unwrap_or(true)).count() as f64;
-        self.size += 0.22 * calls * calls;
+        self.pairs(keys.iter().map(|key| &key.expr), SORTED);
         self.asked(&keys.iter().map(|key| &key.expr).collect::<Vec<_>>(), under, |levels| levels * levels * 0.034, |at, levels| 5.0 + if at == 0 { 0.0 } else { levels * levels * if at + 1 < keys.len() { 0.0047 } else { 0.0023 } });
     }
 
@@ -1738,6 +1760,8 @@ impl Arranged {
                     let parted = call.params.partition_by.len();
                     let unknown = |at: usize, levels: f64| if parted == 0 { 5.0 } else { 8.0 } + if at == 0 { 0.0 } else { levels * levels * if at < parted { 0.0065 } else { 0.0013 } };
                     self.asked(&keys, &under, |levels| levels * levels * if parted == 0 { 0.022 } else { 0.038 }, unknown);
+                    self.pairs(call.params.partition_by.iter(), PARTED);
+                    self.pairs(call.params.order_by.iter().map(|key| &key.expr), IN_A_WINDOW);
                     leads.extend(keys.first().map_or(Vec::new(), |key| under.named(key)));
                     self.order = self.order.max(keys.first().map_or(0.0, |key| Self::long(key)));
                 }
@@ -1769,6 +1793,7 @@ impl Arranged {
                     let both = [under.named(left), under.named(right)].concat();
                     self.same(&mut under.known, &both);
                 }
+                self.pairs(step.on.iter().map(|(left, _)| left), JOINED);
                 step.filter.iter().for_each(|held| self.holds(held, &mut under));
                 if matches!(step.join_type, JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark) {
                     under.known.drain(..from);
@@ -2593,13 +2618,22 @@ mod tests {
         }
     }
 
-    /// Each function that rows are sorted by is looked for among those before it.
+    /// Each key that rows are sorted, parted or joined by is looked for among the
+    /// others. A thousand that a window parts them by took more than 20 s.
     #[test]
-    fn rows_are_put_in_the_order_of_no_more_functions_than_there_is_time_for() {
-        let asked = |one: &str, n: usize| optimized(&format!("select value from range(0, 9) order by {} limit 5", (0..n).map(|i| one.replace('#', &i.to_string())).collect::<Vec<_>>().join(", ")));
-        assert_eq!(asked("power(value, #)", 8_000), "");
-        assert!(asked("power(value, #)", 8_600).contains("too large to be planned"));
-        assert_eq!(asked("value + #", 9_500), "");
+    fn rows_are_sorted_parted_and_joined_by_no_more_keys_than_there_is_time_for() {
+        for (ask, by, passes, not) in [
+            ("select value from range(0, 9) order by KEYS limit 5", "power(value, #)", 4_950, 5_100),
+            ("select value from range(0, 9) order by KEYS", "value + #", 5_500, 5_700),
+            ("select row_number() over (partition by KEYS order by value) as n from range(0, 9)", "value + #", 600, 700),
+            ("select row_number() over (partition by KEYS) as n from range(0, 9)", "abs(value - #)", 600, 700),
+            ("select row_number() over (order by KEYS) as n from range(0, 9)", "value + #", 3_900, 4_100),
+            ("select count(*) from range(0, 9) x join range(0, 9) y on KEYS", "x.value + # = y.value + #", 900, 1_400),
+        ] {
+            let asked = |n: usize| optimized(&ask.replace("KEYS", &(0..n).map(|i| by.replace('#', &i.to_string())).collect::<Vec<_>>().join(if by.contains(" = ") { " and " } else { ", " })));
+            assert_eq!(asked(passes), "", "{ask}, {passes}");
+            assert!(asked(not).contains("looked for among all the others"), "{ask}, {not}: {}", asked(not));
+        }
     }
 
     #[test]
