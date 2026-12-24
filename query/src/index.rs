@@ -2140,6 +2140,29 @@ mod tests {
         }
     }
 
+    /// What is kept of dictionary blocks is what they take in memory, and
+    /// not their bytes alone: a block of a small file is a few hundred
+    /// bytes, or fewer than it takes to know it by.
+    #[test]
+    fn dictionary_blocks_are_kept_within_what_they_take_in_memory() {
+        for (of, blocks) in [(10usize, 100_000u64), (100, 60_000), (700, 20_000), (4000, 5_000)] {
+            let limit = 4 << 20;
+            let mut kept = KeptBlocks { limit, ..KeptBlocks::default() };
+            let mut most = 0;
+            for n in 0..blocks {
+                kept.keep((n, 1, (n % 7) as usize, n as usize), &vec![1; of]);
+                // A table of places filled to seven in eight at the most and a byte beside each, a
+                // ring that doubles, and each block's own bytes and what counts who holds them.
+                let places = (kept.blocks.capacity() * 8 / 7).next_power_of_two() * (std::mem::size_of::<(BlockOf, Bytes)>() + 1);
+                let own: usize = kept.blocks.len() * ((of + 8) * 9 / 8 + 32);
+                most = most.max(places + kept.order.capacity() * std::mem::size_of::<BlockOf>() + own);
+            }
+            assert!(kept.bytes <= limit && most <= limit + limit / 10, "blocks of {of} bytes: {most} bytes held, {} counted", kept.bytes);
+            assert!(most > limit / 2, "blocks of {of} bytes: {most} bytes held of {limit}");
+            assert_eq!(kept.blocks.len(), kept.order.len());
+        }
+    }
+
     /// An index asked for the rows whose value of a column lies between two
     /// values answers as the rows do: where its directory lists every value
     /// there is and where most values share their blocks' postings, for a

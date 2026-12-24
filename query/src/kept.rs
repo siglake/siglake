@@ -1203,6 +1203,30 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The blocks kept of a table that was let go of are found again when it
+    /// is: they are of its files, which are what they were.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_let_go_of_finds_its_dictionary_blocks_again() {
+        let dir = scratch("dictionaries-again");
+        let catalog = Catalog::memory();
+        let names = ["one.logs", "two.logs"];
+        for name in names {
+            write(&mut written(&catalog, &dir, name).await, "only", 300).await;
+        }
+        let engine = Engine::with_catalog(&[], &Options { tables_kept: 1, ..Options::default() }, Some(catalog.clone())).unwrap();
+        let mut from_memory = Vec::new();
+        for name in [names, names].concat() {
+            let answer = engine.run(&format!("select body from {name} where word_terms(body, '000007')")).await.unwrap();
+            assert_eq!(answer.rows(), 1);
+            assert_eq!(has(&engine).await, [name]);
+            from_memory.push(answer.stats.as_object().unwrap().iter().find(|(key, _)| key.ends_with("dictionary_blocks_kept")).map_or(0, |(_, n)| n.as_u64().unwrap()));
+        }
+        // The same names of files are in both tables: a block is found for the table it is of.
+        assert_eq!(from_memory, [0, 0, 1, 1]);
+        assert_eq!(engine.tables()[0].1.indexes.kept().0, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The tables of one bucket are read by one client, each at its own
     /// place, as it would be by a client of its own.
     #[tokio::test]
