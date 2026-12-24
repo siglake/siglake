@@ -123,14 +123,16 @@ pub(crate) struct Kept {
 const KEPT_WHATEVER: usize = 16;
 
 impl Tables {
-    fn add(&mut self, name: String, workspace: String, found: Option<TableName>, table: Arc<LogsTable>) {
+    fn add(&mut self, name: String, workspace: String, found: Option<TableName>, table: Arc<LogsTable>) -> Arc<Kept> {
         if let Some(found) = &found {
             self.found.insert(found.clone(), self.next);
         }
         self.placed.insert(Arc::as_ptr(&table) as usize, self.next);
         self.named.entry(name.clone()).or_default().push(self.next);
-        self.kept.insert(self.next, Arc::new(Kept { name, found, workspace, table, asked: AtomicU64::new(crate::index::asked_now()), touched: AtomicBool::new(false), metadata_bytes: AtomicU64::new(0), own_bytes: AtomicU64::new(0) }));
+        let added = Arc::new(Kept { name, found, workspace, table, asked: AtomicU64::new(crate::index::asked_now()), touched: AtomicBool::new(false), metadata_bytes: AtomicU64::new(0), own_bytes: AtomicU64::new(0) });
+        self.kept.insert(self.next, added.clone());
         self.next += 1;
+        added
     }
 
     fn take(&mut self, number: u64) -> Option<Arc<Kept>> {
@@ -219,9 +221,11 @@ impl Registry {
     }
 
     /// Add `table`, found in the catalog under `name`, whose workspace is
-    /// its namespace.
+    /// its namespace. It holds its list of files as soon as it is read, and
+    /// the question that names it may be refused before it has a plan.
     pub(crate) fn add_found(&self, name: &TableName, table: Arc<LogsTable>) {
-        self.tables.write().expect("the tables").add(name.to_string(), name.namespace.clone(), Some(name.clone()), table);
+        let added = self.tables.write().expect("the tables").add(name.to_string(), name.namespace.clone(), Some(name.clone()), table);
+        self.touch(&added);
     }
 
     /// The table found in the catalog under `name`, if it is kept, which a
