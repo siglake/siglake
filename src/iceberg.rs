@@ -6654,6 +6654,73 @@ mod tests {
         }
     }
 
+    /// A gathered manifest that names one file twice, or one that another
+    /// manifest names, names some other no longer, and nothing is deleted by
+    /// it: where the files are of one size nothing else would tell.
+    #[tokio::test(flavor = "current_thread")]
+    async fn nothing_is_deleted_by_a_gathered_manifest_that_names_a_file_twice() {
+        for twice in ["f2", "f3"] {
+            let dir = std::env::temp_dir().join(format!("siglake-iceberg-twice-test-{}", uuid::Uuid::now_v7().simple()));
+            let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+            let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+            for sub in ["data", "index"] {
+                std::fs::create_dir_all(dir.join(sub)).unwrap();
+            }
+            for n in 1..=3 {
+                std::fs::write(dir.join(format!("data/f{n}.parquet")), [b'x'; 100]).unwrap();
+                table.append(&[DataFile { path: store.url_for(&format!("data/f{n}.parquet")), size: 100, ..file(n) }], None).await.unwrap();
+            }
+            let sources = table.manifests()[..2].to_vec();
+            table.regather(&sources, 10, &|_| false).await.unwrap().unwrap();
+            // The manifest is all there is to go by.
+            for name in stored(&dir).iter().filter(|name| name.ends_with(".files.json.zst")) {
+                std::fs::remove_file(dir.join(name)).unwrap();
+            }
+            let gathered = table.manifests().iter().find(|manifest| is_gathered(&manifest.path)).unwrap();
+            let manifest = dir.join(inside(&store, &gathered.path).unwrap());
+            let mut bytes = std::fs::read(&manifest).unwrap();
+            let at = (0..bytes.len()).find(|&at| bytes[at..].starts_with(b"data/f1.parquet")).unwrap();
+            bytes[at..at + 7].copy_from_slice(format!("data/{twice}").as_bytes());
+            std::fs::write(&manifest, bytes).unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let before = stored(&dir);
+            let (ended, _) = one_look(&store, false).await;
+            assert_eq!(stored(&dir), before, "{ended:?}");
+            let said = format!("{:#}", ended.unwrap_err());
+            assert!(said.contains(&format!("names data/{twice}.parquet twice")), "{said}");
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    /// The list beside one gathered manifest under the name of another's is
+    /// whole and has a sum, and is still not gone by: it is not of as many
+    /// files as the version says. Neither a writer nor upkeep takes it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_list_of_another_gathered_manifest_is_not_taken_for_ones_own() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-anothers-list-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let mut table = table_at_rest(&dir, &store).await;
+        let three = its_part(&store, &table);
+        let stood = table.manifests().to_vec();
+        table.regather(&stood[2..4], 10, &|_| false).await.unwrap().unwrap();
+        let gathered = table.manifests().iter().find(|of| stood.iter().all(|stood| stood.path != of.path)).unwrap();
+        let two = part_name(&inside(&store, &gathered.path).unwrap()).unwrap();
+        std::fs::copy(dir.join(&two), dir.join(&three)).unwrap();
+        for name in stored(&dir).iter().filter(|name| name.ends_with(".files.json.zst") && !name.contains("-g0.")) {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let before = stored(&dir);
+        let (ended, _) = one_look(&store, false).await;
+        assert_eq!(stored(&dir), before, "{ended:?}");
+        gathered_cache().lock().unwrap().clear();
+        let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        for said in [ended.unwrap_err(), opened.list_files().await.unwrap_err()] {
+            assert!(format!("{said:#}").contains("lists 2 files of 20 rows, and the version that names it says 3 of 30"), "{said:#}");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// The same where the changed character is one of the table's own
     /// location, so that a name leads out of the table: of a file or its
     /// index in a manifest, gathered since or not, and of the manifest list
