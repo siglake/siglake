@@ -90,6 +90,15 @@
   `--tally-bytes` many times what a pack comes with. A question that a
   damaged pack would answer is refused until the pack is made again
   (`siglake pack`) or taken away (`siglake pack --remove`), as before.
+- **A zero in an attribute that is a double is found whichever sign it is
+  asked for with.** `0.0 = -0.0` is true, and an index lists the two apart:
+  where it answered (a resource's and a scope's attributes unless told
+  otherwise, every attribute of a data point, and a row's own with
+  `attributes` in `--index`), `['ratio'] = 0.0`, `= -0.0`, `= 0`, `in (0.0,
+  1.5)` and `between 0.0 and 0.0` found only the rows whose zero was written
+  with the sign asked for, with no word that others were left out. Both are
+  asked of the index now, which still answers by itself. Tables need not be
+  written again. 1.0.1 and 1.0.2 have the fault.
 - **A question at fault is told so where it was told that the reader had
   failed** (400 in the place of 500): `between` whose sides cannot be
   compared, a stride of `array_slice` past what it takes, `nth_value(x, 0)`,

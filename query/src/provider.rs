@@ -3132,8 +3132,10 @@ fn attribute_node(entry: &Expr, value: &Expr, indexed: Indexed) -> Option<Node> 
                 None => literal_string(value)?.to_string(),
                 Some(ending) if ending == ints => int_text(literal_int(value)?),
                 // What is no number is told from itself by more than its
-                // text, so the rows are read for it.
+                // text, so the rows are read for it. A zero is one number
+                // with two texts, and is asked for under both.
                 Some(ending) if ending == doubles => match value {
+                    ScalarValue::Float64(Some(number)) if *number == 0.0 => return Some(Node::Or([0.0, -0.0].map(|zero| attribute(map, key, double_text(zero))).into())),
                     ScalarValue::Float64(Some(number)) if !number.is_nan() => double_text(*number),
                     _ => return None,
                 },
