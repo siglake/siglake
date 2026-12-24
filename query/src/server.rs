@@ -4352,6 +4352,20 @@ mod tests {
         }
     }
 
+    /// Times of a zone that nobody knows cannot be written as text, and are the
+    /// question's to put right in each form that would.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn times_of_a_zone_that_is_none_are_the_questions_fault_in_every_form_of_text() {
+        let endpoint = endpoint(Limits::default());
+        let body = json!({"query": "select from_unixtime(value, 'Europe/Pariss') as t from generate_series(1, 3)"}).to_string();
+        for accept in ["application/json", "application/x-ndjson", CSV] {
+            let (status, _, _, reply) = formed(&endpoint, accept, false, &body).await;
+            let said: Value = serde_json::from_slice(&reply.unwrap().0).unwrap();
+            assert_eq!((status, &said["kind"]), (StatusCode::BAD_REQUEST, &json!("question")), "{accept}: {said}");
+            assert!(said["error"].as_str().unwrap().contains("Europe/Pariss"), "{accept}: {said}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_reading_that_ends_without_a_word_does_not_end_its_reply_as_a_whole_answer_ends() {
         let endpoint = endpoint(Limits { rows: None, ..Limits::default() });

@@ -35,6 +35,12 @@ async fn a_question_at_fault_is_told_what_its_fault_is() {
         ("select min(map([1], [2])) as x", "want values that have an order"),
         ("select * from (values ((select 1)), (1)) t", "a query in the place of one value"),
         ("select * from (values ((select count(*) from logs)), (1)) t", "a query in the place of one value"),
+        // A zone nobody knows, whatever first has to do with it.
+        ("select from_unixtime(severity_number, 'Europe/Pariss') as t from logs", "Europe/Pariss"),
+        ("select [from_unixtime(severity_number, 'Europe/Pariss')] as t from logs", "Europe/Pariss"),
+        ("select arrow_cast(timestamp, 'Timestamp(Microsecond, Some(\"Europe/Pariss\"))') as t from logs", "Europe/Pariss"),
+        ("select max(arrow_cast(timestamp, 'Timestamp(Microsecond, Some(\"nowhere\"))')) as t from logs", "nowhere"),
+        ("select timestamp at time zone 'nowhere' as t from logs", "nowhere"),
         ("select map([1], ['a']) as m", "\"m\" has a map whose keys are Int64"),
         ("select map([severity_number], [body]) as m from logs", "whose keys are"),
         ("select [map([true], ['a'])] as m", "whose keys are Boolean"),
@@ -49,6 +55,31 @@ async fn a_question_at_fault_is_told_what_its_fault_is() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A fault of the reader's own is not told to the asker as theirs, however
+/// like it is said: the words of each kind that is theirs are looked for whole.
+#[test]
+fn a_fault_of_the_readers_is_not_told_as_the_questions() {
+    use datafusion::error::DataFusionError as E;
+    for (said, askers) in [
+        ("Failed to coerce types Int64 and Boolean in BETWEEN expression", true),
+        ("Failed to coerce types Int64, Boolean and Utf8 in BETWEEN expression", true),
+        ("Failed to coerce types of a join's sides", false),
+        ("array_slice got invalid stride: 2147483648", true),
+        ("array_slice got invalid stride: 0, and lost its list", false),
+        ("Assertion failed: n != 0: Nth value indices are 1 based. 0 is invalid index", true),
+        ("Nth value indices are 1 based", false),
+        ("Min/Max accumulator not implemented for type Map(\"entries\": non-null Struct(), unsorted)", true),
+        ("Min/Max accumulator not implemented for type Decimal256(76, 0)", false),
+        // Said of any plan whose queries were not run before it: told as the question's only where a row of `values` has one.
+        ("ScalarSubqueryExpr evaluated before the subquery was executed", false),
+        ("could not cast array of type LargeUtf8 to arrow_array::array::byte_array::GenericByteArray<arrow_array::types::GenericStringType<i32>>", false),
+    ] {
+        let why = Unanswered::of(E::Internal(said.to_string()));
+        assert_eq!(matches!(why, Unanswered::Question(_)), askers, "{said}: {why:?}");
+        assert!(askers || matches!(why, Unanswered::Failed(_)), "{said}: {why:?}");
+    }
 }
 
 /// Nothing is wrong with these, and each was told that it had failed.
@@ -75,6 +106,12 @@ async fn a_question_in_order_is_answered_whatever_its_functions_are_given() {
         ("select distinct cast(cast(severity_number as JSON) as varchar) as x from logs", r#"[{"x":"9"}]"#),
         ("select max(x) as x, count(x) as n from (select cast(cast(body as JSON) as varchar) as x from logs) q", r#"[{"x":"call 000039 answered","n":40}]"#),
         ("select cast('{\"a\":1}' as JSON) as x", r#"[{"x":"{\"a\":1}"}]"#),
+        // Two kinds of text are compared as one, whichever comes first.
+        ("select levenshtein(body, arrow_cast('call 000000', 'LargeUtf8')) as a, levenshtein(arrow_cast('call 000000', 'LargeUtf8'), body) as b, levenshtein('kitten', arrow_cast('sitting', 'LargeUtf8')) as c, levenshtein(arrow_cast(body, 'Utf8View'), arrow_cast('x', 'LargeUtf8')) as d, levenshtein(body, arrow_cast(null, 'LargeUtf8')) as e from logs order by timestamp limit 1", r#"[{"a":9,"b":9,"c":3,"d":20}]"#),
+        ("select distinct levenshtein(arrow_cast(body, 'LargeUtf8'), body) as a from logs", r#"[{"a":0}]"#),
+        ("select from_unixtime(severity_number, 'Europe/Paris') as t from logs limit 1", r#"[{"t":"1970-01-01T01:00:09+01:00"}]"#),
+        ("select count(*) as n from (select from_unixtime(severity_number, 'Europe/Pariss') as t from logs) q", r#"[{"n":40}]"#),
+        ("select * from (values ((select 1)), (1)) t limit 0", "[]"),
         // What is grouped by a map's keys may be asked for with keys of text.
         ("select map([cast(1 as varchar)], ['a']) as m", r#"[{"m":{"1":"a"}}]"#),
     ] {
