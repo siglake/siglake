@@ -6003,12 +6003,14 @@ mod tests {
     }
 
     /// The `n`th file of [`table_at_rest`]: named by a count as a server's
-    /// are, of a size no other has, ten rows of an hour of its own.
+    /// are, of a size no other has, ten rows of an hour of its own, and
+    /// twenty in the ninth.
     fn counted(store: &Store, n: u64) -> DataFile {
-        let hour = 1_760_000_400_000_000_000 + n as i64 * 3_600_000_000_000;
+        let hour = first_of(n);
         DataFile {
             path: store.url_for(&format!("data/01a2a7f6332ebe7feb37-00-{n:06}.parquet")),
-            rows: 10,
+            rows: if n == 9 { 20 } else { 10 },
+            size: contents(n).len() as u64,
             min_ts_ns: hour,
             max_ts_ns: hour + 3_000_000_000_000,
             index: Some(IndexFile { path: store.url_for(&format!("index/01a2a7f6332ebe7feb37-00-{n:06}.puffin")), size: 100 + n, tail: 0 }),
@@ -6016,13 +6018,32 @@ mod tests {
         }
     }
 
+    fn first_of(n: u64) -> i64 {
+        1_760_000_400_000_000_000 + n as i64 * 3_600_000_000_000
+    }
+
+    /// What is in it: the times of its rows, in order, and a text as long
+    /// as no other file's.
+    fn contents(n: u64) -> Vec<u8> {
+        use arrow::array::{Int64Array, RecordBatch, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        let rows = if n == 9 { 20 } else { 10 };
+        let schema = Arc::new(Schema::new(vec![Field::new("timestamp_ns", DataType::Int64, false), Field::new("body", DataType::Utf8, false)]));
+        let times: Int64Array = (0..rows).map(|row| Some(first_of(n) + row * 3_000_000_000_000 / (rows - 1))).collect();
+        let texts: StringArray = (0..rows).map(|row| Some("x".repeat(if row == 0 { n as usize } else { 0 }))).collect();
+        let sorting = parquet::file::metadata::SortingColumn { column_idx: 0, descending: false, nulls_first: false };
+        let how = parquet::file::properties::WriterProperties::builder().set_sorting_columns(Some(vec![sorting])).set_dictionary_enabled(false).build();
+        let mut file = parquet::arrow::ArrowWriter::try_new(Vec::new(), schema.clone(), Some(how)).unwrap();
+        file.write(&RecordBatch::try_new(schema, vec![Arc::new(times), Arc::new(texts)]).unwrap()).unwrap();
+        file.into_inner().unwrap()
+    }
+
     /// Store that file and its index.
     fn stored_file(dir: &std::path::Path, store: &Store, n: u64) {
         let one = counted(store, n);
         let index = one.index.unwrap();
-        for (url, size) in [(&one.path, one.size), (&index.path, index.size)] {
-            std::fs::write(dir.join(inside(store, url).unwrap()), vec![b'x'; size as usize]).unwrap();
-        }
+        std::fs::write(dir.join(inside(store, &one.path).unwrap()), contents(n)).unwrap();
+        std::fs::write(dir.join(inside(store, &index.path).unwrap()), vec![b'x'; index.size as usize]).unwrap();
     }
 
     /// A table at rest as an earlier release leaves one, at version 11: eight
@@ -6043,7 +6064,7 @@ mod tests {
         }
         let groups = table.list_files().await.unwrap();
         let replaced: Vec<(ManifestRef, Vec<LiveFile>)> = table.manifests()[..2].iter().cloned().zip(groups.iter().map(|files| files.as_ref().clone())).collect();
-        table.replace(&replaced, &[DataFile { rows: 20, ..counted(store, 9) }]).await.unwrap();
+        table.replace(&replaced, &[counted(store, 9)]).await.unwrap();
         let sources = table.manifests()[1..4].to_vec();
         table.regather(&sources, 10, &|_| false).await.unwrap().unwrap();
         assert_eq!((table.version(), table.manifests().len()), (11, 5));
@@ -6148,6 +6169,121 @@ mod tests {
             assert!(std::fs::read(dir.join(name)).unwrap()[4] & 4 != 0, "{name} has no sum");
         }
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Everything under a table's directory, to be put back as it was.
+    fn as_stored(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+        stored(dir).into_iter().map(|name| (name.clone(), std::fs::read(dir.join(name)).unwrap())).collect()
+    }
+
+    fn put_back(dir: &std::path::Path, was: &[(String, Vec<u8>)]) {
+        for name in stored(dir).iter().filter(|name| was.iter().all(|(was, _)| was != *name)) {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        for (name, bytes) in was.iter().filter(|(name, bytes)| std::fs::read(dir.join(name)).ok().as_ref() != Some(bytes)) {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        gathered_cache().lock().unwrap().clear();
+    }
+
+    /// Whichever bit of a manifest is changed, a commit's or a gathered one,
+    /// where the list an earlier release left beside it is right: what is
+    /// written next lists the files as they are. It was written from the
+    /// manifest, with a sum, and readers who had gone by the right list
+    /// were refused by the new one, or told another count.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_damaged_manifest_takes_the_place_of_no_list_that_is_right() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-right-list-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let table = table_at_rest(&dir, &store).await;
+        let truth = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().files;
+        assert_eq!(truth, read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap().files);
+        stored_file(&dir, &store, 10);
+        let was = as_stored(&dir);
+        for gathered in [false, true] {
+            let manifest = table.manifests().iter().rev().find(|manifest| is_gathered(&manifest.path) == gathered).unwrap();
+            let name = inside(&store, &manifest.path).unwrap();
+            let sound = std::fs::read(dir.join(&name)).unwrap();
+            let live = decode_manifest(&sound, Shape::Otel).unwrap();
+            // A bit here and there, and each of the first file's name and what follows it.
+            let named = inside(&store, &live[0].path).unwrap();
+            let at = (0..sound.len()).find(|&at| sound[at..].starts_with(named.as_bytes())).unwrap();
+            let bits = (0..sound.len() * 8).filter(|bit| bit % 211 == 0 || (at..at + named.len() + 12).contains(&(bit / 8)) && bit % 3 == 0);
+            let mut others = 0;
+            for bit in bits {
+                let bytes = changed(&sound, bit);
+                others += u32::from(decode_manifest(&bytes, Shape::Otel).is_ok_and(|files| files != live));
+                for commits in [false, true] {
+                    std::fs::write(dir.join(&name), &bytes).unwrap();
+                    let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+                    match commits {
+                        true => drop(opened.append(&[counted(&store, 10)], None).await.unwrap()),
+                        false => drop(opened.republish().await),
+                    }
+                    gathered_cache().lock().unwrap().clear();
+                    let read = read_snapshot(&store, Shape::Otel).await.unwrap_or_else(|err| panic!("bit {bit} of {name}, commits {commits}: {err:#}")).unwrap();
+                    assert!(read.listed && read.files[..7] == truth[..], "bit {bit} of {name}, commits {commits}: {:?}", read.files.iter().zip(&truth).find(|(read, truth)| read != truth));
+                    put_back(&dir, &was);
+                }
+            }
+            assert!(others > 50, "{others} bits of {name} make other files");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Where the store does not tell which of the two is right, neither is
+    /// written on with a sum: the list is gone by as it was before lists had
+    /// one, and upkeep deletes nothing by names that may not be the table's.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_list_and_a_manifest_the_store_does_not_decide_between_are_not_sealed() {
+        for (gathered, gone) in [(false, false), (true, false), (false, true), (true, true)] {
+            let what = format!("gathered {gathered}, a file gone {gone}");
+            let dir = std::env::temp_dir().join(format!("siglake-iceberg-undecided-test-{}", uuid::Uuid::now_v7().simple()));
+            let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+            let table = table_at_rest(&dir, &store).await;
+            // The first file of the gathered manifest, or of one that was not gathered.
+            let manifest = table.manifests().iter().find(|manifest| is_gathered(&manifest.path) == gathered).unwrap();
+            let path = table.manifest_files(manifest).await.unwrap()[0].path.clone();
+            let named = &path[path.len() - "00-000001.parquet".len()..];
+            let says = |file: &str| match gone {
+                // Another name than the manifest's, and the store has neither.
+                true => file.replace(named, &named.replace("00-0", "00-1")),
+                // That its rows are in no order: its own footer says they are, and not that the table must say so.
+                false => match file.find(named) {
+                    Some(at) => format!("{}{}", &file[..at], file[at..].replacen("\"sorted\":true", "\"sorted\":false", 1)),
+                    None => file.to_string(),
+                },
+            };
+            let part = its_part(&store, &table);
+            for name in ["metadata/v11.files.json.zst", CURRENT_LIST, &part] {
+                let text = String::from_utf8(zstd::stream::decode_all(&std::fs::read(dir.join(name)).unwrap()[..]).unwrap()).unwrap();
+                std::fs::write(dir.join(name), zstd::bulk::compress(says(&text).as_bytes(), 3).unwrap()).unwrap();
+            }
+            if gone {
+                std::fs::remove_file(dir.join(format!("data/01a2a7f6332ebe7feb37-{named}"))).unwrap();
+            }
+            gathered_cache().lock().unwrap().clear();
+            let before = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().files;
+            assert_ne!(before, read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap().files, "{what}");
+            gathered_cache().lock().unwrap().clear();
+            stored_file(&dir, &store, 10);
+            let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+            opened.append(&[counted(&store, 10)], None).await.unwrap();
+            gathered_cache().lock().unwrap().clear();
+            let after = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+            assert_eq!((after.version, after.listed, &after.files[..7]), (12, true, &before[..]), "{what}");
+            let has_sum = |name: &str| std::fs::read(dir.join(name)).unwrap()[4] & 4 != 0;
+            let names = if gathered { vec![part.as_str()] } else { vec!["metadata/v12.files.json.zst", CURRENT_LIST] };
+            assert!(names.iter().all(|name| !has_sum(name)), "{what}");
+            let live = stored(&dir);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let (ended, _) = one_look(&store, false).await;
+            assert_eq!(ended.is_err(), gone, "{what}: {ended:?}");
+            if gone {
+                assert_eq!(stored(&dir), live, "{what}");
+            }
+            std::fs::remove_dir_all(dir).ok();
+        }
     }
 
     /// The lists of a table nobody commits to have a sum after upkeep has
