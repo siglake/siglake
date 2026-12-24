@@ -173,6 +173,8 @@ struct Loaded {
     indexed: Indexed,
     /// The table's term packs, as the table names them.
     packs: Vec<PackAt>,
+    /// Where the version's metadata is, of a table kept in a catalog.
+    metadata: Option<Box<str>>,
 }
 
 #[derive(Debug, Clone)]
@@ -464,7 +466,7 @@ impl LogsTable {
             .iter()
             .map(|pack| Ok(PackAt { key: key(&pack.path)?, size: pack.size, tail: pack.tail, tally: pack.tally.map(|(offset, length)| offset..offset + length), least: pack.least }))
             .collect::<anyhow::Result<Vec<PackAt>>>()?;
-        Ok((Arc::new(Loaded { version: snapshot.version, rows: snapshot.rows, files, listed: snapshot.listed, indexed, packs }), looked))
+        Ok((Arc::new(Loaded { version: snapshot.version, rows: snapshot.rows, files, listed: snapshot.listed, indexed, packs, metadata: snapshot.metadata.map(String::into_boxed_str) }), looked))
     }
 
     /// The version questions are answered from and the table's place in a
@@ -472,6 +474,35 @@ impl LogsTable {
     /// many tables are asked after at once with ([`crate::Engine::follow`]).
     pub(crate) fn followed(&self) -> Option<(u64, &Arc<siglake::catalog::Pointer>)> {
         Some((self.current()?.version, self.plain.pointer.as_ref()?))
+    }
+
+    pub(crate) fn shape(&self) -> Shape {
+        self.shape
+    }
+
+    /// Where the metadata of the version questions are answered from is, of
+    /// a table kept in a catalog, once it has been read: all that is needed
+    /// to read that version again without the catalog
+    /// ([`LogsTable::load_seen`]).
+    pub(crate) fn seen(&self) -> Option<(Box<str>, Shape)> {
+        Some((self.current()?.metadata.clone()?, self.shape))
+    }
+
+    /// Read the version whose metadata is at `metadata`, unless the table
+    /// has been read: for a table whose catalog cannot be asked which its
+    /// newest is. The look for a later one goes on asking.
+    pub(crate) async fn load_seen(&self, metadata: &str) -> anyhow::Result<()> {
+        let _one = self.reading.lock().await;
+        if self.current().is_some() {
+            return Ok(());
+        }
+        let name = &self.plain.pointer.as_ref().context("the table is kept in no catalog")?.table;
+        // A catalog of this one table, which says what the table's own said last.
+        let of_one = siglake::catalog::Catalog::memory();
+        of_one.swap(name, None, metadata).await?;
+        let (loaded, _) = self.read(&self.store.clone().in_catalog(of_one, name.clone()), false).await?;
+        *self.loaded.write().expect("the table's version") = Some(loaded);
+        Ok(())
     }
 
     /// Look whether the table has a version after the one questions are

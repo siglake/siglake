@@ -16,7 +16,9 @@
 //! Of the tables it finds so a reader keeps as many as it is told
 //! (`--tables-kept`): past them the one asked about longest ago is let go
 //! of ([`Registry::let_go`]), with all that is held of it, and found again
-//! when a question next names it.
+//! when a question next names it. Where its metadata was is remembered
+//! ([`Seen`]), so that a reader answers for every table it has read while the
+//! catalog cannot be asked.
 //!
 //! Nothing here says who may ask which table: a reader answers for every
 //! table of the catalog it is given. What is kept here is which workspace
@@ -28,10 +30,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 
+use anyhow::Context;
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
 use datafusion::error::{DataFusionError, Result};
+use siglake::batch::Shape;
 use siglake::catalog::{Catalog, TableName};
+use siglake::sink::Store;
 
 use crate::provider::LogsTable;
 use crate::Maker;
@@ -46,9 +51,20 @@ pub struct Registry {
     most: usize,
     /// How many have been let go of.
     let_go: AtomicU64,
+    /// Where each that was let go of was last seen, for as long as the
+    /// catalog does not say it has none of the name.
+    seen: Mutex<HashMap<TableName, Seen>>,
     /// For tests: how often every table was gone through ([`Registry::all`]).
     #[cfg(test)]
     pub(crate) gone_through: AtomicU64,
+}
+
+/// What is kept of a table that was let go of: where the metadata of the
+/// last version questions were answered from is, and which columns it has.
+/// Some 300 bytes with its name.
+struct Seen {
+    metadata: Box<str>,
+    shape: Shape,
 }
 
 #[derive(Default)]
@@ -185,11 +201,29 @@ impl Registry {
             idle.truncate(past);
         }
         let gone: Vec<Arc<Kept>> = idle.into_iter().filter_map(|(_, number)| tables.take(number)).collect();
+        // Before anyone can find a table missing that is not here yet.
+        let mut seen = self.seen.lock().expect("the tables seen");
+        for one in &gone {
+            if let (Some(name), Some((metadata, shape))) = (&one.found, one.table.seen()) {
+                seen.insert(name.clone(), Seen { metadata, shape });
+            }
+        }
+        drop(seen);
         drop(tables);
         if !gone.is_empty() && self.let_go.fetch_add(gone.len() as u64, Relaxed) == 0 {
             eprintln!("more than {} tables were found in the catalog (--tables-kept): those asked about longest ago are let go of from here on, and a table found is no longer said", self.most);
         }
         gone
+    }
+
+    /// Where the table `name`, which was let go of, was last seen.
+    fn seen(&self, name: &TableName) -> Option<(Box<str>, Shape)> {
+        self.seen.lock().expect("the tables seen").get(name).map(|seen| (seen.metadata.clone(), seen.shape))
+    }
+
+    /// The catalog says that it has no table of this name.
+    fn forget(&self, name: &TableName) {
+        self.seen.lock().expect("the tables seen").remove(name);
     }
 
     /// The most tables found in the catalog that are kept (0: every one),
@@ -398,20 +432,62 @@ impl Namespace {
         if let Some(table) = self.had(table) {
             return Ok(Some(table));
         }
-        let Finder { catalog, maker, registry } = self.finder.as_ref();
+        let registry = &self.finder.registry;
         let name = self.named(table);
-        let Some(metadata) = catalog.current(&name).await? else { return Ok(None) };
-        let Some(location) = siglake::catalog::location_of(&metadata) else { anyhow::bail!("the catalog names {metadata} for {name}, which is under no table's metadata/") };
-        let store = maker.store_in(location, catalog, &name)?;
-        // Forgotten between the two asks: the catalog has no such table.
-        let Some(shape) = siglake::iceberg::shape_kept(&store).await? else { return Ok(None) };
-        let made = maker.make(store, shape)?;
+        let made = match self.asked_for(&name).await {
+            Ok(Some(made)) => made,
+            Ok(None) => {
+                registry.forget(&name);
+                return Ok(None);
+            }
+            // The catalog cannot be asked: the table as it was last seen, if it ever was.
+            Err(err) => match registry.seen(&name).filter(|_| siglake::catalog::away(&err)) {
+                Some((metadata, shape)) => {
+                    let made = self.made(&name, &metadata, |_| async move { Ok(Some(shape)) }).await?.context("a table of a known shape")?;
+                    self.load_seen(&made, &name, err).await?;
+                    made
+                }
+                None => return Err(err),
+            },
+        };
         registry.add_found(&name, made.clone());
-        // Not where tables are let go of: each may be found many times over.
-        if registry.kept().2 == 0 {
-            eprintln!("found the {shape} table {name} at {location}");
-        }
         Ok(Some(made))
+    }
+
+    /// The table the catalog has under `name`.
+    async fn asked_for(&self, name: &TableName) -> anyhow::Result<Option<Arc<LogsTable>>> {
+        let Some(metadata) = self.finder.catalog.current(name).await? else { return Ok(None) };
+        // Forgotten between the two asks: the catalog has no such table.
+        let made = self.made(name, &metadata, |store| async move { siglake::iceberg::shape_kept(&store).await }).await?;
+        // Not where tables are let go of: each may be found many times over.
+        if let Some(made) = made.as_ref().filter(|_| self.finder.registry.kept().2 == 0) {
+            eprintln!("found the {} table {name} at {}", made.shape(), siglake::catalog::location_of(&metadata).unwrap_or_default());
+        }
+        Ok(made)
+    }
+
+    /// The table `name` whose metadata is at `metadata`, of the shape `of`
+    /// says it has. Nothing of it is read yet.
+    async fn made<F: std::future::Future<Output = anyhow::Result<Option<Shape>>>>(&self, name: &TableName, metadata: &str, of: impl FnOnce(Store) -> F) -> anyhow::Result<Option<Arc<LogsTable>>> {
+        let Finder { catalog, maker, .. } = self.finder.as_ref();
+        let Some(location) = siglake::catalog::location_of(metadata) else { anyhow::bail!("the catalog names {metadata} for {name}, which is under no table's metadata/") };
+        let store = maker.store_in(location, catalog, name)?;
+        let Some(shape) = of(store.clone()).await? else { return Ok(None) };
+        maker.make(store, shape).map(Some)
+    }
+
+    /// Read `table` as it was last seen, where the catalog did not answer
+    /// but with `away`: which is what is said where that cannot be done
+    /// either.
+    async fn load_seen(&self, table: &LogsTable, name: &TableName, away: anyhow::Error) -> anyhow::Result<()> {
+        let Some((metadata, _)) = self.finder.registry.seen(name) else { return Err(away) };
+        match table.load_seen(&metadata).await {
+            Ok(()) => Ok(()),
+            Err(why) => {
+                eprintln!("the table {name} cannot be read as it was last seen, at {metadata}: {why:#}");
+                Err(away)
+            }
+        }
     }
 }
 
@@ -447,7 +523,14 @@ impl SchemaProvider for Namespace {
         // its 500 million rows, and a reader given 8 GiB was killed within
         // four seconds. Read once, whoever asks first; the others wait.
         if let Some(table) = &table {
-            table.load().await?;
+            match table.load().await {
+                // Away since the table was found.
+                Err(DataFusionError::External(err)) if err.is::<siglake::catalog::Away>() => {
+                    let read = self.load_seen(table, &self.named(name), anyhow::Error::msg(err.to_string())).await;
+                    read.map_err(|_| DataFusionError::External(err))?
+                }
+                read => read?,
+            }
         }
         Ok(table.map(|table| table as Arc<dyn TableProvider>))
     }
