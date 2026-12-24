@@ -1815,6 +1815,60 @@ mod tests {
         (batch, Bytes::from(out))
     }
 
+    /// A page of a data file may carry a checksum of its bytes, which no
+    /// writer of this program gives one. Of a page that does, bytes that are
+    /// not what was written are refused, where without it they are read.
+    #[test]
+    fn a_page_that_carries_a_checksum_is_held_to_it() {
+        use parquet::column::page::{Page, PageReader};
+        use parquet::file::serialized_reader::SerializedPageReader;
+        let schema = Arc::new(Schema::new(vec![arrow::datatypes::Field::new("n", DataType::Int64, false)]));
+        let rows = arrow::array::RecordBatch::try_new(schema.clone(), vec![Arc::new(arrow::array::Int64Array::from_iter_values(0..1000))]).unwrap();
+        let mut file = Vec::new();
+        let how = parquet::file::properties::WriterProperties::builder().set_dictionary_enabled(false).build();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(&mut file, schema, Some(how)).unwrap();
+        writer.write(&rows).unwrap();
+        let footer = writer.close().unwrap();
+        let column = footer.row_group(0).column(0);
+        let (from, len) = column.byte_range();
+        let chunk = &file[from as usize..(from + len) as usize];
+        // The header of its one page: the kind of page and its two lengths,
+        // a number each, and what is said of a page of its kind. The checksum
+        // goes between, which has the field after it one nearer.
+        let mut at = 0;
+        for _ in 0..3 {
+            assert_eq!(chunk[at], 0x15);
+            at += 1 + chunk[at + 1..].iter().position(|byte| byte & 0x80 == 0).unwrap() + 1;
+        }
+        assert_eq!(chunk[at], 0x2c);
+        let page = &chunk[chunk.len() - 8000..];
+        let sum = crc32fast::hash(page) as i32;
+        let (mut number, mut left) = (vec![0x15], ((sum << 1) ^ (sum >> 31)) as u32);
+        while left >= 0x80 {
+            number.push(left as u8 | 0x80);
+            left >>= 7;
+        }
+        number.push(left as u8);
+        let summed = [&chunk[..at], &number, &[0x1c], &chunk[at + 1..]].concat();
+        let read = |chunk: Vec<u8>| {
+            let column = column.clone().into_builder().set_data_page_offset(0).set_total_compressed_size(chunk.len() as i64).build().unwrap();
+            let page = SerializedPageReader::new(Arc::new(Bytes::from(chunk)), &column, 1000, None).unwrap().get_next_page();
+            page.map(|page| match page {
+                Some(Page::DataPage { buf, .. }) => buf,
+                other => panic!("{other:?}"),
+            })
+        };
+        assert!(read(chunk.to_vec()).unwrap() == page && read(summed.clone()).unwrap() == page);
+        for (mut damaged, refused) in [(chunk.to_vec(), false), (summed, true)] {
+            let last = damaged.len() - 1000;
+            damaged[last] ^= 4;
+            match read(damaged) {
+                Ok(read) => assert!(!refused && read != page),
+                Err(why) => assert!(refused && why.to_string().contains("CRC"), "{why}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_footer_let_go_is_made_again_from_what_was_kept_of_it() {
         let (batch, bytes) = file();
