@@ -21,7 +21,7 @@ use siglake::tokens::Tokens;
 use siglake_client::http::{Client, Fault, Handed, Takes};
 
 use super::parts::{peer, places_free, told, SECRET};
-use super::tests::{lines, metric, sent, served, settled};
+use super::tests::{every_thread_of, lines, metric, sent, served, settled};
 use super::{handle, Endpoint, Limits};
 use crate::asking::{Asking, Asks, Name};
 use crate::forms::PART_ROWS;
@@ -946,6 +946,61 @@ fn a_part_comes_over_a_wire_and_its_reader_is_let_go_of_with_the_question() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A peer that is there and stands still, as one does whose threads for
+/// parts are all in turns that do not end, says nothing of the part it was
+/// asked for: the part is run by the reader that asked, no later than a peer
+/// may be silent, and the questions that follow are asked of that peer for
+/// none, until it says that it answers them. One that works says so, and is
+/// waited for.
+#[test]
+fn a_question_does_not_wait_for_a_peer_that_says_nothing() {
+    let test = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let dir = std::env::temp_dir().join(format!("siglake-asks-still-{}", std::process::id()));
+    let asked = peer(test.block_on(reader(&dir)));
+    *asked.there_told.lock().unwrap() = Some(Duration::from_millis(50));
+    let (at, questions) = served(asked.clone(), 2);
+    let silent = Duration::from_millis(1_000);
+    let engine = test.block_on(another(&dir));
+    let peers = Peers::of(SECRET.as_bytes()).unwrap();
+    let client = Client::new(&siglake_client::config::Resolved { endpoint: format!("http://{at}"), token: None, ca_file: None, said_by: "the test".into(), token_withheld: None, connect_timeout: Duration::from_secs(1) }).unwrap();
+    let asks = Arc::new(Asks::of(vec![("the other".to_string(), client)], &peers, 0, Duration::from_millis(50)).silent_for(Some(silent)));
+    engine.asks_parts(asks.clone());
+    let asker = peer(engine);
+    let whole = test.block_on(answered(&asker, STATES));
+    assert_eq!(whole.1["parts"], parts(2, "states", 0));
+
+    // Its part is planned and its rows do not come, which its reader says: the question waits for it for
+    // several times as long as a peer may be silent, to the end of its own time.
+    *asked.reading_waits.lock().unwrap() = Some(("letters", 0));
+    let (status, reply) = test.block_on(sent(&asker, Request::post("/api/v1/sql"), &json!({"query": STATES, "timeout_ms": 3_500}).to_string()));
+    assert!(status == StatusCode::GATEWAY_TIMEOUT, "{status}: {reply}");
+    assert_eq!(asker.engine.parts_asked(), [2, 2, 0, 0]);
+    *asked.reading_waits.lock().unwrap() = None;
+
+    // Every thread it answers parts with is taken: nothing comes of the part, and the question is answered.
+    let threads = asked.parts_on.get().unwrap().clone();
+    let taken = every_thread_of(&threads, threads.metrics().num_workers());
+    let began = Instant::now();
+    let (rows, stats) = test.block_on(answered(&asker, STATES));
+    assert_eq!((sorted(rows), &stats["parts"]), (sorted(whole.0.clone()), &parts(2, "states", 1)));
+    assert!((silent..5 * silent).contains(&began.elapsed()), "{:?}", began.elapsed());
+    assert!(asker.engine.parts_not_given().contains(&("silent", 1)), "{:?}", asker.engine.parts_not_given());
+    // The questions that follow are asked of nobody, well after the time a peer is left out for: it is
+    // there, and answers no part.
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert_eq!(asks.at_hand().len(), 0);
+    assert!(test.block_on(answered(&asker, STATES)).1.get("parts").is_none());
+    // Its threads are free again, which it is asked: it is a peer as before.
+    drop(taken);
+    let began = Instant::now();
+    while asks.at_hand().is_empty() && began.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(test.block_on(answered(&asker, STATES)).1["parts"], parts(2, "states", 0));
+    questions.shutdown_timeout(Duration::from_secs(2));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Questions of a table that is there already, each planned by a reader
 /// that asks its peers for parts, and what its plan gives held to what the
 /// plan of a reader without peers gives. Nothing is written to the table,
@@ -1314,8 +1369,10 @@ async fn a_reader_near_its_most_memory_gives_up_a_part_as_any_question() {
         assert_eq!((sorted(rows), &stats["parts"]), (whole.clone(), &parts(of + 1, "states", 1)), "{of} readers");
         settled(&reader).await;
         assert_eq!(metric(&reader, "siglake_query_questions_out_of_memory"), 1, "{of} readers");
-        // It is left out of the next.
-        assert_eq!(answered(&asker, STATES).await.1["parts"], parts(of, "states", 0), "{of} readers");
+        // It is asked for a part of the next all the same: an asker whose questions need more than there is
+        // would have every peer left out, and everybody's questions with one reader.
+        assert_eq!(answered(&asker, STATES).await.1["parts"], parts(of + 1, "states", 1), "{of} readers");
+        assert!(asker.engine.parts_not_given().contains(&("memory", 2)), "{of} readers: {:?}", asker.engine.parts_not_given());
 
         // The reader that asks is near it. The question is given up, or refused as it asks for more.
         let engine = near().await;

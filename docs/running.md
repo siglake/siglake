@@ -1350,6 +1350,7 @@ For `siglake query`:
 | `--parts-at-once` | four for each of `--parts-threads` | Parts of other readers' questions answered at once, in places of their own beside those of `--max-questions`. One more is not taken: the reader that asked for it runs it itself, and nobody is refused for it. 0 is no most. |
 | `--peers` | none | The other readers of the deployment by their addresses (`http://host:port`, with commas between them or the flag given again), not this reader's own: it asks them for parts of its questions. Needs the secret. Without this and `--peers-name` every question is the reader's own. |
 | `--peers-name` | none | In place of `--peers`, a name that answers the address of every reader (`http://name:port`), as a headless Service's does, for readers that are added and taken away. It is looked up every 5 seconds, and each address is asked which reader it is before it is asked for a part, so the name may answer this reader too. |
+| `--peers-silent-seconds` | 3 | How long a peer may give nothing of a part it was asked for before the part is lost and this reader runs it itself ([when a part does not come](#when-a-part-does-not-come)). A peer that is at work on a part says twice a second that it is there, however long the part takes. 1 at the least; 0: a peer is waited for as long as the question may take. |
 | `--parts-from-mib` | 1024 | Mebibytes a question is forecast to read, by the files of its table that its times do not leave out, from which it is asked of the peers in parts. One that reads less is this reader's own and costs no asking. 0: every question that can be asked in parts is. |
 
 ## Long questions beside short ones
@@ -1945,7 +1946,19 @@ there are parts.
   reader runs that part itself, at the same version, and the question is
   answered as if it had come. The reader that gave none is left out of the
   questions of the next 5 seconds, and where peers are found by a name,
-  until it has said again which reader it is.
+  until it has said again which reader it is. A reader is left out for what
+  it lacks and not for what the question does: one whose part was refused
+  for memory (507), or for a mistake in its words, is asked for the next.
+- **Silent.** A reader that is at work on a part says twice a second that it
+  is there, from half a second after it was asked until the part has ended.
+  One of which nothing comes for `--peers-silent-seconds` (3 unless told) is
+  taken to be gone: its machine is, or it stands still, or the network
+  between the two is cut, or every thread it answers parts with is in a turn
+  that does not end. The part is lost then, as below: the question has
+  waited no longer than that for the reader, and those that follow are
+  asked of the others only. A reader that was not reached or fell silent is
+  asked every 5 seconds, aside from any question, whether it is there, and
+  is asked for parts again once it says so.
 - **Lost before any of its rows was taken.** The same: the asked reader
   runs it.
 - **Lost when some of its rows had been taken.** What was worked out of
@@ -1965,10 +1978,10 @@ there are parts.
   refused is refused as it is without them. A question the reader gives up
   because it comes near the most memory it may hold itself is not asked
   again.
-- **Slow.** No part is asked a second time, of the same reader or of
-  another, and a reader that is slow is not told from one that works: an
-  aggregate's part sends nothing until it is done. The question's own time
-  (`--max-seconds`, `timeout_ms`) is the limit.
+- **Slow.** A reader that is slow and says that it is there is waited for:
+  an aggregate's part sends nothing of its groups until it is done. No part
+  is asked a second time, of the same reader or of another. The question's
+  own time (`--max-seconds`, `timeout_ms`) is the limit.
 
 A reader asks only readers of its own release. While a deployment is
 upgraded, the readers of each release answer in parts among themselves,
@@ -2008,6 +2021,7 @@ At `/metrics`, of what a reader asked of its peers:
 | `siglake_query_questions_in_parts` | questions it asked in parts |
 | `siglake_query_parts_asked` | the parts of those that it asked of peers: all but its own |
 | `siglake_query_parts_run_here` | those of them it ran itself in a peer's place. Against `parts_asked`, this is how often the peers do not give what they are asked for: some while readers are replaced or one is full, none otherwise |
+| `siglake_query_parts_not_given{why="..."}` | parts that a peer did not give, or not all of, by why. Of the question: `question` (a mistake in it), `memory` (it may hold no more, there or here). Of the peer: `away` (not reached), `silent` (nothing came of it), `certificate` (no TLS session with it), `secret` (it does not take this reader for one of its deployment), `busy` (no place, or not ready), `refused` (another release, or a version of the table it does not have), `time` (the question's time was over there), `failed` (anything else) |
 | `siglake_query_parts_lost` | parts lost when some of their rows had been taken, or that the reader could not run in the peer's place: each a question asked again of this reader alone, or failed |
 
 And of what it answered for them:
@@ -2046,7 +2060,10 @@ rows, which may be before a part has said what it took. The reader's own
 sums in `stats` (`gets`, `bytes`, the waits) stay the asked reader's:
 each reader's `/metrics` and `/stats` have its own.
 
-When its peers are found by a name, a reader says a line when they are
+The log names a peer that gave no part, and why, once a minute for each
+peer and reason, in words that hold nothing of the question; and it says when
+one that was gone is there again. When its peers are found by a name, a reader
+says a line when they are
 not those there were: how many there are now, which came, which went, and
 which addresses it asks for no part and why (itself, not ready, another
 release, not reached).

@@ -16,7 +16,9 @@
   alone. A reader answers parts with threads and in places of
   their own (`--parts-threads`, `--parts-at-once`), so that whatever its
   peers ask of it, its own askers have all of theirs. A part that a peer refuses, or that is lost before its rows were
-  taken, is run by the reader that asked; a question whose part is lost
+  taken, is run by the reader that asked, and so is that of a peer of
+  which nothing comes for three seconds (`--peers-silent-seconds`), which
+  is asked for no other until it says that it is there; a question whose part is lost
   later, or that has no room for its parts together, is answered again by
   that reader alone, and fails only where rows of its answer were sent
   already. What a question may take holds for each part where it is

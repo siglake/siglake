@@ -1611,6 +1611,13 @@ impl Engine {
         self.asks.get().map_or([0; 4], |asks| asks.asked())
     }
 
+    /// The parts that its peers did not give, by what each lacked, as
+    /// `/metrics` names that ([`asking::Lacks`]).
+    pub(crate) fn parts_not_given(&self) -> [(&'static str, u64); asking::Lacks::ALL.len()] {
+        let counted = self.asks.get().map_or([0; asking::Lacks::ALL.len()], |asks| asks.not_given());
+        std::array::from_fn(|nth| (asking::Lacks::ALL[nth].name(), counted[nth]))
+    }
+
     /// What the process has done so far.
     pub fn totals(&self) -> Value {
         let (gets, bytes) = self.reads.snapshot();
@@ -2255,7 +2262,7 @@ impl Engine {
                         let (terms, reads) = (theirs.terms.clone(), theirs.cut.clone());
                         gathering.take(part, &terms, &reads, Arc::new(theirs))
                     })
-                    .map_err(|refused| asking::NoPart::peers(refused.to_string())),
+                    .map_err(|refused| asking::NoPart::of(asking::Lacks::Version, refused.to_string())),
                 Err(why) => Err(why),
             };
             // Refused, busy, away, of another build, on other terms or

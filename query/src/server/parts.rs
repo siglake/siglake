@@ -40,7 +40,11 @@ pub(super) const SECRET: &str = "what the readers of the tests were all started 
 const A_PART: &str = "application/vnd.siglake.part";
 
 /// `endpoint`, told that it has peers.
+///
+/// What it says of a part it says by a status for a minute, however slow
+/// the machine of the tests is, and not in a reply that has begun.
 pub(super) fn told(endpoint: Arc<Endpoint>) -> Arc<Endpoint> {
+    *endpoint.there_told.lock().unwrap() = Some(Duration::from_secs(60));
     endpoint.answers_parts(Arc::new(Peers::of(SECRET.as_bytes()).unwrap()));
     endpoint
 }
@@ -1347,6 +1351,61 @@ fn a_part_whose_asker_went_while_its_reply_came_gives_back_every_place_it_had() 
     assert_eq!(places(&reader), (0, 0));
     assert_eq!((metric(&reader, "siglake_query_questions"), metric(&reader, "siglake_query_questions_failed"), metric(&reader, "siglake_query_questions_refused")), (2, 0, 1));
     questions.shutdown_timeout(Duration::from_secs(2));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A part whose plan takes a while to make has a reply all the same, which
+/// begins and says that its reader is there; and what the part comes to is
+/// said in it then, whatever that is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parts_reply_begins_without_waiting_long_and_says_that_its_reader_is_there() {
+    let dir = std::env::temp_dir().join(format!("siglake-parts-there-{}", std::process::id()));
+    let reader = peer(reader(&dir).await);
+    let (sql, share) = (GATHERED[1].1, said(0, 2, when(), &BTreeMap::new()));
+    let quick = part(&reader, sql, &share).await;
+    let there = |reply: &[u8]| {
+        let (mut rest, mut kinds) = (reply, Vec::new());
+        while !rest.is_empty() {
+            kinds.push(rest[0]);
+            rest = &rest[9 + u64::from_le_bytes(rest[1..9].try_into().unwrap()) as usize..];
+        }
+        kinds
+    };
+    *reader.there_told.lock().unwrap() = Some(Duration::from_millis(20));
+    *reader.engine.slow_to_begin.lock().unwrap() = Some(Duration::from_millis(300));
+    let (status, is, reply) = replied(&reader, as_a_peer(), &body(sql, &share)).await;
+    assert_eq!((status, is.as_str()), (StatusCode::OK, A_PART));
+    // That it is there comes first, more than once, and the part after it.
+    let kinds = there(&reply);
+    assert!(kinds.starts_with(&[crate::forms::PART_THERE; 3]) && kinds.contains(&crate::forms::PART_ROWS), "{kinds:?}");
+    let slow = came(&reply);
+    assert_eq!((slow.rows(), &slow.terms, &slow.cut), (quick.rows(), &quick.terms, &quick.cut));
+    settled(&reader).await;
+    // A part that is refused, for its version and for its question, is refused in the reply that has begun,
+    // and counted as one refused by a status is.
+    let (table, held) = asked_at(&reader.engine).await;
+    let far = said(0, 2, when(), &BTreeMap::from([(table, At { version: held.version + 5, ..held })]));
+    let counted = || ["siglake_query_parts_refused", "siglake_query_parts_for_peers"].map(|name| metric(&reader, name));
+    for (sql, share, kind, more) in [(sql, &far, "part", [1, 0]), ("select no_such_column from logs", &share, "question", [0, 1])] {
+        let before = counted();
+        let (status, is, reply) = replied(&reader, as_a_peer(), &body(sql, share)).await;
+        assert_eq!((status, is.as_str()), (StatusCode::OK, A_PART), "{sql}");
+        let (rows, ended) = frames_of(&reply).unwrap();
+        let ended: Value = serde_json::from_str(&ended.expect("how it ended")).unwrap();
+        assert!(rows.is_empty() && ended["kind"] == kind && ended["error"].is_string(), "{sql}: {ended}");
+        settled(&reader).await;
+        assert_eq!(counted(), [before[0] + more[0], before[1] + more[1]], "{sql}");
+    }
+    // A reader that waits for rows says so for as long as it does.
+    *reader.engine.slow_to_begin.lock().unwrap() = None;
+    *reader.reading_waits.lock().unwrap() = Some(("letters", 0));
+    let mut waits = handle(reader.clone(), as_a_peer().body(Full::new(Bytes::from(body(sql, &share)))).unwrap()).await.unwrap().into_body();
+    let mut kinds = Vec::new();
+    while kinds.len() < 12 {
+        kinds.push(waits.frame().await.unwrap().unwrap().into_data().unwrap()[0]);
+    }
+    assert_eq!(kinds.iter().filter(|kind| **kind == crate::forms::PART_THERE).count(), 11, "{kinds:?}");
+    *reader.reading_waits.lock().unwrap() = None;
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

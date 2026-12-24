@@ -597,6 +597,14 @@ enum Command {
         /// reader answers alone until the name answers again.
         #[arg(long, conflicts_with = "peers")]
         peers_name: Option<String>,
+        /// Seconds a peer that was asked for a part may give nothing of
+        /// it, not even that it is there, which one that works says every
+        /// half second: then this reader runs the part itself, and asks
+        /// that peer for no other until it has said that it is there. So a
+        /// question waits no longer than this for a reader that is gone or
+        /// stands still. 0: as long as the question may take.
+        #[arg(long, default_value_t = 3.0)]
+        peers_silent_seconds: f64,
         /// Mebibytes a question is forecast to read, by the files of its
         /// table that its times do not leave out, from which it is asked
         /// of the peers in parts: one that reads less is answered by this
@@ -755,7 +763,7 @@ fn main() -> Result<()> {
         }
     }
     match cli.command {
-        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow, spare_threads, unwell_at, peer_secret, parts_threads, parts_at_once, peers: asks_of, peers_name, parts_from_mib } => {
+        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow, spare_threads, unwell_at, peer_secret, parts_threads, parts_at_once, peers: asks_of, peers_name, peers_silent_seconds, parts_from_mib } => {
             let mut limits = siglake_query::server::Limits {
                 question_bytes: max_question_bytes,
                 time: (max_seconds > 0.0).then(|| std::time::Duration::from_secs_f64(max_seconds)),
@@ -769,9 +777,10 @@ fn main() -> Result<()> {
             let allowed = siglake::allowed::named(allow)?;
             let peers_of_the_environment = std::env::var_os(siglake_query::shared::PEER_SECRET_ENV).filter(|named| !named.is_empty()).map(std::path::PathBuf::from);
             let peers = siglake_query::shared::Peers::named(peer_secret.as_deref(), peers_of_the_environment.as_deref())?;
+            let silent = silent_told(peers_silent_seconds)?;
             let asks = match peers_name.as_deref() {
-                Some(name) => Some(asks_by_name(peers.as_deref(), name, parts_from_mib)?),
-                None => asks_named(peers.as_deref(), &asks_of, parts_from_mib)?,
+                Some(name) => Some(asks_by_name(peers.as_deref(), name, parts_from_mib, silent)?),
+                None => asks_named(peers.as_deref(), &asks_of, parts_from_mib, silent)?,
             };
             let held_to = siglake_query::server::limits_taken(held_to.as_deref(), std::env::var_os(siglake::limits::LIMITS_ENV).filter(|named| !named.is_empty()).map(std::path::PathBuf::from))?;
             if !no_program_read {
@@ -925,17 +934,30 @@ fn main() -> Result<()> {
     }
 }
 
+/// How long a peer may give nothing of a part, from the seconds `serve` was
+/// told (`--peers-silent-seconds`): 0 is for as long as the question may
+/// take. A peer that works says so twice a second, and what it says may come
+/// late: less than a second is refused, by which peers that work would be
+/// taken for gone.
+fn silent_told(seconds: f64) -> Result<Option<std::time::Duration>> {
+    match seconds {
+        0.0 => Ok(None),
+        seconds if (1.0..=86_400.0).contains(&seconds) => Ok(Some(std::time::Duration::from_secs_f64(seconds))),
+        _ => anyhow::bail!("--peers-silent-seconds is 1 or more, up to a day, or 0 for as long as a question may take: {seconds} is neither"),
+    }
+}
+
 /// The readers `serve` asks for the parts of its questions, from what it
 /// was told: their addresses (`--peers`), the deployment's secret, and the
 /// mebibytes a question is forecast to read from which it is asked in
 /// parts. None where no address was given. The readers it asks answer a
 /// part to a request that bears the secret, and to no other: without it
 /// the addresses are no setting, and a reader that asked would be refused
-/// each time.
-fn asks_named(secret: Option<&siglake_query::shared::Peers>, named: &[String], from_mib: u64) -> Result<Option<std::sync::Arc<siglake_query::asking::Asks>>> {
+/// each time. A peer may give nothing of a part for as long as `silent`.
+fn asks_named(secret: Option<&siglake_query::shared::Peers>, named: &[String], from_mib: u64, silent: Option<std::time::Duration>) -> Result<Option<std::sync::Arc<siglake_query::asking::Asks>>> {
     match (secret, named.is_empty()) {
         (_, true) => Ok(None),
-        (Some(secret), false) => Ok(Some(std::sync::Arc::new(siglake_query::asking::Asks::named(named, secret, from_mib.saturating_mul(1 << 20))?))),
+        (Some(secret), false) => Ok(Some(std::sync::Arc::new(siglake_query::asking::Asks::named(named, secret, from_mib.saturating_mul(1 << 20))?.silent_for(silent)))),
         (None, false) => anyhow::bail!("--peers names readers that answer a part of a question only to a request that bears the deployment's secret: give --peer-secret as well, or name its file in {}", siglake_query::shared::PEER_SECRET_ENV),
     }
 }
@@ -944,9 +966,9 @@ fn asks_named(secret: Option<&siglake_query::shared::Peers>, named: &[String], f
 /// told the name that answers them (`--peers-name`) in place of their
 /// addresses: as [`asks_named`], and refused without the secret as that
 /// is.
-fn asks_by_name(secret: Option<&siglake_query::shared::Peers>, name: &str, from_mib: u64) -> Result<std::sync::Arc<siglake_query::asking::Asks>> {
+fn asks_by_name(secret: Option<&siglake_query::shared::Peers>, name: &str, from_mib: u64, silent: Option<std::time::Duration>) -> Result<std::sync::Arc<siglake_query::asking::Asks>> {
     match secret {
-        Some(secret) => Ok(std::sync::Arc::new(siglake_query::asking::Asks::by_name(name, secret, from_mib.saturating_mul(1 << 20))?)),
+        Some(secret) => Ok(std::sync::Arc::new(siglake_query::asking::Asks::by_name(name, secret, from_mib.saturating_mul(1 << 20))?.silent_for(silent))),
         None => anyhow::bail!("--peers-name names readers that answer a part of a question only to a request that bears the deployment's secret: give --peer-secret as well, or name its file in {}", siglake_query::shared::PEER_SECRET_ENV),
     }
 }
@@ -954,6 +976,14 @@ fn asks_by_name(secret: Option<&siglake_query::shared::Peers>, name: &str, from_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peer_may_be_silent_for_a_second_or_more_or_as_long_as_a_question_takes() {
+        assert_eq!([0.0, 1.0, 3.0].map(|seconds| silent_told(seconds).unwrap()), [None, Some(std::time::Duration::from_secs(1)), Some(std::time::Duration::from_secs(3))]);
+        for refused in [0.5, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(silent_told(refused).unwrap_err().to_string().contains("--peers-silent-seconds is 1 or more"), "{refused}");
+        }
+    }
 
     #[test]
     fn serve_asks_the_readers_it_is_told_of_and_none_without_the_secret() {
@@ -967,17 +997,17 @@ mod tests {
         assert_eq!((named.len(), from_mib), (3, 0));
         let secret = siglake_query::shared::Peers::of(b"what the readers were all started with").unwrap();
         // With the secret they are the readers it asks; without an address it asks none.
-        assert!(asks_named(Some(&secret), &named, from_mib).unwrap().is_some());
-        assert!(asks_named(Some(&secret), &[], from_mib).unwrap().is_none() && asks_named(None, &[], from_mib).unwrap().is_none());
+        assert!(asks_named(Some(&secret), &named, from_mib, None).unwrap().is_some());
+        assert!(asks_named(Some(&secret), &[], from_mib, None).unwrap().is_none() && asks_named(None, &[], from_mib, None).unwrap().is_none());
         // Addresses without the secret are refused, in words that say what is missing; and what is no address, in words that say which.
-        let refused = asks_named(None, &named, from_mib).unwrap_err().to_string();
+        let refused = asks_named(None, &named, from_mib, None).unwrap_err().to_string();
         assert!(refused.contains("--peer-secret") && refused.contains("SIGLAKE_PEER_SECRET_FILE"), "{refused}");
-        let refused = asks_named(Some(&secret), &["10.0.0.2:7280".to_string()], from_mib).unwrap_err().to_string();
+        let refused = asks_named(Some(&secret), &["10.0.0.2:7280".to_string()], from_mib, None).unwrap_err().to_string();
         assert!(refused.contains("a peer's address") && refused.contains("10.0.0.2:7280"), "{refused}");
         // And more readers than a question has parts for, with this one's own.
         let many: Vec<String> = (0..4096).map(|nth| format!("http://10.0.{}.{}:7280", nth / 256, nth % 256)).collect();
-        assert!(asks_named(Some(&secret), &many[..4095], from_mib).unwrap().is_some());
-        let refused = asks_named(Some(&secret), &many, from_mib).unwrap_err().to_string();
+        assert!(asks_named(Some(&secret), &many[..4095], from_mib, None).unwrap().is_some());
+        let refused = asks_named(Some(&secret), &many, from_mib, None).unwrap_err().to_string();
         assert!(refused.contains("4096 peers are named") && refused.contains("4096 parts at the most"), "{refused}");
     }
 
@@ -996,14 +1026,14 @@ mod tests {
         // With the secret the name's readers are those it asks; without it the name is refused as
         // addresses are, in words that say what is missing.
         let secret = siglake_query::shared::Peers::of(b"what the readers were all started with").unwrap();
-        assert!(asks_by_name(Some(&secret), name, 1024).is_ok());
-        let refused = asks_by_name(None, name, 1024).unwrap_err().to_string();
+        assert!(asks_by_name(Some(&secret), name, 1024, None).is_ok());
+        let refused = asks_by_name(None, name, 1024, None).unwrap_err().to_string();
         assert!(refused.contains("--peers-name") && refused.contains("--peer-secret") && refused.contains("SIGLAKE_PEER_SECRET_FILE"), "{refused}");
         // A name is given as http: what is behind it is reached at its addresses, which no
         // certificate is for. And what is no address of a name is refused in words that say so.
-        let refused = asks_by_name(Some(&secret), "https://siglake-query-peers:7280", 1024).unwrap_err().to_string();
+        let refused = asks_by_name(Some(&secret), "https://siglake-query-peers:7280", 1024, None).unwrap_err().to_string();
         assert!(refused.contains("http://name:port") && refused.contains("service mesh"), "{refused}");
-        let refused = asks_by_name(Some(&secret), "siglake-query-peers:7280", 1024).unwrap_err().to_string();
+        let refused = asks_by_name(Some(&secret), "siglake-query-peers:7280", 1024, None).unwrap_err().to_string();
         assert!(refused.contains("the peers' name") && refused.contains("siglake-query-peers:7280"), "{refused}");
     }
 

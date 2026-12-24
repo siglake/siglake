@@ -574,6 +574,9 @@ fn prometheus(engine: &Engine, served: &Served, tables: bool) -> String {
     let _ = writeln!(text, "siglake_query_parts_asked {asked}");
     let _ = writeln!(text, "siglake_query_parts_run_here {run_here}");
     let _ = writeln!(text, "siglake_query_parts_lost {lost}");
+    for (why, parts) in engine.parts_not_given() {
+        let _ = writeln!(text, "siglake_query_parts_not_given{{why=\"{why}\"}} {parts}");
+    }
     let held = engine.questions_memory();
     let _ = writeln!(text, "siglake_query_questions_memory_bytes {held}");
     let _ = writeln!(text, "siglake_query_questions_memory_limit_bytes {}", engine.questions_memory_limit());
@@ -1298,6 +1301,9 @@ struct Parts {
     _work: Work<()>,
     /// The watch on the question's time, ended with the reply.
     watch: Option<tokio::task::JoinHandle<()>>,
+    /// Of a part of another reader's question, what says in the reply that
+    /// its reader is there ([`there`]).
+    _there: Option<EndedWith>,
     ended: bool,
     /// How the reply ends if no more parts come and the last was not said
     /// to be the last.
@@ -1490,6 +1496,29 @@ async fn watched(watch: Watch) {
     }
 }
 
+/// A task ended with whatever holds this.
+struct EndedWith(tokio::task::JoinHandle<()>);
+
+impl Drop for EndedWith {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Puts among the `parts` of a part's reply, every so often, that its reader
+/// is there ([`crate::forms::PART_THERE`]), for as long as the reply is being
+/// made. An aggregate's part has nothing to say until it is done, and by
+/// this the reader that asked for it tells one that works from one that is
+/// gone, or stands still, without a word ([`crate::asking`]). Where what was
+/// made waits to be taken nothing is put after it: that says as much.
+async fn there(parts: tokio::sync::mpsc::WeakSender<Part>, every: Duration) {
+    loop {
+        tokio::time::sleep(every).await;
+        let Some(parts) = parts.upgrade() else { return };
+        let _ = parts.try_send((Ok(Frame::data(crate::forms::frame_of_one_there())), false));
+    }
+}
+
 /// The mark on a reply sent in parts as its rows are read: when the threads
 /// that take requests say that its question's time is over, where it has a
 /// time. For what reads such a reply inside the reader ([`mcp`]); nothing
@@ -1510,8 +1539,10 @@ const SAID_AFTER: &str = "siglake-row-count, siglake-truncated, siglake-stats";
 /// and an answer is whole only if its reply ended as HTTP ends a body.
 ///
 /// A part of another reader's question ([`Form::Part`]) begins sooner: when
-/// its plan is made, with its columns and what is said beside them. Its
-/// last frame says how it ended, whatever ended it.
+/// its plan is made, with its columns and what is said beside them; or, where
+/// that takes longer than a moment ([`crate::forms::THERE_EVERY`]), then, with
+/// nothing but that this reader is there ([`there`]), which it goes on to say.
+/// Its last frame says how it ended, whatever ended it.
 async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, form: Form, after: bool, closing: Option<(Closing, bool)>) -> Response<Body> {
     #[cfg(test)]
     endpoint.ran_on.lock().expect("a test's threads").push(format!("a question on {}", std::thread::current().name().unwrap_or_default()));
@@ -1547,6 +1578,8 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
     #[cfg(test)]
     let writing_fails_at = *endpoint.writing_fails_at.lock().expect("a test's failure");
     let text = asked.query.clone();
+    let there_every = endpoint.there_every();
+    let there = (form == Form::Part).then(|| EndedWith(endpoint.on_parts(there(parts.downgrade(), there_every))));
     let work = endpoint.begin_asked(text, Some(question.stands_aside()), form == Form::Part, async move {
         // A part of another reader's question says its columns as soon as
         // its plan is made, with the terms it was planned on and the words
@@ -1558,6 +1591,16 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
         // goes wrong from there on is said in the reply's last frame, which
         // a part's form has, and no longer by a status.
         let early = form == Form::Part;
+        // Why there is no answer, by a status where the reply has not begun,
+        // and by its last frame in a part's that has.
+        let none = async |head: tokio::sync::oneshot::Sender<Result<(), Unanswered>>, why: Unanswered| {
+            let Err(Err(why)) = head.send(Err(why)) else { return };
+            if !early || parts.is_closed() || saying.swap(true, Relaxed) {
+                return;
+            }
+            knowing.count(&counted, &why);
+            let _ = parts.send((Ok(Frame::data(form.last(&no_answer(told(&why).1, &why)))), true)).await;
+        };
         #[cfg(test)]
         if waits_after == Some(0) && !early {
             std::future::pending::<()>().await;
@@ -1582,7 +1625,10 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
         question.came_to(&rows);
         let mut rows = match rows {
             Ok(rows) => rows,
-            Err(why) => return drop(head.send(Err(why))),
+            Err(why) => {
+                drop(question);
+                return none(head, why).await;
+            }
         };
         let mut next = match early {
             true => None,
@@ -1600,12 +1646,14 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
                 let why = Unanswered::Failed(err);
                 knowing.tell(&counted, &why);
                 rows.given_up().await;
-                return drop(head.send(Err(why)));
+                drop((question, rows));
+                return none(head, why).await;
             }
         };
         // An asker who has gone takes no part, and the reading is ended
-        // with the reply that is let go of then.
-        if head.send(Ok(())).is_err() || (!first.is_empty() && parts.send((Ok(Frame::data(first)), false)).await.is_err()) {
+        // with the reply that is let go of then. A part's reply may have
+        // begun without waiting for this.
+        if (head.send(Ok(())).is_err() && !early) || (!first.is_empty() && parts.send((Ok(Frame::data(first)), false)).await.is_err()) {
             return;
         }
         if early {
@@ -1709,15 +1757,28 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
     // Said once here too: a reading that ended its question in the moment
     // the time was over has said that it began, and its answer is the reply.
     let mut begun = begun;
-    let begun = match due {
-        Some((at, limit)) => match tokio::time::timeout_at(at, &mut begun).await {
+    // A part's reply does not wait for long: it begins, and says that this
+    // reader is there. What the part comes to is said in it then.
+    let begins = match form {
+        Form::Part => match tokio::time::timeout(there_every, &mut begun).await {
+            Ok(begun) => Some(begun),
+            Err(_) => {
+                begun.close();
+                Some(begun.try_recv().or(Ok(Ok(()))))
+            }
+        },
+        _ => None,
+    };
+    let begun = match (begins, due) {
+        (Some(begins), _) => begins,
+        (None, Some((at, limit))) => match tokio::time::timeout_at(at, &mut begun).await {
             Ok(begun) => begun,
             Err(_) if said_so.swap(true, Relaxed) => begun.await,
             // A failure the reading knew before the time was over is told
             // as itself: its reply was waiting for what the question held.
             Err(_) => Ok(Err(known.at_its_time(&served, limit))),
         },
-        None => begun.await,
+        (None, None) => begun.await,
     };
     let let_go = asker.begun();
     match begun {
@@ -1729,7 +1790,7 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
             let end = End { form, whole, timed: timed.clone(), limit: due.map(|(_, limit)| limit), said_so: said_so.clone(), served: served.clone() };
             let on = closing.as_ref().filter(|(_, carries_others)| *carries_others).map(|(closing, _)| closing.clone());
             let watch = due.map(|due| tokio::spawn(watched(Watch { due, said_so, served, form, parts: for_the_watch, kept: kept.clone(), reading: work.ending(), closing, taken: endpoint.limits.taken, timed, known })));
-            response.body(StreamBody::new(Parts { kept, on, _work: work, watch, ended: false, end, let_go }).boxed_unsync()).expect("a response")
+            response.body(StreamBody::new(Parts { kept, on, _work: work, watch, _there: there, ended: false, end, let_go }).boxed_unsync()).expect("a response")
         }
         Ok(Err(why)) => {
             known.count(&served, &why);
@@ -1774,6 +1835,10 @@ pub struct Endpoint {
     /// Those threads, looked at as the others are and counted apart: a part
     /// left at work holds none of a thread the reader's own askers have.
     parts_at_work: Arc<at_work::AtWork>,
+    /// How often a part's reply says that this reader is there, as a test
+    /// says it.
+    #[cfg(test)]
+    there_told: std::sync::Mutex<Option<Duration>>,
     /// The turn of whoever asks what takes work to say ([`diagnosed`]).
     diagnosing: Arc<tokio::sync::Semaphore>,
     /// How long that work takes besides, for a test of where it is done.
@@ -1848,6 +1913,8 @@ impl Endpoint {
             parts_threads: OnceLock::new(),
             parts_on: OnceLock::new(),
             parts_at_work: Arc::default(),
+            #[cfg(test)]
+            there_told: std::sync::Mutex::default(),
             diagnosing: Arc::new(tokio::sync::Semaphore::new(1)),
             #[cfg(test)]
             diagnosing_takes: std::sync::Mutex::default(),
@@ -1946,6 +2013,30 @@ impl Endpoint {
         };
         work.2 = Some((at_work.clone(), asked));
         work
+    }
+
+    /// `task`, on the threads that parts are answered on.
+    fn on_parts(&self, task: impl Future<Output = ()> + Send + 'static) -> tokio::task::JoinHandle<()> {
+        match self.parts_on.get() {
+            Some(parts) => parts.spawn(task),
+            None => tokio::spawn(task),
+        }
+    }
+
+    /// Whether the threads that parts are answered on take up what they are
+    /// given: not where each has been in one turn for a while. Of a reader
+    /// that answers none there is nothing to say.
+    async fn parts_are_taken_up(&self) -> bool {
+        tokio::time::timeout(crate::forms::THERE_EVERY, self.on_parts(async {})).await.is_ok()
+    }
+
+    /// How often a part's reply says that this reader is there.
+    fn there_every(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(every) = *self.there_told.lock().expect("a test's time") {
+            return every;
+        }
+        crate::forms::THERE_EVERY
     }
 
     /// The lines of `/metrics` about the threads that parts are answered
@@ -2082,6 +2173,7 @@ where
                 unanswered(StatusCode::FORBIDDEN, "part", why)
             }
             Some(_) if !(*ready_unread || engine.tables_read()) => unanswered(StatusCode::SERVICE_UNAVAILABLE, "busy", "reading the tables, or waiting for the catalog: this reader answers no part yet"),
+            Some(_) if !endpoint.parts_are_taken_up().await => unanswered(StatusCode::SERVICE_UNAVAILABLE, "busy", "every thread that this reader answers parts with is at work and gives nothing back: it answers no part now"),
             Some(peers) => reply(StatusCode::OK, "application/json", peers.who()),
         },
         (&Method::GET, "/stats") => reply(StatusCode::OK, "application/json", engine.totals().to_string()),
@@ -4899,7 +4991,7 @@ mod tests {
         assert!(told(&closing).await);
         // Taken up after all, the reply ends short; and let go of, it is counted no longer.
         let end = End { form: Form::Csv, whole: Arc::default(), timed: Arc::default(), limit: Some(limit), said_so, served: Arc::new(Served::default()) };
-        let mut reply = Parts { kept: held, on: Some(closing.clone()), _work: Work::on(None, async {}), watch: None, ended: false, end, let_go: None };
+        let mut reply = Parts { kept: held, on: Some(closing.clone()), _work: Work::on(None, async {}), watch: None, _there: None, ended: false, end, let_go: None };
         assert!(matches!(futures::StreamExt::next(&mut reply).await, Some(Err(Cut))));
         assert!(futures::StreamExt::next(&mut reply).await.is_none());
         drop(reply);

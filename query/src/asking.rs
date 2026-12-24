@@ -70,10 +70,18 @@
 //! is no answer yet: the question is asked again of this reader alone
 //! ([`asked_again`]), and refused where that is refused.
 //!
-//! What a reader does not do: ask a part a second time of another peer,
-//! or of the same; or tell a peer that is slow from one that works (an
-//! aggregate's part sends nothing until it is done), so that the
-//! question's own time is the only limit of a part's.
+//! A peer that works says so. An aggregate's part has nothing to send until
+//! it is done, so its reply says every half second that its reader is there
+//! ([`crate::forms::PART_THERE`]). A peer of which nothing comes for some
+//! seconds ([`SILENT`]) is gone without a word, or stands still: its part is
+//! lost, and is run here as any other that is, and the peer is asked for no
+//! other until it has said again, asked aside from any question, that it is
+//! there ([`Asks::asks_after`]).
+//!
+//! What a reader does not do: ask a part a second time of another peer, or
+//! of the same; or tell a peer that works slowly from one that works fast.
+//! Of a part whose reader says that it is there the question's own time is
+//! the only limit.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -101,7 +109,7 @@ use serde_json::{json, Value};
 use siglake_client::config::Resolved;
 use siglake_client::http::{Client, Reply, Target};
 
-use crate::forms::{Form, PART_ENDED, PART_ROWS};
+use crate::forms::{Form, PART_ENDED, PART_ROWS, PART_THERE};
 use crate::shared::{At, Kind, Peers, Sent, ASKER, CUT, MOST_PARTS, PART_OVER, PEER, TERMS, WHO};
 
 /// How long a peer that gave no part of a question is left out of the
@@ -128,6 +136,15 @@ pub(crate) const PLANNED_BY_EACH: f64 = 1.0;
 /// own readers, a network's hop away: one that is not reached in this is
 /// away, and its part is run by the reader that asked.
 const CONNECT_WITHIN: Duration = Duration::from_secs(1);
+
+/// How long a peer that was asked for a part may give nothing of it, not
+/// even that it is there, unless the reader is told: six times what a peer
+/// lets pass before it says so.
+pub const SILENT: Duration = Duration::from_secs(3);
+
+/// The log is told no more often than this why one peer gives no part, for
+/// each kind of reason.
+const SAID_EVERY: Duration = Duration::from_secs(60);
 
 /// How often the name of a reader's peers is looked up
 /// ([`Asks::by_name`]): a reader that comes up is asked for parts within
@@ -184,6 +201,9 @@ pub struct Asks {
     floor: u64,
     /// How long a peer that gave no part is left out.
     left_out: Duration,
+    /// How long a peer may give nothing of a part before the part is lost
+    /// ([`SILENT`]). `None`: as long as the question may take.
+    silent: Option<Duration>,
     /// The name the peers are looked up by, where they are.
     named: Option<Named>,
     /// What it has asked of them since it started.
@@ -204,6 +224,9 @@ struct Counts {
     /// or that it could not run in the peer's place: each the failure of
     /// its question as it was asked in parts ([`Lost`]).
     lost: AtomicU64,
+    /// The parts that peers did not give, or not all of, by what each
+    /// lacked: in the order of [`Lacks::ALL`].
+    not_given: [AtomicU64; Lacks::ALL.len()],
 }
 
 impl fmt::Debug for Asks {
@@ -227,9 +250,20 @@ pub(crate) struct Peer {
     /// It gave no part, and has not said since which reader it is: what
     /// answers at its address may be another reader by now, or none.
     doubted: AtomicBool,
+    /// It is being asked, aside from any question, whether it is there
+    /// ([`Asks::asks_after`]).
+    asked_after: AtomicBool,
+    /// When the log was last told of what it lacks, for each kind.
+    told: Mutex<[Option<Instant>; Lacks::ALL.len()]>,
 }
 
 impl Peer {
+    fn new(said: String, id: String, client: Client) -> Arc<Peer> {
+        // How long a part's reply is waited for is this module's to say and
+        // not the client's.
+        Arc::new(Peer { said, id, client: client.waiting(None), out: Mutex::new(None), doubted: AtomicBool::new(false), asked_after: AtomicBool::new(false), told: Mutex::default() })
+    }
+
     fn at_hand(&self, now: Instant) -> bool {
         let out = *self.out.lock().expect(HELD);
         !self.doubted.load(Relaxed) && out.is_none_or(|until| now >= until)
@@ -328,17 +362,21 @@ impl Asks {
         anyhow::ensure!(!clients.is_empty(), "no peer is named");
         // With this reader's own, a part each.
         anyhow::ensure!(clients.len() < MOST_PARTS, "{} peers are named, and a question is of {MOST_PARTS} parts at the most, the asked reader's own among them", clients.len());
-        Ok(Asks::of(clients, peers, floor, LEFT_OUT))
+        Ok(Asks::of(clients, peers, floor, LEFT_OUT).silent_for(Some(SILENT)))
+    }
+
+    /// The same, of peers that may give nothing of a part for as long as
+    /// `silent` before the part is lost; `None`: for as long as the question
+    /// may take.
+    pub fn silent_for(self, silent: Option<Duration>) -> Asks {
+        Asks { silent, ..self }
     }
 
     /// Of `clients`, each with what it is called: readers reached however
     /// the client reaches them, which for a test is in its own process.
     pub(crate) fn of(clients: Vec<(String, Client)>, peers: &Peers, floor: u64, left_out: Duration) -> Asks {
-        // A part's reply is waited for as long as its question may take
-        // and no longer, which is the question's to say and not the
-        // client's: an aggregate's part sends nothing while it works.
-        let peers_of = clients.into_iter().map(|(said, client)| Arc::new(Peer { said, id: String::new(), client: client.waiting(None), out: Mutex::new(None), doubted: AtomicBool::new(false) })).collect();
-        Asks { peers: Mutex::new(peers_of), secret: peers.borne(), id: borne(peers.id()), floor, left_out, named: None, counts: Counts::default() }
+        let peers_of = clients.into_iter().map(|(said, client)| Peer::new(said, String::new(), client)).collect();
+        Asks { peers: Mutex::new(peers_of), secret: peers.borne(), id: borne(peers.id()), floor, left_out, silent: None, named: None, counts: Counts::default() }
     }
 
     /// Of the readers that `name` answers (`http://name:port`), looked up
@@ -366,7 +404,7 @@ impl Asks {
             let resolved = Resolved { endpoint: format!("http://{address}{prefix}"), token: None, ca_file: None, said_by: "what the peers' name answered (--peers-name)".into(), token_withheld: None, connect_timeout: CONNECT_WITHIN };
             Client::new(&resolved).map_err(|failure| anyhow::anyhow!("a peer's address: {}", failure.message))
         });
-        Ok(Asks::by(target.url(), lookup, reach, peers, floor, LEFT_OUT))
+        Ok(Asks::by(target.url(), lookup, reach, peers, floor, LEFT_OUT).silent_for(Some(SILENT)))
     }
 
     /// Of the readers that the name `said` answers, which is looked up by
@@ -374,7 +412,7 @@ impl Asks {
     /// its own, and nothing passes a wire.
     pub(crate) fn by(said: String, lookup: Lookup, reach: Reach, peers: &Peers, floor: u64, left_out: Duration) -> Asks {
         let named = Named { said, lookup, reach, looked: Default::default(), failed: AtomicU64::new(0) };
-        Asks { peers: Mutex::new(Vec::new()), secret: peers.borne(), id: borne(peers.id()), floor, left_out, named: Some(named), counts: Counts::default() }
+        Asks { peers: Mutex::new(Vec::new()), secret: peers.borne(), id: borne(peers.id()), floor, left_out, silent: None, named: Some(named), counts: Counts::default() }
     }
 
     /// Begin looking the peers' name up: now, and every
@@ -481,7 +519,7 @@ impl Asks {
                     peer.doubted.store(false, Relaxed);
                     Is::Peer(peer)
                 }
-                (Said::Peer { id, client }, _) => Is::Peer(Arc::new(Peer { said: address.clone(), id, client: client.waiting(None), out: Mutex::new(None), doubted: AtomicBool::new(false) })),
+                (Said::Peer { id, client }, _) => Is::Peer(Peer::new(address.clone(), id, client)),
                 (Said::No(why), _) => Is::No(why),
             };
             looked.known.insert(address, is);
@@ -491,9 +529,16 @@ impl Asks {
 
     /// Which reader answers at `address`, by what it says at [`WHO`] to a
     /// request that bears the deployment's secret: its id and its build.
-    /// One small request, on a connection of its own, as a part's is.
     async fn who(&self, named: &Named, address: &str) -> Said {
-        let Ok(client) = (named.reach)(address) else { return Said::No(Not::Away) };
+        match (named.reach)(address) {
+            Ok(client) => self.who_is(client).await,
+            Err(_) => Said::No(Not::Away),
+        }
+    }
+
+    /// The same of the reader that `client` reaches. One small request, on
+    /// a connection of its own, as a part's is.
+    async fn who_is(&self, client: Client) -> Said {
         let asked = client.bearing(HeaderName::from_static(PEER), self.secret.clone());
         let said = async {
             let mut reply = asked.send(hyper::Method::GET, WHO, None, None, false).await.map_err(|_| Not::Away)?;
@@ -563,8 +608,14 @@ impl Asks {
     /// peers, those of them it ran in the peer's place, and those that
     /// were lost ([`Counts`]).
     pub(crate) fn asked(&self) -> [u64; 4] {
-        let Counts { questions, parts, here, lost } = &self.counts;
+        let Counts { questions, parts, here, lost, .. } = &self.counts;
         [questions, parts, here, lost].map(|count| count.load(Relaxed))
+    }
+
+    /// The parts that peers did not give, or not all of, since it started,
+    /// by what each lacked.
+    pub(crate) fn not_given(&self) -> [u64; Lacks::ALL.len()] {
+        std::array::from_fn(|nth| self.counts.not_given[nth].load(Relaxed))
     }
 
     /// A question is asked in `of` parts, all but this reader's own of its
@@ -598,16 +649,64 @@ impl Asks {
     }
 
     /// `peer` gave no part of a question, or not all of one, for `why`: it
-    /// is left out of the questions asked in the time that follows, unless
-    /// what stood in the way is the question's own ([`NoPart`]).
-    pub(crate) fn gave_none(&self, peer: &Peer, why: &NoPart) {
-        if !why.questions {
-            *peer.out.lock().expect(HELD) = Instant::now().checked_add(self.left_out);
-            // Where the peers are looked up, it says again which reader it is before it is
-            // asked for another part: the reader that was at its address may have gone, and
-            // another may have come there.
-            peer.doubted.store(self.named.is_some(), Relaxed);
+    /// is counted, and the peer is left out of the questions asked in the
+    /// time that follows, unless what stood in the way is the question's own
+    /// ([`NoPart`]). One that was not reached, or of which nothing came, is
+    /// left out until it has said that it is there. The log is told once a
+    /// while, in words that hold nothing of a question.
+    pub(crate) fn gave_none(self: &Arc<Self>, peer: &Arc<Peer>, why: &NoPart) {
+        self.counts.not_given[why.lacks as usize].fetch_add(1, Relaxed);
+        if why.lacks.is_the_questions() {
+            return;
         }
+        let now = Instant::now();
+        *peer.out.lock().expect(HELD) = now.checked_add(self.left_out);
+        // Where the peers are looked up, it says again which reader it is before it is
+        // asked for another part: the reader that was at its address may have gone, and
+        // another may have come there.
+        let gone = matches!(why.lacks, Lacks::Reach | Lacks::Certificate | Lacks::Word);
+        peer.doubted.store(gone || self.named.is_some(), Relaxed);
+        if gone && self.named.is_none() {
+            self.asks_after(peer);
+        }
+        {
+            let mut told = peer.told.lock().expect(HELD);
+            let last = &mut told[why.lacks as usize];
+            if last.is_some_and(|last| now.duration_since(last) < SAID_EVERY) {
+                return;
+            }
+            *last = Some(now);
+        }
+        let until = if peer.doubted.load(Relaxed) { "until it has said that it is there" } else { "for some seconds" };
+        eprintln!("the reader's peers: {} gave no part of a question: {}{}. This reader ran the part, and asks that one for none {until}", peer.said, why.lacks.in_words(), if why.lacks.words_are_told() { format!(" ({})", why.why) } else { String::new() });
+    }
+
+    /// Asks `peer`, aside from any question, every so often whether it is
+    /// there, until it says so: from then on it is asked for parts again.
+    /// For a peer whose address this reader was started with. One that a
+    /// name answers is asked at each lookup of the name
+    /// ([`Asks::looked_up`]).
+    fn asks_after(self: &Arc<Self>, peer: &Arc<Peer>) {
+        if peer.asked_after.swap(true, Relaxed) {
+            return;
+        }
+        // Not kept by this: the asking ends with the reader that asks.
+        let (asks, peer, every) = (Arc::downgrade(self), peer.clone(), self.left_out);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let Some(asks) = asks.upgrade() else { return };
+                match asks.who_is(peer.client.clone()).await {
+                    // Whichever reader it is: a peer named by its address is the one its
+                    // operator named, and what it does not answer it refuses.
+                    Said::Itself | Said::Peer { .. } | Said::No(Not::Build(_) | Not::NoPeer(_)) => break,
+                    Said::No(Not::Away | Not::NotReady) => {}
+                }
+            }
+            peer.asked_after.store(false, Relaxed);
+            peer.doubted.store(false, Relaxed);
+            eprintln!("the reader's peers: {} says that it is there, and is asked for parts again", peer.said);
+        });
     }
 
     /// Ask `peer` for part `part` of `of` of the question `asking` says,
@@ -631,18 +730,37 @@ impl Asks {
             let left = until.saturating_duration_since(tokio::time::Instant::now()).saturating_add(PART_OVER);
             body["timeout_ms"] = json!((left.as_millis() as u64).max(1));
         }
-        let (from, asks) = (peer.clone(), self.clone());
+        let (from, asks, silent) = (peer.clone(), self.clone(), self.silent);
         let read = Read::counted(MemoryConsumer::new("a part of the question from a peer").register(room));
         let reply = tokio::spawn(crate::whose::done_for_this(async move {
-            let mut reply = client.send(hyper::Method::POST, "/api/v1/sql", None, Some(body.to_string().into_bytes()), false).await.map_err(|failure| NoPart::peers(failure.message))?;
+            let mut reply = heard(silent, client.send(hyper::Method::POST, "/api/v1/sql", None, Some(body.to_string().into_bytes()), false)).await?.map_err(NoPart::failed)?;
             if reply.status != 200 || reply.content_type() != Form::Part.content_type() {
-                let said = reply.first(MOST_SAID).await;
+                let said = heard(silent, reply.first(MOST_SAID)).await?;
                 let kind = serde_json::from_slice::<Value>(&said).ok().and_then(|said| Some(said.get("kind")?.as_str()?.to_string())).unwrap_or_default();
-                return Err(NoPart::said(&kind, format!("it replied {} {}: {}", reply.status, reply.content_type(), String::from_utf8_lossy(&said).trim())));
+                return Err(NoPart::said(reply.status, &kind, format!("it replied {} {}: {}", reply.status, reply.content_type(), String::from_utf8_lossy(&said).trim())));
             }
             Coming::begun(from, asks, part, of, reply, read).await
         }));
         Asked { peer: peer.clone(), part, reply: Ended(reply) }
+    }
+}
+
+/// What `waits` for a peer comes to, unless nothing comes for `silent`.
+///
+/// The time is a thread's to count, and this reader's threads may all be at
+/// other work when it is over: then it is seen late, and what the peer said
+/// meanwhile was not taken either, by whoever takes what its connection
+/// brings. So a time that is seen to be over late is counted again.
+async fn heard<T>(silent: Option<Duration>, waits: impl Future<Output = T>) -> std::result::Result<T, NoPart> {
+    let Some(silent) = silent else { return Ok(waits.await) };
+    let mut waits = std::pin::pin!(waits);
+    loop {
+        let over = tokio::time::Instant::now() + silent;
+        match tokio::time::timeout_at(over, &mut waits).await {
+            Ok(came) => return Ok(came),
+            Err(_) if over.elapsed() > silent / 10 => {}
+            Err(_) => return Err(NoPart::of(Lacks::Word, format!("nothing came of it for {} s, not even that its reader is there", silent.as_secs_f64()))),
+        }
     }
 }
 
@@ -683,23 +801,93 @@ impl<T> Drop for Ended<T> {
     }
 }
 
-/// The kind a reader says of what went wrong with a part that is the
-/// question's own, and no lack of the reader's: a mistake of its asker's.
-/// Every reader of the question finds it, this one in its own part.
-const THE_QUESTIONS: &str = "question";
+/// What a peer that gave no part of a question lacked, or that nothing was
+/// lacking but in the question itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lacks {
+    /// The question holds a mistake of its asker's, which every reader of
+    /// it finds, this one in its own part.
+    Question,
+    /// The question needs more memory than it may hold, at the peer or
+    /// here: no lack of the peer's, or an asker of such questions would
+    /// keep every peer left out, and everybody's questions to one reader.
+    Memory,
+    /// It was not reached.
+    Reach,
+    /// It was reached by `https`, and its certificate is none this reader
+    /// takes, or no session was made.
+    Certificate,
+    /// Nothing came of it for as long as a peer may be silent.
+    Word,
+    /// It does not take this reader for one of its deployment.
+    Secret,
+    /// It has no place for the part, or is not ready.
+    Place,
+    /// It refuses the part: it is of another release, or does not have the
+    /// table at the version it was told.
+    Version,
+    /// It could not be answered in the time its question has.
+    Time,
+    /// Anything else: it failed, or its reply is no part's.
+    Answer,
+}
+
+impl Lacks {
+    pub(crate) const ALL: [Lacks; 10] = [Lacks::Question, Lacks::Memory, Lacks::Reach, Lacks::Certificate, Lacks::Word, Lacks::Secret, Lacks::Place, Lacks::Version, Lacks::Time, Lacks::Answer];
+
+    /// As `/metrics` names it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Lacks::Question => "question",
+            Lacks::Memory => "memory",
+            Lacks::Reach => "away",
+            Lacks::Certificate => "certificate",
+            Lacks::Word => "silent",
+            Lacks::Secret => "secret",
+            Lacks::Place => "busy",
+            Lacks::Version => "refused",
+            Lacks::Time => "time",
+            Lacks::Answer => "failed",
+        }
+    }
+
+    /// Whether it is the question's own, and no lack of the peer's.
+    fn is_the_questions(self) -> bool {
+        matches!(self, Lacks::Question | Lacks::Memory)
+    }
+
+    fn in_words(self) -> &'static str {
+        match self {
+            Lacks::Question => "the question does not hold",
+            Lacks::Memory => "the question may hold no more memory",
+            Lacks::Reach => "it was not reached",
+            Lacks::Certificate => "there is no TLS session with it",
+            Lacks::Word => "it does not answer",
+            Lacks::Secret => "it does not take this reader for one of its deployment: were both started with one secret (--peer-secret)?",
+            Lacks::Place => "it has no place for one",
+            Lacks::Version => "it refused the part",
+            Lacks::Time => "it had not answered when the question's time was over",
+            Lacks::Answer => "it failed, or did not answer as a peer does; its own log may say why",
+        }
+    }
+
+    /// Whether the words beside it are a reader's of itself, or of a
+    /// connection, and hold nothing of what was asked.
+    fn words_are_told(self) -> bool {
+        matches!(self, Lacks::Reach | Lacks::Certificate | Lacks::Word | Lacks::Place | Lacks::Version)
+    }
+}
 
 /// Why a part does not come from a peer, or not all of it, and whose that
-/// is. A peer is left out of the questions that follow for what it lacks:
-/// it is away, busy, of another build, without the version, out of room,
-/// or its reply is no part's. It is not left out for what the question
-/// lacks ([`THE_QUESTIONS`]): an asker whose questions are mistaken would
-/// keep every peer left out, and everybody's questions to one reader.
+/// is. A peer is left out of the questions that follow for what it lacks,
+/// and not for what the question lacks ([`Lacks`]): an asker whose questions
+/// are mistaken would keep every peer left out, and everybody's questions
+/// to one reader.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct NoPart {
     /// In words.
     pub(crate) why: String,
-    /// Whether it is the question's own.
-    pub(crate) questions: bool,
+    pub(crate) lacks: Lacks,
     /// Whether it is this reader that has no room for what the peer sent:
     /// the question may hold no more here. That is no lack of the peer's,
     /// and running the part here would take more room and not less.
@@ -707,14 +895,39 @@ pub(crate) struct NoPart {
 }
 
 impl NoPart {
-    /// What the peer lacks, or what is not known to be the question's.
-    pub(crate) fn peers(why: impl Into<String>) -> NoPart {
-        NoPart { why: why.into(), questions: false, no_room: false }
+    pub(crate) fn of(lacks: Lacks, why: impl Into<String>) -> NoPart {
+        NoPart { why: why.into(), lacks, no_room: false }
     }
 
-    /// What the peer said went wrong, of the kind it said.
-    fn said(kind: &str, why: String) -> NoPart {
-        NoPart { why, questions: kind == THE_QUESTIONS, no_room: false }
+    /// What the peer lacks, or what is not known to be the question's.
+    pub(crate) fn peers(why: impl Into<String>) -> NoPart {
+        NoPart::of(Lacks::Answer, why)
+    }
+
+    /// What went wrong between this reader and the peer.
+    fn failed(failure: siglake_client::failure::Failure) -> NoPart {
+        use siglake_client::failure::Kind;
+        let lacks = match failure.kind {
+            Kind::Connect if failure.message.contains("TLS") => Lacks::Certificate,
+            Kind::Connect | Kind::Incomplete => Lacks::Reach,
+            _ => Lacks::Answer,
+        };
+        NoPart::of(lacks, failure.message)
+    }
+
+    /// What the peer said went wrong, of the kind it said, with the status
+    /// it said it by.
+    fn said(status: u16, kind: &str, why: String) -> NoPart {
+        let lacks = match kind {
+            "question" => Lacks::Question,
+            "memory" => Lacks::Memory,
+            "busy" | "long" => Lacks::Place,
+            "part" if status == 403 => Lacks::Secret,
+            "part" => Lacks::Version,
+            "time" => Lacks::Time,
+            _ => Lacks::Answer,
+        };
+        NoPart::of(lacks, why)
     }
 
     /// What this reader's own count of memory said when it was asked for
@@ -724,7 +937,7 @@ impl NoPart {
             DataFusionError::ResourcesExhausted(said) => said,
             other => other.to_string(),
         };
-        NoPart { why, questions: true, no_room: true }
+        NoPart { why, lacks: Lacks::Memory, no_room: true }
     }
 }
 
@@ -955,9 +1168,6 @@ impl Read {
     /// The next bytes of the reply. `Err` says what of them is not a
     /// part's reply, or that there is no room for them.
     pub(crate) fn take(&mut self, bytes: &[u8]) -> std::result::Result<(), NotTaken> {
-        if self.ended.is_some() && !bytes.is_empty() {
-            return Err("more came after the reply said how the part ended".to_string().into());
-        }
         self.held.extend_from_slice(bytes);
         let mut at = 0;
         while let Some((kind, length)) = self.frame_at(at) {
@@ -967,6 +1177,11 @@ impl Read {
             let whole = FRAME_HEAD + length as usize;
             if self.held.len() - at < whole {
                 break;
+            }
+            // Its reader is there, which is said beside whatever else is.
+            if kind == PART_THERE && length == 0 {
+                at += whole;
+                continue;
             }
             if self.ended.is_some() {
                 return Err("a frame came after the one that says how the part ended".to_string().into());
@@ -995,6 +1210,9 @@ impl Read {
             }
         }
         self.held.drain(..at);
+        if self.ended.is_some() && self.held.first().is_some_and(|kind| *kind != PART_THERE) {
+            return Err("more came after the reply said how the part ended".to_string().into());
+        }
         self.counts(0)
     }
 
@@ -1112,16 +1330,16 @@ impl Coming {
             if let Some(schema) = read.schema() {
                 break schema;
             }
-            match reply.chunk().await {
+            match heard(asks.silent, reply.chunk()).await? {
                 Ok(Some(bytes)) => read.take(&bytes)?,
                 Ok(None) => {
                     return Err(match read.end() {
-                        Ok(Whole::No { kind, error }) => NoPart::said(&kind, format!("{error} ({kind})")),
+                        Ok(Whole::No { kind, error }) => NoPart::said(200, &kind, format!("{error} ({kind})")),
                         Ok(Whole::Yes) => NoPart::peers("the reply ended before the part's columns came"),
                         Err(why) => NoPart::peers(why),
                     })
                 }
-                Err(failure) => return Err(NoPart::peers(failure.message)),
+                Err(failure) => return Err(NoPart::failed(failure)),
             }
         };
         let beside = |key: &str| schema.metadata().get(key).cloned().ok_or_else(|| format!("the reply does not say {key} beside its columns"));
@@ -1143,16 +1361,16 @@ impl Coming {
             if self.whole {
                 return Ok(None);
             }
-            match self.reply.chunk().await {
+            match heard(self.asks.silent, self.reply.chunk()).await? {
                 Ok(Some(bytes)) => self.read.take(&bytes)?,
                 Ok(None) => match self.read.end()? {
                     Whole::Yes => {
                         self.whole = true;
                         self.took = Some(self.read.took().cloned().unwrap_or(Value::Null));
                     }
-                    Whole::No { kind, error } => return Err(NoPart::said(&kind, format!("{error} ({kind})"))),
+                    Whole::No { kind, error } => return Err(NoPart::said(200, &kind, format!("{error} ({kind})"))),
                 },
-                Err(failure) => return Err(NoPart::peers(failure.message)),
+                Err(failure) => return Err(NoPart::failed(failure)),
             }
         }
     }
@@ -1471,6 +1689,15 @@ mod tests {
             assert_eq!(came, batches, "in pieces of {piece}");
             assert_eq!(read.end(), Ok(Whole::Yes), "in pieces of {piece}");
         }
+        // That its reader is there is said wherever among the others it comes, before the first and after
+        // the last, and is nothing of the part.
+        let there = crate::forms::frame_of_one_there();
+        let whole: Vec<u8> = std::iter::once(&there).chain(frames.iter().flat_map(|frame| [frame, &there])).flat_map(|frame| frame.to_vec()).collect();
+        for piece in [whole.len(), 1, 7] {
+            let mut read = Read::new();
+            whole.chunks(piece).for_each(|bytes| read.take(bytes).unwrap_or_else(|why| panic!("in pieces of {piece}: {why}")));
+            assert_eq!((had(&mut read), read.end()), (batches.clone(), Ok(Whole::Yes)), "in pieces of {piece}");
+        }
         // The columns are there when the first frame is, before any row.
         let mut read = Read::new();
         read.take(&frames[0]).unwrap();
@@ -1749,10 +1976,11 @@ mod tests {
         assert_eq!((lines(&gave), divided.here.load(Relaxed), asks_later.at_hand().len(), asks_later.asked()), (lines(&batches[..1]), 0, 0, [0, 0, 0, 1]));
         assert!(matches!(crate::Unanswered::of(ended), crate::Unanswered::Peer(_)));
         // And one whose reader says what went wrong before any row: run here as well. The peer is left
-        // out for what it lacks, room or the time it gives a part, and not for a mistake of the asker's,
-        // which this reader finds in its own running of the part.
+        // out for what it lacks, as the time it gives a part, and not for what is the question's: that it
+        // needs more memory than one may hold, or a mistake of the asker's, which this reader finds in its
+        // own running of the part.
         for (said, at_hand) in [
-            (r#"{"error":"the part ran out of room","kind":"memory"}"#, 0),
+            (r#"{"error":"the part ran out of room","kind":"memory"}"#, 1),
             (r#"{"error":"the question was given up after 2000 ms","kind":"time"}"#, 0),
             (r#"{"error":"what is no number was to be one","kind":"question"}"#, 1),
         ] {
@@ -1786,6 +2014,8 @@ mod tests {
             (409, r#"{"error":"a part of the question was refused: of another build","kind":"part"}"#, false),
             (503, r#"{"error":"every place among the long questions is taken","kind":"long"}"#, false),
             (504, r#"{"error":"the question was given up after 2000 ms","kind":"time"}"#, false),
+            // It holds more than a question may, there: the question's own as well.
+            (507, r#"{"error":"the question needs more memory","kind":"memory"}"#, true),
             (503, r#"{"error":"the store did not answer","kind":"store"}"#, false),
             (400, "no words of a reader's", false),
             (400, r#"{"kind":7}"#, false),
@@ -1794,23 +2024,23 @@ mod tests {
             let peer = asks.at_hand().remove(0);
             let none = asks.ask(&peer, &asking, 1, 2, 0, &BTreeMap::new(), &unbounded()).begun().await.err().expect("no part");
             assert!(none.why.contains(&format!("it replied {status} application/json")) && none.why.contains(said), "{none}");
-            assert_eq!(none.questions, questions, "{none}");
+            assert_eq!(none.lacks.is_the_questions(), questions, "{none}");
             asks.gave_none(&peer, &none);
             assert_eq!(asks.at_hand().len(), usize::from(questions), "{none}");
         }
         // And so of a reply that began as a part's and says what went wrong where its rows would be.
         let (frames, _) = reply();
-        for (kind, questions) in [("question", true), ("memory", false)] {
+        for (kind, questions) in [("question", true), ("memory", true), ("failed", false)] {
             let wrong = vec![Form::Part.last(&format!(r#"{{"error":"said in the place of the columns","kind":"{kind}"}}"#))];
             let asks = asks(replies(wrong, 1));
             let peer = asks.at_hand().remove(0);
             let none = asks.ask(&peer, &asking, 1, 2, 0, &BTreeMap::new(), &unbounded()).begun().await.err().expect("no part");
-            assert_eq!((none.why.as_str(), none.questions), (format!("said in the place of the columns ({kind})").as_str(), questions));
+            assert_eq!((none.why.as_str(), none.lacks.is_the_questions()), (format!("said in the place of the columns ({kind})").as_str(), questions));
         }
         // A reply cut short, which says nothing, is the peer's.
         let asks = asks(replies(frames, 0));
         let peer = asks.at_hand().remove(0);
-        assert!(!asks.ask(&peer, &asking, 1, 2, 0, &BTreeMap::new(), &unbounded()).begun().await.err().expect("no part").questions);
+        assert!(!asks.ask(&peer, &asking, 1, 2, 0, &BTreeMap::new(), &unbounded()).begun().await.err().expect("no part").lacks.is_the_questions());
     }
 
     /// A part there is no room for is not the peer's to answer for, and is
@@ -1887,6 +2117,163 @@ mod tests {
             assert!(ended.is_none() && lines(&gave) == lines(&batches[..1]), "{ended:?}");
         }
         assert_eq!((divided.here.load(Relaxed), most.load(Relaxed)), (5, 1));
+    }
+
+    /// What takes a request in place of a connection, and gives of a part's
+    /// reply `frames`, each when `after` has gone by since the one before,
+    /// and then nothing, without an end. Without `begins` nor does the
+    /// reply begin.
+    fn stops(frames: Vec<Bytes>, after: Duration, begins: bool) -> Takes {
+        Arc::new(move |_request: hyper::Request<http_body_util::Full<Bytes>>| -> Pin<Box<dyn Future<Output = hyper::Response<Handed>> + Send>> {
+            let frames = frames.clone();
+            Box::pin(async move {
+                if !begins {
+                    std::future::pending::<()>().await;
+                }
+                let coming = futures::stream::iter(frames).then(move |frame| async move {
+                    tokio::time::sleep(after).await;
+                    Ok::<_, Fault>(Frame::data(frame))
+                });
+                let body = http_body_util::StreamBody::new(coming.chain(futures::stream::pending()));
+                hyper::Response::builder().status(200).header("content-type", Form::Part.content_type()).body(BodyExt::boxed_unsync(body)).unwrap()
+            })
+        })
+    }
+
+    /// A peer of which nothing comes is waited for as long as one may be
+    /// silent and no longer, wherever in the part's reply it falls silent:
+    /// its part is lost then as any other is. One that says that it is there
+    /// is waited for for as long as it says so.
+    #[tokio::test(start_paused = true)]
+    async fn a_part_is_lost_when_nothing_comes_of_its_peer_for_a_while() {
+        let silent = Duration::from_secs(3);
+        let asks = |takes: Takes| {
+            let peers = Peers::of(THEIRS.as_bytes()).unwrap();
+            Arc::new(Asks::of(vec![("a reader of the test".to_string(), Client::within(takes, None))], &peers, 0, Duration::from_secs(60)).silent_for(Some(silent)))
+        };
+        let ((frames, batches), there) = (reply(), crate::forms::frame_of_one_there());
+        let (soon, here) = (Duration::from_millis(500), vec![batches[1].clone()]);
+        // No reply at all, and one that began and says nothing: there is no part to put in the plan.
+        for begins in [false, true] {
+            let (asks, began) = (asks(stops(Vec::new(), soon, begins)), tokio::time::Instant::now());
+            let why = part_of(&asks, here.clone()).await.0.unwrap_err();
+            assert!(why.contains("nothing came of it for 3 s"), "{why}");
+            assert_eq!(began.elapsed(), silent, "the reply began: {begins}");
+        }
+        // One that says for a minute that it is there, and then has the columns, is waited for; and then for
+        // its rows, until it says nothing for that long: the part is run here.
+        let slow = [vec![there.clone(); 120], vec![frames[0].clone()], vec![there.clone(); 120]].concat();
+        let (asked, began) = (asks(stops(slow, soon, true)), tokio::time::Instant::now());
+        let (exec, divided) = part_of(&asked, here.clone()).await;
+        assert_eq!(began.elapsed(), 121 * soon);
+        let (gave, ended) = given(exec.unwrap()).await;
+        assert!(ended.is_none(), "{ended:?}");
+        assert_eq!((began.elapsed(), lines(&gave), divided.here.load(Relaxed)), (241 * soon + silent, lines(&here), 1));
+        // It is counted for what it lacks, and asked for no other part.
+        let counted = |asks: &Asks| -> Vec<(&str, u64)> { Lacks::ALL.iter().zip(asks.not_given()).filter(|(_, count)| *count > 0).map(|(lacks, count)| (lacks.name(), count)).collect() };
+        assert_eq!((counted(&asked), asked.at_hand().len()), (vec![("silent", 1)], 0));
+        // One that falls silent when some of its rows were handed on: the question's failure, as any part
+        // lost then is, which is asked again of this reader alone.
+        let (asked, began) = (asks(stops(frames[..2].to_vec(), soon, true)), tokio::time::Instant::now());
+        let (gave, ended) = given(part_of(&asked, here).await.0.unwrap()).await;
+        assert!(asked_again(&ended.expect("a part that was lost")) && lines(&gave) == lines(&batches[..1]));
+        assert_eq!((began.elapsed(), counted(&asked)), (2 * soon + silent, vec![("silent", 1)]));
+    }
+
+    /// The time a peer may be silent is over while this reader's own
+    /// threads are at other work: what the peer said meanwhile was taken by
+    /// nobody, and it is not taken to have said nothing.
+    #[tokio::test]
+    async fn a_time_that_is_seen_to_be_over_late_is_counted_again() {
+        let silent = Duration::from_millis(200);
+        let (says, said) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(silent / 2).await;
+            // Taken off the wire a few turns after a thread is free for it.
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            says.send("something").unwrap();
+        });
+        // The one thread there is, kept past that time.
+        tokio::spawn(async move { std::thread::sleep(2 * silent) });
+        assert_eq!(heard(Some(silent), said).await.map(Result::unwrap), Ok("something"));
+        assert_eq!(heard(Some(silent), std::future::pending::<()>()).await.unwrap_err().lacks, Lacks::Word);
+    }
+
+    /// A peer that this reader was started with the address of, and that
+    /// was not reached or said nothing, is asked for no part until it has
+    /// said, asked aside from any question, that it is there.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_was_gone_is_asked_for_parts_again_once_it_says_that_it_is_there() {
+        let peers = Peers::of(THEIRS.as_bytes()).unwrap();
+        let every = Duration::from_millis(5);
+        for lacks in [Lacks::Word, Lacks::Reach] {
+            // Not ready, silent, and there again, as the test says.
+            let (state, asked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let takes: Takes = {
+                let (state, asked) = (state.clone(), asked.clone());
+                Arc::new(move |request: hyper::Request<http_body_util::Full<Bytes>>| -> Pin<Box<dyn Future<Output = hyper::Response<Handed>> + Send>> {
+                    assert_eq!(request.uri().path(), WHO);
+                    asked.fetch_add(1, Relaxed);
+                    let state = state.load(Relaxed);
+                    Box::pin(async move {
+                        if state == 1 {
+                            std::future::pending::<()>().await;
+                        }
+                        let (status, said) = if state == 0 { (503, String::new()) } else { (200, json!({"id": "b", "build": crate::shared::build()}).to_string()) };
+                        hyper::Response::builder().status(status).body(BodyExt::boxed_unsync(BodyExt::map_err(http_body_util::Full::new(Bytes::from(said)), Fault::from))).unwrap()
+                    })
+                })
+            };
+            let asks = Arc::new(Asks::of(vec![("a reader of the test".to_string(), Client::within(takes, None))], &peers, 0, every));
+            let peer = asks.at_hand().remove(0);
+            // Two questions lose a part to it: it is asked after once at a time.
+            asks.gave_none(&peer, &NoPart::of(lacks, "gone"));
+            asks.gave_none(&peer, &NoPart::of(lacks, "gone"));
+            std::thread::sleep(2 * every);
+            for gone in [0, 1] {
+                state.store(gone, Relaxed);
+                asked.store(0, Relaxed);
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                // Every so often, and one that does not answer is waited for as long as any that says who it is.
+                let most = Duration::from_secs(20).as_millis() / if gone == 0 { every } else { SAID_WITHIN }.as_millis();
+                let asked = asked.load(Relaxed) as u128;
+                assert!((most / 2..=most + 1).contains(&asked) && asks.at_hand().is_empty(), "{lacks:?}, {gone}: asked {asked} times");
+            }
+            state.store(2, Relaxed);
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            assert_eq!(asks.at_hand().len(), 1, "{lacks:?}");
+            // And is asked after no more.
+            asked.store(0, Relaxed);
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            assert_eq!(asked.load(Relaxed), 0);
+        }
+    }
+
+    /// What a peer lacks is told of its kind, and the words beside it only
+    /// where they are of a reader or a connection: nothing of a question is
+    /// put in the log.
+    #[test]
+    fn what_a_peer_lacks_is_known_by_what_it_said() {
+        for (status, kind, lacks) in [
+            (400, "question", Lacks::Question),
+            (507, "memory", Lacks::Memory),
+            (503, "busy", Lacks::Place),
+            (503, "long", Lacks::Place),
+            (403, "part", Lacks::Secret),
+            (409, "part", Lacks::Version),
+            (200, "part", Lacks::Version),
+            (504, "time", Lacks::Time),
+            (404, "table", Lacks::Answer),
+            (403, "token", Lacks::Answer),
+            (500, "", Lacks::Answer),
+        ] {
+            assert_eq!(NoPart::said(status, kind, String::new()).lacks, lacks, "{status} {kind}");
+        }
+        assert_eq!(Lacks::ALL.map(|lacks| Lacks::ALL[lacks as usize]), Lacks::ALL);
+        assert_eq!(Lacks::ALL.map(Lacks::is_the_questions), std::array::from_fn(|nth| nth < 2));
+        assert_eq!(Lacks::ALL.into_iter().filter(|lacks| !lacks.words_are_told()).collect::<Vec<_>>(), [Lacks::Question, Lacks::Memory, Lacks::Secret, Lacks::Time, Lacks::Answer]);
     }
 
     #[tokio::test]
@@ -2042,10 +2429,10 @@ mod tests {
         name.at("10.0.0.2:7280", a_reader("b", build, &asked));
         name.at("10.0.0.3:7280", a_reader("c", build, &asked));
         name.answers(&["10.0.0.2:7280", "10.0.0.3:7280"]);
-        let (away, mistaken) = (NoPart::peers("it was not reached"), NoPart::said(THE_QUESTIONS, "no column of that name".to_string()));
+        let (away, mistaken) = (NoPart::peers("it failed"), NoPart::said(400, "question", "no column of that name".to_string()));
         // Left out for no time at all, a peer is still asked for no part until it has said again which
         // reader it is: unless what stood in the way was the question's own.
-        let asks = name.asks(&peers, Duration::ZERO);
+        let asks = Arc::new(name.asks(&peers, Duration::ZERO));
         asks.looked_up().await;
         let b = asks.at_hand().remove(0);
         asks.gave_none(&b, &mistaken);
@@ -2055,7 +2442,7 @@ mod tests {
         asks.looked_up().await;
         assert_eq!((said(&asks).len(), asked.load(Relaxed)), (2, 3));
         // It is the peer it was, with the time it is left out for, where that is a time.
-        let asks = name.asks(&peers, Duration::from_secs(60));
+        let asks = Arc::new(name.asks(&peers, Duration::from_secs(60)));
         asks.looked_up().await;
         let b = asks.at_hand().remove(0);
         asks.gave_none(&b, &away);
@@ -2074,8 +2461,8 @@ mod tests {
         asks.looked_up().await;
         assert_eq!(said(&asks), ["10.0.0.2:7280"]);
         // A reader that was started with its peers' addresses asks one that was left out for no time
-        // at once, as it did: it has nothing to look up.
-        let told = Asks::of(vec![("a reader of the test".to_string(), a_reader("b", build, &asked))], &peers, 0, Duration::ZERO);
+        // at once, as it did: it has nothing to look up, and the peer was there.
+        let told = Arc::new(Asks::of(vec![("a reader of the test".to_string(), a_reader("b", build, &asked))], &peers, 0, Duration::ZERO));
         let b = told.at_hand().remove(0);
         told.gave_none(&b, &away);
         assert_eq!(told.at_hand().len(), 1);

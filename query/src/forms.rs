@@ -98,9 +98,16 @@ pub enum Form {
 }
 
 /// The frames of a part's reply ([`Form::Part`]): bytes of its Arrow
-/// stream, and how it ended.
+/// stream, how it ended, and one that says nothing but that its reader is
+/// there and at work on it, wherever among the others it comes.
 pub const PART_ROWS: u8 = b'a';
 pub const PART_ENDED: u8 = b'e';
+pub const PART_THERE: u8 = b't';
+
+/// How often a part's reply says that its reader is there, while it has
+/// nothing else to say; and how long the reply waits for what the part comes
+/// to before it begins and says that.
+pub const THERE_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// What a frame begins with: the byte that says what it is, and its
 /// length in eight bytes, which say any length a reply has.
@@ -127,6 +134,11 @@ fn frame_of_the_end(said: &str) -> Vec<u8> {
     let mut frame = frame_begun(PART_ENDED);
     frame.extend_from_slice(said.as_bytes());
     frame_ended(frame)
+}
+
+/// The frame that says that a part's reader is there.
+pub(crate) fn frame_of_one_there() -> Bytes {
+    Bytes::from(frame_begun(PART_THERE))
 }
 
 /// What an asker says it accepts to have its answer in each form.
@@ -727,6 +739,10 @@ pub(crate) mod tests {
     pub(crate) fn frames_of(reply: &[u8]) -> Result<(Vec<u8>, Option<String>), String> {
         let (mut stream, mut ended, mut rest) = (Vec::new(), None, reply);
         while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix(&frame_of_one_there()[..]) {
+                rest = after;
+                continue;
+            }
             if ended.is_some() {
                 return Err("a frame after the one that says how the part ended".to_string());
             }
