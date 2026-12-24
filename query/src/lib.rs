@@ -32,6 +32,7 @@ pub mod parted;
 pub mod program;
 pub mod provider;
 pub mod server;
+mod reckoned;
 mod settle;
 pub mod shared;
 pub mod short;
@@ -121,6 +122,10 @@ pub struct Options {
     /// every question it has under way. 0: no such mark. The program gives
     /// a share of its memory unless told ([`held::full_for`]).
     pub memory_full_bytes: u64,
+    /// The most bytes that a function may be asked to make one value of, as
+    /// `repeat` and `range` may ([`asked::longest_for`]). 0: as many as there is
+    /// memory for.
+    pub longest_value_bytes: u64,
     /// The bytes of text a batch of long rows is to hold: as many rows are
     /// put together as hold so many, where a question reads many long ones.
     pub batch_text_bytes: u64,
@@ -265,7 +270,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, batch_text_bytes: parquet_io::BATCH_TEXT, best_groups: 10_000, memory_watch: true, memory_ahead_ms: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default(), max_planning_seconds: chains::PLANNING_SECONDS }
+        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, longest_value_bytes: 0, batch_text_bytes: parquet_io::BATCH_TEXT, best_groups: 10_000, memory_watch: true, memory_ahead_ms: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default(), max_planning_seconds: chains::PLANNING_SECONDS }
     }
 }
 
@@ -637,7 +642,11 @@ impl Unanswered {
             return Unanswered::Failed(anyhow::Error::msg(TASK_ENDED));
         }
         if let Some(refused) = causes().find_map(|cause| cause.downcast_ref::<asked::Refused>()) {
-            return Unanswered::Memory(anyhow::Error::msg(refused.to_string()));
+            let said = anyhow::Error::msg(refused.to_string());
+            return match refused {
+                asked::Refused::Memory(_) => Unanswered::Memory(said),
+                asked::Refused::Question(_) => Unanswered::Question(said),
+            };
         }
         if causes().any(|cause| cause.is::<siglake::catalog::Away>()) {
             return Unanswered::Away(said);
@@ -1249,7 +1258,7 @@ impl Engine {
         let own = config.options().catalog.default_catalog.clone();
         config = config.with_default_catalog_and_schema(own, siglake::server::DEFAULT_WORKSPACE);
         config.set_extension(Arc::new(chains::Room::of_seconds(options.max_planning_seconds)));
-        let left = asked::Left::of(options.memory_full_bytes, options.batch_text_bytes, siglake::metrics::rss_bytes, || _ = siglake::heap::collect(siglake::heap::Give::All));
+        let left = asked::Left::of(options.memory_full_bytes, options.longest_value_bytes, options.batch_text_bytes, siglake::metrics::rss_bytes, || _ = siglake::heap::collect(siglake::heap::Give::All));
         config.set_extension(left.clone());
         config.options_mut().execution.parquet.pushdown_filters = true;
         // The table deals its row groups to the streams itself, more streams
@@ -1287,6 +1296,7 @@ impl Engine {
             let state = datafusion::execution::SessionStateBuilder::new()
                 .with_config(config)
                 .with_runtime_env(env.build_arc()?)
+                .with_optimizer_rules(asked::StillAsked::between(datafusion::optimizer::Optimizer::new().rules))
                 .with_physical_optimizer_rules(written::SaidShort::of(PhysicalOptimizer::new().rules))
                 .with_default_features();
             // Not by a reader told to read no copies: no scan is then told
@@ -1306,6 +1316,7 @@ impl Engine {
             let mut ctx = ctx.clone();
             ctx.register_function_rewrite(Arc::new(udf::AttributeMaps))?;
         }
+        reckoned::register(&ctx, &left)?;
         let io = match options.io_threads {
             0 => None,
             threads => Some(tokio::runtime::Builder::new_multi_thread().worker_threads(threads).thread_name("siglake-io").enable_all().build()?),
@@ -2026,6 +2037,9 @@ impl Engine {
     fn rows_of(&self, plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>, context: Arc<datafusion::execution::TaskContext>, question: &lanes::Question) -> datafusion::error::Result<datafusion::execution::SendableRecordBatchStream> {
         // The reading of the plan just made, which is this one.
         let reading = question.share().reading();
+        if let Some(watched) = whose::here() {
+            watched.runs().map_err(|why| datafusion::error::DataFusionError::External(Box::new(why)))?;
+        }
         let (plan, context) = provider::few_at_once(plan, context, self.best_groups)?;
         let rows = match self.lanes.threads().filter(|_| question.is_long()) {
             Some(threads) => lanes::Lanes::stream_on(threads, plan, context),
@@ -2312,6 +2326,7 @@ impl Engine {
             // A plan made again is counted alone: what the one before it
             // was planned to read is not read.
             share.plans_again();
+            whose::here().iter().for_each(|watched| watched.plans());
             let mut scanned = Vec::new();
             let answer = async {
                 let frame = Engine::of_question(self.asked(sql, may).await.map_err(|err| self.unasked(sql, err))?, mine);
@@ -2389,6 +2404,7 @@ impl Engine {
             let (columns, plan, context) = loop {
                 // As in [`Engine::answer`].
                 share.plans_again();
+                whose::here().iter().for_each(|watched| watched.plans());
                 let frame = Engine::of_question(self.asked(sql, within.workspaces.as_deref()).await.map_err(|err| self.unasked(sql, err))?, &mine);
                 let scanned = self.scanned(frame.logical_plan());
                 begun.scanned = scanned.iter().map(|(name, _)| name.clone()).collect();

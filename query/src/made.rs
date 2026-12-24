@@ -12,6 +12,9 @@
 //! cut to as many rows as it makes [`crate::asked::Left::batch`] bytes of
 //! ([`FewRows`]). That copies nothing, and it is asked for besides where it is
 //! much still, as one row's may be ([`crate::asked::Left::room`]).
+//!
+//! Functions that make more than they are given ask themselves
+//! ([`crate::reckoned`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -257,7 +260,7 @@ mod tests {
     /// A reader's room of `full` MiB of which nothing is held, and steps that
     /// make `batch` MiB of a batch.
     fn left(full: u64, batch: u64) -> Arc<Left> {
-        Left::of(full * MIB, batch * MIB, || 0, || {})
+        Left::of(full * MIB, 0, batch * MIB, || 0, || {})
     }
 
     /// The rows of `sql`, with what a step may make asked of `left`, and the

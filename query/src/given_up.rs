@@ -44,6 +44,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::SeqC
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+use crate::asked::Refused;
 use crate::held::Own;
 use crate::whose::Number;
 use crate::Unanswered;
@@ -77,6 +78,12 @@ pub(crate) struct Question {
     /// What its steps count, for a reader whose allocator does not say.
     own: Mutex<Weak<Own>>,
     over: AtomicBool,
+    /// Its plan is made and is being run; and the bytes of the texts that were
+    /// worked out as it was made.
+    runs: AtomicBool,
+    planned: AtomicU64,
+    /// Why one of them was not made, where that ends the question.
+    refused: OnceLock<Refused>,
     /// What it held, in bytes, when it was given up, and why it was.
     why: OnceLock<(u64, String)>,
     told: tokio::sync::Notify,
@@ -99,6 +106,40 @@ impl Question {
     /// What its steps count, for one that works outside a plan's.
     pub(crate) fn own(&self) -> Option<Arc<Own>> {
         self.own.lock().expect("a question's count").upgrade()
+    }
+
+    /// Its plan is being made: for the first time, or anew.
+    pub(crate) fn plans(&self) {
+        self.runs.store(false, SeqCst);
+        self.planned.store(0, SeqCst);
+    }
+
+    /// Its plan is made, and is run from here on: unless a part of it was not,
+    /// and it is not a plan of what was asked.
+    pub(crate) fn runs(&self) -> std::result::Result<(), Refused> {
+        self.runs.store(true, SeqCst);
+        self.refused().cloned().map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn is_run(&self) -> bool {
+        self.runs.load(SeqCst)
+    }
+
+    /// A text of `bytes` is worked out of others of `given`, as the plan is
+    /// made: how many are held in it then.
+    pub(crate) fn planned(&self, bytes: u64, given: u64) -> u64 {
+        let with = |planned: u64| planned.saturating_add(bytes).saturating_sub(given);
+        with(self.planned.try_update(SeqCst, SeqCst, |planned| Some(with(planned))).unwrap_or(0))
+    }
+
+    /// What its plan is to hold is not made, for `why`: the making of the plan
+    /// ends where it next asks ([`crate::asked::StillAsked`]).
+    pub(crate) fn refuse(&self, why: Refused) {
+        let _ = self.refused.set(why);
+    }
+
+    pub(crate) fn refused(&self) -> Option<&Refused> {
+        self.refused.get()
     }
 
     /// What it holds: as the allocator says, or as its steps count where that
@@ -242,7 +283,7 @@ impl Watch {
     fn one_more(&self) -> Arc<Question> {
         // Told apart from the others only where they are watched.
         let number = if self.full > 0 { Number::new() } else { Number::none() };
-        let question = Arc::new(Question { number, own: Mutex::new(Weak::new()), over: AtomicBool::new(false), why: OnceLock::new(), told: tokio::sync::Notify::new() });
+        let question = Arc::new(Question { number, own: Mutex::new(Weak::new()), over: AtomicBool::new(false), runs: AtomicBool::new(false), planned: AtomicU64::new(0), refused: OnceLock::new(), why: OnceLock::new(), told: tokio::sync::Notify::new() });
         if self.full > 0 {
             self.questions.lock().expect("the questions watched").push(Arc::downgrade(&question));
         }

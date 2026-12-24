@@ -3,7 +3,8 @@
 //! What questions hold is counted ([`crate::held`]) and what the process holds
 //! is watched ([`crate::given_up`]), and neither stops a step in the middle.
 //! A step that makes gigabytes between two looks has the system end the
-//! reader, with every question it is answering.
+//! reader, with every question it is answering: `range(0, 2000000000)` is one
+//! list of 16 GB, and was made in a second.
 //!
 //! But some steps know how much they are about to make. So they ask first
 //! ([`Left::room`]), and are refused where the process would be past its mark
@@ -19,11 +20,29 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DataFusionError, Result};
+use datafusion::logical_expr::LogicalPlan;
+use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
 /// Less than this is not asked for: sixteen threads that each make so much
 /// are far from what is kept free beyond the mark.
 pub(crate) const LEAST: u64 = 16 << 20;
+
+/// The part of the memory a reader may count on that one value is to be of at
+/// the most unless the reader is told otherwise ([`longest_for`]).
+pub const LONGEST: u64 = 5;
+
+/// The most bytes that a function may be asked to make one value of, as the
+/// reader is told in MiB, where 0 is no most; told nothing, one part in
+/// [`LONGEST`] of the memory it may count on, and no most where that could not
+/// be read. A value is held two or three times over before it is an answer.
+pub fn longest_for(told_mib: Option<u64>, may_count_on: u64) -> u64 {
+    match told_mib {
+        Some(mib) => mib.saturating_mul(1 << 20),
+        None => may_count_on / LONGEST,
+    }
+}
 
 /// No more often than this is the allocator asked for what was freed.
 const EVERY: Duration = Duration::from_millis(100);
@@ -36,6 +55,8 @@ pub(crate) struct Left {
     full: u64,
     read: fn() -> u64,
     give: fn(),
+    /// The most bytes one value may be of (0: any).
+    longest: u64,
     /// The bytes a step is to make of the rows it is given at one time.
     batch: u64,
     /// Promised, and not seen to be made or let go of.
@@ -46,8 +67,13 @@ pub(crate) struct Left {
 }
 
 impl Left {
-    pub(crate) fn of(full: u64, batch: u64, read: fn() -> u64, give: fn()) -> Arc<Left> {
-        Arc::new(Left { full, read, give, batch, promised: AtomicU64::new(0), given: Mutex::new(None), refused: AtomicU64::new(0) })
+    pub(crate) fn of(full: u64, longest: u64, batch: u64, read: fn() -> u64, give: fn()) -> Arc<Left> {
+        Arc::new(Left { full, read, give, longest, batch, promised: AtomicU64::new(0), given: Mutex::new(None), refused: AtomicU64::new(0) })
+    }
+
+    /// The most bytes one value may be of; 0: any.
+    pub(crate) fn longest(&self) -> u64 {
+        self.longest
     }
 
     /// The bytes that a step of so many `streams` is to make of the rows it is
@@ -100,20 +126,54 @@ impl Left {
     }
 }
 
-/// Why a step was refused what it was about to make: there is not that much
-/// left, and the question is given up for memory (507). It is no refusal of the
+/// Why a step was refused what it was about to make. It is no refusal of the
 /// count's (`ResourcesExhausted`), for which a grouping makes room by handing on
 /// all it holds a second time.
 #[derive(Debug, Clone)]
-pub(crate) struct Refused(String);
+pub(crate) enum Refused {
+    /// There is not that much left: the question is given up for memory (507).
+    Memory(String),
+    /// No question may ask for it: the asker's (400).
+    Question(String),
+}
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        let (Refused::Memory(why) | Refused::Question(why)) = self;
+        f.write_str(why)
     }
 }
 
 impl std::error::Error for Refused {}
+
+/// Asks, between one step of a plan's making and the next, whether the
+/// question is still to be answered. The making works out what is of nothing
+/// but constants, goes on where that fails, and holds each step's own: a
+/// question that there is no room for, or that was given up, ends here.
+#[derive(Debug)]
+pub(crate) struct StillAsked;
+
+impl StillAsked {
+    /// `rules`, with this after each.
+    pub(crate) fn between(rules: Vec<Arc<dyn OptimizerRule + Send + Sync>>) -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
+        rules.into_iter().flat_map(|rule| [rule, Arc::new(StillAsked)]).collect()
+    }
+}
+
+impl OptimizerRule for StillAsked {
+    fn name(&self) -> &str {
+        "still_asked"
+    }
+
+    fn rewrite(&self, plan: LogicalPlan, _config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+        let Some(question) = crate::whose::here() else { return Ok(Transformed::no(plan)) };
+        match question.refused() {
+            Some(why) => Err(DataFusionError::External(Box::new(why.clone()))),
+            None if question.is_over() => Err(DataFusionError::External(Box::new(crate::held::LetGo))),
+            None => Ok(Transformed::no(plan)),
+        }
+    }
+}
 
 /// Room that was asked for and given: taken back when it is let go of.
 #[derive(Debug)]
@@ -146,7 +206,7 @@ impl Room {
         self.left.fits(promised).map_err(|held| {
             self.left.refused.fetch_add(1, Relaxed);
             self.less(bytes);
-            DataFusionError::External(Box::new(Refused(format!(
+            DataFusionError::External(Box::new(Refused::Memory(format!(
                 "{what} was to make {} MiB at one time, and the reader has not so much memory left: ask for fewer rows, or for less of each{}the reader holds {} MiB, has promised {} MiB, and may hold {} MiB",
                 bytes.div_ceil(1 << 20),
                 crate::held::OF_ALL,
@@ -175,6 +235,7 @@ impl Drop for Room {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::given_up::Question;
     use crate::Unanswered;
 
     const MIB: u64 = 1 << 20;
@@ -187,7 +248,7 @@ mod tests {
             GIVEN.fetch_add(1, SeqCst);
             _ = HELD.try_update(SeqCst, SeqCst, |held| Some(if held == 900 * MIB { 700 * MIB } else { held }));
         }
-        let left = Left::of(1000 * MIB, 32 * MIB, || HELD.load(SeqCst), give);
+        let left = Left::of(1000 * MIB, 0, 32 * MIB, || HELD.load(SeqCst), give);
         let said = |room: Result<Room>| match Unanswered::of(room.expect_err("refused")) {
             Unanswered::Memory(said) => said.to_string(),
             why => panic!("{why:?}"),
@@ -224,6 +285,37 @@ mod tests {
         drop(little);
         assert_eq!(left.promised.load(SeqCst), 0);
         // A reader with no mark refuses nothing.
-        Left::of(0, 32 * MIB, || u64::MAX, || {}).room("a text", u64::MAX).unwrap();
+        Left::of(0, 0, 32 * MIB, || u64::MAX, || {}).room("a text", u64::MAX).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_making_of_a_plan_goes_no_further_once_its_question_is_refused_or_given_up() {
+        #[derive(Debug)]
+        struct Step(Arc<AtomicU64>, fn(&Question));
+        impl OptimizerRule for Step {
+            fn name(&self) -> &str {
+                "a step"
+            }
+            fn rewrite(&self, plan: LogicalPlan, _config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+                self.0.fetch_add(1, SeqCst);
+                crate::whose::here().iter().for_each(|question| self.1(question));
+                Ok(Transformed::no(plan))
+            }
+        }
+        let watch = crate::given_up::Watch::new(0, Duration::ZERO, || 0, |_| ());
+        for (ends, goes_on) in [((|_| ()) as fn(&Question), true), (|question| question.refuse(Refused::Memory("no room".into())), false), (|question| question.give_up(0, String::new()), false)] {
+            let steps = Arc::new(AtomicU64::new(0));
+            let rules: Vec<Arc<dyn OptimizerRule + Send + Sync>> = vec![Arc::new(Step(steps.clone(), ends)), Arc::new(Step(steps.clone(), |_| ()))];
+            let state = datafusion::execution::SessionStateBuilder::new().with_optimizer_rules(StillAsked::between(rules)).with_default_features().build();
+            let frame = datafusion::prelude::SessionContext::new_with_state(state).sql("select 1").await.unwrap();
+            let made = crate::whose::done_for(watch.begin(), async { frame.into_optimized_plan() }).await;
+            assert_eq!((made.is_ok(), steps.load(SeqCst) >= 2), (goes_on, goes_on));
+            assert!(goes_on || steps.load(SeqCst) == 1);
+        }
+    }
+
+    #[test]
+    fn the_most_one_value_may_be_of_is_told_or_a_part_of_the_memory() {
+        assert_eq!((longest_for(None, 8 << 30), longest_for(Some(0), 8 << 30), longest_for(Some(3), 8 << 30), longest_for(None, 0)), ((8 << 30) / 5, 0, 3 << 20, 0));
     }
 }
