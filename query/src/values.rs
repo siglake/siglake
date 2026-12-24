@@ -25,7 +25,7 @@ use std::ops::ControlFlow;
 
 use datafusion::error::{DataFusionError, Result};
 use datafusion::sql::parser::Statement;
-use datafusion::sql::sqlparser::ast::{Expr, GroupByExpr, OrderByExpr, Statement as Sql, UnaryOperator, Value as Literal, ValueWithSpan, VisitMut, VisitorMut};
+use datafusion::sql::sqlparser::ast::{Expr, Function, GroupByExpr, GroupByWithModifier, Interval, NamedWindowDefinition, NamedWindowExpr, OrderByExpr, Select, Statement as Sql, UnaryOperator, Value as Literal, ValueWithSpan, VisitMut, VisitorMut, WindowFrameBound, WindowSpec, WindowType};
 use datafusion::sql::sqlparser::dialect::Dialect;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 
@@ -56,6 +56,59 @@ impl Value {
             Said::Object(_) => Err(format!("value {} is an object. {SENT}", at + 1)),
         };
         said.into_iter().enumerate().map(one).collect()
+    }
+
+    /// Of a request's `body` that is not read as JSON, which `why` says:
+    /// which of its values it is that is not, where the reading ended among
+    /// them. A number no double holds, `NaN` and half a letter are written
+    /// where a value is, and none of them is one. Of a body that ends too
+    /// soon it is not a value's fault.
+    pub fn unread(body: &[u8], why: &serde_json::Error) -> Option<String> {
+        if why.is_eof() {
+            return None;
+        }
+        // Lines are counted from one, and a line's bytes to the one the
+        // reading ended at, or had last read.
+        let line = match why.line().checked_sub(2) {
+            Some(before) => body.iter().enumerate().filter(|(_, byte)| **byte == b'\n').nth(before)?.0 + 1,
+            None => 0,
+        };
+        let read = body.get(..(line + why.column()).saturating_sub(1).min(body.len()))?;
+        let (mut depth, mut text_from, mut escaped) = (0usize, None, false);
+        // The last text of the body itself, whether it is the key of what is
+        // read now, and which of the list's values that is.
+        let (mut key, mut of_values, mut nth) = (&b""[..], false, None);
+        for (at, byte) in read.iter().enumerate() {
+            match (text_from, byte) {
+                (Some(_), _) if escaped => escaped = false,
+                (Some(_), b'\\') => escaped = true,
+                (Some(from), b'"') => {
+                    text_from = None;
+                    if depth == 1 {
+                        key = &read[from..at];
+                    }
+                }
+                (Some(_), _) => {}
+                (None, b'"') => text_from = Some(at + 1),
+                (None, b':') if depth == 1 => of_values = key == b"values",
+                (None, b',') if depth == 1 => of_values = false,
+                (None, b',') if depth == 2 => nth = nth.map(|nth: usize| nth + 1),
+                (None, b'[' | b'{') => {
+                    if depth == 1 && of_values && *byte == b'[' {
+                        nth = Some(1);
+                    }
+                    depth += 1;
+                }
+                (None, b']' | b'}') => {
+                    depth = depth.saturating_sub(1);
+                    if depth <= 1 {
+                        nth = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        nth.map(|nth| format!("value {nth} is not read as one: {why}. {SENT}"))
     }
 
     fn kind(&self) -> &'static str {
@@ -210,6 +263,22 @@ fn bare(mut expr: &Expr) -> Option<&str> {
     }
 }
 
+/// `window (order by timestamp range between '5 minutes' preceding ...)`: a
+/// text in quotes that says how far a window reaches is an interval to the
+/// parser, which looks at the quotes to know. So is a text sent for one.
+fn intervals(spec: &mut WindowSpec, values: &[Value]) {
+    let Some(frame) = &mut spec.window_frame else { return };
+    for bound in std::iter::once(&mut frame.start_bound).chain(&mut frame.end_bound) {
+        let (WindowFrameBound::Preceding(Some(by)) | WindowFrameBound::Following(Some(by))) = bound else { continue };
+        let Expr::Value(ValueWithSpan { value: Literal::Placeholder(name), .. }) = by.as_ref() else { continue };
+        let sent = name.strip_prefix('$').and_then(|nth| values.get(nth.parse::<usize>().ok()?.checked_sub(1)?));
+        if matches!(sent, Some(Value::Text(_))) {
+            let value = by.clone();
+            **by = Expr::Interval(Interval { value, leading_field: None, leading_precision: None, last_field: None, fractional_seconds_precision: None });
+        }
+    }
+}
+
 impl Put<'_> {
     /// Which of the values `name` is, from nought.
     fn nth(&self, name: &str) -> Result<usize> {
@@ -223,6 +292,16 @@ impl Put<'_> {
         let nth = self.nth(name)?;
         self.times[nth] += 1;
         Ok(&self.values[nth])
+    }
+}
+
+/// What a question is grouped by, whichever of the ways to say several
+/// groupings at once it is within.
+fn grouped_by(expr: &Expr) -> ControlFlow<DataFusionError> {
+    match expr {
+        Expr::GroupingSets(sets) | Expr::Cube(sets) | Expr::Rollup(sets) => sets.iter().flatten().try_for_each(grouped_by),
+        Expr::Tuple(several) => several.iter().try_for_each(grouped_by),
+        expr => no_column(expr, "a `group by`"),
     }
 }
 
@@ -243,11 +322,27 @@ impl VisitorMut for Put<'_> {
     }
 
     fn pre_visit_group_by(&mut self, by: &mut GroupByExpr) -> ControlFlow<DataFusionError> {
-        let GroupByExpr::Expressions(by, _) = by else { return ControlFlow::Continue(()) };
-        by.iter().try_for_each(|expr| no_column(expr, "a `group by`"))
+        let (by, with) = match by {
+            GroupByExpr::Expressions(by, with) => (by.as_slice(), with),
+            GroupByExpr::All(with) => (&[][..], with),
+        };
+        let sets = with.iter().filter_map(|with| if let GroupByWithModifier::GroupingSets(sets) = with { Some(sets) } else { None });
+        by.iter().chain(sets).try_for_each(grouped_by)
+    }
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<DataFusionError> {
+        for NamedWindowDefinition(_, window) in &mut select.named_window {
+            if let NamedWindowExpr::WindowSpec(spec) = window {
+                intervals(spec, self.values);
+            }
+        }
+        ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<DataFusionError> {
+        if let Expr::Function(Function { over: Some(WindowType::WindowSpec(spec)), .. }) = expr {
+            intervals(spec, self.values);
+        }
         if let Expr::Value(ValueWithSpan { value: Literal::Placeholder(name), .. }) = expr {
             match self.take(name) {
                 Ok(value) => *expr = value.expr(),
@@ -339,6 +434,12 @@ mod tests {
             ("with w as (select $1 as a) select a, (select max(a) from w where a > $2) from w group by a having a > $2", vec![number("1"), number("0")], "with w as (select 1 as a) select a, (select max(a) from w where a > 0) from w group by a having a > 0"),
             ("select m[$1], word_terms(body, $2), case when a = $3 then $4 else $5 end, cast($5 as bigint), $1::varchar from t", vec![text("k"), text("failed order"), number("1"), text("x"), Value::Null], "select m['k'], word_terms(body, 'failed order'), case when a = 1 then 'x' else null end, cast(null as bigint), 'k'::varchar from t"),
             ("select sum(a) over (partition by b order by c rows between $1 preceding and current row) from t", vec![number("3")], "select sum(a) over (partition by b order by c rows between 3 preceding and current row) from t"),
+            // How far a window reaches: to the parser a text in quotes is an interval there, and nowhere else.
+            ("select sum(a) over (order by c range between $1 preceding and $2 following) from t", vec![text("5 minutes"), text("1 hour")], "select sum(a) over (order by c range between '5 minutes' preceding and '1 hour' following) from t"),
+            ("select sum(a) over (order by c range $1 preceding) from t", vec![text("5")], "select sum(a) over (order by c range '5' preceding) from t"),
+            ("select sum(a) over w from t window w as (order by c range between $1 preceding and current row), v as (w)", vec![text("1 day")], "select sum(a) over w from t window w as (order by c range between '1 day' preceding and current row), v as (w)"),
+            ("select sum(a) over (order by c range between interval $1 preceding and ($2) following) from t", vec![text("1 day"), text("2")], "select sum(a) over (order by c range between interval '1 day' preceding and ('2') following) from t"),
+            ("select sum(a) over (order by c range between $1 preceding and $2 following) from t", vec![Value::Null, number("-5")], "select sum(a) over (order by c range between null preceding and -5 following) from t"),
             // Within quotes and in a comment it is text, and no place.
             ("select '$2', $1 -- $3\n", vec![number("1")], "select '$2', 1"),
         ] {
@@ -415,7 +516,12 @@ mod tests {
             ("select value from range(0, 3) order by value, ($1) desc", vec![number("1")], "$1 stands alone in an `order by`"),
             ("select value from range(0, 3) group by $1", vec![number("1")], "$1 stands alone in a `group by`"),
             ("select value from range(0, 3) group by + ($1)", vec![number("1")], "$1 stands alone in a `group by`"),
+            ("select count(*) from range(0, 3) group by rollup ($1)", vec![number("1")], "$1 stands alone in a `group by`"),
+            ("select count(*) from range(0, 3) group by cube (value, $1)", vec![number("1")], "$1 stands alone in a `group by`"),
+            ("select count(*) from range(0, 3) group by grouping sets ((), (value), (value, ($1)))", vec![number("1")], "$1 stands alone in a `group by`"),
+            ("select count(*) from range(0, 3) group by (value, $1)", vec![number("1")], "$1 stands alone in a `group by`"),
             ("select row_number() over (order by $1) from range(0, 3)", vec![number("1")], "$1 stands alone in an `order by`"),
+            ("select sum(value) over (order by value range between $1 preceding and current row) from range(0, 3)", vec![text("a while")], "$1 is a text"),
             ("select value from range(0, 3) limit $1", vec![text("a")], "$1 is a text"),
             ("select value from range(0, 3) limit $1", vec![number("1.5")], "$1 is a decimal number"),
             ("select value from range(0, 3) limit $1", vec![number("-1")], "$1 is a whole number"),

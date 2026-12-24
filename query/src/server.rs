@@ -808,7 +808,11 @@ impl Asked {
 /// limit misspelt is no limit.
 fn asked(body: &[u8], limits: &Limits, streamed: bool) -> Result<Asked, String> {
     const SAID: &str = r#"the body must be {"query": "..."}, with "values", "max_rows" and "timeout_ms" if wanted"#;
-    let Ok(serde_json::Value::Object(body)) = serde_json::from_slice::<serde_json::Value>(body) else { return Err(SAID.into()) };
+    let body = match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(serde_json::Value::Object(body)) => body,
+        Ok(_) => return Err(SAID.into()),
+        Err(why) => return Err(Value::unread(body, &why).unwrap_or_else(|| SAID.into())),
+    };
     let (mut query, mut values, mut rows, mut time) = (None, Vec::new(), None, None);
     for (key, value) in body {
         match (key.as_str(), value) {
@@ -2722,6 +2726,17 @@ mod tests {
             (r#"{"query": "select $1", "values": null}"#.to_string(), "request", "must be a list"),
             (body("select $1", serde_json::json!([[1, 2]])), "request", "value 1 is a list"),
             (body("select $1", serde_json::json!([{"text": "a"}])), "request", "value 1 is an object"),
+            // What is no value of JSON is told by its place in the list as well.
+            (r#"{"query": "select $1", "values": [1e400]}"#.to_string(), "request", "value 1 is not read as one: number out of range"),
+            (format!(r#"{{"values": ["a, [\"b\"], \\", {{"values": [1, 2]}}, 5, {}], "query": "select $1"}}"#, "9".repeat(400)), "request", "value 4 is not read as one: number out of range"),
+            ("{\"query\": \"select $1\",\n \"values\": [1,\n 2, NaN]}".to_string(), "request", "value 3 is not read as one: expected value at line 3"),
+            (r#"{"query": "select $1 + $2", "values": ["a", "\ud800"]}"#.to_string(), "request", "value 2 is not read as one: "),
+            ("{\"query\": \"select $1\", \"values\": [true, \"a\nb\", 1]}".to_string(), "request", "value 2 is not read as one: control character"),
+            (r#"{"query": "select $1", "values": [1, 2,]}"#.to_string(), "request", "value 3 is not read as one: trailing comma"),
+            (r#"{"query": "select $1", "values": [1, 2], "max_rows": 1e400}"#.to_string(), "request", "the body must be"),
+            (r#"{"values": 5, "query": [NaN]}"#.to_string(), "request", "the body must be"),
+            (r#"{"query": "select $1", "values": [1, 2]"#.to_string(), "request", "the body must be"),
+            (r#"{"query": "select $1", "values": [1, 2"#.to_string(), "request", "the body must be"),
             (body("select $1", serde_json::json!([])), "question", "the question names $1, and no value was sent with it"),
             (body("select $1 + $2", serde_json::json!([1])), "question", "the question names $2, and 1 value was sent with it"),
             (body("select $1", serde_json::json!([1, 2])), "question", "does not name value 2"),
