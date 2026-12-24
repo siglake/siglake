@@ -11,13 +11,21 @@
 //! stretch of time, so nearly all of those rows are in files that end before
 //! the hundredth latest row begins.
 //!
-//! [`NewestFirst`] is the rule that sees such a query: a sort by the time
-//! column alone (`timestamp`, or the same time as `timestamp_ns`), either
-//! way, with a limit, over a scan whose filters the table answers by
-//! itself, or over what a projection makes of that scan's rows one for one. It leaves the sort where it is and puts
+//! [`NewestFirst`] is the rule that sees such a query: a sort that goes
+//! first by the time column (`timestamp`, or the same time as
+//! `timestamp_ns`), either way, with a limit, over a scan whose filters the
+//! table answers by itself, or over what a projection makes of that scan's
+//! rows one for one. It leaves the sort where it is and puts
 //! [`NewestRows`] in the table's place: the same table, told how many rows
 //! the sort keeps and from which end, so that its scan leaves out the files
 //! none of them can be in.
+//!
+//! What the sort goes by after the time (`ORDER BY timestamp DESC, span_id`)
+//! chooses among rows of one time and moves none past a row of another. So
+//! the rows it keeps are among those at or past the time that the last row
+//! kept has, as without it; but which of the rows at that very time they
+//! are, their times do not tell, and the scan returns all of them
+//! ([`Newest::finer`]).
 //!
 //! One filter the table does not answer by itself is seen through: a bound
 //! of the time to the nanosecond whose number is inside a microsecond,
@@ -91,8 +99,8 @@ impl NewestFirst {
     /// this rule is for.
     fn narrowed(&self, sort: &Sort) -> Result<Option<LogicalPlan>> {
         let Some(rows) = sort.fetch else { return Ok(None) };
-        // By a time column and nothing else.
-        let [key] = sort.expr.as_slice() else { return Ok(None) };
+        // By a time column first, and then by whatever it is.
+        let [key, then @ ..] = sort.expr.as_slice() else { return Ok(None) };
         let Expr::Column(column) = &key.expr else { return Ok(None) };
         if !is_a_time(&column.name) {
             return Ok(None);
@@ -148,7 +156,7 @@ impl NewestFirst {
         if !kept.iter().all(|part| bounds.contains(part)) || !bounds.iter().all(|bound| kept.contains(bound)) {
             return Ok(None);
         }
-        let newest = Newest { rows: rows as u64, latest: !key.asc, finer: column.name == col::TIMESTAMP_NS };
+        let newest = Newest { rows: rows as u64, latest: !key.asc, finer: !then.is_empty() || (column.name == col::TIMESTAMP_NS && table.counts_coarser()) };
         let source = provider_as_source(Arc::new(NewestRows { table: table.clone(), newest }));
         let mut input = LogicalPlan::TableScan(TableScan { source, ..scan.clone() });
         if let Some(filter) = checked {
@@ -232,6 +240,67 @@ mod tests {
         assert!(!hands_on_the_time(&projected(vec![named(col::TIMESTAMP).alias(col::TIMESTAMP_NS)]), &nanos));
         assert!(!hands_on_the_time(&projected(vec![named(col::TIMESTAMP)]), &nanos));
         assert!(is_a_time(col::TIMESTAMP) && is_a_time(col::TIMESTAMP_NS) && !is_a_time(col::OBSERVED_TIMESTAMP_NS));
+    }
+
+    /// A list by the time and then by another column is the list a reader
+    /// that looks through every row gives, row for row. The tables are of
+    /// 1,200 rows in three files, in row groups of fifty: 40 rows and more
+    /// have one time to the nanosecond, spread over row groups and files;
+    /// others are apart by a hundred nanoseconds, which `timestamp` does
+    /// not tell. No two texts are alike, so each order is of one list.
+    ///
+    /// In the first table a file's row groups each span the whole of the
+    /// file's fifteen seconds, five of them the next file's too. In the
+    /// second the rows are written in the order of their times.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_list_by_the_time_and_then_by_another_column_is_the_list_of_every_row() {
+        use siglake::batch::Shape;
+        use siglake::parquet_out::ParquetOptions;
+
+        use crate::short::tests::{made_with_fields, put_as, records_at};
+        use crate::{Engine, Options};
+
+        let second = |n: usize| 1_700_000_000_000_000_000 + n as i64 * 1_000_000_000;
+        let mixed = move |i: usize| second(i / 400 * 10 + i * 7 % 15) + (i % 3 / 2) as i64 * 100;
+        let in_order = move |i: usize| second(i / 60) + (i % 60 / 40) as i64 * 100;
+        let times: [(&str, &(dyn Fn(usize) -> i64 + Sync)); 2] = [("mixed", &mixed), ("in-order", &in_order)];
+        for (name, at) in times {
+            let dir = std::env::temp_dir().join(format!("siglake-newest-then-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (location, store, mut table) = made_with_fields(&dir, "logs").await;
+            for file in 0..3 {
+                let how = ParquetOptions { row_group_rows: 50, map_page_rows: 5, ..ParquetOptions::default() };
+                put_as(&store, &mut table, &format!("f{file}"), &records_at(file * 400, 400, "prompt", at), Shape::Otel, true, &how).await;
+            }
+            let opened = |options: Options| Engine::with_catalog(&[("logs".to_string(), location.clone())], &options, None).unwrap();
+            // The reader that reads every row, the one that goes by what footers say, and the one that reads the times first.
+            let every = opened(Options { newest_first: false, ..Options::default() });
+            let short = [opened(Options { read_times: false, ..Options::default() }), opened(Options { read_times_from_bytes: 0, ..Options::default() })];
+            let mut conditions: Vec<String> = ["", "where service_name = 'svc-1'", "where word_terms(body, 'answered')", "where log_attributes['model'] = 'm1'", "where service_name <> 'svc-1'"].map(String::from).into();
+            conditions.push(format!("where timestamp_ns >= {} and timestamp_ns < {}", second(8), second(17)));
+            conditions.push(format!("where service_name = 'svc-2' and timestamp_ns >= {} and timestamp_ns < {}", second(8) + 50, second(17) + 50));
+            let mut fewer = [0; 2];
+            for condition in &conditions {
+                for (time, way) in [("timestamp", "desc"), ("timestamp", ""), ("timestamp_ns", "desc"), ("timestamp_ns", "")] {
+                    for then in ["body", "body desc", "log_attributes['tool'] desc, upper(body)", "timestamp_ns desc, body"] {
+                        for limit in ["1", "5", "45 offset 30"] {
+                            let sql = format!("select timestamp_ns, body from logs {condition} order by {time} {way}, {then} limit {limit}");
+                            let wanted = every.run(&sql).await.unwrap();
+                            let rows = |answer: &crate::Answer| serde_json::from_str::<serde_json::Value>(&answer.to_json().unwrap()).unwrap()["rows"].clone();
+                            assert_eq!(rows(&wanted).as_array().unwrap().len(), if limit.len() == 1 { limit.parse().unwrap() } else { 45 }, "{name}: {sql}");
+                            for (which, reader) in short.iter().enumerate() {
+                                let given = reader.run(&sql).await.unwrap();
+                                assert_eq!(rows(&given), rows(&wanted), "{name}, reader {which}: {sql}");
+                                fewer[which] += u32::from(given.stats["rows_to_read"].as_u64() < wanted.stats["rows_to_read"].as_u64());
+                            }
+                        }
+                    }
+                }
+            }
+            // That it was the short way: of the 240 questions a table answers by itself, those that read fewer rows.
+            assert!(fewer[0] >= 144 && fewer[1] >= 144, "{name}: {fewer:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// The filter DataFusion keeps over a scan is seen through where it is

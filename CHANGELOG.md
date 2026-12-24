@@ -24,6 +24,13 @@
   `siglake retention` told it, which needs the store the tables are in.
   The reader does not set it.
 
+### Changed
+
+- **The newest rows in an order that is settled are found as quickly as in
+  one that is not.** `order by timestamp desc, span_id limit 100` read
+  every row the conditions left, where `order by timestamp desc limit 100`
+  reads those of a few row groups. Both now do.
+
 ## 1.0.2, not yet released
 
 ### Moving from 1.0.1

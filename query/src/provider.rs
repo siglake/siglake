@@ -654,11 +654,11 @@ impl LogsTable {
         self.schema.index_of(name).expect("a column of the logs table")
     }
 
-    /// Whether the sort `newest` is of tells apart rows that are at one
-    /// time in the table's time column: it goes by `timestamp_ns`, and the
-    /// column counts in a coarser unit, or in one that is not known.
-    fn tells_apart(&self, newest: Newest) -> bool {
-        newest.finer && self.time_unit_ns() != Some(1)
+    /// Whether the table's time column counts in a coarser unit than the
+    /// nanosecond, or in one that is not known: a sort by `timestamp_ns`
+    /// then tells apart rows that are at one time in it.
+    pub(crate) fn counts_coarser(&self) -> bool {
+        self.time_unit_ns() != Some(1)
     }
 
     /// Nanoseconds to one unit of the time column, in which a footer gives a
@@ -1004,7 +1004,7 @@ impl LogsTable {
         };
         let before = units.len();
         let unit_ns = self.time_unit_ns().unwrap_or(1);
-        let apart = self.tells_apart(newest);
+        let apart = newest.finer;
         let mut slots: Vec<Option<Unit>> = units.into_iter().map(Some).collect();
         let mut wave: Vec<Unit> = order.into_iter().map(|at| slots[at].take().expect("each row group once")).collect();
         let mut unread = wave.split_off(first);
@@ -3713,10 +3713,11 @@ pub(crate) struct Newest {
     pub rows: u64,
     /// The latest: the query sorts by time, descending.
     pub latest: bool,
-    /// The sort goes by `timestamp_ns`, the time to the nanosecond, and
-    /// not by the table's time column. Where that column counts in a
-    /// coarser unit, rows at one time of it are not ties to the sort:
-    /// which of them it keeps, their times in that column do not tell.
+    /// Rows at one time of the table's time column are not ties to the
+    /// sort: which of them it keeps, their times in that column do not
+    /// tell. It goes by `timestamp_ns`, the time to the nanosecond, where
+    /// that column counts in a coarser unit; or it goes on by another
+    /// column after the time.
     pub finer: bool,
 }
 
@@ -4231,7 +4232,7 @@ impl LogsTable {
                         let before = checked.len() + keyed_units.len();
                         // As many rows as are kept are in hand at the bound or past it. Where rows at
                         // the bound are ties, only what goes past it can still hold a row kept.
-                        let apart = self.tells_apart(newest);
+                        let apart = newest.finer;
                         checked = beside_the_bound(self.paged(checked).await?, newest, read.bound, apart);
                         keyed_units = beside_the_bound(self.paged(keyed_units).await?, newest, read.bound, apart);
                         self.work.row_groups_out_of_reach.fetch_add((before - checked.len() - keyed_units.len()) as u64, Relaxed);

@@ -107,7 +107,8 @@ use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 /// What was read when a question was planned to find the rows a scan
 /// reads: beside each row group of that scan. A row group so marked whose
 /// times were read is cut to its rows at or past `bound`, and holds one.
-/// Under a sort by the time to the nanosecond the scan is given row
+/// Under a sort that tells rows of one time apart, by the time to the
+/// nanosecond or by another column after it, the scan is given row
 /// groups beside those, marked the same and counted here, of which it
 /// reads rows short of the bound too, under the sort's own word: the ones
 /// left unread, their pages that reach the bound, and the ones given as
@@ -126,12 +127,12 @@ pub(crate) struct TimesRead {
     pub bound: i64,
     pub unit_ns: i64,
     pub latest: bool,
-    /// Under a sort by the time to the nanosecond: row groups that reach
+    /// Under a sort that tells rows of one time apart: row groups that reach
     /// the bound and go no further, given to the scan with their times
     /// unread, and row groups read that hold more rows at the bound or
     /// past it than the sort keeps, some of those at it not held, given to
-    /// the scan as they were read. Under a sort by the table's time both
-    /// are 0.
+    /// the scan as they were read. Under a sort by the table's time alone
+    /// both are 0.
     pub unread_at_bound: u64,
     pub whole_at_bound: u64,
 }
@@ -1142,7 +1143,7 @@ mod tests {
     }
 
     /// No times are read where the footers' bound is not gone by either: a
-    /// sort by the time and then by something else, and a question with a
+    /// sort by something else and then by the time, and a question with a
     /// comparison each row is read for, alone and beside one an index
     /// answers and an attribute the files' keys name. The plan of each is,
     /// word for word, the one a reader told not to read the times makes.
@@ -1151,7 +1152,7 @@ mod tests {
         let (_dir, at) = logs("unknown", 50, spread).await;
         let (reads, reads_none) = (always(), Options { read_times: false, ..Options::default() });
         let asked = [
-            "select timestamp_ns from logs order by timestamp_ns desc, body limit 5",
+            "select timestamp_ns from logs order by service_name, timestamp_ns desc limit 5",
             "select timestamp_ns from logs where service_name = 'svc-1' and log_attributes['model'] = 'm1' and log_attributes['prompt'] like '%a%' order by timestamp_ns desc limit 5",
             "select timestamp_ns from logs where log_attributes['prompt'] like '%a%' order by timestamp_ns desc limit 5",
         ];

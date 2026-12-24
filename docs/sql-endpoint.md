@@ -1152,6 +1152,13 @@ and earlier) is read as it is: its numbers and booleans are text in the map
 of the set's name, the three maps beside it are null, and `attribute()`
 reads it like any other.
 
+**The newest rows**, or the oldest, are found without reading the others:
+`order by timestamp desc limit 100`, by `timestamp_ns` as well, with
+conditions an index or the time answers. Rows of one time come in no order
+of their own, and may come in another the next time. A second column to
+order by settles it, `order by timestamp_ns desc, span_id`, and costs no
+more than the rows that share the last time kept: all of those are read.
+
 **Digests.** `md5(body)` gives text, 32 hexadecimal digits. `sha224`,
 `sha256`, `sha384` and `sha512` give binary, which JSON and CSV show as
 lowercase hex; `encode(sha256(body), 'hex')` is text in SQL too, to
