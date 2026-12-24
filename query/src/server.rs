@@ -1646,6 +1646,30 @@ impl Endpoint {
         Work::on(self.questions.get(), work)
     }
 
+    /// A question of `workspaces` begun, with its place among those under
+    /// way, or what is said to one that has none. Its workspace's own limit
+    /// before the reader's: a question over that is told so, and takes none
+    /// of the places the reader has for every workspace.
+    fn placed(&self, workspaces: &[String]) -> Result<Question, Box<Response<Body>>> {
+        let busy = |status, why: String| {
+            let mut response = unanswered(status, "busy", why);
+            response.headers_mut().insert("retry-after", hyper::header::HeaderValue::from_static("1"));
+            Box::new(response)
+        };
+        let places = match self.held_to.as_ref().map(|held_to| self.served.place(workspaces, held_to)).transpose() {
+            Ok(places) => places.flatten(),
+            Err(NoPlace { workspace, most }) => {
+                self.served.refused.fetch_add(1, Relaxed);
+                return Err(busy(StatusCode::TOO_MANY_REQUESTS, format!("{most} questions of the workspace {workspace:?} are being answered, as many as may be at once: ask again")));
+            }
+        };
+        let Some(mut question) = self.served.begin(self.limits.at_once) else {
+            return Err(busy(StatusCode::SERVICE_UNAVAILABLE, "as many questions are being answered as may be at once: ask again".into()));
+        };
+        question.places = places;
+        Ok(question)
+    }
+
     /// [`Endpoint::begin`], of the work of a question whose words are `text`:
     /// known from then on, should it not end when its asker is gone.
     /// `aside` takes it out of the questions under way.
@@ -1827,13 +1851,33 @@ where
                 if let Err(why) = tokens.check_all(bearer.as_deref(), Right::Ask, workspaces.iter().map(String::as_str)) {
                     return Ok(denied(why));
                 }
-                may = Some(workspaces);
+                may = Some(workspaces.clone());
             }
-            match endpoint.begin(async move { engine.described(&name, may.as_deref()).await }).await {
-                Err(err) => task_ended(err),
+            // It reads the store, and the catalog too, each time it is asked: so it is bounded as a
+            // question is, by a place among those under way and by a question's time, and counted as one.
+            let mut question = match endpoint.placed(&workspaces) {
+                Ok(question) => question,
+                Err(none) => return Ok(*none),
+            };
+            let text = format!("DESCRIBE {}", siglake_client::ask::quoted(&name));
+            let work = endpoint.begin_asked(text, None, async move { engine.described(&name, may.as_deref()).await });
+            let within = limits.time.unwrap_or(Duration::MAX);
+            let said = match tokio::time::timeout(within, work).await {
+                Ok(Ok(said)) => said,
+                Ok(Err(err)) => return Ok(task_ended(err)),
+                Err(_) => Err(Unanswered::Time(within)),
+            };
+            question.came_to(&said);
+            match said {
                 // The key and its meaning are those `siglake retention` prints.
-                Ok(Ok((table, retention))) => reply(StatusCode::OK, "application/json", json!({"name": table.name, "workspace": table.workspace, "table": table.table, "retention_seconds": retention.seconds()}).to_string()),
-                Ok(Err(why)) => not_answered(why),
+                Ok((table, retention)) => {
+                    question.answered();
+                    reply(StatusCode::OK, "application/json", json!({"name": table.name, "workspace": table.workspace, "table": table.table, "retention_seconds": retention.seconds()}).to_string())
+                }
+                Err(why) => {
+                    served.count(&why);
+                    not_answered(why)
+                }
             }
         }
         (&Method::POST, "/api/v1/sql") | (&Method::POST, "/api/v1/explain") => {
@@ -1925,24 +1969,10 @@ where
                     Err(_) => unanswered(StatusCode::GATEWAY_TIMEOUT, "time", "the plan was given up, as long as it might take"),
                 });
             }
-            // Its workspace's own limit before the reader's: a question over that is told so,
-            // and takes none of the places the reader has for every workspace.
-            let places = match held_to.as_ref().map(|held_to| served.place(&workspaces, held_to)).transpose() {
-                Ok(places) => places.flatten(),
-                Err(NoPlace { workspace, most }) => {
-                    served.refused.fetch_add(1, Relaxed);
-                    let why = format!("{most} questions of the workspace {workspace:?} are being answered, as many as may be at once: ask again");
-                    let mut response = unanswered(StatusCode::TOO_MANY_REQUESTS, "busy", why);
-                    response.headers_mut().insert("retry-after", hyper::header::HeaderValue::from_static("1"));
-                    return Ok(response);
-                }
+            let mut question = match endpoint.placed(&workspaces) {
+                Ok(question) => question,
+                Err(none) => return Ok(*none),
             };
-            let Some(mut question) = served.begin(limits.at_once) else {
-                let mut response = unanswered(StatusCode::SERVICE_UNAVAILABLE, "busy", "as many questions are being answered as may be at once: ask again");
-                response.headers_mut().insert("retry-after", hyper::header::HeaderValue::from_static("1"));
-                return Ok(response);
-            };
-            question.places = places;
             if form != Form::Whole {
                 return Ok(streamed(&endpoint, question, asked, form, after, closing).await);
             }
@@ -2232,6 +2262,51 @@ mod tests {
         assert_eq!(sent(&closed, Request::get("/api/v1/tables/logs"), "").await.0, StatusCode::UNAUTHORIZED);
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What one table says is read of the store, and of the catalog, each
+    /// time it is asked: it takes a place among the questions, and no
+    /// longer than one may take.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_is_told_of_in_a_questions_place_and_in_its_time() {
+        // A catalog that takes the call and says nothing.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let catalog = || siglake::catalog::Catalog::postgres(&format!("postgres://siglake@127.0.0.1:{}/none", silent.local_addr().unwrap().port()));
+        let of = |limits: Limits, held_to| Endpoint::held_to(Arc::new(Engine::with_catalog(&[], &crate::Options::default(), Some(catalog())).unwrap()), None, true, limits, held_to);
+        let asks = |name: &str| Request::get(format!("{ONE_TABLE}{name}"));
+        let endpoint = of(Limits { time: Some(Duration::from_millis(1500)), at_once: Some(1), ..Limits::default() }, None);
+        let first = tokio::spawn({
+            let (endpoint, asks) = (endpoint.clone(), asks("acme.logs"));
+            async move { (Instant::now(), sent(&endpoint, asks, "").await) }
+        });
+        while metric(&endpoint, "siglake_query_questions_under_way") == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let response = handle(endpoint.clone(), asks("acme.logs").body(Full::new(Bytes::new())).unwrap()).await.unwrap();
+        assert_eq!((response.status(), response.headers().get("retry-after").map(|after| after.as_bytes())), (StatusCode::SERVICE_UNAVAILABLE, Some(&b"1"[..])));
+        assert_eq!(whole(&endpoint, r#"{"query": "select 1"}"#).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        let (began, (status, reply)) = first.await.unwrap();
+        assert_eq!((status, serde_json::from_str::<Value>(&reply).unwrap()["kind"].as_str()), (StatusCode::GATEWAY_TIMEOUT, Some("time")), "{reply}");
+        assert!(began.elapsed() < Duration::from_secs(20), "given up after {:?}", began.elapsed());
+        settled(&endpoint).await;
+        let counted = |what: &str| metric(&endpoint, &format!("siglake_query_questions{what}"));
+        assert_eq!((counted("_under_way"), counted(""), counted("_failed"), counted("_refused"), counted("_out_of_time")), (0, 1, 1, 2, 1));
+
+        // One workspace's place, which another's is not in the way of.
+        let (path, held_to) = held_to("one-table", r#"{"workspaces": {"acme": {"questions_at_once": 1}}}"#);
+        let endpoint = of(Limits { time: Some(Duration::from_millis(1500)), ..Limits::default() }, Some(held_to));
+        let first = tokio::spawn({
+            let (endpoint, asks) = (endpoint.clone(), asks("acme.logs"));
+            async move { sent(&endpoint, asks, "").await.0 }
+        });
+        while metric(&endpoint, "siglake_query_questions_under_way") == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let (status, reply) = sent(&endpoint, asks("acme.traces"), "").await;
+        assert!(status == StatusCode::TOO_MANY_REQUESTS && reply.contains("\"busy\"") && reply.contains("acme"), "{status}: {reply}");
+        assert_eq!(sent(&endpoint, asks("other.logs"), "").await.0, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(first.await.unwrap(), StatusCode::GATEWAY_TIMEOUT);
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// The status and the reply to a question whose answer is sent whole.
