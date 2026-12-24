@@ -557,8 +557,9 @@ impl LogsTable {
     /// Whether nothing under way holds anything of the table, a question or
     /// what one left to be done after it: then what is held of it stays as
     /// it is until a question names it again or a later version is found.
-    pub(crate) fn still(self: &Arc<Self>) -> bool {
-        [Arc::strong_count(self), Arc::strong_count(&self.indexes), Arc::strong_count(&self.footers), Arc::strong_count(&self.packs)] == [1; 4] && self.footers.still()
+    /// `kept_by`: how many hold the table while nothing is under way.
+    pub(crate) fn still(self: &Arc<Self>, kept_by: usize) -> bool {
+        [Arc::strong_count(self), Arc::strong_count(&self.indexes), Arc::strong_count(&self.footers), Arc::strong_count(&self.packs)] == [kept_by, 1, 1, 1] && self.footers.still()
     }
 
     /// Answer from `loaded` from now on, if it is a later version than the

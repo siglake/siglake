@@ -58,7 +58,8 @@ pub struct Registry {
     metadata_bytes: AtomicU64,
     own_bytes: AtomicU64,
     /// The tables that may hold something else than when they were last
-    /// measured: those a question has named since, or still holds.
+    /// measured: those a question has named since, or still holds, and those
+    /// a later version was found of.
     touched: Mutex<Vec<Arc<Kept>>>,
     /// How many have been let go of.
     let_go: AtomicU64,
@@ -189,7 +190,8 @@ impl Registry {
     /// By a settling alone, of which there is one at a time.
     pub(crate) fn measure(&self, tables: &[Arc<Kept>]) {
         for one in tables {
-            if !one.table.still() {
+            // One the reader was started with is held by the context questions are asked in as well.
+            if !one.table.still(if one.found.is_some() { 1 } else { 2 }) {
                 self.touch(one);
             }
             let counted = [(&one.metadata_bytes, &self.metadata_bytes, one.table.metadata_bytes()), (&one.own_bytes, &self.own_bytes, if one.found.is_some() { one.table.own_bytes() } else { 0 })];

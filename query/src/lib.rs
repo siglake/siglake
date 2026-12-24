@@ -1533,14 +1533,19 @@ impl Engine {
                 tokio::time::sleep(every).await;
                 let all = tables.all();
                 let moved = Engine::moved(&all).await;
-                for ((name, table), moved) in all.iter().map(|kept| (&kept.name, &kept.table)).zip(moved) {
+                for (kept, moved) in all.iter().zip(moved) {
+                    let (name, table) = (&kept.name, &kept.table);
                     let looked = match moved {
                         Ok(true) => table.follow().await,
                         Ok(false) => Ok(None),
                         Err(err) => Err(err),
                     };
                     match looked {
-                        Ok(_) => {
+                        Ok(newer) => {
+                            // It may hold more files than when it was last measured.
+                            if newer.is_some() {
+                                tables.touch(kept);
+                            }
                             if unseen.remove(name.as_str()).is_some() {
                                 eprintln!("table {name}: looked for a newer version again");
                             }
