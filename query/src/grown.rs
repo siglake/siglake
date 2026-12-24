@@ -193,8 +193,9 @@ impl Run {
         let Some(part) = self.seen.parts.get(partition) else { return Ok(()) };
         let held = part.held();
         rows.into_iter().for_each(|rows| part.given(rows));
-        // Its table has not grown since it had room for that.
-        if turn.left > 0 && turn.held == held {
+        // Its table has not grown since it had room for that. At its end it is to
+        // have room for all it holds, which is another matter.
+        if rows.is_some() && turn.left > 0 && turn.held == held {
             turn.left -= 1;
             return Ok(());
         }
@@ -324,6 +325,30 @@ mod tests {
     }
 
     const MANY: &str = "select count(*) c, sum(k) k, max(n) n from (select value * 7919 % 4000037 k, count(*) n from range(0, 6000000) group by 1)";
+
+    #[tokio::test]
+    async fn a_part_asks_for_all_it_holds_at_its_end_though_its_turn_is_not_over() {
+        let left = Left::of(50 * MIB, 0, 32 * MIB, || 0, || {});
+        let task = SessionContext::new().task_ctx();
+        let seen = Arc::new(Seen { pool: task.memory_pool().clone(), parts: vec![Part::default()] });
+        let run = Run { grouping: crate::held::with_memory(&task, seen.clone()), seen, input: task, rooms: vec![Mutex::default()] };
+        let part = &run.seen.parts[0];
+        // It holds 40 MiB, of which a list of 4 may be full again.
+        part.rows.store(1_000_000, Relaxed);
+        part.grows(4 << 20);
+        part.held.store(40 << 20, Relaxed);
+        part.rows.store(3_000_000, Relaxed);
+        let (rows, mut turn) = (RecordBatch::new_empty(Arc::new(arrow::datatypes::Schema::empty())), Turn::default());
+        run.turn(0, &mut turn, Some(&rows), &left).await.unwrap();
+        assert_eq!((left.promised(), turn.left), (4 * MIB * TIMES, TURN));
+        run.turn(0, &mut turn, Some(&rows), &left).await.unwrap();
+        assert_eq!((left.promised(), turn.left), (4 * MIB * TIMES, TURN - 1));
+        // There is room for that beside what another was promised, and none for all it holds.
+        let other = left.room("a list", 15 * MIB).unwrap();
+        assert!(run.turn(0, &mut turn, None, &left).await.is_err());
+        drop(other);
+        run.turn(0, &mut turn, None, &left).await.unwrap();
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_parts_of_a_grouping_take_turns_where_there_is_no_room_for_all_at_once() {
