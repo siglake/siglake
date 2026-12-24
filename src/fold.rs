@@ -448,7 +448,27 @@ struct Read {
     window: Window,
     path: Arc<str>,
     /// Its part of what may be fetched and not yet read.
-    ahead: Option<OwnedSemaphorePermit>,
+    ahead: Option<Ahead>,
+}
+
+/// One row group's part of what may be fetched and not yet read.
+struct Ahead {
+    _permit: OwnedSemaphorePermit,
+    /// The row groups that hold a part, counted for a test.
+    #[cfg(test)]
+    held: Arc<AtomicU64>,
+}
+
+/// Off the count before the permit is given back, as a value's own drop runs
+/// before its fields': whoever waits for the permit counts this one no more.
+/// The permits themselves do not tell. One gives its room back first and lets
+/// go of the semaphore after that, so for a moment the next is seen beside
+/// it, more often the busier the machine.
+#[cfg(test)]
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.held.fetch_sub(1, Relaxed);
+    }
 }
 
 /// One file of a fold, built and not yet stored.
@@ -717,6 +737,8 @@ async fn fold_as(store: &Store, sources: &[MergeSource], footers: &[Arc<ParquetM
     let mib = |bytes: u64| bytes.div_ceil(1 << 20).max(1) as u32;
     let most_ahead = mib(sizes.file_bytes as u64);
     let ahead = Arc::new(Semaphore::new(most_ahead as usize));
+    #[cfg(test)]
+    let held: Arc<AtomicU64> = Default::default();
     let fetching = async {
         for (source, footer) in sources.iter().zip(footers) {
             let path: Arc<str> = Arc::from(source.file.path.as_str());
@@ -728,9 +750,13 @@ async fn fold_as(store: &Store, sources: &[MergeSource], footers: &[Arc<ParquetM
                 let (bytes, ahead) = match &source.kept {
                     Some((data, _)) => (data.slice(span.start as usize..span.end as usize), None),
                     None => {
-                        let taken = ahead.clone().acquire_many_owned(mib(span.end - span.start).min(most_ahead)).await?;
+                        let taken = Ahead {
+                            _permit: ahead.clone().acquire_many_owned(mib(span.end - span.start).min(most_ahead)).await?,
+                            #[cfg(test)]
+                            held: held.clone(),
+                        };
                         #[cfg(test)]
-                        how.room.most_ahead.fetch_max(Arc::strong_count(&ahead) as u64 - 1, Relaxed);
+                        how.room.most_ahead.fetch_max(held.fetch_add(1, Relaxed) + 1, Relaxed);
                         (store.store.get_range(&key, span.clone()).await.with_context(|| format!("fetch row group {group} of {path}"))?, Some(taken))
                     }
                 };
