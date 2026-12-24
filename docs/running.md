@@ -418,7 +418,8 @@ spreads connections and not requests. Told to stop (SIGTERM), a server takes
 no more connections, answers what is under way, writes what its log holds to
 the table and ends. A request that fills many files by itself is written to
 its last row first ("A request that is more than one file"), which was 45 s
-for the longest of those that were tried.
+for the longest of those that were tried. What it says while it waits is under
+"Stopping and starting again".
 
 ### Small requests, and a log on a network volume
 
@@ -2600,7 +2601,7 @@ that server's three merges, of 10.0 to 11.0 million records each, ended
 833 to 981 s after they began, and while only they ran it held 9.6 to
 9.9 GiB from first to last. That is 32,000 records a second put together
 where 393,000 a second come in. A stop waits for a merge under way, as
-it does for any merge: a server told to stop a minute after its load,
+it does for any merge, and says so in the log: a server told to stop a minute after its load,
 its first merge (of 11.0 million records) under way, stopped 1,013 s
 later with that merge committed and the other files as they were; with
 none under way it took a second.
@@ -4030,6 +4031,25 @@ on Kubernetes the volume follows the pod's name. It knows again the
 requests it had taken, those in the log and those it committed in the
 twenty minutes before, and does not take one of them twice ("Requests sent
 again").
+
+From the moment it is told, a server begins no merge: the commits one would
+have taken stay in the table as they are, and are planned again when a server
+or a compactor next has the table. A merge of fresh commits that is under way
+is waited for. A stop that takes longer than two seconds says in the log what
+it still waits for, then and every ten seconds after, by the server's own
+figures; each table that waits for its merges says so by name, with how many
+rows they are of, and again when they have ended; and the last line but one is
+how long the stop took:
+
+```
+the table at s3://bucket/acme/logs waits for 1 merge of 5240000 rows to end before it is let go: what a merge under way makes is put in the table, and no other is begun. Its commits are made
+stopping for 2 s: waits for 1 merge under way or waiting for its place
+the table at s3://bucket/acme/logs: the merges it waited for have ended, after 5.8 s
+stopped, 6.1 s after it was told to: every table is let go
+```
+
+A store that refuses a table's files keeps a stop waiting for as long as it
+does, and the lines say that too.
 
 A server's name among a table's writers (`--writer`, the host's name by
 default) is on its commits: two servers must not share one.

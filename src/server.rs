@@ -2159,6 +2159,78 @@ async fn within<T>(until: Option<tokio::time::Instant>, waited: impl std::future
 /// has been told to stop.
 const LEAVE: Duration = Duration::from_secs(10);
 
+/// What a server that was told to stop waits for now, by its own figures:
+/// `answering` while its request threads have not ended. `refused` is how
+/// many tries of an upload had failed when it was told.
+fn waits_for(m: &Metrics, answering: bool, refused: u64) -> String {
+    let count = |n: u64, one: &str, more: &str| (n > 0).then(|| format!("{n} {}", if n == 1 { one } else { more }));
+    let (uploads, refused) = (m.uploads_in_flight.load(Relaxed), m.upload_retries.load(Relaxed).saturating_sub(refused));
+    let waits: Vec<String> = [
+        answering.then(|| "the requests under way to be answered".to_string()),
+        count(m.queue_depth.load(Relaxed), "segment of requests to be written", "segments of requests to be written"),
+        count(uploads, "file on its way to the store", "files on their way to the store").map(|files| match refused {
+            0 => files,
+            refused => format!("{files} (which failed {refused} tries since: a file the store refuses is tried until it is taken, and the log, where there is one, has its rows)"),
+        }),
+        count(m.uncommitted_batches.load(Relaxed), "batch of rows to be committed", "batches of rows to be committed"),
+        count(m.merges_in_flight.load(Relaxed), "merge under way or waiting for its place", "merges under way or waiting for their place"),
+        count(m.old_merges_in_flight.load(Relaxed), "merge of old files to be ended where it is", "merges of old files to be ended where they are"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    match waits.is_empty() {
+        true => "the last writes to the tables".to_string(),
+        false => waits.join(", "),
+    }
+}
+
+/// Says in the log what a server that was told to stop still waits for, two
+/// seconds in and every ten after that, until this is let go of. A stop
+/// takes as long as what is under way does, which may be a merge of many
+/// rows or a store that takes no file, and said nothing meanwhile.
+struct StopSays {
+    /// Whether the request threads have ended, and whether the stop has.
+    told: Arc<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StopSays {
+    fn begin(metrics: Arc<Metrics>, first: Duration, then: Duration, mut say: impl FnMut(String) + Send + 'static) -> StopSays {
+        let told = Arc::new((std::sync::Mutex::new((false, false)), std::sync::Condvar::new()));
+        let (theirs, refused, began) = (told.clone(), metrics.upload_retries.load(Relaxed), Instant::now());
+        let thread = std::thread::Builder::new().name("stop-says".into()).spawn(move || {
+            let mut next = first;
+            let mut told = theirs.0.lock().expect("how far the stop is");
+            while !told.1 {
+                let waits = next.saturating_sub(began.elapsed());
+                if waits.is_zero() {
+                    say(format!("stopping for {:.0} s: waits for {}", began.elapsed().as_secs_f64(), waits_for(&metrics, !told.0, refused)));
+                    next += then;
+                    continue;
+                }
+                told = theirs.1.wait_timeout(told, waits).expect("how far the stop is").0;
+            }
+        });
+        StopSays { told, thread: thread.ok() }
+    }
+
+    /// The request threads have ended.
+    fn answered(&self) {
+        self.told.0.lock().expect("how far the stop is").0 = true;
+    }
+}
+
+impl Drop for StopSays {
+    fn drop(&mut self) {
+        self.told.0.lock().expect("how far the stop is").1 = true;
+        self.told.1.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// `age`, up to a tenth either side.
 fn about(age: Duration) -> Duration {
     use std::hash::{BuildHasher, Hasher};
@@ -3258,16 +3330,23 @@ pub fn run_serve(mut args: ServeArgs) -> Result<()> {
         Ok::<_, anyhow::Error>(())
     })?;
 
+    let told = Instant::now();
     eprintln!("shutting down: sealing segments and flushing workers");
+    // No merge begins from here on: the stop would wait for it.
+    metrics.leaving.store(true, Relaxed);
+    let says = StopSays::begin(metrics.clone(), Duration::from_secs(2), Duration::from_secs(10), |said| eprintln!("{said}"));
     drop(conn_txs);
     for h in handles {
         let _ = h.join();
     }
+    says.answered();
     let named = tables.map(|tables| tables.shutdown());
     engine.shutdown()?;
     if let Some(named) = named {
         named?;
     }
+    drop(says);
+    eprintln!("stopped, {:.1} s after it was told to: every table is let go", told.elapsed().as_secs_f64());
     reporter.store(true, Relaxed);
     eprintln!("final: {}", serde_json::to_string(&metrics.snapshot())?);
     Ok(())
@@ -3619,6 +3698,33 @@ mod tests {
     /// was where an eighth of the memory is as much, an eighth of the
     /// memory where it is less, never under a segment a thread, and what
     /// it is told.
+    /// A server that was told to stop says what it still waits for, a while
+    /// in and every so often after that, and nothing once it has stopped.
+    #[test]
+    fn a_stop_that_takes_long_says_what_it_waits_for() {
+        let metrics = Arc::new(Metrics::default());
+        metrics.upload_retries.store(7, Relaxed);
+        assert_eq!(waits_for(&metrics, true, 7), "the requests under way to be answered");
+        assert_eq!(waits_for(&metrics, false, 7), "the last writes to the tables");
+        let (heard, said) = std::sync::mpsc::channel();
+        let says = StopSays::begin(metrics.clone(), Duration::from_millis(50), Duration::from_millis(50), move |line| heard.send(line).unwrap());
+        assert_eq!(said.recv_timeout(Duration::from_secs(10)).unwrap(), "stopping for 0 s: waits for the requests under way to be answered");
+        metrics.queue_depth.store(1, Relaxed);
+        metrics.uploads_in_flight.store(3, Relaxed);
+        metrics.upload_retries.store(12, Relaxed);
+        metrics.uncommitted_batches.store(2, Relaxed);
+        metrics.merges_in_flight.store(1, Relaxed);
+        says.answered();
+        let last = "1 segment of requests to be written, 3 files on their way to the store (which failed 5 tries since: a file the store refuses is tried until it is taken, and the log, where there is one, has its rows), 2 batches of rows to be committed, 1 merge under way or waiting for its place";
+        let until = Instant::now() + Duration::from_secs(10);
+        while !said.recv_timeout(Duration::from_secs(10)).unwrap().ends_with(&format!("waits for {last}")) {
+            assert!(Instant::now() < until);
+        }
+        drop(says);
+        // It has ended, and with it what it said by.
+        while said.recv().is_ok() {}
+    }
+
     #[test]
     fn the_requests_held_follow_the_memory_only_where_it_is_small() {
         // Sixteen threads and workers, segments of 32 MiB: 1,536 MiB on a

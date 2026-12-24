@@ -18,6 +18,9 @@ macro_rules! counters {
             /// The versions apart at upkeep's last look of each table, by
             /// the table's address: `upkeep_versions_apart` is their sum.
             pub versions_apart: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+            /// Whether the server was told to stop. No counter: it is here
+            /// because every table's committer has these.
+            pub leaving: AtomicBool,
         }
 
         /// A point-in-time copy of every counter, plus process CPU and memory.

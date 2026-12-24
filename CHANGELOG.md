@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.3, not yet released
+
+### Changed
+
+- **A server that is told to stop says what it waits for, and begins no
+  merge.** A stop waits for the merge a table has under way, which takes
+  seconds and for rows whose words are mostly their own minutes, and in
+  every release until now nothing in the log said so: a server that was
+  told to stop and did not was taken for one that hangs. The table's
+  committer also planned once more after its last commit, so a stop could
+  begin the merge it then waited for. Now none is begun from the moment the
+  server is told; what it would have taken is planned again when the table is
+  next open. A stop that takes more than two seconds says what it waits for,
+  then and every ten seconds, a table that waits for its merges says so by
+  name and when they have ended, and the log ends with how long the stop
+  took ("Stopping and starting again" in docs/running.md).
+
 ## 1.0.2, not yet released
 
 ### Moving from 1.0.1

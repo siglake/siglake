@@ -105,8 +105,9 @@ pub(crate) struct Merger {
     /// Whose commits are merged here: see [`Merger::take`].
     scope: Scope,
     /// The rows of the merges under way, those waiting for a place among
-    /// them.
+    /// them, and of these the rows of merges of old files.
     rows_under_way: u64,
+    old_rows_under_way: u64,
     /// What this merger last said of how it stands, in the figures that the
     /// mergers of a server's tables make up together: bytes held, writers
     /// left, old rows waiting, merges and old merges under way, their rows,
@@ -208,6 +209,11 @@ impl std::error::Error for Stopped {}
 /// where it is. It then waits as long again for what that had begun to
 /// send to be given up in the store ([`Store::uploads_settled`]).
 const END_WITHIN: Duration = Duration::from_secs(20);
+
+/// How long a table being closed waits for its merges before the log says
+/// that it does: one about to end, and one given up for want of its place,
+/// are no wait to speak of.
+const SAYS_AFTER: Duration = Duration::from_millis(500);
 
 /// How long a merge that failed is not made again: this long after it
 /// first fails, twice as long after each time more, and this at the most.
@@ -459,7 +465,7 @@ impl Merger {
         let least_for_positions = POSITIONS_BOUND_LEAST;
         #[cfg(test)]
         let least_for_positions = BOUND_LEAST_HERE.get();
-        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, stops: false, changed: false, scope: Scope::Own, rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), under_way: 0, old_under_way: 0, old_slot, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), need_said: Default::default(), slots, done_tx, done_rx, after: HashMap::new(), failed: 0, bound_for_positions: 0, least_for_positions, in_full: HashMap::new(), #[cfg(test)] told: Vec::new(), leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0 }
+        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, stops: false, changed: false, scope: Scope::Own, rows_under_way: 0, old_rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), under_way: 0, old_under_way: 0, old_slot, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), need_said: Default::default(), slots, done_tx, done_rx, after: HashMap::new(), failed: 0, bound_for_positions: 0, least_for_positions, in_full: HashMap::new(), #[cfg(test)] told: Vec::new(), leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0 }
     }
 
     /// Take the places for merged files being built, and for merges of old
@@ -856,7 +862,14 @@ impl Merger {
 
     /// Whether the table's files could be listed, and no merge that failed
     /// is being waited after: one that is, is not in this plan.
+    ///
+    /// None begins once the server was told to stop ([`Metrics::leaving`]):
+    /// the stop would wait for it, and the commits it would take are in the
+    /// table as they are and planned again at the next start.
     async fn plan_as(&mut self, table: &mut Table, waiting: Waiting) -> bool {
+        if self.metrics.leaving.load(Relaxed) {
+            return false;
+        }
         let listed = match table.list_files().await {
             Ok(listed) => listed,
             Err(err) => {
@@ -1028,6 +1041,7 @@ impl Merger {
         self.old_under_way += usize::from(task.old);
         self.rows_under_way += rows_of(&task);
         if task.old {
+            self.old_rows_under_way += rows_of(&task);
             self.old_need += need_of(&task);
             self.need_said.set(&self.old_need_all, self.old_need);
         }
@@ -1101,6 +1115,7 @@ impl Merger {
             self.old_under_way -= usize::from(task.old);
             self.rows_under_way = self.rows_under_way.saturating_sub(rows_of(&task));
             if task.old {
+                self.old_rows_under_way = self.old_rows_under_way.saturating_sub(rows_of(&task));
                 self.old_need = self.old_need.saturating_sub(need_of(&task));
                 self.need_said.set(&self.old_need_all, self.old_need);
             }
@@ -1224,13 +1239,44 @@ impl Merger {
 
     /// Wait for the merges under way and put their files in the table. No
     /// new merge begins. A merge of old files is not waited for: a server
-    /// that is stopping ends it where it is ([`Merger::end`]).
+    /// that is stopping ends it where it is ([`Merger::end`]). A wait that
+    /// lasts ([`SAYS_AFTER`]) is said as it begins, with what it is for, and
+    /// again when it is over: a merge of many rows takes seconds and one of
+    /// rows whose words are mostly their own minutes, and a server that is
+    /// told to stop and does not is otherwise taken for one that hangs.
     pub(crate) async fn drain(&mut self, table: &mut Table) {
+        let (began, mut said) = (tokio::time::Instant::now(), false);
         while self.under_way > self.old_under_way {
-            let Ok(first) = self.done_rx.recv_async().await else { break };
+            let ended = match said {
+                true => self.done_rx.recv_async().await,
+                false => match tokio::time::timeout_at(began + SAYS_AFTER, self.done_rx.recv_async()).await {
+                    Ok(ended) => ended,
+                    Err(_) => {
+                        let (merges, rows) = (self.under_way - self.old_under_way, self.rows_under_way.saturating_sub(self.old_rows_under_way));
+                        self.say(format!(
+                            "the table at {} waits for {merges} {} of {rows} rows to end before it is let go: what a merge under way makes is put in the table, and no other is begun. Its commits are made",
+                            self.store.url,
+                            if merges == 1 { "merge" } else { "merges" }
+                        ));
+                        said = true;
+                        continue;
+                    }
+                },
+            };
+            let Ok(first) = ended else { break };
             self.settle(table, Some(first)).await;
             self.gauges();
         }
+        if said {
+            self.say(format!("the table at {}: the merges it waited for have ended, after {:.1} s", self.store.url, began.elapsed().as_secs_f64()));
+        }
+    }
+
+    /// Said in the log, and kept where a test asks what was said.
+    fn say(&mut self, said: String) {
+        eprintln!("{said}");
+        #[cfg(test)]
+        self.told.push(said);
     }
 
     /// The table is being closed, after [`Merger::drain`]: the work on old
@@ -1272,9 +1318,7 @@ impl Merger {
     pub(crate) async fn close(&mut self, table: &mut Table) {
         self.end(table).await;
         if let Some(said) = self.store.uploads_settled().await {
-            eprintln!("{said}");
-            #[cfg(test)]
-            self.told.push(said);
+            self.say(said);
         }
     }
 
@@ -1483,6 +1527,54 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(3600), merger.close(&mut table)).await.expect("a table was not closed, for work that did not say it was done");
         assert!(near(began.elapsed(), END_WITHIN) && merger.told.is_empty(), "{:?} {:?}", began.elapsed(), merger.told);
         merger.under_way = 0;
+    }
+
+    /// A table that is let go says which merges it waits for, where that is
+    /// more than a moment, and when they have ended. And a server that was
+    /// told to stop begins none, which it would only wait for.
+    #[tokio::test]
+    async fn a_table_let_go_says_what_it_waits_for_and_a_server_that_leaves_begins_no_merge() {
+        let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: String::new(), url: "memory:///waited-for".to_string(), pointer: None, again: None };
+        let mut table = Table::open_or_create(store.clone(), crate::iceberg::TableOptions::default()).await.unwrap();
+        // Their files are not there: a merge of them ends at once.
+        for commit in 0..4i64 {
+            let file = DataFile { path: store.url_for(&format!("data/gone-{commit}.parquet")), size: 4096, rows: 1000, min_ts_ns: commit * 1_000_000_000, max_ts_ns: commit * 1_000_000_000 + 999, sorted: true, day: None, stats: None, index: None, index_blob: None };
+            table.append(&[file], None).await.unwrap();
+        }
+        let policy = Policy { merge_factor: 2, max_merge_factor: 4, ..Policy::default() };
+        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 1, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+        let metrics = Arc::new(Metrics::default());
+        let mut merger = Merger::new(cfg, store, Shape::Otel, false, metrics.clone(), None);
+        let places = Places::new(1, 1);
+        merger.share(&places);
+        // The merge has its place only once the wait has lasted.
+        places.hold();
+        merger.plan(&mut table).await;
+        assert!(!merger.idle());
+        let theirs = places.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(SAYS_AFTER * 2).await;
+            theirs.give_back();
+        });
+        merger.drain(&mut table).await;
+        let [waits, _failed, ended] = merger.told.as_slice() else { panic!("{:?}", merger.told) };
+        assert!(waits.starts_with("the table at memory:///waited-for waits for 1 merge of 4000 rows to end"), "{waits}");
+        assert!(ended.starts_with("the table at memory:///waited-for: the merges it waited for have ended, after 1."), "{ended}");
+        // One that ends at once is no wait to speak of.
+        merger.told.clear();
+        tokio::time::sleep(merger.waits() + Duration::from_millis(5)).await;
+        merger.plan(&mut table).await;
+        assert!(!merger.idle());
+        merger.drain(&mut table).await;
+        assert!(merger.told.len() == 1 && !merger.told[0].contains("waits for"), "{:?}", merger.told);
+        metrics.leaving.store(true, Relaxed);
+        tokio::time::sleep(merger.waits() + Duration::from_millis(5)).await;
+        merger.plan(&mut table).await;
+        assert_eq!((merger.idle(), merger.plan_quiet(&mut table).await), (true, None), "a merge was begun by a server that is leaving");
+        metrics.leaving.store(false, Relaxed);
+        merger.plan(&mut table).await;
+        assert!(!merger.idle());
+        merger.drain(&mut table).await;
     }
 
     /// What a compactor is owed is the keeper's to make once the compactor
