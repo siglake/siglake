@@ -1160,6 +1160,14 @@ pub(crate) mod tests {
         assert!(gone(engine.run_within("select count(*) from two.logs", Within::default()).await));
         catalog.go_away(true);
         assert!(matches!(engine.run_within("select count(*) from two.logs", Within::default()).await, Err(Unanswered::Away(_))));
+        catalog.go_away(false);
+        // There, and naming a version that the store has lost: that is what is wrong, and no older version is answered from.
+        count(&engine, "three.logs").await.unwrap();
+        assert_eq!(has(&engine).await, ["three.logs"]);
+        write(&mut one, "third", 2).await;
+        let newest = catalog.current(&TableName::parse("one.logs").unwrap()).await.unwrap().unwrap();
+        std::fs::remove_file(newest.strip_prefix("file://").unwrap()).unwrap();
+        assert!(count(&engine, "one.logs").await.unwrap_err().to_string().contains("which is not in the store"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
