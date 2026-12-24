@@ -17,7 +17,8 @@ use crate::chains::{past, told, too_large, Room, ASKS, JOIN, RECALLED, SIZE, STE
 use crate::made_first::Columns;
 use datafusion::arrow::array::{BooleanArray, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, FieldRef, Schema};
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::cse::HashNode;
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeVisitor};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
@@ -572,6 +573,38 @@ fn shared(plan: &LogicalPlan) -> HashSet<u64> {
 
 fn hash(expr: &Expr) -> u64 {
     hash_of(expr)
+}
+
+/// What tells each part of `expr` from others: those of a part before it, and so
+/// `expr` itself last. Each is gone through once.
+fn told_apart(expr: &Expr) -> Vec<u64> {
+    #[derive(Default)]
+    struct Told {
+        /// Of the parts that are being gone through, what is under each so far.
+        under: Vec<u64>,
+        told: Vec<u64>,
+    }
+    impl<'a> TreeNodeVisitor<'a> for Told {
+        type Node = Expr;
+        fn f_down(&mut self, _: &'a Expr) -> Result<TreeNodeRecursion> {
+            self.under.push(0);
+            Ok(TreeNodeRecursion::Continue)
+        }
+        fn f_up(&mut self, part: &'a Expr) -> Result<TreeNodeRecursion> {
+            let mut by = std::hash::DefaultHasher::new();
+            part.hash_node(&mut by);
+            self.under.pop().hash(&mut by);
+            let told = by.finish();
+            if let Some(over) = self.under.last_mut() {
+                *over = hash_of((*over, told));
+            }
+            self.told.push(told);
+            Ok(TreeNodeRecursion::Continue)
+        }
+    }
+    let mut told = Told::default();
+    let _ = expr.visit(&mut told);
+    told.told
 }
 
 fn hash_of(it: impl std::hash::Hash) -> u64 {
@@ -1303,8 +1336,8 @@ pub fn arranged(plan: &LogicalPlan, room: Room) -> Result<f64> {
     let of = [
         (
             arranged.size,
-            "with what its rows are sorted, grouped or matched by gone through again for each of its operators",
-            "Make such an expression a column in a `select` of its own, with none of the columns it is made of beside it, and sort or group by that",
+            "with what its rows are sorted, grouped or matched by, or what it selects beside other columns, gone through again for each of its operators",
+            "Make such an expression shorter, or, to sort or group by it, a column in a `select` of its own, with none of the columns it is made of beside it",
         ),
         (
             arranged.keys,
@@ -1357,6 +1390,9 @@ struct Arranged {
     /// How long it is to go through what the rows of the step stand in the
     /// order of: its parts once for each level, and that for each level.
     order: f64,
+    /// An expression is held equal to something in every row of the step
+    /// ([`HELD`]).
+    held: bool,
 }
 
 /// What going through the order rows stand in counts for ([`Arranged::order`]),
@@ -1379,6 +1415,26 @@ const IN_A_WINDOW: (f64, f64) = (0.6, 0.12);
 const PARTED: (f64, f64) = (36.0, 0.0);
 const JOINED: (f64, f64) = (0.0, 3.3);
 
+/// What each part of an expression counts for that is selected or grouped by
+/// beside others, once for each level it stands under and that for each level
+/// there is ([`Arranged::beside`]), and how much more a cast and a function are.
+/// 1,536 columns added up took 26 s to plan beside one more column and 3 by
+/// themselves.
+const BESIDE: (f64, f64, f64) = (0.01, 4.0, 6.0);
+
+/// The same of an expression that a condition holds equal to a value: of columns
+/// of a table, and of those a `select` works out, a cast of one that it names
+/// often or what is taken out of a map. Every part of it is then looked for among
+/// what is equal, and so is each part of what is selected over it, whatever the
+/// condition is of: 400 numbers added up took 0.5 s to plan beside another column,
+/// 1.0 where an attribute was held equal to a value, and a sum of 400 `coalesce`s
+/// of a number 4.3 where it was so held itself.
+const HELD: (f64, f64) = (0.017, 0.06);
+
+/// How much more than another part of either is a column that the optimizer took
+/// out of a map: it is the function again once the scan is told of it.
+const TAKEN_OUT: f64 = 8.0;
+
 /// What is known of a column of a step.
 #[derive(Clone, Copy)]
 struct Known {
@@ -1395,9 +1451,27 @@ struct Known {
     /// select that makes it is made one with the one over it
     /// ([`Arranged::merged`]).
     asked: (f64, f64),
+    /// What it counts for to sort by it, where it was made of columns some of
+    /// which are known to be equal ([`THROUGH`]).
+    through: f64,
+    /// A `select` works it out, and does not carry it on.
+    worked_out: bool,
+    /// What a `select` works out of it is held equal to a value, as what is taken
+    /// out of a map. A window's keys that name it are then asked as where they are
+    /// known: 80 attributes in one text took 15 s so, where one more was held
+    /// equal to a value, and 0.3 where it was greater than one. A sort's are not.
+    within_held: bool,
 }
 
-const UNKNOWN: Known = Known { class: 0, fixed: false, first: false, made: COLUMN, asked: ONCE };
+const UNKNOWN: Known = Known { class: 0, fixed: false, first: false, made: COLUMN, asked: ONCE, through: 0.0, worked_out: false, within_held: false };
+
+/// What each part of an expression counts for that a `select` makes of columns
+/// some of which are equal, and that rows are then sorted by: once for each level
+/// it stands under, and that for each two levels there are. Every part of it is
+/// asked whether it is one value, and each time every part under that is looked
+/// for among the equal ones. 256 attributes put together, with a condition on the
+/// same beside the `order by`, took 19 s.
+const THROUGH: f64 = 0.0019;
 
 /// What it takes to tell the two of a column.
 const ONCE: (f64, f64) = (1.0, 1.0);
@@ -1547,7 +1621,8 @@ impl Arranged {
     /// key's place among the others where nothing is. The numbers are what
     /// planning took of keys of each kind over a table, whose rows are read in
     /// many parts at once: over `range(0, 9)`, whose are not, it is half of it.
-    fn asked(&mut self, keys: &[&Expr], under: &Under<'_>, known: impl Fn(f64) -> f64, unknown: impl Fn(usize, f64) -> f64) {
+    /// `held`: they are asked as where something is known, whatever it is of.
+    fn asked(&mut self, keys: &[&Expr], under: &Under<'_>, held: bool, known: impl Fn(f64) -> f64, unknown: impl Fn(usize, f64) -> f64) {
         self.fields += 4.0 * keys.iter().flat_map(|key| under.named(key)).map(|at| under.nested[at]).sum::<f64>();
         let named: Vec<Vec<usize>> = keys.iter().map(|key| under.named(key)).collect();
         // Rows stand in the order of one column, or of more than one.
@@ -1555,19 +1630,16 @@ impl Arranged {
         for (at, (key, named)) in keys.iter().zip(&named).enumerate() {
             let size = size(key, &|_| COLUMN, &mut Met { optimized: true, ..Met::default() });
             let named = || named.iter().map(|at| &under.known[*at]);
-            if under.equal || named().any(|known| known.fixed) || ordered && named().all(|known| known.first) {
+            if held || under.equal || named().any(|known| known.fixed) || ordered && named().all(|known| known.first) {
                 // A column that is equal to an expression is asked as that.
                 // A function is told from others by its name, its arguments
                 // and what it gives.
+                let more = if held { TAKEN_OUT * taken_out(key) / size.parts } else { 0.0 };
+                self.size += size.stood * known(size.levels) * more;
                 self.size += [size].into_iter().chain(named().map(|known| known.made)).map(|size| size.stood * known(size.levels) * (1.0 + 16.0 * size.calls / size.parts)).sum::<f64>();
             } else {
                 // A cast is some five times another part to tell from others.
-                let mut casts = 0f64;
-                let _ = key.apply(|part| {
-                    casts += f64::from(u8::from(matches!(part, Expr::Cast(_) | Expr::TryCast(_))));
-                    Ok(TreeNodeRecursion::Continue)
-                });
-                self.size += size.stood * unknown(at, size.levels) * (1.0 + 4.0 * casts / size.parts);
+                self.size += size.stood * unknown(at, size.levels) * (1.0 + 4.0 * casts(key) / size.parts);
             }
         }
     }
@@ -1577,6 +1649,27 @@ impl Arranged {
     fn pairs<'e>(&mut self, keys: impl ExactSizeIterator<Item = &'e Expr>, (pair, part): (f64, f64)) {
         let others = keys.len() as f64;
         self.keys += others * keys.map(|key| pair + part * size(key, &|_| COLUMN, &mut Met { optimized: true, ..Met::default() }).parts).sum::<f64>();
+    }
+
+    /// Rows are sorted by `keys`, some of which a select under this may have made
+    /// ([`THROUGH`]).
+    fn through<'e>(&mut self, keys: impl Iterator<Item = &'e Expr>, under: &Under<'_>) {
+        self.size += keys.flat_map(|key| under.named(key)).map(|at| under.known[at].through).sum::<f64>();
+    }
+
+    /// Each of `exprs`, which are selected or grouped by, is looked for among all
+    /// of them with every part it has, and a part is told from others by all that
+    /// is under it. One by itself is not.
+    fn beside<'e>(&mut self, exprs: impl Iterator<Item = &'e Expr> + Clone) {
+        if exprs.clone().nth(1).is_none() {
+            return;
+        }
+        let (part, cast, call) = BESIDE;
+        for expr in exprs.filter(|expr| !matches!(unaliased(expr), Expr::Column(_))) {
+            let size = size(expr, &|_| COLUMN, &mut Met { optimized: true, ..Met::default() });
+            let more = cast * casts(expr) + call * size.calls + TAKEN_OUT * taken_out(expr);
+            self.size += part * size.stood * size.levels * (1.0 + more / size.parts);
+        }
     }
 
     /// How long the order of `key` is to go through.
@@ -1593,7 +1686,8 @@ impl Arranged {
     /// The keys of a sort, and of an aggregate over rows in an order.
     fn sorted(&mut self, keys: &[SortExpr], under: &Under<'_>) {
         self.pairs(keys.iter().map(|key| &key.expr), SORTED);
-        self.asked(&keys.iter().map(|key| &key.expr).collect::<Vec<_>>(), under, |levels| levels * levels * 0.034, |at, levels| 5.0 + if at == 0 { 0.0 } else { levels * levels * if at + 1 < keys.len() { 0.0047 } else { 0.0023 } });
+        self.through(keys.iter().map(|key| &key.expr), under);
+        self.asked(&keys.iter().map(|key| &key.expr).collect::<Vec<_>>(), under, false, |levels| levels * levels * 0.034, |at, levels| 5.0 + if at == 0 { 0.0 } else { levels * levels * if at + 1 < keys.len() { 0.0047 } else { 0.0023 } });
     }
 
     /// The selects `exprs` are made one with those under them, and in the end
@@ -1630,20 +1724,34 @@ impl Arranged {
                         under.known[from]
                     }
                 }
-                None => UNKNOWN,
+                None => Known { worked_out: true, ..UNKNOWN },
             };
             made.push(known);
         }
-        for (at, expr) in exprs.enumerate() {
-            // One that is made first is known to be equal to nothing: it may be
-            // another each time, by what its function says of itself.
-            if column(expr).is_some() || crate::made_first::stands_in(expr) {
-                continue;
-            }
+        // One that is made first is known to be equal to nothing: it may be
+        // another each time, by what its function says of itself.
+        let worked_out = || exprs.clone().enumerate().filter(|(_, expr)| column(expr).is_none() && !crate::made_first::stands_in(expr));
+        // One may stand in another, as `m['a']` in `coalesce(m['a'], '')`: that is
+        // then known to be made of it, as of a column that is carried on. Or two
+        // are one: what a condition and a key both ask of a map is taken out of it
+        // once for each.
+        let parts: Vec<Vec<u64>> = match worked_out().nth(1) {
+            Some(_) => worked_out().map(|(_, expr)| told_apart(unaliased(expr))).collect(),
+            None => Vec::new(),
+        };
+        let whole: HashMap<u64, usize> = worked_out().zip(&parts).filter_map(|((at, _), parts)| Some((*parts.last()?, at))).collect();
+        for (nth, (at, expr)) in worked_out().enumerate() {
             let named = under.named(expr);
             let all = |is: fn(&Known) -> bool| named.iter().all(|at| is(&under.known[*at]));
             (made[at].fixed, made[at].first) = (all(|known| known.fixed), all(|known| known.first || known.fixed));
             let mut same: Vec<usize> = named.iter().filter_map(|from| carried.get(from).copied()).collect();
+            if let Some(parts) = parts.get(nth) {
+                same.extend(parts.iter().filter_map(|part| whole.get(part)).filter(|other| **other != at));
+            }
+            if under.equal {
+                let size = size(expr, &|_| COLUMN, &mut Met { optimized: true, ..Met::default() });
+                made[at].through = THROUGH * size.stood * size.levels * size.levels;
+            }
             if !same.is_empty() {
                 made[at].made = size(expr, &|column| under.at(column).map_or(COLUMN, |at| under.known[at].made), &mut Met { optimized: true, ..Met::default() });
                 same.push(at);
@@ -1663,12 +1771,44 @@ impl Arranged {
         same.iter().for_each(|at| known[*at].class = self.classes);
     }
 
+    /// One of the two is a value and stands in the other, which it is held equal to:
+    /// `a || 'x' || 'y' || 'x' = 'x'`. Where rows are then sorted by that, it is put
+    /// for the value wherever that stands in it. 384 texts put together of ten
+    /// different ones took 15 s so.
+    fn put_into_itself(&mut self, one: &Expr, other: &Expr) {
+        for (value, of) in [(one, other), (other, one)] {
+            if !matches!(value, Expr::Literal(..)) || matches!(of, Expr::Literal(..) | Expr::Column(_)) {
+                continue;
+            }
+            let mut stands = 0f64;
+            let _ = of.apply(|part| {
+                stands += f64::from(u8::from(part == value));
+                Ok(TreeNodeRecursion::Continue)
+            });
+            self.size += BESIDE.0 * stands * Self::long(of);
+        }
+    }
+
     /// What `held`, which is so of every row, says of the columns.
     fn holds(&mut self, held: &Expr, under: &mut Under<'_>) {
         for held in datafusion::logical_expr::utils::split_conjunction(held) {
             let fixed = match held {
                 Expr::BinaryExpr(binary) if matches!(binary.op, Operator::Eq | Operator::IsNotDistinctFrom) => {
                     let (left, right) = (under.named(&binary.left), under.named(&binary.right));
+                    self.put_into_itself(&binary.left, &binary.right);
+                    for at in [&left, &right].into_iter().flatten() {
+                        let known = under.known[*at];
+                        self.held |= known.worked_out;
+                        under.known.iter_mut().filter(|of| known.worked_out && known.class > 0 && of.class == known.class).for_each(|of| of.within_held = true);
+                    }
+                    for (side, named) in [(&binary.left, &left), (&binary.right, &right)] {
+                        if !matches!(unaliased(side), Expr::Column(_) | Expr::Literal(..)) {
+                            self.held = true;
+                            let size = size(side, &|_| COLUMN, &mut Met { optimized: true, ..Met::default() });
+                            let each = if named.iter().any(|at| under.known[*at].worked_out) { HELD.1 } else { HELD.0 };
+                            self.size += each * size.stood * size.levels * (1.0 + (16.0 * size.calls + TAKEN_OUT * taken_out(side)) / size.parts);
+                        }
+                    }
                     match left.is_empty() || right.is_empty() {
                         true => [left, right].concat(),
                         false => {
@@ -1687,7 +1827,7 @@ impl Arranged {
     /// What is known of the columns of `plan`.
     fn step(&mut self, plan: &LogicalPlan) -> Result<Vec<Known>> {
         plan.apply_subqueries(|subquery| self.step(subquery).map(|_| TreeNodeRecursion::Continue))?;
-        self.order = 0.0;
+        (self.order, self.held) = (0.0, false);
         let width = plan.schema().fields().len();
         plan.apply_expressions(|expr| {
             self.asked += 2.0 * may_be_null(expr, &|_, _| (ONCE, false)).0;
@@ -1712,7 +1852,8 @@ impl Arranged {
         let mut known = match plan {
             LogicalPlan::Projection(step) => {
                 let under = Under::of(&[&step.input], self.step(&step.input)?);
-                step.expr.iter().filter(|expr| !matches!(unaliased(expr), Expr::Column(_))).for_each(|expr| self.asked(&[expr], &under, |levels| levels * 0.045, |_, _| 0.0));
+                step.expr.iter().filter(|expr| !matches!(unaliased(expr), Expr::Column(_))).for_each(|expr| self.asked(&[expr], &under, self.held || under.equal, |levels| levels * 0.045, |_, _| 0.0));
+                self.beside(step.expr.iter());
                 self.carried(if step.expr.iter().all(|expr| matches!(unaliased(expr), Expr::Column(_))) { CARRIED } else { CARRIED_MADE });
                 let mut made = self.made(step.expr.iter(), &under);
                 self.merged(&step.expr, step.input.schema(), &under, &mut made);
@@ -1736,7 +1877,8 @@ impl Arranged {
             LogicalPlan::Aggregate(step) => {
                 let grouped = grouping_set_to_exprlist(&step.group_expr)?;
                 let under = Under::of(&[&step.input], self.step(&step.input)?);
-                self.asked(&grouped, &under, |levels| levels * levels * 0.0028, |_, _| 0.0);
+                self.asked(&grouped, &under, false, |levels| levels * levels * 0.0028, |_, _| 0.0);
+                self.beside(grouped.iter().copied());
                 self.carried(CARRIED);
                 self.order = 0.0;
                 for expr in &step.aggr_expr {
@@ -1759,7 +1901,9 @@ impl Arranged {
                     let keys: Vec<&Expr> = call.params.partition_by.iter().chain(call.params.order_by.iter().map(|key| &key.expr)).collect();
                     let parted = call.params.partition_by.len();
                     let unknown = |at: usize, levels: f64| if parted == 0 { 5.0 } else { 8.0 } + if at == 0 { 0.0 } else { levels * levels * if at < parted { 0.0065 } else { 0.0013 } };
-                    self.asked(&keys, &under, |levels| levels * levels * if parted == 0 { 0.022 } else { 0.038 }, unknown);
+                    let held = keys.iter().flat_map(|key| under.named(key)).any(|at| under.known[at].within_held);
+                    self.asked(&keys, &under, held, |levels| levels * levels * if parted == 0 { 0.022 } else { 0.038 }, unknown);
+                    self.through(keys.iter().copied(), &under);
                     self.pairs(call.params.partition_by.iter(), PARTED);
                     self.pairs(call.params.order_by.iter().map(|key| &key.expr), IN_A_WINDOW);
                     leads.extend(keys.first().map_or(Vec::new(), |key| under.named(key)));
@@ -1780,15 +1924,16 @@ impl Arranged {
             }
             LogicalPlan::Join(step) => {
                 let left = self.step(&step.left)?;
-                let order = self.order;
+                let (order, held) = (self.order, self.held);
                 let right = self.step(&step.right)?;
                 self.order += order;
+                self.held |= held;
                 self.carried(CARRIED_JOINED);
                 let from = left.len();
                 let mut under = Under::of(&[&step.left, &step.right], [left, right].concat());
                 for (left, right) in &step.on {
                     for key in [left, right] {
-                        self.asked(&[key], &under, |levels| levels * 0.045, |_, _| 5.0);
+                        self.asked(&[key], &under, false, |levels| levels * 0.045, |_, _| 5.0);
                     }
                     let both = [under.named(left), under.named(right)].concat();
                     self.same(&mut under.known, &both);
@@ -1813,16 +1958,18 @@ impl Arranged {
             // The rows `range(0, 9)` makes stand in an order. A table is read
             // in none that is told.
             LogicalPlan::TableScan(scan) => {
+                // What it is asked to hold and does.
+                scan.filters.iter().for_each(|held| self.holds(held, &mut Under::of(&[], Vec::new())));
                 let made = source_as_provider(&scan.source).is_ok_and(|provider| provider.downcast_ref::<GenerateSeriesTable>().is_some());
                 vec![Known { first: made, ..UNKNOWN }; width]
             }
             _ => {
-                let mut order = 0f64;
+                let (mut order, mut held) = (0f64, false);
                 for input in plan.inputs() {
                     self.step(input)?;
-                    order = order.max(self.order);
+                    (order, held) = (order.max(self.order), held | self.held);
                 }
-                self.order = order;
+                (self.order, self.held) = (order, held);
                 self.carried(CARRIED);
                 Vec::new()
             }
@@ -1834,6 +1981,26 @@ impl Arranged {
         }
         Ok(known)
     }
+}
+
+/// The columns in `expr` that were taken out of a map ([`TAKEN_OUT`]).
+fn taken_out(expr: &Expr) -> f64 {
+    let mut taken_out = 0f64;
+    let _ = expr.apply(|part| {
+        taken_out += f64::from(u8::from(matches!(part, Expr::Column(column) if column.name.starts_with("__datafusion_extracted"))));
+        Ok(TreeNodeRecursion::Continue)
+    });
+    taken_out
+}
+
+/// The casts in `expr`.
+fn casts(expr: &Expr) -> f64 {
+    let mut casts = 0f64;
+    let _ = expr.apply(|part| {
+        casts += f64::from(u8::from(matches!(part, Expr::Cast(_) | Expr::TryCast(_))));
+        Ok(TreeNodeRecursion::Continue)
+    });
+    casts
 }
 
 /// How many parts are gone through to tell whether `expr` may be null, and
@@ -2598,7 +2765,7 @@ mod tests {
                     let ask = |n: usize| optimized(&ask.replace("OF", of).replace("KEY", &if ask.contains("from (") { sum(n) } else { sum(n).replace('a', "value") }));
                     // Those that are said are made columns, where more than one asks for them.
                     assert_eq!(ask(110), "", "{of}, {at}");
-                    assert!(ask(190).contains("sorted, grouped or matched by gone through again"), "{of}, {at}: {}", ask(190));
+                    assert!(ask(190).contains("gone through again for each of its operators"), "{of}, {at}: {}", ask(190));
                 }
             }
         }
@@ -2613,12 +2780,89 @@ mod tests {
         ] {
             let ask = |n: usize| optimized(&over.replace("KEY", &vec!["value"; n].join(" + ")));
             assert_eq!(ask(few), "", "{over}");
-            assert!(ask(many).contains("sorted, grouped or matched by gone through again"), "{over}: {}", ask(many));
+            assert!(ask(many).contains("gone through again for each of its operators"), "{over}: {}", ask(many));
         }
+        // Beside any other it is looked for among them, and alone it is not.
+        for ask in ["select KEY as k, value % 3 as a from range(0, 9)", "select KEY as k, 1 as b from range(0, 9) order by b", "with b as (select KEY as k, value % 3 as a from range(0, 9)) select a from b order by k, a", "select KEY as k, value % 3 as a, count(*) as n from range(0, 9) group by 1, 2"] {
+            let ask = |n: usize| optimized(&ask.replace("KEY", &vec!["value"; n].join(" + ")));
+            assert_eq!(ask(600), "", "{}", ask(600));
+            assert!(ask(1_300).contains("gone through again for each of its operators"), "{}", ask(1_300));
+        }
+        for ask in ["select KEY as k from range(0, 9)", "select KEY as k, count(*) as n from range(0, 9) group by 1"] {
+            assert_eq!(optimized(&ask.replace("KEY", &vec!["value"; 1_300].join(" + "))), "", "{ask}");
+        }
+        // Held equal to a value, or beside what is.
+        for (ask, few, many) in [
+            ("select value % 3 as a from range(0, 9) where KEY = 7", 700, 1_200),
+            ("select KEY as k, value % 3 as a from range(0, 9) where value % 5 = 2", 500, 900),
+            ("select KEY as k from range(0, 9) where value % 5 = 2", 600, 1_000),
+            ("select KEY as k, value % 3 as a from (select value, random() as r from range(0, 9)) where r = 0.5", 500, 900),
+            ("select KEY as k, value % 3 as a from range(0, 9) where KEY = 7", 500, 800),
+        ] {
+            let ask = |n: usize| optimized(&ask.replace("KEY", &vec!["value"; n].join(" + ")));
+            assert_eq!(ask(few), "", "{}", ask(few));
+            assert!(ask(many).contains("gone through again for each of its operators"), "{}", ask(many));
+        }
+        // A value that it is held equal to is counted as often as it stands in it.
+        let ask = |value: &str| optimized(&format!("select k, a from (select concat(value, 'z'){} as k, value % 3 as a from range(0, 9)) where k = '{value}' order by k, a", (0..380).map(|i| format!(" || '{}'", i % 10)).collect::<String>()));
+        assert_eq!(ask("no"), "");
+        assert!(ask("3").contains("gone through again for each of its operators"), "{}", ask("3"));
         // As a filter, or with nothing beside it that is equal, it is what it is.
         for ask in ["select value as a, value + 1 as b from range(0, 9) where KEY > 7 limit 1", "select value as a from range(0, 9) order by KEY limit 1", "select value as a, value + 1 as b, count(*) as n from range(0, 9) group by value, KEY"] {
             assert_eq!(optimized(&ask.replace("KEY", &vec!["value"; 600].join(" + "))), "", "{ask}");
         }
+    }
+
+    /// One column that is made stands in another that is, and none that is carried
+    /// on is beside them: an attribute and a `coalesce` of it, which the optimizer
+    /// makes columns of where a key names both often. 1,300 conditions of them took
+    /// minutes.
+    #[tokio::test]
+    async fn a_long_key_is_refused_beside_columns_of_which_one_stands_in_another() {
+        use arrow::array::{ArrayRef, RecordBatch, StringArray, StructArray};
+        use arrow::datatypes::{DataType, Field, Fields};
+        let of = Fields::from(vec![Field::new("m", DataType::Utf8, true), Field::new("n", DataType::Utf8, true)]);
+        let text = || Arc::new(StringArray::from(vec![Some("x"), None])) as ArrayRef;
+        let rows = RecordBatch::try_from_iter([("s", Arc::new(StructArray::new(of, vec![text(), text()], None)) as ArrayRef)]).unwrap();
+        let ctx = SessionContext::new();
+        ctx.register_batch("t", rows).unwrap();
+        let ask = async |of: &[&str], n: usize| {
+            let key: Vec<String> = (0..n).map(|i| format!("concat({}, '{i}')", of[i % of.len()])).collect();
+            let plan = ctx.sql(&format!("select {} as k, count(*) as n from t group by 1", key.join(" || "))).await.unwrap();
+            let plan = ctx.state().optimize(plan.logical_plan()).unwrap();
+            (arranged(&plan, Room::of_seconds(crate::chains::PLANNING_SECONDS)).err().map(|err| err.to_string()).unwrap_or_default(), plan)
+        };
+        let both = ["s['m']", "coalesce(s['m'], '')"];
+        let (few, plan) = ask(&both, 40).await;
+        assert_eq!(few, "", "{plan}");
+        let (many, plan) = ask(&both, 200).await;
+        assert!(many.contains("gone through again for each of its operators"), "{many}{plan}");
+        // A condition and a key on the same: each attribute is taken out for either.
+        let twice = async |n: usize| {
+            let key = (0..n).map(|i| format!("coalesce(m['k{i}'], '')")).collect::<Vec<_>>().join(" || ");
+            let plan = ctx.sql(&format!("select b from (select {key} as k, b from u) where k > 'x' order by k, b")).await.unwrap();
+            let plan = ctx.state().optimize(plan.logical_plan()).unwrap();
+            (arranged(&plan, Room::of_seconds(crate::chains::PLANNING_SECONDS)).err().map(|err| err.to_string()).unwrap_or_default(), plan)
+        };
+        ctx.sql("create table u as select map(['k0'], ['v']) as m, 'b' as b").await.unwrap().collect().await.unwrap();
+        let (few, plan) = twice(60).await;
+        assert_eq!(few, "", "{plan}");
+        let (many, plan) = twice(256).await;
+        assert!(many.contains("gone through again for each of its operators"), "{many}{plan}");
+        // A window over rows of which one more is held equal to a value.
+        let window = async |n: usize, held: &str| {
+            let key = (0..n).map(|i| format!("coalesce(m['k{i}'], '')")).collect::<Vec<_>>().join(" || ");
+            let plan = ctx.sql(&format!("select b, row_number() over (partition by {key} order by b) as r from u where m['z'] {held} 'x'")).await.unwrap();
+            let plan = ctx.state().optimize(plan.logical_plan()).unwrap();
+            (arranged(&plan, Room::of_seconds(crate::chains::PLANNING_SECONDS)).err().map(|err| err.to_string()).unwrap_or_default(), plan)
+        };
+        for (n, held, passes) in [(50, "=", true), (120, "=", false), (120, ">", true)] {
+            let (said, plan) = window(n, held).await;
+            assert_eq!(said.is_empty(), passes, "{n} {held}: {said}{plan}");
+        }
+        // Neither is made of the other.
+        let (many, plan) = ask(&["s['m']", "coalesce(s['n'], '')"], 200).await;
+        assert_eq!(many, "", "{plan}");
     }
 
     #[test]
@@ -2924,9 +3168,9 @@ mod tests {
         // As each says itself: the two have the planner's own within.
         let said: Vec<String> = state.physical_optimizers().iter().map(|rule| format!("{rule:?}")).collect();
         for (rule, said) in own.iter().zip(&said) {
-            let rule = match rule.name().starts_with("FilterPushdown") {
-                true => format!("SaidShort({rule:?})"),
-                false => format!("{rule:?}"),
+            let rule = match rule.name() {
+                name if name.starts_with("FilterPushdown") => format!("SaidShort({rule:?})"),
+                _ => format!("{rule:?}"),
             };
             assert_eq!(said, &rule);
         }
