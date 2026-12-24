@@ -1971,7 +1971,9 @@ there are parts.
   those rows cannot be taken back, so the question is asked again of the
   asked reader alone, once, where nothing of its answer had been sent: an
   answer sent whole, and an aggregate's in any form. Its `stats` then say
-  `"asked_again_alone": true`. Where rows of the answer had been sent, the
+  `"asked_again_alone": true`. It has taken as long by then as it was at
+  work in parts, the seconds a silent peer was waited for among them, and
+  takes what it takes alone beside that. Where rows of the answer had been sent, the
   question fails and names the reader and the part (the kind `peer`, in
   the last line of an answer sent as lines of JSON; other forms end
   short).
@@ -2120,10 +2122,11 @@ release, not reached).
   met by every reader at once: rows that a step makes and nothing counts
   ([what can still end a
   reader](sql-endpoint.md#what-a-question-may-take)) can end each reader
-  that was asked for a part, where without peers they end one. Questions
-  whose plan may take that much are not asked in parts, by the second above.
-  Where the askers are not all known, readers without peers keep what one of
-  them asks to one reader.
+  that was asked for a part, where without peers they end one. The two kinds
+  known to do so are not asked in parts: an aggregate that keeps the values
+  it is given, and a question that is long to plan ([which
+  questions](#which-questions)). Where the askers are not all known, readers
+  without peers keep what one of them asks to one reader.
 - **Give the readers of a deployment the same settings.** Each holds its
   part to its own (`--max-planning-seconds`, `--questions-memory-mib`,
   `--max-seconds`, `--parts-at-once`); one that allows less

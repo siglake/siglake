@@ -1641,11 +1641,13 @@ fn a_reader_whose_own_threads_are_all_held_does_not_say_that_it_is_there() {
     std::io::Write::write_all(&mut asker, &asks).unwrap();
     asker.set_read_timeout(Some(Duration::from_millis(1500))).unwrap();
     // The head of a reply may come, and nothing of a part.
-    let (mut reply, mut some) = (Vec::new(), [0u8; 4096]);
+    let (mut reply, mut some, began) = (Vec::new(), [0u8; 4096], Instant::now());
     let ended = loop {
         match std::io::Read::read(&mut asker, &mut some) {
             Ok(0) => break None,
-            Ok(read) => reply.extend_from_slice(&some[..read]),
+            // One that goes on saying that it is there is not waited for to end.
+            Ok(read) if began.elapsed() < Duration::from_secs(5) => reply.extend_from_slice(&some[..read]),
+            Ok(_) => break Some(std::io::ErrorKind::TimedOut),
             Err(none) => break Some(none.kind()),
         }
     };

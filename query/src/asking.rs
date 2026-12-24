@@ -289,6 +289,18 @@ impl Peer {
         let out = *self.out.lock().expect(HELD);
         !self.doubted.load(Relaxed) && out.is_none_or(|until| now >= until)
     }
+
+    /// Whether the log is told now what this peer `lacks`, which it was not
+    /// for a while ([`SAID_EVERY`]).
+    fn is_told_of(&self, lacks: Lacks, now: Instant) -> bool {
+        let mut told = self.told.lock().expect(HELD);
+        let last = &mut told[lacks as usize];
+        if last.is_some_and(|last| now.duration_since(last) < SAID_EVERY) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
 }
 
 /// What a name answers when it is looked up: the addresses of the readers
@@ -707,16 +719,11 @@ impl Asks {
         if gone && self.named.is_none() {
             self.asks_after(peer);
         }
-        {
-            let mut told = peer.told.lock().expect(HELD);
-            let last = &mut told[why.lacks as usize];
-            if last.is_some_and(|last| now.duration_since(last) < SAID_EVERY) {
-                return;
-            }
-            *last = Some(now);
+        if !peer.is_told_of(why.lacks, now) {
+            return;
         }
         let until = if peer.doubted.load(Relaxed) { "until it has said that it is there" } else { "for some seconds" };
-        eprintln!("the reader's peers: {} gave no part of a question: {}{}. This reader ran the part, and asks that one for none {until}", peer.said, why.lacks.in_words(), if why.lacks.words_are_told() { format!(" ({})", why.why) } else { String::new() });
+        eprintln!("the reader's peers: {} gave no part of a question: {}{}. This reader answers without it, and asks that one for none {until}", peer.said, why.lacks.in_words(), if why.lacks.words_are_told() { format!(" ({})", why.why) } else { String::new() });
     }
 
     /// Asks `peer`, aside from any question, every so often whether it is
@@ -2390,6 +2397,11 @@ mod tests {
     /// is waited for for as long as it says so.
     #[tokio::test(start_paused = true)]
     async fn a_part_is_lost_when_nothing_comes_of_its_peer_for_a_while() {
+        // On the test's own clock, which goes on by itself: a part that is waited for without an end is seen.
+        tokio::time::timeout(Duration::from_secs(3_600), nothing_comes_of_its_peer()).await.expect("no part is waited for without an end");
+    }
+
+    async fn nothing_comes_of_its_peer() {
         let silent = Duration::from_secs(3);
         let asks = |takes: Takes| {
             let peers = Peers::of(THEIRS.as_bytes()).unwrap();
@@ -2525,6 +2537,18 @@ mod tests {
         assert_eq!(Lacks::ALL.map(|lacks| Lacks::ALL[lacks as usize]), Lacks::ALL);
         assert_eq!(Lacks::ALL.map(Lacks::is_the_questions), std::array::from_fn(|nth| nth < 2));
         assert_eq!(Lacks::ALL.into_iter().filter(|lacks| !lacks.words_are_told()).collect::<Vec<_>>(), [Lacks::Question, Lacks::Memory, Lacks::Secret, Lacks::Time, Lacks::Answer]);
+    }
+
+    /// The log is told of a peer that gives no part, and why, once a minute:
+    /// each reason by itself, and each peer.
+    #[test]
+    fn the_log_is_told_once_a_while_what_a_peer_lacks() {
+        let peer = |said: &str| Peer::new(said.to_string(), String::new(), Client::within(says(200, ""), None));
+        let (one, other, now) = (peer("one"), peer("other"), Instant::now());
+        let after = |seconds: u64| now + Duration::from_secs(seconds);
+        assert!(one.is_told_of(Lacks::Word, now) && !one.is_told_of(Lacks::Word, now) && !one.is_told_of(Lacks::Word, after(59)));
+        assert!(one.is_told_of(Lacks::Secret, after(1)) && other.is_told_of(Lacks::Word, after(1)));
+        assert!(one.is_told_of(Lacks::Word, after(60)) && !one.is_told_of(Lacks::Word, after(119)) && one.is_told_of(Lacks::Word, after(120)));
     }
 
     /// Every byte of the requests that came by `takes` and of its replies,

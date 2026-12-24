@@ -1009,7 +1009,8 @@ fn a_question_does_not_wait_for_a_peer_that_says_nothing() {
     let threads = asked.parts_on.get().unwrap().clone();
     let taken = every_thread_of(&threads, threads.metrics().num_workers());
     let began = Instant::now();
-    let (rows, stats) = test.block_on(answered(&asker, STATES));
+    let within = async { tokio::time::timeout(Duration::from_secs(60), answered(&asker, STATES)).await.expect("the question does not wait for the peer") };
+    let (rows, stats) = test.block_on(within);
     assert_eq!((sorted(rows), &stats["parts"]), (sorted(whole.0.clone()), &parts(2, "states", 1)));
     assert!((silent..5 * silent).contains(&began.elapsed()), "{:?}", began.elapsed());
     assert!(asker.engine.parts_not_given().contains(&("silent", 1)), "{:?}", asker.engine.parts_not_given());
