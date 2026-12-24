@@ -1012,8 +1012,11 @@ pub(crate) mod tests {
                 (format!("select k, count(*) as n from (select unnest(map_keys({own})) as k from {name} where {time} not in (select {time} from {name} where {time} % 3 = 0)) group by 1 order by 1"), true),
                 (format!("select k, sum(n) as n from (select unnest(map_keys(a.{own})) as k, b.n from {name} a join (select {time}, count(*) as n from {name} group by 1) b on a.{time} = b.{time}) group by 1 order by 1"), true),
                 (format!("select k, count(*) as n, count(other) as others from (select unnest(map_keys(a.{own})) as k, array_to_string(map_keys(b.{own}), ',') as other from {name} a left join {name} b on a.{time} = b.{time} + 1000 and cardinality(map_keys(a.{own})) <= cardinality(map_keys(b.{own}))) group by 1 order by 1"), true),
+                // A value of the map beside its keys, the map itself, and its keys of some rows alone.
                 (format!("select {own}['tool'] as tool, map_keys({own}) as k, count(*) as n from {name} group by 1, 2 order by 1, 3, array_to_string(k, ',')"), false),
                 (format!("select {own}, map_keys({own}) as k from {name} order by {time}, array_to_string(map_values({own}), ',') limit 20"), false),
+                // Its keys above a join, and its values only in what a pair of rows is held to.
+                (format!("select k, count(*) as n from (select unnest(map_keys(a.{own})) as k from {name} a join {name} b on a.{time} = b.{time} and array_to_string(map_values(a.{own}), ',') >= array_to_string(map_values(b.{own}), ',')) group by 1 order by 1"), false),
                 (format!("select k, count(*) as n, max(tool) as tool from (select unnest(map_keys(a.{own})) as k, b.{own}['tool'] as tool from {name} a join {name} b on a.{time} = b.{time} and coalesce(a.{own}['tool'], '') <= coalesce(b.{own}['tool'], '')) group by 1 order by 1"), false),
                 (format!("select count(*) as n, sum(cardinality(map_keys(case when {res}['host.name'] <> 'host-1' then {own} end))) as entries from {name}"), false),
             ] {
