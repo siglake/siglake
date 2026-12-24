@@ -853,9 +853,38 @@ struct FilePart {
     files: Vec<ListedFile>,
 }
 
+/// How a list of files is stored, a version's and a gathered manifest's: a
+/// frame of zstd that ends with a sum of what it holds. Whatever reads such
+/// a frame compares the two, every release of this program among it, so a
+/// list with a bit of it changed is no list to anyone. Up to 1.0.2 there was
+/// no sum, and a changed bit could make a file's smallest time another: the
+/// file was then passed over by the questions that wanted it. Such a list is
+/// read as it was, and has a sum once it is written again.
+fn list_frame(json: &[u8]) -> Result<Vec<u8>> {
+    let mut frame = zstd::bulk::Compressor::new(3)?;
+    frame.set_parameter(zstd::zstd_safe::CParameter::ChecksumFlag(true))?;
+    Ok(frame.compress(json)?)
+}
+
+/// The lists of files that were there and could not be read, or did not
+/// count the rows they say, since this process began: each was passed over
+/// for what says the same, the manifests in the end.
+static LISTS_PASSED_OVER: Told = Told(AtomicU64::new(0), AtomicU64::new(0));
+
+/// How many lists of files this process has passed over.
+pub fn lists_passed_over() -> u64 {
+    LISTS_PASSED_OVER.0.load(Relaxed)
+}
+
+/// What `decode` makes of a list that was read, named `what` in the table at
+/// `store`: `None`, counted and said, where that is nothing.
+fn sound<T>(store: &Store, what: std::fmt::Arguments<'_>, decoded: Result<T>) -> Option<T> {
+    decoded.map_err(|err| LISTS_PASSED_OVER.more(format_args!("{what} of {} cannot be read, and what else says the same is read instead: {err:#}", store.url))).ok()
+}
+
 impl FilePart {
     fn encode(&self) -> Result<Vec<u8>> {
-        Ok(zstd::bulk::compress(&serde_json::to_vec(self)?, 3)?)
+        list_frame(&serde_json::to_vec(self)?)
     }
 
     fn decode(bytes: &[u8]) -> Result<FilePart> {
@@ -900,7 +929,7 @@ async fn gathered_files(store: &Store, path: &str, shape: Shape) -> Result<Optio
     }
     let relative = inside(store, path)?;
     let part = match part_name(&relative) {
-        Some(part) => get(store, &store.key(&part)).await?.and_then(|bytes| FilePart::decode(&bytes).ok()).filter(|part| readable(part.format)),
+        Some(part) => get(store, &store.key(&part)).await?.and_then(|bytes| sound(store, format_args!("the list {part}"), FilePart::decode(&bytes))).filter(|part| readable(part.format)),
         None => None,
     };
     let files: Vec<LiveFile> = match part {
@@ -1010,7 +1039,7 @@ impl ListedFile {
 
 impl FileList {
     fn encode(&self) -> Result<Vec<u8>> {
-        Ok(zstd::bulk::compress(&serde_json::to_vec(self)?, 3)?)
+        list_frame(&serde_json::to_vec(self)?)
     }
 
     fn decode(bytes: &[u8]) -> Result<FileList> {
@@ -1048,9 +1077,9 @@ impl FileList {
     }
 
     /// The snapshot the list describes, if it is of a table of `shape` and
-    /// lists as many rows as it says the table holds. `None` when the list
-    /// names the files of a gathered manifest and they cannot be read: the
-    /// manifests say the same.
+    /// lists as many rows as it says the table holds. `None` when it does
+    /// not, and when it names the files of a gathered manifest and they
+    /// cannot be read: the manifests say the same.
     async fn checked(mut self, store: &Store, shape: Shape) -> Result<Option<Snapshot>> {
         if self.shape != shape.to_string() {
             bail!("the table at {} does not have the columns of the {shape} shape", store.url);
@@ -1062,7 +1091,8 @@ impl FileList {
         let files: Vec<LiveFile> = groups.iter().flat_map(|(_, files)| files.iter().cloned()).collect();
         let listed: u64 = files.iter().map(|f| f.rows).sum();
         if listed != self.rows {
-            bail!("the file list of {} lists {listed} rows and says the table holds {}", store.url, self.rows);
+            LISTS_PASSED_OVER.more(format_args!("the file list of version {} of {} lists {listed} rows and says the table holds {}, reading the manifests instead", self.version, store.url, self.rows));
+            return Ok(None);
         }
         let packs = self.packs.into_iter().map(|pack| PackRef { path: lengthen(store, &pack.path), ..pack }).collect();
         Ok(Some(Snapshot { version: self.version, snapshot_id: self.snapshot_id, rows: self.rows, files, positions: self.positions, fields: self.fields, listed: true, packs }))
@@ -1127,15 +1157,15 @@ pub async fn read_snapshot_first(store: &Store, shape: Shape) -> Result<Option<(
     // the line below, said of a list that cannot be read, which this is
     // not.
     if let Some(bytes) = current?.filter(|bytes| !no_list(bytes)) {
-        match FileList::decode(&bytes) {
-            Ok(list) if readable(list.format) && hinted.is_none_or(|hinted| hinted <= list.version) => {
+        let list = sound(store, format_args!("the file list {CURRENT_LIST}"), FileList::decode(&bytes));
+        match list {
+            Some(list) if readable(list.format) && hinted.is_none_or(|hinted| hinted <= list.version) => {
                 if let Some(snapshot) = list.checked(store, shape).await? {
                     return Ok(Some((snapshot, false)));
                 }
             }
-            // Behind the hint, or written some other way: the versioned list says.
-            Ok(_) => {}
-            Err(err) => eprintln!("the file list under {CURRENT_LIST} cannot be read, reading the table from its hint instead: {err:#}"),
+            // Behind the hint, or written some other way, or none: the versioned list says.
+            _ => {}
         }
     }
     Ok(read_snapshot_hinted(store, shape, hinted).await?.map(|snapshot| (snapshot, true)))
@@ -1157,15 +1187,15 @@ async fn read_snapshot_hinted(store: &Store, shape: Shape, hinted: Option<u64>) 
         }
     };
     if let Some(bytes) = list {
-        match FileList::decode(&bytes) {
-            Ok(list) if readable(list.format) && list.version == version => {
+        let list = sound(store, format_args!("the file list of version {version}"), FileList::decode(&bytes));
+        match list {
+            Some(list) if readable(list.format) && list.version == version => {
                 if let Some(snapshot) = list.checked(store, shape).await? {
                     return Ok(Some(snapshot));
                 }
             }
-            // Written some other way: the manifests say the same.
-            Ok(_) => {}
-            Err(err) => eprintln!("the file list of version {version} cannot be read, reading the manifests instead: {err:#}"),
+            // Written some other way, or none: the manifests say the same.
+            _ => {}
         }
     }
     let newest = match metadata {
@@ -1219,7 +1249,7 @@ async fn read_snapshot_cataloged(store: &Store, pointer: &crate::catalog::Pointe
     let Some(at) = at? else { return Ok(None) };
     if lists {
         // No bytes say that the version has no list, and decode as none: the check says so, and the decoding is what holds.
-        let this_version = |bytes: &Bytes| Some(bytes).filter(|bytes| !no_list(bytes)).and_then(|bytes| FileList::decode(bytes).ok()).filter(|list| readable(list.format) && list.version == at.version);
+        let this_version = |bytes: &Bytes| Some(bytes).filter(|bytes| !no_list(bytes)).and_then(|bytes| sound(store, format_args!("a file list of version {}", at.version), FileList::decode(bytes))).filter(|list| readable(list.format) && list.version == at.version);
         // A failure to read the list under the fixed name is not the table's.
         let list = match first.ok().flatten().as_ref().and_then(this_version) {
             Some(list) => Some(list),
@@ -2707,7 +2737,7 @@ impl Table {
     /// files and rows. Otherwise the manifests are read when they are needed.
     async fn take_file_list(&mut self) {
         let Ok(Some(bytes)) = get(&self.store, &file_list_key(&self.store, self.state.version)).await else { return };
-        let Ok(mut list) = FileList::decode(&bytes) else { return };
+        let Some(mut list) = sound(&self.store, format_args!("the file list of version {}", self.state.version), FileList::decode(&bytes)) else { return };
         if !readable(list.format) || list.version != self.state.version || list.manifests.len() != self.state.manifests.len() {
             return;
         }
@@ -3719,7 +3749,7 @@ pub async fn version_refs(store: &Store, shape: Shape, version: u64, objects: bo
     // Beside a file list that is believed the manifest list is not read:
     // one that is short is refused below, where the manifests are read.
     if let Some(bytes) = get(store, &file_list_key(store, version)).await? {
-        if let Ok(list) = FileList::decode(&bytes) {
+        if let Some(list) = sound(store, format_args!("the file list of version {version}"), FileList::decode(&bytes)) {
             let listed = list.manifests.iter().map(|m| m.apart.map_or_else(|| m.files.iter().map(|f| f.rows).sum::<u64>(), |(_, rows)| rows)).sum::<u64>();
             if readable(list.format) && list.version == version && list.snapshot_id == refs.snapshot_id && listed == list.rows && listed == state.total("total-records") {
                 for manifest in list.manifests {
@@ -5481,7 +5511,7 @@ mod tests {
                 for bit in (0..bits).filter(|bit| *bit < 12 * 8 || *bit >= bits - 8 * 8 || bit % 11 == 0) {
                     let bytes = changed(&sound, bit);
                     list.iter().for_each(|path| std::fs::write(path, &bytes).unwrap());
-                    let what = format!("bit {bit} of {bits} of {}", list[0].display());
+                    let (what, before) = (format!("bit {bit} of {bits} of {}", list[0].display()), lists_passed_over());
                     gathered_cache().lock().unwrap().clear();
                     let read = read_snapshot(&store, Shape::Otel).await.unwrap_or_else(|err| panic!("{what}: {err:#}")).unwrap();
                     assert_eq!((read.version, read.rows, &read.files), (version, 100, &truth.files), "{what}");
@@ -5494,6 +5524,8 @@ mod tests {
                     gathered_cache().lock().unwrap().clear();
                     let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
                     assert_eq!(opened.list_files().await.unwrap().iter().flat_map(|files| files.iter().cloned()).collect::<Vec<_>>(), truth.files, "{what}");
+                    // Counted, unless it still says the same: a few bits of a frame's header say nothing of what is in it.
+                    assert!(lists_passed_over() > before || FileList::decode(&bytes).is_ok() || FilePart::decode(&bytes).is_ok(), "{what}");
                 }
                 list.iter().for_each(|path| std::fs::write(path, &sound).unwrap());
             }
@@ -5509,6 +5541,50 @@ mod tests {
             assert!(read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().listed);
             std::fs::remove_dir_all(dir).ok();
         }
+    }
+
+    /// A list of an earlier release has no sum, and is read as it was. The
+    /// next commit's has one. Of a list that can be read and does not count
+    /// its rows the manifests are read, and what is passed over is counted.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_list_of_files_without_a_sum_is_read_and_one_that_counts_wrong_is_not() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-list-sum-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let (mut table, version) = gathered_table(&store).await;
+        let names = [dir.join(format!("metadata/v{version}.files.json.zst")), dir.join(CURRENT_LIST), dir.join(part_name(&inside(&store, &table.manifests()[0].path).unwrap()).unwrap())];
+        // The bit of a frame's header that says that a sum ends it.
+        let has_sum = |path: &std::path::PathBuf| std::fs::read(path).unwrap()[4] & 4 != 0;
+        assert!(names.iter().all(has_sum));
+        let truth = read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap();
+        let plain = |bytes: &[u8]| zstd::bulk::compress(&zstd::stream::decode_all(bytes).unwrap(), 3).unwrap();
+        for name in &names {
+            let bytes = std::fs::read(name).unwrap();
+            std::fs::write(name, plain(&bytes)).unwrap();
+        }
+        assert!(!names.iter().any(has_sum));
+        gathered_cache().lock().unwrap().clear();
+        for read in [read_snapshot(&store, Shape::Otel).await.unwrap().unwrap(), read_snapshot_first(&store, Shape::Otel).await.unwrap().unwrap().0] {
+            assert_eq!((read.listed, &read.files), (true, &truth.files));
+        }
+        let mut fifth = file(5);
+        fifth.path = store.url_for("data/f5.parquet");
+        table.append(&[fifth], None).await.unwrap();
+        assert!(has_sum(&dir.join(format!("metadata/v{}.files.json.zst", version + 1))) && has_sum(&names[1]));
+
+        let mut list = FileList::decode(&std::fs::read(&names[1]).unwrap()).unwrap();
+        list.rows += 1;
+        for name in [dir.join(format!("metadata/v{}.files.json.zst", version + 1)), names[1].clone()] {
+            std::fs::write(name, list.encode().unwrap()).unwrap();
+        }
+        let before = lists_passed_over();
+        for read in [read_snapshot(&store, Shape::Otel).await.unwrap().unwrap(), read_snapshot_first(&store, Shape::Otel).await.unwrap().unwrap().0] {
+            assert_eq!((read.listed, read.files.len(), read.rows), (false, 5, 150));
+        }
+        assert!(lists_passed_over() >= before + 2);
+        // Said by the server and the compactor among their figures.
+        let figures = crate::metrics::Metrics::default().snapshot();
+        assert!(figures.file_lists_passed_over >= before + 2 && crate::metrics::prometheus(&figures).contains("siglake_file_lists_passed_over "));
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -480,6 +480,7 @@ fn prometheus(engine: &Engine, served: &Served, tables: bool) -> String {
     let _ = writeln!(text, "siglake_query_rss_bytes {}", siglake::metrics::rss_bytes());
     let _ = writeln!(text, "siglake_query_store_requests {gets}");
     let _ = writeln!(text, "siglake_query_store_bytes {bytes}");
+    let _ = writeln!(text, "siglake_query_file_lists_passed_over {}", siglake::iceberg::lists_passed_over());
     let held = engine.questions_memory();
     let _ = writeln!(text, "siglake_query_questions_memory_bytes {held}");
     let _ = writeln!(text, "siglake_query_questions_memory_limit_bytes {}", engine.questions_memory_limit());
