@@ -185,11 +185,16 @@ impl Registry {
 
     /// Count what each of `tables` holds now in the place of what it held
     /// when it was last measured. One that something under way holds may
-    /// hold something else by the time that ends, and stays touched.
+    /// hold something else by the time that ends, and stays touched. One
+    /// that was let go of meanwhile counts for nothing any more.
     ///
     /// By a settling alone, of which there is one at a time.
     pub(crate) fn measure(&self, tables: &[Arc<Kept>]) {
-        for one in tables {
+        let kept: Vec<&Arc<Kept>> = {
+            let there = self.tables.read().expect("the tables");
+            tables.iter().filter(|one| there.placed.contains_key(&(Arc::as_ptr(&one.table) as usize))).collect()
+        };
+        for one in kept {
             // One the reader was started with is held by the context questions are asked in as well.
             if !one.table.still(if one.found.is_some() { 1 } else { 2 }) {
                 self.touch(one);
