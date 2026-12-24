@@ -16,6 +16,7 @@ pub mod bound;
 pub mod chains;
 pub mod counts;
 pub mod forms;
+mod figures;
 mod given_up;
 mod giving;
 pub mod held;
@@ -2034,6 +2035,7 @@ impl Engine {
         // The reading of the plan just made, which is this one.
         let reading = question.share().reading();
         let (plan, context) = provider::few_at_once(plan, context, self.best_groups)?;
+        let plan = figures::in_turns(plan)?;
         let rows = match self.lanes.threads().filter(|_| question.is_long()) {
             Some(threads) => lanes::Lanes::stream_on(threads, plan, context),
             None => match datafusion::physical_plan::execute_stream(plan, context) {

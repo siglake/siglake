@@ -1207,7 +1207,7 @@ impl LogsTable {
     #[allow(clippy::too_many_arguments)]
     fn parquet_of(&self, units: Vec<Unit>, projection: Option<Vec<usize>>, predicate: Option<Arc<dyn PhysicalExpr>>, limit: Option<usize>, known: Option<Statistics>, times: Option<Said>, of_the_plan: Option<&dyn Session>) -> Result<Arc<dyn ExecutionPlan>> {
         let n_groups = self.streams().clamp(1, units.len().max(1));
-        let mut groups: Vec<Vec<PartitionedFile>> = vec![Vec::new(); n_groups];
+        let mut groups: Vec<Vec<PartitionedFile>> = (0..n_groups).map(|_| Vec::with_capacity(units.len().div_ceil(n_groups))).collect();
         let said = known.unwrap_or_else(|| at_most(&self.schema, units.iter().map(|unit| unit.rows).sum()));
         // What reading a row group holds is told from the columns read: the
         // ones wanted and the ones the predicate looks at.
@@ -2438,6 +2438,8 @@ macro_rules! as_its_input {
         }
     };
 }
+
+pub(crate) use as_its_input;
 
 /// Its input, run in batches of so many rows whatever the step over it is
 /// run in: see [`few_at_once`].
