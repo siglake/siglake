@@ -113,6 +113,22 @@
   threads at once, are as they were: see 1.0.2's list of what can end a
   reader.
 
+### Not in it yet
+
+- **A checksum of what a data file holds.** Parquet has a place for one in
+  the header of each page, and this program's writers leave it empty. A
+  changed bit in the store is mostly refused, as text that does not unpack,
+  but it can be another text or number, answered with 200 and no word: with
+  one bit of a page changed at a time, one time in four that anything was
+  noticed or changed. The same bit in a file's footer, which says the
+  smallest and largest value of a group of rows, was seen to change an
+  answer once in 2,500. An object store keeps sums of its own and gives back
+  what was put there; a disk may not. So in every release.
+- **The newest version of a table found where its metadata is gone.** Where
+  no list of files is read (`--no-file-list`, or both lists gone too) a
+  reader without a catalog answers from the version before and says nothing.
+  With a catalog the question fails. So in every release.
+
 ## 1.0.2, not yet released
 
 ### Moving from 1.0.1
