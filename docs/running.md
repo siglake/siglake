@@ -2053,6 +2053,17 @@ release, not reached).
   second time is fast only where each part is read by the reader that
   read it before: the parts are dealt by the readers at hand, so they
   stay where they were while the readers do.
+- **A question of nearly as many groups as rows is slower in parts.** Every
+  group a part finds crosses to the asked reader, which puts them all
+  together again. `count(distinct body)` over 125 million log records with
+  29 million texts among them, on a machine of 16 cores: 1.5 s in one
+  reader, and 3.6, 3.1 and 2.9 s in two, three and four parts there. Nor
+  is that the shared machine alone: one part of two, with the machine to
+  itself, took 3.8 s, and one of four 2.0 s, before anything was put
+  together. The same count of `trace_id` (27 million, 16 bytes each) took
+  0.5 s in one reader and 0.5 to 0.6 s in parts. A reader does not tell
+  such a question from one of few groups. `--parts-from-mib` leaves more
+  questions to one reader, these among them.
 - Every part plans the question and asks its indexes. A question that its
   indexes answer in a few milliseconds gains nothing by it, which is what
   `--parts-from-mib` is for.

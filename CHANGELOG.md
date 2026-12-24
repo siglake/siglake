@@ -25,13 +25,15 @@
   `deploy/k8s/components/peers`), with `--parts-from-mib` for the size
   from which a question is asked in parts. A reader asks only readers of
   its own release, so a deployment is upgraded with every question
-  answered. An answer's `stats` say `parts`, and `planned` and
-  `read_bytes` are then the sum of its parts; `/metrics` counts the
-  questions asked in parts, their parts, those run in a peer's place and
-  those lost, and on the reader that answers them the parts among its
-  questions. Tried with up to five readers on one machine, and not yet on
-  several: no published figure is of a question asked in parts ("A
-  question answered by several readers" in docs/running.md).
+  answered. A question of nearly as many groups as rows, a count of
+  distinct long texts, is slower in parts than in one reader. An
+  answer's `stats` say `parts`, and `planned` and `read_bytes` are then
+  the sum of its parts; `/metrics` counts the questions asked in parts,
+  their parts, those run in a peer's place and those lost, and on the
+  reader that answers them the parts among its questions. Tried with up
+  to five readers on one machine, and not yet on several: no published
+  figure is of a question asked in parts ("A question answered by
+  several readers" in docs/running.md).
 
 ## 1.0.2, not yet released
 
