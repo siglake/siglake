@@ -1,11 +1,11 @@
 """Late rows put together with the log and the scratch directory on a slow disk of their own, as on a network volume, and the
 table elsewhere: is the server killed for pages it has written and the disk has not taken?
 
-    python3 slowfold.py PROGRAMS OUT --slow DIR [--mb 125] [--only plain|long] [--late 5020000] [--letters 1000] [--limit 3G]
+    python3 slowfold.py PROGRAMS OUT --slow DIR [--label slowfold] [--mb 125] [--only plain|long] [--late 5020000] [--letters 1000] [--limit 3G]
 
 `plain`: that many late rows with a random text of their own each, and no long one. `long`: two requests that each say a random
 text of 2 MiB once over 1,996 late rows. The disk is held to `--mb` megabytes a second by the group's `io.max` on the device DIR
-is on. The group's memory is looked at fifty times a second; what is told is the moment with the most in pages not yet on the disk.
+is on; what it makes there is DIR/LABEL, and it empties no directory of that name that it did not make. The group's memory is looked at fifty times a second; what is told is the moment with the most in pages not yet on the disk.
 """
 import argparse
 import gzip
@@ -83,12 +83,10 @@ def main():
     args = p.parse_args()
     r.load()
     os.makedirs(args.out, exist_ok=True)
-    slow = os.path.join(args.slow, args.label)
-    if os.path.exists(slow):
-        shutil.rmtree(slow)
+    args.slow, args.keep = base.given(args.slow), args.keep and base.given(args.keep)
+    table, slow = base.make(args.label), base.make(args.label, args.slow)
     os.makedirs(slow + "/scratch")
     os.environ["SIGLAKE_FUZZ_WRITE_MB"], os.environ["SIGLAKE_FUZZ_WRITE_ON"] = str(args.mb), args.slow
-    table = base.make(args.label)
     flags = ["--scratch-dir", slow + "/scratch", "--merge-quiet-secs", str(args.quiet), "--merge-fold-day-rows", "0", *(["--merge-old-after-secs", "1"] if args.only == "long" else ["--merge-target-rows", str(args.late)]), *args.flags.replace("+", " ").split()]
     if args.as_is:
         flags, args.quiet = [*flags[:2], *args.flags.replace("+", " ").split()], 45  # it is quiet for 30 s first
@@ -136,10 +134,7 @@ def main():
 
     def kept(want):
         """The table and the log as they stand, for `stuck.py`; each names its files by their whole path."""
-        keep = os.path.join(args.keep, args.label)
-        if os.path.exists(keep):
-            shutil.rmtree(keep)
-        os.makedirs(keep)
+        keep = base.make(args.label, args.keep)
         subprocess.run(["cp", "-a", "--reflink=auto", table, keep + "/table"], check=True)
         subprocess.run(["cp", "-a", slow, keep + "/slow"], check=True)
         with open(keep + "/what.json", "w") as f:
@@ -230,7 +225,7 @@ def main():
         seen["rows"], seen["at the worst"], seen["at the most"], seen["own memory, MiB"] = want, worst, top, own
         seen["rows were put by for"] = folding[0] and round(folding[1] - folding[0], 1)
         print(json.dumps({"faults": faults, **seen}), flush=True)
-        shutil.rmtree(slow)
+        base.remove(args.label, args.slow)
         base.remove(args.label)
 
 

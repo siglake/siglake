@@ -1,0 +1,197 @@
+"""What this suite may remove, and what it never does: python3 test_base.py
+
+No program of Siglake is needed: the drivers are given ones that are not there, or a stand-in. Everything is done to stand-ins under a new
+directory, each with a file in it that has to be there afterwards.
+"""
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HOLDS = tempfile.TemporaryDirectory(prefix="siglake-fuzz-test-")  # gone when this ends
+TOP = os.path.realpath(HOLDS.name)
+os.environ["SIGLAKE_FUZZ_ROOT"] = f"{TOP}/runs"
+sys.path.insert(0, HERE)
+import base
+
+PYTHON = [sys.executable] + ["-O"] * sys.flags.optimize
+
+
+def victim(path):
+    os.makedirs(path, exist_ok=True)
+    with open(f"{path}/keep-me.txt", "w") as f:
+        f.write("somebody's\n")
+    return f"{path}/keep-me.txt"
+
+
+def drive(*words, root=f"{TOP}/runs"):
+    done = subprocess.run([*PYTHON, *words], cwd=HERE, env={**os.environ, "SIGLAKE_FUZZ_ROOT": root}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+    return done.returncode, done.stdout
+
+
+class Removing(unittest.TestCase):
+    def setUp(self):
+        self.at = tempfile.mkdtemp(dir=TOP)
+
+    def refused(self, f, *args, **more):
+        with self.assertRaises(base.Refused):
+            f(*args, **more)
+
+    def test_a_path_that_is_not_below_the_root(self):
+        base.root()
+        kept = victim(f"{self.at}/victim")
+        os.makedirs(f"{base.ROOT}/mnt", exist_ok=True)
+        if not os.path.lexists(f"{base.ROOT}/link"):
+            os.symlink(self.at, f"{base.ROOT}/link")
+        up = os.path.relpath(f"{self.at}/victim", f"{base.ROOT}/mnt")
+        for path in ("", None, b"x", ".", "..", "/", "//", "runs", TOP, base.ROOT, base.ROOT + "/", f"{base.ROOT}/", f"{base.ROOT}/.", f"{base.ROOT}/..", f"{base.ROOT}/mnt/..",
+                     f"{base.ROOT}/mnt/{up}", f"{self.at}/victim", f"{base.ROOT}/link", f"{base.ROOT}/link/victim", f"{base.ROOT}-2", f"{base.ROOT}//mnt", f"{base.ROOT}/mnt/", f"/{base.ROOT}/mnt"):
+            self.refused(base.gone, path)
+        self.refused(base.gone, f"{self.at}/victim", self.at)  # which was not given
+        self.assertTrue(os.path.exists(kept) and os.path.isdir(f"{base.ROOT}/mnt") and os.path.islink(f"{base.ROOT}/link"))
+
+    def test_a_directory_that_was_given(self):
+        given = base.given(f"{self.at}/a disk")
+        kept = victim(f"{given}/notes"), victim(f"{given}/notes v3")
+        for path in ("", given, f"{given}/..", f"{given}/x/../notes", f"{given}/../victim", f"{base.ROOT}/x"):
+            self.refused(base.gone, path, given)
+        victim(f"{given}/notes v2")
+        base.gone(f"{given}/notes v2", given)
+        self.assertEqual([os.path.exists(k) for k in kept] + [os.path.exists(f"{given}/notes v2")], [True, True, False])
+        for path in ("", None, "relative", "..", "/", "/data", f"{self.at}/a/../b", f"{self.at}/"[:0]):
+            self.refused(base.given, path)
+        os.symlink(given, f"{self.at}/by-a-link")
+        self.refused(base.given, f"{self.at}/by-a-link")
+
+    def test_a_name(self):
+        given = base.given(f"{self.at}/disk")
+        for name in ("", None, ".", "..", "a/b", "../x", "/an/absolute/path", "a..b", "-x", "A", "a b", "x" * 101):
+            for under in (None, given):
+                for f in (base.place, base.make, base.remove):
+                    self.refused(f, name, under)
+        kept = victim(f"{given}/project")
+        self.refused(base.make, "project", given)  # nothing says that it is the suite's
+        self.refused(base.remove, "project", given)
+        self.assertTrue(os.path.exists(kept))
+        made = base.make("run", given)
+        victim(made)
+        self.assertEqual(os.listdir(base.make("run", given)), [base.MARK])
+        base.remove("run", given)
+        base.remove("run", given)  # which is not there
+        self.assertFalse(os.path.exists(made))
+
+    def test_the_root_is_the_suites_own(self):
+        kept = victim(f"{self.at}/home/cases-table"), victim(f"{self.at}/home")
+        code, said = drive("-c", "import base; base.make('cases-table')", root=f"{self.at}/home")
+        self.assertNotEqual(code, 0)
+        self.assertEqual([os.path.exists(k) for k in kept], [True, True], said)
+
+    def test_a_run_of_the_same_name(self):
+        path = base.make("held")
+        kept = victim(path)
+        code, said = drive("-c", "import base; base.make('held')")
+        self.assertIn("another run", said)
+        self.assertTrue(code and os.path.exists(kept))
+
+    def test_only_one_file_removes_anything(self):
+        """And nothing rests on an `assert`, of which there is none under `python3 -O`."""
+        for path in glob.glob(f"{HERE}/*.py"):
+            if os.path.basename(path).startswith("test_"):
+                continue
+            with open(path) as f:
+                for n, line in enumerate(f, 1):
+                    self.assertIsNone(re.match(r"\s*assert\b", line), f"{path}:{n}")
+                    if path.endswith("/base.py"):
+                        continue
+                    self.assertIsNone(re.search(r"\brmtree|\bos\.(remove|unlink|rmdir|removedirs|truncate)\b|shutil\.move|\.unlink\(|\brm\b.*-[rf]", line), f"{path}:{n}")
+
+
+class Databases(unittest.TestCase):
+    def test_only_those_it_made(self):
+        import catalog
+        asked = []
+
+        def ask(url, sql):
+            asked.append(sql)
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        was, catalog.ask = catalog.ask, ask
+        try:
+            made = [catalog.database("postgres://somebody@127.0.0.1:1/postgres") for _ in range(2)]
+            for name in ("catalog_0", "postgres", "", None, made[0], made[0]):
+                catalog.drop(name)
+        finally:
+            catalog.ask = was
+        self.assertEqual(asked, [f"create database {made[0]}", f"create database {made[1]}", f"drop database {made[0]} with (force)"])
+        self.assertTrue(all(re.fullmatch(r"siglake_fuzz_[0-9_]+", name) and len(name) < 64 for name in made))
+
+
+class Drivers(unittest.TestCase):
+    """The drivers that work in a directory a person names, told the wrong one."""
+
+    def setUp(self):
+        self.at = tempfile.mkdtemp(dir=TOP)
+        os.makedirs(base.ROOT, exist_ok=True)
+
+    def test_slowfold(self):
+        for name, slow, label, of in (("empty", "", "", "project"), ("up", "/sub", "..", "beside"), ("absolute", "", f"{self.at}/elsewhere", None), ("there", "", "project", "project")):
+            at = f"{self.at}/{name}"
+            kept = [victim(f"{at}{slow}/project"), victim(f"{at}/beside"), victim(f"{self.at}/elsewhere")]
+            code, said = drive("slowfold.py", "/nowhere", f"{self.at}/out", "--slow", at + slow, "--label", label)
+            self.assertEqual([k for k in kept if not os.path.exists(k)], [], f"{name}: {said[-300:]}")
+            self.assertNotEqual(code, 0)
+
+    def test_stuck(self):
+        mnt = f"{self.at}/mnt"
+        kept = [victim(f"{self.at}/victim"), victim(f"{mnt}/slowfold"), victim(f"{mnt}/other")]
+        for name, on, slow, table in (("up", mnt, f"{mnt}/../victim", f"{base.ROOT}/slowfold"), ("another's", mnt, f"{mnt}/slowfold", f"{base.ROOT}/slowfold"), ("itself", mnt, mnt + "/", f"{base.ROOT}/slowfold"),
+                                      ("root", mnt, f"{mnt}/slowfold", base.ROOT), ("table", mnt, f"{mnt}/slowfold", f"{base.ROOT}/../mnt/other")):
+            of = f"{self.at}/kept"
+            for part in ("table/t/logs", "slow"):
+                os.makedirs(f"{of}/{part}", exist_ok=True)
+            with open(f"{of}/what.json", "w") as f:
+                json.dump({"table": table, "slow": slow, "on": on, "flags": [], "limit": "3G"}, f)
+            code, said = drive("stuck.py", of, "starts", "/nowhere", "--slow", mnt)
+            self.assertEqual([k for k in kept if not os.path.exists(k)], [], f"{name}: {said[-300:]}")
+            self.assertNotEqual(code, 0)
+
+    def test_decoders(self):
+        """A stand-in for libFuzzer ends on an input, says its path, and has it where it was told to: the path has a space in it, and a file stands at what is before that."""
+        fake = f"{self.at}/fake"
+        with open(fake, "w") as f:
+            f.write(f"#!{sys.executable}\n" + FAKE)
+        os.chmod(fake, 0o755)
+        kept = victim(f"{self.at}/with")
+        with open(f"{self.at}/with/notes", "w") as f:
+            f.write("somebody's notes\n")
+        out = f"{self.at}/with/notes v2"
+        code, said = drive("decoders.py", fake, out, "--minutes", "0.05", "--targets", "tally", "--processes", "1")
+        self.assertTrue(os.path.exists(kept) and os.path.exists(f"{self.at}/with/notes"), said[-600:])
+        with open(f"{out}/decoders.json") as f:
+            found = [x for x in json.load(f) if "a stand-in" in x["group"]]
+        self.assertEqual(len(found), 1, said[-600:])
+        self.assertIn(b"the input it ended on".hex(), json.dumps(found))
+        self.assertFalse(glob.glob(glob.escape(out) + "/*/crash-*"))
+
+
+FAKE = '''import sys, time
+said = dict(x[1:].split("=", 1) for x in sys.argv[1:] if x.startswith("-"))
+print("#7\\tDONE cov: 3")
+if "minimize_crash" in said:
+    sys.exit(1)
+path = said["artifact_prefix"] + "crash-" + "0" * 40
+with open(path, "wb") as f:
+    f.write(b"the input it ended on")
+time.sleep(0.5)
+print("thread '<unnamed>' panicked at src/tally.rs:1:1:\\na stand-in\\nartifact_prefix='x'; Test unit written to " + path)
+sys.exit(77)
+'''
+
+
+if __name__ == "__main__":
+    unittest.main()

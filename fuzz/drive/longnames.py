@@ -269,9 +269,11 @@ def main():
             out += 1
         if not out:
             break
-        sig, words, faults, seen = done.get()
+        sig, words, faults, seen = base.heard(done, crew)
         out, count = out - 1, count + 1
         print(json.dumps({"case": f"{sig}, {words}", "faults": faults, **seen}), flush=True)
+        if "driver" in seen:
+            found.broke(seen["driver"])
         for x in faults:
             if not x.startswith("  "):
                 kinds[x] += 1
@@ -280,6 +282,7 @@ def main():
         todo.put(None)
     found.write()
     print(json.dumps({"cases": count, "of": len(todos), "kinds of fault": kinds}), flush=True)
+    found.end(count)
 
 
 if __name__ == "__main__":

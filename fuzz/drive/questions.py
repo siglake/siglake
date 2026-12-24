@@ -326,20 +326,20 @@ def SERIES(k):
 KNOWN = []
 
 
-def ask_all(texts, workers, todo, done):
+def ask_all(texts, people, todo, done):
     """Ask many short questions, in any order; the replies in theirs."""
     out, sent, got = [None] * len(texts), 0, 0
     while got < len(texts):
-        while sent < len(texts) and sent - got < 4 * workers:
+        while sent < len(texts) and sent - got < 4 * len(people):
             todo.put((sent, texts[sent]))
             sent += 1
-        number, reply, _ = done.get()
+        number, reply, _ = base.heard(done, people)
         out[number] = reply
         got += 1
     return out
 
 
-def learn(candidates, workers, todo, done):
+def learn(candidates, people, todo, done):
     """The forms this build takes, and what each gives where that is its own to say."""
     def once(form):
         x = form.once()
@@ -349,7 +349,7 @@ def learn(candidates, workers, todo, done):
             return whole(form.gives, x, "select", "")
         return f"select arrow_typeof({x}) as x from {CONSTANTS}"
     asked = [once(f) for f in candidates]
-    replies = ask_all(asked, workers, todo, done)
+    replies = ask_all(asked, people, todo, done)
     taken, refused, ended = [], {}, []
     for form, sql, (status, body) in zip(candidates, asked, replies):
         if status == 200:
@@ -423,7 +423,7 @@ def main():
         return todo, done, people
 
     todo, done, people = crew()
-    known, refused, ended = learn(candidates, args.readers, todo, done)
+    known, refused, ended = learn(candidates, people, todo, done)
     for form, status, body, sql in ended:
         found.add(f"asked once {form.name}: {'ended' if status == 'ENDED' else f'status {status}'}", 1, {"said": body[:300], "name": form.name}, sql)
     for _ in people:
@@ -482,13 +482,14 @@ def main():
             out += 1
         if not out:
             break
-        k, said, sql = done.get()
+        k, said, sql = base.heard(done, people)
         out -= 1
         s = SERIES(k)
         asks += said["asks"]
         tally[f"{s.kind}: {said['end']}"] = tally.get(f"{s.kind}: {said['end']}", 0) + 1
         if said["end"] == "driver":
             print("DRIVER", s.name, said["said"], flush=True)
+            found.broke(f"{s.name}: {said['said']}")
         if said["end"] == "fault":
             bad[s.group] = bad.get(s.group, 0) + 1
             if s.kind in ("nested", "wide"):
@@ -502,7 +503,8 @@ def main():
     summary = {"programs": args.programs, "seed": args.seed, "seconds": round(time.time() - started), "questions": asks, "series": dict(sorted(tally.items())), "kinds of fault": len(rows), "outside the list": sum(1 for r in rows if not r["allowed"])}
     with open(f"{args.out}/questions-summary.json", "w") as f:
         json.dump(summary, f, indent=1)
-    print(json.dumps(summary))
+    print(json.dumps(summary), flush=True)
+    found.end(asks)
 
 
 if __name__ == "__main__":

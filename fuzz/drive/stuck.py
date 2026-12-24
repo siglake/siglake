@@ -1,9 +1,10 @@
 """A table whose server ends whenever it is started: how it goes round, what keeps it up, and what gets it out.
 
-    python3 stuck.py KEPT STEP PROGRAMS [--limit 3G] [--flags=--merge-fold-late=false] [--starts 5] [--quiet 180] [--load 120]
+    python3 stuck.py KEPT STEP PROGRAMS --slow DIR [--limit 3G] [--flags=--merge-fold-late=false] [--starts 5] [--quiet 180] [--load 120]
 
 KEPT is what `slowfold.py --keep` left: a table and a log as they stood when the server ended. It is put back to where it was
-first, so a KEPT is good for any number of steps. `starts`: started so many times, nobody sending: how long each lives, whether
+first, so a KEPT is good for any number of steps: under SIGLAKE_FUZZ_ROOT and DIR, which have to be those it was made with, for a table
+names its files by their whole path. `starts`: started so many times, nobody sending: how long each lives, whether
 and for how long it says it is ready, and what it holds. `stay`: started with the flags, left alone, then sent ordinary rows,
 and a reader's count of the table before and after. `out`: started, and waited for until the late rows are in their days.
 `chain`: `stay` with the flags, then `out` without them at `--then-limit`, on one table.
@@ -13,7 +14,6 @@ import gzip
 import hashlib
 import json
 import os
-import shutil
 import subprocess
 import threading
 import time
@@ -27,15 +27,14 @@ import requests_grown as r
 import tablefiles
 
 
-def back(kept):
+def back(kept, slow):
     with open(kept + "/what.json") as f:
         what = json.load(f)
-    root = os.path.realpath(base.ROOT) + "/"
-    assert os.path.realpath(what["table"]).startswith(root) and len(what["on"]) > 1 and what["slow"].startswith(what["on"].rstrip("/") + "/"), what
-    for of, to in (("table", what["table"]), ("slow", what["slow"])):
-        if os.path.exists(to):
-            shutil.rmtree(to)
-        subprocess.run(["cp", "-a", "--reflink=auto", f"{kept}/{of}", to], check=True)
+    name = os.path.basename(what["table"])
+    if what["on"] != slow or what["table"] != base.place(name) or what["slow"] != base.place(name, slow):
+        raise base.Refused(f"what was kept lay at {what['table']} and at {what['slow']}, and can be put back there alone: SIGLAKE_FUZZ_ROOT is {base.ROOT}, --slow {slow}. Nothing made, nothing removed")
+    for of, to in (("table", base.make(name)), ("slow", base.make(name, slow))):
+        subprocess.run(["cp", "-a", "--reflink=auto", f"{kept}/{of}/.", to], check=True)
     os.makedirs(what["slow"] + "/scratch", exist_ok=True)
     what["flags"] = ["--scratch-dir", what["slow"] + "/scratch"]  # not those the table was made with: a server is started as the documents say
     if len(what.get("tables", [])) > 1:
@@ -248,6 +247,7 @@ def main():
     p.add_argument("kept")
     p.add_argument("step", choices=["starts", "stay", "out", "chain"])
     p.add_argument("programs")
+    p.add_argument("--slow", required=True, help="the directory on the slow disk that `slowfold.py` was given")
     p.add_argument("--limit", default="3G")
     p.add_argument("--then-limit", default="6G")
     p.add_argument("--flags", default="", help="more for the server, with + between")
@@ -266,7 +266,8 @@ def main():
     args = p.parse_args()
     args.flags = [f for f in args.flags.split("+") if f]
     args.out_flags = [] if args.step == "chain" else args.flags
-    what = back(args.kept)
+    args.slow = base.given(args.slow)
+    what = back(args.kept, args.slow)
     os.environ["SIGLAKE_FUZZ_WRITE_MB"], os.environ["SIGLAKE_FUZZ_WRITE_ON"] = str(what["mb"]) if args.mb is None else args.mb, what["on"]
     try:
         if args.step == "starts":
@@ -274,7 +275,7 @@ def main():
         elif args.step == "out":
             for k in range(args.times):
                 if k:
-                    what = back(args.kept)
+                    what = back(args.kept, args.slow)
                 out(args, what)
         else:
             want = stay(args, what)
@@ -282,8 +283,8 @@ def main():
                 args.limit = args.then_limit
                 out(args, what, want)
     finally:
-        for of in (what["table"], what["slow"]):
-            shutil.rmtree(of or "/nowhere")
+        base.remove(os.path.basename(what["table"]))
+        base.remove(os.path.basename(what["slow"]), args.slow)
     print(json.dumps({"done": args.step}), flush=True)
 
 

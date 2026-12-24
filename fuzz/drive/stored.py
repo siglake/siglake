@@ -336,7 +336,7 @@ class Lane:
     @staticmethod
     def put(path, data):
         if data is None:
-            os.remove(path)
+            base.gone(path)
             return
         with open(path, "wb") as f:
             f.write(data)
@@ -356,7 +356,7 @@ def main():
     args = p.parse_args()
     args.out = os.path.abspath(args.out)
     os.makedirs(args.out, exist_ok=True)
-    os.makedirs(base.ROOT, exist_ok=True)
+    base.root()
     r.load()
     began = time.time()
     found, lock, counted, wrong = base.Found(args.out, "stored"), threading.Lock(), collections.defaultdict(collections.Counter), []

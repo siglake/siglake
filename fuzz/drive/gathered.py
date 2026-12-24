@@ -89,8 +89,7 @@ def main():
             print(json.dumps({"gather": gather, "of": made, "setting": setting, "by rows": told, "said": re.sub(r"\s+", " ", said)[:120]}), flush=True)
     found.write()
     print(json.dumps({"cells": count, "kinds of fault": {g: v[3] for g, v in sorted(found.groups.items())}}), flush=True)
-    if not count:
-        raise SystemExit("nothing was asked")
+    found.end(count)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,8 @@
 
 DECODERS is the program `fuzz/build.sh` makes. Each target (`fuzz/src/lib.rs` lists them) runs in processes of its own, which keep the
 inputs that led somewhere new in DIR/TARGET. A search that ends on an input is started again, the input is cut down and kept once for each
-kind of fault, which is where in the source it ended and what was said, and the search is a fault itself where it ran nothing.
+kind of fault, which is where in the source it ended and what was said, and the search is a fault itself where it ran nothing. An input that
+ends a search and is among those it begins with is moved from them to OUT/aside/TARGET, or the next would end on it before it had searched.
 """
 import argparse
 import collections
@@ -112,28 +113,26 @@ class Search:
     def __init__(self, args, target, k, end, found, lock):
         self.args, self.target, self.k, self.end, self.found, self.lock = args, target, k, end, found, lock
         self.corpus, self.kept = f"{args.corpus}/{target}", f"{args.out}/{target}-{k}"
-        self.runs, self.starts, self.covered, self.ends = 0, 0, 0, collections.Counter()
+        self.runs, self.starts, self.covered, self.set_aside, self.ends = 0, 0, 0, 0, collections.Counter()
 
     def command(self, *more):
-        return [self.args.decoders, f"-artifact_prefix={self.kept}/", f"-timeout={SECONDS}", f"-rss_limit_mb={RSS}", f"-max_len={LONGEST.get(self.target, 4096)}", "-print_final_stats=1", *more]
+        return [self.args.decoders, "-artifact_prefix=./", f"-timeout={SECONDS}", f"-rss_limit_mb={RSS}", f"-max_len={LONGEST.get(self.target, 4096)}", "-print_final_stats=1", *more]
 
     def run(self, command, seconds):
         """What a process said, which is ended when its time is over by more than it may take to see so."""
         env = {**os.environ, "SIGLAKE_FUZZ_TARGET": self.target, "TMPDIR": self.kept, "RUST_BACKTRACE": "0", **({"SIGLAKE_FUZZ_TABLE": self.args.table} if self.args.table else {})}
         with open(f"{self.kept}/said", "wb") as log:
-            p = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env)
-            PROCESSES.add(p)
+            p = base.started(command, follow=True, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env, cwd=self.kept)
             try:
                 code = p.wait(seconds + 90)
             except subprocess.TimeoutExpired:
-                p.kill()
+                base.swept(tree=p.pid)  # one that cuts an input down has another run by it
                 code = p.wait()
-            PROCESSES.discard(p)
         with open(f"{self.kept}/said", errors="replace") as log:
             return code, log.read()
 
     def go(self):
-        os.makedirs(self.kept, exist_ok=True)
+        base.make(os.path.basename(self.kept), self.args.out)
         os.makedirs(self.corpus, exist_ok=True)
         dictionary = [f"-dict={self.args.out}/questions.dict"] if self.target == "questions" else []
         while (left := int(self.end - time.time())) > 0 and self.starts < 2000:
@@ -145,39 +144,53 @@ class Search:
                 continue
             group = ended_by(said) or f"it ended with {signal.Signals(-code).name if code < 0 else code}"
             self.ends[group] += 1
-            m = re.search(r"Test unit written to (\S+)", said)
-            if not m:
+            inputs = self.inputs()
+            if not inputs:
                 with self.lock:
                     self.found.add(f"{self.target}: {group}, with no input", 0, {"said": said[-600:]}, b"")
                 continue
-            self.keep(group, m.group(1))
+            self.aside(self.keep(group, inputs[0]))
+            for name in self.inputs():  # and those that cutting it down left
+                base.gone(f"{self.kept}/{name}", self.args.out)
 
-    def keep(self, group, path):
+    def inputs(self):
+        """The inputs that a process left where it was told to, the one it ended on before those it was only slow with."""
+        return sorted((x for x in os.listdir(self.kept) if re.fullmatch(r"(crash|leak|oom|timeout|slow-unit)-[0-9a-f]{40}", x)), key=lambda x: (x.startswith("slow"), x))
+
+    def keep(self, group, name):
         """The input, cut down the first time its kind of fault is met."""
-        with open(path, "rb") as f:
-            body = f.read()
+        with open(f"{self.kept}/{name}", "rb") as f:
+            was = body = f.read()
         if self.ends[group] == 1 and len(body) > 8:
             small = f"{self.kept}/small"
-            self.run(self.command("-minimize_crash=1", "-max_total_time=20", f"-exact_artifact_path={small}", path), 20)
+            self.run(self.command("-minimize_crash=1", "-max_total_time=20", "-exact_artifact_path=small", name), 20)
             if os.path.exists(small) and os.path.getsize(small) < len(body):
                 with open(small, "rb") as f:
                     less = f.read()
-                code, said = self.run(self.command(small), SECONDS)
+                code, said = self.run(self.command("small"), SECONDS)
                 if code and ended_by(said) == group:
                     body = less
-                os.remove(small)
-        os.remove(path)
+                base.gone(small, self.args.out)
         with self.lock:
             self.found.add(f"{self.target}: {group}", len(body), {"bytes": body[:400].hex()}, body)
+        return was
 
-
-PROCESSES = set()
-
-
-def stop(number, _):
-    for p in list(PROCESSES):
-        p.kill()
-    os._exit(128 + number)  # the threads would each start another
+    def aside(self, body):
+        """Move it from the inputs the searches of a target begin with, which they share, so another may have moved it already."""
+        to = f"{self.args.out}/aside/{self.target}"
+        os.makedirs(to, exist_ok=True)
+        for name in os.listdir(self.corpus):
+            try:
+                with open(f"{self.corpus}/{name}", "rb") as f:
+                    whole = f.read()
+                if whole[:LONGEST.get(self.target, 4096)] != body:  # more of a longer one no search reads
+                    continue
+                with open(f"{to}/{name}", "wb") as f:
+                    f.write(whole)
+                base.gone(f"{self.corpus}/{name}", self.args.corpus)
+            except FileNotFoundError:
+                continue
+            self.set_aside += 1
 
 
 def main():
@@ -191,13 +204,11 @@ def main():
     p.add_argument("--table", help="the address of a table to be `logs` for the questions, which without one are refused for its name")
     p.add_argument("--seed", type=int, default=1)
     args = p.parse_args()
-    args.out, args.decoders = os.path.abspath(args.out), os.path.abspath(args.decoders)
-    args.corpus = os.path.abspath(args.corpus or f"{args.out}/corpus")
+    args.out, args.decoders = base.given(args.out and os.path.realpath(args.out)), os.path.abspath(args.decoders)
+    args.corpus = base.given(os.path.realpath(args.corpus or f"{args.out}/corpus"))
     targets = args.targets.split(",")
     if unknown := set(targets) - set(ALL):
         raise SystemExit(f"no target is called {', '.join(sorted(unknown))}")
-    os.makedirs(args.out, exist_ok=True)
-    signal.signal(signal.SIGTERM, stop)
     seeds(args.corpus, targets)
     words(args.out)
     count, end, lock = max(args.processes or os.cpu_count(), len(targets)), time.time() + args.minutes * 60, threading.Lock()
@@ -210,12 +221,11 @@ def main():
         c.join()
     for target in targets:
         of = [s for s in searches if s.target == target]
-        told = {"target": target, "inputs": sum(s.runs for s in of), "branches": max(s.covered for s in of), "kept": len(os.listdir(f"{args.corpus}/{target}")), "started": sum(s.starts for s in of), "ended by": dict(sum((s.ends for s in of), collections.Counter()))}
+        told = {"target": target, "inputs": sum(s.runs for s in of), "branches": max(s.covered for s in of), "kept": len(os.listdir(f"{args.corpus}/{target}")), "started": sum(s.starts for s in of), "inputs set aside": sum(s.set_aside for s in of), "ended by": dict(sum((s.ends for s in of), collections.Counter()))}
         print(json.dumps(told), flush=True)
         if not told["inputs"] or not told["branches"]:
             found.add(f"{target}: nothing was searched", 0, told, b"")
-    rows = found.write()
-    raise SystemExit(1 if any(not x["allowed"] for x in rows) else 0)
+    found.end(True)
 
 
 if __name__ == "__main__":

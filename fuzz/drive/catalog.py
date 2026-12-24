@@ -21,7 +21,6 @@ import multiprocessing
 import os
 import random
 import re
-import shutil
 import socket
 import struct
 import subprocess
@@ -159,7 +158,7 @@ class Link:
         relay = self.relay
         try:
             what = "first" if not relay.commits["all"] else tablefiles.added(location)
-        except (OSError, AssertionError, KeyError, ValueError) as e:
+        except (OSError, KeyError, ValueError) as e:
             what = f"unread: {e!r}"[:80]
         with relay.lock:
             relay.commits["all"] += 1
@@ -210,12 +209,31 @@ def ask(url, sql):
     return subprocess.run(["psql", "-X", "-At", url, "-c", sql], capture_output=True, text=True)
 
 
+MADE = {}  # the databases this process made, which are the only ones it drops: their names, and the server they are of
+
+
+def database(server):
+    """A new one, whose name no other run has: were it there already, making it fails."""
+    name = f"siglake_fuzz_{base.RUN}_{os.getpid()}_{len(MADE) + 1}".replace("-", "_")
+    made = ask(server, f"create database {name}")
+    if made.returncode:
+        raise RuntimeError(made.stderr[:200])
+    MADE[name] = server
+    return name
+
+
+def drop(name):
+    if MADE.get(name):
+        ask(MADE[name], f"drop database {name} with (force)")
+        MADE[name] = None
+
+
 HARMED = ("store", "disk", "untrue")  # what is not of the catalog: rights taken away, a full scratch disk, a store that does not tell the truth
 
 
 def bad_store():
     """`badstore.c`, built once beside the runs."""
-    to = f"{base.ROOT}/badstore.so"
+    to = f"{base.root()}/badstore.so"
     subprocess.run(["cc", "-shared", "-fPIC", "-O1", "-o", f"{to}.{os.getpid()}", f"{os.path.dirname(os.path.abspath(__file__))}/badstore.c", "-ldl"], check=True)
     os.replace(f"{to}.{os.getpid()}", to)
     return to
@@ -294,16 +312,15 @@ class Case:
                 time.sleep(0.01)
             time.sleep(rng.random() * rng.choice((0, 0.02, 0.2)))
             if w["cut"] == "disk":
-                try:
-                    with open(f"/proc/{pid}/root{self.run}/scratch/ballast", "wb", buffering=0) as f:
+                try:  # a file without a name, whose room is free again once it is closed
+                    with open(os.open(f"/proc/{pid}/root{self.run}/scratch", os.O_TMPFILE | os.O_WRONLY, 0o600), "wb", buffering=0) as f:
                         try:
                             while f.write(b"x" * (1 << 20)):
                                 pass
                         except OSError:
                             pass
-                    did = "scratch filled"
-                    time.sleep(rng.choice((0.05, 0.5, 2)))
-                    os.unlink(f"/proc/{pid}/root{self.run}/scratch/ballast")
+                        did = "scratch filled"
+                        time.sleep(rng.choice((0.05, 0.5, 2)))
                 except OSError:
                     continue
             elif w["cut"] == "untrue":
@@ -360,7 +377,8 @@ class Case:
             self.seen["said"] = a.body[:300].decode(errors="replace")
             return
         have = {(row["d"], row["k"]): (row["n"], row["o"], row["b"]) for row in json.loads(a.body)["rows"]}
-        assert len(have) < 99_000, "more requests than an answer has rows for"
+        if len(have) >= 99_000:
+            raise RuntimeError("more requests than an answer has rows for")
         wrong = collections.Counter()
         for k, (status, counts) in self.sent.items():
             there = {d: have.pop((d, k), (0, 0, 0)) for d in counts}
@@ -383,11 +401,7 @@ class Case:
     def go(self):
         w, args = self.w, self.args
         self.catalog, self.harms = w.get("catalog", True), collections.Counter()
-        self.run, self.db, self.args_over = base.make(self.name), re.sub(r"\W", "_", self.name), False
-        ask(f"{args.user}@127.0.0.1:{args.pg}/postgres", f"drop database if exists {self.db} with (force)")
-        made = ask(f"{args.user}@127.0.0.1:{args.pg}/postgres", f"create database {self.db}")
-        if made.returncode:
-            raise RuntimeError(made.stderr[:200])
+        self.run, self.db, self.args_over = base.make(self.name), database(f"{args.user}@127.0.0.1:{args.pg}/postgres"), False
         relay = self.relay = Relay(self.port + 2, args.pg, self.decide)
         self.server = self.server_of()
         try:
@@ -457,12 +471,13 @@ class Case:
             self.seen["requests"] = dict(collections.Counter(str(s) for s, _ in self.sent.values()))
             relay.close()
             self.server.stop()
-            ask(f"{args.user}@127.0.0.1:{args.pg}/postgres", f"drop database if exists {self.db} with (force)") if not self.faults else None
             if self.faults and args.keep:
                 kept = base.place(f"kept-{self.name}-{int(time.time())}")
-                shutil.move(self.run, kept)
-                self.seen["kept"] = kept
+                os.rename(self.run, kept)
+                self.seen["kept"] = [kept, self.db]
+                MADE[self.db] = None
             else:
+                drop(self.db)
                 base.remove(self.name)
 
     def exists(self):
@@ -516,6 +531,7 @@ def plan(rng, only):
 
 def work(i, args, todo, done):
     r.load()
+    base.LAST.append(lambda: [drop(name) for name in list(MADE)])
     while True:
         w = todo.get()
         if w is None:
@@ -540,7 +556,7 @@ def main():
     p.add_argument("--port", type=int, default=28000)
     p.add_argument("--label", default="catalog")
     p.add_argument("--only", choices=["landed", "before", "random", *HARMED])
-    p.add_argument("--keep", action="store_true", help="keep the directory of a case with a fault")
+    p.add_argument("--keep", action="store_true", help="keep the directory and the database of a case with a fault")
     p.add_argument("--shape", choices=["events"])
     p.add_argument("--again")
     args = p.parse_args()
@@ -570,13 +586,14 @@ def main():
             out += 1
         if not out:
             break
-        w, faults, seen = done.get()
+        w, faults, seen = base.heard(done, people)
         out -= 1
         ran += "driver" not in seen
         for c in seen["cuts"]:
             what = c.split()
             cut[f"{what[0]} {what[2]}" + (" killed" if "killed" in what else "")] += 1
         if "driver" in seen:
+            found.broke(seen["driver"])
             print(json.dumps({"driver": seen["driver"]}), flush=True)
         cut.update(seen.get("harmed", {}))
         print(json.dumps({"case": f"{w['cut']} {w.get('how', '')}" + (" killed" if w.get("kill") else ""), "faults": faults, **seen, "again": w}), flush=True)
@@ -586,8 +603,7 @@ def main():
         todo.put(None)
     found.write()
     print(json.dumps({"cases": ran, "commits cut": dict(sorted(cut.items())), "kinds of fault": {g: v[3] for g, v in sorted(found.groups.items())}}), flush=True)
-    if not ran or not cut:
-        raise SystemExit("no commit was cut: nothing was tested")
+    found.end(ran and cut, "no commit was cut: nothing was tested")
 
 
 if __name__ == "__main__":

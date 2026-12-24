@@ -267,8 +267,9 @@ def main():
         reader.stop()
     found.write()
     print(json.dumps({"asked": {f"{b} {t}": sum(n for (x, y, _), n in count.items() if (x, y) == (b, t)) for t in urls for b in builds}, "kinds": {k: sum(n for (_, _, x), n in count.items() if x == k) for k in sorted({k for _, _, k in count})}, "kinds of fault": {g: v[3] for g, v in sorted(found.groups.items())}, "askers that failed": failed}, indent=1), flush=True)
-    if failed or not count:
-        raise SystemExit("an asker failed, or nothing was asked: this run says nothing")
+    for words in failed:
+        found.broke(words)
+    found.end(count)
 
 
 if __name__ == "__main__":

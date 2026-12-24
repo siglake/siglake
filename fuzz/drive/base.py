@@ -5,54 +5,147 @@ Runs on Linux with cgroups of version 2 and `sudo` for `systemd-run`, and needs 
 import atexit
 import collections
 import copy
+import ctypes
+import fcntl
 import http.client
 import json
 import os
+import queue
 import re
 import shutil
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 
 GIB = 1 << 30
+LIBC = ctypes.CDLL(None)
+
+
+class Refused(SystemExit):
+    """A path or a name that this suite does not make, empty or remove."""
 
 
 def _root():
     """The one directory runs are made under: absolute, no link, and at least two names deep."""
     root = os.environ.get("SIGLAKE_FUZZ_ROOT") or "/tmp/siglake-fuzz"
     if not re.fullmatch(r"(/[A-Za-z0-9._-]+){2,}", root) or ".." in root or os.path.realpath(root) != root:
-        raise SystemExit(f"SIGLAKE_FUZZ_ROOT is {root!r}: it has to be an absolute path of two names or more, with no link in it")
+        raise Refused(f"SIGLAKE_FUZZ_ROOT is {root!r}: it has to be an absolute path of two names or more, with no link in it")
     return root
 
 
 ROOT = _root()
+MARK = ".siglake-fuzz"  # a file in ROOT and in every directory made here: what does not have it is somebody else's
+GIVEN = set()  # directories besides ROOT that a person named for this run to work in
+HELD = {}  # the runs' directories that are this process's, each by a lock that ends with it
 
 
-def place(name):
-    """The path of the run called `name`, a plain word straight under ROOT. Anything else ends the program."""
-    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,99}", name) or ".." in name:
-        raise SystemExit(f"no run is called {name!r}: nothing made, nothing removed")
-    path = f"{ROOT}/{name}"
-    if os.path.islink(path) or os.path.realpath(path) != path:
-        raise SystemExit(f"{path} leads elsewhere: nothing made, nothing removed")
-    return path
+def _plain(path):
+    """Whether it is the whole path of one thing, by which nothing else can be meant: absolute, no `..`, no link on the way or at its end."""
+    return isinstance(path, str) and path.startswith("/") and not path.startswith("//") and "\0" not in path and os.path.normpath(path) == path and os.path.realpath(path) == path
 
 
-def remove(name):
-    """The only place here that removes a directory."""
-    path = place(name)
+def gone(path, under=None):
+    """The only place in this suite that removes a file or a directory. It has to lie below ROOT, or below `under`, a directory this run was
+    given (`given`); everything else ends the run, and nothing is removed."""
+    under = ROOT if under is None else under
+    if under != ROOT and under not in GIVEN:
+        raise Refused(f"{under!r} is not a directory this run was given: nothing removed")
+    if not _plain(path) or not _plain(under) or path == under or os.path.commonpath([path, under]) != under:
+        raise Refused(f"{path!r} is not a plain path below {under!r}: nothing removed")
     if os.path.isdir(path):
         shutil.rmtree(path)
+    elif os.path.lexists(path):
+        os.remove(path)
 
 
-def make(name):
-    """The only place here that makes one, empty."""
-    remove(name)
-    path = place(name)
-    os.makedirs(path)
+def given(path):
+    """A directory a person named for this run to work in, made if it is not there. What `make` makes under it may be removed, and nothing else."""
+    path = path.rstrip("/") if isinstance(path, str) else path
+    if not _plain(path) or path.count("/") < 2:
+        raise Refused(f"{path!r} has to be an absolute path of two names or more, with no link in it: nothing made, nothing removed")
+    os.makedirs(path, exist_ok=True)
+    GIVEN.add(path)
     return path
+
+
+def _mark(path):
+    with open(f"{path}/{MARK}", "w") as f:
+        f.write("Made by the fuzzing suite of Siglake, which may empty or remove this directory at any time.\n")
+
+
+def place(name, under=None):
+    """The path of the run called `name`, a plain word straight under ROOT or a directory given. Anything else ends the program."""
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,99}", name) or ".." in name:
+        raise Refused(f"no run is called {name!r}: nothing made, nothing removed")
+    path = f"{under or ROOT}/{name}"
+    if os.path.islink(path) or os.path.realpath(path) != path:
+        raise Refused(f"{path} leads elsewhere: nothing made, nothing removed")
+    return path
+
+
+def remove(name, under=None):
+    """Remove the directory of a run, if it is one: it has the mark that `make` puts there."""
+    path = place(name, under)
+    if os.path.lexists(path):
+        if not os.path.isfile(f"{path}/{MARK}"):
+            raise Refused(f"{path} was not made by this suite, which leaves {MARK} in what is its own: nothing removed")
+        gone(path, under)
+
+
+def root():
+    """ROOT, made if it is not there. One that has other things in it and not the mark is somebody else's."""
+    if not os.path.isfile(f"{ROOT}/{MARK}"):
+        if os.path.isdir(ROOT) and os.listdir(ROOT):
+            raise Refused(f"SIGLAKE_FUZZ_ROOT is {ROOT}, which has things in it and was not made by this suite: name a directory that is empty or not there yet")
+        os.makedirs(ROOT, exist_ok=True)
+        _mark(ROOT)
+    return ROOT
+
+
+def hold(name, under=None):
+    """The name of a run is this process's and its workers' alone until they are no more. The path it stands for."""
+    path = place(name, under)
+    root()
+    if path not in HELD:
+        lock = open(f"{under or ROOT}/.held-{name}", "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Refused(f"another run is using {path}: nothing made, nothing removed") from None
+        HELD[path] = lock
+    return path
+
+
+def make(name, under=None):
+    """The directory of a run, empty."""
+    path = hold(name, under)
+    remove(name, under)
+    os.makedirs(path)
+    _mark(path)
+    return path
+
+
+SLICE = "/sys/fs/cgroup/system.slice"
+RUN = os.environ.setdefault("SIGLAKE_FUZZ_RUN", f"{os.getpid()}-{int(time.time())}")  # in the name of every group: a night's, for all its steps
+
+
+class Over(RuntimeError):
+    """This run is ending: nothing more is started."""
+
+
+STARTING = threading.RLock()
+ENDING = threading.Event()
+
+
+def started(command, follow=False, **more):
+    """`subprocess.Popen`, unless this run is ending. To `follow` is to be told to end when this process is no more, for which `_forked` sees."""
+    with STARTING:
+        if ENDING.is_set():
+            raise Over("this run is ending")
+        return subprocess.Popen(command, **more, **({"preexec_fn": lambda: None} if follow else {}))
 
 
 class Capped:
@@ -62,15 +155,17 @@ class Capped:
     made = 0  # a group's name is used once: the last of the same name may still be on its way out
 
     def __init__(self, name, command, limit, log, env=None):
-        Capped.made += 1
-        self.unit = f"siglake-fuzz-{os.getpid()}-{Capped.made}-{name}.scope"
-        self.group = f"/sys/fs/cgroup/system.slice/{self.unit}"
+        with STARTING:
+            guard()
+            Capped.made += 1
+            self.unit = f"siglake-fuzz-{RUN}-{os.getpid()}-{Capped.made}-{name}.scope"
+        self.group = f"{SLICE}/{self.unit}"
         self.log = log
         keep = [f"--setenv={k}={v}" for k, v in (env or {}).items()]
         if os.environ.get("SIGLAKE_FUZZ_WRITE_MB"):  # a slower disk: no more than so many megabytes a second written by the group
             keep += ["-p", f"IOWriteBandwidthMax={os.environ.get('SIGLAKE_FUZZ_WRITE_ON', ROOT)} {os.environ['SIGLAKE_FUZZ_WRITE_MB']}M"]
         with open(log, "ab") as out:
-            self.process = subprocess.Popen(
+            self.process = started(
                 ["sudo", "-n", "systemd-run", "--scope", "--quiet", "--collect", f"--unit={self.unit}", "-p", f"MemoryMax={limit}", "-p", "MemorySwapMax=0", f"--uid={os.getuid()}", *keep, *command],
                 stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         self.pid = None
@@ -162,20 +257,129 @@ def get(port, path, timeout=3):
         return None
 
 
+def processes():
+    """Every process: its parent, when it began, and whether it is over and only not yet asked after."""
+    out = {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                of = f.read().rpartition(")")[2].split()
+            out[int(pid)] = {"over": of[0] == "Z", "parent": int(of[1]), "began": of[19]}
+        except (OSError, IndexError):
+            pass
+    return out
+
+
+def groups(prefix):
+    """The groups whose names begin so, each with its processes; one without any is on its way out."""
+    out = {}
+    for name in os.listdir(SLICE) if os.path.isdir(SLICE) else ():
+        if name.startswith(prefix) and name.endswith(".scope"):
+            try:
+                with open(f"{SLICE}/{name}/cgroup.procs") as f:
+                    if of := [int(pid) for pid in f.read().split()]:
+                        out[name] = of
+            except OSError:
+                pass
+    return out
+
+
+def swept(prefix=None, tree=None, most=30):
+    """End every process of the groups whose names begin so, and the process `tree` with all that come from it, but not this one: each by its own
+    number, until none has been there for a moment. What is still there after `most` seconds."""
+    known, quiet, end = {}, 0, time.time() + most
+    while True:
+        now = processes()
+        here = {p for p, began in known.items() if p in now and now[p]["began"] == began and not now[p]["over"]}
+        more = here | ({tree} & set(now))
+        while more:  # one whose parent was ended has another now, so each is followed from where it was seen
+            known.update((p, now[p]["began"]) for p in more if p not in known)
+            here |= {p for p in more if not now[p]["over"]}
+            more = {p for p, x in now.items() if x["parent"] in more and p not in known}
+        here |= {p for of in (groups(prefix) if prefix else {}).values() for p in of}
+        here -= {os.getpid(), OWN["guard"] and OWN["guard"].pid}
+        quiet = 0 if here else quiet + 1
+        if quiet == 3 or time.time() > end:
+            return sorted(here)
+        for pid in here:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):  # `sudo`, which ends with what it started
+                pass
+        time.sleep(0.05)
+
+
+MAIN = os.getpid()  # the driver, from which its workers are forked
+OWN = {"pid": MAIN, "guard": None}
+LAST = []  # what else a process does when it is told to end
+
+
+def mine():
+    """What the names of this process's groups begin with; of a driver that a person started, its workers' too."""
+    return f"siglake-fuzz-{RUN}-" + ("" if RUN.startswith(f"{os.getpid()}-") else f"{os.getpid()}-")
+
+
+def guard():
+    """A process of its own that waits for this one to be gone, by whatever way, and then ends what is left of its groups."""
+    if OWN["guard"] is None:
+        OWN["guard"] = subprocess.Popen([sys.executable, os.path.abspath(__file__), mine()], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def adopt():
+    """What a program started here leaves behind when it is ended is this process's from then on, and not the first process's."""
+    LIBC.prctl(36, 1)  # PR_SET_CHILD_SUBREAPER
+
+
+def leave(number, _=None):
+    """A run that is told to end takes with it all that it started: a reader left behind keeps its port, and may plan a question for days. The
+    threads that ask would each start another, so nothing is started any more, and none of them is waited for."""
+    ENDING.set()
+    for which in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(which, signal.SIG_IGN)
+    for last in LAST:
+        try:
+            last()
+        except Exception as e:
+            print(f"at the end: {e!r}", file=sys.stderr)
+    if left := swept(mine(), os.getpid()):
+        print(f"these processes could not be ended: {left}", file=sys.stderr)
+    REPLIES.write()
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except (OSError, RuntimeError):
+        pass
+    os._exit(128 + number)
+
+
 @atexit.register
 def stop_all():
+    ENDING.set()
     for program in list(Capped.running):
         program.stop()
+    swept(mine())  # those of a worker that was killed
 
 
-def told_to_end(number, _):
-    """A driver that is told to end stops what it started: a reader left behind by one keeps its port, and may plan a question for days."""
-    stop_all()  # a worker process of a driver runs nothing at its exit
-    raise SystemExit(128 + number)
+def _forked():
+    """In a worker: nothing that runs is its own yet, what the terminal says is its parent's to hear, and it is told to end when its parent is no more."""
+    global STARTING
+    parent, OWN["pid"], OWN["guard"] = OWN["pid"], os.getpid(), None
+    Capped.running, STARTING = set(), threading.RLock()
+    LAST.clear()
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    LIBC.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG, which a program that is started in its place keeps
+    if os.getppid() != parent:
+        os._exit(1)
 
 
+os.register_at_fork(after_in_child=_forked)
 if threading.current_thread() is threading.main_thread():
-    signal.signal(signal.SIGTERM, told_to_end)
+    signal.signal(signal.SIGTERM, leave)
+    for which in (signal.SIGINT, signal.SIGHUP):
+        if signal.getsignal(which) != signal.SIG_IGN:  # as `nohup` has it, and a shell for what runs behind it
+            signal.signal(which, leave)
+threading.excepthook = lambda of, then=threading.excepthook: None if ENDING.is_set() else then(of)
 
 
 def free(port):
@@ -228,9 +432,11 @@ class Replies:
             self._write()
 
     def write(self):
-        if self.where and self.pid == os.getpid():
-            with self.lock:
+        if self.where and self.pid == os.getpid() and self.lock.acquire(timeout=1):  # at an end told of, the thread that holds it may be the one that waits
+            try:
                 self._write()
+            finally:
+                self.lock.release()
 
     def _write(self):
         self.at = time.time()
@@ -407,7 +613,7 @@ class Found:
         self.out, self.target = out, target
         allowed = allowed or globals()["allowed"](os.environ.get("SIGLAKE_FUZZ_ALLOWED"))
         self.allowed = [a for a in (allowed or []) if a.get("target") in (None, target)]
-        self.groups = {}
+        self.groups, self.broken = {}, []
         self.lines = open(f"{out}/{target}.jsonl", "a")
 
     def is_allowed(self, group):
@@ -423,6 +629,19 @@ class Found:
             self.groups[group] = (size, what, text, 1 + (have[3] if have else 0))
         else:
             self.groups[group] = have[:3] + (have[3] + 1,)
+
+    def broke(self, words):
+        """A case that could not be run: nothing is known of it."""
+        self.broken.append(words)
+
+    def end(self, ran, nothing="nothing was asked or sent"):
+        """How a driver ends, once it has told what it did: with 2 where a case could not be run, or none was, whatever the others found; with 1
+        where something was found that is not of the allowed list; with 0 otherwise. `night.py` goes by it."""
+        rows = self.write()
+        if self.broken or not ran:
+            print(f"{len(self.broken)} could not be run, the first: {self.broken[0]}" if self.broken else nothing, file=sys.stderr, flush=True)
+            raise SystemExit(2)
+        raise SystemExit(1 if any(not x["allowed"] for x in rows) else 0)
 
     def write(self):
         """One directory for each kind, and the table of them all."""
@@ -442,8 +661,29 @@ class Found:
         return rows
 
 
+def heard(done, crew):
+    """The next thing a worker tells. A worker that is no more tells nothing, and its driver would wait for it for ever."""
+    while True:
+        gone = [x for x in crew if not x.is_alive()]
+        try:
+            return done.get(timeout=2)
+        except queue.Empty:
+            if gone:
+                raise SystemExit(f"{len(gone)} of the {len(crew)} workers ended ({', '.join(str(x.exitcode) for x in gone)}): this run did not do what it should") from None
+
+
 def allowed(path):
     if not path:
         return []
     with open(path) as f:
         return json.load(f)
+
+
+if __name__ == "__main__":  # `guard`
+    for which in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(which, signal.SIG_IGN)
+    sys.stdin.buffer.read()
+    for _ in range(2):  # one that was just started may not have a group yet
+        swept(sys.argv[1])
+        time.sleep(1)
+    os._exit(0)

@@ -111,12 +111,12 @@ def main():
     p.add_argument("--workers", type=int, default=1)
     p.add_argument("--flags", default="", help="more for the server, with blanks between")
     p.add_argument("--only")
-    p.add_argument("--port", type=int, default=32700)
+    p.add_argument("--port", type=int, default=31850)
     args = p.parse_args()
     r.load()
     builds, out = [x.split("=", 1) for x in args.builds[:-1]], args.builds[-1]
     os.makedirs(out, exist_ok=True)
-    os.makedirs(base.ROOT, exist_ok=True)
+    base.root()
     found, count = base.Found(out, "frames"), 0
     for mib, (way, (_, encoding, args.may_refuse)) in itertools.product([int(x) for x in args.mib.split(",")], WAYS.items()):
         if args.only and args.only not in way:
@@ -135,10 +135,7 @@ def main():
             print(json.dumps({"build": name, "MiB": mib, "way": way, "faults": faults, **what}), flush=True)
             for x in faults:
                 found.add(f"{name}: {x}: {way}", mib, what, f"{mib} MiB, {way}")
-    rows = found.write()
-    if not count:
-        raise SystemExit("nothing was sent")
-    raise SystemExit(1 if any(not x["allowed"] for x in rows) else 0)
+    found.end(count)
 
 
 if __name__ == "__main__":

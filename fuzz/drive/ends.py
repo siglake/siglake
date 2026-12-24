@@ -54,7 +54,8 @@ def question(step, column, last, n):
     values = VALUES.get(column.split("+")[0], ("1", "9", "17"))
     end = LASTS[last].replace("{1}", values[0]).replace("{2}", values[1]).replace("{3}", values[2])
     sql = ways.question({"steps": [step], "last": end, "shut": "a = 1", "plain": False}, n)
-    assert FIRST in sql
+    if FIRST not in sql:
+        raise ValueError(f"no such first step in {sql}")
     return sql.replace(FIRST, COLUMNS[column])
 
 
@@ -159,6 +160,7 @@ def main():
             print(json.dumps(out), flush=True)
     found.write()
     print(json.dumps({"cells": count, "ended": sum("ENDED" in x for x in named), "named": named}), flush=True)
+    found.end(count)
 
 
 if __name__ == "__main__":

@@ -268,7 +268,8 @@ def main():
         try:
             faults, what = f(args, args.label, args.port)
         except Exception as e:  # no result, and not a pass
-            faults, what = [f"not run: {repr(e)[:80]}"], {"driver": repr(e)[:400]}
+            faults, what = [], {"driver": repr(e)[:400]}
+            found.broke(f"{case}: {repr(e)[:300]}")
             for program in list(base.Capped.running):
                 program.stop()
         print(json.dumps({"case": case, "limit": args.limit, "faults": faults, **what}), flush=True)
@@ -277,6 +278,7 @@ def main():
             found.add(x, 1, {"case": case, **what}, case)
     found.write()
     print(json.dumps({"cases": count, "kinds of fault": kinds}), flush=True)
+    found.end(count)
 
 
 if __name__ == "__main__":

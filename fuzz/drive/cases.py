@@ -104,7 +104,7 @@ def main():
     p.add_argument("--label", default="cases")
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)
-    os.makedirs(base.ROOT, exist_ok=True)
+    base.root()
     r.load()
     began, found, lock, wrong = time.time(), base.Found(args.out, "cases"), threading.Lock(), []
     ask, send = questions(args.only), requests(args.only)
@@ -149,10 +149,9 @@ def main():
     if reader:
         reader.stop()
     print(json.dumps({"questions": len(ask), "requests": len(send), "gone through": times, "seconds": round(time.time() - began, 1), "not sent": wrong[:5]}), flush=True)
-    rows = found.write()
-    if wrong:
-        raise SystemExit(2)
-    raise SystemExit(1 if any(not x["allowed"] for x in rows) else 0)
+    for words in wrong:
+        found.broke(str(words))
+    found.end(times)
 
 
 if __name__ == "__main__":

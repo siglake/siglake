@@ -15,7 +15,8 @@ class Avro:
 
     def __init__(self, data):
         self.data, self.at = data, 4
-        assert data[:4] == b"Obj\x01", "no file of Avro's"
+        if data[:4] != b"Obj\x01":
+            raise ValueError("no file of Avro's")
         meta = self.read({"type": "map", "values": "bytes"})
         self.schema, self.names = json.loads(meta["avro.schema"]), {}
         codec, mark = meta.get("avro.codec", b"null"), self.take(16)
@@ -23,19 +24,23 @@ class Avro:
         while self.at < len(self.data):
             count, size = self.long(), self.long()
             block = self.take(size)
-            assert self.take(16) == mark, "a block that does not end where it says"
+            if self.take(16) != mark:
+                raise ValueError("a block that does not end where it says")
             if codec == b"deflate":
                 block = zlib.decompress(block, -15)
             else:
-                assert codec == b"null", codec
+                if codec != b"null":
+                    raise ValueError(f"packed by {codec}")
             whole, self.data, back, self.at = self.data, block, self.at, 0
             self.records += [self.read(self.schema) for _ in range(count)]
-            assert self.at == len(block), "bytes left over in a block"
+            if self.at != len(block):
+                raise ValueError("bytes left over in a block")
             self.data, self.at = whole, back
 
     def take(self, n):
         out = self.data[self.at:self.at + n]
-        assert len(out) == n, "the file is cut short"
+        if len(out) != n:
+            raise ValueError("the file is cut short")
         self.at += n
         return out
 
@@ -131,13 +136,13 @@ def looked_at(table, newest=None):
     try:
         with open(local(now["manifest-list"]), "rb") as f:
             lists = Avro(f.read()).records
-    except (OSError, AssertionError) as e:
+    except (OSError, ValueError) as e:
         return {"version": number, "amiss": [f"the list of manifests: {e}"]}
     for one in lists:
         try:
             with open(local(one["manifest_path"]), "rb") as f:
                 entries = Avro(f.read()).records
-        except (OSError, AssertionError) as e:
+        except (OSError, ValueError) as e:
             amiss.append(f"a manifest: {e}")
             continue
         for e in entries:

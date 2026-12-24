@@ -99,7 +99,7 @@ def main():
     p.add_argument("--letters", type=int, default=940)
     p.add_argument("--texts", default="words,letters")
     p.add_argument("--flags", default="", help="more for the server, with + between")
-    p.add_argument("--port", type=int, default=32700)
+    p.add_argument("--port", type=int, default=31850)
     p.add_argument("--label", default="rate")
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)
@@ -119,7 +119,7 @@ def main():
                 print(json.dumps({"build": programs, "texts": texts, "turn": turn, **told}), flush=True)
                 for x in told["faults"]:
                     found.add(x, count, {"build": programs, "texts": texts, **told}, f"rate.py --requests {args.requests} --over {args.over} --letters {args.letters}, texts of {texts}")
-    raise SystemExit(1 if found.write() else 0)
+    found.end(True)
 
 
 if __name__ == "__main__":

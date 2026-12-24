@@ -142,6 +142,7 @@ def main():
     asker.stop()
     found.write()
     print(json.dumps({"cases": count, "refused at the smallest size": never, "kinds of fault": kinds, "the slowest let through": slow}), flush=True)
+    found.end(count)
 
 
 if __name__ == "__main__":

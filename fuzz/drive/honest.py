@@ -109,8 +109,7 @@ def main():
                             found.add(f"{os.path.basename(b)} {what}: {fault}", int(share * 100), {"share": share, **a}, sql)
     found.write()
     print(json.dumps({"asked": asked, "kinds of fault": {g: v[3] for g, v in sorted(found.groups.items())}}, indent=1))
-    if not asked:
-        raise SystemExit("nothing was asked")
+    found.end(asked)
 
 
 if __name__ == "__main__":

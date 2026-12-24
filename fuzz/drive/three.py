@@ -157,8 +157,9 @@ def main():
     left = iter([{"text": t, "signals": s} for _ in range(args.each) for s in (("logs", "traces", "gauge"), ("logs",)) for t in TEXTS if not args.only or args.only == f"{len(s)} {t[0]} {'words' if t[1] else 'letters'}"])
     context = multiprocessing.get_context("fork")
     todo, done = context.Queue(), context.Queue()
-    for k in range(args.lanes):
-        context.Process(target=work, args=(args, k, todo, done), daemon=True).start()
+    crew = [context.Process(target=work, args=(args, k, todo, done), daemon=True) for k in range(args.lanes)]
+    for c in crew:
+        c.start()
     end, out, count, kinds, found = time.time() + args.minutes * 60, 0, 0, {}, base.Found(args.out, "three")
     while True:
         while out < args.lanes and time.time() < end:
@@ -169,14 +170,17 @@ def main():
             out += 1
         if not out:
             break
-        w, faults, seen = done.get()
+        w, faults, seen = base.heard(done, crew)
         out, count = out - 1, count + 1
         print(json.dumps({"case": w, "faults": faults, **seen}), flush=True)
+        if "driver" in seen:
+            found.broke(seen["driver"])
         for x in faults:
             kinds[x] = kinds.get(x, 0) + 1
             found.add(x, 1, {"case": w, **seen}, json.dumps(w))
     found.write()
     print(json.dumps({"cases": count, "kinds of fault": kinds}), flush=True)
+    found.end(count)
 
 
 if __name__ == "__main__":

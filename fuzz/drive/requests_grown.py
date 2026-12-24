@@ -820,13 +820,14 @@ def main():
             out += 1
         if not out:
             break
-        what, faults, seen = done.get()
+        what, faults, seen = base.heard(done, people)
         out -= 1
         case = Case(**what)
         kind = what["kind"] + (" together" if len(what["said"]) > 1 else "")
         tally[kind] = tally.get(kind, 0) + 1
         if "driver" in seen:
             tally["driver"] = tally.get("driver", 0) + 1
+            found.broke(f"{case.name()}: {seen['driver']}")
             print("DRIVER", case.name(), seen["driver"], flush=True)
         if any(not found.is_allowed(f"{case.group()}: {fault}") for fault in faults):
             bad[case.group()] = bad.get(case.group(), 0) + 1
@@ -848,7 +849,8 @@ def main():
     summary = {"programs": args.programs, "limit": args.limit, "seed": args.seed, "seconds": round(time.time() - started), "cases": dict(sorted(tally.items())), "slowest": slowest, "kinds of fault": len(rows), "outside the list": sum(1 for r in rows if not r["allowed"])}
     with open(f"{args.out}/requests-summary.json", "w") as f:
         json.dump(summary, f, indent=1)
-    print(json.dumps(summary))
+    print(json.dumps(summary), flush=True)
+    found.end(tally)
 
 
 if __name__ == "__main__":

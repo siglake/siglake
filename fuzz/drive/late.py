@@ -13,7 +13,6 @@ again twice. A fault is a server that ends, a start that ends, a row lost or dou
 another length, more than `--scratch-most` GiB put by, and a server that never comes to rest.
 """
 import argparse
-import atexit
 import gzip
 import json
 import multiprocessing
@@ -211,8 +210,7 @@ def attempt(args, name, port, w):
             os.makedirs(f"{run}/scratch")
             flags += ["--scratch-dir", f"{run}/scratch"]
         elif w["scratch"] == "full":
-            os.makedirs(f"{args.scratch_on}/{name}", exist_ok=True)
-            flags += ["--scratch-dir", f"{args.scratch_on}/{name}"]
+            flags += ["--scratch-dir", base.make(name, args.scratch_on)]
         workers = args.workers
         old = args.log_by if part == "a log of another build" else None
         server = base.Server(old or args.programs, f"{name}-s", port, run, limit=args.limit, workers=workers, flags=known(old or args.programs, flags), shape=r.SIGNALS[w["signal"]][2])
@@ -338,6 +336,8 @@ def attempt(args, name, port, w):
             if server.starts and hasattr(server, "program"):
                 server.stop()
             base.remove(name)
+            if w.get("scratch") == "full":
+                base.remove(name, args.scratch_on)
         if part == "left alone" and faults and not args.both:
             break
     return sorted(set(faults)), seen
@@ -407,12 +407,10 @@ def main():
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)
     if args.scratch_on:
-        os.makedirs(args.scratch_on, exist_ok=True)
-        ballast = f"{args.scratch_on}/ballast"
-        atexit.register(lambda: os.path.exists(ballast) and os.unlink(ballast))
-        with open(ballast, "wb") as f:
-            said = os.statvfs(args.scratch_on)
-            os.posix_fallocate(f.fileno(), 0, max(1, int(said.f_bavail * said.f_frsize - args.leave * base.GIB)))
+        args.scratch_on = base.given(args.scratch_on)
+        ballast = os.open(args.scratch_on, os.O_TMPFILE | os.O_RDWR, 0o600)  # a file without a name: its room is free again when this process and its workers are no more
+        said = os.statvfs(args.scratch_on)
+        os.posix_fallocate(ballast, 0, max(1, int(said.f_bavail * said.f_frsize - args.leave * base.GIB)))
     found, end = base.Found(args.out, "late"), time.time() + args.minutes * 60
     if args.again:
         with open(args.again) as f:
@@ -434,9 +432,11 @@ def main():
             out, asked = out + 1, asked + 1
         if not out:
             break
-        w, faults, seen = done.get()
+        w, faults, seen = base.heard(done, people)
         out -= 1
         ran += "driver" not in seen
+        if "driver" in seen:
+            found.broke(seen["driver"])
         folded += any((seen.get(k) or {}).get("folds") or (seen.get(k) or {}).get("left") for k in ("left alone", "killed"))
         print(json.dumps({"case": name_of(w), "faults": faults, **seen, "again": w}), flush=True)
         for fault in faults:
@@ -445,8 +445,7 @@ def main():
         todo.put(None)
     found.write()
     print(json.dumps({"cases": ran, "of them with a fold made or left": folded, "kinds of fault": {g: v[3] for g, v in sorted(found.groups.items())}}), flush=True)
-    if not ran or not folded:
-        raise SystemExit("no case came to a fold: nothing was tested")
+    found.end(ran and folded, "no case came to a fold: nothing was tested")
 
 
 if __name__ == "__main__":

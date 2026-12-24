@@ -71,10 +71,7 @@ def main():
                             if told["ended"] != "status 0":
                                 found.add(f"{name}, {setting}: {'it has not ended' if told['ended'] == 'alive' else 'it ended by ' + told['ended']}: {which}, told so {when} they were asked", askers, told, beside.COSTLY[which])
                         print(json.dumps({"build": name, "setting": setting, "question": which, "askers": askers, "told to end": when, **told}), flush=True)
-    rows = found.write()
-    if not count:
-        raise SystemExit("no reader was started")
-    raise SystemExit(1 if any(not x["allowed"] for x in rows) else 0)
+    found.end(count, "no reader was started")
 
 
 if __name__ == "__main__":

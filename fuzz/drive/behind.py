@@ -203,10 +203,12 @@ def main():
             out += 1
         if not out:
             break
-        w, faults, seen = done.get()
+        w, faults, seen = base.heard(done, crew)
         out, count = out - 1, count + 1
         name = r.Case(**w).name() + f", behind {w['behind'][0]} x {w['behind'][1]} plain rows"
         print(json.dumps({"case": name, "faults": faults, **seen, "again": w}), flush=True)
+        if "driver" in seen:
+            found.broke(seen["driver"])
         for x in faults:
             kinds[x] = kinds.get(x, 0) + 1
             found.add(f"{r.Case(**w).group()}: {x}", w["size"] * w["rows"], {"name": name, "case": w, **seen}, json.dumps(w))
@@ -214,6 +216,7 @@ def main():
         todo.put(None)
     found.write()
     print(json.dumps({"cases": count, "of": len(todos), "kinds of fault": kinds}), flush=True)
+    found.end(count)
 
 
 if __name__ == "__main__":
