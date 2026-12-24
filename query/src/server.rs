@@ -166,6 +166,34 @@ pub struct Served {
     placed: Mutex<std::collections::BTreeMap<String, u64>>,
     /// Questions told to come back for their workspace's limit.
     workspaces_refused: AtomicU64,
+    /// What questions failed by, as the log has said it of late.
+    failures: Failures,
+}
+
+/// What questions failed by that is no fault of theirs, as the log has it:
+/// a file that is damaged is named there as it is to the asker. A question
+/// that is asked again and again fails by the same each time, which is said
+/// once in [`Failures::FOR`], and of more kinds than [`Failures::MOST`] in
+/// that time no more is said.
+#[derive(Default)]
+struct Failures {
+    said: Mutex<Vec<(Instant, String)>>,
+}
+
+impl Failures {
+    const FOR: Duration = Duration::from_secs(60);
+    const MOST: usize = 50;
+
+    /// Whether the log is to say `why`, which is known at `now`.
+    fn said(&self, why: &str, now: Instant) -> bool {
+        let mut said = self.said.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        said.retain(|(at, _)| now.saturating_duration_since(*at) < Self::FOR);
+        let news = said.len() < Self::MOST && said.iter().all(|(_, words)| words != why);
+        if news {
+            said.push((now, why.to_string()));
+        }
+        news
+    }
 }
 
 /// Whether a question stands aside from those under way, as one does
@@ -248,8 +276,16 @@ impl Served {
         Some(Question { served: self.clone(), began: Instant::now(), failed: true, refused: false, places: None, standing: Arc::default() })
     }
 
-    /// Count why a question had no answer, where that is counted apart.
+    /// Count why a question had no answer, where that is counted apart,
+    /// and have the log say what failed it by no fault of its own. Of a
+    /// task that ended without its result the log has the panic's words.
     fn count(&self, why: &Unanswered) {
+        if let Unanswered::Failed(why) = why {
+            let why = format!("{why:#}");
+            if why != crate::TASK_ENDED && self.failures.said(&why, Instant::now()) {
+                eprintln!("a question failed, by no fault of its own: {why}");
+            }
+        }
         match why {
             Unanswered::Time(_) => self.out_of_time.fetch_add(1, Relaxed),
             Unanswered::Memory(_) | Unanswered::Size(_) => self.out_of_memory.fetch_add(1, Relaxed),
@@ -2649,6 +2685,27 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{reply}");
         let (status, reply) = sent(&endpoint, Request::get("/api/v1/sql"), "").await;
         assert_eq!((status, serde_json::from_str::<Value>(&reply).unwrap()["kind"].as_str()), (StatusCode::NOT_FOUND, Some("request")));
+    }
+
+    /// What fails a question by no fault of its own is said in the log, as
+    /// it is to the asker: the same once in a while, and no flood of others.
+    #[test]
+    fn the_log_says_what_failed_a_question_and_the_same_once_a_minute() {
+        let served = Served::default();
+        let said = |served: &Served| served.failures.said.lock().unwrap().iter().map(|(_, why)| why.clone()).collect::<Vec<_>>();
+        let failed = |why: &str| Unanswered::Failed(anyhow::anyhow!("{why}"));
+        for _ in 0..3 {
+            served.count(&failed("data/a.parquet cannot be read"));
+            served.count(&failed("data/b.parquet cannot be read"));
+        }
+        served.count(&Unanswered::Question(anyhow::anyhow!("no such column")));
+        served.count(&failed(crate::TASK_ENDED));
+        assert_eq!(said(&served), ["data/a.parquet cannot be read", "data/b.parquet cannot be read"]);
+        let (failures, now) = (Failures::default(), Instant::now());
+        assert!(failures.said("a", now) && !failures.said("a", now + Duration::from_secs(59)));
+        assert!(failures.said("a", now + Duration::from_secs(60)));
+        assert_eq!((0..200).filter(|n| failures.said(&format!("b{n}"), now + Duration::from_secs(61))).count(), Failures::MOST - 1);
+        assert!(failures.said("c", now + Duration::from_secs(121)));
     }
 
     #[tokio::test(flavor = "multi_thread")]

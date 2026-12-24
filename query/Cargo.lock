@@ -3327,6 +3327,7 @@ dependencies = [
  "clap",
  "crc32fast",
  "datafusion",
+ "datafusion-datasource",
  "futures",
  "http-body-util",
  "hyper",

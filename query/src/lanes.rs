@@ -72,7 +72,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::parquet_io::{Reading, RoomShare, ScanRoom};
-use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::aggregates::AggregateExec;
@@ -187,7 +186,7 @@ impl Shape {
             (a, b) => a.or(b),
         };
         if let Some(scan) = node.downcast_ref::<DataSourceExec>() {
-            if scan.downcast_to_file_source::<ParquetSource>().is_some() {
+            if crate::named::parquet(scan).is_some() {
                 self.scans += 1;
                 self.few &= fewest(keeps, node.fetch()).is_some_and(|rows| rows <= FEW_ROWS);
                 self.grouped |= grouped;

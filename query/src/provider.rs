@@ -864,7 +864,7 @@ impl LogsTable {
             let mut scans: Vec<(u64, Arc<dyn ExecutionPlan>, datafusion::execution::memory_pool::MemoryReservation)> = Vec::new();
             for unit in units.iter().skip(stream).step_by(streams) {
                 let scan = self.parquet_of(vec![unit.clone()], Some(vec![time]), None, None, None, None, None)?;
-                scans.push((unit.rows, scan, counted.split(held_reading(unit.rows, newest.rows))));
+                scans.push((unit.rows, crate::named::naming(scan)?, counted.split(held_reading(unit.rows, newest.rows))));
             }
             let context = task.clone();
             reading.spawn(crate::whose::done_for_this(async move {
@@ -1761,7 +1761,7 @@ impl LogsTable {
             }
             let plan = self.read_checked(state, files, wanted.clone(), time_filters, &[]).await?;
             // What the reading holds is counted to the question the plan is made for.
-            let (plan, task) = few_at_once(plan, crate::held::task_of(state), self.options.best_groups)?;
+            let (plan, task) = few_at_once(crate::named::naming(plan)?, crate::held::task_of(state), self.options.best_groups)?;
             // The plan's streams are counted as their rows arrive, by twice
             // as many tasks as the session has processors for, each with
             // the streams dealt to it: no rows are held, and the counting
@@ -5984,7 +5984,7 @@ mod tests {
 
         /// The scans of data files under `plan`, the first of them first.
         fn scans(plan: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
-            let files = plan.downcast_ref::<DataSourceExec>().is_some_and(|scan| scan.downcast_to_file_source::<ParquetSource>().is_some());
+            let files = plan.downcast_ref::<DataSourceExec>().is_some_and(|scan| crate::named::parquet(scan).is_some());
             match files {
                 true => vec![plan.clone()],
                 false => plan.children().into_iter().flat_map(scans).collect(),
@@ -5995,7 +5995,7 @@ mod tests {
         fn reads(plan: &Arc<dyn ExecutionPlan>) -> Vec<&'static str> {
             let mut read = Vec::new();
             for scan in scans(plan) {
-                let (config, _) = scan.downcast_ref::<DataSourceExec>().unwrap().downcast_to_file_source::<ParquetSource>().unwrap();
+                let (config, _) = crate::named::parquet(scan.downcast_ref::<DataSourceExec>().unwrap()).unwrap();
                 for file in config.file_groups.iter().flat_map(FileGroup::iter) {
                     let table = ["few0", "many0"].into_iter().find(|name| file.object_meta.location.as_ref().contains(*name)).expect("a file of one of the two");
                     if !read.contains(&table) {

@@ -71,7 +71,6 @@ use datafusion::catalog::Session;
 use datafusion::common::alias::AliasGenerator;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::JoinType;
-use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
@@ -546,7 +545,7 @@ fn reads(kind: Kind, schema: &SchemaRef, more: &str) -> String {
 /// A scan of a table's files as a table of ours plans it
 /// ([`crate::provider`]).
 fn scan_of_ours(node: &Arc<dyn ExecutionPlan>) -> bool {
-    let scan = node.downcast_ref::<DataSourceExec>().and_then(|scan| scan.downcast_to_file_source::<ParquetSource>());
+    let scan = node.downcast_ref::<DataSourceExec>().and_then(crate::named::parquet);
     scan.is_some_and(|(config, _)| config.object_store_url.as_str().starts_with("siglake://"))
 }
 
@@ -2081,7 +2080,7 @@ mod tests {
         let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, true)]));
         let by = LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(Column::new("n", 0)))]).expect("an order");
         let scan = |in_order: bool| -> Arc<dyn ExecutionPlan> {
-            let scan = FileScanConfigBuilder::new(ObjectStoreUrl::parse("siglake://made-up").unwrap(), Arc::new(ParquetSource::new(schema.clone())));
+            let scan = FileScanConfigBuilder::new(ObjectStoreUrl::parse("siglake://made-up").unwrap(), Arc::new(datafusion::datasource::physical_plan::ParquetSource::new(schema.clone())));
             let scan = if in_order { scan.with_output_ordering(vec![by.clone()]) } else { scan };
             DataSourceExec::from_data_source(scan.build())
         };

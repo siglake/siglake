@@ -2794,7 +2794,7 @@ mod tests {
         use crate::short::tests::{made, put_as, records};
         use siglake::{batch::Shape, parquet_out::ParquetOptions};
         fn longest(plan: &Arc<dyn ExecutionPlan>) -> usize {
-            let here = plan.downcast_ref::<DataSourceExec>().and_then(|scan| scan.downcast_to_file_source::<ParquetSource>()).and_then(|(_, source)| source.filter()).map_or(0, |asked| format!("{asked:?}").len());
+            let here = plan.downcast_ref::<DataSourceExec>().and_then(crate::named::parquet).and_then(|(_, source)| source.filter()).map_or(0, |asked| format!("{asked:?}").len());
             plan.children().into_iter().map(longest).fold(here, usize::max)
         }
         /// A rule that looks at how long its scans' filters are.

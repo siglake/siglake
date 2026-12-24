@@ -24,6 +24,7 @@ pub mod held;
 pub mod index;
 pub mod kept;
 pub mod lanes;
+mod named;
 pub mod newest;
 pub mod pack;
 pub mod paced;
@@ -1360,8 +1361,9 @@ impl Engine {
             // which maps of attributes it reads by key alone
             // ([`short::ByKey`]), and one by which a sort that keeps a few
             // rows is handed them as they are found ([`soon::KeptSoon`]).
-            // Then the last a plan is made by: joins give their thread
-            // back, and what hands on rows it holds is counted ([`paced`]).
+            // Then joins give their thread back, and what hands on rows it
+            // holds is counted ([`paced`]); and the last a plan is made by
+            // has a scan name the file it could not read ([`named`]).
             let state = datafusion::execution::SessionStateBuilder::new()
                 .with_config(config)
                 .with_runtime_env(env.build_arc()?)
@@ -1374,7 +1376,7 @@ impl Engine {
                 true => state.with_physical_optimizer_rule(Arc::new(short::ByKey)),
                 false => state,
             };
-            let state = state.with_physical_optimizer_rule(Arc::new(soon::KeptSoon)).with_physical_optimizer_rule(Arc::new(bound::SaidOfTheTimes)).with_physical_optimizer_rule(Arc::new(paced::PacedJoins)).build();
+            let state = state.with_physical_optimizer_rule(Arc::new(soon::KeptSoon)).with_physical_optimizer_rule(Arc::new(bound::SaidOfTheTimes)).with_physical_optimizer_rule(Arc::new(paced::PacedJoins)).with_physical_optimizer_rule(Arc::new(named::NamedFiles)).build();
             SessionContext::new_with_state(state)
         };
         for function in udf::all() {

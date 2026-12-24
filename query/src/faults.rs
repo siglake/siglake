@@ -134,6 +134,9 @@ async fn a_damaged_file_is_named_where_a_question_fails_by_it() {
         }
         file
     };
+    // A fault of the question's, met while the file is read, is not the file's.
+    let why = engine.run_within("select body from logs where cast(body as bigint) = 1", Within::default()).await.err().unwrap();
+    assert!(matches!(why, Unanswered::Question(_)) && !why.to_string().contains("only.parquet"), "{why:?}");
     for (column, sql) in [
         ("body", "select body from logs"),
         ("body", "select severity_number from logs where length(body) = 3"),
@@ -149,11 +152,8 @@ async fn a_damaged_file_is_named_where_a_question_fails_by_it() {
         let why = engine.run_within(sql, Within::default()).await.err().unwrap_or_else(|| panic!("{sql} was answered of a damaged {column}"));
         assert!(matches!(why, Unanswered::Failed(_)), "{sql}: {why:?}");
         assert_eq!(why.to_string().matches("data/only.parquet").count(), 1, "{sql}: {why}");
-        // A fault of the question's, met while the file is read, is not the file's.
-        std::fs::write(&at, &file).unwrap();
-        let why = engine.run_within("select body from logs where cast(body as bigint) = 1", Within::default()).await.err().unwrap();
-        assert!(matches!(why, Unanswered::Question(_)) && !why.to_string().contains("only.parquet"), "{why}");
     }
+    std::fs::write(&at, &file).unwrap();
     let index = dir.join("logs/index/only.puffin");
     let whole = std::fs::read(&index).unwrap();
     for key in ["\"offset\"", "\"length\"", "\"blobs\"", "\"type\""] {

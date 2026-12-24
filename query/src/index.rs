@@ -863,7 +863,8 @@ impl Indexes {
             [SEG2_BLOB_TYPE, SEG3_BLOB_TYPE, SEG4_BLOB_TYPE].iter().any(|kind| blob["type"] == *kind) && blob.get("compression-codec").is_none(),
             "{key} does not hold a segmented index"
         );
-        let (offset, length) = (blob["offset"].as_u64().context("blob offset")?, blob["length"].as_u64().context("blob length")?);
+        let place = blob["offset"].as_u64().zip(blob["length"].as_u64());
+        let (offset, length) = place.with_context(|| format!("the footer of {key} is damaged: it does not say where the index is"))?;
         let blob_end = offset.checked_add(length).filter(|&end| length >= TRAILER_LEN as u64 && end <= size).with_context(|| format!("the index of {key} is outside its file"))?;
         // A table of keys lies between the index and the footer. Where what
         // was read ends short of the index's trailer because of it, the
