@@ -6469,8 +6469,8 @@ mod tests {
     /// one, and upkeep deletes nothing by names that may not be the table's.
     #[tokio::test(flavor = "current_thread")]
     async fn a_list_and_a_manifest_the_store_does_not_decide_between_are_not_sealed() {
-        for (gathered, gone) in [(false, false), (true, false), (false, true), (true, true)] {
-            let what = format!("gathered {gathered}, a file gone {gone}");
+        for (gathered, how) in [(false, "order"), (true, "order"), (false, "gone"), (true, "gone"), (true, "copy")] {
+            let what = format!("gathered {gathered}, {how}");
             let dir = std::env::temp_dir().join(format!("siglake-iceberg-undecided-test-{}", uuid::Uuid::now_v7().simple()));
             let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
             let table = table_at_rest(&dir, &store).await;
@@ -6478,22 +6478,24 @@ mod tests {
             let manifest = table.manifests().iter().find(|manifest| is_gathered(&manifest.path) == gathered).unwrap();
             let path = table.manifest_files(manifest).await.unwrap()[0].path.clone();
             let named = &path[path.len() - "00-000001.parquet".len()..];
-            let says = |file: &str| match gone {
-                // Another name than the manifest's, and the store has neither.
-                true => file.replace(named, &named.replace("00-0", "00-1")),
+            let another = named.replace("00-0", "00-1");
+            let says = |file: &str| match (how, file.find(named)) {
                 // That its rows are in no order: its own footer says they are, and not that the table must say so.
-                false => match file.find(named) {
-                    Some(at) => format!("{}{}", &file[..at], file[at..].replacen("\"sorted\":true", "\"sorted\":false", 1)),
-                    None => file.to_string(),
-                },
+                ("order", Some(at)) => format!("{}{}", &file[..at], file[at..].replacen("\"sorted\":true", "\"sorted\":false", 1)),
+                ("order", None) => file.to_string(),
+                // Another name than the manifest's: the store has neither, or the same file under both.
+                _ => file.replace(named, &another),
             };
             let part = its_part(&store, &table);
             for name in ["metadata/v11.files.json.zst", CURRENT_LIST, &part] {
                 let text = String::from_utf8(zstd::stream::decode_all(&std::fs::read(dir.join(name)).unwrap()[..]).unwrap()).unwrap();
                 std::fs::write(dir.join(name), zstd::bulk::compress(says(&text).as_bytes(), 3).unwrap()).unwrap();
             }
-            if gone {
-                std::fs::remove_file(dir.join(format!("data/01a2a7f6332ebe7feb37-{named}"))).unwrap();
+            let file = |name: &str| dir.join(format!("data/01a2a7f6332ebe7feb37-{name}"));
+            match how {
+                "gone" => std::fs::remove_file(file(named)).unwrap(),
+                "copy" => drop(std::fs::copy(file(named), file(&another)).unwrap()),
+                _ => {}
             }
             gathered_cache().lock().unwrap().clear();
             let before = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().files;
@@ -6516,12 +6518,42 @@ mod tests {
             let live = stored(&dir);
             tokio::time::sleep(Duration::from_millis(20)).await;
             let (ended, _) = one_look(&store, false).await;
-            assert_eq!(ended.is_err(), gone, "{what}: {ended:?}");
-            if gone {
+            assert_eq!(ended.is_err(), how != "order", "{what}: {ended:?}");
+            if ended.is_err() {
                 assert_eq!(stored(&dir), live, "{what}");
             }
             std::fs::remove_dir_all(dir).ok();
         }
+    }
+
+    /// A list without a sum that is a file short is what is damaged, though
+    /// all that it says is so.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_list_that_is_a_file_short_is_passed_over() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-short-list-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let table = table_at_rest(&dir, &store).await;
+        let truth = read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap().files;
+        let part = its_part(&store, &table);
+        for name in ["metadata/v11.files.json.zst", CURRENT_LIST, &part] {
+            let mut list: Value = serde_json::from_slice(&zstd::stream::decode_all(&std::fs::read(dir.join(name)).unwrap()[..]).unwrap()).unwrap();
+            let files = match name == part {
+                true => &mut list["files"],
+                false => list["manifests"].as_array_mut().unwrap().iter_mut().map(|manifest| &mut manifest["files"]).rfind(|files| !files.as_array().unwrap().is_empty()).unwrap(),
+            };
+            files.as_array_mut().unwrap().pop().unwrap();
+            std::fs::write(dir.join(name), zstd::bulk::compress(list.to_string().as_bytes(), 3).unwrap()).unwrap();
+        }
+        gathered_cache().lock().unwrap().clear();
+        let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        assert!(opened.republish().await.unwrap());
+        for name in ["metadata/v11.files.json.zst", CURRENT_LIST, &part] {
+            assert!(std::fs::read(dir.join(name)).unwrap()[4] & 4 != 0, "{name}");
+        }
+        gathered_cache().lock().unwrap().clear();
+        let read = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert!(read.listed && read.files == truth, "{:?}", read.files);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// The lists of a table nobody commits to have a sum after upkeep has

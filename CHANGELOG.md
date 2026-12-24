@@ -91,9 +91,9 @@
     manifest has no sum either, so where the two do not say the same the
     files they differ in are looked at in the store, their sizes and their
     own footers, and the one that is right is gone by. Where that does not
-    tell, the list is gone by as before, none is written with a sum, and
-    upkeep deletes nothing by names the two do not share. A reader still goes
-    by a list without a sum.
+    tell, the list is gone by as before, none is written with a sum, no
+    manifest is gathered with others, and nothing is deleted for want of a
+    name that the manifest says. A reader still goes by a list without a sum.
   - Before upkeep deletes anything of a table it holds the versions it goes
     by against a listing of the store: every data file, index and manifest
     that one names is there, at its size, and named once. Where that is not
