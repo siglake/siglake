@@ -1775,6 +1775,15 @@ where
 /// Where one table is told of: its name follows, as a question names it.
 const ONE_TABLE: &str = "/api/v1/tables/";
 
+/// The longest the telling may take, where a question may not take less. It
+/// has a question's place meanwhile, and reads a table's metadata and none
+/// of its rows: some hundredths of a second, and a quarter of one where a
+/// table of 190,000 files is read for the first time. So what takes ten
+/// seconds waits for a store or a catalog that does not answer, and with a
+/// question's own time (300 s as the reader ships) as many such requests as
+/// the reader has places would keep every question out for minutes.
+const ONE_TABLE_TIME: Duration = Duration::from_secs(10);
+
 /// The name that a part of a request's path says, where a byte may be said
 /// by its number (`%2F`). `None`: what that comes to is not text.
 fn named_in(path: &str) -> Option<String> {
@@ -1877,14 +1886,14 @@ where
                 may = Some(workspaces.clone());
             }
             // It reads the store, and the catalog too, each time it is asked: so it is bounded as a
-            // question is, by a place among those under way and by a question's time, and counted as one.
+            // question is, by a place among those under way and by a time, and counted as one.
             let mut question = match endpoint.placed(&workspaces) {
                 Ok(question) => question,
                 Err(none) => return Ok(*none),
             };
             let text = format!("DESCRIBE {}", siglake_client::ask::quoted(&name));
             let work = endpoint.begin_asked(text, None, async move { engine.described(&name, may.as_deref()).await });
-            let within = limits.time.unwrap_or(Duration::MAX);
+            let within = limits.time.map_or(ONE_TABLE_TIME, |time| time.min(ONE_TABLE_TIME));
             let said = match tokio::time::timeout(within, work).await {
                 Ok(Ok(said)) => said,
                 Ok(Err(err)) => return Ok(task_ended(err)),
@@ -2351,6 +2360,32 @@ mod tests {
         assert_eq!(sent(&endpoint, asks("other.logs"), "").await.0, StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(first.await.unwrap(), StatusCode::GATEWAY_TIMEOUT);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A table whose store says nothing keeps a question's place no longer
+    /// than a time of its own, which is less than a question's, and which a
+    /// reader whose questions may take for ever has too. On a clock that is
+    /// stepped: the ten seconds are the ones it is told, not waited for.
+    #[tokio::test(start_paused = true)]
+    async fn a_table_that_is_not_told_of_gives_its_place_back_before_a_question_would() {
+        let dir = std::env::temp_dir().join(format!("siglake-query-one-table-time-{}", std::process::id()));
+        let (at, _, _) = crate::short::tests::made(&dir, "logs").await;
+        for (time, within) in [(Some(Duration::from_secs(300)), ONE_TABLE_TIME), (None, ONE_TABLE_TIME), (Some(Duration::from_millis(1500)), Duration::from_millis(1500))] {
+            let engine = Arc::new(Engine::with_catalog(&[("logs".to_string(), at.clone())], &crate::Options::default(), None).unwrap());
+            let endpoint = Endpoint::new(engine, None, true, Limits { time, at_once: Some(1), ..Limits::default() });
+            // The table is being read, by one that the store does not answer: the next waits for that.
+            let table = endpoint.engine.tables().remove(0).1;
+            let _unanswered = table.reading().await;
+            let asked = tokio::time::Instant::now();
+            let (status, reply) = tokio::time::timeout(Duration::from_secs(3600), sent(&endpoint, Request::get(format!("{ONE_TABLE}logs")), "")).await.expect("told within an hour");
+            assert_eq!((status, serde_json::from_str::<Value>(&reply).unwrap()["kind"].as_str()), (StatusCode::GATEWAY_TIMEOUT, Some("time")), "{reply}");
+            let took = asked.elapsed();
+            assert!(took >= within && took < within + Duration::from_secs(1), "given up after {took:?} where a question may take {time:?}");
+            settled(&endpoint).await;
+            let counted = |what: &str| metric(&endpoint, &format!("siglake_query_questions{what}"));
+            assert_eq!((counted("_under_way"), counted(""), counted("_out_of_time")), (0, 1, 1));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The status and the reply to a question whose answer is sent whole.

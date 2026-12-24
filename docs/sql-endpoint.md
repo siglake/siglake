@@ -1332,9 +1332,10 @@ the table's workspace as a question is. A byte of the name that a path has
 a use for is said by its number: `/api/v1/tables/a%2Fb` is of the table
 `a/b`. The table's metadata is read for it at each request. So the request
 has a place among the questions answered at once, the reader's
-(`--max-questions`, 503) and its workspace's (429), is given up when a
-question would be (`--max-seconds`, 504), and is counted as one. The reader
-tells how long rows are kept and does not set it: `siglake retention` does.
+(`--max-questions`, 503) and its workspace's (429), and is counted as one.
+It is given up sooner than a question: after ten seconds, or
+`--max-seconds` where that is less (504). The reader tells how long rows
+are kept and does not set it: `siglake retention` does.
 
 `information_schema` and every
 `SHOW` statement (`SHOW TABLES`, `SHOW COLUMNS`, `SHOW ALL`) are off, 400

@@ -25,8 +25,8 @@
   /api/v1/tables/acme.logs` has it as `retention_seconds`, and `siglake
   describe` says it beside a table drawn on a terminal. Until now only
   `siglake retention` told it, which needs the store the tables are in.
-  The reader does not set it. The request is held to a question's place
-  and time, and counted as one.
+  The reader does not set it. The request has a question's place for as
+  long as it takes, ten seconds at the most, and is counted as one.
 
 ### Changed
 

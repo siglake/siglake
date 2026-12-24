@@ -689,11 +689,23 @@ knows, its address in figures among them, such a request is answered.
 The page reads nothing of the reply, and the work of the answer is done
 all the same: `/held`, `/heap` and `/api/v1/tables` each cost a walk of
 what the reader holds or an asking of the catalog, and
-`/api/v1/tables/<name>` a read of the table's metadata, in the place of a
-question while it lasts. No question is asked so, since a question is a
-POST. `Sec-Fetch-Site`, by which a browser says what kind of request it
-makes, is not looked at: that is not built. Tokens close it for every
-address that asks for one.
+`/api/v1/tables/<name>` a read of the table's metadata. No question is
+asked so, since a question is a POST. `Sec-Fetch-Site`, by which a browser
+says what kind of request it makes, is not looked at: that is not built.
+Tokens close it for every address that asks for one.
+
+**A page can keep questions out of a reader without tokens so.** A request
+for `/api/v1/tables/<name>` has a place among the questions answered at
+once (`--max-questions`) until it is answered, ten seconds at the most. A
+page that has a browser fetch it as an image, as often as the reader has
+places, has them all where the store is slow, and every question is told
+503 meanwhile: four images did so to a reader of four places. Such a
+request bears no token, so a reader with tokens refuses it (401) before it
+has a place. What those who hold tokens may take of the places, by this
+address as by questions, is bounded by `questions_at_once` of their
+workspace ([below](#what-a-workspace-may-ask-at-once)). A reader without
+tokens that is given such a file holds each workspace to it as well, which
+leaves places to questions of the others.
 
 **A reader on loopback behind something that rewrites `Host`.** A
 reverse proxy that sends the reader the reader's own address as `Host`,
