@@ -25,7 +25,9 @@
 //! the rows it keeps are among those at or past the time that the last row
 //! kept has, as without it; but which of the rows at that very time they
 //! are, their times do not tell, and the scan returns all of them
-//! ([`Newest::finer`]).
+//! ([`Newest::finer`]). That very time is a microsecond where the sort goes
+//! by `timestamp`, and a file says its times to the nanosecond: files that
+//! are apart within it are both at it ([`Newest::level_ns`]).
 //!
 //! One filter the table does not answer by itself is seen through: a bound
 //! of the time to the nanosecond whose number is inside a microsecond,
@@ -156,7 +158,17 @@ impl NewestFirst {
         if !kept.iter().all(|part| bounds.contains(part)) || !bounds.iter().all(|bound| kept.contains(bound)) {
             return Ok(None);
         }
-        let newest = Newest { rows: rows as u64, latest: !key.asc, finer: !then.is_empty() || (column.name == col::TIMESTAMP_NS && table.counts_coarser()) };
+        // Rows of one unit of the time column are at one time to a sort by
+        // it, and the next column settles their order wherever in the unit
+        // each is: the files' times, which are finer, are held to that.
+        let level_ns = match then.is_empty() || column.name == col::TIMESTAMP_NS {
+            true => 1,
+            false => match table.time_unit_ns() {
+                Some(unit) => unit,
+                None => return Ok(None),
+            },
+        };
+        let newest = Newest { rows: rows as u64, latest: !key.asc, finer: !then.is_empty() || (column.name == col::TIMESTAMP_NS && table.counts_coarser()), level_ns };
         let source = provider_as_source(Arc::new(NewestRows { table: table.clone(), newest }));
         let mut input = LogicalPlan::TableScan(TableScan { source, ..scan.clone() });
         if let Some(filter) = checked {
@@ -514,7 +526,7 @@ mod tests {
             let provider = source_as_provider(&scan.source).unwrap();
             Some(provider.downcast_ref::<NewestRows>().expect("a scan told what the sort keeps").newest)
         };
-        let latest = Some(Newest { rows: 5, latest: true, finer: true });
+        let latest = Some(Newest { rows: 5, latest: true, finer: true, level_ns: 1 });
 
         // Seen through: the filter is the scan's bounds, one or both, in either order. And nothing is kept
         // over a scan for a bound it answers exactly, alone or beside one it does not.

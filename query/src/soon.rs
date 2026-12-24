@@ -1679,7 +1679,7 @@ mod tests {
         use datafusion::logical_expr::{col as named, lit};
         let options = Options { scan_partitions: 128, target_partitions: 16, ..Options::default() };
         let second = |row: usize| 1_700_000_000_000_000_000 + row as i64 * 1_000_000_000;
-        let latest = Some(crate::provider::Newest { rows: 5, latest: true, finer: true });
+        let latest = Some(crate::provider::Newest { rows: 5, latest: true, finer: true, level_ns: 1 });
         let dir = Scratch::new("bound-told");
         let at = eight_files(&dir.0).await;
         let engine = crate::Engine::with_catalog(&[("logs".to_string(), at)], &options, None).unwrap();
