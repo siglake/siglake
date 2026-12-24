@@ -26,7 +26,7 @@ interrupted, it ends what it had started and says so itself (`ENDED`), with how 
     scripts/take_outs.py                                   all of them: hours
 
 Each costs a build of what it changed, minutes on a machine of four processors, so all of them are a job
-of their own, started by hand (.github/workflows/take-outs.yml), and no part of what a change is held to.
+of their own, once a week and by hand (.github/workflows/take-outs.yml), and no part of what a change is held to.
 When you write a test for a rule, write the take-out that shows the test bites, and try it by its name.
 
 What a change is held to is `--find`, which builds nothing: the text of every take-out is in its file once,

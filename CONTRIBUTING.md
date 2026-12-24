@@ -79,8 +79,8 @@ notice: a guard left out, a count gone wrong, a rule turned round.
 [`scripts/take_outs.json`](scripts/take_outs.json) lists them, each with the
 tests, or the parts of the end-to-end script, that are to fail with it; the
 script makes the change, runs those, and puts the file back. Each costs a
-build of what it changed, so all of them are a job of their own that a
-maintainer starts, and nothing a pull request waits for. When you write a
+build of what it changed, so all of them are a job of their own, once a
+week, and nothing a pull request waits for. When you write a
 test for a rule, add the take-out that shows the test bites, and try it by
 its name. When you move a rule, move its take-outs with it: every pull
 request is held to `scripts/take_outs.py --find`, which says in a second
