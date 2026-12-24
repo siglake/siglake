@@ -6210,6 +6210,56 @@ mod tests {
         }
     }
 
+    /// The same where the changed character is one of the table's own
+    /// location, so that a name leads out of the table: of a file or its
+    /// index in a manifest, gathered since or not, and in a version's
+    /// metadata of the statistics of its rows. Such a name was passed over
+    /// as none of the table's, and the file of that name deleted.
+    #[tokio::test(flavor = "current_thread")]
+    async fn upkeep_deletes_nothing_by_a_version_that_names_what_lies_outside_the_table() {
+        for (gathered, of) in [("", "data"), ("", "index"), ("gathered", "data"), ("gathered", "index"), ("", "aggregates")] {
+            let what = format!("the {of} {gathered}");
+            let dir = std::env::temp_dir().join(format!("siglake-iceberg-outside-test-{}", uuid::Uuid::now_v7().simple()));
+            let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+            let mut table = table_at_rest(&dir, &store).await;
+            let sixth = table.manifests()[2].clone();
+            // The last character of the table's directory where the name is.
+            let lead_out = |object: std::path::PathBuf, name: &str| {
+                let mut bytes = std::fs::read(&object).unwrap();
+                let named = format!("{}/{name}", dir.display());
+                let at: Vec<usize> = (0..bytes.len() - named.len()).filter(|&at| bytes[at..].starts_with(named.as_bytes())).collect();
+                assert!(!at.is_empty(), "{what}");
+                for at in at {
+                    bytes[at + dir.display().to_string().len() - 1] ^= 1;
+                }
+                std::fs::write(&object, &bytes).unwrap();
+            };
+            if of != "aggregates" {
+                lead_out(dir.join(inside(&store, &sixth.path).unwrap()), &format!("{of}/01a2a7f6332ebe7feb37-00-000006."));
+            }
+            if !gathered.is_empty() {
+                table.regather(&[sixth], 10, &|_| false).await.unwrap().unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            table.expire(now_ms()).await.unwrap().unwrap();
+            if of == "aggregates" {
+                lead_out(dir.join(format!("metadata/v{}.metadata.json", table.version())), "metadata/agg-");
+            }
+            for name in stored(&dir).iter().filter(|name| name.ends_with(".files.json.zst") && !name.contains("-g0.")) {
+                std::fs::remove_file(dir.join(name)).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let before = stored(&dir);
+            for _ in 0..2 {
+                let (ended, _) = one_look(&store, false).await;
+                assert_eq!(stored(&dir), before, "{what}: {ended:?}");
+                let said = format!("{:#}", ended.expect_err(&what));
+                assert!(said.contains("outside the table"), "{what}: {said}");
+            }
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
     /// The same of a version that is neither the newest nor to be retired
     /// yet: what the version before it has and it does not name is not
     /// deleted, and the look says what it names that is not there. Of a
