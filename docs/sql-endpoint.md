@@ -1365,11 +1365,24 @@ make, or that of several ranges. With 0 no row is read: the values are
 those the indexes list, and the keys the table's own columns.
 
 **What it holds.** What is kept of the dictionaries, of the indexes and of
-the rows is counted to the memory the reader's questions share, and so is
-what says which rows are to be read, as it is of a question in SQL. That is
-told by the row groups read, and hardly by how many others their files have:
-a look at 4,096 row groups held 33 MiB where the files had 1,000 row groups
-each, of a row, and 42 MiB where they had 12,000.
+the rows is counted to the memory the reader's questions share
+(`--questions-memory-mib`), and so is what says which row groups are looked
+at and which rows are to be read, as it is of a question in SQL. A look that
+finds no room for it is refused (507). It is told by all the row groups of
+the files that are opened, which are as many of the latest files as the
+reader looks up at once, 256: of a table of 66,000 row groups in six files a
+look at the keys held 14 MiB at its most, 11 of them counted, whether it was
+of 4,096 row groups or of 65,536. One at the values under a key holds what
+the same question in SQL does to say what it reads: with 65,536 row groups to
+read some 410 MiB, of which 64 were counted, and SQL some 460, of which 61
+were.
+
+What was found is held about three times over while it is told, and is
+counted once. The most there can be, 10,000 keys of 250 bytes in each of the
+twelve maps, held 102 MiB, of which 33 were counted. The files' footers are
+counted to no question of either kind. Those of the table of 66,000 row
+groups took 0.9 GiB, and `--metadata-cache-mb` says how much of them is kept
+between questions.
 
 **Where SQL is quicker.** The keys are found sooner here, and in a small
 part of the time where the range is long. So are the values under a key

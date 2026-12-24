@@ -64,6 +64,7 @@ use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{lit, Accumulator, AggregateUDF, AggregateUDFImpl, ExprFunctionExt, LogicalPlan, LogicalPlanBuilder, Signature, Volatility};
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::prelude::col as column;
+use futures::TryStreamExt;
 use parquet::column::page::{Page, PageReader};
 use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
 use parquet::file::reader::{ChunkReader, Length};
@@ -692,9 +693,18 @@ struct Said {
     /// The row groups whose keys, or whose values of a column, are in the
     /// sieves.
     told_of: BTreeSet<usize>,
-    /// The memory the sieves may take, which is the question's.
+    /// The bytes `holds`, `spilled` and `told_of` take, about.
+    noted: usize,
+    /// The memory all of it may take, which is the question's.
     held: MemoryReservation,
 }
+
+/// What a [`Said`] takes, about, to note a row group in one of its sets; and
+/// to note the first place of one whose rows may hold the key, and each
+/// other. A set that grows holds up to twice what is in it.
+const NOTED: usize = 3 * std::mem::size_of::<usize>();
+const NOTED_FIRST: usize = 3 * std::mem::size_of::<(usize, Vec<usize>)>();
+const NOTED_PLACE: usize = 2 * std::mem::size_of::<usize>();
 
 /// Why an answer may lack something, as a program reads it.
 enum Why {
@@ -746,7 +756,8 @@ struct Found {
     /// The times of the first and of the last row of the row groups that
     /// what is told is from, those whose rows are to be read among them.
     times: Option<(i64, i64)>,
-    _held: MemoryReservation,
+    /// The memory of what is kept and of the row groups, the question's.
+    _held: [MemoryReservation; 2],
 }
 
 /// One question about a table's attributes: what is found for it without
@@ -823,6 +834,24 @@ struct Reached {
     of_files: usize,
     /// The latest time of a row group that is not among them.
     past: Option<i64>,
+    /// The memory `units` take, which is the question's.
+    held: MemoryReservation,
+}
+
+/// The memory of the question `state` is of, for what a look at attributes
+/// holds to say what it is to read: the row groups it is at and what is
+/// noted of each, for as long as it looks, and those whose rows are to be
+/// read for as long as its plan is held. A question in SQL has as much
+/// counted of the row groups its scans are to read
+/// ([`LogsTable::parquet_of`]), and a look at the keys has no scan.
+fn room_to_say(state: &dyn Session) -> MemoryReservation {
+    MemoryConsumer::new("what a look at attributes is to read").register(crate::held::task_of(state).memory_pool())
+}
+
+/// The bytes a list of row groups takes, with room for `row_groups` of them.
+/// The name of each one's file and its footer are shared.
+fn listing(row_groups: usize) -> usize {
+    row_groups.saturating_mul(std::mem::size_of::<Unit>())
 }
 
 impl LogsTable {
@@ -848,12 +877,17 @@ impl LogsTable {
 
     /// The latest `most` row groups with a row in `time`. No more footers
     /// are read than it takes to have as many, in lots of as many files as
-    /// are asked at once.
-    async fn latest(&self, time: TimeRange, most: usize) -> Result<Reached> {
+    /// are asked at once. What they take is counted where `held` is, those
+    /// of each lot before the footers of the next are read: twice over until
+    /// they stand in their order, since they come as a list of their own and
+    /// are put in order beside themselves.
+    async fn latest(&self, time: TimeRange, most: usize, held: MemoryReservation) -> Result<Reached> {
         let loaded = self.loaded().await?;
         let mut files: Vec<File> = loaded.files.iter().filter(|file| time.overlaps(file)).cloned().collect();
         files.sort_by(|a, b| (b.max_ts_ns, &a.key).cmp(&(a.max_ts_ns, &b.key)));
         let of_files = files.len();
+        let named = files.capacity() * std::mem::size_of::<File>() + files.iter().map(|file| file.key.as_ref().len() + file.index.as_ref().map_or(0, |(index, _)| index.as_ref().len())).sum::<usize>();
+        held.try_resize(named)?;
         let placing = self.time_unit_ns().map(|unit_ns| (time, unit_ns, false));
         let mut left = files.into_iter();
         let mut units = Vec::new();
@@ -863,12 +897,16 @@ impl LogsTable {
                 break;
             }
             units.extend(self.placed_units(lot, placing, None).await?.0.into_iter().map(|(_, unit)| unit));
+            held.try_resize(named + 2 * listing(units.capacity()))?;
         }
         units.sort_by_key(|unit| std::cmp::Reverse(self.ends(unit)));
         let cut = units.split_off(most.min(units.len()));
         let files = units.iter().map(|unit| &unit.file.key).collect::<HashSet<_>>().len();
         let past = left.map(|file| file.max_ts_ns).chain(cut.iter().map(|unit| self.ends(unit))).max();
-        Ok(Reached { units, files, of_files, past })
+        drop(cut);
+        units.shrink_to_fit();
+        held.try_resize(listing(units.capacity()))?;
+        Ok(Reached { units, files, of_files, past, held })
     }
 }
 
@@ -948,7 +986,7 @@ impl Look {
     async fn look(&self, state: &dyn Session) -> Result<Found> {
         let (asked, values) = (&self.asked, self.asked.values_of.is_some());
         let most = asked.row_groups.map_or(KEYS_IN, |row_groups| if values { row_groups.max(KEYS_IN) } else { row_groups });
-        let Reached { units, files, of_files, past } = self.table.latest(asked.time(), most).await?;
+        let Reached { units, files, of_files, past, held: _reached } = self.table.latest(asked.time(), most, room_to_say(state)).await?;
         let mut why = Vec::new();
         if past.is_some() {
             why.push(Why::Range { row_groups: units.len(), files, of_files });
@@ -964,7 +1002,9 @@ impl Look {
         let holds = if values { std::mem::take(&mut said.holds) } else { BTreeMap::new() };
         let of_row_groups = holds.len();
         // The rows of the latest of them, and of no other between: so that
-        // from some time on every row was read.
+        // from some time on every row was read. The plan's to hold, and
+        // counted as they are chosen: a list that grows may be half empty.
+        let to_read = room_to_say(state);
         let (mut read, mut files_read) = (vec![Vec::new(); self.places.len()], HashSet::new());
         let mut holding = holds.into_iter().peekable();
         let (mut row_groups, mut rows, mut bytes, mut opened) = (0, 0u64, 0u64, 0u64);
@@ -981,6 +1021,7 @@ impl Look {
                 break;
             }
             (bytes, opened) = (bytes + more.0, opened + more.1);
+            to_read.try_grow(listing(2 * places.len()))?;
             for &place in places {
                 read[place].push(units[*at].clone());
             }
@@ -1003,12 +1044,14 @@ impl Look {
             listed_of = by_index.times;
         }
         said.held.try_resize(kept.iter().map(Sieve::size).sum())?;
+        read.iter_mut().for_each(Vec::shrink_to_fit);
+        to_read.try_resize(read.iter().map(|units| listing(units.capacity())).sum())?;
         let kept = kept.iter().map(|sieve| (sieve.sorted(), sieve.long.len() as u64)).collect();
         // The first time nothing after which is unknown, where the range has
         // one, and there is one: not after the last a row may have.
         let since = since.and_then(|at| at.checked_add(1)).filter(|at| asked.to.is_none_or(|to| *at < to));
         let times = told_of.iter().map(|&at| self.table.spans(&units[at])).chain(listed_of).reduce(both);
-        Ok(Found { kept, units: read, planned: [files_read.len() as u64, row_groups as u64, rows, bytes], why: why.iter().map(Why::json).collect(), since, times, _held: said.held })
+        Ok(Found { kept, units: read, planned: [files_read.len() as u64, row_groups as u64, rows, bytes], why: why.iter().map(Why::json).collect(), since, times, _held: [said.held, to_read] })
     }
 
     /// What the dictionaries of `units` say: of the keys asked for, which
@@ -1021,17 +1064,21 @@ impl Look {
         let in_maps: Arc<[bool]> = self.places.iter().map(|place| place.of != Of::Column).collect();
         // What is held of the dictionaries is the question's.
         let counted = Arc::new(MemoryConsumer::new("the dictionaries of a look at attributes").register(crate::held::task_of(state).memory_pool()));
-        let said = Arc::new(Mutex::new(Said { sieves, holds: BTreeMap::new(), spilled: AHashSet::new(), told_of: BTreeSet::new(), held: counted.new_empty() }));
+        let said = Arc::new(Mutex::new(Said { sieves, holds: BTreeMap::new(), spilled: AHashSet::new(), told_of: BTreeSet::new(), noted: 0, held: counted.new_empty() }));
         let (stored, open) = (Arc::new(Semaphore::new(AT_ONCE >> 10)), Arc::new(Semaphore::new(AT_ONCE >> 10)));
         let store = self.table.asking();
         // Of each file, where each place's leaf is, and whose dictionaries do not hold everything.
         type InFile = (Vec<(usize, usize)>, Option<Spilled>);
         let mut in_files: AHashMap<&Path, InFile> = AHashMap::new();
-        let mut asks = Vec::new();
-        for (at, unit) in units.iter().enumerate() {
+        // Which dictionaries of a row group are read, told as its turn comes:
+        // of every row group at once they would be the most a look holds.
+        let mut wanted_of = |at: usize| -> Result<Vec<Wanted>> {
+            let unit = &units[at];
+            let nothing_of = |place| said.lock().expect("what is said").nothing_of(at, place);
+            let mut wanted: Vec<Wanted> = Vec::new();
             let Some(footer) = &unit.footer else {
-                (0..self.places.len()).for_each(|place| said.lock().expect("what is said").nothing_of(at, place));
-                continue;
+                (0..self.places.len()).try_for_each(nothing_of)?;
+                return Ok(wanted);
             };
             let (leaves, spilled) = in_files.entry(&unit.file.key).or_insert_with(|| {
                 // The table's own columns are its keys without a look.
@@ -1039,7 +1086,6 @@ impl Look {
                 (looked_at.filter_map(|(place, of)| Some((place, of.leaf(footer)?))).collect(), Spilled::of(footer))
             });
             let group = footer.row_group(unit.row_group);
-            let mut wanted: Vec<Wanted> = Vec::new();
             for &(place, leaf) in leaves.iter() {
                 match dictionary(group.column(leaf)) {
                     Some(range) => {
@@ -1053,49 +1099,50 @@ impl Look {
                         wanted.push(Wanted { place, leaf, whole: whole.unwrap_or(false), dictionary: range, page });
                     }
                     // Of a column written without a dictionary only its rows say what it holds.
-                    None => said.lock().expect("what is said").nothing_of(at, place),
+                    None => nothing_of(place)?,
                 }
             }
-            if !wanted.is_empty() {
-                asks.push((at, unit.file.key.clone(), unit.row_group, footer.clone(), wanted));
-            }
-        }
-        in_order(
-            futures::stream::iter(asks.into_iter().map(|(at, path, row_group, footer, wanted)| {
-                let (footers, store, said, counted, stored, open, in_maps, key) = (self.table.footers.clone(), store.clone(), said.clone(), counted.clone(), stored.clone(), open.clone(), in_maps.clone(), key.clone());
-                let reading = async move {
-                    let group = footer.row_group(row_group);
-                    let ranges: Vec<Range<u64>> = wanted.iter().flat_map(|wanted| [Some(wanted.dictionary.clone()), wanted.page.clone()]).flatten().collect();
-                    let bytes: u64 = ranges.iter().map(|range| range.end - range.start).sum();
-                    let _stored = stored.acquire_many(turns(bytes)).await.map_err(|err| DataFusionError::External(Box::new(err)))?;
-                    let held: MemoryReservation = counted.new_empty();
-                    held.try_grow(bytes as usize)?;
-                    // Said with why, and still known for the store's failure it is.
-                    let said_why = |err: object_store::Error| {
-                        let why = format!("read the dictionaries of row group {row_group} of {path}: {err}");
-                        df(anyhow::Error::new(err).context(why))
-                    };
-                    let read = footers.ranges(store.as_ref(), &path, &ranges).await.map_err(said_why)?;
-                    let mut read = read.into_iter();
-                    for Wanted { place, leaf, whole, dictionary, page } in wanted {
-                        let (chunk, bytes) = (group.column(leaf), read.next().unwrap_or_default());
-                        let whole = whole || page.and_then(|_| of_its_dictionary(&read.next()?)).unwrap_or(false);
-                        // What it takes opened is not said before it is: no more than all of the chunk does.
-                        let _open = open.acquire_many(turns(chunk.uncompressed_size().max(0) as u64)).await.map_err(|err| DataFusionError::External(Box::new(err)))?;
-                        let what = || format!("the dictionary of {} in row group {row_group} of {path}", chunk.column_path());
-                        let (page, entries) = opened(chunk, group.num_rows(), dictionary.start, bytes).with_context(what).map_err(df)?;
-                        held.try_grow(page.len())?;
-                        said.lock().expect("what is said").of(at, place, key.as_deref().filter(|_| in_maps[place]), whole, &page, entries).with_context(what).map_err(df)?;
-                        held.shrink(page.len());
-                    }
-                    Ok::<_, DataFusionError>(())
+            Ok(wanted)
+        };
+        let reads = (0..units.len()).filter_map(|at| {
+            let wanted = match wanted_of(at) {
+                Ok(wanted) if wanted.is_empty() => return None,
+                wanted => wanted,
+            };
+            let (path, row_group, footer) = (units[at].file.key.clone(), units[at].row_group, units[at].footer.clone());
+            let (footers, store, said, counted, stored, open, in_maps, key) = (self.table.footers.clone(), store.clone(), said.clone(), counted.clone(), stored.clone(), open.clone(), in_maps.clone(), key.clone());
+            let reading = async move {
+                let (wanted, Some(footer)) = (wanted?, footer) else { return Ok(()) };
+                let group = footer.row_group(row_group);
+                let ranges: Vec<Range<u64>> = wanted.iter().flat_map(|wanted| [Some(wanted.dictionary.clone()), wanted.page.clone()]).flatten().collect();
+                let bytes: u64 = ranges.iter().map(|range| range.end - range.start).sum();
+                let _stored = stored.acquire_many(turns(bytes)).await.map_err(|err| DataFusionError::External(Box::new(err)))?;
+                let held: MemoryReservation = counted.new_empty();
+                held.try_grow(bytes as usize)?;
+                // Said with why, and still known for the store's failure it is.
+                let said_why = |err: object_store::Error| {
+                    let why = format!("read the dictionaries of row group {row_group} of {path}: {err}");
+                    df(anyhow::Error::new(err).context(why))
                 };
-                // Ended with the look: what it holds of the question's memory is given back.
-                async move { SpawnedTask::spawn(reading).join().await.map_err(|err| DataFusionError::External(Box::new(err)))? }
-            })),
-            self.table.options.lookups.max(1),
-        )
-        .await?;
+                let read = footers.ranges(store.as_ref(), &path, &ranges).await.map_err(said_why)?;
+                let mut read = read.into_iter();
+                for Wanted { place, leaf, whole, dictionary, page } in wanted {
+                    let (chunk, bytes) = (group.column(leaf), read.next().unwrap_or_default());
+                    let whole = whole || page.and_then(|_| of_its_dictionary(&read.next()?)).unwrap_or(false);
+                    // What it takes opened is not said before it is: no more than all of the chunk does.
+                    let _open = open.acquire_many(turns(chunk.uncompressed_size().max(0) as u64)).await.map_err(|err| DataFusionError::External(Box::new(err)))?;
+                    let what = || format!("the dictionary of {} in row group {row_group} of {path}", chunk.column_path());
+                    let (page, entries) = opened(chunk, group.num_rows(), dictionary.start, bytes).with_context(what).map_err(df)?;
+                    held.try_grow(page.len())?;
+                    said.lock().expect("what is said").of(at, place, key.as_deref().filter(|_| in_maps[place]), whole, &page, entries).with_context(what).map_err(df)?;
+                    held.shrink(page.len());
+                }
+                Ok::<_, DataFusionError>(())
+            };
+            // Ended with the look: what it holds of the question's memory is given back.
+            Some(async move { SpawnedTask::spawn(reading).join().await.map_err(|err| DataFusionError::External(Box::new(err)))? })
+        });
+        futures::stream::iter(reads).buffer_unordered(self.table.options.lookups.max(1)).try_for_each(|()| std::future::ready(Ok(()))).await?;
         let said = Arc::try_unwrap(said).map_err(|_| DataFusionError::Internal("a dictionary is still being read".into()))?;
         Ok(said.into_inner().expect("what is said"))
     }
@@ -1103,7 +1150,7 @@ impl Look {
     /// The values under the key that the indexes of the files list, of the
     /// row groups `rest` whose rows are not read, added to `sieves`: with
     /// what the indexes answered for. What it holds meanwhile is counted
-    /// where `held` is.
+    /// where `held` is, which has `sieves` as they come counted already.
     ///
     /// The indexes are read side by side, and the bytes they may take
     /// ([`TERMS_BYTES`]) are given out in turn, to the latest file's first.
@@ -1134,7 +1181,16 @@ impl Look {
                 wanted[n].asked.entry(place).or_default().push(unit.row_group);
             }
         }
-        let sieves = Arc::new(Mutex::new(sieves));
+        // Of each row group of those files where it begins and its times, and
+        // of each asked of its number and its rows.
+        let of_files = wanted.iter().map(|file| file.begins.capacity() * std::mem::size_of::<u64>() + file.times.capacity() * std::mem::size_of::<Option<(i64, i64)>>() + file.asked.values().map(|asked| asked.capacity() * (std::mem::size_of::<usize>() + std::mem::size_of::<Range<u64>>())).sum::<usize>()).sum();
+        let _of_files = {
+            let of = held.new_empty();
+            of.try_grow(of_files)?;
+            of
+        };
+        let came_with: usize = sieves.iter().map(Sieve::size).sum();
+        let sieves = Arc::new(Mutex::new((sieves, held.new_empty())));
         let store = self.table.asking();
         // What the ones before it leave each index to take.
         let (all, mut left) = oneshot::channel();
@@ -1179,8 +1235,9 @@ impl Look {
                     };
                     indexes.each_term(store.as_ref(), &index, &under, each).await?;
                     let mine = mine.sorted();
-                    let mut sieves = sieves.lock().expect("the values found");
+                    let (sieves, more) = &mut *sieves.lock().expect("the values found");
                     mine.iter().for_each(|text| sieves[place].written(text));
+                    more.try_resize(sieves.iter().map(Sieve::size).sum::<usize>().saturating_sub(came_with))?;
                     anyhow::Ok(Some(under.rows))
                 };
                 asks.push(async move { Ok(looked_up(own, lookup).await.map_err(|err| DataFusionError::External(Box::new(err)))?.map_err(df)?.map(|rows| (n, place, rows))) });
@@ -1199,15 +1256,30 @@ impl Look {
         let answered: AHashSet<(usize, usize)> = answered.into_iter().map(|(n, place, _)| (n, place)).collect();
         by_index.whole = rest.iter().filter(|(at, places)| places.iter().all(|&place| answered.contains(&(files[&units[*at].file.key], place)))).count();
         let sieves = Arc::try_unwrap(sieves).map_err(|_| DataFusionError::Internal("an index is still being read".into()))?;
-        Ok((by_index, sieves.into_inner().expect("the values found")))
+        Ok((by_index, sieves.into_inner().expect("the values found").0))
     }
 }
 
 impl Said {
     /// Note that the row group `at` does not say what `place` holds.
-    fn nothing_of(&mut self, at: usize, place: usize) {
-        self.spilled.insert(at);
-        self.holds.entry(at).or_default().push(place);
+    fn nothing_of(&mut self, at: usize, place: usize) -> Result<()> {
+        if self.spilled.insert(at) {
+            self.noted += NOTED;
+        }
+        self.holding(at, place);
+        self.count()
+    }
+
+    /// Note that the rows of the row group `at` may hold the key in `place`.
+    fn holding(&mut self, at: usize, place: usize) {
+        let places = self.holds.entry(at).or_default();
+        self.noted += if places.is_empty() { NOTED_FIRST } else { NOTED_PLACE };
+        places.push(place);
+    }
+
+    /// Have what it holds counted.
+    fn count(&mut self) -> Result<()> {
+        self.held.try_resize(self.sieves.iter().map(Sieve::size).sum::<usize>() + self.noted)
     }
 
     /// Note what a dictionary of the row group `at` says of `place`: of a
@@ -1219,17 +1291,18 @@ impl Said {
         match key {
             Some(key) => texts(page, entries, |text| has |= text == key)?,
             None => {
-                self.told_of.insert(at);
+                if self.told_of.insert(at) {
+                    self.noted += NOTED;
+                }
                 self.sieves[place].page(page, entries)?;
-                self.held.try_resize(self.sieves.iter().map(Sieve::size).sum())?;
             }
         }
         if !whole {
-            self.nothing_of(at, place);
+            self.nothing_of(at, place)?;
         } else if has {
-            self.holds.entry(at).or_default().push(place);
+            self.holding(at, place);
         }
-        Ok(())
+        Ok(self.count()?)
     }
 }
 
@@ -1921,8 +1994,9 @@ mod tests {
     }
 
     /// A look is held to every bound a question in SQL is held to: what
-    /// planning it takes, the bytes of an answer sent whole, what its scan
-    /// holds to say what it is to read, and what the reader's process holds.
+    /// planning it takes, the bytes of an answer sent whole, what is held to
+    /// say what is to be read, and what the reader's process holds. Each is
+    /// tried of keys and of values, which find what they tell by two roads.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_look_is_bound_as_any_question_is() {
         let dir = scratch("bound");
@@ -1932,17 +2006,18 @@ mod tests {
         put_with(&store, &mut table, "f0", &rows, Shape::Otel, false, &groups_of(1), NO_MAP).await;
         let engine_of = |options: Options| Engine::with_catalog(&[("logs".to_string(), location.clone())], &options, None).unwrap();
         let look = |of: Value| Arc::new(Asked::read(of.to_string().as_bytes(), of.get("key").is_some()).unwrap().0);
-        let (keys, values) = (look(json!({"table": "logs"})), look(json!({"table": "logs", "key": "k"})));
+        let looks = [look(json!({"table": "logs"})), look(json!({"table": "logs", "key": "k"}))];
 
         let engine = engine_of(Options { max_planning_seconds: 1e-7, ..Options::default() });
-        let of_sql = engine.run_within("select body from logs where body = 'a'", Within::default()).await.map(|_| ());
-        for told in [of_sql, engine.attributes_within(&keys, Within::default()).await.map(|_| ()), engine.attributes_within(&values, Within::default()).await.map(|_| ())] {
-            assert!(matches!(&told, Err(crate::Unanswered::Question(why)) if format!("{why:#}").contains("--max-planning-seconds")), "{told:?}");
+        let mut told = vec![engine.run_within("select body from logs where body = 'a'", Within::default()).await.map(|_| ())];
+        for look in &looks {
+            told.push(engine.attributes_within(look, Within::default()).await.map(|_| ()));
         }
+        assert!(told.iter().all(|told| matches!(told, Err(crate::Unanswered::Question(why)) if format!("{why:#}").contains("--max-planning-seconds"))), "{told:?}");
 
         let engine = engine_of(Options::default());
-        for (bytes, answered) in [(100, false), (100_000, true)] {
-            let told = engine.attributes_within(&values, Within { bytes: Some(bytes), ..Within::default() }).await;
+        for (look, bytes, answered) in looks.iter().flat_map(|look| [(look, 100, false), (look, 100_000, true)]) {
+            let told = engine.attributes_within(look, Within { bytes: Some(bytes), ..Within::default() }).await;
             match &told {
                 Err(crate::Unanswered::Memory(why)) => assert!(!answered && why.to_string().starts_with(&format!("what was found is of more than {bytes} bytes")), "{why}"),
                 told => assert!(answered && told.is_ok(), "{told:?}"),
@@ -1950,26 +2025,67 @@ mod tests {
         }
         assert_eq!(engine.questions_memory(), 0);
 
-        // The values are a few hundred bytes; what says which rows to read is not.
-        let few = look(json!({"table": "logs", "key": "k", "row_groups": 1}));
-        let engine = engine_of(Options { questions_memory_bytes: 512 << 10, target_partitions: 1, ..Options::default() });
-        assert!(engine.attributes_within(&few, Within::default()).await.is_ok());
-        let told = engine.attributes_within(&values, Within::default()).await;
-        assert!(matches!(&told, Err(crate::Unanswered::Memory(why)) if format!("{why:#}").contains("what a scan is to read")), "{told:?}");
+        // What is found is a few hundred bytes; what says which of 3,000 row groups to read is not,
+        // of keys, of values, and of the values under a key that none of them holds. Of the last
+        // ten row groups the same are answered.
+        let engine = engine_of(Options { questions_memory_bytes: 256 << 10, target_partitions: 1, ..Options::default() });
+        for of in [json!({"table": "logs"}), json!({"table": "logs", "key": "k"}), json!({"table": "logs", "key": "of no row"})] {
+            let told = engine.attributes_within(&look(of.clone()), Within::default()).await;
+            assert!(matches!(&told, Err(crate::Unanswered::Memory(why)) if format!("{why:#}").contains("what a look at attributes is to read")), "{of}: {told:?}");
+            let mut few = of;
+            few["from"] = json!(FIRST + 2_990 * SECOND);
+            let told = engine.attributes_within(&look(few.clone()), Within::default()).await;
+            assert!(told.is_ok(), "{few}: {told:?}");
+            assert_eq!(engine.questions_memory(), 0);
+        }
+        // One that may say which row groups to read, and not what its scan of them holds beside.
+        let engine = engine_of(Options { questions_memory_bytes: 2 << 20, target_partitions: 1, ..Options::default() });
+        let mut told = Vec::new();
+        for look in &looks {
+            told.push(engine.attributes_within(look, Within::default()).await.map(|_| ()));
+        }
+        assert!(matches!(&told[..], [Ok(()), Err(crate::Unanswered::Memory(why))] if format!("{why:#}").contains("what a scan is to read")), "{told:?}");
         assert_eq!(engine.questions_memory(), 0);
 
         // Past its mark from the first look the reader takes at what it holds. A look at the
         // table may be over before that, and is asked again.
         let engine = engine_of(Options { memory_full_bytes: 1, ..Options::default() });
-        let mut told = Ok(String::new());
-        for _ in 0..200 {
-            told = engine.attributes_within(&values, Within::default()).await;
-            if told.is_err() {
-                break;
+        for look in &looks {
+            let mut told = Ok(String::new());
+            for _ in 0..200 {
+                told = engine.attributes_within(look, Within::default()).await;
+                if told.is_err() {
+                    break;
+                }
             }
+            assert!(matches!(&told, Err(crate::Unanswered::Memory(_))), "{told:?}");
         }
-        assert!(matches!(&told, Err(crate::Unanswered::Memory(_))), "{told:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a look notes of each row group is its question's memory: more
+    /// for one it had noted nothing of than for one more place in it, and
+    /// none that there is no room for.
+    #[test]
+    fn what_a_look_notes_of_a_row_group_is_its_questions_memory() {
+        let said = |room: usize| {
+            let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> = Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(room));
+            Said { sieves: Vec::new(), holds: BTreeMap::new(), spilled: AHashSet::new(), told_of: BTreeSet::new(), noted: 0, held: MemoryConsumer::new("a look").register(&pool) }
+        };
+        let mut much = said(16 << 20);
+        for at in 0..10_000 {
+            much.nothing_of(at, 0).unwrap();
+        }
+        let first = much.held.size();
+        let holds = 10_000 * (std::mem::size_of::<(usize, Vec<usize>)>() + 2 * std::mem::size_of::<usize>());
+        assert!((holds..4 * holds).contains(&first), "{first} bytes of {holds}");
+        for at in 0..10_000 {
+            much.nothing_of(at, 1).unwrap();
+        }
+        assert_eq!(much.held.size(), first + 10_000 * NOTED_PLACE);
+        let mut little = said(first / 2);
+        let noted = (0..10_000).take_while(|&at| little.nothing_of(at, 0).is_ok()).count();
+        assert_eq!(noted, 5_000);
     }
 
     /// What is kept of an index's terms is the question's memory while they
