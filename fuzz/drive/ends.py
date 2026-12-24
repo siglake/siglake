@@ -71,7 +71,7 @@ def together(reader, sql, askers, seconds):
             time.sleep(0.02)
 
     before = reader.program.cpu()
-    crew, w = [threading.Thread(target=ask) for _ in range(askers)], threading.Thread(target=watch)
+    crew, w = [threading.Thread(target=ask, daemon=True) for _ in range(askers)], threading.Thread(target=watch, daemon=True)  # none keeps a driver alive that is told to end
     w.start()
     for t in crew:
         t.start()
@@ -125,6 +125,8 @@ def main():
                             reader.program.stop()
                             reader.start()
                 out = {"cell": cell, "form": form, "passes": passes, "refused": refused if refused <= args.most else None, "said": "" if "too large" in said else said[:160]}
+                while passes and reader.ask(question(step, column + "+c" * (", b, c from" in step), last, passes), seconds=2).status == 400:  # a refusal that took longer than a moment
+                    passes, out["passes"], out["refused"] = passes - 1, passes - 1, passes
                 reader.stop()
                 for askers in args.askers if passes else ():
                     reader = fresh()
