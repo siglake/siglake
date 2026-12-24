@@ -3011,9 +3011,14 @@
   list as long as all the row groups of that file, and nothing counted the
   lists. So it was in 1.0.0 and 1.0.1: anyone who might ask a table that has
   files of thousands of row groups could end its reader with a question or
-  two that read them whole. A file is one row group unless
-  `--row-group-rows` says less, and merges put small ones together, so it
-  took such a setting to have them. This release's program before the change
+  two that read them whole. A file was one row group unless
+  `--row-group-rows` said less, and merges put small ones together, so it
+  took such a setting to have them. (From this release a row group also
+  ends where the different values of a resource or a scope fill a
+  dictionary page, which is far from thousands: some 190 of a million
+  rows where 50,000 pods each said 8,000 bytes, and 4 to 8 once merged.
+  "A request that is more than one file" in docs/running.md.) This
+  release's program before the change
   held 4.2 GiB for a `select distinct` of an attribute over one file of
   12,000 row groups of a row each, and 24.4 GiB for one over six such files,
   where the same 72,000 rows in ordinary row groups took 0.06; twelve such
@@ -3363,7 +3368,9 @@
   values, at 0.3 GiB; and over 15,000 rows in 5,000 groups nine steps of
   `coalesce(nullif(a, 'x'), 'none')` under such a list, which pass there, took
   14 s of one processor. A file is one group of rows unless `--row-group-rows`
-  says less, and merges put small ones together.
+  says less or long values of its resources end one sooner (some 190 of a
+  million rows where 50,000 pods each said 8,000 bytes, until they are
+  merged), and merges put small ones together.
 
   This is why a chain of `case`s that is filtered or joined by is not let have
   a step more. With the bound off, the first step that it refuses took 0.1 to 3.3
