@@ -1319,7 +1319,7 @@ For `siglake query`:
 | `--storage-cache-range-kib` | 1024 | The longest range of a data file kept among them. A column of a row group read whole is megabytes, and what a scan reads of them pushes out everything else. It costs scans of the same long column asked at once more than a fifth of their answers, since they no longer share what they read, and has a reader of 8 GiB hold more than a GiB less under scans mixed with other questions. 0: a range of any length is kept. |
 | `--metadata-cache-mb` | 500 | Index directories and Parquet footers kept between questions. |
 | `--dictionary-cache-mb` | 256 | Dictionary blocks of the word index kept between questions, those of all tables together: what they take in memory, with what each is known by, which for the blocks of small files is most of it. |
-| `--tables-kept` | 4096 | Of the tables found through the catalog, how many are kept: of each its version, its list of files and what was counted of it, some 83 KiB for a small table and more for one of many files. Past that number those asked about longest ago are let go of when a question ends, none that a question holds among them; the next question about one finds it in the catalog again and pays what the first about any table does ([what a reader holds](#what-a-reader-holds)), or reads it as it was where the catalog is away. The tables the reader was started with (`--table`) are neither counted nor let go of. 0: any number, as far as `--tables-kept-mib` allows; with both 0 every table that was ever asked about is kept, as up to 1.0.2. |
+| `--tables-kept` | 4096 | Of the tables found through the catalog, how many are kept: of each its version, its list of files and what was counted of it, some 81 KiB for a small table and more for one of many files. Past that number those asked about longest ago are let go of when a question ends, none that a question holds among them; the next question about one finds it in the catalog again and pays what the first about any table does ([what a reader holds](#what-a-reader-holds)), or reads it as it was where the catalog is away. The tables the reader was started with (`--table`) are neither counted nor let go of. 0: any number, as far as `--tables-kept-mib` allows; with both 0 every table that was ever asked about is kept, as up to 1.0.2. |
 | `--tables-kept-mib` | one part in 32 of the reader's memory | How much those tables may hold together of themselves: 60 KiB are counted of each, and with the list of its files and the directories and tallies of its term packs some 450 bytes more for each file, so 4,096 tables of 40 files count as 310 MiB, which is what they were measured to take. What `--metadata-cache-mb` counts is not in it. Past it those asked about longest ago are let go of as past `--tables-kept`, but for the sixteen asked about last, however large they are. 256 MiB of 8 GiB. 0: any number. |
 | `--keep-no-data` | off | Keep nothing of the files' contents between questions: what the published warm figures are measured with. |
 | `--follow-ms` | 1000 | How often a newer version of each table is looked for. |
@@ -3171,12 +3171,12 @@ To see what holds a server's or a reader's memory:
   of time (`--max-seconds`).
 - **The tables it was asked about**, where it finds its tables through the
   catalog, up to `--tables-kept` of them (4,096): the version, the list of
-  files and the counters of each, some 83 KiB for a table of one small file, so
-  some 330 MiB of 4,096 such. Past that number those asked about longest ago
+  files and the counters of each, some 81 KiB for a table of one small file, so
+  some 325 MiB of 4,096 such. Past that number those asked about longest ago
   are let go of, and so they are where the tables kept take more than
   `--tables-kept-mib` (256 MiB of 8 GiB) of themselves, which is some 3,400
   tables of 40 files each. Asked about the three tables of 16,380 workspaces in
-  turn, a reader held 428 MiB, and a question took what it took of a reader
+  turn, a reader held 407 MiB, and a question took what it took of a reader
   asked about one (`select 1` 0.14 ms, one row 0.37 ms); told to keep all of
   them (`--tables-kept` and `--tables-kept-mib` both 0) it held 3.1 GiB and was
   as quick. The first question about a table that was let go of finds it again

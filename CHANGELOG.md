@@ -46,13 +46,13 @@
 
   | workspaces asked about | `select 1` | one row of a small table | memory held |
   |---|---|---|---|
-  | 1 | 0.15 ms | 0.35 ms | 97 MiB |
+  | 1 | 0.14 ms | 0.34 ms | 82 MiB |
   | 16,380, before | 851 ms | 987 ms | 4.0 GiB, 14.5 GiB at the most |
-  | 16,380 | 0.14 ms | 0.37 ms | 428 MiB |
-  | 16,380, all of them kept | 0.14 ms | 0.36 ms | 3.1 GiB |
+  | 16,380 | 0.16 ms | 0.40 ms | 407 MiB |
+  | 16,380, all of them kept | 0.15 ms | 0.37 ms | 3.1 GiB |
 
-  A table held is some 83 KiB with three rows in it, so 4,096 of them are
-  some 330 MiB. The memory of the tables a question reads is still its own
+  A table held is some 81 KiB with three rows in it, so 4,096 of them are
+  some 325 MiB. The memory of the tables a question reads is still its own
   matter: a list of a million files is held whole for as long as its table
   is. 1.0.0, 1.0.1 and 1.0.2 have the fault.
 - **`--dictionary-cache-mb` is of all tables together, as it says.** Each
