@@ -98,6 +98,18 @@
   log until the file is back. Where it is lost for good, `siglake file-list
   --go-on-from <version>` goes on from the version it is told. A table in a
   catalog never had the fault. So in every release.
+- **A merge no longer makes a file whose index says it holds no column.** What
+  an index holds is said at its file's end, in words no checksum is of. With
+  one bit of them changed in one of the files a merge takes, the merge ended
+  well, and the file it made was good for no question that goes by a column:
+  each was refused over the whole table from then on. Of the bits of those
+  words 886 in one small file did that, in 1.0.1 and 1.0.2 alike. The merge
+  is now refused before it writes anything, by the damaged index's name. A
+  server and a compactor go on with their other merges and try that one again
+  at longer and longer waits (`siglake_merge_failures`); the files stay as
+  they are, and a question the damaged one can answer is answered. Whatever
+  else a merge finds wrong with an index is said with its name too, where
+  only `siglake pack` did.
 - **A stored file is not believed about how much it holds.** Room was made
   by the lengths and counts a file gives, before what follows was held to a
   checksum, and by some that have none. Ten bytes in the place of a term

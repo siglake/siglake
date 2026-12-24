@@ -1963,6 +1963,14 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
     lost for good out of a table.
   - `metadata/v….metadata.json of the table at … is not in the store, and
     the table was at version …`: the next point.
+- **A merge that names an index**: `siglake_merge_failures` that rises with
+  `read the index …` or `the index … says that it holds the values of …` in
+  the log, the same one at each try. What the store holds of that index is
+  not what was put there. No row is lost, and the table's other merges go
+  on; the files of this one stay small, and a question that needs what is
+  damaged is refused by the same name. Put the index back from a copy: its
+  name is never used for anything else. There is no command that builds one
+  file's index again from its rows.
 - **A table whose newest metadata is lost.** A table kept by its own
   directory says in two more places which version it is at: its hint
   (`metadata/version-hint.text`) and the name of its newest list of files.
