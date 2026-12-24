@@ -30,6 +30,8 @@
   one that is not.** `order by timestamp desc, span_id limit 100` read
   every row the conditions left, where `order by timestamp desc limit 100`
   reads those of a few row groups. Both now do.
+- **`map_keys(log_attributes)` reads the keys of a map and not its
+  values**, where a question takes nothing else of the map.
 
 ## 1.0.2, not yet released
 

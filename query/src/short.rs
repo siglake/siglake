@@ -15,20 +15,32 @@
 //! Which keys a scan reads a map by is known when DataFusion has put what
 //! is taken of the map into the scan ([`ByKey`]), and is told to the
 //! reader of each file with the file ([`Asked`]).
+//!
+//! A scan that takes nothing of a map but its keys, `map_keys(map)`, is
+//! given each file as though the map's column were a list, of its keys: the
+//! two are written alike but for the column of the values, which the footer
+//! the scan reads by then does not speak of ([`Way::left`]). Of that list
+//! the scan makes the map again, with nothing under any key ([`KeysOf`]),
+//! and no value is fetched, unpacked or put into an array.
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use arrow::array::{new_null_array, Array, AsArray, MapArray, RecordBatch, StructArray};
+use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::ScalarValue;
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::ParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+use datafusion::physical_expr_adapter::{DefaultPhysicalExprAdapterFactory, PhysicalExprAdapter, PhysicalExprAdapterFactory};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -44,17 +56,22 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::windows::{BoundedWindowAggExec, StandardWindowExpr, WindowAggExec};
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use parquet::arrow::async_reader::AsyncFileReader;
+use parquet::arrow::ARROW_SCHEMA_META_KEY;
+use parquet::basic::LogicalType;
+use parquet::errors::ParquetError;
 use parquet::file::metadata::page_index::PageIndexProvider;
-use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataBuilder};
+use parquet::file::metadata::{ColumnChunkMetaData, FileMetaData, ParquetMetaData, ParquetMetaDataBuilder, RowGroupMetaData};
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
+use parquet::schema::types::{SchemaDescriptor, Type};
 use siglake::batch::Shape;
 
 /// The maps of attributes a scan reads by key and in no other way, each
-/// with the keys.
+/// with the keys; and those of which it reads the keys and nothing else.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Asked {
     pub maps: BTreeMap<String, BTreeSet<String>>,
+    pub names: BTreeSet<String>,
 }
 
 /// The maps a file may keep a copy of: a record's own, whatever the table.
@@ -83,20 +100,29 @@ fn by_key(expr: &Arc<dyn PhysicalExpr>) -> Option<(&Arc<dyn PhysicalExpr>, Strin
     }
 }
 
-/// Note in `uses` how `expr` reads each such map: by which keys, or `None`
-/// where it reads one in any other way.
-fn note(expr: &Arc<dyn PhysicalExpr>, uses: &mut BTreeMap<String, Option<BTreeSet<String>>>) {
+/// The column whose keys `expr` is, where it is `map_keys` of one.
+fn names_of(expr: &Arc<dyn PhysicalExpr>) -> Option<&Column> {
+    let call = expr.downcast_ref::<ScalarFunctionExpr>().filter(|call| call.name() == "map_keys")?;
+    let [of] = call.args() else { return None };
+    of.downcast_ref::<Column>()
+}
+
+/// Note in `uses` how `expr` reads each such map, and any column whose keys
+/// it asks for.
+fn note(expr: &Arc<dyn PhysicalExpr>, uses: &mut BTreeMap<String, Read>) {
     if let Some((map, key, beside)) = by_key(expr).and_then(|(of, key, beside)| Some((map_of(of)?, key, beside))) {
-        if let Some(keys) = uses.entry(map).or_insert_with(|| Some(BTreeSet::new())) {
-            keys.insert(key);
-        }
+        uses.entry(map).or_default().and(&Read::Keys(BTreeSet::from([key])));
         for other in beside {
             note(other, uses);
         }
         return;
     }
-    if let Some(map) = map_of(expr) {
-        uses.insert(map, None);
+    if let Some(column) = names_of(expr) {
+        uses.entry(column.name().to_string()).or_default().and(&Read::Names);
+        return;
+    }
+    if let Some(column) = expr.downcast_ref::<Column>() {
+        uses.insert(column.name().to_string(), Read::Whole);
         return;
     }
     for child in expr.children() {
@@ -105,12 +131,14 @@ fn note(expr: &Arc<dyn PhysicalExpr>, uses: &mut BTreeMap<String, Option<BTreeSe
 }
 
 /// How what is above a node of a plan reads one of the columns the node
-/// gives: not at all, by these keys alone, or in some other way.
+/// gives: not at all, by these keys alone, for its keys and no value, or in
+/// some other way.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum Read {
     #[default]
     No,
     Keys(BTreeSet<String>),
+    Names,
     Whole,
 }
 
@@ -124,13 +152,14 @@ impl Read {
                 own.extend(other.iter().cloned());
                 Read::Keys(own)
             }
+            (Read::Names, Read::Names) => Read::Names,
             _ => Read::Whole,
         };
     }
 }
 
 /// Note in `reads`, which are of the columns `expr` is worked out of, how
-/// it reads each: by a key, or in some other way.
+/// it reads each: by a key, for its keys, or in some other way.
 fn mark(expr: &Arc<dyn PhysicalExpr>, reads: &mut [Read]) {
     if let Some((of, key, beside)) = by_key(expr) {
         if let Some(read) = of.downcast_ref::<Column>().and_then(|column| reads.get_mut(column.index())) {
@@ -140,6 +169,10 @@ fn mark(expr: &Arc<dyn PhysicalExpr>, reads: &mut [Read]) {
             }
             return;
         }
+    }
+    if let Some(read) = names_of(expr).and_then(|column| reads.get_mut(column.index())) {
+        read.and(&Read::Names);
+        return;
     }
     if let Some(column) = expr.downcast_ref::<Column>() {
         if let Some(read) = reads.get_mut(column.index()) {
@@ -256,29 +289,144 @@ fn reads_below(node: &Arc<dyn ExecutionPlan>, read: &[Read]) -> Option<Vec<Vec<R
 /// What a scan of `source` reads by key alone, where it reads anything so:
 /// what it works out itself, and what it hands on whole to be read as
 /// `read` says, column by column of the `given` it gives.
-fn asked_of(source: &ParquetSource, given: &arrow::datatypes::Schema, read: &[Read]) -> Option<Asked> {
+fn asked_of(source: &ParquetSource, given: &Schema, read: &[Read]) -> Option<Asked> {
     // With no list of what it gives, a scan gives every column whole.
     let projection = source.projection()?;
     // How a column is read is known where the scan gives what the list
     // says and nothing else.
     let known = read.len() == given.fields().len() && projection.iter().map(|of| of.alias.as_str()).eq(given.fields().iter().map(|field| field.name().as_str()));
-    let mut uses = BTreeMap::new();
+    let mut uses: BTreeMap<String, Read> = BTreeMap::new();
     for (at, expr) in projection.expr_iter().enumerate() {
-        match (map_of(&expr), read.get(at).filter(|_| known)) {
-            // Handed on whole, and read above by keys alone.
-            (Some(map), Some(Read::Keys(by))) => {
-                if let Some(keys) = uses.entry(map).or_insert_with(|| Some(BTreeSet::new())) {
-                    keys.extend(by.iter().cloned());
-                }
-            }
+        match (expr.downcast_ref::<Column>(), read.get(at).filter(|_| known)) {
+            // Handed on whole, and read above by keys alone, or for its keys.
+            (Some(map), Some(by @ Read::Keys(_))) if copied(map.name()) => uses.entry(map.name().to_string()).or_default().and(by),
+            (Some(map), Some(by @ Read::Names)) => uses.entry(map.name().to_string()).or_default().and(by),
             _ => note(&expr, &mut uses),
         }
     }
     if let Some(predicate) = source.filter() {
         note(&predicate, &mut uses);
     }
-    let maps: BTreeMap<String, BTreeSet<String>> = uses.into_iter().filter_map(|(map, keys)| Some((map, keys?))).collect();
-    (!maps.is_empty()).then_some(Asked { maps })
+    let mut asked = Asked::default();
+    for (map, read) in uses {
+        match read {
+            Read::Keys(keys) => _ = asked.maps.insert(map, keys),
+            Read::Names if a_map_of_keys(source.table_schema().file_schema(), &map) => _ = asked.names.insert(map),
+            Read::No | Read::Names | Read::Whole => {}
+        }
+    }
+    (!asked.maps.is_empty() || !asked.names.is_empty()).then_some(asked)
+}
+
+/// Gives a scan the maps it reads the keys of and nothing else, each made of
+/// the list of its keys that its files are to it ([`Way::left`]): with those
+/// keys, and no value under any. What the scan works out of its columns and
+/// what is above it is as it was, `map_keys(map)` among it.
+#[derive(Debug)]
+struct KeysOf {
+    names: BTreeSet<String>,
+    inner: Arc<dyn PhysicalExprAdapterFactory>,
+}
+
+impl PhysicalExprAdapterFactory for KeysOf {
+    fn create(&self, table: SchemaRef, file: SchemaRef) -> Result<Arc<dyn PhysicalExprAdapter>> {
+        let mut maps: BTreeMap<String, FieldRef> = BTreeMap::new();
+        let fields: Vec<FieldRef> = table
+            .fields()
+            .iter()
+            .map(|field| match file.field_with_name(field.name()) {
+                Ok(list) if self.names.contains(field.name()) && matches!(list.data_type(), DataType::List(_)) => {
+                    maps.insert(field.name().clone(), field.clone());
+                    Arc::new(list.clone())
+                }
+                _ => field.clone(),
+            })
+            .collect();
+        let table = Arc::new(Schema::new_with_metadata(fields, table.metadata().clone()));
+        Ok(Arc::new(KeysOfFile { maps, inner: self.inner.create(table, file)? }))
+    }
+}
+
+/// [`KeysOf`], for one file.
+#[derive(Debug)]
+struct KeysOfFile {
+    maps: BTreeMap<String, FieldRef>,
+    inner: Arc<dyn PhysicalExprAdapter>,
+}
+
+impl PhysicalExprAdapter for KeysOfFile {
+    fn rewrite(&self, expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
+        let of_a_list = |expr: Arc<dyn PhysicalExpr>| match expr.downcast_ref::<Column>().and_then(|column| self.maps.get(column.name())) {
+            Some(map) => Ok(Transformed::new(Arc::new(MapOfKeys { keys: expr, map: map.clone() }) as Arc<dyn PhysicalExpr>, true, TreeNodeRecursion::Jump)),
+            None => Ok(Transformed::no(expr)),
+        };
+        self.inner.rewrite(expr)?.transform_down(of_a_list).data()
+    }
+}
+
+/// The map of a list of keys, without a value under any.
+#[derive(Debug, Clone, Eq)]
+struct MapOfKeys {
+    keys: Arc<dyn PhysicalExpr>,
+    map: FieldRef,
+}
+
+// By hand: of a `dyn` within an `Arc` the compiler derives neither (rust-lang/rust#78808).
+impl PartialEq for MapOfKeys {
+    fn eq(&self, other: &Self) -> bool {
+        self.keys.eq(&other.keys) && self.map == other.map
+    }
+}
+
+impl std::hash::Hash for MapOfKeys {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.keys.hash(state);
+        self.map.hash(state);
+    }
+}
+
+impl std::fmt::Display for MapOfKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "keys_of({})", self.keys)
+    }
+}
+
+impl PhysicalExpr for MapOfKeys {
+    fn return_field(&self, _input: &Schema) -> Result<FieldRef> {
+        Ok(self.map.clone())
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        let keys = self.keys.evaluate(batch)?.into_array(batch.num_rows())?;
+        let odd = || DataFusionError::Internal(format!("{self} is read of {} to be {}", keys.data_type(), self.map.data_type()));
+        let (Some(list), DataType::Map(entry, sorted)) = (keys.as_list_opt::<i32>(), self.map.data_type()) else { return Err(odd()) };
+        let DataType::Struct(fields) = entry.data_type() else { return Err(odd()) };
+        let [key, value] = fields.as_ref() else { return Err(odd()) };
+        let columns = vec![arrow::compute::cast(list.values(), key.data_type())?, new_null_array(value.data_type(), list.values().len())];
+        let entries = StructArray::try_new(fields.clone(), columns, None)?;
+        Ok(ColumnarValue::Array(Arc::new(MapArray::try_new(entry.clone(), list.offsets().clone(), entries, list.nulls().cloned(), *sorted)?)))
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+        vec![&self.keys]
+    }
+
+    fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn PhysicalExpr>>) -> Result<Arc<dyn PhysicalExpr>> {
+        let [keys] = <[_; 1]>::try_from(children).map_err(|_| DataFusionError::Internal("a map is made of one list of keys".to_string()))?;
+        Ok(Arc::new(MapOfKeys { keys, map: self.map.clone() }))
+    }
+
+    fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self}")
+    }
+}
+
+/// Whether a column of `schema` is a map whose keys may stand without their
+/// values: every map of a table is.
+fn a_map_of_keys(schema: &Schema, name: &str) -> bool {
+    let Ok(field) = schema.field_with_name(name) else { return false };
+    let DataType::Map(entry, _) = field.data_type() else { return false };
+    matches!(entry.data_type(), DataType::Struct(fields) if fields.len() == 2 && fields[1].is_nullable())
 }
 
 /// `node` with the scans under it told which maps of attributes they read
@@ -287,7 +435,11 @@ fn told(node: Arc<dyn ExecutionPlan>, read: &[Read]) -> Result<Arc<dyn Execution
     if let Some(scan) = node.downcast_ref::<DataSourceExec>() {
         let Some((config, source)) = scan.downcast_to_file_source::<ParquetSource>() else { return Ok(node) };
         let (Some(asked), Some(inner)) = (asked_of(source, &node.schema(), read), source.parquet_file_reader_factory().cloned()) else { return Ok(node) };
-        let config = crate::provider::asked_of_long_rows(config.clone(), &asked);
+        let mut config = crate::provider::asked_of_long_rows(config.clone(), &asked);
+        if !asked.names.is_empty() {
+            let inner = config.expr_adapter_factory.take().unwrap_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory));
+            config.expr_adapter_factory = Some(Arc::new(KeysOf { names: asked.names.clone(), inner }));
+        }
         let source = source.clone().with_parquet_file_reader_factory(Arc::new(Telling { inner, asked: Arc::new(asked) }));
         let config = FileScanConfigBuilder::from(config).with_source(Arc::new(source)).build();
         return Ok(Arc::new(scan.clone().with_data_source(Arc::new(config))));
@@ -356,15 +508,40 @@ pub struct Swap {
     groups: Vec<bool>,
 }
 
+/// How a scan reads a file, where not as its footer says.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Way {
+    /// What is read from the file's copies.
+    pub swaps: Vec<Swap>,
+    /// The leaf columns the scan is not told of, in their order: the values
+    /// of the maps it reads the keys of and nothing else. Each such map is
+    /// a list of its keys to it.
+    pub left: Vec<usize>,
+}
+
+/// The two leaf columns of the map `name`: its keys and its values.
+fn leaves(schema: &SchemaDescriptor, name: &str) -> Option<[usize; 2]> {
+    let of: Vec<usize> = (0..schema.num_columns()).filter(|&leaf| schema.column(leaf).path().parts().first().is_some_and(|root| root == name)).collect();
+    <[usize; 2]>::try_from(of).ok()
+}
+
+/// How a file with `footer` is read when `asked` is asked of it: None where
+/// it is as the footer says, as of a file without a copy and a scan that
+/// takes values of every map it reads.
+pub fn way(footer: &ParquetMetaData, asked: &Asked) -> Option<Way> {
+    let schema = footer.file_metadata().schema_descr();
+    let mut left: Vec<usize> = asked.names.iter().filter_map(|map| Some(leaves(schema, map)?[1])).collect();
+    left.sort_unstable();
+    let way = Way { swaps: swaps(footer, asked).unwrap_or_default(), left };
+    (way != Way::default()).then_some(way)
+}
+
 /// What of a file with `footer` is read from its copies when `asked` is
 /// asked of it: None where nothing is, as of a file without a copy.
-pub fn swaps(footer: &ParquetMetaData, asked: &Asked) -> Option<Vec<Swap>> {
+fn swaps(footer: &ParquetMetaData, asked: &Asked) -> Option<Vec<Swap>> {
     let said = siglake::parquet_out::short_footer(footer)?;
     let schema = footer.file_metadata().schema_descr();
-    let leaves = |name: &str| -> Option<[usize; 2]> {
-        let of: Vec<usize> = (0..schema.num_columns()).filter(|&leaf| schema.column(leaf).path().parts().first().is_some_and(|root| root == name)).collect();
-        <[usize; 2]>::try_from(of).ok()
-    };
+    let leaves = |name: &str| leaves(schema, name);
     // The copy stands for the map where its columns are read as the map's
     // are: the same kind of value at the same depth.
     let alike = |a: usize, b: usize| {
@@ -385,9 +562,10 @@ pub fn swaps(footer: &ParquetMetaData, asked: &Asked) -> Option<Vec<Swap>> {
 }
 
 /// `footer` as a scan is to read it by: in the row groups of each of
-/// `swaps`, what it says of the map's column is what the file says of the
-/// copy's, where its bytes are and where its pages.
-pub fn view(footer: &ParquetMetaData, swaps: &[Swap]) -> parquet::errors::Result<ParquetMetaData> {
+/// `way`'s swaps, what it says of the map's column is what the file says of
+/// the copy's, where its bytes are and where its pages; and of the columns
+/// it leaves out nothing is said.
+pub fn view(footer: &ParquetMetaData, Way { swaps, left }: &Way) -> parquet::errors::Result<ParquetMetaData> {
     let schema = footer.file_metadata().schema_descr();
     let mut row_groups = footer.row_groups().to_vec();
     for (g, group) in row_groups.iter_mut().enumerate() {
@@ -412,20 +590,63 @@ pub fn view(footer: &ParquetMetaData, swaps: &[Swap]) -> parquet::errors::Result
             group.columns_mut()[swap.full] = stands.build()?;
         }
     }
-    let page_index = footer.page_index().map(|inner| Arc::new(Swapped { inner: inner.clone(), swaps: swaps.to_vec() }) as Arc<dyn PageIndexProvider>);
-    Ok(ParquetMetaDataBuilder::new(footer.file_metadata().clone()).set_row_groups(row_groups).set_page_index(page_index).build())
+    let kept: Vec<usize> = (0..schema.num_columns()).filter(|leaf| !left.contains(leaf)).collect();
+    let mut said = footer.file_metadata().clone();
+    if !left.is_empty() {
+        let schema = Arc::new(SchemaDescriptor::new(Arc::new(of_lists(schema, left)?)));
+        let orders = said.column_orders().map(|orders| kept.iter().filter_map(|&leaf| orders.get(leaf).copied()).collect());
+        // Not what an Arrow writer says of the columns' types beside them: it says that the map is one.
+        let beside = said.key_value_metadata().map(|beside| beside.iter().filter(|entry| entry.key != ARROW_SCHEMA_META_KEY).cloned().collect());
+        said = FileMetaData::new(said.version(), said.num_rows(), said.created_by().map(str::to_string), beside, schema.clone(), orders);
+        for group in &mut row_groups {
+            let columns = kept.iter().map(|&leaf| group.column(leaf).clone()).collect();
+            let mut with = RowGroupMetaData::builder(schema.clone()).set_num_rows(group.num_rows()).set_total_byte_size(group.total_byte_size()).set_column_metadata(columns);
+            if let Some(ordinal) = group.ordinal() {
+                with = with.set_ordinal(ordinal);
+            }
+            if let Some(offset) = group.file_offset() {
+                with = with.set_file_offset(offset);
+            }
+            *group = with.build()?;
+        }
+    }
+    let page_index = footer.page_index().map(|inner| Arc::new(Swapped { inner: inner.clone(), swaps: swaps.to_vec(), kept }) as Arc<dyn PageIndexProvider>);
+    Ok(ParquetMetaDataBuilder::new(said).set_row_groups(row_groups).set_page_index(page_index).build())
+}
+
+/// The columns of `schema` with each map whose values are among `left` as
+/// the list of its keys. A map and a list are written alike: a group for
+/// the row, a repeated one for each entry, and in it the key and the value
+/// or the item, so that a key is as deep in the one as in the other.
+fn of_lists(schema: &SchemaDescriptor, left: &[usize]) -> parquet::errors::Result<Type> {
+    let of: Vec<usize> = left.iter().map(|&leaf| schema.get_column_root_idx(leaf)).collect();
+    let mut roots = schema.root_schema().get_fields().to_vec();
+    for root in of {
+        let map = &roots[root];
+        let odd = || ParquetError::General(format!("the column {} is no map of keys and values", map.name()));
+        let [entries] = map.get_fields() else { return Err(odd()) };
+        let [key, _] = entries.get_fields() else { return Err(odd()) };
+        let entries = Arc::new(Type::group_type_builder(entries.name()).with_repetition(entries.get_basic_info().repetition()).with_fields(vec![key.clone()]).build()?);
+        roots[root] = Arc::new(Type::group_type_builder(map.name()).with_repetition(map.get_basic_info().repetition()).with_logical_type(Some(LogicalType::List)).with_fields(vec![entries]).build()?);
+    }
+    Type::group_type_builder(schema.root_schema().name()).with_fields(roots).build()
 }
 
 /// A file's page indexes with those of the copy's columns where the
-/// map's are, in the row groups read from the copy.
+/// map's are, in the row groups read from the copy, and without those of
+/// the columns that are left out.
 #[derive(Debug)]
 struct Swapped {
     inner: Arc<dyn PageIndexProvider>,
     swaps: Vec<Swap>,
+    /// The file's leaf columns that are spoken of.
+    kept: Vec<usize>,
 }
 
 impl Swapped {
     fn at(&self, group: usize, column: usize) -> usize {
+        // A column there is none of is given the place of none.
+        let column = self.kept.get(column).copied().unwrap_or(usize::MAX);
         self.swaps.iter().find(|swap| swap.full == column && swap.groups.get(group).copied().unwrap_or(false)).map_or(column, |swap| swap.short)
     }
 }
@@ -677,7 +898,7 @@ pub(crate) mod tests {
         let counted = || footers.asked().pop().map_or(0, |held| held.2);
         let alone = counted();
         assert_eq!(alone, whole.memory_size());
-        let asked = |keys: &[&str]| Asked { maps: [(col::LOG_ATTRIBUTES.to_string(), keys.iter().map(|key| key.to_string()).collect())].into() };
+        let asked = |keys: &[&str]| Asked { maps: [(col::LOG_ATTRIBUTES.to_string(), keys.iter().map(|key| key.to_string()).collect())].into(), ..Asked::default() };
 
         // By keys no row group is long under, every row group is read
         // from its copy: the footer made for it is kept, and counted.
@@ -704,6 +925,111 @@ pub(crate) mod tests {
         // Let go with the footer.
         drop(footers.hold_packed(|_| true));
         assert_eq!(counted(), 0);
+    }
+
+    /// The keys of a map are read without its values, of each kind of table
+    /// and of any of its maps, and are the keys a scan of the whole map
+    /// gives: that of a reader told to read no copies, which is told
+    /// nothing of how a map is read. Where a question takes a value of the
+    /// map as well, the map is read whole.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_keys_of_a_map_are_read_without_its_values() {
+        let dir = std::env::temp_dir().join(format!("siglake-short-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (shape, name, batch) in [(Shape::Otel, "logs", records(0, 3_000, "prompt")), (Shape::Traces, "spans", siglake::spangen::generated(3_000, 5)), (Shape::Metrics, "points", siglake::pointgen::generated(3_000, 3).0)] {
+            let own = siglake::batch::own_attributes(shape).unwrap();
+            let (at, store, mut table) = made_of(&dir, name, shape).await;
+            // One file with a copy of its short entries, where there are long ones, and one without.
+            put_of(&store, &mut table, "f0", &batch.slice(0, 1_700), shape, shape == Shape::Otel).await;
+            put_of(&store, &mut table, "f1", &batch.slice(1_700, 1_300), shape, false).await;
+            let opened = |options: Options| {
+                let tables = [(name.to_string(), at.clone())];
+                let options = match shape {
+                    Shape::Traces => Options { traces_tables: vec![name.to_string()], ..options },
+                    Shape::Metrics => Options { metrics_tables: vec![name.to_string()], ..options },
+                    _ => options,
+                };
+                Engine::with_catalog(&tables, &options, None).unwrap()
+            };
+            // No column kept between questions: what each reads is its own, when the footers are there.
+            let options = Options { storage_cache_bytes: 0, ..Options::default() };
+            let (keys, whole) = (opened(options.clone()), opened(Options { short_copies: false, ..options }));
+            let (time, res) = (col::TIMESTAMP_NS, col::RESOURCE_ATTRIBUTES);
+            for engine in [&keys, &whole] {
+                answered(engine, &format!("select count({own}) from {name}")).await;
+            }
+            let mut fewer = 0;
+            for (sql, alone) in [
+                (format!("select k, count(*) as n from (select unnest(map_keys({own})) as k from {name}) group by 1 order by 1"), true),
+                (format!("select k, count(*) as n from (select unnest(map_keys({res})) as k from {name}) group by 1 order by 1"), true),
+                (format!("select map_keys({own}) as k, count(*) as n from {name} group by 1 order by n, array_to_string(k, ',')"), true),
+                (format!("select array_to_string(map_keys({own}), ',') as k, map_keys({res}) as r, {time} from {name} order by {time}, k, array_to_string(r, ',') limit 50"), true),
+                (format!("select count(*) as n, sum(cardinality(map_keys({own}))) as entries from {name} where array_has(map_keys({own}), 'model') or cardinality(map_keys({own})) > 0"), true),
+                (format!("select count(*) as n, count(map_keys({own}_int)) as whole, sum(array_length(map_keys({own}_int))) as entries from {name}"), true),
+                (format!("select {res}['host.name'] as host, k, count(*) as n from (select {res}, unnest(map_keys({own})) as k from {name}) group by 1, 2 order by 1, 2"), true),
+                (format!("select k, count(*) as n from (select unnest(map_keys({own})) as k from {name} union all select unnest(map_keys({res})) from {name}) group by 1 order by 1"), true),
+                (format!("select count(next) as n, count(distinct next) as d from (select lead(array_to_string(map_keys({own}), ',')) over (order by {time}) as next from {name})"), true),
+                // A value of the map beside its keys, the map itself, and its keys of some rows alone.
+                (format!("select {own}['tool'] as tool, map_keys({own}) as k, count(*) as n from {name} group by 1, 2 order by 1, 3, array_to_string(k, ',')"), false),
+                (format!("select {own}, map_keys({own}) as k from {name} order by {time}, array_to_string(map_values({own}), ',') limit 20"), false),
+                (format!("select count(*) as n, sum(cardinality(map_keys(case when {res}['host.name'] <> 'host-1' then {own} end))) as entries from {name}"), false),
+            ] {
+                let ((answer, stats), (wanted, all)) = (answered(&keys, &sql).await, answered(&whole, &sql).await);
+                assert_eq!(answer, wanted, "{sql}");
+                assert!(answer.len() > 10, "{sql}: {answer}");
+                let (read, of) = (stats["bytes"].as_u64().unwrap(), all["bytes"].as_u64().unwrap());
+                assert!(read <= of, "{sql}: {read} bytes read, and {of} with the values");
+                // The long values of a log record's own attributes are most of the table. Short ones may be
+                // fetched all the same, with what lies on both sides of them.
+                if alone && shape == Shape::Otel && sql.contains(&format!("map_keys({own})")) && !sql.contains("host") {
+                    assert!(read * 20 < of, "{sql}: {read} bytes read, and {of} with the values");
+                    fewer += 1;
+                }
+            }
+            assert_eq!(fewer, if shape == Shape::Otel { 6 } else { 0 });
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The footer a scan of the keys alone is given: the maps are lists of
+    /// their keys, and every other column is what it was, its pages and its
+    /// place in each row group among it, though the columns before it are
+    /// fewer.
+    #[test]
+    fn a_footer_without_the_values_of_two_maps_says_the_same_of_every_other_column() {
+        use parquet::arrow::parquet_to_arrow_schema;
+        let rows = siglake::spangen::generated(3_000, 5);
+        let props = writer_properties(&ParquetOptions { row_group_rows: 1000, ..ParquetOptions::default() }, Shape::Traces).unwrap();
+        let footer = encode_as(&rows, &props, 0, Vec::new(), true).unwrap().metadata;
+        let (one, two) = (col::RESOURCE_ATTRIBUTES, "span_attributes_int");
+        let asked = Asked { names: [one, two].map(str::to_string).into(), ..Asked::default() };
+        let way = super::way(&footer, &asked).unwrap();
+        assert_eq!((way.left.len(), way.swaps.len()), (2, 0));
+        let view = super::view(&footer, &way).unwrap();
+        let columns = |footer: &parquet::file::metadata::ParquetMetaData| footer.file_metadata().schema_descr().columns().iter().map(|column| column.path().string()).collect::<Vec<_>>();
+        let (all, kept) = (columns(&footer), columns(&view));
+        assert_eq!(kept, all.iter().filter(|path| !(path.ends_with(".value") && [one, two].contains(&path.split('.').next().unwrap()))).cloned().collect::<Vec<_>>());
+        assert_eq!(kept.len() + 2, all.len());
+        for group in 0..footer.num_row_groups() {
+            let (was, is) = (footer.page_index_for_row_group(group), view.page_index_for_row_group(group));
+            for (at, path) in kept.iter().enumerate() {
+                let of = all.iter().position(|other| other == path).unwrap();
+                assert_eq!(view.row_group(group).column(at), footer.row_group(group).column(of), "{path}");
+                assert_eq!(is.offset_index(at), was.offset_index(of), "{path}");
+                assert_eq!(is.column_index(at).is_some(), was.column_index(of).is_some(), "{path}");
+                assert_eq!(view.file_metadata().column_order(at), footer.file_metadata().column_order(of), "{path}");
+            }
+            assert!(is.offset_index(kept.len()).is_none());
+        }
+        // The types a scan reads them as: an Arrow writer's own word of them, which the view is without, changes none.
+        let types = |footer: &parquet::file::metadata::ParquetMetaData| parquet_to_arrow_schema(footer.file_metadata().schema_descr(), footer.file_metadata().key_value_metadata()).unwrap();
+        let (was, is) = (types(&footer), types(&view));
+        for (was, is) in was.fields().iter().zip(is.fields()) {
+            match [one, two].contains(&was.name().as_str()) {
+                true => assert!(matches!(is.data_type(), arrow::datatypes::DataType::List(key) if key.data_type() == &arrow::datatypes::DataType::Utf8), "{is:?}"),
+                false => assert_eq!(was, is),
+            }
+        }
     }
 
     /// Spans and data points asked by a key of their own attributes are
