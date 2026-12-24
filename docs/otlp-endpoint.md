@@ -179,22 +179,15 @@ would hold them, and not as they were sent:
   whoever reads the file has it: one attribute of 50 MB over 20,000 rows is a
   terabyte, though it is sent as 49 KB. A metric's name is counted in every row
   however long it is;
-- in the events table every row has the resource's attributes, as JSON. A
-  byte that is no text (`\u0001`) is six there, and what plain JSON loses
-  the type of (bytes, two values under one key, a number that is none) is
-  written once more with its type. They are counted twice, since a record
-  with attributes of the same names has the resource's written beside its
-  own once more;
 - a row is mostly as large as it was sent. An attribute, an exemplar or a
   link that says nothing is two bytes sent and is counted as 64, which it
   takes while its file is written: so a row has some two million of them at
-  the most (128 MiB of 64), its resource's among them. An empty value in a list
-  is 128 in the events table.
+  the most (128 MiB of 64), its resource's among them.
 
 Whether a request is one of these is known of nearly every request by its
 count: where its longest row and what is said around one are under 1 MB
-together (0.4 in an events table), and what its rows repeat is under 4 GiB in
-all (1.3), it is taken as it is, however long it is. Where it is not, its parts
+together, and what its rows repeat is under 4 GiB in all, it is taken as it
+is, however long it is. Where it is not, its parts
 are decoded once each to be measured before it is answered, on a thread that
 takes no requests, two requests at a time, or one where it is over 16 MiB. What
 was made to take long, 256 MB decompressed, was answered in 0.3 s with 0.3 GB

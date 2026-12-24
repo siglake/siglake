@@ -2753,14 +2753,13 @@ under it. In the tables of logs, traces and metrics a batch keeps it once, and
 its file once in each row group where the rows say each four times or more on
 average: the attributes of a resource and of a scope, the service's name, the
 scope's name and version, the addresses of their schemas, a metric's
-description and unit. A metric's name is written in every row, and so is every
-attribute of the resource in the events table (`--shape events`, below). So a
-short request can be many gigabytes of rows, and a column of a batch holds 2
-GiB at the most. A worker ends a batch before a row that its columns may have
-no room for: at 1 GiB of all of them together, and sooner where they come to
-256 MiB more than the batch's requests were as they were sent, which ordinary
-rows do not. It writes what it has and goes on with the request from its next
-row, in another file. (What is said once is kept once from then on, whatever
+description and unit. A metric's name is written in every row. So a short
+request can be many gigabytes of rows, and a column of a batch holds 2 GiB at
+the most. A worker ends a batch before a row that its columns may have no room
+for: at 1 GiB of all of them together, and sooner where they come to 256 MiB
+more than the batch's requests were as they were sent, which ordinary rows do
+not. It writes what it has and goes on with the request from its next row, in
+another file. (What is said once is kept once from then on, whatever
 `--repeated-maps` says.) The files are one commit, as a segment of the log is
 always committed whole: a reader sees all of the request or none of it, and a
 server that is killed between two of the files replays all of it. The server
@@ -2922,20 +2921,19 @@ past them is treated as what cannot be read ("A log that is damaged", below).
 The start says so and how many rows the request has, keeps the file under
 `damaged/`, counts it, and replays every other request.
 
-**The events table** (`--shape events`), one table with no column of its own
-for a field, is deprecated: use tables of logs. In it every attribute of a
-resource and of a scope is written out in every row, as JSON, and bytes as
-hexadecimal digits: about a second of a worker for each 512 MB of that.
-A request of 9 MiB in each of 1,300 rows kept a worker 20 s as text and 95 as
-bytes, and the server held 1.8 GiB. Where resources say much a batch ends
-sooner than in 1.0.1, and leaves more files until they are merged: 41 for 6 of
-three million rows, and the same 6 row groups once merged. It is made with the
-indexes `time-buckets,group-counts,seg3,positions,keys,any-script` and its rows
-in order of time where nothing else is said, and an index or an order that
-needs a column for each field is refused at the start. In 1.0.0 and 1.0.1 such
-a server had to be told both (`--index`, `--order time`), and one that was not
-ended at its first file, once it had answered the requests in it, and at every
-start after.
+**The events table** of siglake 0.5, one table with no column of its own for a
+field, was deprecated in 1.0.2, the last release that writes it, and is gone.
+`--shape events` is refused at the start. A table that was made so is refused
+in the same plain words by whatever is told to open it (a server, a merge, a
+compactor, upkeep, a reader), and nothing of it or of its log is changed. It
+stays an Iceberg table that any reader of those reads, as it was for the reader
+of 1.0, which never answered for one; nothing copies its rows into a table of
+logs. That has all it had but how many attributes a sender says it dropped, a
+trace or span id of a wrong length, whether a value was bytes or was there at
+all, and where a record's time was taken from. **Before moving a server that
+writes one**, let the old release store what is in its log: stop it, and see
+that `--wal-dir` holds no segment. Then give the new release a location of its
+own for a table of logs, and a log of its own.
 
 ### What a compactor holds
 

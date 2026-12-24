@@ -227,7 +227,6 @@ fn held_to(shape: Shape, sample: &[u8], rows: u64) {
 fn log_records_made_wrong_are_rows_as_counted_or_refused() {
     let sample = logs().encode_to_vec();
     held_to(Shape::Otel, &sample, 3);
-    held_to(Shape::Events, &sample, 3);
 }
 
 #[test]
@@ -412,15 +411,13 @@ fn a_value_nested_without_end_is_a_row_and_stops_nothing() {
         };
         let body = inside(&[1, 2, 2, 5], nested(300_000, list));
         for (shape, request) in [
-            (Shape::Otel, record.clone()),
-            (Shape::Events, record),
+            (Shape::Otel, record),
             (Shape::Traces, span),
             (Shape::Metrics, point),
             (Shape::Otel, resource(&[1, 2, 2])),
             (Shape::Traces, resource(&[1, 2, 2])),
             (Shape::Metrics, resource(&[1, 2, 2, 5, 1])),
-            (Shape::Otel, body.clone()),
-            (Shape::Events, body),
+            (Shape::Otel, body),
         ] {
             let mut table = Table::new(shape);
             assert_eq!(table.give(&request, &|| format!("{shape:?} with a value nested 300,000 deep, list {list}")), Some(1));
@@ -453,7 +450,7 @@ fn a_value_nested_without_end_is_a_row_and_stops_nothing() {
 #[test]
 #[ignore]
 fn what_rows_of_nothing_cost() {
-    for (shape, around, row) in [(Shape::Otel, &[1u32, 2][..], 2u32), (Shape::Events, &[1, 2], 2), (Shape::Traces, &[1, 2], 2), (Shape::Metrics, &[1, 2, 2, 5], 1)] {
+    for (shape, around, row) in [(Shape::Otel, &[1u32, 2][..], 2u32), (Shape::Traces, &[1, 2], 2), (Shape::Metrics, &[1, 2, 2, 5], 1)] {
         for rows in [1usize << 20, 4 << 20] {
             let mut records = Vec::with_capacity(2 * rows);
             for _ in 0..rows {
@@ -501,7 +498,6 @@ fn what_rows_of_nothing_cost() {
     put_bytes(&mut exponential_unpacked, 8, &unpacked);
     for (what, shape, request) in [
         ("empty attributes of a log record", Shape::Otel, inside(&[1, 2, 2], of(6, &[]))),
-        ("empty attributes of a log record", Shape::Events, inside(&[1, 2, 2], of(6, &[]))),
         ("attributes of a log record with a key of one byte each", Shape::Otel, inside(&[1, 2, 2], of(6, &[10, 1, b'k']))),
         ("empty attributes of a resource of logs", Shape::Otel, {
             let mut resource_logs = inside(&[1], of(1, &[]));

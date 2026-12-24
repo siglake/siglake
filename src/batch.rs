@@ -24,9 +24,6 @@ pub enum Shape {
     /// One column per OTLP field, attributes as maps.
     #[default]
     Otel,
-    /// siglake 0.5's `events` table: five string columns, the timestamps, and
-    /// everything else in one JSON string.
-    Events,
     /// The traces table: a row per span, a column per OTLP field, see
     /// [`crate::spans`].
     Traces,
@@ -41,10 +38,11 @@ impl std::str::FromStr for Shape {
     fn from_str(s: &str) -> anyhow::Result<Self> {
         Ok(match s {
             "otel" => Shape::Otel,
-            "events" => Shape::Events,
+            // Written by the releases to 1.0.2.
+            "events" => anyhow::bail!("the events table of siglake 0.5 is no shape of this release: use otel, traces or metrics"),
             "traces" => Shape::Traces,
             "metrics" => Shape::Metrics,
-            other => anyhow::bail!("unknown shape {other:?}: use otel, events, traces or metrics"),
+            other => anyhow::bail!("unknown shape {other:?}: use otel, traces or metrics"),
         })
     }
 }
@@ -53,7 +51,6 @@ impl std::fmt::Display for Shape {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Shape::Otel => "otel",
-            Shape::Events => "events",
             Shape::Traces => "traces",
             Shape::Metrics => "metrics",
         })
@@ -124,7 +121,6 @@ impl Shape {
     pub fn schema(self) -> SchemaRef {
         match self {
             Shape::Otel => logs_schema(),
-            Shape::Events => crate::events::events_schema(),
             Shape::Traces => crate::spans::traces_schema(),
             Shape::Metrics => crate::points::metrics_schema(),
         }
@@ -135,7 +131,6 @@ impl Shape {
     pub fn timestamp_field_ids(self) -> (i32, i32) {
         match self {
             Shape::Otel => (1, 2),
-            Shape::Events => (crate::events::TIMESTAMP_FIELD_ID, crate::events::TIMESTAMP_NS_FIELD_ID),
             Shape::Traces => (crate::spans::TIMESTAMP_FIELD_ID, crate::spans::TIMESTAMP_NS_FIELD_ID),
             Shape::Metrics => (crate::points::TIMESTAMP_FIELD_ID, crate::points::TIMESTAMP_NS_FIELD_ID),
         }
@@ -144,7 +139,7 @@ impl Shape {
     /// The kind of telemetry the table's rows are.
     pub fn signal(self) -> Signal {
         match self {
-            Shape::Otel | Shape::Events => Signal::Logs,
+            Shape::Otel => Signal::Logs,
             Shape::Traces => Signal::Traces,
             Shape::Metrics => Signal::Metrics,
         }
@@ -162,7 +157,7 @@ impl Shape {
     /// to each record or span, so one count serves both.
     pub fn count(self, payload: &[u8]) -> crate::pb::PbResult<crate::room::Counted> {
         match self {
-            Shape::Otel | Shape::Events | Shape::Traces => crate::otlp::count_records(payload),
+            Shape::Otel | Shape::Traces => crate::otlp::count_records(payload),
             Shape::Metrics => crate::points::count_points(payload),
         }
     }
@@ -176,7 +171,6 @@ impl Shape {
     pub fn text_column(self) -> (&'static str, i32) {
         match self {
             Shape::Otel => (col::BODY, BODY_FIELD_ID),
-            Shape::Events => (crate::events::col::RAW, crate::events::RAW_FIELD_ID),
             Shape::Traces => (crate::spans::col::SPAN_NAME, crate::spans::SPAN_NAME_FIELD_ID),
             Shape::Metrics => (crate::points::col::METRIC_NAME, crate::points::METRIC_NAME_FIELD_ID),
         }
@@ -187,7 +181,7 @@ impl Shape {
     pub fn key_column(self) -> Option<(&'static str, i32)> {
         match self {
             Shape::Traces => Some((col::TRACE_ID, crate::spans::TRACE_ID_FIELD_ID)),
-            Shape::Otel | Shape::Events | Shape::Metrics => None,
+            Shape::Otel | Shape::Metrics => None,
         }
     }
 }
@@ -198,8 +192,7 @@ pub enum Partition {
     /// Not at all: a file holds whatever rows a worker had.
     #[default]
     None,
-    /// By UTC day of `timestamp`, as siglake 0.5's events table is: no file
-    /// holds rows of two days.
+    /// By UTC day of `timestamp`: no file holds rows of two days.
     Day,
 }
 
@@ -568,7 +561,6 @@ pub fn own_attributes(shape: Shape) -> Option<&'static str> {
         Shape::Otel => Some(col::LOG_ATTRIBUTES),
         Shape::Traces => Some(crate::spans::col::SPAN_ATTRIBUTES),
         Shape::Metrics => Some(crate::points::col::POINT_ATTRIBUTES),
-        Shape::Events => None,
     }
 }
 

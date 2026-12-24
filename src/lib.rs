@@ -17,7 +17,6 @@ pub mod compact;
 pub mod convert;
 pub mod descriptors;
 pub mod engine;
-pub mod events;
 pub mod fold;
 pub mod faults;
 pub mod heap;

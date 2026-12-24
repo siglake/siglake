@@ -4945,7 +4945,7 @@ pub(crate) mod tests {
         assert!(terms_of(all.index.as_deref().unwrap()).contains_key(&term("log_attributes", "empty", "")));
         assert_eq!(index::Attributes::Resource.maps(Shape::Traces).len(), 2);
         assert_eq!(index::Attributes::All.maps(Shape::Metrics).len(), 3);
-        assert!(index::Attributes::None.maps(Shape::Otel).is_empty() && index::Attributes::All.maps(Shape::Events).is_empty());
+        assert!(index::Attributes::None.maps(Shape::Otel).is_empty());
     }
 
     #[test]

@@ -17,7 +17,6 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterPrope
 use parquet::schema::types::ColumnPath;
 
 use crate::batch::{col, same, Shape, Texts};
-use crate::events;
 use crate::points;
 use crate::spans;
 
@@ -75,14 +74,8 @@ pub enum RowOrder {
 }
 
 impl RowOrder {
-    /// The order of a table of `shape` where nobody said one. The events
-    /// table has no column for a service.
-    pub fn unsaid(shape: Shape) -> RowOrder {
-        match shape {
-            Shape::Events => RowOrder::Time,
-            _ => RowOrder::ServiceSeverityBody,
-        }
-    }
+    /// The order where nobody said one.
+    pub const UNSAID: RowOrder = RowOrder::ServiceSeverityBody;
 }
 
 impl FromStr for RowOrder {
@@ -178,9 +171,6 @@ pub fn writer_properties_builder(opts: &ParquetOptions, shape: Shape) -> Result<
         Shape::Otel => {
             (&[col::TIMESTAMP, col::TIMESTAMP_NS, col::OBSERVED_TIMESTAMP_NS], &[col::BODY, col::TRACE_ID, col::SPAN_ID], &[1])
         }
-        // siglake 0.5 declares the order (timestamp, timestamp_ns). Rows sorted by
-        // the nanoseconds are in that order too.
-        Shape::Events => (&[events::col::TIMESTAMP, events::col::TIMESTAMP_NS], &[events::col::RAW], &[0, 6]),
         // A span's length is as varied as its ids.
         Shape::Traces => (
             &[col::TIMESTAMP, col::TIMESTAMP_NS, spans::col::END_TIMESTAMP_NS],
@@ -209,7 +199,6 @@ pub fn writer_properties_builder(opts: &ParquetOptions, shape: Shape) -> Result<
         Shape::Otel => &[col::LOG_ATTRIBUTES, col::RESOURCE_ATTRIBUTES, col::SCOPE_ATTRIBUTES],
         Shape::Traces => &[col::RESOURCE_ATTRIBUTES, col::SCOPE_ATTRIBUTES, spans::col::SPAN_ATTRIBUTES],
         Shape::Metrics => &[points::col::POINT_ATTRIBUTES, col::RESOURCE_ATTRIBUTES, col::SCOPE_ATTRIBUTES],
-        Shape::Events => &[],
     };
     // The maps of typed values that stand beside each are written as it
     // is, and so is the copy of the record's own without its long values.
@@ -240,9 +229,6 @@ pub fn writer_properties_builder(opts: &ParquetOptions, shape: Shape) -> Result<
         // service_name, scope_name, severity_number, severity_text, then
         // timestamp_ns.
         (RowOrder::ServiceScopeSeverity, Shape::Otel) => vec![8, 14, 7, 6, 1],
-        (RowOrder::Service | RowOrder::ServiceSeverity | RowOrder::ServiceSeverityText | RowOrder::ServiceSeverityBody | RowOrder::ServiceScopeSeverity, Shape::Events) => {
-            bail!("rows in order of service need the table with a column per field")
-        }
         // Spans: service_name, then timestamp_ns.
         (RowOrder::Service, Shape::Traces) => vec![13, 1],
         // Spans have no severity: service_name, span_name, then timestamp_ns,
@@ -275,7 +261,7 @@ pub fn in_order(batch: &RecordBatch, shape: Shape, order: RowOrder) -> Result<Re
         RowOrder::Service | RowOrder::ServiceSeverity | RowOrder::ServiceSeverityText | RowOrder::ServiceSeverityBody | RowOrder::ServiceScopeSeverity => match shape {
             Shape::Traces => sort_spans_apart(batch, order, None)?.0,
             Shape::Metrics => sort_points_apart(batch, order, None)?.0,
-            Shape::Otel | Shape::Events => sort_by_service_apart(batch, order, None)?.0,
+            Shape::Otel => sort_by_service_apart(batch, order, None)?.0,
         },
     })
 }

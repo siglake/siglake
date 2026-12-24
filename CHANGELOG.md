@@ -167,6 +167,25 @@
   name and when they have ended, and the log ends with how long the stop
   took ("Stopping and starting again" in docs/running.md).
 
+### Removed
+
+- **The events table of siglake 0.5** (`--shape events`), which 1.0.0, 1.0.1
+  and 1.0.2 could write and 1.0.2 said was deprecated: one table of logs with no
+  column of its own for a field. No reader of 1.0 has answered a question about
+  one; other programs that read Iceberg tables do, and go on to. A server, a
+  merge, a compactor, upkeep or a reader that is told to open one says that it
+  is an events table and that this release neither reads nor writes one, and
+  changes nothing of it or of its log. **If a server of yours writes one, then
+  before you upgrade it** stop the old release once its log is empty, and give
+  the new one a location for a table of logs and a log of its own. The rows that
+  are there stay in the old table, which nothing copies into the new one: read
+  them with another Iceberg reader, and keep the programs of 1.0.2 where its
+  files are still to be merged or dropped. It kept a few things that a table of
+  logs does not: how many attributes a sender says it dropped, a trace or span id
+  of a wrong length, whether a value was bytes or was there at all (a table of
+  logs has it as text), and where a record's time was taken from ("A request that
+  is more than one file" in docs/running.md).
+
 ## 1.0.2, not yet released
 
 ### Moving from 1.0.1

@@ -60,7 +60,6 @@ pub(crate) fn now_ns() -> i64 {
 /// The decoder and the column buffers for the table being written.
 pub enum Rows {
     Otel(Decoder, LogBatchBuilder),
-    Events(crate::events::EventsDecoder, crate::events::EventsBatchBuilder),
     Traces(crate::spans::SpanDecoder, crate::spans::SpanBatchBuilder),
     Metrics(crate::points::PointDecoder, crate::points::PointBatchBuilder),
 }
@@ -69,9 +68,6 @@ impl Rows {
     pub fn new(shape: crate::batch::Shape) -> Rows {
         match shape {
             crate::batch::Shape::Otel => Rows::Otel(Decoder::new(), LogBatchBuilder::new()),
-            crate::batch::Shape::Events => {
-                Rows::Events(crate::events::EventsDecoder::new(), crate::events::EventsBatchBuilder::new())
-            }
             crate::batch::Shape::Traces => Rows::Traces(crate::spans::SpanDecoder::new(), crate::spans::SpanBatchBuilder::new()),
             crate::batch::Shape::Metrics => Rows::Metrics(crate::points::PointDecoder::new(), crate::points::PointBatchBuilder::new()),
         }
@@ -100,7 +96,6 @@ impl Rows {
         let mut room = Room::new(self.shape(), *place, most);
         let rows = match self {
             Rows::Otel(decoder, batch) => decoder.decode_from(payload, &mut room, batch),
-            Rows::Events(decoder, batch) => decoder.decode_from(payload, &mut room, batch),
             Rows::Traces(decoder, batch) => decoder.decode_from(payload, &mut room, batch),
             Rows::Metrics(decoder, batch) => decoder.decode_from(payload, &mut room, batch),
         };
@@ -111,7 +106,6 @@ impl Rows {
     fn shape(&self) -> Shape {
         match self {
             Rows::Otel(..) => Shape::Otel,
-            Rows::Events(..) => Shape::Events,
             Rows::Traces(..) => Shape::Traces,
             Rows::Metrics(..) => Shape::Metrics,
         }
@@ -120,7 +114,6 @@ impl Rows {
     pub fn rows(&self) -> usize {
         match self {
             Rows::Otel(_, batch) => batch.rows(),
-            Rows::Events(_, batch) => batch.rows(),
             Rows::Traces(_, batch) => batch.rows(),
             Rows::Metrics(_, batch) => batch.rows(),
         }
@@ -130,7 +123,6 @@ impl Rows {
     pub fn raw_bytes(&self) -> usize {
         match self {
             Rows::Otel(_, batch) => batch.raw_bytes,
-            Rows::Events(_, batch) => batch.raw_bytes,
             Rows::Traces(_, batch) => batch.raw_bytes,
             Rows::Metrics(_, batch) => batch.raw_bytes,
         }
@@ -141,19 +133,16 @@ impl Rows {
     pub fn bytes(&self) -> usize {
         match self {
             Rows::Otel(_, batch) => batch.bytes(),
-            Rows::Events(_, batch) => batch.bytes(),
             Rows::Traces(_, batch) => batch.bytes(),
             Rows::Metrics(_, batch) => batch.bytes(),
         }
     }
 
     /// What the maps of the rows held count for beside their bytes where a
-    /// request is measured ([`crate::batch::MapCol::beside`]). The events
-    /// table has none.
+    /// request is measured ([`crate::batch::MapCol::beside`]).
     pub(crate) fn beside(&self) -> usize {
         match self {
             Rows::Otel(_, batch) => batch.beside(),
-            Rows::Events(..) => 0,
             Rows::Traces(_, batch) => batch.beside(),
             Rows::Metrics(_, batch) => batch.beside(),
         }
@@ -165,7 +154,6 @@ impl Rows {
     pub fn note_sources(&mut self) {
         match self {
             Rows::Otel(_, batch) => batch.note_sources(),
-            Rows::Events(..) => {}
             Rows::Traces(_, batch) => batch.note_sources(),
             Rows::Metrics(_, batch) => batch.note_sources(),
         }
@@ -174,7 +162,6 @@ impl Rows {
     pub fn finish(&mut self) -> (arrow::array::RecordBatch, crate::batch::BatchInfo) {
         match self {
             Rows::Otel(_, batch) => batch.finish(),
-            Rows::Events(_, batch) => batch.finish(),
             Rows::Traces(_, batch) => batch.finish(),
             Rows::Metrics(_, batch) => batch.finish(),
         }

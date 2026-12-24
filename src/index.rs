@@ -153,7 +153,7 @@ pub const KNOWN_FIELD_COLUMNS: [&str; 5] = [col::SCOPE_NAME, col::SERVICE_NAME, 
 /// The columns of a table of `shape` whose values an index holds as terms.
 pub fn field_columns_of(shape: Shape) -> &'static [&'static str] {
     match shape {
-        Shape::Otel | Shape::Events => &FIELD_COLUMNS,
+        Shape::Otel => &FIELD_COLUMNS,
         Shape::Traces => &SPAN_FIELD_COLUMNS,
         Shape::Metrics => &POINT_FIELD_COLUMNS,
     }
@@ -617,7 +617,6 @@ pub fn attribute_columns_of(shape: Shape, record: bool) -> &'static [(&'static s
             (col::SCOPE_ATTRIBUTES, crate::points::SCOPE_ATTRIBUTES_FIELD_ID),
         ],
         (Shape::Metrics, false) => &[(col::RESOURCE_ATTRIBUTES, crate::points::RESOURCE_ATTRIBUTES_FIELD_ID), (col::SCOPE_ATTRIBUTES, crate::points::SCOPE_ATTRIBUTES_FIELD_ID)],
-        (Shape::Events, _) => &[],
     }
 }
 
@@ -1742,20 +1741,14 @@ fn build_rows(batch: &RecordBatch, shape: Shape, set: &IndexSet, ends: &[usize],
         };
         let columns_counted: &[&str] = match shape {
             Shape::Otel => &[col::SERVICE_NAME, col::SEVERITY_TEXT],
-            // The four columns siglake 0.5 counts for its events table.
-            Shape::Events => {
-                &[crate::events::col::HOST, crate::events::col::SOURCE, crate::events::col::SOURCETYPE, crate::events::col::INDEX]
-            }
             Shape::Traces => &[col::SERVICE_NAME, crate::spans::col::SPAN_NAME],
             Shape::Metrics => &[col::SERVICE_NAME, crate::points::col::METRIC_NAME],
         };
         for &name in columns_counted {
             counted(name, count_values_by_hour(Texts::named(batch, name)?.iter(), ts, GROUP_COUNT_CAP));
         }
-        if shape != Shape::Events {
-            let resources = batch.column_by_name(col::RESOURCE_ATTRIBUTES).context("resource_attributes column")?.as_map();
-            counted(HOST_ATTRIBUTE, count_values_by_hour(map_values(resources, HOST_ATTRIBUTE), ts, GROUP_COUNT_CAP));
-        }
+        let resources = batch.column_by_name(col::RESOURCE_ATTRIBUTES).context("resource_attributes column")?.as_map();
+        counted(HOST_ATTRIBUTE, count_values_by_hour(map_values(resources, HOST_ATTRIBUTE), ts, GROUP_COUNT_CAP));
         if let Some(blob) = encode_group_counts(&columns)? {
             out.footer.push((GROUP_COUNTS_KEY.to_string(), blob));
         }
@@ -1834,9 +1827,6 @@ fn build_rows(batch: &RecordBatch, shape: Shape, set: &IndexSet, ends: &[usize],
         }
         out.stats.inverted_wrap_ns = wrap.elapsed().as_nanos() as u64;
         out.stats.inverted_ns = t.elapsed().as_nanos() as u64 - out.stats.term_bloom_ns;
-    }
-    if (set.fields || set.minutes || set.attributes) && shape == Shape::Events {
-        bail!("column values, minutes and attributes are indexed for the tables with a column per field");
     }
     if set.seg2 || set.seg3 {
         let t = Instant::now();

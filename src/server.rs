@@ -4392,7 +4392,6 @@ mod tests {
         assert!(logs.attributes && !logs.record_attributes);
         assert!(spans.attributes && !spans.record_attributes);
         assert!(points.attributes && points.record_attributes);
-        assert!(!of(&["--shape", "events"]).attributes);
         // A list that is given is the whole of what is built.
         let plain = of(&["--index", crate::engine::DEFAULT_INDEX]);
         assert!(!plain.attributes && plain.seg3 && plain.keys);
@@ -4567,14 +4566,11 @@ mod tests {
     /// starts after it puts every row in the table once.
     #[test]
     fn a_server_killed_between_two_files_of_a_request_puts_each_of_its_rows_in_the_table_once() {
-        use crate::batch::Shape::{Events, Metrics, Otel, Traces};
-        for (shape, signal, named) in [(Otel, Signal::Logs, "acme.logs"), (Events, Signal::Logs, "acme.logs"), (Traces, Signal::Traces, "acme.traces"), (Metrics, Signal::Metrics, "acme.metrics")] {
+        use crate::batch::Shape::{Metrics, Otel, Traces};
+        for (shape, signal, named) in [(Otel, Signal::Logs, "acme.logs"), (Traces, Signal::Traces, "acme.traces"), (Metrics, Signal::Metrics, "acme.metrics")] {
             let dir = scratch("between-files");
             let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
-            let mut flags = vec!["--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir", wal.to_str().unwrap()];
-            if shape == Events {
-                flags.extend(["--shape", "events", "--order", "time", "--index", "none"]);
-            }
+            let flags = ["--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir", wal.to_str().unwrap()];
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             let name = HeaderValue::from_static(named);
             let to = || Addressed { signal, table: Some(&name), workspace: None, untold: None, key: None };

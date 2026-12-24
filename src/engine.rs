@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use clap::Args;
 
 use crate::batch::{Partition, Shape};
@@ -135,8 +135,7 @@ pub struct EngineArgs {
     /// identifiers, time) or service-scope-severity (service name, scope
     /// name, severity number, severity text, time).
     ///
-    /// The default is service-severity-body; and time for `--shape events`,
-    /// which has no column for a service. It puts the rows of one service and
+    /// The default is service-severity-body. It puts the rows of one service and
     /// severity together, and within them the rows whose text begins alike,
     /// in time order: rows written from one pattern hold the same words, so
     /// the rows of a common word are a few long runs. The index is a third
@@ -244,11 +243,10 @@ pub struct EngineArgs {
     pub commit_interval_secs: f64,
     /// The table written. `otel`: logs, a column per OTLP field, attributes
     /// as maps. `traces`: a row per span. `metrics`: a row per data point.
-    /// `events`: siglake 0.5's events table, kept for comparing with it.
     #[arg(long, default_value = "otel")]
     pub shape: Shape,
     /// How the table's files are divided: `none`, or `day` for one UTC day
-    /// of `timestamp` per file, as siglake 0.5's events table is.
+    /// of `timestamp` per file.
     #[arg(long, default_value = "none")]
     pub partition: Partition,
     /// Write a batch's late rows, those of other days than nearly all of the
@@ -467,9 +465,6 @@ pub const MERGE_QUIET_SECS: f64 = 30.0;
 
 pub const DEFAULT_INDEX: &str = "time-buckets,group-counts,seg3,positions,fields,minutes,keys,any-script";
 
-/// The same of a table of `--shape events`, which has no column for a field.
-pub const DEFAULT_EVENTS_INDEX: &str = "time-buckets,group-counts,seg3,positions,keys,any-script";
-
 impl EngineArgs {
     /// What the server's merges are planned by, as these settings say.
     pub(crate) fn merge_policy(&self) -> Policy {
@@ -518,7 +513,6 @@ impl EngineArgs {
             let list = match self.shape {
                 Shape::Metrics => format!("{DEFAULT_INDEX},attributes"),
                 Shape::Otel | Shape::Traces => format!("{DEFAULT_INDEX},resource-attributes"),
-                Shape::Events => DEFAULT_EVENTS_INDEX.to_string(),
             };
             list.parse().expect("the default list of indexes parses")
         })
@@ -529,7 +523,7 @@ impl EngineArgs {
         if self.no_sort {
             RowOrder::Arrival
         } else {
-            self.order.unwrap_or(RowOrder::unsaid(self.shape))
+            self.order.unwrap_or(RowOrder::UNSAID)
         }
     }
 
@@ -713,13 +707,6 @@ impl Engine {
         let index = args.index_set();
         // Said here and not of the first file: its rows are acknowledged by
         // then, and the server ends of it at every start.
-        if args.shape == Shape::Events {
-            ensure!(
-                !(index.fields || index.minutes || index.attributes),
-                "--index {index}: a table of --shape events has no column for each field, and cannot have the indexes fields, minutes, attributes and resource-attributes. Leave them out, or leave out --index for {DEFAULT_EVENTS_INDEX}"
-            );
-            ensure!(matches!(args.row_order(), RowOrder::Time | RowOrder::Arrival), "--order: a table of --shape events has no column for a service. Its rows are in order of time or arrival");
-        }
         let io = match shared {
             Some(shared) => shared.io.clone(),
             None => Threads::new(args.io_threads, "io")?,
@@ -946,56 +933,6 @@ mod tests {
         }
         drop(shared);
         assert_eq!(metrics.memory_short.load(Relaxed), 1);
-    }
-
-    /// The events table has no column for each field, and an index of those is
-    /// refused before a server listens: a worker met it with its first file,
-    /// whose rows were acknowledged, and ended the server at every start.
-    #[test]
-    fn an_events_table_is_written_by_default_and_refuses_what_it_cannot_index() {
-        #[derive(clap::Parser)]
-        struct Program {
-            #[command(flatten)]
-            engine: EngineArgs,
-        }
-        // With the list the table there was made with, before.
-        let began_on = |list: Option<&str>, rows: u64, more: &[&str]| {
-            let dir = std::env::temp_dir().join(format!("siglake-engine-events-{}", uuid::Uuid::now_v7().simple()));
-            let (sink, metrics) = (format!("file://{}", dir.display()), Arc::new(Metrics::default()));
-            let args = <Program as clap::Parser>::try_parse_from(["siglake", "--shape", "events", "--sink", &sink, "--merge=false"].into_iter().chain(more.iter().copied())).unwrap().engine;
-            if let Some(list) = list {
-                let made = EngineArgs { index: Some(list.parse().unwrap()), ..args.clone() };
-                let rt = tokio::runtime::Runtime::new().unwrap();
-                let mut table = rt.block_on(crate::iceberg::Table::open_or_create(made.table_store().unwrap().unwrap(), made.table_options())).unwrap();
-                if rows > 0 {
-                    let file = crate::iceberg::DataFile { path: format!("{sink}/data/a.parquet"), size: 1_000, rows, min_ts_ns: 0, max_ts_ns: 1, sorted: false, day: None, stats: None, index: None, index_blob: None };
-                    rt.block_on(table.append(&[file], None)).unwrap();
-                }
-            }
-            let engine = Engine::start(&args, metrics.clone()).map_err(|err| format!("{err:#}"))?;
-            let payload = crate::room::tests::request(Shape::Events, 10, 3, &[]);
-            let segment = crate::pipeline::Segment { from: Vec::new(), keys: Vec::new(), bytes: payload.len(), records: 3, payloads: vec![payload.into()], created: std::time::Instant::now(), wal_path: None, logged: 0, permit: None, synced: None };
-            assert!(engine.sender().send(segment));
-            engine.shutdown().map_err(|err| format!("{err:#}"))?;
-            std::fs::remove_dir_all(&dir).ok();
-            Ok::<_, String>(metrics.rows_committed.load(Relaxed))
-        };
-        let began = |more: &[&str]| began_on(None, 0, more);
-        assert_eq!(began(&[]), Ok(3));
-        // Such a table without a row is there where 1.0.1 was told no list. One
-        // with rows is as its files are.
-        for more in [&[][..], &["--index", "none"]] {
-            assert_eq!(began_on(Some(DEFAULT_INDEX), 0, more), Ok(3));
-            assert!(began_on(Some(DEFAULT_INDEX), 7, more).unwrap_err().contains("in its indexes"));
-        }
-        assert!(began_on(Some("seg3,any-script"), 0, &[]).unwrap_err().contains("positions in its indexes"));
-        for word in ["fields", "minutes", "attributes", "resource-attributes"] {
-            let said = began(&["--index", &format!("seg3,{word}")]).unwrap_err();
-            assert!(said.contains(word) && said.contains("--shape events") && said.contains(DEFAULT_EVENTS_INDEX), "{said}");
-        }
-        assert_eq!(began(&["--order", "arrival"]), Ok(3));
-        let said = began(&["--order", "service-severity-body"]).unwrap_err();
-        assert!(said.contains("--order") && said.contains("--shape events"), "{said}");
     }
 
     #[test]

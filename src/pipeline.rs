@@ -1105,7 +1105,7 @@ impl Worker {
                 match self.cfg.shape {
                     Shape::Traces => sort_spans_apart(&arrived, self.cfg.order, late)?,
                     Shape::Metrics => sort_points_apart(&arrived, self.cfg.order, late)?,
-                    Shape::Otel | Shape::Events => sort_by_service_apart(&arrived, self.cfg.order, late)?,
+                    Shape::Otel => sort_by_service_apart(&arrived, self.cfg.order, late)?,
                 }
             }
             (_, Some(late)) => late_rows_apart(&arrived, late)?,
@@ -1645,12 +1645,7 @@ mod tests {
             // Two that are nearly a quarter each: nothing is asked of the
             // allocator for them.
             assert!(GAVE_BACK.take() > 0);
-            let resource = message(&[(1, &message(&[(1, &attribute(b"long", &text(&b"l".repeat(4_096))))]))]);
-            let (rows, nearly) = match shape {
-                Shape::Events => (50, saying(shape, &[&[], &resource, &[], &[]], 50, &[])),
-                _ => (62, long_rows(shape, 4_096, 62)),
-            };
-            assert_eq!(files_of(shape, vec![nearly.clone(), nearly]), (vec![rows; 2], 0), "{shape}");
+            assert_eq!(files_of(shape, vec![long_rows(shape, 4_096, 62), long_rows(shape, 4_096, 62)]), (vec![62; 2], 0), "{shape}");
             assert_eq!(GAVE_BACK.take(), 0);
         }
         let links = saying(Shape::Traces, &[&[], &[], &[], &[]], 1_000, &message(&[(13, &b""[..])]).repeat(30));
@@ -1741,9 +1736,7 @@ mod tests {
             };
             let (at_once, in_pieces) = (counted(usize::MAX), counted(1 << 20));
             assert!(at_once.1 == 0 && in_pieces.1 >= 3, "{shape}: {} files more", in_pieces.1);
-            // Texts are mended in the events table and not counted.
-            let least = if shape == Shape::Events { [0, 2, 0] } else { [1_100, 2, 0] };
-            assert!(at_once.0.iter().zip(least).all(|(&count, least)| count >= least && count < least + 10), "{shape}: {:?}", at_once.0);
+            assert!(at_once.0.iter().zip([1_100, 2, 0]).all(|(&count, least)| count >= least && count < least + 10), "{shape}: {:?}", at_once.0);
             assert_eq!(in_pieces.0, at_once.0, "{shape}");
         }
     }
