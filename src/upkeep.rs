@@ -49,7 +49,7 @@
 //! files ([`gather`]), as Iceberg's own writers merge manifests at a
 //! commit, and the file list names those where it held their files.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
@@ -217,14 +217,26 @@ pub struct Report {
     /// versions lying apart: see [`run`].
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub orphans_not_looked_for: bool,
-    /// Versions whose list of files has no sum, as releases up to 1.0.2
-    /// wrote them: their manifests were read.
-    #[serde(skip_serializing_if = "iceberg::is_zero")]
-    pub lists_without_a_sum: u64,
+    /// Versions read whose list of files has no sum, as releases up to
+    /// 1.0.2 wrote them: their manifests were read.
+    #[serde(rename = "lists_without_a_sum", serialize_with = "how_many", skip_serializing_if = "BTreeSet::is_empty")]
+    pub without_a_sum: BTreeSet<u64>,
     /// Files that a version retired says have left the table and that the
     /// newest names, or that are of another size than it says: left.
     #[serde(skip_serializing_if = "iceberg::is_zero")]
     pub files_in_doubt: u64,
+}
+
+fn how_many<S: serde::Serializer>(versions: &BTreeSet<u64>, to: S) -> std::result::Result<S::Ok, S::Error> {
+    to.serialize_u64(versions.len() as u64)
+}
+
+/// Read a version by its list of files or its manifests
+/// ([`iceberg::version_refs`]), and count it if its list has no sum.
+async fn read_version(store: &Store, shape: Shape, version: u64, read: &mut ManifestsRead, report: &mut Report) -> Result<Option<VersionRefs>> {
+    let refs = iceberg::version_refs_after(store, shape, version, true, read).await?;
+    report.without_a_sum.extend(refs.as_ref().filter(|refs| refs.unsummed).map(|refs| refs.version));
+    Ok(refs)
 }
 
 /// The table's newest version, borne out by the store, and what else the
@@ -247,8 +259,8 @@ impl Held {
     /// The version is read before the store is listed, so what it names is
     /// in the listing, being stored before it, and a file of a commit under
     /// way is among the others.
-    async fn of(store: &Store, shape: Shape, newest: u64, read: &mut ManifestsRead) -> Result<Option<Held>> {
-        let Some(version) = iceberg::version_refs_after(store, shape, newest, true, read).await? else { return Ok(None) };
+    async fn of(store: &Store, shape: Shape, newest: u64, read: &mut ManifestsRead, report: &mut Report) -> Result<Option<Held>> {
+        let Some(version) = read_version(store, shape, newest, read, report).await? else { return Ok(None) };
         let named = named_by(store, shape, &version, |_| true).await?;
         let mut held = Held { version: newest, live: HashSet::new(), others: HashMap::new() };
         let root = store.prefix.trim_matches('/');
@@ -454,11 +466,9 @@ async fn retire_by(store: &Store, shape: Shape, keep: Duration, dry_run: bool, r
     let Some(current) = iceberg::version_refs(store, shape, newest, false).await? else { return Ok(()) };
     let named = named(&current, cutoff_ms, dry_run);
     let mut read = ManifestsRead::default();
-    let Some(mut this) = iceberg::version_refs_after(store, shape, oldest, true, &mut read).await? else { return Ok(()) };
-    report.lists_without_a_sum += u64::from(this.unsummed);
+    let Some(mut this) = read_version(store, shape, oldest, &mut read, report).await? else { return Ok(()) };
     for version in oldest..newest {
-        let Some(next) = iceberg::version_refs_after(store, shape, version + 1, true, &mut read).await? else { break };
-        report.lists_without_a_sum += u64::from(next.unsummed);
+        let Some(next) = read_version(store, shape, version + 1, &mut read, report).await? else { break };
         // The next version says when the one it was made from was written
         // ([`VersionRefs::made_from_ms`]). One at this name that says another
         // time is not that one: it was put at a freed name right under the
@@ -485,7 +495,7 @@ async fn retire_by(store: &Store, shape: Shape, keep: Duration, dry_run: bool, r
         // now, and a gathered manifest written again lists what it kept.
         let moved = named_by(store, shape, &next, |manifest| !this.gathers(manifest)).await?;
         if held.is_none() {
-            *held = Held::of(store, shape, newest, &mut read.clone()).await?;
+            *held = Held::of(store, shape, newest, &mut read.clone(), report).await?;
         }
         let Some(held) = held.as_mut() else { break };
         if !held.bears_out(store, &next, &moved).await? {
@@ -597,9 +607,10 @@ pub async fn sweep(store: &Store, shape: Shape, older: Duration, dry_run: bool, 
 async fn sweep_by(store: &Store, shape: Shape, older: Duration, dry_run: bool, report: &mut Report, held: Option<Held>) -> Result<()> {
     let versions = iceberg::versions_to_the_newest(store).await?;
     let (Some(&oldest), Some(&newest)) = (versions.first(), versions.last()) else { return Ok(()) };
+    let mut read = ManifestsRead::default();
     let held = match held {
         Some(held) => held,
-        None => match Held::of(store, shape, newest, &mut ManifestsRead::default()).await? {
+        None => match Held::of(store, shape, newest, &mut read, report).await? {
             Some(held) => held,
             None => return Ok(()),
         },
@@ -609,7 +620,7 @@ async fn sweep_by(store: &Store, shape: Shape, older: Duration, dry_run: bool, r
     let mut kept: HashSet<String> = HashSet::new();
     let mut horizon_ms = unix_ms() as i64;
     for version in [Some(oldest), Some(newest).filter(|newest| *newest > held.version)].into_iter().flatten() {
-        let Some(refs) = iceberg::version_refs(store, shape, version, true).await? else { return Ok(()) };
+        let Some(refs) = read_version(store, shape, version, &mut read, report).await? else { return Ok(()) };
         let through = named_by(store, shape, &refs, |manifest| !held.live.contains(manifest)).await?;
         if !held.bears_out(store, &refs, &through).await? {
             return Ok(());
