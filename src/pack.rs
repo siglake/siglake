@@ -167,6 +167,14 @@ impl<'a> Cursor<'a> {
         u32::try_from(self.uvarint()?).context("pack: number out of range")
     }
 
+    /// How many things follow, each of a byte at the least: more than there
+    /// are bytes left is refused, before room is made for them.
+    fn many(&mut self) -> Result<usize> {
+        let n = self.uvarint()?;
+        ensure!(n <= (self.bytes.len() - self.pos) as u64, "pack: a count of {n} in {} bytes", self.bytes.len() - self.pos);
+        Ok(n as usize)
+    }
+
     fn take(&mut self, len: usize) -> Result<&'a [u8]> {
         let end = self.pos.checked_add(len).filter(|&end| end <= self.bytes.len()).context("pack: truncated bytes")?;
         let out = &self.bytes[self.pos..end];
@@ -268,7 +276,16 @@ impl PackTrailer {
 
     /// The directory's bytes within the pack.
     pub fn directory(&self) -> Range<u64> {
-        self.dir_offset..self.dir_offset + u64::from(self.dir_stored)
+        self.dir_offset..self.dir_offset.saturating_add(u64::from(self.dir_stored))
+    }
+
+    /// The directory's bytes within a pack of `len` bytes. They end where
+    /// this trailer begins, so a place that does not is not read: one that
+    /// says nothing would have the whole pack read as its directory.
+    pub fn directory_within(&self, len: u64) -> Result<Range<u64>> {
+        let ends = self.dir_offset.checked_add(u64::from(self.dir_stored)).and_then(|end| end.checked_add(PACK_TRAILER_LEN as u64));
+        ensure!(ends == Some(len), "the trailer of a term pack puts its directory where it is not");
+        Ok(self.directory())
     }
 }
 
@@ -276,24 +293,24 @@ impl PackDirectory {
     /// Read a directory from its stored bytes.
     pub fn parse(stored: &[u8], trailer: &PackTrailer) -> Result<PackDirectory> {
         ensure!(stored.len() == trailer.dir_stored as usize, "a pack directory of {} bytes was read as {}", trailer.dir_stored, stored.len());
-        let raw = zstd::bulk::decompress(stored, trailer.dir_len as usize).context("decompress a pack directory")?;
+        let raw = crate::seg2::unzstd(stored, trailer.dir_len as usize).context("decompress a pack directory")?;
         ensure!(raw.len() == trailer.dir_len as usize && crc32fast::hash(&raw) == trailer.dir_crc, "a pack directory does not match its checksum");
         let mut c = Cursor { bytes: &raw, pos: 0 };
-        let n_files = c.uvarint()? as usize;
+        let n_files = c.many()?;
         let mut files = Vec::with_capacity(n_files.min(1 << 20));
         for _ in 0..n_files {
             let len = c.uvarint()? as usize;
             let path = String::from_utf8(c.take(len)?.to_vec()).context("pack: a path that is not text")?;
             files.push(PackFile { path, n_rows: c.u32()? });
         }
-        let n_fields = c.uvarint()? as usize;
+        let n_fields = c.many()?;
         let mut fields = Vec::with_capacity(n_fields.min(1 << 10));
         for _ in 0..n_fields {
             let len = c.uvarint()? as usize;
             fields.push(String::from_utf8(c.take(len)?.to_vec()).context("pack: a column name that is not text")?);
         }
         let flags = c.uvarint()?;
-        let n_terms = c.uvarint()? as usize;
+        let n_terms = c.many()?;
         let mut terms: Vec<PackTerm> = Vec::with_capacity(n_terms.min(1 << 22));
         let mut term: Vec<u8> = Vec::new();
         let mut offset = HEAD_LEN;
@@ -770,13 +787,13 @@ fn gathered_from(meta: &serde_json::Value, length: u64) -> bool {
 }
 
 /// The trailer of an index blob of `length` bytes, from its last bytes. The
-/// directory it tells of lies within the index and ends before the trailer,
-/// or the trailer is refused: so nothing read by it is outside the index.
+/// directory it tells of lies within the index and ends where the trailer
+/// begins, or the trailer is refused: so nothing read by it is outside the
+/// index, nor more than the directory.
 /// Bytes that are no trailer are refused by the file's name as well.
 fn trailer_of(path: &str, end: &[u8], length: u64) -> Result<Trailer> {
     let trailer = Trailer::parse(end).with_context(|| format!("the trailer of the index of {path}"))?;
-    let within = trailer.dir_offset.checked_add(trailer.dir_len).is_some_and(|end| end <= length - TRAILER_LEN as u64);
-    ensure!(within, "the index directory of {path} is outside the index");
+    ensure!(trailer.directory_within(length).is_ok(), "the index directory of {path} does not end where its trailer begins");
     Ok(trailer)
 }
 
@@ -1371,6 +1388,110 @@ mod tests {
         assert_eq!(failed.rows, 18000);
     }
 
+    /// `whole` with each of its first and last bytes made another number, up
+    /// to the largest there is, and what follows left as it is.
+    fn lying(whole: &[u8]) -> impl Iterator<Item = (usize, Vec<u8>)> + '_ {
+        const NUMBERS: [&[u8]; 6] = [&[0xff], &[0x80, 0x80, 0x40], &[0xff, 0xff, 0xff, 0x1f], &[0xff, 0xff, 0xff, 0xff, 0x0f], &[0xff, 0xff, 0xff, 0xff, 0xff, 0x7f], &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]];
+        let ends = 400.min(whole.len());
+        let places = (0..ends).chain((whole.len() - ends).max(ends)..whole.len());
+        places.flat_map(move |at| NUMBERS.iter().map(move |number| (at, [&whole[..at], number, &whole[at + 1..]].concat())))
+    }
+
+    /// What is stored says how much is to come in many places, and room is
+    /// made by it. Each number of an index's directory, of its keys, of a
+    /// pack's directory and of its tally is made another here, with the
+    /// checksum of the whole made to match, so that what reads it meets the
+    /// number and not the sum: it may be refused or read, and asks for no
+    /// more room than what is there can fill.
+    #[test]
+    fn no_number_in_an_index_or_a_pack_has_its_reader_ask_for_more_than_there_is() {
+        use crate::seg2::Held;
+        use crate::wal::tests::largest;
+        let batches = [batch(0, 6000, "alpha"), batch(6000, 5000, "beta")];
+        let files: Vec<Bytes> = batches.iter().map(index_of).collect();
+        let sources: Vec<PackSource> = files.iter().enumerate().map(|(i, file)| source_of(&format!("index/{i}.puffin"), file).unwrap().unwrap()).collect();
+        let packed = build(&sources).unwrap();
+        let pack = packed.bytes.as_slice();
+        let within = |range: Range<u64>| &pack[range.start as usize..range.end as usize];
+        let (_, index) = index::puffin_blob(&files[0]).unwrap();
+        let mut keys = crate::keys::KeysBuilder::with_capacity(0);
+        for id in 0..5000u32 {
+            keys.push(u64::from(id), &id.to_le_bytes());
+        }
+        let keys = keys.finish(5000).unwrap().table;
+
+        let trailer = Trailer::parse(index).unwrap();
+        let directory = index[trailer.directory().start as usize..trailer.directory().end as usize].to_vec();
+        let first = crate::seg2::first_level_len(&directory).expect("a first level");
+        let level = directory[directory.len() - first..].to_vec();
+        let pack_trailer = PackTrailer::parse(pack).unwrap();
+        let pack_directory = zstd::stream::decode_all(within(pack_trailer.directory())).unwrap();
+        let tally = zstd::stream::decode_all(&within(packed.tally.unwrap().place)[8..]).unwrap();
+
+        type Reads = Box<dyn Fn(&[u8]) -> bool>;
+        let of_directory = move |lie: &[u8]| Trailer { dir_len: lie.len() as u64, dir_crc: crc32fast::hash(lie), ..trailer };
+        let reads: [(&str, &[u8], Reads); 6] = [
+            ("an index's directory", &directory, Box::new(move |lie| Directory::parse(lie, &of_directory(lie)).is_ok())),
+            ("an index's directory as a reader holds it", &directory, Box::new(move |lie| Held::parse(lie, &of_directory(lie)).is_ok())),
+            (
+                "its first level",
+                &level[..first - 12],
+                Box::new(move |lie| {
+                    let foot = [&(lie.len() as u32).to_le_bytes()[..], &crc32fast::hash(lie).to_le_bytes(), crate::seg2::FIRST_MAGIC].concat();
+                    Held::parse_first(&[lie, &foot].concat(), &trailer).is_ok_and(|level| level.is_some())
+                }),
+            ),
+            ("a file's keys", &keys[..keys.len() - 4], Box::new(|lie| crate::keys::KeyTable::parse(&[lie, &crc32fast::hash(lie).to_le_bytes()].concat()).is_ok())),
+            (
+                "a pack's directory",
+                &pack_directory,
+                Box::new(move |lie| {
+                    let stored = zstd::bulk::compress(lie, 1).unwrap();
+                    PackDirectory::parse(&stored, &PackTrailer { dir_stored: stored.len() as u32, dir_len: lie.len() as u32, dir_crc: crc32fast::hash(lie), ..pack_trailer }).is_ok()
+                }),
+            ),
+            (
+                "a pack's tally",
+                &tally,
+                Box::new(|lie| Tally::parse(&[&(lie.len() as u32).to_le_bytes()[..], &crc32fast::hash(lie).to_le_bytes(), &zstd::bulk::compress(lie, 1).unwrap()].concat()).is_ok()),
+            ),
+        ];
+        for (what, whole, read) in reads {
+            assert!(read(whole), "{what} as it was written");
+            // What is held of a thing may be hundreds of times its bytes in
+            // what is stored, as a set of a tally's is.
+            let most = (1 << 20) + 512 * whole.len();
+            let (mut tried, mut refused) = (0, 0);
+            for (at, lie) in lying(whole) {
+                let (read, asked) = largest(|| read(&lie));
+                tried += 1;
+                assert!(asked <= most, "{what} of {} bytes, another number at {at}: {asked} bytes asked for at one time", whole.len());
+                refused += usize::from(!read);
+            }
+            assert!(refused * 2 > tried, "{what}: {refused} refused of {tried}");
+        }
+
+        // A tally whose sets are said to be more than its bytes can name,
+        // though each number of it is one that could be: a hundred thousand
+        // terms, and as many sets.
+        let mut out = vec![0];
+        put_uvarint(&mut out, 100_000);
+        let mut before = [0xff; 4];
+        for term in 0..100_000u32 {
+            let term = term.to_be_bytes();
+            let shared = before.iter().zip(&term).take_while(|(a, b)| a == b).count();
+            put_uvarint(&mut out, shared as u64);
+            put_bytes(&mut out, &term[shared..]);
+            before = term;
+        }
+        put_uvarint(&mut out, 100_000);
+        out.resize(out.len() + 100_000, 0);
+        out.push(0);
+        let framed = [&(out.len() as u32).to_le_bytes()[..], &crc32fast::hash(&out).to_le_bytes(), &zstd::bulk::compress(&out, 1).unwrap()].concat();
+        let (read, asked) = largest(|| Tally::parse(&framed).map_err(|err| err.to_string()));
+        assert!(read.is_err_and(|err| err.contains("that says it has 100000 sets of 100000 terms")) && asked <= 64 << 20, "{asked}");
+    }
+
     #[test]
     fn a_pack_tallies_its_files_by_the_terms_their_rows_hold() {
         let batches = [batch(0, 6000, "alpha"), batch(6000, 5000, "beta"), batch(11000, 7000, "alpha")];
@@ -1880,7 +2001,7 @@ mod tests {
             lying[at..at + 8].copy_from_slice(&(length + longer).to_le_bytes());
             let lying = Bytes::from(lying);
             let (said, asked) = refused(fetched(&lying, short(&lying)).await);
-            assert!(said == "the index directory of index/f.puffin is outside the index" && asked == 1, "{said}, {asked} asked");
+            assert!(said == "the index directory of index/f.puffin does not end where its trailer begins" && asked == 1, "{said}, {asked} asked");
         }
         // A blob after the index that is longer than what is read first
         // leaves the index's trailer unread: no file our writer makes, and
@@ -2009,22 +2130,17 @@ mod tests {
         let (source, asked) = fetched(&footered(vec![compressed]), Some(2_000)).await;
         assert!(source.unwrap().is_none() && asked.len() == 1, "{asked:?}");
         // A trailer that says its directory begins a byte later, so that it
-        // ends a byte into the trailer, and one that says it begins where
-        // no index reaches: refused before anything is read by it. One
-        // that says it begins a byte earlier is within the index: what it
-        // tells of is read, and refused by the directory's own checksum.
+        // ends a byte into the trailer, one that says it begins where no
+        // index reaches, and one that says it begins a byte earlier or with
+        // the index: refused before anything is read by it.
         let at = trailer as usize;
         let begins = u64::from_le_bytes(file[at..at + 8].try_into().unwrap());
         assert_eq!(4 + begins, directory);
-        for (told, words, requests) in [
-            (begins + 1, "the index directory of index/f.puffin is outside the index", 1),
-            (u64::MAX - 3, "the index directory of index/f.puffin is outside the index", 1),
-            (begins - 1, "the index directory of index/f.puffin: the index directory does not match its checksum", 2),
-        ] {
+        for told in [begins + 1, u64::MAX - 3, begins - 1, 0] {
             let mut lying = file.to_vec();
             lying[at..at + 8].copy_from_slice(&told.to_le_bytes());
             let (said, asked) = refused(fetched(&Bytes::from(lying), Some(file.len() as u64 - trailer + 2)).await);
-            assert!(said == words && asked == requests, "a directory said to begin at {told}: {said}, {asked} asked");
+            assert!(said == "the index directory of index/f.puffin does not end where its trailer begins" && asked == 1, "a directory said to begin at {told}: {said}, {asked} asked");
         }
     }
 }

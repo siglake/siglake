@@ -937,7 +937,9 @@ fn lengths<R: ChunkReader + 'static>(from: Arc<R>, footer: &ParquetMetaData, gro
     let (rows, column) = (footer.row_group(group).num_rows().max(0) as usize, footer.row_group(group).column(at));
     let (deepest, repeated) = (column.column_descr().max_def_level() as u32, column.column_descr().max_rep_level() as u32);
     let mut pages = SerializedPageReader::new(from, column, rows, None)?;
-    let (mut once, mut held): (Vec<u32>, Vec<u64>) = (Vec::new(), Vec::with_capacity(rows));
+    // The numbers a footer and a page's header give have no checksum: room is
+    // made for what the bytes at hand can hold, and past that as it is read.
+    let (mut once, mut held): (Vec<u32>, Vec<u64>) = (Vec::new(), Vec::with_capacity(rows.min(1 << 20)));
     // Of the page at hand: whether a string stands at each place, and
     // whether a row begins there.
     let (mut there, mut begins): (Vec<bool>, Vec<bool>) = (Vec::new(), Vec::new());
@@ -945,7 +947,7 @@ fn lengths<R: ChunkReader + 'static>(from: Arc<R>, footer: &ParquetMetaData, gro
         let (buf, places, encoding, levels) = match page {
             Page::DictionaryPage { buf, num_values, .. } => {
                 once.clear();
-                once.reserve(num_values as usize);
+                once.reserve((num_values as usize).min(buf.len() / 4));
                 let mut left = &buf[..];
                 for _ in 0..num_values {
                     once.push(in_full(&mut left)?);
@@ -958,6 +960,7 @@ fn lengths<R: ChunkReader + 'static>(from: Arc<R>, footer: &ParquetMetaData, gro
             }
             Page::DataPageV2 { buf, num_values, encoding, def_levels_byte_len, rep_levels_byte_len, .. } => (buf, num_values as usize, encoding, Some((rep_levels_byte_len as usize, def_levels_byte_len as usize))),
         };
+        ensure!(places as i64 <= column.num_values(), "a page of {places} values in a column of {}", column.num_values());
         let mut left = &buf[..];
         for (highest, of_rows, out) in [(repeated, true, &mut begins), (deepest, false, &mut there)] {
             out.clear();
@@ -1253,6 +1256,52 @@ pub(crate) mod tests {
             let held = lengths(Arc::new(file.bytes.clone()), footer, 0, at).unwrap();
             assert!(held.len() == 40_400 && held.iter().enumerate().all(|(row, &bytes)| (bytes >= 8_000_000) == (20_000..20_400).contains(&row)));
             assert_eq!(Some(held.iter().sum::<u64>()), widest_read(footer, 0));
+        }
+    }
+
+    /// The header of a page says how many values it has, and no sum covers
+    /// it: a number changed there is refused, of a dictionary and of a page
+    /// of values, and no room is made by it.
+    #[test]
+    fn a_page_that_says_it_has_more_values_than_it_can_is_refused() {
+        use parquet::file::metadata::ParquetMetaDataBuilder;
+        let batch = said_by_resources(Shape::Otel, b"abc", 10, 40);
+        let file = crate::parquet_out::encode(&batch, &crate::parquet_out::writer_properties(&Default::default(), Shape::Otel).unwrap(), 0, Vec::new()).unwrap();
+        let group = file.metadata.row_group(0);
+        let at = group.columns().iter().position(|column| column.column_path().string() == "resource_attributes.key_value.value").unwrap();
+        let (column, bytes) = (group.column(at), &file.bytes);
+        assert_eq!(lengths(Arc::new(bytes.clone()), &file.metadata, 0, at).unwrap().len(), 120);
+        let (dictionary, data) = (column.dictionary_page_offset().expect("a dictionary") as usize, column.data_page_offset() as usize);
+        let end = (column.byte_range().0 + column.byte_range().1) as usize;
+        // The numbers of a header are its kind and its two lengths, a field
+        // each, and then what is said of the kind of page it is, whose first
+        // field is how many values it has.
+        let number_of = |page: usize| {
+            let mut at = page;
+            for _ in 0..3 {
+                assert_eq!(bytes[at], 0x15);
+                at += 1 + bytes[at + 1..].iter().position(|byte| byte & 0x80 == 0).unwrap() + 1;
+            }
+            assert_eq!((bytes[at] & 0x0f, bytes[at + 1]), (12, 0x15));
+            at + 2..at + 2 + bytes[at + 2..].iter().position(|byte| byte & 0x80 == 0).unwrap() + 1
+        };
+        for page in [dictionary, data] {
+            let number = number_of(page);
+            // Two thousand million, as a number of thrift's.
+            let lie: &[u8] = &[0x80, 0xd0, 0xac, 0xf3, 0x0e];
+            let lying = bytes::Bytes::from([&bytes[..number.start], lie, &bytes[number.end..end]].concat());
+            let longer = lie.len() - number.len();
+            let mut told = column.clone().into_builder().set_total_compressed_size(column.compressed_size() + longer as i64);
+            if page == dictionary {
+                told = told.set_data_page_offset((data + longer) as i64);
+            }
+            let told = told.build().unwrap();
+            let columns = group.columns().iter().enumerate().map(|(i, other)| if i == at { told.clone() } else { other.clone() }).collect();
+            let footer = ParquetMetaDataBuilder::new(file.metadata.file_metadata().clone()).add_row_group(group.clone().into_builder().set_column_metadata(columns).build().unwrap()).build();
+            let (read, asked) = crate::wal::tests::largest(|| lengths(Arc::new(lying.clone()), &footer, 0, at).map_err(|err| err.to_string()));
+            let refused = read.unwrap_err();
+            assert!(refused.contains(if page == dictionary { "a page that ends early" } else { "a page of 2000000000 values in a column of 120" }), "{refused}");
+            assert!(asked < 1 << 20, "{asked} bytes asked for");
         }
     }
 

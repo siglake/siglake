@@ -45,6 +45,14 @@ const FRAME_HEAD: usize = 8;
 /// The most sets one file's rows may fall into before the tally is given up
 /// with the terms it has: what bounds the memory of making one.
 const FILE_SETS_MOST: usize = 1 << 20;
+/// The most bytes the sets of a tally may take in memory, a bit for each term
+/// in each set, before it is given up with the terms it has: two million sets
+/// of 512 terms, where one a pack has room for has some ten thousand. One
+/// that is read may take as much, or [`SETS_TIMES`] what it is unpacked.
+const SETS_BYTES: usize = 128 << 20;
+/// A set takes three bytes of a tally at the least, its bits and where a file
+/// names it, and of 6,000 terms 750 bytes in memory.
+const SETS_TIMES: usize = 256;
 
 fn put_uvarint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
@@ -78,6 +86,15 @@ impl<'a> Cursor<'a> {
         let n = self.uvarint()?;
         ensure!(n <= most as u64, "tally: a count of {n} where at most {most} fit");
         Ok(n as usize)
+    }
+
+    /// How many things follow, each of a byte at the least: more than there
+    /// are bytes left is refused, before room is made for them.
+    fn many(&mut self, most: usize) -> Result<usize> {
+        self.count(most).and_then(|n| {
+            ensure!(n <= self.bytes.len() - self.pos, "tally: a count of {n} in {} bytes", self.bytes.len() - self.pos);
+            Ok(n)
+        })
     }
 
     fn take(&mut self, len: usize) -> Result<&'a [u8]> {
@@ -219,16 +236,16 @@ impl Tally {
         ensure!(frame.len() >= FRAME_HEAD, "a tally of {} bytes is no tally", frame.len());
         let raw_len = u32::from_le_bytes(frame[..4].try_into().expect("four bytes")) as usize;
         let crc = u32::from_le_bytes(frame[4..8].try_into().expect("four bytes"));
-        let raw = zstd::bulk::decompress(&frame[FRAME_HEAD..], raw_len).context("decompress a tally")?;
+        let raw = crate::seg2::unzstd(&frame[FRAME_HEAD..], raw_len).context("decompress a tally")?;
         ensure!(raw.len() == raw_len && crc32fast::hash(&raw) == crc, "a tally does not match its checksum");
         let mut c = Cursor { bytes: &raw, pos: 0 };
-        let n_fields = c.count(1 << 10)?;
+        let n_fields = c.many(1 << 10)?;
         let mut fields = Vec::with_capacity(n_fields);
         for _ in 0..n_fields {
             let len = c.count(1 << 16)?;
             fields.push(String::from_utf8(c.take(len)?.to_vec()).context("tally: a column name that is not text")?);
         }
-        let n_terms = c.count(1 << 20)?;
+        let n_terms = c.many(1 << 20)?;
         let mut terms: Vec<Box<[u8]>> = Vec::with_capacity(n_terms);
         let mut term: Vec<u8> = Vec::new();
         for _ in 0..n_terms {
@@ -241,8 +258,9 @@ impl Tally {
             terms.push(term.as_slice().into());
         }
         let words = n_terms.div_ceil(64);
-        let n_sets = c.count(1 << 26)?;
+        let n_sets = c.many(1 << 26)?;
         ensure!(words > 0 || n_sets == 0, "a tally of sets without terms");
+        ensure!(n_sets * words * 8 <= SETS_BYTES.max(raw.len() * SETS_TIMES), "a tally of {} bytes that says it has {n_sets} sets of {n_terms} terms", raw.len());
         let mut sets = vec![0u64; n_sets * words];
         for set in 0..n_sets {
             let held = &mut sets[set * words..(set + 1) * words];
@@ -255,11 +273,11 @@ impl Tally {
                 held[(bit / 64) as usize] |= 1 << (bit % 64);
             }
         }
-        let n_files = c.count(1 << 24)?;
+        let n_files = c.many(1 << 24)?;
         let mut files = Vec::with_capacity(n_files);
         for _ in 0..n_files {
             let rows = u32::try_from(c.uvarint()?).context("tally: a file of too many rows")?;
-            let n = c.count(n_sets)?;
+            let n = c.many(n_sets)?;
             let mut held: Vec<(u32, u32)> = Vec::with_capacity(n);
             let (mut set, mut covered) = (0u64, 0u64);
             for i in 0..n {
@@ -513,6 +531,9 @@ pub fn build(files: &[TallyFile], terms: &[TallyTerm], fields: Vec<String>, thre
     let mut all: Vec<&[u64]> = by_file.iter().flatten().map(|(set, _)| set.as_slice()).collect();
     all.sort_unstable();
     all.dedup();
+    if all.len() * words * 8 > SETS_BYTES {
+        return Ok(None);
+    }
     let numbers: AHashMap<&[u64], u32> = all.iter().enumerate().map(|(i, set)| (*set, i as u32)).collect();
     let mut counted = Vec::with_capacity(files.len());
     for (file, sets) in files.iter().zip(&by_file) {

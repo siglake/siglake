@@ -866,6 +866,14 @@ fn list_frame(json: &[u8]) -> Result<Vec<u8>> {
     Ok(frame.compress(json)?)
 }
 
+/// The text of a stored list of files. A list says the name of each of its
+/// files, which is some ten times as long as what is stored of it: one that
+/// comes to a thousand times what is stored, and to more than 16 MiB, is no
+/// list, and is not unpacked past that.
+fn list_text(frame: &[u8]) -> Result<Vec<u8>> {
+    Ok(crate::seg2::unzstd_within(frame, frame.len().saturating_mul(1000).max(16 << 20))?)
+}
+
 /// The lists of files that were there and could not be read, or did not
 /// count the rows they say, since this process began: each was passed over
 /// for what says the same, the manifests in the end.
@@ -888,7 +896,7 @@ impl FilePart {
     }
 
     fn decode(bytes: &[u8]) -> Result<FilePart> {
-        let json = zstd::stream::decode_all(bytes).context("decompress the list of a gathered manifest's files")?;
+        let json = list_text(bytes).context("decompress the list of a gathered manifest's files")?;
         serde_json::from_slice(&json).context("parse the list of a gathered manifest's files")
     }
 }
@@ -1043,7 +1051,7 @@ impl FileList {
     }
 
     fn decode(bytes: &[u8]) -> Result<FileList> {
-        let json = zstd::stream::decode_all(bytes).context("decompress the file list")?;
+        let json = list_text(bytes).context("decompress the file list")?;
         serde_json::from_slice(&json).context("parse the file list")
     }
 
@@ -5541,6 +5549,22 @@ mod tests {
             assert!(read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().listed);
             std::fs::remove_dir_all(dir).ok();
         }
+    }
+
+    /// What comes to a thousand times what is stored of it is no list of
+    /// files, and is not unpacked to be told so.
+    #[test]
+    fn a_list_of_files_is_not_unpacked_past_what_a_list_can_come_to() {
+        let mut json = br#"{"format":1,"files":[]}"#.to_vec();
+        json.resize(256 << 20, b' ');
+        let frame = list_frame(&json).unwrap();
+        assert!(frame.len() < 100_000);
+        for decode in [|frame: &[u8]| FilePart::decode(frame).err().map(|err| format!("{err:#}")), |frame: &[u8]| FileList::decode(frame).err().map(|err| format!("{err:#}"))] {
+            let (refused, asked) = crate::wal::tests::largest(|| decode(&frame).unwrap());
+            assert!(refused.contains("it unpacks to more than ") && asked <= 2 * (frame.len() * 1000).max(16 << 20), "{refused}, {asked} bytes asked for");
+        }
+        // A sound one of a file that says little.
+        assert!(FilePart::decode(&list_frame(&json[..100]).unwrap()).is_ok());
     }
 
     /// A list of an earlier release has no sum, and is read as it was. The

@@ -864,8 +864,7 @@ impl Indexes {
             "{key} does not hold a segmented index"
         );
         let (offset, length) = (blob["offset"].as_u64().context("blob offset")?, blob["length"].as_u64().context("blob length")?);
-        let blob_end = offset + length;
-        ensure!(length >= TRAILER_LEN as u64 && blob_end <= size, "the index of {key} is outside its file");
+        let blob_end = offset.checked_add(length).filter(|&end| length >= TRAILER_LEN as u64 && end <= size).with_context(|| format!("the index of {key} is outside its file"))?;
         // A table of keys lies between the index and the footer. Where what
         // was read ends short of the index's trailer because of it, the
         // trailer and as much again before it are one more request.
@@ -895,8 +894,8 @@ impl Indexes {
             None => None,
         };
         let trailer = Trailer::parse(&tail[in_tail(blob_end - TRAILER_LEN as u64..blob_end)])?;
-        let dir = offset + trailer.dir_offset..offset + trailer.dir_offset + trailer.dir_len;
-        ensure!(dir.end <= blob_end - TRAILER_LEN as u64, "the index directory of {key} is outside the index");
+        let dir = trailer.directory_within(length).with_context(|| format!("the end of the index of {key}"))?;
+        let dir = offset + dir.start..offset + dir.end;
         // What was read of the directory: its end.
         let end = &tail[..in_tail(tail_start..dir.end.max(tail_start)).end];
         let mut level = None;

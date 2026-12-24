@@ -320,6 +320,7 @@ impl KeyTable {
         let rows = uvarint(body, &mut at)?;
         let keys = uvarint(body, &mut at)?;
         let listed = uvarint(body, &mut at)?;
+        ensure!(1usize << bucket_bits <= body.len() - at, "a table of keys of {} bytes for {} buckets", body.len(), 1usize << bucket_bits);
         let mut ends = Vec::with_capacity((1usize << bucket_bits) + 1);
         ends.push(0u32);
         let mut end = 0u64;

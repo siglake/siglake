@@ -384,8 +384,7 @@ impl Packs {
         let tail_start = size.saturating_sub(if pack.tail > 0 { pack.tail } else { TAIL_BYTES });
         let tail = store.get_range(key, tail_start..size).await.with_context(|| format!("read the end of {key}"))?;
         let trailer = PackTrailer::parse(&tail)?;
-        let dir = trailer.directory();
-        ensure!(dir.end <= size - PACK_TRAILER_LEN as u64, "the directory of {key} is outside the pack");
+        let dir = trailer.directory_within(size).with_context(|| format!("the end of {key}"))?;
         let directory = if dir.start >= tail_start {
             PackDirectory::parse(&tail[(dir.start - tail_start) as usize..(dir.end - tail_start) as usize], &trailer)
         } else {
@@ -689,6 +688,47 @@ mod tests {
         let key = Path::from(name);
         store.put(&key, PutPayload::from(file.clone())).await.unwrap();
         (key, file.len() as u64, file)
+    }
+
+    /// The last bytes of a pack say where its directory is and how long, and
+    /// no sum covers them. With any bit of them changed the pack is refused,
+    /// and where it is the place that is another, nothing is read by it.
+    #[tokio::test]
+    async fn a_pack_whose_end_says_its_directory_is_elsewhere_is_refused() {
+        use crate::store::{Counted, Reads};
+        let store = Arc::new(InMemory::new());
+        let mut sources = Vec::new();
+        for f in 0..2 {
+            let (bodies, values) = rows(f, 5000);
+            let (_, _, bytes) = put_index(&store, &format!("index/f{f}.puffin"), true, &bodies, &values).await;
+            sources.push(siglake::pack::source_of(&format!("index/f{f}.puffin"), &bytes).unwrap().unwrap());
+        }
+        let packed = siglake::pack::build(&sources).unwrap();
+        let reads = Arc::new(Reads::default());
+        let counted = Counted::new(store.clone(), reads.clone());
+        // Less is read at first than the directory takes, and more.
+        for tail in [PACK_TRAILER_LEN as u64 + 9, packed.tail, packed.tail + 100] {
+            let mut pack = PackAt { key: Path::from("index/pack.ktp"), size: packed.bytes.len() as u64, tail, tally: None, least: 0 };
+            store.put(&pack.key, PutPayload::from(packed.bytes.clone())).await.unwrap();
+            assert_eq!(Packs::new().directory(&counted, &pack).await.unwrap().files.len(), 2);
+            let trailer = packed.bytes.len() - PACK_TRAILER_LEN;
+            let mut lying: Vec<(usize, Vec<u8>)> = (0..PACK_TRAILER_LEN * 8)
+                .map(|bit| {
+                    let mut lying = packed.bytes.clone();
+                    lying[trailer + bit / 8] ^= 1 << (bit % 8);
+                    (bit / 8, lying)
+                })
+                .collect();
+            // And one that begins with the pack.
+            lying.push((0, [&packed.bytes[..trailer], &[0; 8], &packed.bytes[trailer + 8..]].concat()));
+            for (n, (at, lying)) in lying.into_iter().enumerate() {
+                pack.key = Path::from(format!("index/lying{n}.ktp"));
+                store.put(&pack.key, PutPayload::from(lying)).await.unwrap();
+                let before = reads.gets.load(Relaxed);
+                assert!(Packs::new().directory(&counted, &pack).await.is_err(), "byte {at} of the trailer");
+                assert!(at >= 12 || reads.gets.load(Relaxed) - before == 1, "byte {at} of the trailer: read by it");
+            }
+        }
     }
 
     /// Every question a pack answers for gets from each file, through the

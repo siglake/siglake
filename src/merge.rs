@@ -1717,7 +1717,8 @@ fn end_of_index(key: &StorePath, end: &Bytes, size: u64) -> Result<Result<(Remot
         return Ok(Err(size - trailer_at));
     }
     let trailer = Trailer::parse(&within(&(trailer_at..blob.end)))?;
-    let directory = blob.start.checked_add(trailer.dir_offset).and_then(|start| Some(start..start.checked_add(trailer.dir_len)?)).filter(|directory| directory.end <= trailer_at).context("index: the directory lies outside the index")?;
+    let directory = trailer.directory_within(blob.end - blob.start)?;
+    let directory = blob.start + directory.start..blob.start + directory.end;
     if directory.start < first {
         return Ok(Err(size - directory.start));
     }

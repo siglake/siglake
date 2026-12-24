@@ -2217,7 +2217,7 @@ fn recover(wal_dir: &Path, shape: crate::batch::Shape, committed: &HashSet<Segme
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// [`through`], where a server logs nothing longer than is written down.
@@ -3221,6 +3221,16 @@ mod tests {
         /// Nothing to initialise and nothing to drop: read from within the
         /// allocator.
         static ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// The most bytes asked for at one time.
+        static LARGEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The most bytes this thread asks the allocator for at one time in
+    /// `call`, with what that gives back.
+    pub(crate) fn largest<T>(call: impl FnOnce() -> T) -> (T, usize) {
+        LARGEST.with(|largest| largest.set(0));
+        let out = call();
+        (out, LARGEST.with(|largest| largest.get()))
     }
 
     /// How often this thread has asked the allocator for memory.
@@ -3233,16 +3243,19 @@ mod tests {
     unsafe impl std::alloc::GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
             let _ = ASKED.try_with(|asked| asked.set(asked.get() + 1));
+            let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(layout.size())));
             unsafe { std::alloc::System.alloc(layout) }
         }
 
         unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
             let _ = ASKED.try_with(|asked| asked.set(asked.get() + 1));
+            let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(layout.size())));
             unsafe { std::alloc::System.alloc_zeroed(layout) }
         }
 
         unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
             let _ = ASKED.try_with(|asked| asked.set(asked.get() + 1));
+            let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(new_size)));
             unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
         }
 
