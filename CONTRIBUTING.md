@@ -49,7 +49,7 @@ they describe.
 built programs requests and questions that grow or are drawn at random, and
 spoils a table's files. It is not part of a pull request's run. A change to
 how requests, questions or stored files are read is worth its minutes, and
-what it found once is kept there as a case.
+what it found and was mended is kept there as a case.
 
 ## Submit a pull request
 

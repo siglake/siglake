@@ -22,12 +22,14 @@ What counts as a fault:
 ## Running it
 
 Linux with cgroups of version 2 and `sudo` for `systemd-run`, Python 3.9 or
-later, the `zstd` program, and the Rust toolchain the programs are built with:
-nothing else is installed. All of it, one step after another, with one
-directory of what was found:
+later, the `zstd` and `tar` programs, and the Rust toolchain the programs are built with.
+Two drivers that a night does not run need more: `tables.py` and `catalog.py`
+a C compiler, `cc`, and `catalog.py` a Postgres on this machine with its
+`psql`. All of it, one step after another, with one directory of what was
+found:
 
 ```bash
-export SIGLAKE_FUZZ_ROOT=/data/fuzz/runs         # where tables and logs are made; nothing outside it is removed
+export SIGLAKE_FUZZ_ROOT=/data/fuzz/runs         # where tables and logs are made: not there yet, or empty
 fuzz/build.sh /data/target-fuzz                  # the targets, three minutes the first time
 cd fuzz/drive
 python3 night.py /path/to/programs /data/fuzz/out/tonight --allowed known.json \
@@ -36,20 +38,55 @@ python3 night.py /path/to/programs /data/fuzz/out/tonight --allowed known.json \
 ```
 
 `/path/to/programs` holds `siglake` and `siglake-query`. The night takes an
-hour and a half, and a quarter of an hour more where `--beside` names another
+hour and a half, and up to 25 minutes more where `--beside` names another
 build; that is with 16 processors (arm64) and 64 GiB, and it has not been run
-on less. `--minutes` shares another time among the steps, `--only
-answers,stored` runs some of them. It draws from the day's date, so every
-night asks something else, and `--seed 20261224` has that night again. Nothing
-here starts by itself: it is a command, for a person or for a job that
-somebody sets up.
+on less. It held 14 GiB of memory at the most and 2 GB of disk, but the limits
+it gives its programs come to more than the machine has, and no step looks at
+what is free before it starts. `--minutes` shares another time among the
+steps, `--only answers,stored` runs some of them. It draws from the day's
+date, so every night asks something else, and `--seed 20261224` draws the same
+questions and requests again, as far as each step gets in its time; `stored`
+makes its tables anew, whose files have other names each time, and does not
+spoil the same ones again. Nothing here starts by itself: it is a command, for
+a person or for a job that somebody sets up.
 
-It ends with 0 where nothing new was found, with 1 where something was, and
-with 2 where a step could not run or a fault put there on purpose, which the
-first step asks about, was not noticed: a run that tested nothing is no pass.
+How it ends, which its last two lines have in words too:
+
+| status | |
+|---|---|
+| 0 | every step ran, and nothing new was found |
+| 1 | every step ran, and something new was found |
+| 2 | nothing new was found, but a step did not run, was killed, could not run one of its cases, or did not notice the fault put there on purpose, which the first step asks about: this is no pass |
+| 3 | something new was found, and a step did not run as it should |
+
+New is what is not on the list `--allowed` names, nor done by the build that
+`--beside` names too. The list is yours to begin, with the faults you know and
+leave (below): there is none here, and without one and without `--beside`
+everything that is found is new. A step on its own ends with 0, 1 and 2 by the same
+rules, but for the other build. A program that does not run is told before
+anything is begun.
 
 One driver alone is `python3 answers.py /path/to/programs OUT --minutes 10`,
 and `--help` has the rest.
+
+**What it removes.** Directories and files that it made. They lie under
+`SIGLAKE_FUZZ_ROOT`, under OUT, or in a directory that an option names, each
+directory with a file `.siglake-fuzz` in it that says whose it is; one without
+that file is refused, and so is a root that has things in it and was not made
+by the suite. Two runs cannot use one name at a time. In a Postgres
+`catalog.py` makes databases named `siglake_fuzz_...` and drops those it made.
+The one thing of a person's that is moved is an input in the directory that
+`decoders.py --corpus` names: one that ends its target goes to
+`OUT/aside/TARGET`. `python3 test_base.py` holds the suite to this, in a few
+seconds. A night leaves its tables under the root, for the next question; the
+next night makes them anew under the same names.
+
+**Ending it.** Ctrl-c, `kill` or a closed terminal ends a night, or one driver,
+with every reader, server and search it had started, within a few seconds; what
+a night had found by then is in `found.json`. After a `kill -9` they end too. A
+night looks for programs of another run before it begins, and where there are
+any it says which, and stops. `python3 test_ending.py PROGRAMS OUT` interrupts
+drivers in the middle of their work and looks for what is left, in an hour.
 
 **Run what is to show that a process lives with nothing else on the machine.**
 What runs beside a question slows its growth, and a bound that looks at the
@@ -59,8 +96,9 @@ times of twelve on a quiet one.
 
 ## Reading what was found
 
-`OUT/found.json` lists the steps, whether each ran, and every kind of fault
-once. `OUT/STEP/` has a directory for each kind: `input` is the smallest that
+`OUT/found.json` lists the steps, whether each ran, was killed or was not
+begun, and every kind of fault once, those of a step that was killed among
+them. `OUT/STEP/` has a directory for each kind: `input` is the smallest that
 showed it, `found.json` says what was seen, and `STEP.jsonl` beside them has
 every time it was seen. `OUT/STEP.log` is what the step said as it went.
 
@@ -70,15 +108,39 @@ every time it was seen. `OUT/STEP.log` is what the step said as it went.
   the program whether or not a step looked for it. Two steps bring their own:
   `store` kills its server, and requests are cut off by it; `stored` spoils
   files, and 500 and 503 are what a question is to be told then.
-- **Give the input again, alone, on a quiet machine**: a question with
-  `again.py FINDING --programs new=DIR old=DIR --table URL`, which asks it of
-  both builds; a request with `--again` or the seed of its driver; an input of
-  a target with `SIGLAKE_FUZZ_TARGET=keys decoders FINDING/input`, which ends
-  where it ended.
+- **Give the input again, alone, on a quiet machine.** FINDING is the
+  finding's directory:
+
+  | found by | given again by |
+  |---|---|
+  | `chains`, `ends`, `ways`, `questions`, `gathered` | `again.py FINDING --programs new=DIR old=DIR --table URL` |
+  | `answers`, `requests`, `behind`, `late`, `values`, `store`, `stored` | `answers.py PROGRAMS OUT --again FINDING/input`, and so each of the others (`requests` is `requests_grown.py`) |
+  | `burst` | `burst.py PROGRAMS OUT --only WORDS`, with the words of its `what` |
+  | `three`, `frames`, `stopq` | the driver with its `--only`, or as it was |
+  | `decoders` | `SIGLAKE_FUZZ_TARGET=keys decoders FINDING/input`, which ends where it ended |
+
+  The table a night's questions are asked of is the one `answers` makes, and
+  stays there afterwards: URL is
+  `file://$SIGLAKE_FUZZ_ROOT/night-scattered/t/logs`. After a night that did
+  not run `answers`, make it with `answers.py PROGRAMS OUT --tables scattered
+  --label night --minutes 1`. `answers` and `stored` need the
+  `SIGLAKE_FUZZ_ROOT` that the finding was made under: a table's files name one
+  another by their whole paths. What `store` found hangs on the moment at which
+  a server was killed, and may take several turns to come again.
+
+  `again.py` may say `"status": 400` and `"fault": "ended SIGKILL"` of one
+  question: it was refused, and the reader ended afterwards.
 - **The same on the last release?** Then it is not of the change at hand, but
-  it is a fault. A night with `--beside PROGRAMS` asks both builds each
-  question it found, and says `NEW` where only this one fails. A request it
-  found is asked of the other by hand.
+  it is a fault. A night with `--beside PROGRAMS` gives both builds each
+  finding of the first two rows above, for 25 minutes at the most, and says
+  `NEW` where this one does worse: it ends or fails where the other does not, or
+  takes over a quarter more time or memory. What `burst`, `three`, `frames`,
+  `stopq` and `cases` found is not given to the other build, since each is a
+  measure of a whole run and not of one input, nor is an input of a target,
+  which would need the other build's source: they are said to be not given
+  again, and count as new. Run the driver, or the target, of the other build by
+  hand. A fault that comes back in neither build counts as new too: it was
+  there once.
 - A fault that is known and left goes into the list `--allowed` names,
   `[{"name": "why it is left", "group": "a pattern", "target": "a driver"}]`.
   It is still counted, and marked. Keep the list short: a pattern that is too
@@ -96,10 +158,12 @@ still shows it, so that it does not come back:
   for `questions`, whose input is a question like the first.
 
 See the case fail on a build without the mend first. `python3 cases.py
-PROGRAMS OUT` asks the first two of a build in some 25 seconds, and `cargo test
---release` in this directory gives the third to their targets, with a few
-thousand inputs drawn from a fixed seed. All the cases together stay under 200
-files and 1 MiB.
+PROGRAMS OUT` asks the first two of a build in some 25 seconds, and
+`fuzz/build.sh test` gives the third to their targets, with a few thousand
+inputs drawn from a fixed seed. (That is `cargo test --release` in this
+directory with the versions the reader is built with, which `build.sh` copies
+from its lock file; with any others the test fails and says so.) All the cases
+together stay under 200 files and 1 MiB.
 
 A form no list had goes into the list it was missing from as well (`forms.py`,
 `bounds.py`, `requests_grown.py`), so that it is grown and combined from then
@@ -135,6 +199,7 @@ on.
 | `store.py` | Sends, kills, starts, merges and a second writer: every row carries its number, and each is there once. |
 | `stuck.py` | A table whose server ends whenever it starts: what keeps it up, and what gets it out. |
 | `tables.py`, `catalog.py` | One table's store refusing or slow beside others; commits whose connection to the catalog is cut. |
+| `values.py` | Requests drawn at random, of every field and every type, as protobuf and as JSON: does each column of each row hold what was sent? |
 | `frames.py` | Long requests compressed in every way a sender may: does it live, are the rows there once, and how fast is each? |
 | `rate.py` | Rows a second and files made, one build beside another. |
 
@@ -142,7 +207,7 @@ on.
 
 | driver | what it does |
 |---|---|
-| `stored.py` | Spoils one file of a table at a time, as a disk may (`raw`) or with its checksum made right again, as a faulty writer may (`sealed`), and asks by every road there is to the rows: refused or as before, and does the reader live? |
+| `stored.py` | Spoils one file of a table at a time: as a disk may (`raw`), what stands under a checksum with the checksum left as it was (`unsealed`), or made right again, as a faulty writer may (`sealed`). It asks by every road there is to the rows: refused or as before, and does the reader live? And would `siglake upkeep` delete files that the table still has? |
 
 **Targets**, which `decoders.py` runs, seeds and restarts
 
@@ -150,6 +215,7 @@ on.
 |---|---|
 | `requests` | A request decodes to as many rows as it was acknowledged for, and to the same however it is cut into batches. |
 | `json` | A request taken as JSON is the same rows after a turn through protobuf and back. |
+| `said` | A request written as protobuf and as JSON, both by the target itself, is the same rows either way, and each row has the service, the times and the whole numbers that were said for it. |
 | `wire` | A compressed body comes out whole or is refused, in no more room than it may take, on arrival and out of the log. |
 | `manifests` | A table's lists of files are read as they were written, or refused. |
 | `tally`, `packs`, `keys` | The counts, common terms and keys beside a table are read or refused, and find what was put in, merged or not. |
@@ -157,10 +223,12 @@ on.
 | `log` | Every whole request in a damaged log comes back, once and in order. |
 | `questions` | Any text at all is planned or refused. |
 
-Each also looks for an end of the process and for room asked for out of
-proportion to the input.
+Each also looks for an end of the process; `json`, `wire`, `manifests`,
+`tally`, `packs`, `keys` and `index` for room asked for out of proportion to
+the input too, and the others for a process that grows past 3,000 MiB.
 
-**Both**: `cases.py`, everything that was found once.
+**Both**: `cases.py`, everything that was found and mended. What was found and
+is still open is no case yet: it would fail every run.
 
 `base.py` is what the drivers stand on; `tablefiles.py` reads what a table's newest
 version names without any code of the product; `sources.py` and `forms.py`
@@ -171,6 +239,12 @@ list where the forms come from.
 A run without a finding says that these forms, on this table and this machine,
 did no harm. The forms are drawn from lists that people wrote, and most
 findings so far were a form that a list did not have yet.
+
+The true answer of a question is known for logs alone (`answers.py`). Of spans
+and points the stored values are compared with what was sent (`values.py`),
+and not what a question makes of them. A `sealed` file, whose checksum is right
+again, may change an answer and is no fault: nothing here says whether the
+change is one that the reader could have seen.
 
 Known faults that a target passes over, so that it can look for others, are
 said where it does so (`Known, and passed over` in `src/`): the counts of a
