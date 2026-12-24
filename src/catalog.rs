@@ -822,11 +822,15 @@ impl Pointer {
 
     /// Say, the first time a program asks the catalog for a table, that it
     /// is kept there and under which name: the name is the one the table
-    /// is asked for by, whatever its store was first opened as.
+    /// is asked for by, whatever its store was first opened as. Of the
+    /// first ten thousand tables: which were said is remembered, and a
+    /// program that is asked for more goes on for as long as it runs.
     fn say(&self) {
+        const MOST: usize = 10_000;
         static SAID: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
         let mut said = SAID.lock().expect("the tables said");
-        if matches!(self.catalog.kept, Kept::Postgres { .. }) && said.get_or_insert_with(Default::default).insert(self.table.to_string()) {
+        let said = said.get_or_insert_with(Default::default);
+        if matches!(self.catalog.kept, Kept::Postgres { .. }) && said.len() < MOST && said.insert(self.table.to_string()) {
             eprintln!("the table {} is kept in the catalog at {}", self.table, self.catalog.place());
         }
     }
