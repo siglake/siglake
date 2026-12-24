@@ -15,9 +15,21 @@
 //!
 //! Functions that make more than they are given ask themselves
 //! ([`crate::reckoned`]).
+//!
+//! A grouping that gathers, as `string_agg` and `array_agg` do, holds what it
+//! was given and then makes all of it once more, on every thread at once, to
+//! hand it on: as its input ends, or where the questions' count refuses it
+//! more. The count is told of the first and not of the second, and of the first
+//! when it is held. So what a grouping gathers is asked for as it is given, and
+//! what it will take to hand it on stays asked for until that is done
+//! ([`Gathered`]). A table joined with itself by a column of one value, with the
+//! texts of one side gathered, ended a reader of 8 GiB nine times in ten.
+//!
+//! And a window that gathers makes of each row all that was gathered up to it,
+//! or all its partition has ([`Window`]).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
 use arrow::datatypes::{DataType, Schema};
@@ -26,16 +38,103 @@ use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::{Column, Literal};
+use datafusion::logical_expr::WindowFrameBound;
+use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
+use datafusion::physical_expr::window::{PlainAggregateWindowExpr, WindowExpr};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
-use datafusion::physical_plan::aggregates::{AggregateExec, AggregateInputMode};
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateInputMode, AggregateOutputMode};
 use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties};
 use futures::StreamExt;
 
 use crate::asked::{Left, Room};
 use crate::provider::as_its_input;
+
+/// What a step makes of the rows it is given.
+#[derive(Debug, Clone)]
+enum Makes {
+    OfEach(Row),
+    OfAllBefore(Window),
+}
+
+impl Makes {
+    /// Of `rows`, which come after those that `so_far` was told of; and what it
+    /// is with them.
+    fn of(&self, rows: &RecordBatch, so_far: &SoFar) -> Result<(u64, SoFar)> {
+        match self {
+            Makes::OfEach(row) => Ok((row.of(rows), SoFar::default())),
+            Makes::OfAllBefore(window) => window.of(rows, so_far),
+        }
+    }
+}
+
+/// What a window that begins with its partition gathers of a row.
+#[derive(Debug, Clone)]
+struct Window {
+    row: Row,
+    partition: Vec<Arc<dyn PhysicalExpr>>,
+    /// Every row has what all of the partition has, and not only what came
+    /// before it.
+    whole: bool,
+}
+
+/// What a window has of the partition it was in last.
+#[derive(Debug, Clone, Default)]
+struct SoFar {
+    partition: Vec<ScalarValue>,
+    rows: f64,
+    bytes: f64,
+}
+
+impl Window {
+    /// The rows of a partition come one after another: a window asks that.
+    fn of(&self, rows: &RecordBatch, so_far: &SoFar) -> Result<(u64, SoFar)> {
+        let (mut made, mut so_far) = (0.0, so_far.clone());
+        let keys = self.partition.iter().map(|key| key.evaluate(rows)?.into_array(rows.num_rows())).collect::<Result<Vec<_>>>()?;
+        #[allow(clippy::single_range_in_vec_init)]
+        let partitions = if keys.is_empty() { vec![0..rows.num_rows()] } else { arrow::compute::partition(&keys)?.ranges() };
+        for part in partitions.into_iter().filter(|part| !part.is_empty()) {
+            let partition = keys.iter().map(|key| ScalarValue::try_from_array(key, part.start)).collect::<Result<Vec<_>>>()?;
+            if so_far.partition != partition {
+                so_far = SoFar { partition, ..SoFar::default() };
+            }
+            let (many, bytes) = (part.len() as f64, self.row.of(&rows.slice(part.start, part.len())) as f64);
+            made += match self.whole {
+                true => (so_far.rows + many) * (so_far.bytes + bytes) - so_far.rows * so_far.bytes,
+                false => many * (so_far.bytes + bytes),
+            };
+            (so_far.rows, so_far.bytes) = (so_far.rows + many, so_far.bytes + bytes);
+        }
+        Ok((made as u64, so_far))
+    }
+}
+
+/// The windows of `step` that gather, where it has any: what they make, and
+/// whether the step has all its rows before it hands any on.
+fn windows_of(step: &Arc<dyn ExecutionPlan>) -> Result<Option<(Window, bool)>> {
+    let (windows, all) = match (step.downcast_ref::<WindowAggExec>(), step.downcast_ref::<BoundedWindowAggExec>()) {
+        (Some(step), _) => (step.window_expr(), true),
+        (_, Some(step)) => (step.window_expr(), false),
+        _ => return Ok(None),
+    };
+    let (schema, mut row, mut whole) = (step.children()[0].schema(), Row::default(), false);
+    for window in windows {
+        let Some(gathers) = window.as_any().downcast_ref::<PlainAggregateWindowExpr>().filter(|window| gathers(window.get_aggregate_expr())) else { continue };
+        if let Some(of) = gathers.expressions().first() {
+            row.add(&made_of(of, &schema, &mut Row::default())?, 1.0);
+        }
+        whole |= !matches!(gathers.get_window_frame().end_bound, WindowFrameBound::CurrentRow | WindowFrameBound::Preceding(_));
+    }
+    let partition = windows.first().map_or_else(Vec::new, |window| window.partition_by().to_vec());
+    Ok((row != Row::default()).then_some((Window { row, partition, whole }, all)))
+}
+
+fn gathers(aggregate: &AggregateFunctionExpr) -> bool {
+    ["array_agg", "string_agg"].contains(&aggregate.fun().name())
+}
 
 /// What a step makes of a row: so many bytes whatever the row holds, and so
 /// many times what it holds in some of its columns.
@@ -180,6 +279,33 @@ fn made_by(step: &Arc<dyn ExecutionPlan>) -> Result<Option<Row>> {
     Ok(Some(all))
 }
 
+/// What `step` gathers of each row it is given, where it is a grouping that
+/// does: of rows, or of what the groupings before it gathered.
+///
+/// And how many times all of it is made once more to hand it on: by the
+/// grouping, and by the step that shares it out among the threads where it is
+/// not the last.
+fn gathered_by(step: &Arc<dyn ExecutionPlan>) -> Result<Option<(Row, u64)>> {
+    let Some(step) = step.downcast_ref::<AggregateExec>() else { return Ok(None) };
+    let (schema, mut all) = (step.input().schema(), Row::default());
+    let mut state = step.group_expr().num_group_exprs();
+    for gathers in step.aggr_expr() {
+        let states = gathers.state_fields()?.len();
+        if self::gathers(gathers) {
+            if step.mode().input_mode() == AggregateInputMode::Raw {
+                if let Some(of) = gathers.expressions().first() {
+                    all.add(&made_of(of, &schema, &mut Row::default())?, 1.0);
+                }
+            } else {
+                all.add(&Row { bytes: 0.0, of: (state..state + states).map(|column| (column, 1.0)).collect() }, 1.0);
+            }
+        }
+        state += states;
+    }
+    let more = if step.mode().output_mode() == AggregateOutputMode::Partial { 2 } else { 1 };
+    Ok((all != Row::default()).then_some((all, more)))
+}
+
 /// `plan`, with fewer rows at a time given to the steps that may make more
 /// than a batch is to hold of them. One that cannot is given what it was, and
 /// so is every step of a plan with none that may.
@@ -188,11 +314,26 @@ pub(crate) fn few_rows(plan: Arc<dyn ExecutionPlan>, task: &TaskContext) -> Resu
     let rows = task.session_config().batch_size();
     plan.transform_up(|step| {
         let most = left.batch(step.output_partitioning().partition_count());
-        let Some(row) = made_by(&step)?.filter(|row| !row.of.is_empty() || row.bytes * rows as f64 > most as f64) else { return Ok(Transformed::no(step)) };
-        let input = match step.children().as_slice() {
-            [input] => Arc::new(FewRows { input: Arc::clone(input), row: Arc::new(row), most, left: left.clone() }),
+        let mut few = made_by(&step)?.filter(|row| !row.of.is_empty() || row.bytes * rows as f64 > most as f64).map(Makes::OfEach);
+        // What it makes, how many times over it is asked for, and how many of those are held by the time it asks for more.
+        let mut all = gathered_by(&step)?.map(|(row, more)| (Makes::OfEach(row), more + 1, 1));
+        match windows_of(&step)? {
+            Some((window, true)) => all = Some((Makes::OfAllBefore(window), 1, 0)),
+            Some((window, false)) => few = Some(Makes::OfAllBefore(window)),
+            None => {}
+        }
+        let mut input = match step.children().as_slice() {
+            [input] if few.is_some() || all.is_some() => Arc::clone(input),
             _ => return Ok(Transformed::no(step)),
         };
+        if let Some(makes) = few {
+            input = Arc::new(FewRows { input, makes: Arc::new(makes), most, left: left.clone() });
+        }
+        if let Some((makes, times, held)) = all {
+            let rooms: Rooms = (0..input.output_partitioning().partition_count()).map(|_| Mutex::default()).collect();
+            input = Arc::new(Gathered { input, makes: Arc::new(makes), times, held, left: left.clone(), rooms: rooms.clone() });
+            return Ok(Transformed::yes(Arc::new(Gathers { grouping: replace_children_if_necessary(step, vec![input])?, rooms })));
+        }
         Ok(Transformed::yes(replace_children_if_necessary(step, vec![input])?))
     })
     .data()
@@ -203,7 +344,7 @@ pub(crate) fn few_rows(plan: Arc<dyn ExecutionPlan>, task: &TaskContext) -> Resu
 #[derive(Debug)]
 struct FewRows {
     input: Arc<dyn ExecutionPlan>,
-    row: Arc<Row>,
+    makes: Arc<Makes>,
     most: u64,
     left: Arc<Left>,
 }
@@ -211,19 +352,20 @@ struct FewRows {
 impl FewRows {
     fn run(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let input = self.input.execute(partition, context)?;
-        let (schema, row, most, left) = (input.schema(), self.row.clone(), self.most, self.left.clone());
+        let (schema, makes, most, left) = (input.schema(), self.makes.clone(), self.most, self.left.clone());
         let mut input = input.fuse();
         // What is left of the batch in hand; and the room for what the step is
         // making of the rows it was given last, until it asks for more.
-        let (mut rest, mut _room) = (None::<RecordBatch>, None);
-        let cut = move |batch: RecordBatch, rest: &mut Option<RecordBatch>| -> Result<(RecordBatch, Room)> {
-            let (mut rows, mut made) = (batch.num_rows(), row.of(&batch));
+        let (mut rest, mut _room, mut so_far) = (None::<RecordBatch>, None, SoFar::default());
+        let mut cut = move |batch: RecordBatch, rest: &mut Option<RecordBatch>| -> Result<(RecordBatch, Room)> {
+            let (mut rows, mut made) = (batch.num_rows(), makes.of(&batch, &so_far)?);
             // By halves: the long rows may lie together.
-            while made > most && rows > 1 {
+            while made.0 > most && rows > 1 {
                 rows = rows.div_ceil(2);
-                made = row.of(&batch.slice(0, rows));
+                made = makes.of(&batch.slice(0, rows), &so_far)?;
             }
-            let room = left.room("a step of the question", made)?;
+            so_far = made.1;
+            let room = left.room("a step of the question", made.0)?;
             if rows < batch.num_rows() {
                 *rest = Some(batch.slice(rows, batch.num_rows() - rows));
             }
@@ -247,13 +389,91 @@ impl FewRows {
     }
 }
 
-as_its_input!(FewRows, input, |this, input| FewRows { input, row: this.row.clone(), most: this.most, left: this.left.clone() });
+as_its_input!(FewRows, input, |this, input| FewRows { input, makes: this.makes.clone(), most: this.most, left: this.left.clone() });
+
+/// What each stream of a grouping has asked for what it gathers.
+type Rooms = Arc<[Mutex<Option<Room>>]>;
+
+/// The input of a grouping that gathers, or of windows that do: what it is to
+/// hold of each batch is asked for before it is given it, and so is what it is
+/// to make of it to hand it on.
+#[derive(Debug)]
+struct Gathered {
+    input: Arc<dyn ExecutionPlan>,
+    makes: Arc<Makes>,
+    /// How many times over it is asked for; and how many of those are held by
+    /// the time the next is.
+    times: u64,
+    held: u64,
+    left: Arc<Left>,
+    rooms: Rooms,
+}
+
+impl Gathered {
+    fn run(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        let input = self.input.execute(partition, context)?;
+        let (schema, makes, left, rooms, times, held) = (input.schema(), self.makes.clone(), self.left.clone(), self.rooms.clone(), self.times, self.held);
+        // What it was given last is held by the time it asks for more.
+        let (mut last, mut so_far) = (0, SoFar::default());
+        let gathered = input.map(move |batch| {
+            let batch = batch?;
+            let (bytes, with) = makes.of(&batch, &so_far)?;
+            so_far = with;
+            let mut room = rooms[partition].lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(room) = room.as_mut() {
+                room.less(std::mem::replace(&mut last, bytes.saturating_mul(held)));
+                room.more(GATHERS, bytes.saturating_mul(times))?;
+            } else {
+                (last, *room) = (bytes.saturating_mul(held), Some(left.room(GATHERS, bytes.saturating_mul(times))?));
+            }
+            Ok(batch)
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, gathered)))
+    }
+}
+
+const GATHERS: &str = "a step that gathers values";
+
+as_its_input!(Gathered, input, |this, input| Gathered { input, makes: this.makes.clone(), times: this.times, held: this.held, left: this.left.clone(), rooms: this.rooms.clone() });
+
+/// A step that gathers. What it asked for is taken back once it has handed
+/// on all it gathered, or is let go of, and not when its input is.
+#[derive(Debug)]
+struct Gathers {
+    grouping: Arc<dyn ExecutionPlan>,
+    rooms: Rooms,
+}
+
+impl Gathers {
+    fn run(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        struct Held(Rooms, usize);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                if let Some(room) = self.0.get(self.1) {
+                    *room.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                }
+            }
+        }
+        let held = Held(self.rooms.clone(), partition);
+        let groups = self.grouping.execute(partition, context)?;
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            groups.schema(),
+            groups.map(move |batch| {
+                let _held = &held;
+                batch
+            }),
+        )))
+    }
+}
+
+as_its_input!(Gathers, grouping, |this, grouping| Gathers { grouping, rooms: this.rooms.clone() });
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::asked::Refused;
     use datafusion::prelude::{SessionConfig, SessionContext};
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
     const MIB: u64 = 1 << 20;
 
@@ -302,7 +522,7 @@ mod tests {
         // One that makes little of them is given what it was, and so is one that hands on what it is given.
         for sql in ["select value + 1 as a, value + 2 as b from range(0, 20000)", "select value as a from range(0, 20000)", "select count(*) as n from range(0, 20000)"] {
             let (got, plan) = rows(sql, &left, 1).await;
-            assert!(!plan.contains("FewRows"), "{plan}");
+            assert!(!plan.contains("FewRows") && !plan.contains("Gathered"), "{plan}");
             assert_eq!(whole(&got.unwrap()), whole(&plain(sql).await));
         }
         // More threads are to make less each, down to a mebibyte.
@@ -318,5 +538,67 @@ mod tests {
         assert!(why.starts_with("a step of the question was to make "), "{why}");
         assert_eq!((small.promised(), small.refused()), (0, 1));
         rows(&sql, &left, 1).await.0.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_grouping_gathers_is_asked_for_before_it_is_held_and_until_it_is_handed_on() {
+        // Forty million bytes of text, of seven groups.
+        const TEXTS: &str = "(select value, value % 7 as k, repeat(chr(cast(97 + value % 20 as int)), 1000) as t from range(0, 40000))";
+        for (gathers, streams) in [("string_agg(t, ',')", 1), ("string_agg(t, ',')", 4), ("array_agg(t)", 1), ("array_agg(t)", 4)] {
+            let sql = |by: &str| format!("select max({}) as n from (select k, {gathers} as l from {TEXTS} group by {by})", if gathers.starts_with("array") { "array_length(l)" } else { "length(l)" });
+            for by in ["k", "k, k + 1"] {
+                let sql = sql(by);
+                let (enough, small) = (left(1000, 32), left(30, 32));
+                let (got, plan) = rows(&sql, &enough, streams).await;
+                assert!(plan.contains("Gathered") && plan.contains("Gathers"), "{plan}");
+                assert_eq!(whole(&got.unwrap()), whole(&plain(&sql).await));
+                let why = rows(&sql, &small, streams).await.0.expect_err("answered").to_string();
+                assert!(why.contains("a step that gathers values was to make "), "{why}");
+                assert_eq!((enough.promised(), enough.refused()), (0, 0), "{sql}");
+                // The other threads' streams are let go of a moment later.
+                let began = std::time::Instant::now();
+                while small.promised() > 0 {
+                    assert!(began.elapsed().as_secs() < 10, "{sql}: {} are promised", small.promised());
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            }
+        }
+        // It stays asked for once the input has ended, until the groups are handed on.
+        static MOST: AtomicU64 = AtomicU64::new(0);
+        let left = left(1000, 32);
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1).with_extension(left.clone()));
+        let asked = ctx.sql(&format!("select value, string_agg(t, ',') as l from {TEXTS} group by value")).await.unwrap();
+        let task = Arc::new(asked.task_ctx());
+        let plan = few_rows(asked.create_physical_plan().await.unwrap(), &task).unwrap();
+        let mut groups = plan.execute(0, task).unwrap();
+        while let Some(rows) = groups.next().await {
+            assert!(rows.unwrap().num_rows() > 0);
+            MOST.fetch_max(left.promised(), SeqCst);
+        }
+        assert!(MOST.load(SeqCst) >= 40_000_000, "{MOST:?}");
+        drop(groups);
+        assert_eq!(left.promised(), 0);
+        // A window of a partition gives each of its rows all of them, or all before it.
+        for (over, node) in [("partition by k", "Gathered"), ("partition by k order by value", "FewRows"), ("order by value", "FewRows")] {
+            let sql = format!("select max(length(l)) as m, count(*) as n from (select string_agg(cast(value as varchar), ',') over ({over}) as l from (select value, value % 7 as k from range(0, 20000)))");
+            let (enough, small) = (super::tests::left(1000, 1), super::tests::left(20, 1));
+            let (got, plan) = rows(&sql, &enough, 2).await;
+            assert!(plan.contains(node), "{plan}");
+            assert_eq!(whole(&got.unwrap()), whole(&plain(&sql).await), "{sql}");
+            if node == "Gathered" {
+                let why = rows(&sql, &small, 2).await.0.expect_err("answered").to_string();
+                assert!(why.contains("a step that gathers values was to make "), "{why}");
+            } else {
+                assert_eq!(whole(&rows(&sql, &small, 2).await.0.unwrap()), whole(&plain(&sql).await), "{sql}");
+            }
+        }
+        // As many rows at a time as make a batch, with what came before them.
+        let (got, _) = rows("select string_agg(cast(value as varchar), ',') over (order by value) as l from range(0, 5000)", &super::tests::left(1000, 1), 1).await;
+        let got = got.unwrap();
+        assert_eq!(got.iter().map(|rows| rows.num_rows()).sum::<usize>(), 5000);
+        assert!(got.iter().all(|rows| rows.num_rows() == 1 || bytes_of(rows.column(0)) as u64 <= 2 * MIB), "{:?}", got.iter().map(|rows| (rows.num_rows(), bytes_of(rows.column(0)))).collect::<Vec<_>>());
+        // One that keeps a single value of a group, or counts them, gathers none.
+        let (_, plan) = rows(&format!("select k, max(t) as m, count(distinct t) as n from {TEXTS} group by k"), &left, 2).await;
+        assert!(!plan.contains("Gathered"), "{plan}");
     }
 }
