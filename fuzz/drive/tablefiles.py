@@ -169,6 +169,20 @@ def looked_at(table, newest=None):
     return {"version": number, "files": len(paths), "rows": rows, "not named": len(there - {os.path.basename(p) for p in paths}), "late files": sum("late-" in p for p in paths), "folded": sum("late-f-" in p for p in paths), "amiss": amiss}
 
 
+def named(table):
+    """The files of rows, and the indexes there are of them, that the newest version of a table names."""
+    with open(max(glob.glob(f"{table}/metadata/v*.metadata.json"), key=lambda p: int(re.search(r"/v(\d+)\.metadata", p).group(1)))) as f:
+        said = json.load(f)
+    out, local = [], lambda url: re.sub(r"^file://", "", url)
+
+    def read(path):
+        with open(local(path), "rb") as f:
+            return Avro(f.read()).records
+    for one in read(next(s["manifest-list"] for s in said["snapshots"] if s["snapshot-id"] == said["current-snapshot-id"])):
+        out += [local(e["data_file"]["file_path"]) for e in read(one["manifest_path"]) if e["status"] != 2]
+    return [x for path in out for x in (path, f"{table}/index/" + os.path.basename(path)[:-len(".parquet")] + ".puffin") if os.path.exists(x)]
+
+
 if __name__ == "__main__":
     out = looked_at(re.sub(r"^file://", "", sys.argv[1]).rstrip("/"))
     print(json.dumps(out))

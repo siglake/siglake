@@ -122,9 +122,17 @@ def zstd(data, *words):
     return p.stdout if p.returncode == 0 else None
 
 
-def altered(rng, raw):
-    """Bytes with a few of them others, or more, or fewer."""
+PART = 5
+NAMED = {sql[i:i + PART].encode() for sql in ASK for i in range(len(sql) - PART + 1)}  # parts of the names and words that the questions have
+
+
+def altered(rng, raw, aimed=False):
+    """Bytes with a few of them others, or more, or fewer. Where it is `aimed`, half the time one letter of a name that the questions ask for:
+    most of what a directory lists is asked for by none of them, and a wrong name in it is seen by nobody."""
     out = bytearray(raw)
+    if aimed and rng.random() < 0.5 and (at := [i for i in range(len(raw) - PART + 1) if bytes(raw[i:i + PART]) in NAMED]):
+        out[rng.choice(at) + rng.randrange(PART)] ^= 1 << rng.randrange(3)
+        return bytes(out)
     for _ in range(rng.choice((1, 1, 1, 2, 4))):
         if not out:
             break
@@ -175,13 +183,13 @@ def sealed_index(rng, data, sums):
     at, end = blob["offset"], blob["offset"] + blob["length"]
     body = data[at:end]
     if blob["type"] == "siglake-keys-table-v1":
-        part, new = "table of keys", altered(rng, body[:-4])
+        part, new = "table of keys", altered(rng, body[:-4], not sums)
         new += struct.pack("<I", zlib.crc32(new)) if sums else body[-4:]
     elif blob["type"] == "siglake-keys-v1":
         part, new = "keys", altered(rng, body)  # whose sums are left as they were: judged as `raw` is
     elif body[-4:] == b"KIDS":
         offset, length, was, version = struct.unpack("<QQIB", body[-25:-4])
-        directory = altered(rng, body[offset:offset + length])
+        directory = altered(rng, body[offset:offset + length], not sums)
         if directory[-4:] == b"KRN1" and len(directory) > 12 and sums:
             first = struct.unpack("<I", directory[-12:-8])[0]
             if first + 12 <= len(directory):
@@ -201,14 +209,24 @@ def sealed_index(rng, data, sums):
     return part, data[:at] + new + data[end:-16 - size] + b"PFA1" + said + struct.pack("<II", len(said), 0) + b"PFA1"
 
 
+def fitted(raw, size):
+    """A frame of zstd's of just so many bytes: what names a file names its length too, and refuses another before it reads what is in it. A frame
+    that says nothing fills it up."""
+    for level in (3, 19, 12, 9, 6, 1):
+        new = zstd(raw, f"-{level}", "--no-check")
+        if new and (len(new) == size or len(new) + 8 <= size):
+            return new + (b"\x50\x2a\x4d\x18" + struct.pack("<I", size - len(new) - 8) + bytes(size - len(new) - 8) if len(new) < size else b"")
+    return None
+
+
 def sealed_pack(rng, data, sums):
-    """The directory of a pack, or its tally, whose checksum is made right or left."""
+    """The directory of a pack, or its tally, whose checksum is made right or left. None where it does not fit in its place."""
     offset, stored, length, was, version = struct.unpack("<QIIIB", data[-25:-4])
     directory = zstd(data[offset:offset + stored], "-d")
     if rng.random() < 0.5:
-        raw_new = altered(rng, directory)
-        new = zstd(raw_new)
-        return "directory", data[:offset] + new + struct.pack("<QIIIB", offset, len(new), len(raw_new), zlib.crc32(raw_new) if sums else was, version) + data[-4:]
+        raw_new = altered(rng, directory, not sums)
+        new = fitted(raw_new, stored)
+        return new and ("directory", data[:offset] + new + struct.pack("<QIIIB", offset, stored, len(raw_new), zlib.crc32(raw_new) if sums else was, version) + data[-4:])
     # The tally is a frame that ends where the directory begins: its length is the last number the directory says.
     shift = value = 0
     tail = directory[-5:]
@@ -220,15 +238,9 @@ def sealed_pack(rng, data, sums):
     tally = zstd(frame[8:], "-d") if value > 8 else None
     if not tally:
         return None
-    changed = altered(rng, tally)
-    frame = struct.pack("<I", len(changed)) + (struct.pack("<I", zlib.crc32(changed)) if sums else frame[4:8]) + zstd(changed)
-    at = offset - value + len(frame)
-    out, n = b"", len(frame)
-    while n >= 0x80:
-        out, n = out + bytes([n & 0x7F | 0x80]), n >> 7
-    directory = directory[:-(len(tail) - start)] + out + bytes([n])
-    new = zstd(directory)
-    return "tally", data[:offset - value] + frame + new + struct.pack("<QIIIB", at, len(new), len(directory), zlib.crc32(directory), version) + data[-4:]
+    changed = altered(rng, tally, not sums)
+    new = fitted(changed, value - 8)
+    return new and ("tally", data[:offset - value] + struct.pack("<I", len(changed)) + (struct.pack("<I", zlib.crc32(changed)) if sums else frame[4:8]) + new + data[offset:])
 
 
 def sealed(rng, kind, data, sums=True):
@@ -257,7 +269,7 @@ class Lane:
         # Each has tables of its own, made and not copied: a table's files name one another by where they lie.
         self.rng = random.Random(args.seed * 1000 + i)
         self.tables = {name: make(args.programs, f"{args.label}-{i}-{name}", args.port + 50 + i, name) for name in MAKES}
-        self.known, self.whole, self.tars = {}, {}, set()
+        self.known, self.whole, self.names, self.tars = {}, {}, {}, set()
 
     def ask(self, programs, table, flags, port):
         """What each question is told, whether the reader ended, the most it held."""
@@ -301,11 +313,13 @@ class Lane:
             return None
         self.put(path, was)
         self.tar(name)
+        if name not in self.names:
+            self.names[name] = tablefiles.named(table)
         self.put(path, now)
         code, _ = self.upkeep(programs, table)
-        self.put(path, was)
-        lost = [x for x in tablefiles.looked_at(table)["amiss"] if "is not there" in x]
+        lost = [x for x in self.names[name] if not os.path.exists(x)]
         self.back(name)
+        self.put(path, now)
         return f"upkeep deletes files of the newest version and ends with {code}" if lost else None
 
     def tar(self, name):
@@ -437,7 +451,7 @@ def again(args):
         right = lane.ask(programs, table, flags, args.port)
         if "unexpected argument" in str(right[0][0][1]):  # an older build may not have the switch
             right = lane.ask(programs, table, flags := [], args.port)
-        lane.whole = {}
+        lane.whole, lane.names = {}, {}
         try:
             lane.put(path, now)
             got = lane.ask(programs, table, flags, args.port)
