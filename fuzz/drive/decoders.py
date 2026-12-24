@@ -23,7 +23,7 @@ import forms
 import questions
 import requests_grown as r
 
-ALL = ["requests", "json", "wire", "manifests", "tally", "packs", "keys", "index", "postings", "log", "questions"]
+ALL = ["requests", "json", "said", "wire", "manifests", "tally", "packs", "keys", "index", "postings", "log", "questions"]
 LONGEST = {"requests": 1 << 14, "json": 1 << 13, "questions": 1 << 11}  # the longest input, elsewhere 4 KiB
 SECONDS, RSS = 20, 3000  # an input that takes longer, and a process that grows past so many MiB, is a finding
 

@@ -323,6 +323,9 @@ pub fn tally(data: &[u8]) {
     frame.extend(zstd::bulk::compress(data, 1).unwrap());
     // Room for as many files as a tally may have, 2^24, is asked for by a count that says so many.
     let Ok(read) = within("a tally", (600 << 20) + 4096 * data.len(), || Tally::parse(&frame)) else { return };
+    for (rows, sets) in &read.files {
+        assert_eq!(sets.iter().map(|(_, count)| u64::from(*count)).sum::<u64>(), u64::from(*rows), "a tally is taken whose sets have not as many rows as their file");
+    }
     let words = read.terms.len();
     for (i, term) in read.terms.iter().enumerate() {
         assert_eq!(read.bit(term), Some(i));

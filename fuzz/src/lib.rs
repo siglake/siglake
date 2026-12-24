@@ -7,6 +7,7 @@ pub mod logs;
 pub mod postings;
 #[cfg(feature = "reader")]
 pub mod questions;
+pub mod said;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -101,6 +102,7 @@ pub type Target = fn(&[u8]);
 pub const TARGETS: &[(&str, Target)] = &[
     ("requests", decoders::requests),
     ("json", decoders::json),
+    ("said", said::said),
     ("wire", decoders::wire),
     ("manifests", decoders::manifests),
     ("tally", decoders::tally),
