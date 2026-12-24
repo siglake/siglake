@@ -25,15 +25,46 @@ fn each(mut with: impl FnMut(&str, siglake_fuzz::Target)) {
     siglake_fuzz::TARGETS.iter().filter(|(name, _)| *name != "questions").for_each(|(name, target)| with(name, *target));
 }
 
+/// Targets nothing was found with that is mended.
+const NO_CASES: &[&str] = &["said"];
+
 #[test]
 fn what_was_found_once_is_not_found_again() {
     let cases = Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/decoders");
+    for directory in fs::read_dir(&cases).expect("the cases") {
+        let name = directory.unwrap().file_name().into_string().unwrap();
+        assert!(siglake_fuzz::TARGETS.iter().any(|(target, _)| *target == name), "cases/decoders/{name} is no target's");
+    }
     each(|name, target| {
-        for case in fs::read_dir(cases.join(name)).into_iter().flatten().flatten() {
+        if NO_CASES.contains(&name) {
+            return;
+        }
+        let mut given = 0;
+        for case in fs::read_dir(cases.join(name)).unwrap_or_else(|err| panic!("the cases of {name}: {err}")) {
+            let case = case.unwrap();
             eprintln!("{name}: {}", case.file_name().to_string_lossy());
             target(&fs::read(case.path()).unwrap());
+            given += 1;
         }
+        assert!(given > 0, "cases/decoders/{name} is empty");
     });
+}
+
+/// The name and version of every package that a lock file has, but for those of this repository.
+fn versions(lock: &Path) -> Vec<(String, String)> {
+    let text = fs::read_to_string(lock).unwrap_or_else(|err| panic!("{}: {err}", lock.display()));
+    let said = |package: &str, key: &str| package.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix(" = ")).map(|value| value.trim_matches('"').to_owned());
+    text.split("[[package]]").skip(1).filter(|package| said(package, "source").is_some()).map(|package| (said(package, "name").unwrap(), said(package, "version").unwrap())).collect()
+}
+
+/// A test of other versions says nothing of the reader's.
+#[test]
+fn the_versions_are_those_the_reader_is_built_with() {
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (own, readers) = (versions(&here.join("Cargo.lock")), versions(&here.join("../query/Cargo.lock")));
+    // What the search itself is made of, which the reader has none of, may have any version.
+    let others: Vec<_> = own.iter().filter(|package| !readers.contains(package) && readers.iter().any(|(name, _)| *name == package.0)).collect();
+    assert!(others.is_empty(), "built with {others:?}, which are not the reader's versions: run `fuzz/build.sh test`");
 }
 
 #[test]
