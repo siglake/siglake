@@ -365,19 +365,26 @@ fn a_long_chain_is_refused_or_answered_and_the_program_goes_on() {
         (withs(2, &format!("select a{} as a from PREV", " + 1".repeat(1_990)), "select count(*) as n from LAST where a = 1"), "too long a chain"),
         (withs(40, "select a from PREV union all select a from PREV", "select count(*) as n from LAST"), "too large to be planned"),
         (format!("select value between 0 and 1{} as n {few}", " between false and true".repeat(40)), "too large to be planned"),
-        (format!("select {}value{} as n {few}", "coalesce(".repeat(40), ", 0)".repeat(40)), "too large to be planned"),
-        (format!("select count(*) as n {few} group by cube ({})", chain(40, &|i| format!("value + {i}"), ", ")), "too large to be planned"),
+        (format!("select {}value{} as n {few}", "coalesce(".repeat(40), ", 0)".repeat(40)), "write out twice or more what is in them"),
+        (format!("select {}value{} as n {few}", "length(".repeat(26), "::varchar)".repeat(26)), "write out twice or more what is in them"),
+        (format!("select {}value{} as n {few}", "cast(".repeat(32), " = 1 as bigint)".repeat(32)), "too large to be planned"),
+        (format!("select count(*) as n {few} group by cube ({})", chain(40, &|i| format!("value + {i}"), ", ")), "sets of columns, and 10000 is the most"),
         (format!("select count(*) as n from (select value as a, value + 1 as b {few}) group by {}", chain(400, &|_| "a + b".into(), "+")), "sorted, grouped or matched by"),
         (format!("select case {} end as n from (select value = 1 as b {few})", chain(20_000, &|_| "when b then true".into(), " ")), "too long a chain"),
         // What nothing asks, and what the parser goes down or over by itself.
         (withs(40, "select a from PREV union all select a from PREV", "select 1 as n"), "too large to be planned"),
         (withs(18, "select named_struct('x', a, 'y', a) as a from PREV", "select a as n from LAST"), "too large to be planned"),
+        (withs(40, "select [struct(a, a)] as a from PREV", "select 1 as n"), "too large to be planned"),
+        (format!("explain {}", withs(40, "select first_value(struct(a, a)) as a from PREV", "select count(*) as n from LAST")), "too large to be planned"),
+        (format!("create table x as {}", withs(40, "select [struct(a, a)] as a from PREV", "select a from LAST")), "CREATE is not answered"),
+        (withs(12, "select x.a from PREV x join PREV y on x.a = y.a", "select count(*) as n from LAST"), "too many joins"),
+        (format!("{}select 1 as n{}", "with q as (".repeat(40), ") select n from q".repeat(40)), "too many `with`s in one another"),
         (format!("select {}'a'{} as n", "position(".repeat(40), ")".repeat(40)), "too many `position(` in one another"),
         ("explain ".repeat(100_000) + "select 1", "of another EXPLAIN"),
         (format!("select arrow_cast(null, '{}Int32{}') as n", "List(".repeat(100_000), ")".repeat(100_000)), "100000 levels"),
     ] {
         let (status, said) = ask(&sql);
-        assert!(status == "400" && said.contains(says), "{}: {said}", &sql[..80]);
+        assert!(status == "400" && said.contains(says), "{}: {said}", &sql[..80.min(sql.len())]);
     }
     // Forty that are not filtered by are answered, and so is the program:
     // it is the one that was started.
@@ -536,7 +543,9 @@ fn a_question_that_takes_more_than_the_reader_may_hold_is_given_up_and_the_other
 /// time is over.
 #[test]
 fn questions_whose_plans_have_no_end_keep_no_other_from_its_answer_and_the_reader_says_how_many_they_are() {
-    let reader = started("endless", &["--listen", "127.0.0.1:0", "--threads", "4", "--max-questions", "8", "--spare-threads", "8", "--unwell-at", "8"], &[]);
+    // With the bounds as a reader has them untold, such a question is refused
+    // before it is planned: this is of one that gets through all the same.
+    let reader = started("endless", &["--listen", "127.0.0.1:0", "--threads", "4", "--max-questions", "8", "--spare-threads", "8", "--unwell-at", "8", "--max-planning-seconds", "0"], &[]);
     let steps = chain(20, &|i| format!("t{} as (select cast(cast(a as varchar) in ('1', '2') as int) as a, b from t{i})", i + 1), ", ");
     let endless = format!("with t0 as (select 1 as a, 2 as b), {steps} select a from t20 where a = 1 or false limit 1");
     let get = |path: &str| asked(reader.at, &format!("GET {path} HTTP/1.1"), &["host: localhost"], "");
