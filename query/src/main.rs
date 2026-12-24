@@ -553,10 +553,12 @@ enum Command {
         unwell_at: Option<usize>,
         /// The file of the secret the readers of this deployment are all
         /// started with: with it the reader is told that it has peers, and
-        /// answers a part of a question to a request that bears the secret
-        /// (the header `siglake-peer`), as another reader's would. The file
-        /// is read once, when the reader starts, and holds one line of 32
-        /// bytes or more (`openssl rand -hex 32` makes one). Default: the
+        /// answers a part of a question to a reader that shows that it has
+        /// the same. The secret itself is sent to nobody. Whoever has it may
+        /// read every table of these readers: it is kept as a token for
+        /// every workspace is. The file is read once, when the reader
+        /// starts, and holds one line of 32 bytes or more, which are to be
+        /// random (`openssl rand -hex 32` makes one). Default: the
         /// file the environment's SIGLAKE_PEER_SECRET_FILE names, and
         /// without either the reader answers no part and knows of none.
         #[arg(long)]
@@ -578,7 +580,8 @@ enum Command {
         parts_at_once: Option<u64>,
         /// The other readers of this deployment, by their addresses
         /// (http://host:port), with commas between them or the flag given
-        /// again: this reader asks them for parts of its questions, each
+        /// again, each address one reader's and not a balancer's of
+        /// several: this reader asks them for parts of its questions, each
         /// for a part of a table's rows, and puts what they give with its
         /// own part. It names the others and not itself, they are started
         /// with the same secret (--peer-secret), and they read the same
@@ -830,7 +833,7 @@ fn main() -> Result<()> {
                 let endpoint = siglake_query::server::Endpoint::held_to(engine.clone(), tokens, ready_unread, limits, held_to);
                 if let Some(peers) = peers {
                     let most = limits.parts_at_once.map_or("any number".to_string(), |most| most.to_string());
-                    eprintln!("the reader has peers: a part of a question is answered to a request that bears their secret, {most} at once, with {parts_threads} threads beside the {threads} the reader answers its own askers with");
+                    eprintln!("the reader has peers: a part of a question is answered to a reader that shows it has their secret, {most} at once, with {parts_threads} threads beside the {threads} the reader answers its own askers with");
                     endpoint.answers_parts(peers);
                     endpoint.threads_of_parts(parts_threads);
                 }
@@ -951,14 +954,14 @@ fn silent_told(seconds: f64) -> Result<Option<std::time::Duration>> {
 /// was told: their addresses (`--peers`), the deployment's secret, and the
 /// mebibytes a question is forecast to read from which it is asked in
 /// parts. None where no address was given. The readers it asks answer a
-/// part to a request that bears the secret, and to no other: without it
+/// part to a reader that shows it has the secret, and to no other: without it
 /// the addresses are no setting, and a reader that asked would be refused
 /// each time. A peer may give nothing of a part for as long as `silent`.
 fn asks_named(secret: Option<&siglake_query::shared::Peers>, named: &[String], from_mib: u64, silent: Option<std::time::Duration>) -> Result<Option<std::sync::Arc<siglake_query::asking::Asks>>> {
     match (secret, named.is_empty()) {
         (_, true) => Ok(None),
         (Some(secret), false) => Ok(Some(std::sync::Arc::new(siglake_query::asking::Asks::named(named, secret, from_mib.saturating_mul(1 << 20))?.silent_for(silent)))),
-        (None, false) => anyhow::bail!("--peers names readers that answer a part of a question only to a request that bears the deployment's secret: give --peer-secret as well, or name its file in {}", siglake_query::shared::PEER_SECRET_ENV),
+        (None, false) => anyhow::bail!("--peers names readers that answer a part of a question only to one that shows it has the deployment's secret: give --peer-secret as well, or name its file in {}", siglake_query::shared::PEER_SECRET_ENV),
     }
 }
 
@@ -969,7 +972,7 @@ fn asks_named(secret: Option<&siglake_query::shared::Peers>, named: &[String], f
 fn asks_by_name(secret: Option<&siglake_query::shared::Peers>, name: &str, from_mib: u64, silent: Option<std::time::Duration>) -> Result<std::sync::Arc<siglake_query::asking::Asks>> {
     match secret {
         Some(secret) => Ok(std::sync::Arc::new(siglake_query::asking::Asks::by_name(name, secret, from_mib.saturating_mul(1 << 20))?.silent_for(silent))),
-        None => anyhow::bail!("--peers-name names readers that answer a part of a question only to a request that bears the deployment's secret: give --peer-secret as well, or name its file in {}", siglake_query::shared::PEER_SECRET_ENV),
+        None => anyhow::bail!("--peers-name names readers that answer a part of a question only to one that shows it has the deployment's secret: give --peer-secret as well, or name its file in {}", siglake_query::shared::PEER_SECRET_ENV),
     }
 }
 

@@ -26,7 +26,7 @@ use super::{handle, Endpoint, Limits};
 use crate::asking::{Asking, Asks, Name};
 use crate::forms::PART_ROWS;
 use crate::shared::tests::{gave, held_to, of_streams, opened, order_of, planned_of, reader, sorted, time, uncut, Order, GATHERED};
-use crate::shared::Peers;
+use crate::shared::{Peers, WHO};
 use crate::{Engine, Within};
 
 /// How long a reader of these tests leaves out a peer that gave no part,
@@ -34,22 +34,13 @@ use crate::{Engine, Within};
 const LONG: Duration = Duration::from_secs(600);
 
 /// What takes a request for `endpoint` in the test's process, as a
-/// connection to the reader would, with what is asked changed on the way
-/// by `changed`: a reader that does not take a part as it was asked.
-fn takes_as(endpoint: &Arc<Endpoint>, changed: impl Fn(&mut Value) + Send + Sync + 'static) -> Takes {
-    let (endpoint, changed) = (endpoint.clone(), Arc::new(changed));
+/// connection to the reader would.
+fn takes(endpoint: &Arc<Endpoint>) -> Takes {
+    let endpoint = endpoint.clone();
     Arc::new(move |request: Request<Full<Bytes>>| -> Pin<Box<dyn Future<Output = Response<Handed>> + Send>> {
-        let (endpoint, changed) = (endpoint.clone(), changed.clone());
+        let endpoint = endpoint.clone();
         Box::pin(async move {
-            let (head, body) = request.into_parts();
-            let mut body = body.collect().await.expect("a body held whole").to_bytes();
-            // What is asked without a body, as which reader this is, is asked as it is.
-            if !body.is_empty() {
-                let mut asked: Value = serde_json::from_slice(&body).expect("a question");
-                changed(&mut asked);
-                body = Bytes::from(asked.to_string());
-            }
-            let response = match handle(endpoint, Request::from_parts(head, Full::new(body))).await {
+            let response = match handle(endpoint, request).await {
                 Ok(response) => response,
                 Err(never) => match never {},
             };
@@ -58,9 +49,22 @@ fn takes_as(endpoint: &Arc<Endpoint>, changed: impl Fn(&mut Value) + Send + Sync
     })
 }
 
-/// The same, with what is asked as it was.
-fn takes(endpoint: &Arc<Endpoint>) -> Takes {
-    takes_as(endpoint, |_| {})
+/// The same with what is asked changed on the way by `changed`: a reader
+/// that does not take a part as it was asked. Nothing but a reader of the
+/// deployment could change it, so one stands between the two: it is asked,
+/// and asks `endpoint`.
+fn takes_as(endpoint: &Arc<Endpoint>, changed: impl Fn(&mut Value) + Send + Sync + 'static) -> Takes {
+    let (takes, changed) = (takes(endpoint), Arc::new(changed));
+    let answers: Takes = Arc::new(move |request: Request<Full<Bytes>>| -> Pin<Box<dyn Future<Output = Response<Handed>> + Send>> {
+        let (takes, changed) = (takes.clone(), changed.clone());
+        Box::pin(async move {
+            let body = request.into_body().collect().await.expect("a body held whole").to_bytes();
+            let mut asked: Value = serde_json::from_slice(&body).expect("a question");
+            changed(&mut asked);
+            crate::door::tests::asked(SECRET.as_bytes(), |request| takes(request), Request::post(WHO), Bytes::from(asked.to_string())).await
+        })
+    });
+    crate::door::tests::a_peer(SECRET.as_bytes(), "one between two readers", siglake::version::version(), answers)
 }
 
 /// `endpoint` as a reader that asks reaches it, with what is asked changed
@@ -451,11 +455,10 @@ async fn a_part_that_does_not_come_as_asked_is_run_by_the_reader_that_asked() {
     }
 }
 
-/// A part that comes back to the reader that asked for it, by an address
-/// that is not one reader's, is refused there before anything is read for
-/// it, and run there as a part that did not come is.
+/// A reader that finds itself at the address of a peer asks itself for no
+/// part, and runs that one as a part that did not come is.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_reader_answers_no_part_of_its_own_asking() {
+async fn a_reader_asks_itself_for_no_part() {
     let readers = Readers::of("own", 3).await;
     let whole = sorted(answered(&readers.alone().await, STATES).await.0);
     // A reader with two addresses to ask, of which the last reaches the reader itself.
@@ -470,9 +473,8 @@ async fn a_reader_answers_no_part_of_its_own_asking() {
     let (rows, stats) = tokio::time::timeout(Duration::from_secs(60), answered(&asker, STATES)).await.expect("a reader waited for a part of its own asking");
     assert_eq!((sorted(rows), &stats["parts"]), (whole, &parts(3, "states", 1)));
     settled(&asker).await;
-    // The part was refused, which is no failure of a question; the question was answered. Counted
-    // twice by the one reader: as a part it refused, and as a part it ran in a peer's place.
-    assert_eq!((metric(&asker, "siglake_query_questions_refused"), metric(&asker, "siglake_query_parts_refused"), metric(&asker, "siglake_query_questions_failed")), (1, 1, 0));
+    // It said which reader it is, and was not asked for the part: counted as one it ran in a peer's place.
+    assert_eq!((metric(&asker, "siglake_query_questions_refused"), metric(&asker, "siglake_query_parts_refused"), metric(&asker, "siglake_query_questions_failed")), (0, 0, 0));
     assert_eq!(asker.engine.parts_asked(), [1, 2, 1, 0]);
     // The other reader gave its part, to a reader of another id than its own.
     assert_eq!(readers.taken().await[0], 1);
@@ -619,7 +621,7 @@ async fn a_question_asked_in_parts_is_of_the_lane_of_the_whole_question() {
         async move {
             let (question, mine) = (engine.lanes.question(), engine.mine());
             let frame = crate::shared::tests::asked(&engine, STATES).await;
-            let asking = Asking { sql: STATES, bears: None, until: None };
+            let asking = Asking { sql: STATES, workspaces: None, until: None };
             let planned = engine.planned_for(frame, &question, &mine, Some(&asking));
             let (plan, _, divided) = crate::parquet_io::PLANNED_FOR.scope(question.share().clone(), planned).await.unwrap_or_else(|why| panic!("{why}"));
             assert!(divided.is_some(), "the question was to be asked in parts");
@@ -755,7 +757,7 @@ async fn a_part_lost_when_some_of_it_had_come_is_asked_again_alone_or_fails_nami
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_part_is_asked_with_the_token_its_question_came_with() {
+async fn a_part_reads_what_its_questions_token_may_and_no_reader_is_sent_the_token() {
     for of in [2, 4] {
         let readers = Readers::of("token", of).await;
         let path = std::env::temp_dir().join(format!("siglake-asks-tokens-{of}-{}.json", std::process::id()));
@@ -763,12 +765,13 @@ async fn a_part_is_asked_with_the_token_its_question_came_with() {
             &path,
             r#"{"tokens": [
                 {"name": "dashboards", "token": "ask-acme", "ask": ["acme"]},
+                {"name": "of the table", "token": "ask-default", "ask": ["acme", "default"]},
                 {"name": "operators", "token": "all of it", "send": ["*"], "ask": ["*"]}
             ]}"#,
         )
         .unwrap();
         let tokens = Arc::new(Tokens::open(&path).unwrap());
-        // Readers that answer nobody without a token, and a part to nobody without the secret.
+        // Readers that answer nobody without a token, and a part to none but a peer.
         let mut closed = Vec::new();
         for _ in 1..of {
             closed.push(told(Endpoint::new(Arc::new(another(&readers.dir).await), Some(tokens.clone()), true, Limits::default())));
@@ -785,24 +788,49 @@ async fn a_part_is_asked_with_the_token_its_question_came_with() {
         };
         let rows_of = |reply: &Value| sorted(reply["rows"].as_array().unwrap().iter().map(Value::to_string).collect());
 
-        // One of them asks the others, with what its question came with: each gives its part.
+        // One of them asks the others, and says what its asker may read: each gives its part. What they are
+        // sent is kept.
+        let arrived: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let keeping = closed
+            .iter()
+            .enumerate()
+            .map(|(nth, reader)| {
+                let arrived = arrived.clone();
+                let reader = takes_as(reader, move |asked| arrived.lock().unwrap().push(asked.clone()));
+                let bare: Takes = Arc::new(move |request: Request<Full<Bytes>>| {
+                    assert!(!request.headers().contains_key("authorization") && !format!("{request:?}").contains("all of it"), "{request:?}");
+                    reader(request)
+                });
+                (format!("reader {}", nth + 1), Client::within(bare, None))
+            })
+            .collect();
         let engine = another(&readers.dir).await;
-        engine.asks_parts(Arc::new(Asks::of(clients(&closed), &Peers::of(SECRET.as_bytes()).unwrap(), 0, LONG)));
+        engine.asks_parts(Arc::new(Asks::of(keeping, &Peers::of(SECRET.as_bytes()).unwrap(), 0, LONG)));
         let asker = told(Endpoint::new(Arc::new(engine), Some(tokens.clone()), true, Limits::default()));
         let (status, reply) = asked_with(&asker, "all of it").await;
         assert_eq!((status, rows_of(&reply), &reply["stats"]["parts"]), (StatusCode::OK, whole.clone(), &parts(of, "states", 0)), "{of} readers");
         assert_eq!(taken(&closed), vec![1; of - 1]);
+        let (status, reply) = asked_with(&asker, "ask-default").await;
+        assert_eq!((status, rows_of(&reply), &reply["stats"]["parts"]), (StatusCode::OK, whole.clone(), &parts(of, "states", 0)), "{of} readers");
+        for closed in &closed {
+            settled(closed).await;
+        }
+        assert_eq!(taken(&closed), vec![2; of - 1]);
+        let told = std::mem::take(&mut *arrived.lock().unwrap());
+        let of_each: Vec<&Value> = told.iter().map(|asked| &asked["workspaces"]).collect();
+        assert_eq!(of_each, [vec![&Value::Null; of - 1], vec![&json!(["acme", "default"]); of - 1]].concat(), "{of} readers");
+        assert!(told.iter().all(|asked| !asked.to_string().contains("ask-default")));
         // A token that is not for the table's workspace is refused by the reader it was shown to, and
         // nobody is asked for it.
         let (status, reply) = asked_with(&asker, "ask-acme").await;
         assert_eq!((status, reply["kind"].as_str()), (StatusCode::FORBIDDEN, Some("token")), "{of} readers");
-        assert_eq!(taken(&closed), vec![1; of - 1]);
+        assert_eq!((taken(&closed), arrived.lock().unwrap().len()), (vec![2; of - 1], 0));
 
-        // A reader that answers anybody shows the others no token, having been shown none: none of
-        // them gives a part, and it runs every part itself.
+        // The others take what a peer says of its asker at its word: one that answers anybody says that its
+        // asker may read everything, and each gives its part.
         let open = readers.asking(clients(&closed), 0, LONG).await;
         let (rows, stats) = answered(&open, STATES).await;
-        assert_eq!((sorted(rows), &stats["parts"]), (whole.clone(), &parts(of, "states", of - 1)), "{of} readers");
+        assert_eq!((sorted(rows), &stats["parts"]), (whole.clone(), &parts(of, "states", 0)), "{of} readers");
         std::fs::remove_file(&path).unwrap();
         readers.gone();
     }
@@ -1098,7 +1126,7 @@ async fn the_questions_of_a_table_that_is_there_asked_of_peers_answer_as_the_who
                     .scope(asked_of.share().clone(), async {
                         // The question's count of what it holds, kept until its rows are read.
                         let mine = asker.mine();
-                        let asking = Asking { sql, bears: None, until: None };
+                        let asking = Asking { sql, workspaces: None, until: None };
                         let (plan, task, divided) = asker.planned_for(frame, &asked_of, &mine, Some(&asking)).await.map_err(|err| err.to_string())?;
                         let planned = began.elapsed().as_secs_f64();
                         let together = gave(plan, task, &keys, most, within * 4).await?;
@@ -1261,9 +1289,10 @@ async fn a_part_is_planned_within_the_bound_of_the_reader_that_plans_it() {
 fn begins_as(endpoint: &Arc<Endpoint>, cut_short: bool, then: impl Fn(Bytes) -> Vec<Bytes> + Send + Sync + 'static) -> Client {
     let (takes, then) = (takes(endpoint), Arc::new(then));
     let replies: Takes = Arc::new(move |request: Request<Full<Bytes>>| -> Pin<Box<dyn Future<Output = Response<Handed>> + Send>> {
-        let (reply, then) = (takes(request), then.clone());
+        let (takes, then) = (takes.clone(), then.clone());
         Box::pin(async move {
-            let (head, body) = reply.await.into_parts();
+            let asks = request.into_body().collect().await.expect("a body held whole").to_bytes();
+            let (head, body) = crate::door::tests::asked(SECRET.as_bytes(), |request| takes(request), Request::post(WHO), asks).await.into_parts();
             let came = body.collect().await.expect("a reply that is whole").to_bytes();
             // A frame begins with its kind and eight bytes of its length.
             let columns = 9 + u64::from_le_bytes(came[1..9].try_into().unwrap()) as usize;
@@ -1275,7 +1304,7 @@ fn begins_as(endpoint: &Arc<Endpoint>, cut_short: bool, then: impl Fn(Bytes) -> 
             Response::from_parts(head, body)
         })
     });
-    Client::within(replies, None)
+    Client::within(crate::door::tests::a_peer(SECRET.as_bytes(), "a reader whose reply is changed", siglake::version::version(), replies), None)
 }
 
 /// What a reader's peers send it is counted to the question it is for, and

@@ -1860,8 +1860,9 @@ asked and in whichever form. What changes is whose processors read the
 rows, and how long that takes.
 
 It is off unless set. Every reader of a deployment is given the same
-secret in a file (`--peer-secret`, or `SIGLAKE_PEER_SECRET_FILE`) and is
-told the others: by their addresses (`--peers`), or by a name that answers
+secret in a file (`--peer-secret`, or `SIGLAKE_PEER_SECRET_FILE`), which is
+worth a token for every workspace ([what readers say to each
+other](#what-readers-say-to-each-other)), and is told the others: by their addresses (`--peers`), or by a name that answers
 all of them (`--peers-name`), which is what a set of readers that grows
 and shrinks needs. On Kubernetes that is `deploy/k8s/components/peers`: a
 headless Service of the readers, the flag, and the Secret `siglake-peers`.
@@ -1904,9 +1905,10 @@ planned at the instant the question was asked: `now()` is one instant in
 all of them. A reader that no longer has that version, or holds another
 list of files for it, refuses the part.
 
-A part is a question on the reader that answers it. It bears the token its
-question came with, which that reader holds to its own tokens, so the
-readers of a deployment are given the same tokens. It has a place among
+A part is a question on the reader that answers it. The reader that was
+asked has held the question to its token, and says which workspaces that
+allows: the part reads no table of another. The token itself is not sent. A
+part has a place among
 the parts that reader answers at once (`--parts-at-once`), or is run by the
 reader that asked. It takes none of the places of the reader's own askers
 (`--max-questions`), nor one of its workspace's: its question has its places
@@ -1991,19 +1993,49 @@ and every question is answered throughout.
 
 ### What readers say to each other
 
-A part is asked for at the address a reader was given, or the address its
-peers' name answered, by `http`, and bears the secret and the token the
-question came with. Where the network between the readers is not to carry
-those as they are, what carries them keeps them (a service mesh's mutual
-TLS); addresses given with `--peers` may be `https://`. The secret goes to
-every address a name answers, so the name is to be the deployment's own to
-answer.
+Before anything of a question is said, the two readers show each other that
+they were started with the same secret: each makes a proof with it over
+random bytes the other has just sent. The secret is never sent. What is said
+then is sealed (AES-256-GCM, with keys made for that one request of the
+secret and of both readers' bytes): the question, the versions of its tables,
+which workspaces its asker may read, and the reply. A request is taken once,
+by the reader it was sealed for, within half a minute.
 
-What is asked and said there is the readers' own and no part of the API:
-the key `"share"` of a question's body, and `GET /peer`. Either may change
-from one release to the next. Without the secret a request for a part is
-refused (403, the kind `part`) before anything it says is looked at; a
-reader that was not given a secret does not know the key at all.
+What that keeps, and what it does not:
+
+- **Whoever answers for the peers' name, or at a peer's address, or stands
+  between two readers** learns that they speak, when, and how much, and can
+  keep them from speaking. The asked reader then runs the parts itself, and
+  its log and `siglake_query_parts_not_given{why="secret"}` say so. They
+  learn no secret, token, question or row, and can put no answer in a peer's
+  place: what they change or make up is not opened, and is a part that did
+  not come. They can lay down a question's bytes and open them if they come
+  by the secret later.
+- **Whoever has the secret** may read every table of every reader of the
+  deployment, and may answer in a peer's place: a reader takes the word of
+  one that has it for what a question's asker may read. Keep it as a token
+  for every workspace is kept, and start the readers with a new one where it
+  may be known.
+- **A secret that can be guessed** can be tried against a proof by whoever
+  has heard one, as fast as they can count. A reader refuses one of less than
+  32 bytes; that they are random is for whoever makes it to see to
+  (`openssl rand -hex 32`).
+
+So plain `http` between readers gives nothing of a question away. Where the
+bytes are to go by TLS besides, addresses given with `--peers` may be
+`https://`. A reader answers by http alone, so the TLS ends at a proxy in
+front of each reader, one for each: an address that leads to one reader now
+and to another a moment later gives no parts, since the request is sealed for
+the reader that said which it is. The certificate is to be for the name in
+the address, of an authority the machine trusts, or one in the PEM file that
+`SSL_CERT_FILE` names where the reader is started. A name given with
+`--peers-name` is asked by http at each address it answers.
+
+What readers say to each other is their own and no part of the API: `GET
+/peer` and `POST /peer`, which may change from one release to the next. What
+does not show that it is a peer is refused there (403, the kind `part`)
+before anything it says is looked at; a reader that was not given a secret
+does not know the path at all.
 
 A reader that was told the names it is asked under (`--allow`) holds its
 peers to them as it holds anyone. One that asks it for a part by a name
@@ -2023,7 +2055,7 @@ At `/metrics`, of what a reader asked of its peers:
 | `siglake_query_questions_in_parts` | questions it asked in parts |
 | `siglake_query_parts_asked` | the parts of those that it asked of peers: all but its own |
 | `siglake_query_parts_run_here` | those of them it ran itself in a peer's place. Against `parts_asked`, this is how often the peers do not give what they are asked for: some while readers are replaced or one is full, none otherwise |
-| `siglake_query_parts_not_given{why="..."}` | parts that a peer did not give, or not all of, by why. Of the question: `question` (a mistake in it), `memory` (it may hold no more, there or here). Of the peer: `away` (not reached), `silent` (nothing came of it), `certificate` (no TLS session with it), `secret` (it does not take this reader for one of its deployment), `busy` (no place, or not ready), `refused` (another release, or a version of the table it does not have), `time` (the question's time was over there), `failed` (anything else) |
+| `siglake_query_parts_not_given{why="..."}` | parts that a peer did not give, or not all of, by why. Of the question: `question` (a mistake in it), `memory` (it may hold no more, there or here). Of the peer: `away` (not reached), `silent` (nothing came of it), `certificate` (no TLS session with it), `secret` (one of the two does not show the other that it has the deployment's secret, or what came was not sealed by it), `busy` (no place, or not ready), `refused` (another release, or a version of the table it does not have), `time` (the question's time was over there), `failed` (anything else) |
 | `siglake_query_parts_lost` | parts lost when some of their rows had been taken, or that the reader could not run in the peer's place: each a question asked again of this reader alone, or failed |
 
 And of what it answered for them:
@@ -2035,7 +2067,7 @@ And of what it answered for them:
 | `siglake_query_parts_left_at_work` | parts that were let go of and that one of those threads is still in a turn of, half a second later: with as many as it has of them it answers no part. They are not among `siglake_query_questions_left_at_work`, and `/healthz` says nothing of them: the reader's own askers have all its threads |
 | `siglake_query_parts_for_peers` | parts of other readers' questions among `siglake_query_questions`: those that ended here, answered or not |
 | `siglake_query_parts_refused` | parts among `siglake_query_questions_refused`: no place for one, the token, another release, a version it no longer has |
-| `siglake_query_parts_refused_without_secret` | requests for a part that did not bear the secret: begun as nothing, and counted nowhere else |
+| `siglake_query_parts_refused_without_secret` | requests at `/peer` that did not show that they were a peer's: begun as nothing, and counted nowhere else |
 
 A part is counted on the reader that answers it as one of its questions,
 in `siglake_query_questions_under_way` among them: an autoscaler that goes
@@ -2084,7 +2116,7 @@ release, not reached).
   them asks to one reader.
 - **Give the readers of a deployment the same settings.** Each holds its
   part to its own (`--max-planning-seconds`, `--questions-memory-mib`,
-  `--max-seconds`, `--max-questions`, the tokens); one that allows less
+  `--max-seconds`, `--parts-at-once`); one that allows less
   refuses parts that the asked reader then runs itself.
 - Every reader keeps what it has read for itself. A part may read from
   the store what the asked reader has in memory, and a question asked a
@@ -3639,7 +3671,7 @@ seconds. That release counted it, and its readers were killed still:
 | `components/tokens` | Mounts the Secret `siglake-tokens` (key `tokens.json`) into ingest and the readers. A token is added or taken away by changing the Secret, and no pod is started again: on the test cluster a new token was taken by both ingest pods 27 s after the Secret changed. |
 | `components/limits` | Mounts the ConfigMap `siglake-limits` (key `limits.json`) into ingest: what each workspace may send a pod a second. A limit is changed by changing the ConfigMap, and no pod is started again. Each pod holds a workspace to the limit by itself. It renders, and has not been applied to a cluster. |
 | `components/own-measures` | The readers' and the compactors' autoscalers go by the pods' own measures in place of processor use: the questions a reader has under way (8 a pod) and the rows of old files that wait for a compactor (100 million a pod). Only where the cluster has something that reads the pods' `/metrics` and an adapter that serves the two to the autoscalers (`custom.metrics.k8s.io`): the pods carry the `prometheus.io` annotations, and `adapter-rules.yaml` beside it is the two rules as prometheus-adapter takes them. List it after `components/tables`. |
-| `components/peers` | The readers answer a question in parts ([a question answered by several readers](#a-question-answered-by-several-readers)): a headless Service `siglake-query-peers` whose name answers every ready reader, `--peers-name` in the readers' arguments, and the secret they show each other, the key `secret` of the Secret `siglake-peers`, which has to be there. A reader the autoscaler adds is asked for parts within 5 seconds of being ready, and one it takes away finishes the parts it has under way. It renders, and has not been applied to a cluster. |
+| `components/peers` | The readers answer a question in parts ([a question answered by several readers](#a-question-answered-by-several-readers)): a headless Service `siglake-query-peers` whose name answers every ready reader, `--peers-name` in the readers' arguments, and the secret they know each other by, the key `secret` of the Secret `siglake-peers`, which has to be there. A reader the autoscaler adds is asked for parts within 5 seconds of being ready, and one it takes away finishes the parts it has under way. It renders, and has not been applied to a cluster. |
 | `components/catalog-ca` | For a catalog database whose certificate the machine's own authorities do not vouch for, as a managed database's, signed by its provider's authority: every pod checks the certificate against the key `ca.pem` of the Secret `siglake-catalog`. |
 | `overlays/aws` | EBS gp3 volumes for the log at 8,000 IOPS and 350 MiB/s, the pods' IAM role, and two network load balancers, for senders and for those who ask from outside the cluster (they need the AWS Load Balancer Controller). The namespace is labelled so that the controller holds a new pod not ready until its load balancer passes it connections. |
 | `overlays/eks-test`, `overlays/eks-test-tables` | The test cluster of `infra/eks-up.sh`, with the sender and a Postgres for the catalog inside it; they name this release's image. |

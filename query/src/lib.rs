@@ -16,6 +16,7 @@ pub mod asking;
 pub mod bound;
 pub mod chains;
 pub mod counts;
+mod door;
 pub mod forms;
 mod given_up;
 mod giving;
@@ -364,38 +365,10 @@ pub struct Within {
     /// them: none said, every one's. Its plan is held to them once it is
     /// made and before anything is read for it, whatever its words were
     /// taken to name ([`Engine::workspaces_asked`]): a plan that reads a
-    /// table of another workspace is [`Unanswered::NotFor`].
+    /// table of another workspace is [`Unanswered::NotFor`]. A part of the
+    /// question that is asked of another reader is asked with them, and held
+    /// to them there.
     pub workspaces: Option<Arc<[String]>>,
-    /// What its request bore to say who asks, where it bore anything: sent
-    /// on with each part of the question that is asked of another reader
-    /// ([`asking`]), which holds the part to it as this reader held the
-    /// question. Without it a part is asked with nothing that says who
-    /// asks, as the question was.
-    pub bears: Option<Bears>,
-}
-
-/// The `Authorization` of a request, as it came. It is never shown.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Bears(hyper::header::HeaderValue);
-
-impl Bears {
-    /// Of a request's header as it came, whatever it says.
-    pub fn of(borne: &hyper::header::HeaderValue) -> Bears {
-        let mut borne = borne.clone();
-        borne.set_sensitive(true);
-        Bears(borne)
-    }
-
-    /// The header, as it is sent on.
-    pub(crate) fn header(&self) -> &hyper::header::HeaderValue {
-        &self.0
-    }
-}
-
-impl std::fmt::Debug for Bears {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Bears(what is not shown)")
-    }
 }
 
 /// What is said of a request for the plan of what is not a question that
@@ -2710,7 +2683,7 @@ impl Engine {
                 scanned = self.scanned(frame.logical_plan());
                 let framed = started.elapsed();
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
-                let asking = (!alone).then(|| asking::Asking { sql, bears: within.bears.as_ref().map(Bears::header), until });
+                let asking = (!alone).then(|| asking::Asking { sql, workspaces: within.workspaces.as_deref(), until });
                 let (plan, context, parts) = parquet_io::PLANNED_FOR.scope(share.clone(), self.planned_for(frame, &question, mine, asking.as_ref())).await?;
                 divided = parts;
                 let planned = started.elapsed();
@@ -2840,7 +2813,7 @@ impl Engine {
                         // in parts, with what its request bore and the
                         // time it has left.
                         None => {
-                            let asking = (!alone).then(|| asking::Asking { sql, bears: within.bears.as_ref().map(Bears::header), until: until.map(|(at, _)| at) });
+                            let asking = (!alone).then(|| asking::Asking { sql, workspaces: within.workspaces.as_deref(), until: until.map(|(at, _)| at) });
                             self.planned_for(frame, &question, &mine, asking.as_ref()).await.map(|(plan, context, divided)| (plan, context, None, divided))
                         }
                     }

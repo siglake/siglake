@@ -43,11 +43,12 @@
 # of them have been, a reader of the old secret and one of the new answer no
 # part of each other's questions, and every question still.
 #
-# What readers say to each other goes by http between the pods, and with it
-# the secret and the token a question came with. Where the network between
-# pods is not to carry those as they are, what carries them keeps them (a
-# service mesh's mutual TLS). The secret goes to every address the name
-# answers: the name is to be the cluster's own to answer.
+# What readers say to each other goes by http between the pods, sealed with
+# keys made of the secret: neither the secret nor a token is ever sent, and
+# what else answers for the name, or stands between two pods, reads nothing of
+# a question and can put no answer in a reader's place. Whoever has the secret
+# may read every table of the readers: it is kept as a token for every
+# workspace is ("What readers say to each other" in docs/running.md).
 #
 # A pod's /metrics says how many readers a question asked of it now would be
 # asked of beside itself (`siglake_query_peers_at_hand`), and how many

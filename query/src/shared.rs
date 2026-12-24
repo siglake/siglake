@@ -65,8 +65,8 @@
 //! all of that, and n parts read it n times.
 //!
 //! **A part that is sent** ([`Sent`]). A reader that was told it has peers
-//! takes, in the body of a question, which part of it to answer: the part
-//! and of how many, the instant the question was asked, the versions its
+//! takes, beside the words of a question, which part of it to answer: the
+//! part and of how many, the instant the question was asked, the versions its
 //! tables are to be read at, each with the list of its files, and the
 //! build that asks. Of the lane the whole question is of it is told
 //! nothing: it tells that from the part it plans
@@ -77,8 +77,10 @@
 //! refuses in words that begin alike ([`REFUSED`]), which a reader that
 //! asks tells from a failure: asked by another build, at a version the
 //! store no longer has or at another list of one, or of a plan with no
-//! place to cut. Only readers of one deployment ask one another, which
-//! they show by a secret they were all started with ([`Peers`]).
+//! place to cut. Only readers of one deployment ask one another: each
+//! shows the other that it was started with the deployment's secret
+//! ([`Peers`]) before anything of a question is said, and what is said then
+//! is sealed ([`crate::door`]).
 //!
 //! What is not known: rows chosen by a filter with nothing to stop at are
 //! left to one reader although their scan, divided, might gain where few
@@ -157,6 +159,7 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Exe
 use futures::StreamExt;
 use object_store::path::Path;
 
+use crate::door::Door;
 
 /// What a refusal of a part says first, wherever it is said.
 pub(crate) const REFUSED: &str = "a part of the question was refused";
@@ -932,20 +935,26 @@ pub(crate) const TERMS: &str = "siglake.part.terms";
 /// ([`Cut::reads`]).
 pub(crate) const CUT: &str = "siglake.part.cut";
 
-/// The header a request for a part of a question bears the secret of its
-/// deployment in ([`Peers`]).
+/// The header in which a request of another reader shows that it is one of
+/// the deployment's ([`crate::door`]): the bytes it asks with and a proof
+/// made of them and of the secret, or those bytes and the ones it was given
+/// for them.
 pub const PEER: &str = "siglake-peer";
 
-/// The header a request for a part bears the id of the reader that asks
-/// in ([`Peers::id`]).
-pub const ASKER: &str = "siglake-peer-id";
-
-/// The path at which a reader says which reader it is, to a reader of its
-/// deployment that looks its peers up by a name ([`Peers::who`],
-/// [`crate::asking`]). It is the readers' own and no part of the API: what
-/// is asked and said there may change from one release to the next, as a
-/// part's request and reply may.
+/// The path at which the readers of a deployment speak to each other
+/// ([`crate::asking`]). By `GET` a reader says which reader it is
+/// ([`Peers::who`]), and by `POST` it answers a part of a question. It is
+/// the readers' own and no part of the API: what is asked and said there
+/// may change from one release to the next.
 pub const WHO: &str = "/peer";
+
+/// What follows [`WHO`] and a question mark where a reader asks another,
+/// aside from any question, whether it answers parts: its threads for them
+/// are to take up what they are given.
+pub(crate) const TAKES_PARTS: &str = "parts";
+
+/// What a reply that a reader sealed for the one that asked says it is.
+pub(crate) const SEALED: &str = "application/vnd.siglake.sealed";
 
 /// The environment variable that names the file of that secret when
 /// `--peer-secret` does not. It names a file and says so; and what it
@@ -959,36 +968,36 @@ pub const PEER_SECRET_ENV: &str = "SIGLAKE_PEER_SECRET_FILE";
 pub const SECRET_LEAST: usize = 32;
 
 /// What a reader knows of the readers it answers parts to: that they are
-/// of its own deployment, which a request for a part shows by the secret
-/// every reader of the deployment was started with (a file, as a
-/// Kubernetes Secret is mounted). A reader given none was not told that it
-/// has peers, and answers no part: `"share"` in a question's body is then
-/// a key it does not know, as it was before there were parts.
+/// of its own deployment, which each shows by the secret that every reader
+/// of the deployment was started with (a file, as a Kubernetes Secret is
+/// mounted), and shows without saying it ([`crate::door`]). A reader given
+/// none was not told that it has peers, and answers no part: it does not
+/// know [`WHO`].
 ///
 /// The secret is one line of [`SECRET_LEAST`] bytes or more, none of them
-/// below a space; a reader does not start with another. A request bears it
-/// in one [`PEER`] header: one that bears two bears none, whichever of the
-/// two is the secret. It is held to the reader's own in a time that says
-/// nothing of where the two first differ.
+/// below a space; a reader does not start with another. It is made into
+/// keys when the reader starts, and is not kept.
 ///
-/// The secret is not the asker's token. A part bears that as well, and it
-/// is held to the question as any asker's is: a part reads nothing its
-/// asker may not ask of. The secret keeps a part from being asked by
-/// whoever may ask a question, so that what a part's request says and what
-/// its reply is stay between the readers of one deployment, and need not
-/// be kept as they are from one release to the next.
+/// The secret is not the asker's token, and no reader is sent that by
+/// another. The reader a question was asked of holds it to its token, and
+/// says with each part which workspaces its asker may read
+/// ([`crate::Within::workspaces`]): the part's plan is held to those where
+/// the part is answered, as any question's is. A reader takes that at its
+/// peer's word, so whoever has the secret may read every table of every
+/// reader of the deployment: it is to be kept as a token for every
+/// workspace is.
 ///
 /// A reader that has peers is one of them, and is told from the others by
 /// an id it makes when it starts: random, and its own until it ends. Which
 /// reader answers at an address is said by the id and by nothing of the
 /// address, which a network may lay as it likes: an address that reaches
 /// this reader itself says this reader's id, and two addresses of one
-/// reader say one id ([`Peers::who`]). A reader asks no part of its own
-/// id, and answers none ([`Peers::its_own`]).
+/// reader say one id ([`Peers::who`]). A reader asks no part of its own id:
+/// it would wait for its own part.
 ///
 /// This is the one place that says who may ask a part.
 pub struct Peers {
-    secret: Vec<u8>,
+    door: Arc<Door>,
     /// 32 hex digits, of 16 random bytes.
     id: String,
 }
@@ -1027,17 +1036,13 @@ impl Peers {
         anyhow::ensure!(!secret.is_empty(), "the secret is empty");
         anyhow::ensure!(
             secret.len() >= SECRET_LEAST,
-            "the secret is of fewer than {SECRET_LEAST} bytes, and is not taken: whoever has it may ask the readers for parts of questions, so it is to be as hard to guess as a key (`openssl rand -hex 32` makes one)"
+            "the secret is of fewer than {SECRET_LEAST} bytes, and is not taken: whoever has it may ask the readers for parts of questions of every table, so it is to be as hard to guess as a key (`openssl rand -hex 32` makes one)"
         );
-        // A tab is what a header may bear and a secret may not: it is space, which is not told
-        // from the space around a header's value.
-        anyhow::ensure!(
-            secret.iter().all(|byte| *byte >= b' ') && hyper::header::HeaderValue::from_bytes(secret).is_ok(),
-            "the secret is not what a request's header can bear: it is one line, of no byte below a space and without the byte 127"
-        );
+        // A file of two secrets, or of something else, would be taken for one that no other reader has.
+        anyhow::ensure!(secret.iter().all(|byte| *byte >= b' ' && *byte != 127), "the secret is not one line: it is to have no byte below a space, and not the byte 127");
         let mut id = [0u8; 16];
         aws_lc_rs::rand::fill(&mut id).map_err(|_| anyhow::anyhow!("no random bytes were given for the reader's id among its peers"))?;
-        Ok(Peers { secret: secret.to_vec(), id: id.iter().map(|byte| format!("{byte:02x}")).collect() })
+        Ok(Peers { door: Arc::new(Door::of(secret)?), id: id.iter().map(|byte| format!("{byte:02x}")).collect() })
     }
 
     /// The id this reader made when it started ([`Peers`]).
@@ -1045,44 +1050,19 @@ impl Peers {
         &self.id
     }
 
-    /// What this reader says of itself at [`WHO`], to a request that bears
-    /// the secret: its id and its build ([`build`]). A reader that looks
-    /// its peers up by a name asks it of each address the name answers
-    /// before it asks that address for a part: the one that says the
-    /// asker's own id is the asker, and one of another build would refuse
-    /// every part.
-    pub(crate) fn who(&self) -> String {
-        serde_json::json!({"id": self.id, "build": build()}).to_string()
+    /// What this reader shows its peers with, and holds them to.
+    pub(crate) fn door(&self) -> &Arc<Door> {
+        &self.door
     }
 
-    /// Whether a part whose request bears `asker` in its [`ASKER`] header
-    /// was asked by this very reader. A reader asks no address for a part
-    /// that said the reader's own id; this is for an address that is not
-    /// one reader's, as a balancer's is, behind which a part may come back
-    /// to the reader that asked it. That reader would wait for its own
-    /// part while the part waits for the place its question has.
-    pub(crate) fn its_own(&self, asker: Option<&[u8]>) -> bool {
-        asker.is_some_and(|asker| asker.trim_ascii() == self.id.as_bytes())
-    }
-
-    /// The secret as a request for a part bears it, in its [`PEER`]
-    /// header: what a reader that asks sends with each part it asks for
-    /// ([`crate::asking`]). Marked so that nothing that writes a request
-    /// out for a log writes it.
-    pub(crate) fn borne(&self) -> hyper::header::HeaderValue {
-        let mut borne = hyper::header::HeaderValue::from_bytes(&self.secret).expect("a secret that a header can bear, as it was held to be when it was read");
-        borne.set_sensitive(true);
-        borne
-    }
-
-    /// Whether a request that bears `borne` in its [`PEER`] header may ask
-    /// a part: it bears the secret.
-    pub(crate) fn admits(&self, borne: Option<&[u8]>) -> bool {
-        let Some(borne) = borne.map(<[u8]>::trim_ascii) else { return false };
-        // One of another length is not the secret, and is told so at once: how long the answer
-        // takes says how long the secret is. Two of one length are held to each other byte by
-        // byte to the last, however early they differ, by the library's own compare for secrets.
-        aws_lc_rs::constant_time::verify_slices_are_equal(borne, &self.secret).is_ok()
+    /// What this reader says of itself at [`WHO`] to a reader that asked
+    /// with `asks`: its id and its build ([`build`]), and that it has the
+    /// secret. A reader asks it of each address that a name of its peers
+    /// answers, and of each peer before it asks that one for a part: the
+    /// one that says the asker's own id is the asker, and one of another
+    /// build would refuse every part.
+    pub(crate) fn who(&self, asks: &crate::door::Asks) -> String {
+        self.door.answers(asks, &self.id, build(), std::time::Instant::now()).to_string()
     }
 }
 
@@ -2278,11 +2258,12 @@ pub(crate) mod tests {
     fn a_part_is_asked_with_the_deployments_secret_and_with_nothing_near_it() {
         // As a file has it, with the end of its line.
         let peers = Peers::of(b"  among the readers of one deployment\n").unwrap();
-        let admits = |borne: &[u8]| peers.admits(Some(borne));
+        // What a reader that was started with `secret` asks with shows that it is one of theirs.
+        let is_one = |peers: &Peers, secret: &[u8]| peers.door().asked(Door::of(secret).unwrap().asks().1.as_bytes()).is_some();
+        let admits = |secret: &[u8]| is_one(&peers, secret);
         assert!(admits(b"among the readers of one deployment"));
-        assert!(admits(b" among the readers of one deployment \t"));
-        // Nothing near it is the secret. One of another length is none, whatever it begins or ends
-        // with: nothing, the secret's first bytes, and the secret with more after it.
+        // Nothing near it is the secret: nothing, the secret's first bytes, and the secret with more
+        // after it.
         let near: [&[u8]; 8] = [
             b"",
             b"a",
@@ -2296,10 +2277,11 @@ pub(crate) mod tests {
         for other in near {
             assert!(!admits(other), "{}", String::from_utf8_lossy(other));
         }
-        assert!(!peers.admits(None));
+        // The secret itself shows nothing, and is none to send.
+        assert!(peers.door().asked(b"among the readers of one deployment").is_none());
         // It is never printed.
         assert_eq!(format!("{peers:?}"), "Peers(a secret)");
-        // No secret, and one a header cannot bear, are no setting: the reader does not start with
+        // No secret, and one that is not a line, are no setting: the reader does not start with
         // them. A tab is a byte below a space wherever it stands in the secret.
         let of_a_length = |with: &str| format!("a secret that is long enough {with} to be one");
         assert!(Peers::of(of_a_length("and is one line").as_bytes()).is_ok());
@@ -2320,7 +2302,7 @@ pub(crate) mod tests {
         let (kept, named): (&[u8], &[u8]) = (b"kept in a file, as a deployment keeps its secret", b"named by the environment, where the reader was given none");
         std::fs::write(&path, [kept, b"\n"].concat()).unwrap();
         std::fs::write(&other, [named, b"\n"].concat()).unwrap();
-        let admitted = |given: Option<&std::path::Path>, of_the_environment: Option<&std::path::Path>, borne: &[u8]| Peers::named(given, of_the_environment).unwrap().is_some_and(|peers| peers.admits(Some(borne)));
+        let admitted = |given: Option<&std::path::Path>, of_the_environment: Option<&std::path::Path>, borne: &[u8]| Peers::named(given, of_the_environment).unwrap().is_some_and(|peers| is_one(&peers, borne));
         assert!(admitted(Some(&path), None, kept) && !admitted(Some(&path), None, &[kept, b" and more"].concat()));
         assert!(admitted(Some(&path), Some(&other), kept) && !admitted(Some(&path), Some(&other), named));
         assert!(admitted(None, Some(&other), named) && !admitted(None, Some(&other), kept));

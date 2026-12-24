@@ -991,7 +991,7 @@ change.
 | 503 | `catalog` | the catalog could not be reached to find or read a table the question names; ask again (`Retry-After: 1`). Tables the reader has read are answered for meanwhile, from the last version it saw |
 | 503 | `store` | a read from the store failed, after as many tries as the store's client makes; nothing is wrong with the question: ask again (`Retry-After: 1`) |
 | 503 | `peer` | a reader that answered a part of the question was lost when some of the part had been taken, and rows of the answer had been sent: said in the last line of an answer sent as lines of JSON, with the reader and the part. Ask again. An answer sent whole does not fail so: the reader answers it again by itself |
-| 403, 409 | `part` | the body says `"share"`, which is what the readers of one deployment say to each other and no part of this API ([running.md](running.md#what-readers-say-to-each-other)) |
+| 403, 409 | `part` | asked at `/peer`, where the readers of one deployment ask each other for parts of a question: no part of this API ([running.md](running.md#what-readers-say-to-each-other)) |
 | 504 | `time` | the question ran as long as it may |
 | 507 | `memory` | the question needs more than questions may hold; or its answer, asked for whole, is of more bytes than the reader holds of one (`--max-answer-bytes`): ask for fewer rows or columns. The words say which, but where a step that would have written rows to disk was refused more memory: they may be that step's own then (`Resources exhausted: Memory Exhausted while SpillPool (DiskManager is disabled)`), and mean that the questions together, or the reader, hold as much as they may. Go by the kind |
 | 500 | `failed` | the reader itself failed |

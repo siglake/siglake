@@ -15,8 +15,11 @@
 //!   all planning, and asked after, the peers would begin when the asked
 //!   reader had done. Each is told the instant the question was asked and
 //!   the version the reader holds of the table, with the digest of its
-//!   list ([`crate::shared::Sent`]), and bears the deployment's secret and
-//!   the `Authorization` the question came with, as it came.
+//!   list ([`crate::shared::Sent`]), and which workspaces the question's
+//!   asker may read, whose token this reader held it to and sends to
+//!   nobody. Before it is told any of that, a peer has shown that it is a
+//!   reader of this one's deployment, and what is said then is sealed for
+//!   it, as its reply is for this reader ([`crate::door`]).
 //! - A peer's reply begins when its part is planned ([`Coming::begun`]):
 //!   the part's columns, the terms it was planned on and the words of its
 //!   cut. The reader waits for every reply to begin, and holds each to its
@@ -109,8 +112,9 @@ use serde_json::{json, Value};
 use siglake_client::config::Resolved;
 use siglake_client::http::{Client, Reply, Target};
 
-use crate::forms::{Form, PART_ENDED, PART_ROWS, PART_THERE};
-use crate::shared::{At, Kind, Peers, Sent, ASKER, CUT, MOST_PARTS, PART_OVER, PEER, TERMS, WHO};
+use crate::door::{Door, Opens, Shown};
+use crate::forms::{PART_ENDED, PART_ROWS, PART_THERE};
+use crate::shared::{At, Kind, Peers, Sent, CUT, MOST_PARTS, PART_OVER, PEER, SEALED, TAKES_PARTS, TERMS, WHO};
 
 /// How long a peer that gave no part of a question is left out of the
 /// questions that follow: asked again then, it is found to answer or not.
@@ -193,10 +197,10 @@ pub struct Asks {
     /// this reader was started with, or those the last lookup of their
     /// name left ([`Asks::looked_up`]).
     peers: Mutex<Vec<Arc<Peer>>>,
-    /// The deployment's secret, as each request for a part bears it.
-    secret: HeaderValue,
-    /// This reader's own id, as each request for a part bears it.
-    id: HeaderValue,
+    /// What it shows its peers with, and holds them to.
+    door: Arc<Door>,
+    /// This reader's own id: what says it is no peer.
+    id: String,
     /// A question forecast to read fewer bytes than this is one reader's.
     floor: u64,
     /// How long a peer that gave no part is left out.
@@ -326,6 +330,19 @@ enum Not {
     Build(String),
     /// What answers there does not say which reader it is: its status.
     NoPeer(u16),
+    /// What answers there says that it is a reader, and does not show that
+    /// it has the deployment's secret.
+    NotShown,
+}
+
+/// Why a reader has not shown which reader it is.
+enum NotMet {
+    /// Nothing of a reply came, or not all of it.
+    Failed(siglake_client::failure::Failure),
+    /// It did not say: its status, and its words.
+    Said(u16, Vec<u8>),
+    /// What it said does not show that it has the deployment's secret.
+    NotShown,
 }
 
 impl fmt::Display for Not {
@@ -335,6 +352,7 @@ impl fmt::Display for Not {
             Not::NotReady => f.write_str("not ready"),
             Not::Build(build) => write!(f, "of the build [{build}]"),
             Not::NoPeer(status) => write!(f, "no reader of this deployment answers there: {status}"),
+            Not::NotShown => f.write_str("what answers there does not show that it has this deployment's secret"),
         }
     }
 }
@@ -376,7 +394,7 @@ impl Asks {
     /// the client reaches them, which for a test is in its own process.
     pub(crate) fn of(clients: Vec<(String, Client)>, peers: &Peers, floor: u64, left_out: Duration) -> Asks {
         let peers_of = clients.into_iter().map(|(said, client)| Peer::new(said, String::new(), client)).collect();
-        Asks { peers: Mutex::new(peers_of), secret: peers.borne(), id: borne(peers.id()), floor, left_out, silent: None, named: None, counts: Counts::default() }
+        Asks { peers: Mutex::new(peers_of), door: peers.door().clone(), id: peers.id().to_string(), floor, left_out, silent: None, named: None, counts: Counts::default() }
     }
 
     /// Of the readers that `name` answers (`http://name:port`), looked up
@@ -393,7 +411,7 @@ impl Asks {
         let target = Target::parse(name).map_err(|failure| anyhow::anyhow!("the peers' name: {}", failure.message))?;
         anyhow::ensure!(
             !target.https,
-            "the peers' name is looked up and each reader behind it is asked at its own address, which no certificate is for: give it as http://name:port, and where what readers say to each other is to be kept from the network between them, let what carries it do that (a service mesh's mutual TLS)"
+            "the peers' name is looked up and each reader behind it is asked at its own address, which no certificate is for: give it as http://name:port. What readers say to each other is sealed with what their secret makes, and nothing between them reads it or changes it"
         );
         let (host, port, prefix) = (target.host.clone(), target.port, target.prefix.clone());
         let lookup: Lookup = Arc::new(move || -> Pin<Box<dyn Future<Output = std::io::Result<Vec<String>>> + Send>> {
@@ -412,7 +430,7 @@ impl Asks {
     /// its own, and nothing passes a wire.
     pub(crate) fn by(said: String, lookup: Lookup, reach: Reach, peers: &Peers, floor: u64, left_out: Duration) -> Asks {
         let named = Named { said, lookup, reach, looked: Default::default(), failed: AtomicU64::new(0) };
-        Asks { peers: Mutex::new(Vec::new()), secret: peers.borne(), id: borne(peers.id()), floor, left_out, silent: None, named: Some(named), counts: Counts::default() }
+        Asks { peers: Mutex::new(Vec::new()), door: peers.door().clone(), id: peers.id().to_string(), floor, left_out, silent: None, named: Some(named), counts: Counts::default() }
     }
 
     /// Begin looking the peers' name up: now, and every
@@ -528,7 +546,8 @@ impl Asks {
     }
 
     /// Which reader answers at `address`, by what it says at [`WHO`] to a
-    /// request that bears the deployment's secret: its id and its build.
+    /// reader that shows that it has the deployment's secret, and shows
+    /// itself: its id and its build.
     async fn who(&self, named: &Named, address: &str) -> Said {
         match (named.reach)(address) {
             Ok(client) => self.who_is(client).await,
@@ -539,28 +558,30 @@ impl Asks {
     /// The same of the reader that `client` reaches. One small request, on
     /// a connection of its own, as a part's is.
     async fn who_is(&self, client: Client) -> Said {
-        let asked = client.bearing(HeaderName::from_static(PEER), self.secret.clone());
-        let said = async {
-            let mut reply = asked.send(hyper::Method::GET, WHO, None, None, false).await.map_err(|_| Not::Away)?;
-            match reply.status {
-                200 => {}
-                503 => return Err(Not::NotReady),
-                other => return Err(Not::NoPeer(other)),
-            }
-            let said = reply.collect(MOST_SAID).await.ok().flatten().and_then(|said| serde_json::from_slice::<Value>(&said).ok());
-            let of = |key: &str| Some(said.as_ref()?.get(key)?.as_str()?.to_string());
-            match (of("id"), of("build")) {
-                (Some(id), Some(build)) if !id.is_empty() => Ok((id, build)),
-                _ => Err(Not::NoPeer(200)),
-            }
-        };
-        match tokio::time::timeout(SAID_WITHIN, said).await {
-            Ok(Ok((id, _))) if id.as_bytes() == self.id.as_bytes() => Said::Itself,
-            Ok(Ok((_, build))) if build != crate::shared::build() => Said::No(Not::Build(build)),
-            Ok(Ok((id, _))) => Said::Peer { id, client },
-            Ok(Err(why)) => Said::No(why),
-            Err(_) => Said::No(Not::Away),
+        match tokio::time::timeout(SAID_WITHIN, self.met(&client, &format!("{WHO}?{TAKES_PARTS}"))).await {
+            Ok(Ok((_, shown))) if shown.id == self.id => Said::Itself,
+            Ok(Ok((_, shown))) if shown.build != crate::shared::build() => Said::No(Not::Build(shown.build)),
+            Ok(Ok((_, shown))) => Said::Peer { id: shown.id, client },
+            Ok(Err(NotMet::Said(503, _))) => Said::No(Not::NotReady),
+            Ok(Err(NotMet::Said(other, _))) => Said::No(Not::NoPeer(other)),
+            Ok(Err(NotMet::NotShown)) => Said::No(Not::NotShown),
+            Ok(Err(NotMet::Failed(_))) | Err(_) => Said::No(Not::Away),
         }
+    }
+
+    /// Asks the reader that `client` reaches which it is, `at` the readers'
+    /// own path, and holds what it says to the deployment's secret: the
+    /// bytes this reader asked with, and what the other has shown. Neither
+    /// has said anything to the other then but which reader it is.
+    async fn met(&self, client: &Client, at: &str) -> std::result::Result<(crate::door::Asks, Shown), NotMet> {
+        let (asks, borne) = self.door.asks();
+        let mut reply = client.bearing(HeaderName::from_static(PEER), header(&borne)).send(hyper::Method::GET, at, None, None, false).await.map_err(NotMet::Failed)?;
+        if reply.status != 200 {
+            return Err(NotMet::Said(reply.status, reply.first(MOST_SAID).await));
+        }
+        let said = reply.collect(MOST_SAID).await.map_err(NotMet::Failed)?;
+        let shown = said.and_then(|said| self.door.shown(&asks, &serde_json::from_slice::<Value>(&said).ok()?));
+        Ok((asks, shown.ok_or(NotMet::NotShown)?))
     }
 
     /// The peers that `looked` leaves, in the place of those there were,
@@ -699,7 +720,7 @@ impl Asks {
                 match asks.who_is(peer.client.clone()).await {
                     // Whichever reader it is: a peer named by its address is the one its
                     // operator named, and what it does not answer it refuses.
-                    Said::Itself | Said::Peer { .. } | Said::No(Not::Build(_) | Not::NoPeer(_)) => break,
+                    Said::Itself | Said::Peer { .. } | Said::No(Not::Build(_) | Not::NoPeer(_) | Not::NotShown) => break,
                     Said::No(Not::Away | Not::NotReady) => {}
                 }
             }
@@ -710,7 +731,8 @@ impl Asks {
     }
 
     /// Ask `peer` for part `part` of `of` of the question `asking` says,
-    /// asked at `asked_ns` with its tables at `versions`. The asking is
+    /// asked at `asked_ns` with its tables at `versions`: once it has shown
+    /// that it is a peer, each time, on a connection of its own. The asking is
     /// begun here and goes on by itself; let go of, it ends, and with it
     /// the peer's work on the part. It is the question's work, as a scan's
     /// reading is ([`crate::whose`]), and what is held of the reply is
@@ -718,11 +740,7 @@ impl Asks {
     /// ([`Read`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ask(self: &Arc<Self>, peer: &Arc<Peer>, asking: &Asking<'_>, part: usize, of: usize, asked_ns: i64, versions: &BTreeMap<String, At>, room: &Arc<dyn MemoryPool>) -> Asked {
-        let mut client = peer.client.bearing(HeaderName::from_static(PEER), self.secret.clone()).bearing(HeaderName::from_static(ASKER), self.id.clone());
-        if let Some(bears) = asking.bears {
-            client = client.bearing(hyper::header::AUTHORIZATION, bears.clone());
-        }
-        let mut body = json!({"query": asking.sql, "share": Sent::said(part, of, asked_ns, versions)});
+        let mut body = json!({"query": asking.sql, "share": Sent::said(part, of, asked_ns, versions), "workspaces": asking.workspaces});
         // The time the question has left is the part's, and a little more:
         // this reader says when the question's time is over, and lets go of
         // the part then ([`PART_OVER`]).
@@ -733,15 +751,84 @@ impl Asks {
         let (from, asks, silent) = (peer.clone(), self.clone(), self.silent);
         let read = Read::counted(MemoryConsumer::new("a part of the question from a peer").register(room));
         let reply = tokio::spawn(crate::whose::done_for_this(async move {
-            let mut reply = heard(silent, client.send(hyper::Method::POST, "/api/v1/sql", None, Some(body.to_string().into_bytes()), false)).await?.map_err(NoPart::failed)?;
-            if reply.status != 200 || reply.content_type() != Form::Part.content_type() {
-                let said = heard(silent, reply.first(MOST_SAID)).await?;
-                let kind = serde_json::from_slice::<Value>(&said).ok().and_then(|said| Some(said.get("kind")?.as_str()?.to_string())).unwrap_or_default();
-                return Err(NoPart::said(reply.status, &kind, format!("it replied {} {}: {}", reply.status, reply.content_type(), String::from_utf8_lossy(&said).trim())));
+            let client = &from.client;
+            let (met, shown) = heard(silent, asks.met(client, WHO)).await?.map_err(NoPart::not_met)?;
+            if shown.id == asks.id {
+                return Err(NoPart::of(Lacks::Version, "it is this reader itself"));
+            }
+            if shown.build != crate::shared::build() {
+                return Err(NoPart::of(Lacks::Version, format!("it is of the build [{}], and this reader of [{}]", shown.build, crate::shared::build())));
+            }
+            let (borne, sealed, opens) = asks.door.seals(&met, &shown, body.to_string().as_bytes());
+            drop(body);
+            let reply = heard(silent, client.bearing(HeaderName::from_static(PEER), header(&borne)).send(hyper::Method::POST, WHO, None, Some(sealed), false)).await?.map_err(NoPart::failed)?;
+            // It has shown that it is a peer: one that does not know now what it gave then is another.
+            if reply.status == 403 {
+                return Err(NoPart::of(Lacks::Version, "one reader said which it is, and another was sent the part: an address is to be one reader's, and not one that is shared out between several"));
+            }
+            let mut reply = Opening::of(reply, opens, silent).await?;
+            if reply.status() != 200 {
+                let said = reply.first(MOST_SAID).await?;
+                return Err(NoPart::said(reply.status(), &kind_of(&said), format!("it replied {}: {}", reply.status(), String::from_utf8_lossy(&said).trim())));
             }
             Coming::begun(from, asks, part, of, reply, read).await
         }));
         Asked { peer: peer.clone(), part, reply: Ended(reply) }
+    }
+}
+
+/// The kind that a refusal says of itself.
+fn kind_of(said: &[u8]) -> String {
+    serde_json::from_slice::<Value>(said).ok().and_then(|said| Some(said.get("kind")?.as_str()?.to_string())).unwrap_or_default()
+}
+
+/// A peer's reply, opened as it comes ([`crate::door`]).
+struct Opening {
+    reply: Reply,
+    opens: Opens,
+    /// How long the peer may give nothing of it.
+    silent: Option<Duration>,
+}
+
+impl Opening {
+    /// `reply`, where it is one that a peer sealed. One that is not is
+    /// nobody's word: its status and its words say why there is no part, and
+    /// nothing of the question.
+    async fn of(mut reply: Reply, opens: Opens, silent: Option<Duration>) -> std::result::Result<Opening, NoPart> {
+        if reply.content_type() == SEALED {
+            return Ok(Opening { reply, opens, silent });
+        }
+        let said = heard(silent, reply.first(MOST_SAID)).await?;
+        Err(NoPart::unsealed(reply.status, &said))
+    }
+
+    fn status(&self) -> u16 {
+        self.reply.status
+    }
+
+    /// What came next, opened: nothing yet, where what came is not a whole
+    /// piece. `None`: the reply has ended.
+    async fn chunk(&mut self) -> std::result::Result<Option<Vec<u8>>, NoPart> {
+        match heard(self.silent, self.reply.chunk()).await?.map_err(NoPart::failed)? {
+            Some(bytes) => {
+                let mut plain = Vec::with_capacity(bytes.len());
+                self.opens.take(self.reply.status.to_string().as_bytes(), &bytes, &mut plain).map_err(NoPart::peers)?;
+                Ok(Some(plain))
+            }
+            None if self.opens.whole() => Ok(None),
+            None => Err(NoPart::peers("the reply was cut short within what its reader sealed".to_string())),
+        }
+    }
+
+    /// The first bytes of it, `most` at the most.
+    async fn first(&mut self, most: usize) -> std::result::Result<Vec<u8>, NoPart> {
+        let mut first = Vec::new();
+        while first.len() < most {
+            let Some(more) = self.chunk().await? else { break };
+            first.extend_from_slice(&more);
+        }
+        first.truncate(most);
+        Ok(first)
     }
 }
 
@@ -770,9 +857,9 @@ fn among(those: &[Arc<Peer>], peer: &Arc<Peer>) -> bool {
     those.iter().any(|other| Arc::ptr_eq(other, peer))
 }
 
-/// `id`, as a request's header bears it.
-fn borne(id: &str) -> HeaderValue {
-    HeaderValue::from_str(id).expect("an id of hex digits")
+/// What a request bears to show who sends it, as its header has it.
+fn header(borne: &str) -> HeaderValue {
+    HeaderValue::from_str(borne).expect("hex digits, and a dot between them")
 }
 
 /// `those` with commas between them, or that there are none.
@@ -784,11 +871,11 @@ fn listed(those: &[String]) -> String {
 }
 
 /// What a question is asked of the peers with, beside what the reader
-/// makes of it: its words as they came, what its request bore to say who
-/// asks, and when it is given up.
+/// makes of it: its words as they came, the workspaces whose tables its
+/// asker may read (none said, every one's), and when it is given up.
 pub(crate) struct Asking<'a> {
     pub(crate) sql: &'a str,
-    pub(crate) bears: Option<&'a HeaderValue>,
+    pub(crate) workspaces: Option<&'a [String]>,
     pub(crate) until: Option<tokio::time::Instant>,
 }
 
@@ -913,6 +1000,25 @@ impl NoPart {
             _ => Lacks::Answer,
         };
         NoPart::of(lacks, failure.message)
+    }
+
+    /// Why there is no part of a reader that has not shown which it is.
+    fn not_met(why: NotMet) -> NoPart {
+        match why {
+            NotMet::Failed(failure) => NoPart::failed(failure),
+            NotMet::Said(status, said) => NoPart::unsealed(status, &said),
+            NotMet::NotShown => NoPart::of(Lacks::Secret, "what answers there does not show that it has this deployment's secret"),
+        }
+    }
+
+    /// What was said with `status` and was not sealed: by a peer that did
+    /// not open what it was sent, or by something else that answers in its
+    /// place. Whatever it says is wrong is taken to be a lack of the peer's,
+    /// and its words are written so that they are one line of a log.
+    fn unsealed(status: u16, said: &[u8]) -> NoPart {
+        let why = NoPart::said(status, &kind_of(said), format!("it replied {status}: {:?}", String::from_utf8_lossy(said).trim()));
+        let lacks = if why.lacks.is_the_questions() { Lacks::Answer } else { why.lacks };
+        NoPart { lacks, ..why }
     }
 
     /// What the peer said went wrong, of the kind it said, with the status
@@ -1365,7 +1471,7 @@ pub(crate) struct Coming {
     asks: Arc<Asks>,
     pub(crate) part: usize,
     pub(crate) of: usize,
-    reply: Reply,
+    reply: Opening,
     read: Read,
     /// The part's columns as the reply says them.
     pub(crate) schema: SchemaRef,
@@ -1383,21 +1489,20 @@ impl Coming {
     /// of `of`, read as far as the first of its Arrow stream: the columns,
     /// and beside them the terms and the cut. `Err` says why there is no
     /// such beginning.
-    async fn begun(from: Arc<Peer>, asks: Arc<Asks>, part: usize, of: usize, mut reply: Reply, mut read: Read) -> std::result::Result<Coming, NoPart> {
+    async fn begun(from: Arc<Peer>, asks: Arc<Asks>, part: usize, of: usize, mut reply: Opening, mut read: Read) -> std::result::Result<Coming, NoPart> {
         let schema = loop {
             if let Some(schema) = read.schema() {
                 break schema;
             }
-            match heard(asks.silent, reply.chunk()).await? {
-                Ok(Some(bytes)) => read.take(&bytes)?,
-                Ok(None) => {
+            match reply.chunk().await? {
+                Some(bytes) => read.take(&bytes)?,
+                None => {
                     return Err(match read.end() {
                         Ok(Whole::No { kind, error }) => NoPart::said(200, &kind, format!("{error} ({kind})")),
                         Ok(Whole::Yes) => NoPart::peers("the reply ended before the part's columns came"),
                         Err(why) => NoPart::peers(why),
                     })
                 }
-                Err(failure) => return Err(NoPart::failed(failure)),
             }
         };
         let beside = |key: &str| schema.metadata().get(key).cloned().ok_or_else(|| format!("the reply does not say {key} beside its columns"));
@@ -1420,16 +1525,15 @@ impl Coming {
             if self.whole {
                 return Ok(None);
             }
-            match heard(self.asks.silent, self.reply.chunk()).await? {
-                Ok(Some(bytes)) => self.read.take(&bytes)?,
-                Ok(None) => match self.read.end()? {
+            match self.reply.chunk().await? {
+                Some(bytes) => self.read.take(&bytes)?,
+                None => match self.read.end()? {
                     Whole::Yes => {
                         self.whole = true;
                         self.took = Some(self.read.took().cloned().unwrap_or(Value::Null));
                     }
                     Whole::No { kind, error } => return Err(NoPart::said(200, &kind, format!("{error} ({kind})"))),
                 },
-                Err(failure) => return Err(NoPart::failed(failure)),
             }
         }
     }
@@ -1685,7 +1789,8 @@ mod tests {
     use siglake_client::http::{Fault, Handed, Takes};
 
     use super::*;
-    use crate::forms::Written;
+    use crate::door::tests::a_peer;
+    use crate::forms::{Form, Written};
 
     /// A part's reply as a reader writes one: its frames, each as it is
     /// handed to the wire, and the batches of rows it carries. Two batches
@@ -1763,23 +1868,19 @@ mod tests {
         assert!(read.schema().is_some() && read.next().is_none());
     }
 
-    /// What a part is asked with, the deployment's secret and whatever
-    /// its question came with, is not written out where the things that
-    /// hold them are.
+    /// The deployment's secret is not written out where the things that
+    /// were made of it are.
     #[test]
     fn what_a_part_is_asked_with_is_not_shown_where_it_is_written_of() {
-        let secret = "what the readers of the tests were all started with";
-        let peers = Peers::of(secret.as_bytes()).unwrap();
-        let borne = peers.borne();
-        assert!(borne.is_sensitive() && borne.as_bytes() == secret.as_bytes());
-        let asks = Asks::of(Vec::new(), &peers, 0, LEFT_OUT);
-        let token = "a-token-nobody-is-to-read";
-        let came = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
-        let bears = crate::Bears::of(&came);
-        assert!(bears.header().is_sensitive() && bears.header().as_bytes() == came.as_bytes());
-        let within = crate::Within { bears: Some(bears.clone()), ..crate::Within::default() };
-        let written = format!("{borne:?} {asks:?} {bears:?} {within:?}");
-        assert!(!written.contains(secret) && !written.contains(token), "{written}");
+        let peers = Peers::of(THEIRS.as_bytes()).unwrap();
+        let written = format!("{peers:?} {:?}", Asks::of(Vec::new(), &peers, 0, LEFT_OUT));
+        assert!(written.contains("a secret") && !written.contains(THEIRS), "{written}");
+    }
+
+    /// A reader of the tests' deployment, whose reply to a part is what
+    /// `answers` gives.
+    fn answering(answers: Takes) -> Takes {
+        a_peer(THEIRS.as_bytes(), "b", crate::shared::build(), answers)
     }
 
     #[test]
@@ -1931,20 +2032,20 @@ mod tests {
     /// `frames` as a part's reply: the first `whole` of them, and then
     /// nothing more, cut short.
     fn replies(frames: Vec<Bytes>, whole: usize) -> Takes {
-        Arc::new(move |_request: hyper::Request<http_body_util::Full<Bytes>>| -> Pin<Box<dyn Future<Output = hyper::Response<Handed>> + Send>> {
+        answering(Arc::new(move |_request: hyper::Request<http_body_util::Full<Bytes>>| -> Pin<Box<dyn Future<Output = hyper::Response<Handed>> + Send>> {
             let frames = frames.clone();
             Box::pin(async move {
                 let cut = (whole < frames.len()).then(|| Err(Fault::from("cut by the test")));
                 let parts = frames.into_iter().take(whole).map(|frame| Ok(Frame::data(frame))).chain(cut);
                 let body = http_body_util::StreamBody::new(futures::stream::iter(parts));
-                hyper::Response::builder().status(200).header("content-type", Form::Part.content_type()).body(BodyExt::boxed_unsync(body)).unwrap()
+                hyper::Response::new(BodyExt::boxed_unsync(body))
             })
-        })
+        }))
     }
 
     /// The readers of a test, who ask what `takes` answers.
     fn asks(takes: Takes) -> Arc<Asks> {
-        let peers = Peers::of(b"what the readers of the tests were all started with").unwrap();
+        let peers = Peers::of(THEIRS.as_bytes()).unwrap();
         Arc::new(Asks::of(vec![("a reader of the test".to_string(), Client::within(takes, None))], &peers, 0, Duration::from_secs(60)))
     }
 
@@ -1964,7 +2065,7 @@ mod tests {
     /// where `at_their_ends`.
     async fn part_as(asks: &Arc<Asks>, here: Vec<RecordBatch>, columns: Option<SchemaRef>, at_their_ends: bool) -> (std::result::Result<PartExec, String>, Arc<Divided>) {
         let peer = asks.at_hand().remove(0);
-        let asking = Asking { sql: "select 1", bears: None, until: None };
+        let asking = Asking { sql: "select 1", workspaces: None, until: None };
         let coming = asks.ask(&peer, &asking, 1, 2, 0, &BTreeMap::new(), &unbounded()).begun().await.map_err(|none| none.why);
         let divided = Arc::new(Divided::of(2, if at_their_ends { Kind::Sorted } else { Kind::States }, at_their_ends));
         let ran: Here = Arc::new(move |_task: Arc<TaskContext>| -> Pin<Box<dyn Future<Output = Result<SendableRecordBatchStream>> + Send>> {
@@ -2106,7 +2207,8 @@ mod tests {
     }
 
     /// What takes a request in place of a connection and answers it with
-    /// the status `status` and `said`, as a reader that gives no part.
+    /// the status `status` and `said`, as a reader that gives no part, and
+    /// as something that is no reader.
     fn says(status: u16, said: &'static str) -> Takes {
         Arc::new(move |_request: hyper::Request<http_body_util::Full<Bytes>>| -> Pin<Box<dyn Future<Output = hyper::Response<Handed>> + Send>> {
             Box::pin(async move {
@@ -2118,7 +2220,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_peer_is_left_out_for_what_it_lacks_and_not_for_a_mistake_of_the_askers() {
-        let asking = Asking { sql: "select 1", bears: None, until: None };
+        let asking = Asking { sql: "select 1", workspaces: None, until: None };
         for (status, said, questions) in [
             // The question's own: this reader finds the same in its own part.
             (400, r#"{"error":"the question does not hold: no column of that name","kind":"question"}"#, true),
@@ -2132,13 +2234,19 @@ mod tests {
             (400, "no words of a reader's", false),
             (400, r#"{"kind":7}"#, false),
         ] {
-            let asks = asks(says(status, said));
-            let peer = asks.at_hand().remove(0);
-            let none = asks.ask(&peer, &asking, 1, 2, 0, &BTreeMap::new(), &unbounded()).begun().await.err().expect("no part");
-            assert!(none.why.contains(&format!("it replied {status} application/json")) && none.why.contains(said), "{none}");
+            let asks_it = asks(answering(says(status, said)));
+            let peer = asks_it.at_hand().remove(0);
+            let none = asks_it.ask(&peer, &asking, 1, 2, 0, &BTreeMap::new(), &unbounded()).begun().await.err().expect("no part");
+            assert_eq!(none.why, format!("it replied {status}: {said}"));
             assert_eq!(none.lacks.is_the_questions(), questions, "{none}");
-            asks.gave_none(&peer, &none);
-            assert_eq!(asks.at_hand().len(), usize::from(questions), "{none}");
+            asks_it.gave_none(&peer, &none);
+            assert_eq!(asks_it.at_hand().len(), usize::from(questions), "{none}");
+            // The same said by whatever answers in the place of a peer that has shown which it is, and not
+            // sealed: that is no word of a peer's, and nothing is taken to be the question's for it.
+            let (shows, stands_in) = (answering(says(status, said)), says(status, said));
+            let asks_it = asks(Arc::new(move |request: hyper::Request<http_body_util::Full<Bytes>>| if request.method() == hyper::Method::GET { shows(request) } else { stands_in(request) }));
+            let none = asks_it.ask(&asks_it.at_hand().remove(0), &asking, 1, 2, 0, &BTreeMap::new(), &unbounded()).begun().await.err().expect("no part");
+            assert!(!none.lacks.is_the_questions() && none.why.starts_with(&format!("it replied {status}: \"")), "{none}");
         }
         // And so of a reply that began as a part's and says what went wrong where its rows would be.
         let (frames, _) = reply();
@@ -2160,7 +2268,7 @@ mod tests {
     #[tokio::test]
     async fn a_part_there_is_no_room_for_is_refused_as_a_step_of_the_plan_is() {
         let (frames, batches) = reply_of(9);
-        let asking = Asking { sql: "select 1", bears: None, until: None };
+        let asking = Asking { sql: "select 1", workspaces: None, until: None };
         // Room for the beginning of the reply and not for all that waits, and for not even that.
         let (first, last): (usize, usize) = (frames[0].len(), batches.iter().map(get_record_batch_memory_size).sum());
         for (room, begins) in [(first + last / 2, true), (first / 2, false)] {
@@ -2195,7 +2303,7 @@ mod tests {
     #[tokio::test]
     async fn the_parts_run_in_the_place_of_peers_are_planned_one_after_another() {
         let (frames, batches) = reply();
-        let asking = Asking { sql: "select 1", bears: None, until: None };
+        let asking = Asking { sql: "select 1", workspaces: None, until: None };
         // Each reply ends after its columns.
         let asks = asks(replies(frames, 1));
         let peer = asks.at_hand().remove(0);
@@ -2236,7 +2344,7 @@ mod tests {
     /// and then nothing, without an end. Without `begins` nor does the
     /// reply begin.
     fn stops(frames: Vec<Bytes>, after: Duration, begins: bool) -> Takes {
-        Arc::new(move |_request: hyper::Request<http_body_util::Full<Bytes>>| -> Pin<Box<dyn Future<Output = hyper::Response<Handed>> + Send>> {
+        answering(Arc::new(move |_request: hyper::Request<http_body_util::Full<Bytes>>| -> Pin<Box<dyn Future<Output = hyper::Response<Handed>> + Send>> {
             let frames = frames.clone();
             Box::pin(async move {
                 if !begins {
@@ -2247,9 +2355,9 @@ mod tests {
                     Ok::<_, Fault>(Frame::data(frame))
                 });
                 let body = http_body_util::StreamBody::new(coming.chain(futures::stream::pending()));
-                hyper::Response::builder().status(200).header("content-type", Form::Part.content_type()).body(BodyExt::boxed_unsync(body)).unwrap()
+                hyper::Response::new(BodyExt::boxed_unsync(body))
             })
-        })
+        }))
     }
 
     /// A peer of which nothing comes is waited for as long as one may be
@@ -2265,12 +2373,14 @@ mod tests {
         };
         let ((frames, batches), there) = (reply(), crate::forms::frame_of_one_there());
         let (soon, here) = (Duration::from_millis(500), vec![batches[1].clone()]);
-        // No reply at all, and one that began and says nothing: there is no part to put in the plan.
-        for begins in [false, true] {
-            let (asks, began) = (asks(stops(Vec::new(), soon, begins)), tokio::time::Instant::now());
+        // One that does not say which reader it is, no reply at all, and one that began and says nothing:
+        // there is no part to put in the plan.
+        let nothing: Takes = Arc::new(|_| Box::pin(std::future::pending()));
+        for says_nothing in [nothing, stops(Vec::new(), soon, false), stops(Vec::new(), soon, true)] {
+            let (asks, began) = (asks(says_nothing), tokio::time::Instant::now());
             let why = part_of(&asks, here.clone()).await.0.unwrap_err();
             assert!(why.contains("nothing came of it for 3 s"), "{why}");
-            assert_eq!(began.elapsed(), silent, "the reply began: {begins}");
+            assert_eq!(began.elapsed(), silent);
         }
         // One that says for a minute that it is there, and then has the columns, is waited for; and then for
         // its rows, until it says nothing for that long: the part is run here.
@@ -2324,18 +2434,16 @@ mod tests {
             // Not ready, silent, and there again, as the test says.
             let (state, asked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
             let takes: Takes = {
-                let (state, asked) = (state.clone(), asked.clone());
+                let (state, asked, there) = (state.clone(), asked.clone(), answering(says(500, "")));
                 Arc::new(move |request: hyper::Request<http_body_util::Full<Bytes>>| -> Pin<Box<dyn Future<Output = hyper::Response<Handed>> + Send>> {
-                    assert_eq!(request.uri().path(), WHO);
+                    // Whether it answers parts, and not only which reader it is.
+                    assert_eq!(request.uri().path_and_query().unwrap().as_str(), "/peer?parts");
                     asked.fetch_add(1, Relaxed);
-                    let state = state.load(Relaxed);
-                    Box::pin(async move {
-                        if state == 1 {
-                            std::future::pending::<()>().await;
-                        }
-                        let (status, said) = if state == 0 { (503, String::new()) } else { (200, json!({"id": "b", "build": crate::shared::build()}).to_string()) };
-                        hyper::Response::builder().status(status).body(BodyExt::boxed_unsync(BodyExt::map_err(http_body_util::Full::new(Bytes::from(said)), Fault::from))).unwrap()
-                    })
+                    match state.load(Relaxed) {
+                        0 => says(503, "")(request),
+                        1 => Box::pin(std::future::pending()),
+                        _ => there(request),
+                    }
                 })
             };
             let asks = Arc::new(Asks::of(vec![("a reader of the test".to_string(), Client::within(takes, None))], &peers, 0, every));
@@ -2388,6 +2496,101 @@ mod tests {
         assert_eq!(Lacks::ALL.into_iter().filter(|lacks| !lacks.words_are_told()).collect::<Vec<_>>(), [Lacks::Question, Lacks::Memory, Lacks::Secret, Lacks::Time, Lacks::Answer]);
     }
 
+    /// Every byte of the requests that came by `takes` and of its replies,
+    /// a connection's as one, is put in what this gives with it; and each
+    /// reply's body, of the requests of the method `of`, is first changed by
+    /// `changes`.
+    #[allow(clippy::type_complexity)]
+    fn between(takes: Takes, of: hyper::Method, changes: impl Fn(Vec<u8>) -> Vec<u8> + Send + Sync + 'static) -> (Takes, Arc<Mutex<Vec<(hyper::Method, Vec<u8>, Vec<u8>)>>>) {
+        let (passed, changes) = (Arc::new(Mutex::new(Vec::new())), Arc::new(changes));
+        let (keeps, whole) = (passed.clone(), |body: Vec<u8>| BodyExt::boxed_unsync(BodyExt::map_err(http_body_util::Full::new(Bytes::from(body)), Fault::from)));
+        let takes: Takes = Arc::new(move |request: hyper::Request<http_body_util::Full<Bytes>>| -> Pin<Box<dyn Future<Output = hyper::Response<Handed>> + Send>> {
+            let (takes, keeps, changes, of) = (takes.clone(), keeps.clone(), changes.clone(), of.clone());
+            Box::pin(async move {
+                let (head, body) = request.into_parts();
+                let body = body.collect().await.unwrap().to_bytes();
+                let (method, sent) = (head.method.clone(), [format!("{head:?}").as_bytes(), &body[..]].concat());
+                let (head, reply) = takes(hyper::Request::from_parts(head, http_body_util::Full::new(body))).await.into_parts();
+                let reply = reply.collect().await.unwrap().to_bytes().to_vec();
+                let reply = if method == of { changes(reply) } else { reply };
+                keeps.lock().unwrap().push((method, sent, [format!("{head:?}").as_bytes(), &reply[..]].concat()));
+                hyper::Response::from_parts(head, whole(reply))
+            })
+        });
+        (takes, passed)
+    }
+
+    /// Whoever answers in a peer's place without the deployment's secret
+    /// is told nothing but that a reader asks which reader it is: no word of
+    /// a question, nothing of what its asker may read, and no secret.
+    #[tokio::test]
+    async fn nothing_is_said_to_what_does_not_show_that_it_is_a_peer() {
+        let (some, build) = (["a-workspace".to_string()], crate::shared::build());
+        let asking = Asking { sql: "select words_of_the_question", workspaces: Some(&some), until: None };
+        let as_a_reader = json!({"id": "b", "build": build, "with": "00".repeat(56), "shows": "00".repeat(32)}).to_string();
+        let strangers: [(&str, Takes); 4] = [
+            ("says that it is a reader, and shows nothing", says(200, Box::leak(as_a_reader.into_boxed_str()))),
+            ("says what a reader of old said", says(200, r#"{"id": "b", "build": "1"}"#)),
+            ("answers whatever it is asked with rows", says(200, "rows")),
+            ("is a reader of another deployment", a_peer(b"what the readers of another deployment were started with", "b", build, says(200, "rows"))),
+        ];
+        for (what, stranger) in strangers {
+            let (takes, passed) = between(stranger, hyper::Method::PUT, |reply| reply);
+            let asks = asks(takes);
+            let none = asks.ask(&asks.at_hand().remove(0), &asking, 1, 2, 0, &BTreeMap::new(), &unbounded()).begun().await.err().expect("no part");
+            assert_eq!(none.lacks, if what.contains("deployment") { Lacks::Answer } else { Lacks::Secret }, "{what}: {none}");
+            let passed = passed.lock().unwrap();
+            assert!(passed.len() == 1 && passed[0].0 == hyper::Method::GET, "{what}");
+            let sent = String::from_utf8_lossy(&passed[0].1);
+            for kept in [THEIRS, "words_of_the_question", "a-workspace"] {
+                assert!(!sent.contains(kept), "{what}: {sent}");
+            }
+        }
+    }
+
+    /// Whoever carries what two readers say to each other reads none of it
+    /// but that they speak, and changes none of it unseen: a part of which
+    /// one byte was changed, anywhere, is no part.
+    #[tokio::test]
+    async fn what_is_between_two_readers_reads_nothing_and_changes_nothing_unseen() {
+        let some = ["a-workspace".to_string()];
+        let asking = Asking { sql: "select words_of_the_question", workspaces: Some(&some), until: None };
+        let (frames, batches) = reply();
+        let one = |asks: Arc<Asks>| {
+            let asking = Asking { ..asking };
+            async move {
+                let mut coming = asks.ask(&asks.at_hand().remove(0), &asking, 1, 2, 0, &BTreeMap::new(), &unbounded()).begun().await?;
+                let mut rows = Vec::new();
+                while let Some(batch) = coming.next(false).await? {
+                    rows.push(batch);
+                }
+                Ok::<_, NoPart>(rows)
+            }
+        };
+        let (takes, passed) = between(replies(frames.clone(), frames.len()), hyper::Method::PUT, |reply| reply);
+        assert_eq!(one(asks(takes)).await.map(|rows| lines(&rows)), Ok(lines(&batches)));
+        let long = {
+            let passed = passed.lock().unwrap();
+            assert_eq!(passed.iter().map(|(method, ..)| method.as_str()).collect::<Vec<_>>(), ["GET", "POST"]);
+            let all: Vec<u8> = passed.iter().flat_map(|(_, sent, came)| [&sent[..], &came[..]].concat()).collect();
+            for kept in [THEIRS, "words_of_the_question", "a-workspace", "the terms", "service_name", "row_count"] {
+                assert!(!all.windows(kept.len()).any(|bytes| bytes == kept.as_bytes()), "{kept}");
+            }
+            frames.iter().map(|frame| frame.len() + 20).sum::<usize>()
+        };
+        for at in (0..long).step_by(7) {
+            let (takes, _) = between(replies(frames.clone(), frames.len()), hyper::Method::POST, move |mut reply| {
+                reply[at] ^= 1;
+                reply
+            });
+            let none = one(asks(takes)).await.expect_err("a part that was changed");
+            assert!(!none.lacks.is_the_questions(), "byte {at}: {none}");
+        }
+        // Nor does it end sooner than its reader ended it.
+        let (takes, _) = between(replies(frames.clone(), frames.len()), hyper::Method::POST, move |reply| reply[..long - frames[3].len() - 20].to_vec());
+        assert!(one(asks(takes)).await.is_err());
+    }
+
     #[tokio::test]
     async fn a_part_is_told_the_time_its_question_has_left_and_a_little_more() {
         let (frames, _) = reply();
@@ -2395,23 +2598,25 @@ mod tests {
         let told: Arc<Mutex<Vec<Value>>> = Arc::default();
         let takes: Takes = {
             let told = told.clone();
-            Arc::new(move |request: hyper::Request<http_body_util::Full<Bytes>>| -> Pin<Box<dyn Future<Output = hyper::Response<Handed>> + Send>> {
+            answering(Arc::new(move |request: hyper::Request<http_body_util::Full<Bytes>>| -> Pin<Box<dyn Future<Output = hyper::Response<Handed>> + Send>> {
                 let (told, frames) = (told.clone(), frames.clone());
                 Box::pin(async move {
                     let sent = request.into_body().collect().await.expect("a body that is whole").to_bytes();
                     told.lock().unwrap().push(serde_json::from_slice(&sent).unwrap());
                     let body = http_body_util::StreamBody::new(futures::stream::iter(frames.into_iter().map(|frame| Ok::<_, Fault>(Frame::data(frame)))));
-                    hyper::Response::builder().status(200).header("content-type", Form::Part.content_type()).body(BodyExt::boxed_unsync(body)).unwrap()
+                    hyper::Response::new(BodyExt::boxed_unsync(body))
                 })
-            })
+            }))
         };
         let asks = asks(takes);
         let peer = asks.at_hand().remove(0);
         let twenty = Duration::from_secs(20);
         // Twenty seconds left; none left, which is not no time at all for the part; and a question
         // with no time of its own, whose part is told none: its reader gives it its own.
-        for until in [Some(tokio::time::Instant::now() + twenty), Some(tokio::time::Instant::now()), None] {
-            assert!(asks.ask(&peer, &Asking { sql: "select 1", bears: None, until }, 1, 2, 0, &BTreeMap::new(), &unbounded()).begun().await.is_ok());
+        // And what its asker may read, as this reader held the question to it: every workspace, or some.
+        let some = ["acme".to_string(), "other".to_string()];
+        for (until, workspaces) in [(Some(tokio::time::Instant::now() + twenty), None), (Some(tokio::time::Instant::now()), Some(&some[..])), (None, Some(&some[..0]))] {
+            assert!(asks.ask(&peer, &Asking { sql: "select 1", workspaces, until }, 1, 2, 0, &BTreeMap::new(), &unbounded()).begun().await.is_ok());
         }
         let told = told.lock().unwrap().clone();
         let more = PART_OVER.as_millis() as u64;
@@ -2419,21 +2624,17 @@ mod tests {
         assert!(left > twenty.as_millis() as u64 && left <= twenty.as_millis() as u64 + more, "{}", told[0]);
         assert_eq!(told[1]["timeout_ms"].as_u64(), Some(more), "{}", told[1]);
         assert!(told[2].get("timeout_ms").is_none(), "{}", told[2]);
+        assert_eq!([0, 1, 2].map(|nth| told[nth]["workspaces"].clone()), [Value::Null, json!(["acme", "other"]), json!([])]);
     }
 
     #[tokio::test]
     async fn a_reply_that_does_not_begin_as_a_part_gives_none() {
         let (frames, batches) = reply();
         // No reply of a part's kind: what a reader says that refuses one.
-        let refuses: Takes = Arc::new(|_request: hyper::Request<http_body_util::Full<Bytes>>| -> Pin<Box<dyn Future<Output = hyper::Response<Handed>> + Send>> {
-            Box::pin(async {
-                let said = http_body_util::Full::new(Bytes::from_static(br#"{"error":"a part of the question was refused: of another build","kind":"part"}"#));
-                hyper::Response::builder().status(409).header("content-type", "application/json").body(BodyExt::boxed_unsync(BodyExt::map_err(said, Fault::from))).unwrap()
-            })
-        });
+        let refuses = answering(says(409, r#"{"error":"a part of the question was refused: of another build","kind":"part"}"#));
         let (exec, _) = part_of(&asks(refuses), batches.clone()).await;
         let why = exec.unwrap_err();
-        assert!(why.contains("it replied 409 application/json") && why.contains("of another build"), "{why}");
+        assert!(why.contains("it replied 409: ") && why.contains("of another build"), "{why}");
         // A reply that ends before its columns came, and one whose columns say no terms beside them.
         let (exec, _) = part_of(&asks(replies(frames.clone(), 0)), batches.clone()).await;
         assert!(exec.is_err());
@@ -2468,17 +2669,13 @@ mod tests {
     }
 
     /// A reader of the id `id` and the build `build`, as far as a reader
-    /// that looks its peers up knows one: it says which it is to a request
-    /// that asks so and bears the secret once, and refuses any other.
+    /// that looks its peers up knows one: it says which it is, and gives no
+    /// part.
     fn a_reader(id: &str, build: &str, asked: &Arc<AtomicUsize>) -> Client {
-        let (said, asked) = (json!({"id": id, "build": build}).to_string(), asked.clone());
-        let takes: Takes = Arc::new(move |request: hyper::Request<http_body_util::Full<Bytes>>| -> Pin<Box<dyn Future<Output = hyper::Response<Handed>> + Send>> {
+        let (reader, asked) = (a_peer(THEIRS.as_bytes(), id, build, says(500, "")), asked.clone());
+        let takes: Takes = Arc::new(move |request: hyper::Request<http_body_util::Full<Bytes>>| {
             asked.fetch_add(1, Relaxed);
-            let mut borne = request.headers().get_all(PEER).iter();
-            let shown = request.method() == hyper::Method::GET && request.uri().path() == WHO && matches!((borne.next(), borne.next()), (Some(secret), None) if secret.as_bytes() == THEIRS.as_bytes());
-            let (status, said) = if shown { (200, said.clone()) } else { (403, String::new()) };
-            let said = http_body_util::Full::new(Bytes::from(said));
-            Box::pin(async move { hyper::Response::builder().status(status).header("content-type", "application/json").body(BodyExt::boxed_unsync(BodyExt::map_err(said, Fault::from))).unwrap() })
+            reader(request)
         });
         Client::within(takes, None)
     }
