@@ -14,8 +14,19 @@
   store, 46 ms for a `count(*)` that takes 0.35 ms of a table that is held,
   72 to 77 ms for one row, and on a local disk half a millisecond. While the
   catalog cannot be asked it is read as it was when it was let go of, as a
-  table that was kept is. `siglake_query_tables_kept`, `_tables_kept_limit` and `_tables_let_go`
-  count them, as `/stats` does. 0 keeps every table, as before.
+  table that was kept is. `siglake_query_tables_kept`, `_tables_kept_limit`
+  and `_tables_let_go` count them, as `/stats` does. 0: any number.
+- **And a most for what they take**, `--tables-kept-mib`, one part in 32 of
+  the memory the reader may use unless told, 256 MiB of 8 GiB: a table of
+  many files takes more than one of few. What is counted is what a table
+  holds of itself, its list of files and the directories and tallies of its
+  term packs with it, and not what `--metadata-cache-mb` counts already.
+  4,096 tables of 40 files count as 310 MiB and were measured to take 306.
+  Past it tables are let go of as past `--tables-kept`, but never the
+  sixteen asked about last. It is taken off what a reader with a catalog
+  gives its questions: 2,840 MiB of 8 GiB where it was 2,968.
+  `siglake_query_tables_kept_bytes` and `_tables_kept_bytes_limit` say both.
+  With both settings 0 every table is kept, as before.
 
 ### Changed
 
@@ -38,7 +49,7 @@
   | 1 | 0.15 ms | 0.35 ms | 97 MiB |
   | 16,380, before | 851 ms | 987 ms | 4.0 GiB, 14.5 GiB at the most |
   | 16,380 | 0.14 ms | 0.37 ms | 428 MiB |
-  | 16,380, with `--tables-kept 0` | 0.14 ms | 0.36 ms | 3.1 GiB |
+  | 16,380, all of them kept | 0.14 ms | 0.36 ms | 3.1 GiB |
 
   A table held is some 83 KiB with three rows in it, so 4,096 of them are
   some 330 MiB. The memory of the tables a question reads is still its own
@@ -48,7 +59,10 @@
   table a reader read kept that much for itself (256 MiB unless told), so a
   reader of many could hold many times what it was told, and counted it once
   in what it leaves for questions. So in every release that reads more than
-  one table.
+  one table. What is counted of a block is now what it takes in memory, with
+  what it is known by, and not its bytes alone: of the small blocks of small
+  files a reader held twice what it was told. And the blocks of a table that
+  is let go of go with it.
 - **The first question about a table found through the catalog waits for no
   connection of its own.** The tables of a bucket share a client of the
   store: a first `count(*)` took 46 to 47 ms where it took 54 to 55, and the
@@ -71,18 +85,23 @@
     `siglake_file_lists_passed_over` of a server or a compactor), and so is
     a list that does not count the rows it says, where it failed the
     question (500).
-  - A list without a sum is gone by neither where files are deleted nor
-    where the next list is written: upkeep, a writer and a merge read the
-    table's manifests in its place, once, and write the list again with a
-    sum. A reader still goes by one.
+  - A list without a sum is not taken at its word where files are deleted or
+    the next list is written: upkeep, a writer and a merge read the table's
+    manifests as well, once, and write the list again with a sum. A
+    manifest has no sum either, so where the two do not say the same the
+    files they differ in are looked at in the store, their sizes and their
+    own footers, and the one that is right is gone by. Where that does not
+    tell, the list is gone by as before, none is written with a sum, and
+    upkeep deletes nothing by names the two do not share. A reader still goes
+    by a list without a sum.
   - Before upkeep deletes anything of a table it holds the versions it goes
     by against a listing of the store: every data file, index and manifest
     that one names is there, at its size, and named once. Where that is not
     so, or a name leads outside the table's own place, the table is damaged:
     upkeep deletes nothing of it and ends with the name, at every look until
-    it is seen to, and such a name is gathered into no new list. So a changed bit of a manifest,
-    of the list of them or of a version's metadata, none of which has a sum,
-    costs no file either.
+    it is seen to, and such a name is gathered into no new list. So a
+    changed bit of a manifest, of the list of them or of a version's
+    metadata, none of which has a sum, costs no data file either.
   - **What to do**: move what runs a table's upkeep to this release first,
     the compactor or the server that keeps it. The lists are then written
     again at its first look, ten minutes after its start unless told

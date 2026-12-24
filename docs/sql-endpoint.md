@@ -875,10 +875,10 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   Unless told, the most is half of the memory the reader may count on
   beside what it keeps between questions (`--storage-cache-mb`,
   `--dictionary-cache-mb` and `--metadata-cache-mb`: 2,256 MiB unless
-  told), and never under a quarter of it. What it may count on is the
+  told; and `--tables-kept-mib` where it finds tables in a catalog), and never under a quarter of it. What it may count on is the
   machine's memory, or the limit of the container it runs in, which is
   what Kubernetes gives it: a reader given 8 GiB lets its questions hold
-  2,968 MiB. The rest is for what is being read, for the answers being
+  2,968 MiB, or 2,840 with a catalog. The rest is for what is being read, for the answers being
   sent and for what the allocator holds beyond what is in use. With no most (0) a question that needs more than the
   machine has ends the reader. The reader says at `/metrics` the most its
   questions may hold and the most they have held since it started, which
@@ -1311,7 +1311,7 @@ which release it is.
 |---|---|
 | `GET /readyz` | 200 once each table's version and list of files are read, and with a catalog once it has answered; 503 until then. It stays 200 when the catalog goes away later, and is 503 whenever `/healthz` is |
 | `GET /healthz` | 200, and 503 once so many questions whose askers are gone are still at work that the reader is to be started again ([questions left at work](running.md#questions-left-at-work)) |
-| `GET /metrics` | for Prometheus, under `siglake_query_`. Three of its series name each table the reader has read (`siglake_query_table_version`, `_rows` and `_files`, with the table as a label), whatever workspace it is of: with tokens those three are said only to a token that may ask of every workspace, and left out for anyone else, with one comment line that says so. Everything else is said to anyone |
+| `GET /metrics` | for Prometheus, under `siglake_query_`. Three of its series name each table the reader keeps (`siglake_query_table_version`, `_rows` and `_files`, with the table as a label), whatever workspace it is of: those of a table that was let go of (`--tables-kept`) are gone, and are there again from when it is next asked about. They say what the table holds and count nothing, so none begins from nothing then; what is counted is counted of the reader and goes on whichever tables are let go of. As for who is told them: with tokens those three are said only to a token that may ask of every workspace, and left out for anyone else, with one comment line that says so. Everything else is said to anyone |
 | `GET /api/v1/version` | which release answers, as JSON: `{"program": "siglake-query", "version": "1.0.1", "commit": "..."}`. `version` is the release's own number, the one `--version` and `siglake_query_build_info` say: a build made of the source before a release is numbered says the release before it. `commit` is `null` in a build that was not told which commit it is of (`SIGLAKE_COMMIT`) |
 
 What the reader says of itself at length names its tables and what each

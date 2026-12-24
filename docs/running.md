@@ -1122,9 +1122,10 @@ keeper to slow down on the way.
   read once by each reader, so the list a commit writes stays as small as
   the list of manifests (1.9 KiB at 190,000 files, where it was 4.5 MiB).
   Since 1.0.3 both end with a sum of what they say, and one that fails it is
-  read as one that is not there. Upkeep and whoever writes to the table go by
-  a list with a sum alone, and read the manifests of a table that has none:
-  they delete files by it, or write the next list from it.
+  read as one that is not there. Upkeep and whoever writes to the table, who
+  delete files by it or write the next list from it, take only a list with a
+  sum at its word. Of one without they read the manifests too, and where the
+  two differ look in the store which is right.
   `scripts/table_files.py <table>` prints the whole list.
 - Retention takes a file out of a gathered manifest once its newest row is
   past, and writes that manifest again without it.
@@ -1317,8 +1318,9 @@ For `siglake query`:
 | `--storage-cache-mb` | 1500 | What questions read of index and data files, kept in memory between questions. |
 | `--storage-cache-range-kib` | 1024 | The longest range of a data file kept among them. A column of a row group read whole is megabytes, and what a scan reads of them pushes out everything else. It costs scans of the same long column asked at once more than a fifth of their answers, since they no longer share what they read, and has a reader of 8 GiB hold more than a GiB less under scans mixed with other questions. 0: a range of any length is kept. |
 | `--metadata-cache-mb` | 500 | Index directories and Parquet footers kept between questions. |
-| `--dictionary-cache-mb` | 256 | Dictionary blocks of the word index kept between questions, those of all tables together. |
-| `--tables-kept` | 4096 | Of the tables found through the catalog, how many are kept: of each its version, its list of files and what was counted of it, some 83 KiB for a small table and more for one of many files. Past that number those asked about longest ago are let go of when a question ends, none that a question holds among them; the next question about one finds it in the catalog again and pays what the first about any table does ([what a reader holds](#what-a-reader-holds)), or reads it as it was where the catalog is away. The tables the reader was started with (`--table`) are neither counted nor let go of. 0: every table that was ever asked about. |
+| `--dictionary-cache-mb` | 256 | Dictionary blocks of the word index kept between questions, those of all tables together: what they take in memory, with what each is known by, which for the blocks of small files is most of it. |
+| `--tables-kept` | 4096 | Of the tables found through the catalog, how many are kept: of each its version, its list of files and what was counted of it, some 83 KiB for a small table and more for one of many files. Past that number those asked about longest ago are let go of when a question ends, none that a question holds among them; the next question about one finds it in the catalog again and pays what the first about any table does ([what a reader holds](#what-a-reader-holds)), or reads it as it was where the catalog is away. The tables the reader was started with (`--table`) are neither counted nor let go of. 0: any number, as far as `--tables-kept-mib` allows; with both 0 every table that was ever asked about is kept, as up to 1.0.2. |
+| `--tables-kept-mib` | one part in 32 of the reader's memory | How much those tables may hold together of themselves: 60 KiB are counted of each, and with the list of its files and the directories and tallies of its term packs some 450 bytes more for each file, so 4,096 tables of 40 files count as 310 MiB, which is what they were measured to take. What `--metadata-cache-mb` counts is not in it. Past it those asked about longest ago are let go of as past `--tables-kept`, but for the sixteen asked about last, however large they are. 256 MiB of 8 GiB. 0: any number. |
 | `--keep-no-data` | off | Keep nothing of the files' contents between questions: what the published warm figures are measured with. |
 | `--follow-ms` | 1000 | How often a newer version of each table is looked for. |
 | `--max-seconds` | 300 | The longest a question may run (504). Its asker is told within a tenth of a second of its being over, whatever the question is doing, and the reading of rows for it ends. It does not end the making of a plan, which goes on to its end on one processor: `--max-planning-seconds` bounds that. How soon processors are given back is under "What a question may take" in [sql-endpoint.md](sql-endpoint.md). |
@@ -1342,8 +1344,8 @@ For `siglake query`:
 | `--long-partitions` | 0: as any question (`--threads`) | Partitions a long question is planned for. Its plan is made a second time for them. |
 | `--long-scan-partitions` | 0: as any question's (`--scan-partitions`) | Streams a long question's scan reads its row groups in. |
 | `--long-threads`, `--long-nice` | 0: the reader's threads | Threads of their own that long questions' rows are read on, and their niceness. With 16 of them, on a reader that keeps nothing of the data it reads (`--keep-no-data`) and with the one asker on the reader's machine, a service's latest spans beside two and four searches of their table took 257 and 256 ms at the median against 494 and 631 ([what was measured](#what-was-measured)). Not measured under a mix, and no wall between long questions and the others: see [holding long questions apart](#holding-long-questions-apart). |
-| `--questions-memory-mib` | half of the reader's memory beside what it keeps | What all questions under way may hold together (507 past it): unless told, half of what the machine's memory, or the limit of the container the reader runs in, leaves beside what the reader keeps between questions (the three caches: 2,968 MiB of 8 GiB). The sets of rows a file's index puts together for a question are counted in it. 0 is no most, and a question that needs more than the machine has then ends the reader: with none on a reader of 61 GiB, two questions that count distinct texts over ten billion rows held 23 to 28 GiB after four seconds. |
-| `--scans-memory-mib` | a quarter of the reader's memory beside what it keeps | What the scans of all questions may hold of the row groups they are reading (1,484 MiB of 8 GiB). A row group for which there is no room waits, and those that wait take turns by question ([long questions beside short ones](#long-questions-beside-short-ones)). 0 is no most: 48 askers of questions that read every row then end a reader of 8 GiB. |
+| `--questions-memory-mib` | half of the reader's memory beside what it keeps | What all questions under way may hold together (507 past it): unless told, half of what the machine's memory, or the limit of the container the reader runs in, leaves beside what the reader keeps between questions (the three caches: 2,968 MiB of 8 GiB; of a reader with a catalog the tables found there too, `--tables-kept-mib`: 2,840 MiB). The sets of rows a file's index puts together for a question are counted in it. 0 is no most, and a question that needs more than the machine has then ends the reader: with none on a reader of 61 GiB, two questions that count distinct texts over ten billion rows held 23 to 28 GiB after four seconds. |
+| `--scans-memory-mib` | a quarter of the reader's memory beside what it keeps | What the scans of all questions may hold of the row groups they are reading (1,484 MiB of 8 GiB, 1,420 with a catalog). A row group for which there is no room waits, and those that wait take turns by question ([long questions beside short ones](#long-questions-beside-short-ones)). 0 is no most: 48 askers of questions that read every row then end a reader of 8 GiB. |
 | `--memory-high-mib` | four fifths of the reader's memory | The memory the reader holds past which no row group is started while another is being read. 0: no such mark. |
 | `--memory-full-mib` | fifteen sixteenths of the reader's memory | The memory the reader holds past which a question that asks for more is given up (507), and the one that holds the most whether it asks or not, and past which the reader has its allocator hand back what was freed whole before a question is told that it failed: the reply waits for that, not past the question's own time, and the allocator is not asked within a second of the last asking, nor for an asker who has gone. 0: no such mark, and a reader that holds more than it counts is killed at its limit. |
 | `--no-memory-watch` | off | Past that mark give up only a question that asks for more, and not the one that holds the most ([what a reader holds](#what-a-reader-holds)). |
@@ -1936,15 +1938,17 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
 - **Damaged lists of files**: `siglake_file_lists_passed_over`, and of a
   reader `siglake_query_file_lists_passed_over`, count the times a list of a
   table's files was there and could not be read, did not count the rows it
-  says, or, having no sum, did not say what the manifest it is of says, and
-  the manifests were read in its place. The log says which list of which
-  table, once a minute at the most, and `siglake upkeep` prints how many it
-  met (`lists_passed_over`). Nothing is wrong with the answers. The newest
-  version's list is written again by the table's next commit or its keeper's
-  next look over the store, and so is a list beside a gathered manifest; an
-  earlier version's stays as it is until the version is retired. A count
-  above nothing says that something the store holds is not what was put
-  there.
+  says, or, having no sum, did not say what the manifest it is of says and
+  what the store bears out, and the manifests were read in its place. The
+  log says which list of which table, once a minute at the most, and
+  `siglake upkeep` prints how many it met (`lists_passed_over`). Nothing is
+  wrong with the answers. Where it is the manifest that is damaged, or the
+  store does not tell which of the two is, a line of the log says that of
+  the manifest, and the list is gone by. The newest version's list is written
+  again by the table's next commit or its keeper's next look over the store,
+  and so is a list beside a gathered manifest; an earlier version's stays as
+  it is until the version is retired. A count above nothing says that
+  something the store holds is not what was put there.
 - **Upkeep that deletes nothing**: `siglake_upkeep_failures` that rises at
   every look, with one of these in the log. No row is lost by it and no
   question fails for it, but old versions and their files stay in the store
@@ -2123,7 +2127,9 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   readers beside it. Of a reader that finds its tables through the catalog
   `siglake_query_tables_kept` is how many of those it keeps now,
   `_tables_kept_limit` the most it does once no question holds more
-  (`--tables-kept`), and `_tables_let_go` how many times it let go of one.
+  (`--tables-kept`), and `_tables_let_go` how many times it let go of one;
+  `siglake_query_tables_kept_bytes` is what they hold of themselves and
+  `_tables_kept_bytes_limit` the most they may (`--tables-kept-mib`).
 
 ### Questions left at work
 
@@ -3132,7 +3138,8 @@ To see what holds a server's or a reader's memory:
   plan is being made.
 - **What the questions under way work with**, which has a most for all of
   them together (`--questions-memory-mib`: half of what the reader's
-  memory leaves beside the above, 2,968 MiB of 8 GiB). It counts the
+  memory leaves beside the above, 2,968 MiB of 8 GiB, and 2,840 where it
+  finds tables in a catalog, for what those may hold). It counts the
   groups a question counts and the rows it sorts, and what each file's
   index holds for it: a set of the file's rows, a bit a row, for each word
   asked for and each step of putting them together, and the set chosen
@@ -3152,32 +3159,34 @@ To see what holds a server's or a reader's memory:
   trusted is given fewer questions at once (`--max-questions`) and a limit
   on memory of its own, so that it ends alone and is started again.
 - **What its scans are reading**, which has a room for all of them together
-  (`--scans-memory-mib`: a quarter of what the reader's memory leaves
-  beside what it keeps, 1,484 MiB of 8 GiB). A row group is read when there
+  (`--scans-memory-mib`: a quarter of what the reader's memory leaves beside
+  what it keeps, 1,484 or 1,420 MiB of 8 GiB). A row group is read when there
   is room for what its footer says reading it holds: what is fetched of the
-  columns asked for, a page of each opened, and two batches of its rows.
-  One for which there is no room waits, and is never given up: a question
-  that reads every row of a large table goes on more slowly beside others
-  like it. Those that wait take turns by question
-  ([long questions beside short ones](#long-questions-beside-short-ones)).
-  A question whose answer is read slowly keeps the room of the row
-  groups it has open until it ends or runs out of time (`--max-seconds`).
+  columns asked for, a page of each opened, and two batches of its rows. One
+  for which there is no room waits, and is never given up: a question that
+  reads every row of a large table goes on more slowly beside others like it.
+  Those that wait take turns by question ([long questions beside short
+  ones](#long-questions-beside-short-ones)). A question whose answer is read
+  slowly keeps the room of the row groups it has open until it ends or runs out
+  of time (`--max-seconds`).
 - **The tables it was asked about**, where it finds its tables through the
   catalog, up to `--tables-kept` of them (4,096): the version, the list of
-  files and the counters of each, some 83 KiB for a table of one small file,
-  so some 330 MiB of 4,096 such. Past that number those asked about longest
-  ago are let go of. Asked about the three tables of 16,380 workspaces in
+  files and the counters of each, some 83 KiB for a table of one small file, so
+  some 330 MiB of 4,096 such. Past that number those asked about longest ago
+  are let go of, and so they are where the tables kept take more than
+  `--tables-kept-mib` (256 MiB of 8 GiB) of themselves, which is some 3,400
+  tables of 40 files each. Asked about the three tables of 16,380 workspaces in
   turn, a reader held 428 MiB, and a question took what it took of a reader
   asked about one (`select 1` 0.14 ms, one row 0.37 ms); told to keep all of
-  them (0) it held 3.1 GiB and was as quick. The first question about a table
-  that was let go of finds it again as it is by then: with the table in an
-  object store a `count(*)` took 46 ms where it takes 0.35 ms of one that is
-  held, and one row 72 to 77 ms; on a local disk both took under a
-  millisecond. Where the same questions go about more tables than are kept,
-  `siglake_query_tables_let_go` rises with every one of them, and the number
-  is worth raising by what the reader's memory allows. Up to 1.0.2 a reader
-  kept every table and read the counters of all of them for each question,
-  0.9 s of it after 16,380 workspaces.
+  them (`--tables-kept` and `--tables-kept-mib` both 0) it held 3.1 GiB and was
+  as quick. The first question about a table that was let go of finds it again
+  as it is by then: with the table in an object store a `count(*)` took 46 ms
+  where it takes 0.35 ms of one that is held, and one row 72 to 77 ms; on a
+  local disk both took under a millisecond. Where the same questions go about
+  more tables than are kept, `siglake_query_tables_let_go` rises with every one
+  of them, and the number is worth raising by what the reader's memory allows.
+  Up to 1.0.2 a reader kept every table and read the counters of all of them
+  for each question, 0.9 s of it after 16,380 workspaces.
 - **What is not counted**: what is fetched from the store for an index and
   has not yet become sets of rows, what each stream of each question has
   set up, an answer being sent, and what the allocator holds beyond what is
@@ -3583,14 +3592,15 @@ under 1.5 million log records a second, and started again.
   (`/healthz`) and says it is not ready (`/readyz`, 503) until the catalog
   has answered: on Kubernetes it is sent nothing meanwhile, and the servers
   that were there before go on taking rows.
-- **A reader answers** for the tables it has read, from the last version
-  it saw, and stays ready. So it does for a table it has let go of since
-  (`--tables-kept`): of each it remembers where the metadata of that version
-  is and which columns the table has, some 300 bytes, and reads it from the
-  store again. If the version has been retired since, the question fails by
-  the name of the file that is gone. A question about a table it has not
-  read yet is told to ask again (503, `catalog`). A reader started meanwhile says that
-  to every question, and is not ready until the catalog has answered.
+- **A reader answers** for the tables it has read, from the last version it
+  saw, and stays ready. So it does for a table it has let go of since
+  (`--tables-kept`): of each it remembers where the metadata of that version is
+  and which columns the table has, some 600 bytes (30 MiB of 50,000 tables),
+  and reads it from the store again. If the version has been retired since, the
+  question fails by the name of the file that is gone. A question about a table
+  it has not read yet is told to ask again (503, `catalog`). A reader started
+  meanwhile says that to every question, and is not ready until the catalog has
+  answered.
 - **A compactor** stays up, says once a minute that the catalog cannot be
   asked, and takes its merges up again afterwards.
 
@@ -4938,8 +4948,8 @@ A list of a table's files that a release up to 1.0.2 wrote has no sum of what
 it says. One changed bit of it can name another file, and upkeep of those
 releases deletes the file that is then not named: a row's only copy
 ([the changelog](../CHANGELOG.md) says how that was found). From 1.0.3 nothing
-is deleted by such a list and nothing written from it. So, of a table that
-was written before:
+is deleted on such a list's word alone, and no list with a sum is written on
+it. So, of a table that was written before:
 
 - **Move first the program that runs the table's upkeep**: the compactor
   where there is one, else the server that keeps the table. Until it is
