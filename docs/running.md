@@ -664,9 +664,10 @@ Service's in a cluster, a container's in Compose), so until a name is
 listed it holds no request to its name. A page open in a browser inside
 that network can then read by GET, under a name it has pointed at the
 reader's address, what the reader says without a question: `/stats`,
-`/held`, `/heap`, `/heap/allocator`, `/metrics`, `/api/v1/tables`,
-`/api/v1/version` and `/readyz`, which is the reader's counts, what it
-holds and the names of its tables. It reads no rows: a question is a
+`/held`, `/heap`, `/heap/allocator`, `/metrics`, `/api/v1/tables` and
+what is under it, `/api/v1/version` and `/readyz`, which is the reader's
+counts, what it holds, the names of its tables and how long each keeps
+its rows. It reads no rows: a question is a
 POST, a page's POST bears the page's origin, and that is refused
 wherever the reader listens. A reader without tokens that listens so
 says this in a line when it starts. A reader in a container listens so
@@ -687,7 +688,8 @@ frame, a navigation, a `fetch` told `no-cors`. Under a name the reader
 knows, its address in figures among them, such a request is answered.
 The page reads nothing of the reply, and the work of the answer is done
 all the same: `/held`, `/heap` and `/api/v1/tables` each cost a walk of
-what the reader holds or an asking of the catalog. No question is asked
+what the reader holds or an asking of the catalog, and
+`/api/v1/tables/<name>` a read of the table's metadata. No question is asked
 so, since a question is a POST. `Sec-Fetch-Site`, by which a browser
 says what kind of request it makes, is not looked at: that is not
 built. Tokens close it for every address that asks for one.
