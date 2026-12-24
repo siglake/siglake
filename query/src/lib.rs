@@ -1164,6 +1164,9 @@ pub struct Engine {
     /// gives them back without waiting any longer.
     #[cfg(test)]
     pub(crate) held_no_longer: Arc<tokio::sync::Notify>,
+    /// For a test of what a table's store is made with.
+    #[cfg(test)]
+    pub(crate) maker: Arc<Maker>,
 }
 
 /// What a reader makes a table with: its settings, what its tables share,
@@ -1180,6 +1183,9 @@ pub(crate) struct Maker {
     room: Option<Arc<parquet_io::ScanRoom>>,
     /// How many tables it has made: each has a store address of its own.
     made: std::sync::atomic::AtomicUsize,
+    /// The store of the first table found in each bucket, whose client the
+    /// others there are read with ([`Maker::store_in`]).
+    buckets: std::sync::Mutex<std::collections::HashMap<String, Store>>,
 }
 
 impl Maker {
@@ -1187,6 +1193,30 @@ impl Maker {
     pub(crate) fn store(&self, location: &str) -> Result<Store> {
         let spec: SinkSpec = location.parse()?;
         Store::open_with(&spec, &self.options.region, &self.store_options)?.with_context(|| format!("{location} is not a table location"))
+    }
+
+    /// The store of the table at `location` that `catalog` keeps as `name`:
+    /// with the client of the other tables of its bucket that were found
+    /// so. With one of its own each table would hold a client's memory and
+    /// begin with connections of its own, the first question about it
+    /// waiting for them, and a reader finds many tables and lets go of many.
+    pub(crate) fn store_in(&self, location: &str, catalog: &Arc<siglake::catalog::Catalog>, name: &siglake::catalog::TableName) -> Result<Store> {
+        let store = match location.parse()? {
+            SinkSpec::S3 { bucket, prefix } => self.of_bucket(location, format!("s3://{bucket}"), prefix)?,
+            SinkSpec::Gcs { bucket, prefix } => self.of_bucket(location, format!("gs://{bucket}"), prefix)?,
+            SinkSpec::Null | SinkSpec::Local(_) => self.store(location)?,
+        };
+        Ok(store.in_catalog(catalog.clone(), name.clone()))
+    }
+
+    fn of_bucket(&self, location: &str, bucket: String, prefix: String) -> Result<Store> {
+        let mut buckets = self.buckets.lock().expect("the buckets' stores");
+        if let Some(first) = buckets.get(&bucket) {
+            return Ok(Store { url: format!("{bucket}/{prefix}"), prefix, ..first.clone() });
+        }
+        let store = self.store(location)?;
+        buckets.insert(bucket, store.clone());
+        Ok(store)
     }
 
     /// The table of `shape` in `store`. Nothing of it is read yet.
@@ -1345,7 +1375,7 @@ impl Engine {
         crate::store::ranges_at_once(options.ranges_at_once);
         let scan_room = (options.scans_memory_bytes > 0).then(|| parquet_io::ScanRoom::watching(options.scans_memory_bytes, options.memory_high_bytes, siglake::metrics::rss_bytes));
         let lanes = lanes::Lanes::new(options.lanes.clone())?;
-        let maker = Arc::new(Maker { options: options.clone(), reads: reads.clone(), slices: slices.clone(), dictionaries: index::DictionaryBlocks::of(if options.keep_data { options.dictionary_cache_bytes } else { 0 }), store_options, env: ctx.runtime_env(), room: scan_room.clone(), made: Default::default() });
+        let maker = Arc::new(Maker { options: options.clone(), reads: reads.clone(), slices: slices.clone(), dictionaries: index::DictionaryBlocks::of(if options.keep_data { options.dictionary_cache_bytes } else { 0 }), store_options, env: ctx.runtime_env(), room: scan_room.clone(), made: Default::default(), buckets: Default::default() });
         let registry = Arc::new(Registry::keeping(options.tables_kept));
         for (name, location) in tables {
             // A table the reader is started with is of the default
@@ -1406,7 +1436,7 @@ impl Engine {
             })
         };
         let settling = settle::Settling::of(registry.clone(), options.keep_data, options.metadata_cache_bytes, giving::Giving::new());
-        Ok(Engine { lanes, scan_room, watch, best_groups: options.best_groups, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, settling, tables_read: Default::default(), io, held, gone: Arc::new(held::Gone::past(options.memory_full_bytes)), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] slow_to_begin: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default() })
+        Ok(Engine { lanes, scan_room, watch, best_groups: options.best_groups, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, settling, tables_read: Default::default(), io, held, gone: Arc::new(held::Gone::past(options.memory_full_bytes)), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] slow_to_begin: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default(), #[cfg(test)] maker })
     }
 
     /// See that each table's store can be reached, [`LogsTable::reach`],

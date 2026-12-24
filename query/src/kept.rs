@@ -402,7 +402,7 @@ impl Namespace {
         let name = self.named(table);
         let Some(metadata) = catalog.current(&name).await? else { return Ok(None) };
         let Some(location) = siglake::catalog::location_of(&metadata) else { anyhow::bail!("the catalog names {metadata} for {name}, which is under no table's metadata/") };
-        let store = maker.store(location)?.in_catalog(catalog.clone(), name.clone());
+        let store = maker.store_in(location, catalog, &name)?;
         // Forgotten between the two asks: the catalog has no such table.
         let Some(shape) = siglake::iceberg::shape_kept(&store).await? else { return Ok(None) };
         let made = maker.make(store, shape)?;
@@ -1066,6 +1066,24 @@ pub(crate) mod tests {
         assert!(blocks == 2 && held <= bytes * 5 / 2, "{blocks} blocks of {held} bytes");
         assert_eq!((kept(&engine, &names[5]).await, kept(&engine, &names[0]).await), (1, 0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The tables of one bucket are read by one client, each at its own
+    /// place, as it would be by a client of its own.
+    #[tokio::test]
+    async fn the_tables_of_a_bucket_share_a_client() {
+        let catalog = Catalog::memory();
+        let engine = Engine::with_catalog(&[], &Options::default(), Some(catalog.clone())).unwrap();
+        for scheme in ["s3", "gs"] {
+            let at = |location: &str, name: &str| engine.maker.store_in(&format!("{scheme}://{location}"), &catalog, &TableName::parse(name).unwrap()).unwrap();
+            let (one, two, other) = (at("lake/tables/one/logs", "one.logs"), at("lake/tables/two/logs/", "two.logs"), at("pond/tables/one/logs", "three.logs"));
+            assert!(Arc::ptr_eq(&one.store, &two.store) && !Arc::ptr_eq(&one.store, &other.store));
+            for (store, location, name) in [(&one, "lake/tables/one/logs", "one.logs"), (&two, "lake/tables/two/logs/", "two.logs"), (&other, "pond/tables/one/logs", "three.logs")] {
+                let own = engine.maker.store(&format!("{scheme}://{location}")).unwrap();
+                assert_eq!((&store.url, &store.prefix, store.key("metadata/x"), store.again.is_some()), (&own.url, &own.prefix, own.key("metadata/x"), own.again.is_some()));
+                assert_eq!(store.pointer.as_ref().unwrap().table.to_string(), name);
+            }
+        }
     }
 
     /// Two names of the catalog that read alike put together are two tables.
