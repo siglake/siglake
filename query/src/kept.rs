@@ -13,13 +13,19 @@
 //! reader need not be told a workspace's tables one by one. A name a
 //! question only calls for rows (`range(1, 5)`) is not looked for.
 //!
+//! Of the tables it finds so a reader keeps as many as it is told
+//! (`--tables-kept`): past them the one asked about longest ago is let go
+//! of ([`Registry::let_go`]), with all that is held of it, and found again
+//! when a question next names it.
+//!
 //! Nothing here says who may ask which table: a reader answers for every
 //! table of the catalog it is given. What is kept here is which workspace
 //! each table is of, which is what a token is checked against once a
 //! question's plan is made ([`crate::Engine::workspaces_asked`] reads the
 //! question's words before that).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
@@ -31,53 +37,170 @@ use crate::provider::LogsTable;
 use crate::Maker;
 
 /// The tables a reader has, each with the name questions call it by. It
-/// grows as tables are found in the catalog, and never shrinks.
+/// grows as tables are found in the catalog, and past the most it is to
+/// keep of those it lets go of the ones asked about longest ago.
 #[derive(Default)]
 pub struct Registry {
-    tables: RwLock<Vec<(String, Arc<LogsTable>)>>,
-    /// The workspace each is of, in the same order: said when the table
-    /// is added, by what adds it, and not read out of its name.
-    workspaces: RwLock<Vec<String>>,
+    tables: RwLock<Tables>,
+    /// The most tables found in the catalog that are kept. 0: every one.
+    most: usize,
+    /// How many have been let go of.
+    let_go: AtomicU64,
+}
+
+#[derive(Default)]
+struct Tables {
+    /// Each by the number it was given as it was added, and so in the
+    /// order they were added in.
+    kept: BTreeMap<u64, Arc<Kept>>,
+    next: u64,
+    /// The number of each found in the catalog, by its name there: not by
+    /// the two parts of it put together, which other names may come to too.
+    found: HashMap<TableName, u64>,
+}
+
+/// One of a reader's tables. Whoever goes through them all holds these, and
+/// a question the tables themselves: only what a question holds is kept from
+/// being let go of.
+pub(crate) struct Kept {
+    /// The name questions call it by.
+    pub(crate) name: String,
+    /// Its name in the catalog, for one found there.
+    found: Option<TableName>,
+    /// The workspace it is of: said when the table is added, by what adds
+    /// it, and not read out of its name.
+    workspace: String,
+    pub(crate) table: Arc<LogsTable>,
+    /// When a question last named it ([`crate::index::asked_now`]).
+    asked: AtomicU64,
+}
+
+impl Tables {
+    fn add(&mut self, name: String, workspace: String, found: Option<TableName>, table: Arc<LogsTable>) {
+        if let Some(found) = &found {
+            self.found.insert(found.clone(), self.next);
+        }
+        self.kept.insert(self.next, Arc::new(Kept { name, found, workspace, table, asked: AtomicU64::new(crate::index::asked_now()) }));
+        self.next += 1;
+    }
 }
 
 impl Registry {
     /// A registry of `tables`, for a rule that is given its tables at once.
     pub fn of(tables: Vec<Arc<LogsTable>>) -> Registry {
-        let workspaces = vec![siglake::server::DEFAULT_WORKSPACE.to_string(); tables.len()];
-        Registry { tables: RwLock::new(tables.into_iter().map(|table| (String::new(), table)).collect()), workspaces: RwLock::new(workspaces) }
+        let registry = Registry::default();
+        for table in tables {
+            registry.add(String::new(), siglake::server::DEFAULT_WORKSPACE.to_string(), table);
+        }
+        registry
     }
 
-    /// Add `table` under `name`, a table of `workspace`: the default one
-    /// for a table the reader was started with, wherever it is kept, and
-    /// its namespace for one found in the catalog.
+    /// An empty one that keeps no more than `most` of the tables found in
+    /// the catalog once no question holds them. 0: every one.
+    pub(crate) fn keeping(most: usize) -> Registry {
+        Registry { most, ..Registry::default() }
+    }
+
+    /// Add `table` under `name`, a table of `workspace` that the reader is
+    /// started with: the default one, wherever the table is kept. It is
+    /// kept for as long as the reader runs.
     pub(crate) fn add(&self, name: String, workspace: String, table: Arc<LogsTable>) {
+        self.tables.write().expect("the tables").add(name, workspace, None, table);
+    }
+
+    /// Add `table`, found in the catalog under `name`, whose workspace is
+    /// its namespace.
+    pub(crate) fn add_found(&self, name: &TableName, table: Arc<LogsTable>) {
+        self.tables.write().expect("the tables").add(name.to_string(), name.namespace.clone(), Some(name.clone()), table);
+    }
+
+    /// The table found in the catalog under `name`, if it is kept, which a
+    /// question names now.
+    fn found(&self, name: &TableName) -> Option<Arc<LogsTable>> {
+        let tables = self.tables.read().expect("the tables");
+        let kept = tables.kept.get(tables.found.get(name)?)?;
+        kept.asked.store(crate::index::asked_now(), Relaxed);
+        Some(kept.table.clone())
+    }
+
+    /// The names of the tables found in the catalog's namespace `of`.
+    fn found_in(&self, of: &str) -> Vec<String> {
+        self.tables.read().expect("the tables").found.keys().filter(|name| name.namespace == of).map(|name| name.table.clone()).collect()
+    }
+
+    /// The namespaces of the catalog a table was found in, some of them
+    /// more than once.
+    fn namespaces(&self) -> Vec<String> {
+        self.tables.read().expect("the tables").found.keys().map(|name| name.namespace.clone()).collect()
+    }
+
+    /// Take out the tables found in the catalog that are more than are
+    /// kept: those a question named longest ago, and none that a question
+    /// holds. What is returned is freed where it is dropped.
+    ///
+    /// A question holds the tables it reads from when it finds them until it
+    /// has ended ([`crate::Begun::tables`]), so none is taken from under it,
+    /// and there may be more than are kept for as long as questions hold
+    /// them. A question has a table of [`Registry::found`] alone, under this
+    /// lock, so one that nothing but its [`Kept`] holds is no question's
+    /// when it is taken out, and a question that names it a moment later
+    /// finds it in the catalog, as it is there then.
+    pub(crate) fn let_go(&self) -> Vec<Arc<Kept>> {
+        let past = |tables: &Tables| if self.most == 0 { 0 } else { tables.found.len().saturating_sub(self.most) };
+        if past(&self.tables.read().expect("the tables")) == 0 {
+            return Vec::new();
+        }
         let mut tables = self.tables.write().expect("the tables");
-        self.workspaces.write().expect("the tables' workspaces").push(workspace);
-        tables.push((name, table));
+        let Tables { kept, found, .. } = &mut *tables;
+        let past = if self.most == 0 { 0 } else { found.len().saturating_sub(self.most) };
+        let idle = kept.iter().filter(|(_, one)| one.found.is_some() && Arc::strong_count(&one.table) == 1);
+        let mut idle: Vec<(u64, u64)> = idle.map(|(number, one)| (one.asked.load(Relaxed), *number)).collect();
+        if past < idle.len() {
+            idle.select_nth_unstable(past);
+            idle.truncate(past);
+        }
+        let mut gone = Vec::with_capacity(idle.len());
+        for (_, number) in idle {
+            let Some(one) = kept.remove(&number) else { continue };
+            if let Some(name) = &one.found {
+                found.remove(name);
+            }
+            gone.push(one);
+        }
+        drop(tables);
+        if !gone.is_empty() && self.let_go.fetch_add(gone.len() as u64, Relaxed) == 0 {
+            eprintln!("more than {} tables were found in the catalog (--tables-kept): those asked about longest ago are let go of from here on, and a table found is no longer said", self.most);
+        }
+        gone
+    }
+
+    /// The most tables found in the catalog that are kept (0: every one),
+    /// how many there are now, and how many have been let go of.
+    pub(crate) fn kept(&self) -> (usize, usize, u64) {
+        (self.most, self.tables.read().expect("the tables").found.len(), self.let_go.load(Relaxed))
     }
 
     /// The workspace `table` is of, if it is one of these: the very table,
     /// not one of the same name or place.
     pub(crate) fn workspace_of(&self, table: &LogsTable) -> Option<String> {
-        let tables = self.tables.read().expect("the tables");
-        let at = tables.iter().position(|(_, kept)| std::ptr::eq(Arc::as_ptr(kept), table))?;
-        self.workspaces.read().expect("the tables' workspaces").get(at).cloned()
+        self.tables.read().expect("the tables").kept.values().find(|kept| std::ptr::eq(Arc::as_ptr(&kept.table), table)).map(|kept| kept.workspace.clone())
     }
 
-    /// The tables as they are now, each with its name.
-    pub(crate) fn all(&self) -> Vec<(String, Arc<LogsTable>)> {
-        self.tables.read().expect("the tables").clone()
+    /// The tables as they are now, to go through and not to hold: one may be
+    /// let go of meanwhile.
+    pub(crate) fn all(&self) -> Vec<Arc<Kept>> {
+        self.tables.read().expect("the tables").kept.values().cloned().collect()
     }
 
     /// The tables as they are now.
     pub(crate) fn tables(&self) -> Vec<Arc<LogsTable>> {
-        self.tables.read().expect("the tables").iter().map(|(_, table)| table.clone()).collect()
+        self.tables.read().expect("the tables").kept.values().map(|kept| kept.table.clone()).collect()
     }
 }
 
 impl std::fmt::Debug for Registry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.tables.read().expect("the tables").iter().map(|(name, _)| name)).finish()
+        f.debug_list().entries(self.tables.read().expect("the tables").kept.values().map(|kept| &kept.name)).finish()
     }
 }
 
@@ -88,8 +211,8 @@ struct Finder {
     registry: Arc<Registry>,
 }
 
-/// How many names of namespaces are remembered before those under which
-/// no table was found are let go of ([`Namespaces`]).
+/// How many names of namespaces are remembered before those no question
+/// holds are let go of ([`Namespaces`]).
 const UNFOUND: usize = 256;
 
 /// A reader's tables with the catalog's namespaces beside them: the schema
@@ -118,6 +241,7 @@ impl CatalogProvider for Namespaces {
     fn schema_names(&self) -> Vec<String> {
         let mut names = self.own.schema_names();
         names.extend(self.asked.lock().expect("the namespaces").keys().cloned());
+        names.extend(self.finder.registry.namespaces());
         names.sort();
         names.dedup();
         names
@@ -131,16 +255,16 @@ impl CatalogProvider for Namespaces {
             match asked.get(name) {
                 Some(known) => known.clone(),
                 None => {
-                    // A name is remembered for the tables found under it,
-                    // and from the first asking, so that two questions that
-                    // name a new workspace at once find its tables once.
-                    // But any name can be asked of: those under which
-                    // nothing was found, and which no question holds now,
-                    // are let go of once there are [`UNFOUND`] names.
+                    // A name is remembered from the first asking, so that
+                    // two questions that name a new workspace at once find
+                    // its tables once. But any name can be asked of, and
+                    // the tables found under one are the registry's to
+                    // keep: those which no question holds now are let go
+                    // of once there are [`UNFOUND`] names.
                     if asked.len() >= UNFOUND {
-                        asked.retain(|_, known| Arc::strong_count(known) > 1 || !known.found.lock().expect("the namespace's tables").is_empty());
+                        asked.retain(|_, known| Arc::strong_count(known) > 1);
                     }
-                    let made = Arc::new(Namespace { name: name.to_string(), finder: self.finder.clone(), found: Mutex::new(HashMap::new()), finding: tokio::sync::Mutex::new(()) });
+                    let made = Arc::new(Namespace { name: name.to_string(), finder: self.finder.clone(), finding: tokio::sync::Mutex::new(()) });
                     asked.insert(name.to_string(), made.clone());
                     made
                 }
@@ -205,11 +329,11 @@ impl SchemaProvider for Both {
     }
 }
 
-/// One namespace of the catalog, as a question's schema.
+/// One namespace of the catalog, as a question's schema. The tables found
+/// under it are the registry's: it has none of its own to keep.
 struct Namespace {
     name: String,
     finder: Arc<Finder>,
-    found: Mutex<HashMap<String, Arc<LogsTable>>>,
     /// Held while a table is looked for, so that two questions that name a
     /// table for the first time at once make one table of it.
     finding: tokio::sync::Mutex<()>,
@@ -222,8 +346,12 @@ impl std::fmt::Debug for Namespace {
 }
 
 impl Namespace {
+    fn named(&self, table: &str) -> TableName {
+        TableName { namespace: self.name.clone(), table: table.to_string() }
+    }
+
     fn had(&self, table: &str) -> Option<Arc<LogsTable>> {
-        self.found.lock().expect("the namespace's tables").get(table).cloned()
+        self.finder.registry.found(&self.named(table))
     }
 
     async fn find(&self, table: &str) -> anyhow::Result<Option<Arc<LogsTable>>> {
@@ -232,16 +360,18 @@ impl Namespace {
             return Ok(Some(table));
         }
         let Finder { catalog, maker, registry } = self.finder.as_ref();
-        let name = TableName { namespace: self.name.clone(), table: table.to_string() };
+        let name = self.named(table);
         let Some(metadata) = catalog.current(&name).await? else { return Ok(None) };
         let Some(location) = siglake::catalog::location_of(&metadata) else { anyhow::bail!("the catalog names {metadata} for {name}, which is under no table's metadata/") };
         let store = maker.store(location)?.in_catalog(catalog.clone(), name.clone());
         // Forgotten between the two asks: the catalog has no such table.
         let Some(shape) = siglake::iceberg::shape_kept(&store).await? else { return Ok(None) };
         let made = maker.make(store, shape)?;
-        self.found.lock().expect("the namespace's tables").insert(table.to_string(), made.clone());
-        registry.add(name.to_string(), self.name.clone(), made.clone());
-        eprintln!("found the {shape} table {name} at {location}");
+        registry.add_found(&name, made.clone());
+        // Not where tables are let go of: each may be found many times over.
+        if registry.kept().2 == 0 {
+            eprintln!("found the {shape} table {name} at {location}");
+        }
         Ok(Some(made))
     }
 }
@@ -250,7 +380,7 @@ impl Namespace {
 impl SchemaProvider for Namespace {
     /// The tables questions have named so far: the catalog is not listed.
     fn table_names(&self) -> Vec<String> {
-        self.found.lock().expect("the namespace's tables").keys().cloned().collect()
+        self.finder.registry.found_in(&self.name)
     }
 
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>, DataFusionError> {
@@ -403,7 +533,7 @@ pub(crate) mod tests {
     }
 
     async fn moved(engine: &Engine) -> Vec<bool> {
-        Engine::moved(&engine.tables()).await.into_iter().map(|moved| moved.unwrap()).collect()
+        Engine::moved(&engine.registry.all()).await.into_iter().map(|moved| moved.unwrap()).collect()
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -686,6 +816,134 @@ pub(crate) mod tests {
         assert_eq!(engine.tables().into_iter().map(|(name, _)| name).collect::<Vec<_>>(), ["acme.logs"]);
         engine.run("select count(*) from acme.logs").await.unwrap();
         assert_eq!(engine.tables().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A table of log records kept in `catalog` as `name`, and the hand of
+    /// its writer.
+    async fn written(catalog: &Arc<Catalog>, dir: &std::path::Path, name: &str) -> (Store, Table) {
+        let spec: SinkSpec = format!("file://{}", dir.join(name.replace('.', "/")).display()).parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap().in_catalog(catalog.clone(), TableName::parse(name).unwrap());
+        let table = Table::open_or_create(store.clone(), TableOptions { shape: siglake::batch::Shape::Otel, ..TableOptions::default() }).await.unwrap();
+        (store, table)
+    }
+
+    /// `rows` more of them, in a file of their own.
+    async fn write(to: &mut (Store, Table), file: &str, rows: usize) {
+        let how = siglake::parquet_out::ParquetOptions::default();
+        crate::short::tests::put_as(&to.0, &mut to.1, file, &crate::short::tests::records(0, rows, "x"), siglake::batch::Shape::Otel, false, &how).await;
+    }
+
+    /// The names of the tables `engine` has once every question that has
+    /// ended has been cleared up after.
+    async fn has(engine: &Engine) -> Vec<String> {
+        while !engine.settling.idle() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        engine.registry.all().iter().map(|kept| kept.name.clone()).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_let_go_of_is_read_at_its_newest_version_when_it_is_asked_about_again() {
+        let dir = scratch("let-go");
+        let catalog = Catalog::memory();
+        let mut one = written(&catalog, &dir, "one.logs").await;
+        made(Some(&catalog), &dir, "two.logs", siglake::batch::Shape::Otel).await;
+        write(&mut one, "first", 3).await;
+        let reader = |tables_kept: usize| Engine::with_catalog(&[], &Options { tables_kept, ..Options::default() }, Some(catalog.clone())).unwrap();
+        let (engine, keeps_all) = (reader(1), reader(0));
+        for engine in [&engine, &keeps_all] {
+            assert!(count(engine, "one.logs").await.unwrap().contains(r#""n":3"#));
+            assert_eq!(has(engine).await, ["one.logs"]);
+        }
+        // Neither looks for newer versions, and the writer goes on. The reader that keeps one table is asked about another.
+        write(&mut one, "second", 2).await;
+        for engine in [&engine, &keeps_all] {
+            assert!(count(engine, "two.logs").await.unwrap().contains(r#""n":0"#));
+        }
+        assert_eq!(has(&engine).await, ["two.logs"]);
+        assert_eq!(engine.tables_kept(), (1, 1, 1));
+        // Asked about again it is read as it is now, by its first question, and as it is after one more commit;
+        assert!(count(&engine, "one.logs").await.unwrap().contains(r#""n":5"#));
+        assert_eq!(has(&engine).await, ["one.logs"]);
+        write(&mut one, "third", 4).await;
+        count(&engine, "two.logs").await.unwrap();
+        assert_eq!(has(&engine).await, ["two.logs"]);
+        let answer = engine.run("select count(*) as n, max(length(body)) as l from one.logs").await.unwrap();
+        assert!(answer.to_json().unwrap().contains(r#""n":9"#), "{}", answer.to_json().unwrap());
+        // where the reader that kept it, and does not look, answers from the version it had.
+        assert_eq!((has(&keeps_all).await.len(), keeps_all.tables_kept()), (2, (0, 2, 0)));
+        assert!(count(&keeps_all, "one.logs").await.unwrap().contains(r#""n":3"#));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tables_let_go_of_are_those_asked_about_longest_ago_and_none_a_question_holds() {
+        let dir = scratch("let-go-order");
+        let catalog = Catalog::memory();
+        let names: Vec<String> = (0..12).map(|n| format!("w{n}.logs")).collect();
+        for name in &names[1..] {
+            made(Some(&catalog), &dir, name, siglake::batch::Shape::Otel).await;
+        }
+        write(&mut written(&catalog, &dir, "w0.logs").await, "only", 3_000).await;
+        let told = made(None, &dir, "plain.mine", siglake::batch::Shape::Otel).await;
+        let engine = Engine::with_catalog(&[("mine".to_string(), told)], &Options { tables_kept: 3, target_partitions: 2, ..Options::default() }, Some(catalog.clone())).unwrap();
+        // A question of the first is begun, and its rows not read yet.
+        let mut rows = engine.rows_within("select body from w0.logs", Within::default()).await.unwrap();
+        let store = engine.tables().into_iter().find(|(name, _)| name == "w0.logs").unwrap().1.url().clone();
+        let registered = || engine.ctx.runtime_env().object_store(&store).is_ok();
+        for name in &names[1..5] {
+            count(&engine, name).await.unwrap();
+        }
+        // It is held, whatever was asked about since, and the ones asked about last beside it. The one the reader was
+        // started with is no such table, and stays though nobody asked about it.
+        assert_eq!(has(&engine).await, ["mine", "w0.logs", "w3.logs", "w4.logs"]);
+        // A table asked about again is one asked about lately.
+        count(&engine, "w3.logs").await.unwrap();
+        count(&engine, "w5.logs").await.unwrap();
+        assert_eq!(has(&engine).await, ["mine", "w0.logs", "w3.logs", "w5.logs"]);
+        let mut read = 0;
+        while let Some(batch) = rows.next().await {
+            read += batch.unwrap_or_else(|why| panic!("{why}")).num_rows();
+        }
+        assert_eq!(read, 3_000);
+        assert!(registered());
+        // Its question over, it goes as any other does, and its store's place with it.
+        drop(rows);
+        count(&engine, "w6.logs").await.unwrap();
+        assert_eq!(has(&engine).await, ["mine", "w3.logs", "w5.logs", "w6.logs"]);
+        assert!(!registered());
+        // One question may hold more than are kept, and once it has ended there are as many as are.
+        let all: Vec<String> = names[1..].iter().map(|name| format!("select count(*) from {name}")).collect();
+        engine.run(&all.join(" union all ")).await.unwrap();
+        assert_eq!(has(&engine).await.len(), 4);
+        // Asked about by many at once, each is answered and no more are kept.
+        let engine = Arc::new(engine);
+        let asked = futures::future::join_all((0..240).map(|n| {
+            let (engine, name) = (engine.clone(), names[(n * 7) % 12].clone());
+            tokio::spawn(async move { (name.clone(), count(&engine, &name).await.unwrap_or_else(|why| panic!("{name}: {why:#}"))) })
+        }));
+        for asked in asked.await {
+            let (name, said) = asked.unwrap();
+            assert!(said.contains(if name == "w0.logs" { r#""n":3000"# } else { r#""n":0"# }), "{name}: {said}");
+        }
+        // (Whoever ended last may have been cleared up after before the one beside it had let go.)
+        count(&engine, "mine").await.unwrap();
+        assert_eq!(has(&engine).await.len(), 4);
+        let (most, found, let_go) = engine.tables_kept();
+        assert!((most, found) == (3, 3) && let_go > 12, "{let_go}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two names of the catalog that read alike put together are two tables.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_with_a_dot_in_it_is_not_anothers() {
+        let dir = scratch("dots");
+        let catalog = Catalog::memory();
+        write(&mut written(&catalog, &dir, "a.b.c").await, "only", 7).await;
+        let engine = Engine::with_catalog(&[], &Options::default(), Some(catalog)).unwrap();
+        assert!(count(&engine, r#""a.b".c"#).await.unwrap().contains(r#""n":7"#));
+        assert!(count(&engine, r#"a."b.c""#).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

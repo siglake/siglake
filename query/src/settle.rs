@@ -226,7 +226,10 @@ impl Settling {
         let mut gone = Parted::default();
         #[cfg(test)]
         gone.add(Parted::of(Freeing(self.freeing.clone())));
-        for (_, table) in &self.registry.all() {
+        // First the tables past those that are kept, whole.
+        gone.add(Parted::of(self.registry.let_go()));
+        for kept in &self.registry.all() {
+            let table = &kept.table;
             if !self.keep_data {
                 gone.add(table.packs.forget());
             }
@@ -273,7 +276,7 @@ impl Settling {
         // lists are those of the form a scan reads.
         let mut held: Vec<(u64, usize, bool, object_store::path::Path, usize, usize, usize)> = Vec::new();
         let tables = self.registry.all();
-        for (n, (_, table)) in tables.iter().enumerate() {
+        for (n, table) in tables.iter().map(|kept| &kept.table).enumerate() {
             held.extend(table.indexes.asked().into_iter().map(|(asked, path, bytes, blocks, lists)| (asked, n, true, path, bytes, blocks, lists)));
             held.extend(table.footers.asked().into_iter().map(|(asked, path, whole, packed)| (asked, n, false, path, whole + packed, 0, whole)));
         }
@@ -316,7 +319,7 @@ impl Settling {
         }
         #[cfg(test)]
         self.counted.pass();
-        for ((_, table), [runs, lists, whole, indexes, footers]) in tables.iter().zip(&gone) {
+        for (table, [runs, lists, whole, indexes, footers]) in tables.iter().map(|kept| &kept.table).zip(&gone) {
             parted.add(table.indexes.retain(|path| !indexes.contains(path)));
             parted.add(table.indexes.hold_less(|path| runs.contains(path), |path| lists.contains(path)));
             parted.add(table.footers.hold_packed(|path| whole.contains(path)));

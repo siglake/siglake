@@ -530,12 +530,16 @@ fn prometheus(engine: &Engine, served: &Served, tables: bool) -> String {
         }
     }
     let _ = writeln!(text, "siglake_query_tables_read {}", u8::from(engine.tables_read()));
+    let (most, found, let_go) = engine.tables_kept();
+    let _ = writeln!(text, "siglake_query_tables_kept {found}");
+    let _ = writeln!(text, "siglake_query_tables_kept_limit {most}");
+    let _ = writeln!(text, "siglake_query_tables_let_go {let_go}");
     if !tables {
         let _ = writeln!(text, "# {} are left out: they name tables, and this reader says them to a token for every workspace", NAMES_TABLES.join(", "));
         return text;
     }
     workspaces(served, &mut text);
-    for (name, table) in &engine.tables() {
+    for (name, table) in engine.registry.all().iter().map(|kept| (&kept.name, &kept.table)) {
         let Some((version, rows, files)) = table.snapshot() else { continue };
         let name = label(name);
         let _ = writeln!(text, "siglake_query_table_version{{table=\"{name}\"}} {version}");

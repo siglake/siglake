@@ -333,6 +333,31 @@ pub struct LogsTable {
     pub packs: Arc<Packs>,
     options: ScanOptions,
     pub work: ScanWork,
+    /// Its store's place among DataFusion's, given back with the table.
+    #[allow(dead_code)]
+    registered: Option<Registered>,
+}
+
+/// A table's store among those DataFusion finds by their addresses, from
+/// when this is made until it is dropped: a plan finds the store there each
+/// time a stream of a scan begins, so whoever runs one holds the table.
+#[derive(Debug)]
+pub(crate) struct Registered {
+    stores: Arc<dyn datafusion::execution::object_store::ObjectStoreRegistry>,
+    url: ObjectStoreUrl,
+}
+
+impl Registered {
+    pub(crate) fn of(stores: Arc<dyn datafusion::execution::object_store::ObjectStoreRegistry>, url: ObjectStoreUrl, store: Arc<dyn object_store::ObjectStore>) -> Registered {
+        stores.register_store(url.as_ref(), store);
+        Registered { stores, url }
+    }
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        let _ = self.stores.deregister_store(self.url.as_ref());
+    }
 }
 
 impl LogsTable {
@@ -341,7 +366,18 @@ impl LogsTable {
     /// the table is followed through, see [`LogsTable::follow`]. `shape`
     /// says what the table holds: log records, or spans.
     pub fn new(store: Store, plain: Store, url: ObjectStoreUrl, shape: Shape, indexes: Arc<Indexes>, footers: Arc<Footers>, packs: Arc<Packs>, options: ScanOptions) -> Self {
-        LogsTable { store, plain, url, shape, schema: read_schema(shape), loaded: RwLock::new(None), reading: tokio::sync::Mutex::new(()), unsettled: Mutex::new(None), indexes, footers, packs, options, work: ScanWork::default() }
+        LogsTable { store, plain, url, shape, schema: read_schema(shape), loaded: RwLock::new(None), reading: tokio::sync::Mutex::new(()), unsettled: Mutex::new(None), indexes, footers, packs, options, work: ScanWork::default(), registered: None }
+    }
+
+    /// The address DataFusion finds the table's store by.
+    #[cfg(test)]
+    pub(crate) fn url(&self) -> &ObjectStoreUrl {
+        &self.url
+    }
+
+    /// The same, with its store's place among DataFusion's to give back.
+    pub(crate) fn registered(self, registered: Registered) -> Self {
+        LogsTable { registered: Some(registered), ..self }
     }
 
     /// What the table's term packs hold of each index file for `question`

@@ -295,6 +295,15 @@ struct Common {
     /// outlive a question.
     #[arg(long, default_value_t = 500)]
     metadata_cache_mb: u64,
+    /// The tables found in the catalog that the reader keeps, those it was
+    /// started with not among them: of each its version, its list of files,
+    /// what is held of those files' metadata, and what was counted of it.
+    /// Past so many, those asked about longest ago are let go of when a
+    /// question ends, none that a question holds among them. A question
+    /// that names one again finds it in the catalog again, as it is there
+    /// then, and waits for that. 0: every table that was ever asked about.
+    #[arg(long, default_value_t = siglake_query::TABLES_KEPT)]
+    tables_kept: usize,
     /// Read of a data file's page indexes only where its pages are, and not
     /// what it says of the values in each: a scan then passes pages by on
     /// the rows the index chose alone.
@@ -658,6 +667,7 @@ fn engine(common: &Common) -> Result<(Engine, usize)> {
         storage_cache_range_bytes: common.storage_cache_range_kib << 10,
         keep_data: !common.keep_no_data,
         metadata_cache_bytes: common.metadata_cache_mb << 20,
+        tables_kept: common.tables_kept,
         column_index: !common.no_column_index,
         index_runs: common.index_runs,
         whole_footers: common.whole_footers,

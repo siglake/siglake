@@ -63,8 +63,11 @@ use crate::newest::NewestFirst;
 use crate::index::Indexes;
 use crate::kept::Registry;
 use crate::parquet_io::Footers;
-use crate::provider::{LogsTable, ScanOptions};
+use crate::provider::{LogsTable, Registered, ScanOptions};
 use crate::store::{Counted, Reads, Slices};
+
+/// What [`Options::tables_kept`] is unless told.
+pub const TABLES_KEPT: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -222,6 +225,11 @@ pub struct Options {
     /// says: past it, those asked for longest ago are let go. 0: none, and
     /// only the table's version and its list of files outlive a question.
     pub metadata_cache_bytes: u64,
+    /// The tables found in a catalog that are kept: past them those asked
+    /// about longest ago are let go of when a question ends, with all that
+    /// is held of them, and found again when they are asked about again
+    /// ([`kept::Registry::let_go`]). 0: every one.
+    pub tables_kept: usize,
     /// Read with a data file's footer what the file says of the values in
     /// each page, its column index, and let a scan pass pages by with it.
     pub column_index: bool,
@@ -263,7 +271,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, batch_text_bytes: parquet_io::BATCH_TEXT, best_groups: 10_000, memory_watch: true, memory_ahead_ms: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default(), max_planning_seconds: chains::PLANNING_SECONDS }
+        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, batch_text_bytes: parquet_io::BATCH_TEXT, best_groups: 10_000, memory_watch: true, memory_ahead_ms: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, tables_kept: TABLES_KEPT, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default(), max_planning_seconds: chains::PLANNING_SECONDS }
     }
 }
 
@@ -757,6 +765,13 @@ impl Unanswered {
 
 /// What is known of a question when its rows begin to be read.
 struct Begun {
+    /// The tables its plan scans, held until it has ended: a table that a
+    /// question holds is not let go of ([`kept::Registry::let_go`]), and a
+    /// plan that runs finds the table's store for as long as the table is
+    /// held ([`provider::Registered`]). Let go of before the question is
+    /// told to have ended, which is when tables are let go of.
+    #[allow(dead_code)]
+    tables: Vec<Arc<LogsTable>>,
     /// Dropped with this, which is when the question has ended, however
     /// it ended: the reader then lets go of what it does not keep between
     /// questions ([`settle::Ended`]).
@@ -1166,7 +1181,7 @@ impl Maker {
         let plain = store.clone();
         let store = Store { store: counted.clone(), ..store };
         let url = ObjectStoreUrl::parse(format!("siglake://table{i}"))?;
-        self.env.register_object_store(url.as_ref(), counted);
+        let registered = Registered::of(self.env.object_store_registry.clone(), url.clone(), counted);
         let table = Arc::new(LogsTable::new(
             store,
             plain,
@@ -1200,7 +1215,7 @@ impl Maker {
             }),
             Arc::new(pack::Packs::new().keeping_slices(slices.clone())),
             ScanOptions { room: self.room.clone(), predicate_cache: options.predicate_cache_bytes, term_packs: options.term_packs && options.own_terms, tallies: options.tallies, index_tails: options.index_tails, partitions: options.scan_partitions, batch_text: options.batch_text_bytes, best_groups: options.best_groups, lookups: options.lookups, file_list: options.file_list, severity: options.severity_index, row_group_times: options.row_group_times, page_times: options.page_times, read_times: options.read_times, read_times_from: options.read_times_from_bytes, first_list: options.first_list, footers_ahead: options.footers_ahead, minute_ranges: options.minute_ranges },
-        ));
+        ).registered(registered));
         Ok(table)
     }
 }
@@ -1216,9 +1231,11 @@ impl Drop for Engine {
 }
 
 impl Engine {
-    /// The tables it has now, each with its name.
+    /// The tables it has now, each with its name: held, as a question holds
+    /// those it reads. What goes through all of them holds none
+    /// ([`Registry::all`]).
     pub(crate) fn tables(&self) -> Vec<(String, Arc<LogsTable>)> {
-        self.registry.all()
+        self.registry.all().iter().map(|kept| (kept.name.clone(), kept.table.clone())).collect()
     }
 
     /// An engine over `tables`, each a name and a location (`s3://bucket/prefix`,
@@ -1312,7 +1329,7 @@ impl Engine {
         let scan_room = (options.scans_memory_bytes > 0).then(|| parquet_io::ScanRoom::watching(options.scans_memory_bytes, options.memory_high_bytes, siglake::metrics::rss_bytes));
         let lanes = lanes::Lanes::new(options.lanes.clone())?;
         let maker = Arc::new(Maker { options: options.clone(), reads: reads.clone(), slices: slices.clone(), store_options, env: ctx.runtime_env(), room: scan_room.clone(), made: Default::default() });
-        let registry = Arc::new(Registry::default());
+        let registry = Arc::new(Registry::keeping(options.tables_kept));
         for (name, location) in tables {
             // A table the reader is started with is of the default
             // workspace and named by one word. A name with a dot in it
@@ -1363,7 +1380,7 @@ impl Engine {
             let (registry, slices) = (registry.clone(), slices.clone());
             given_up::Watch::new(if options.memory_watch { options.memory_full_bytes } else { 0 }, Duration::from_millis(options.memory_ahead_ms), siglake::metrics::rss_bytes, move |kept| {
                 if kept {
-                    for (_, table) in &registry.all() {
+                    for table in registry.all().iter().map(|kept| &kept.table) {
                         drop((table.packs.forget(), table.indexes.retain(|_| false), table.footers.retain(|_| false)));
                     }
                     slices.iter().for_each(|slices| slices.let_go());
@@ -1404,7 +1421,7 @@ impl Engine {
                 tokio::time::sleep(every).await;
                 let all = tables.all();
                 let moved = Engine::moved(&all).await;
-                for ((name, table), moved) in all.iter().zip(moved) {
+                for ((name, table), moved) in all.iter().map(|kept| (&kept.name, &kept.table)).zip(moved) {
                     let looked = match moved {
                         Ok(true) => table.follow().await,
                         Ok(false) => Ok(None),
@@ -1424,6 +1441,12 @@ impl Engine {
                         }
                     }
                 }
+                // One that was let go of is not remembered for not having
+                // been seen.
+                if !unseen.is_empty() {
+                    let names: std::collections::HashSet<&str> = all.iter().map(|kept| kept.name.as_str()).collect();
+                    unseen.retain(|name, _| names.contains(name.as_str()));
+                }
             }
         })
     }
@@ -1436,11 +1459,11 @@ impl Engine {
     /// the one held has not moved, and is not looked at. Where the catalog
     /// could not be asked, each of its tables is told what it said, and
     /// none of them is asked after one by one.
-    pub(crate) async fn moved(tables: &[(String, Arc<LogsTable>)]) -> Vec<anyhow::Result<bool>> {
+    pub(crate) async fn moved(tables: &[Arc<kept::Kept>]) -> Vec<anyhow::Result<bool>> {
         use std::collections::{HashMap, HashSet};
         let mut catalogs: Vec<(Arc<siglake::catalog::Catalog>, HashSet<String>)> = Vec::new();
-        for (_, table) in tables {
-            let Some((_, pointer)) = table.followed() else { continue };
+        for kept in tables {
+            let Some((_, pointer)) = kept.table.followed() else { continue };
             let at = catalogs.iter().position(|(catalog, _)| Arc::ptr_eq(catalog, &pointer.catalog)).unwrap_or_else(|| {
                 catalogs.push((pointer.catalog.clone(), HashSet::new()));
                 catalogs.len() - 1
@@ -1459,8 +1482,8 @@ impl Engine {
         }
         tables
             .iter()
-            .map(|(_, table)| {
-                let Some((held, pointer)) = table.followed() else { return Ok(true) };
+            .map(|kept| {
+                let Some((held, pointer)) = kept.table.followed() else { return Ok(true) };
                 let Some(at) = catalogs.iter().position(|(catalog, _)| Arc::ptr_eq(catalog, &pointer.catalog)) else { return Ok(true) };
                 match &newest[at] {
                     // One the catalog no longer has says so itself.
@@ -1475,7 +1498,7 @@ impl Engine {
     /// counted when asked for, which copies the footers: not for every question.
     pub fn held(&self) -> Value {
         let mut tables = serde_json::Map::new();
-        for (name, table) in &self.tables() {
+        for (name, table) in self.registry.all().iter().map(|kept| (&kept.name, &kept.table)) {
             let (directories, directory_bytes) = table.indexes.held();
             let (in_runs, list_bytes) = table.indexes.held_parts();
             let [stored, groups, blocks, first_term_bytes, listed, listed_term_bytes] = table.indexes.shape();
@@ -1513,7 +1536,7 @@ impl Engine {
     pub fn totals(&self) -> Value {
         let (gets, bytes) = self.reads.snapshot();
         let mut tables = serde_json::Map::new();
-        for (name, table) in &self.tables() {
+        for (name, table) in self.registry.all().iter().map(|kept| (&kept.name, &kept.table)) {
             let (index_files, directory_bytes) = table.indexes.held();
             let (work, index, packs) = (&table.work, &table.indexes.work, &table.packs.work);
             tables.insert(
@@ -1583,6 +1606,10 @@ impl Engine {
             totals[format!("gets_over_{limit}ms")] = json!(count.load(Relaxed));
             totals[format!("bodies_over_{limit}ms")] = json!(body.load(Relaxed));
         }
+        let (most, found, let_go) = self.registry.kept();
+        totals["tables_kept_most"] = json!(most);
+        totals["tables_kept"] = json!(found);
+        totals["tables_let_go"] = json!(let_go);
         totals["kept_reads"] = json!(self.reads.kept_reads.load(Relaxed));
         totals["kept_bytes"] = json!(self.reads.kept_bytes.load(Relaxed));
         if let Some(slices) = &self.slices {
@@ -1845,6 +1872,12 @@ impl Engine {
         }
     }
 
+    /// Of the tables found in the catalog: the most that are kept (0:
+    /// every one), how many there are now, and how many were let go of.
+    pub fn tables_kept(&self) -> (usize, usize, u64) {
+        self.registry.kept()
+    }
+
     /// The bytes the questions under way hold for what they work with,
     /// as [`Options::questions_memory_bytes`] counts them.
     pub fn questions_memory(&self) -> usize {
@@ -2057,9 +2090,9 @@ impl Engine {
                 None => vec![table.table().to_string()],
             })
             .collect();
-        for (name, table) in &self.tables() {
-            if named.contains(name) {
-                table.load().await?;
+        for kept in self.registry.all() {
+            if named.contains(&kept.name) {
+                kept.table.load().await?;
             }
         }
         Ok(())
@@ -2092,6 +2125,7 @@ impl Engine {
         let _ended = self.settling.begin();
         self.load_named(sql).await.map_err(Unanswered::failed)?;
         let frame = self.asked(sql, may).await.map_err(|err| self.unasked(sql, err))?;
+        let _held = self.scanned(frame.logical_plan());
         // What the scans were planned to read, before any row is: the files,
         // row groups and rows the tables' lists, indexes and footers left,
         // and the bytes the columns asked for take in them, as they are
@@ -2248,13 +2282,13 @@ impl Engine {
             std::thread::sleep(slow);
         }
         let ended = self.settling.begin();
-        for (_, table) in &self.tables() {
-            table.indexes.work.take_longest();
+        for kept in &self.registry.all() {
+            kept.table.indexes.work.take_longest();
         }
         self.reads.take_longest_gap();
         let whole = within.of_every_workspace();
         let before = self.totals();
-        Begun { ended, before, started, beginning: started.elapsed(), loaded: Duration::ZERO, framed: Duration::ZERO, planned: Duration::ZERO, again: 0, scanned: Vec::new(), whole, share: Arc::default(), to_read: Vec::new(), question: None }
+        Begun { tables: Vec::new(), ended, before, started, beginning: started.elapsed(), loaded: Duration::ZERO, framed: Duration::ZERO, planned: Duration::ZERO, again: 0, scanned: Vec::new(), whole, share: Arc::default(), to_read: Vec::new(), question: None }
     }
 
     /// The reader's tables that `plan` scans, wherever in it and in a
@@ -2262,15 +2296,15 @@ impl Engine {
     /// under: the walk [`Engine::reads_within`] holds a token to.
     fn scanned(&self, plan: &datafusion::logical_expr::LogicalPlan) -> Vec<(String, Arc<LogsTable>)> {
         use datafusion::common::tree_node::TreeNodeRecursion;
-        let tables = self.tables();
+        let tables = self.registry.all();
         let mut scanned: Vec<(String, Arc<LogsTable>)> = Vec::new();
         let _ = plan.apply_with_subqueries(|node| {
             if let datafusion::logical_expr::LogicalPlan::TableScan(scan) = node {
                 if let Ok(provider) = datafusion::datasource::source_as_provider(&scan.source) {
                     if let Some(table) = provider.downcast_ref::<LogsTable>() {
-                        if let Some(kept) = tables.iter().find(|(_, kept)| std::ptr::eq(Arc::as_ptr(kept), table)) {
-                            if !scanned.iter().any(|(name, _)| *name == kept.0) {
-                                scanned.push(kept.clone());
+                        if let Some(kept) = tables.iter().find(|kept| std::ptr::eq(Arc::as_ptr(&kept.table), table)) {
+                            if !scanned.iter().any(|(name, _)| *name == kept.name) {
+                                scanned.push((kept.name.clone(), kept.table.clone()));
                             }
                         }
                     }
@@ -2323,7 +2357,7 @@ impl Engine {
                 let (columns, gathered, framed, planned) = answer?;
                 (begun.framed, begun.planned) = (framed, planned);
                 begun.to_read = scanned.iter().map(|(_, table)| share.planned(Some(table.planned_as()))).collect();
-                begun.scanned = scanned.into_iter().map(|(name, _)| name).collect();
+                (begun.scanned, begun.tables) = scanned.into_iter().unzip();
                 break (columns, gathered);
             }
             begun.again += 1;
@@ -2376,7 +2410,7 @@ impl Engine {
                 share.plans_again();
                 let frame = Engine::of_question(self.asked(sql, within.workspaces.as_deref()).await.map_err(|err| self.unasked(sql, err))?, &mine);
                 let scanned = self.scanned(frame.logical_plan());
-                begun.scanned = scanned.iter().map(|(name, _)| name.clone()).collect();
+                (begun.scanned, begun.tables) = scanned.iter().cloned().unzip();
                 begun.framed = started.elapsed();
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
                 let (plan, context) = parquet_io::PLANNED_FOR.scope(share.clone(), self.planned_for(frame, &question, &mine)).await?;
@@ -2487,7 +2521,7 @@ impl Engine {
         // its file list: of a question that scanned none there is nothing
         // to say, and the key is left out.
         if !scanned.is_empty() {
-            stats.insert("file_list".into(), json!(self.tables().iter().filter(|(name, _)| scanned.contains(name)).all(|(_, table)| table.listed() == Some(true))));
+            stats.insert("file_list".into(), json!(self.registry.all().iter().filter(|kept| scanned.contains(&kept.name)).all(|kept| kept.table.listed() == Some(true))));
         }
         // What the whole reader asked of the store meanwhile, and its slowest
         // lookups: these count every asker's questions, of whatever
@@ -2524,8 +2558,8 @@ impl Engine {
             }
             // The slowest file's lookup, and the slowest of each of its parts.
             let mut longest = [0u64; index::PARTS.len()];
-            for (_, table) in &self.tables() {
-                for (longest, took) in longest.iter_mut().zip(table.indexes.work.take_longest()) {
+            for kept in &self.registry.all() {
+                for (longest, took) in longest.iter_mut().zip(kept.table.indexes.work.take_longest()) {
                     *longest = (*longest).max(took);
                 }
             }
@@ -2550,7 +2584,7 @@ impl Engine {
         // in those, and a question begun again is counted once. The other
         // keys are what was counted on the table while the question ran,
         // other questions' with it.
-        let alone = *whole && self.tables().len() == 1;
+        let alone = *whole && self.registry.all().len() == 1;
         for (name, own) in scanned.iter().zip(to_read.iter().chain(std::iter::repeat(&[0u64; 5]))) {
             for key in ["files_in_range", "files_asked", "files_by_minute", "files_to_read", "row_groups_to_read", "rows_from_index", "rows_to_read", "bytes_to_read", "bytes_to_read_at_most", "row_groups_out_of_reach", "row_groups_read_for_times", "rows_read_for_times", "row_groups_out_of_range", "row_groups_in_range", "lookups_us", "footers_us", "index_files_opened", "index_open_us", "dictionary_blocks", "dictionary_blocks_kept", "postings_blocks", "postings_rows", "footers_read", "scan_reads", "scan_read_us", "pack_answered", "pack_passed", "pack_terms", "pack_directory_us", "pack_read_us", "pack_terms_us", "tally_answered", "tally_passed", "tallies_read", "tally_us"] {
                 let value = match ["files_to_read", "row_groups_to_read", "rows_to_read", "bytes_to_read", "bytes_to_read_at_most"].iter().position(|planned| *planned == key) {
