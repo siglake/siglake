@@ -1171,11 +1171,11 @@ fn gathered_cache() -> &'static GatheredFiles {
 /// manifest itself. `None` when the store has neither, and an error
 /// ([`NotAsSaid`]) when what it has is not of as many files and rows as
 /// `manifest` says.
-async fn gathered_files(store: &Store, manifest: &GatheredRef, shape: Shape, lists: Lists) -> Result<Option<Arc<Vec<LiveFile>>>> {
+async fn gathered_files(store: &Store, manifest: &GatheredRef, shape: Shape, lists: Lists) -> Result<Option<Gathered>> {
     let url = store.url_for(&manifest.path);
     let as_said = |files: &[LiveFile]| counts(&manifest.path, files, manifest.files, manifest.rows);
     if let Some(read) = gathered_cache().lock().expect("gathered files").get(&url).filter(|read| lists == Lists::Any || read.beside != Beside::Unsummed) {
-        return as_said(&read.files).map(|()| Some(read.files.clone()));
+        return as_said(&read.files).map(|()| Some(read.clone()));
     }
     // What the list beside it says, and whether it has a sum.
     let part = match part_name(&manifest.path) {
@@ -1204,9 +1204,8 @@ async fn gathered_files(store: &Store, manifest: &GatheredRef, shape: Shape, lis
         }
     };
     as_said(&read.files)?;
-    let files = read.files.clone();
-    gathered_cache().lock().expect("gathered files").insert(url, read);
-    Ok(Some(files))
+    gathered_cache().lock().expect("gathered files").insert(url, read.clone());
+    Ok(Some(read))
 }
 
 /// Let go of what this process has read of the table's gathered manifests
@@ -1327,7 +1326,7 @@ impl FileList {
                 async move {
                     match gathered_files(&store, &gathered, shape, lists).await {
                         Err(err) if err.is::<NotAsSaid>() => Ok(None),
-                        read => read,
+                        read => Ok(read?.map(|read| read.files)),
                     }
                 }
                 .boxed(),
@@ -2985,8 +2984,8 @@ impl Table {
                         // however many handles ask.
                         // What is in doubt of one is said by that list.
                         if is_gathered(&manifest.path) {
-                            let files = gathered_files(&store, &GatheredRef::of(&store, &manifest)?, shape, Lists::Summed).await?;
-                            return Ok((files.with_context(|| format!("manifest {} is missing", manifest.path))?, Word::Good));
+                            let read = gathered_files(&store, &GatheredRef::of(&store, &manifest)?, shape, Lists::Summed).await?;
+                            return Ok((read.with_context(|| format!("manifest {} is missing", manifest.path))?.files, Word::Good));
                         }
                         let read = manifest_read(&store, &manifest, shape).await?;
                         let (files, word) = settled(&store, &manifest.path, said, read).await?;
@@ -3007,7 +3006,6 @@ impl Table {
         if self.listed.len() > self.state.manifests.len() {
             let current: HashSet<&str> = self.state.manifests.iter().map(|m| m.path.as_str()).collect();
             self.listed.retain(|path, _| current.contains(path.as_str()));
-            self.doubted.retain(|path| current.contains(path.as_str()));
             forget_gathered(&self.store, &current);
         }
         Ok(self.state.manifests.iter().map(|m| self.listed[&m.path].clone()).collect())
@@ -3018,6 +3016,11 @@ impl Table {
     /// benchmark, of versions that have no list.
     pub fn lists_up_to(&mut self, files: usize) {
         self.list_max = files;
+    }
+
+    /// Whether the current version's own list says files that are in doubt.
+    fn in_doubt(&self) -> bool {
+        self.state.manifests.iter().any(|manifest| self.doubted.contains(&manifest.path))
     }
 
     /// Write the list of the current version's files, see [`FileList`].
@@ -3065,7 +3068,7 @@ impl Table {
             packs: term_packs(&self.state.doc),
             manifests,
         };
-        let body = Bytes::from(match self.state.manifests.iter().any(|manifest| self.doubted.contains(&manifest.path)) {
+        let body = Bytes::from(match self.in_doubt() {
             true => unsummed_frame(&serde_json::to_vec(&list)?)?,
             false => list.encode()?,
         });
@@ -3091,11 +3094,11 @@ impl Table {
         let mut puts: Vec<BoxFuture<'static, bool>> = Vec::new();
         for manifest in self.state.manifests.iter().filter(|manifest| is_gathered(&manifest.path)) {
             let gathered = GatheredRef::of(store, manifest)?;
-            let files = gathered_files(store, &gathered, shape, Lists::Summed).await?.with_context(|| format!("manifest {} is missing", manifest.path))?;
-            if gathered_cache().lock().expect("gathered files").get(&manifest.path).is_none_or(|read| read.beside != Beside::Wanting) {
+            let read = gathered_files(store, &gathered, shape, Lists::Summed).await?.with_context(|| format!("manifest {} is missing", manifest.path))?;
+            if read.beside != Beside::Wanting {
                 continue;
             }
-            let (body, name) = (FilePart::of(store, &files).encode()?, part_name(&gathered.path).expect("the name of a gathered manifest"));
+            let (body, name) = (FilePart::of(store, &read.files).encode()?, part_name(&gathered.path).expect("the name of a gathered manifest"));
             let (store, url) = (store.clone(), manifest.path.clone());
             puts.push(
                 async move {
@@ -3169,7 +3172,7 @@ impl Table {
     pub async fn republish(&mut self) -> Result<bool> {
         let beside = self.seal_gathered().await? > 0;
         // One of files in doubt ([`Word::Doubted`]) has none, and is not written again for want of it.
-        let in_doubt = !self.doubted.is_empty();
+        let in_doubt = self.in_doubt();
         let this_version = |bytes: &[u8]| (has_sum(bytes) || in_doubt) && FileList::decode(bytes).is_ok_and(|list| readable(list.format) && list.version == self.state.version);
         let key = current_list_key(&self.store);
         if self.store.again.is_none() {
@@ -3360,9 +3363,14 @@ impl Table {
     /// sound one does, or its files are in doubt ([`Word::Doubted`]), and if
     /// another writer has taken any of the sources out of the table meanwhile.
     pub async fn regather(&mut self, sources: &[ManifestRef], per: usize, gone: &(dyn Fn(&LiveFile) -> bool + Send + Sync)) -> Result<Option<CommitOutcome>> {
-        let doubted = |path: &String| self.doubted.contains(path) || matches!(gathered_cache().lock().expect("gathered files").get(path), Some(Gathered { beside: Beside::Doubted { .. }, .. }));
-        if let Some(source) = sources.iter().find(|source| doubted(&source.path)) {
-            bail!("the manifest {} is not gathered: a list of its files that an earlier release wrote says otherwise, and the files in the store do not tell which is right", source.path);
+        for source in sources {
+            let doubted = match is_gathered(&source.path) {
+                true => gathered_files(&self.store, &GatheredRef::of(&self.store, source)?, self.options.shape, Lists::Summed).await?.is_some_and(|read| matches!(read.beside, Beside::Doubted { .. })),
+                false => self.doubted.contains(&source.path),
+            };
+            if doubted {
+                bail!("the manifest {} is not gathered: a list of its files that an earlier release wrote says otherwise, and the files in the store do not tell which is right", source.path);
+            }
         }
         let (snapshot_id, tag) = (new_snapshot_id(), uuid::Uuid::now_v7().simple().to_string());
         let (shape, partition) = (self.options.shape, self.options.partition);
@@ -4218,9 +4226,8 @@ pub struct ManifestsRead(HashMap<String, Arc<Vec<LiveFile>>>);
 /// [`VersionRefs::objects`] has the other files of a version. `None` when
 /// the manifest is not in the store.
 pub async fn gathered_refs(store: &Store, shape: Shape, manifest: &GatheredRef) -> Result<Option<Vec<(String, RefKind, u64)>>> {
-    let Some(files) = gathered_files(store, manifest, shape, Lists::Summed).await? else { return Ok(None) };
-    let beside = gathered_cache().lock().expect("gathered files").get(&store.url_for(&manifest.path)).map(|read| read.beside);
-    if beside == Some(Beside::Doubted { alike: false }) {
+    let Some(Gathered { files, beside }) = gathered_files(store, manifest, shape, Lists::Summed).await? else { return Ok(None) };
+    if beside == (Beside::Doubted { alike: false }) {
         bail!("the manifest {} and the list of its files beside it do not name the same, and the files in the store do not tell which is right: the table is damaged, and nothing of it is deleted", manifest.path);
     }
     let mut named = Vec::with_capacity(files.len() * 2);
