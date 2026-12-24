@@ -1604,6 +1604,65 @@ fn parts_that_do_not_give_their_threads_back_take_none_of_the_readers_own_askers
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A part is read on the threads its reader answers its own askers with, as
+/// they are, whatever threads it is answered on. So a reader that has none of
+/// those to give, held as they are by a question of its own, does not say of
+/// a part that it is there, nor when it is asked: whoever asked for the part
+/// waits no longer than for one that is gone.
+#[test]
+fn a_reader_whose_own_threads_are_all_held_does_not_say_that_it_is_there() {
+    let dir = std::env::temp_dir().join(format!("siglake-parts-held-{}", std::process::id()));
+    let engine = tokio::runtime::Runtime::new().unwrap().block_on(reader(&dir));
+    let asked = told(Endpoint::new(Arc::new(engine), None, true, Limits::default()));
+    asked.threads_of_parts(2);
+    *asked.there_told.lock().unwrap() = Some(Duration::from_millis(50));
+    let (at, questions) = served(asked.clone(), 2);
+    let takes_parts = || {
+        let borne = Door::of(SECRET.as_bytes()).unwrap().asks().1;
+        over_the_wire(at, format!("GET {WHO}?{} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n{PEER}: {borne}\r\n\r\n", crate::shared::TAKES_PARTS))
+    };
+    assert!(takes_parts().starts_with("HTTP/1.1 200"));
+    let (asks, mut opens) = sealed_for(at, &body(GATHERED[1].1, &said(0, 2, when(), &BTreeMap::new())));
+    let (lets_go, held) = std::sync::mpsc::channel::<()>();
+    let held = Arc::new(std::sync::Mutex::new(held));
+    let (taken, are_taken) = std::sync::mpsc::channel();
+    for _ in 0..2 {
+        let (held, taken) = (held.clone(), taken.clone());
+        questions.spawn(async move {
+            taken.send(()).unwrap();
+            // Both wait here: one for the word, and one for the other.
+            let _ = held.lock().map(|held| held.recv());
+        });
+    }
+    (0..2).for_each(|_| are_taken.recv_timeout(Duration::from_secs(20)).unwrap());
+    let said = takes_parts();
+    assert!(said.starts_with("HTTP/1.1 503") && said.contains("busy"), "{said}");
+    let mut asker = std::net::TcpStream::connect(at).unwrap();
+    std::io::Write::write_all(&mut asker, &asks).unwrap();
+    asker.set_read_timeout(Some(Duration::from_millis(1500))).unwrap();
+    // The head of a reply may come, and nothing of a part.
+    let (mut reply, mut some) = (Vec::new(), [0u8; 4096]);
+    let ended = loop {
+        match std::io::Read::read(&mut asker, &mut some) {
+            Ok(0) => break None,
+            Ok(read) => reply.extend_from_slice(&some[..read]),
+            Err(none) => break Some(none.kind()),
+        }
+    };
+    assert!(matches!(ended, Some(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)), "{ended:?}: {}", String::from_utf8_lossy(&reply));
+    assert!(reply.is_empty() || reply.ends_with(b"\r\n\r\n"), "{}", String::from_utf8_lossy(&reply));
+    // Given their threads back it answers, the part that was asked for among the rest.
+    drop(lets_go);
+    asker.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    std::io::Read::read_to_end(&mut asker, &mut reply).unwrap();
+    let (head, mut plain) = (reply.windows(4).position(|end| end == b"\r\n\r\n").unwrap(), Vec::new());
+    opens.take(b"200", &unchunked(&reply[head + 4..]), &mut plain).unwrap();
+    assert!(came_of(&plain).unwrap().rows() > 0);
+    assert!(takes_parts().starts_with("HTTP/1.1 200"));
+    questions.shutdown_timeout(Duration::from_secs(5));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A part of `sql` asked of `endpoint` and taken whole: with it the bytes
 /// of its reply and the seconds from the asking to the reply's end. `Err`
 /// says what came in its place, or what of the reply is not a whole part.

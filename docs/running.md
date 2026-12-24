@@ -1957,8 +1957,8 @@ there are parts.
   is there, from half a second after it was asked until the part has ended.
   One of which nothing comes for `--peers-silent-seconds` (3 unless told) is
   taken to be gone: its machine is, or it stands still, or the network
-  between the two is cut, or every thread it answers parts with is in a turn
-  that does not end. The part is lost then, as below: the question has
+  between the two is cut, or every thread it answers parts with, or every
+  thread it answers its own askers with, is in a turn that does not end. The part is lost then, as below: the question has
   waited no longer than that for the reader, and those that follow are
   asked of the others only. A reader that was not reached or fell silent is
   asked every 5 seconds, aside from any question, whether it is there, and

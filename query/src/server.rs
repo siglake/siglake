@@ -1499,10 +1499,16 @@ impl Drop for EndedWith {
 /// made. An aggregate's part has nothing to say until it is done, and by
 /// this the reader that asked for it tells one that works from one that is
 /// gone, or stands still, without a word ([`crate::asking`]). Where what was
-/// made waits to be taken nothing is put after it: that says as much.
+/// made waits to be taken nothing is put after it: that says as much. It is
+/// not there while the threads that its own askers have take nothing up: what
+/// a part is worked out of is read on those ([`crate::home`]), and one that
+/// waits for them may wait as long as whatever holds them runs.
 async fn there(parts: tokio::sync::mpsc::WeakSender<Part>, every: Duration) {
     loop {
         tokio::time::sleep(every).await;
+        if crate::home::at_home(async {}).await.is_err() {
+            return;
+        }
         let Some(parts) = parts.upgrade() else { return };
         let _ = parts.try_send((Ok(Frame::data(crate::forms::frame_of_one_there())), false));
     }
@@ -2052,10 +2058,12 @@ impl Endpoint {
     }
 
     /// Whether the threads that parts are answered on take up what they are
-    /// given: not where each has been in one turn for a while. Of a reader
-    /// that answers none there is nothing to say.
+    /// given, and those that they are read on ([`there`]): not where each
+    /// has been in one turn for a while. Of a reader that answers none there
+    /// is nothing to say.
     async fn parts_are_taken_up(&self) -> bool {
-        tokio::time::timeout(crate::forms::THERE_EVERY, self.on_parts(async {})).await.is_ok()
+        let taken_up = async { drop(crate::home::at_home(async {}).await) };
+        tokio::time::timeout(crate::forms::THERE_EVERY, self.on_parts(taken_up)).await.is_ok()
     }
 
     /// How often a part's reply says that this reader is there.
@@ -2199,7 +2207,7 @@ where
             Some(_) if !(*ready_unread || engine.tables_read()) => unanswered(StatusCode::SERVICE_UNAVAILABLE, "busy", "reading the tables, or waiting for the catalog: this reader answers no part yet"),
             // Asked aside from any question whether it answers parts: one that is asked for a part
             // says so of its own accord ([`there`]).
-            Some(_) if request.uri().query() == Some(crate::shared::TAKES_PARTS) && !endpoint.parts_are_taken_up().await => unanswered(StatusCode::SERVICE_UNAVAILABLE, "busy", "every thread that this reader answers parts with is at work and gives nothing back: it answers no part now"),
+            Some(_) if request.uri().query() == Some(crate::shared::TAKES_PARTS) && !endpoint.parts_are_taken_up().await => unanswered(StatusCode::SERVICE_UNAVAILABLE, "busy", "every thread that this reader answers parts with, or its own askers, is at work and gives nothing back: it answers no part now"),
             Some(asks) => reply(StatusCode::OK, "application/json", peers.who(&asks)),
         },
         (&Method::POST, crate::shared::WHO) if let Some(peers) = peers => a_part(&endpoint, peers, request, closing).await,
