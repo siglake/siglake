@@ -1490,6 +1490,14 @@ mod tests {
         let framed = [&(out.len() as u32).to_le_bytes()[..], &crc32fast::hash(&out).to_le_bytes(), &zstd::bulk::compress(&out, 1).unwrap()].concat();
         let (read, asked) = largest(|| Tally::parse(&framed).map_err(|err| err.to_string()));
         assert!(read.is_err_and(|err| err.contains("that says it has 100000 sets of 100000 terms")) && asked <= 64 << 20, "{asked}");
+
+        // A table of keys in as many buckets as one can have, which two of
+        // its bytes say together.
+        let mut lie = keys[..keys.len() - 4].to_vec();
+        lie[5..7].copy_from_slice(&[64, 24]);
+        lie.extend(crc32fast::hash(&lie).to_le_bytes());
+        let (read, asked) = largest(|| crate::keys::KeyTable::parse(&lie).map(|_| ()).map_err(|err| err.to_string()));
+        assert!(read.is_err_and(|err| err.contains("for 16777216 buckets")) && asked <= 1 << 20, "{asked}");
     }
 
     #[test]
