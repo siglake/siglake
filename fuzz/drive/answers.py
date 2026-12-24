@@ -347,6 +347,33 @@ def right(answer, true):
     return None
 
 
+def sort_of(wrong, answer):
+    """The kind of fault, by which one is told from another."""
+    sort = wrong if wrong.startswith("status") else "another number of rows" if " rows for " in wrong else "a row that is not so"
+    if answer.status != 200 and answer.body[:1] == b"{":
+        sort += " " + re.sub(r"[0-9]+", "0", json.loads(answer.body)["error"])[:60]
+    return sort
+
+
+def again(args):
+    """One finding once more, of the tables it was found on, which have to be there still."""
+    with open(args.again) as f:
+        ours, theirs, of = re.split(r"\n-- (?:the twin|of):\n", f.read())
+    of = json.loads(of)
+    true = twin_of(of["logs"][1], of["other"] and of["other"][1]).execute(theirs).fetchall()
+    bad = 0
+    for programs in args.programs.split(","):
+        reader = base.Reader(programs, f"{args.label}-again", args.port, {"logs": of["logs"][0], **({"other": of["other"][0]} if of["other"] else {})}, limit=of["limit"])
+        try:
+            a = reader.ask(ours, seconds=30, whole=True)
+        finally:
+            reader.stop()
+        wrong = right(a, true)
+        bad += bool(wrong)
+        print(json.dumps({"build": programs, "faults": [sort_of(wrong, a)] if wrong else [], "wrong": wrong, "seconds": round(a.seconds, 2)}), flush=True)
+    raise SystemExit(1 if bad else 0)
+
+
 def work(*given):
     count = given[5]
     try:
@@ -402,10 +429,7 @@ def asks(k, args, tables, readers, found, count, lock, end, shared):
                 count[label, q.kind] = count.get((label, q.kind), 0) + 1
                 if wrong:
                     said = a.body.decode(errors="replace")[:300] if a.status != 200 else ""
-                    sort = wrong if wrong.startswith("status") else "another number of rows" if " rows for " in wrong else "a row that is not so"
-                    if said.startswith("{"):
-                        sort += " " + re.sub(r"[0-9]+", "0", json.loads(a.body)["error"])[:60]
-                    found.add(f"{label} {t} {q.kind}: {sort}", len(q.ours), {"wrong": wrong, "table": t, "said": said, "seconds": round(a.seconds, 2), "gib": a.peak and round(a.peak / 2 ** 30, 2)}, q.ours + "\n-- the twin:\n" + q.theirs)
+                    found.add(f"{label} {t} {q.kind}: {sort_of(wrong, a)}", len(q.ours), {"wrong": wrong, "table": t, "said": said, "seconds": round(a.seconds, 2), "gib": a.peak and round(a.peak / 2 ** 30, 2)}, q.ours + "\n-- the twin:\n" + q.theirs + "\n-- of:\n" + json.dumps({"logs": tables[t], "other": others[t] and tables[others[t]], "limit": args.limit}))
     for reader in mine.values() if not args.shared else ():
         reader.stop()
 
@@ -459,8 +483,11 @@ def main():
     p.add_argument("--altered", choices=["edge", "value", "count"], help="alter one row of the twins, to see that the comparison notices")
     p.add_argument("--other", help="one of the tables, to stand beside each of the others")
     p.add_argument("--allowed")
+    p.add_argument("--again", help="the `input` of a finding: this question alone")
     p.add_argument("--flags-of", action="append", default=[], help="NAME=FLAGS: more for the reader of the programs of that name, to set one build beside itself with another setting")
     args = p.parse_args()
+    if args.again:
+        return again(args)
     args.flags_of = {x.split("=", 1)[0]: x.split("=", 1)[1].split() for x in args.flags_of}
     r.load()
     readers = {os.path.basename(x.rstrip("/")): x for x in args.programs.split(",")}
@@ -485,8 +512,9 @@ def main():
         reader.stop()
     found.write()
     print(json.dumps({"asked": {" ".join(k) if isinstance(k, tuple) else k: v for k, v in sorted(count.items(), key=str)}, "kinds of fault": {g: v[3] for g, v in sorted(found.groups.items())}}, indent=1))
-    if any(str(k).startswith("ASKER") for k in count) or not any(isinstance(k, tuple) for k in count):
-        raise SystemExit("an asker failed, or nothing was asked: this run says nothing")
+    for words in (k for k in count if str(k).startswith("ASKER")):
+        found.broke(words)
+    found.end(any(isinstance(k, tuple) for k in count))
 
 
 if __name__ == "__main__":

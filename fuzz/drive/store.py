@@ -288,11 +288,16 @@ def main():
     p.add_argument("--steps", type=int, default=40)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--round", type=int)
+    p.add_argument("--again", help="the `input` of a finding: its round alone")
     p.add_argument("--limit", type=int, default=3, help="GiB of memory for each worker of a server")
     p.add_argument("--port", type=int, default=26000)
     p.add_argument("--label", default="store")
     p.add_argument("--allowed")
     args = p.parse_args()
+    if args.again:
+        with open(args.again) as f:
+            of = json.load(f)
+        args.round, args.steps = of["round"], of["steps"]
     os.makedirs(args.out, exist_ok=True)
     found = base.Found(args.out, "store", base.allowed(args.allowed) if args.allowed else None)
     context = multiprocessing.get_context("fork")
@@ -311,7 +316,7 @@ def main():
             out += 1
         if not out:
             break
-        which, faults, seen = done.get(timeout=900)
+        which, faults, seen = base.heard(done, people)
         out -= 1
         tally["rounds"] += 1
         tally["rows"] += seen["rows"]
@@ -321,6 +326,7 @@ def main():
         for fault in faults:
             if fault.startswith("DRIVER"):
                 tally["driver"] += 1
+                found.broke(fault)
                 print(which, fault, flush=True)
             else:
                 found.add(f"{seen['signal']}: {fault}", len(seen["did"]), {"round": which, **seen}, json.dumps({"round": which, "steps": args.steps}))
@@ -332,8 +338,7 @@ def main():
         w.join(30)
     found.write()
     print(json.dumps({**tally, "kinds of fault": {g: v[3] for g, v in sorted(found.groups.items())}}, indent=1))
-    if not tally["rounds"] or tally["driver"]:
-        raise SystemExit("a round could not be run: see above")
+    found.end(tally["rounds"])
 
 
 if __name__ == "__main__":

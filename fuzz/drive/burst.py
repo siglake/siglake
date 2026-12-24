@@ -134,6 +134,7 @@ def burst(args, table, sql, askers, name, port):
 
 
 def judge(got, seen, true, alone):
+    """The faults of one burst. `alone`: whether one asker by itself was answered, or nothing where this is that one."""
     faults, statuses = [], {}
     for status, body in got:
         statuses[str(status)] = statuses.get(str(status), 0) + 1
@@ -151,8 +152,9 @@ def judge(got, seen, true, alone):
         faults.append(f"reader ended {seen['ended']}")
     elif "CUT" in statuses:
         faults.append("a link cut with the reader there")
-    elif alone and "200" not in statuses:
-        faults.append("nobody got an answer")
+    elif "200" not in statuses:
+        # What is refused to all who ask at once may be more than there is room for, where each alone has room.
+        faults += ["nobody got an answer"] if alone else [f"one asker alone is told {got[0][0]}"] if alone is None else []
     if seen.get("busy", 0) > 0.2:
         faults.append("busy after")
     if seen.get("asked after") not in (200, None, "ENDED"):
@@ -200,15 +202,14 @@ def main():
             asked += 1
             if askers == 1:
                 alone[what] = got[0][0] == 200
-            faults = judge(got, seen, true, alone.get(what))
+            faults = judge(got, seen, true, alone.get(what, True) if askers > 1 else None)
             past, most = past + (seen.get("gib", 0) > mark), max(most, seen.get("gib", 0))
             print(json.dumps({"what": what, "askers": askers, "faults": faults, **seen}), flush=True)
             for fault in faults:
                 found.add(f"{what.split(',')[0]}: {fault}", askers * 10_000 + len(sql), {"what": what, "askers": askers, **seen}, sql)
     found.write()
     print(json.dumps({"bursts": asked, "passed over for time": passed, "past the mark and still there": past, "most resident where it was still there": most, "kinds of fault": {g: v[3] for g, v in sorted(found.groups.items())}}, indent=1))
-    if not asked:
-        raise SystemExit("nothing was asked")
+    found.end(asked)
 
 
 if __name__ == "__main__":

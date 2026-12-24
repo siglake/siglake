@@ -13,6 +13,7 @@ import random
 import threading
 import time
 
+import again
 import base
 
 # A step's expression for a column of each type: (what it makes, the text with {x} for the column, {y} for another of its type, {n} and {m} for numbers)
@@ -105,21 +106,40 @@ def main():
     os.makedirs(out, exist_ok=True)
     readers = {name: base.Reader(what.partition(",")[0], f"chains-{name}", args.port + i, {"logs": args.table}, limit=args.limit, flags=what.partition(",")[2].split()) for i, (name, what) in enumerate(builds)}
     first, lock, end = builds[0][0], threading.Lock(), time.time() + args.minutes * 60
+    starting, alone, failed = threading.Lock(), threading.Lock(), []
+
+    def ask_of(name, mine, sql):
+        """What one asker is told by the reader of a build that all of them ask. One that is no more is started again, by whoever sees it first."""
+        reader = readers[name]
+        with starting:
+            if not reader.program.alive():
+                reader.again()
+            if mine.get(name, (None, 0))[1] != reader.starts:
+                mine[name] = reader.beside(), reader.starts
+        return mine[name][0].ask(sql, seconds=30, whole=True)
+
+    def ended_by(name, sql):
+        """Whether a question ends a reader that nobody else asks: several were in the one that ended, and one of them ended it, or all together."""
+        with alone:
+            what = dict(builds)[name]
+            fault = again.asked(what.partition(",")[0], sql, args.table, args.limit, 30, args.port + 50, flags=what.partition(",")[2].split())["fault"] or ""
+        return "ended, alone too" if fault.startswith("ended") else "ended, with others in it"
     count, told, longest = {}, {}, {name: (0, "") for name in readers}
     found = base.Found(out, "chains")
 
     def ask(k):
-        rng, mine = random.Random(f"{args.seed}-{k}"), {name: r.beside() for name, r in readers.items()}
+        rng, mine = random.Random(f"{args.seed}-{k}"), {}
         while time.time() < end:
             sql, depth = chain(rng)
-            got = {name: r.ask(sql, seconds=30, whole=True) for name, r in mine.items()}
+            got = {name: ask_of(name, mine, sql) for name in readers}
+            ends = {name: ended_by(name, sql) for name, a in got.items() if a.status == "ENDED"}
             with lock:
-                if got[first].status == 400 and all(b"too large" not in a.body for a in got.values()):
+                if got[first].status == 400 and not ends and all(b"too large" not in a.body and a.status != 500 for a in got.values()):
                     count["no SQL"] = count.get("no SQL", 0) + 1
                     continue
                 count[depth] = count.get(depth, 0) + 1
                 for name, a in got.items():
-                    sort = str(a.status) + (" too large" if a.status == 400 and b"too large" in a.body else "")
+                    sort = ends.get(name) or str(a.status) + (" too large" if a.status == 400 and b"too large" in a.body else "")
                     if a.status == 200:
                         if a.seconds > longest[name][0]:
                             longest[name] = (round(a.seconds, 2), sql)
@@ -132,7 +152,14 @@ def main():
                         with open(f"{out}/chains.jsonl", "a") as f:
                             f.write(json.dumps({"build": name, "what": sort, "depth": depth, "bytes": len(sql), "first": str(got[first].status), "first's seconds": round(got[first].seconds, 2), "said": a.body[:500].decode(errors="replace") if a.status != 200 else "", "sql": sql}) + "\n")
 
-    crew = [threading.Thread(target=ask, args=(k,)) for k in range(args.askers)]
+    def keep(k):
+        try:
+            ask(k)
+        except BaseException as e:
+            failed.append(repr(e)[:300])
+            raise
+
+    crew = [threading.Thread(target=keep, args=(k,)) for k in range(args.askers)]
     for t in crew:
         t.start()
     for t in crew:
@@ -140,7 +167,10 @@ def main():
     for r in readers.values():
         r.stop()
     found.write()
-    print(json.dumps({"by steps": {str(k): v for k, v in sorted(count.items(), key=str)}, "told": {f"{a}: {b}": n for (a, b), n in sorted(told.items())}, "the longest": longest}, indent=1), flush=True)
+    print(json.dumps({"by steps": {str(k): v for k, v in sorted(count.items(), key=str)}, "told": {f"{a}: {b}": n for (a, b), n in sorted(told.items())}, "the longest": longest, "readers started": {name: r.starts for name, r in readers.items()}}, indent=1), flush=True)
+    for words in failed:
+        found.broke(words)
+    found.end(any(told.values()))
 
 
 if __name__ == "__main__":

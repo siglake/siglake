@@ -10,10 +10,10 @@ import base
 import questions
 
 
-def asked(programs, sql, table, limit="4G", seconds=8, port=16300, log=None):
+def asked(programs, sql, table, limit="4G", seconds=8, port=16300, log=None, flags=()):
     """What a build does with one question, of a reader just started: its status, and the fault that is, or nothing. It is looked at once it
     has come to rest: one build may tell of an error while its threads go on, and another once they have ended."""
-    reader = base.Reader(programs, "again", port, {"logs": table}, limit=limit, log=log)
+    reader = base.Reader(programs, "again", port, {"logs": table}, limit=limit, log=log, flags=flags)
     try:
         before, cpu = questions.resident(reader.program), reader.program.cpu()
         a = reader.ask(sql, seconds=seconds)
@@ -34,13 +34,21 @@ def asked(programs, sql, table, limit="4G", seconds=8, port=16300, log=None):
         reader.stop()
 
 
+MEASURES = {"slow": "cpu", "memory": "gib"}
+
+
 def worse(this, other):
-    """Whether this build has a fault that the other has not. Of time and memory, where a bound says what a fault is, it has to take a
-    quarter more besides: two builds that lie close together may stand on either side of a bound."""
-    if not this["fault"] or other["fault"]:
-        return False
-    of = {"slow": "cpu", "memory": "gib"}.get(this["fault"])
-    return not of or not this[of] or not other[of] or this[of] > 1.25 * other[of]
+    """Whether this build does worse than the other. Faults are of three weights: a process that is gone; a question with no answer in its time or
+    an error of the program; and time or memory past a bound. A heavier one is worse than a lighter one or none, and the same is not. Of time
+    and memory it is worse to take over a quarter more than the other does, whatever the other's fault: two builds that lie close together may stand
+    on either side of a bound, and both be past one with hours between them."""
+    def weight(one):
+        fault = one["fault"] or ""
+        return 0 if not fault else 1 if fault in MEASURES else 3 if fault.startswith("ended") else 2
+    if weight(this) != 1 or weight(other) > 1:
+        return weight(this) > weight(other)
+    of = MEASURES[this["fault"]]
+    return this[of] is None or other[of] is None or this[of] > 1.25 * other[of]
 
 
 def main():
