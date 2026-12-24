@@ -33,8 +33,10 @@
 //! that is given fewer rows at a time, for a row is a list of all that one
 //! thread found. One that holds its groups alone is [`crate::grown`]'s.
 //!
-//! And a window that gathers makes of each row all that was gathered up to it,
-//! or all its partition has ([`Window`]).
+//! A window that gathers makes of each row all that was gathered up to it, or
+//! all its partition has. And any window that does not go by the rows' order
+//! keeps all its rows, which no count is told of, and makes an array of each
+//! partition: of 31 million partitions of one row those are 9 GB ([`Window`]).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -80,10 +82,16 @@ impl Makes {
     }
 }
 
-/// What a window that begins with its partition gathers of a row.
+/// What windows make of the rows of their input.
 #[derive(Debug, Clone)]
 struct Window {
+    /// What one that begins with its partition gathers of a row.
     row: Row,
+    /// What is made of each row whatever comes before it, where the step has all
+    /// rows before it makes any: the row once more, and what each window says of
+    /// it. And so many arrays of each partition, one of each window.
+    each: Row,
+    arrays: f64,
     partition: Vec<Arc<dyn PhysicalExpr>>,
     /// Every row has what all of the partition has, and not only what came
     /// before it.
@@ -98,13 +106,21 @@ struct SoFar {
     bytes: f64,
 }
 
+/// What an array takes beside its values, with its place in a list of such: a
+/// window makes one of each partition, if that is of a single row.
+const ARRAY: f64 = 300.0;
+
 impl Window {
     /// The rows of a partition come one after another: a window asks that.
     fn of(&self, rows: &RecordBatch, so_far: &SoFar) -> Result<(u64, SoFar)> {
-        let (mut made, mut so_far) = (0.0, so_far.clone());
+        let (mut made, mut so_far) = (self.each.of(rows, Look::All) as f64, so_far.clone());
         let keys = self.partition.iter().map(|key| key.evaluate(rows)?.into_array(rows.num_rows())).collect::<Result<Vec<_>>>()?;
         #[allow(clippy::single_range_in_vec_init)]
         let partitions = if keys.is_empty() { vec![0..rows.num_rows()] } else { arrow::compute::partition(&keys)?.ranges() };
+        made += partitions.len() as f64 * self.arrays * ARRAY;
+        if self.row.is_nothing() {
+            return Ok((made as u64, so_far));
+        }
         for part in partitions.into_iter().filter(|part| !part.is_empty()) {
             let partition = keys.iter().map(|key| ScalarValue::try_from_array(key, part.start)).collect::<Result<Vec<_>>>()?;
             if so_far.partition != partition {
@@ -121,8 +137,8 @@ impl Window {
     }
 }
 
-/// The windows of `step` that gather, where it has any: what they make, and
-/// whether the step has all its rows before it hands any on.
+/// The windows of `step`, where they gather or it has all its rows before it
+/// hands any on: what they make, and whether it has.
 fn windows_of(step: &Arc<dyn ExecutionPlan>) -> Result<Option<(Window, bool)>> {
     let (windows, all) = match (step.downcast_ref::<WindowAggExec>(), step.downcast_ref::<BoundedWindowAggExec>()) {
         (Some(step), _) => (step.window_expr(), true),
@@ -138,7 +154,20 @@ fn windows_of(step: &Arc<dyn ExecutionPlan>) -> Result<Option<(Window, bool)>> {
         whole |= !matches!(gathers.get_window_frame().end_bound, WindowFrameBound::CurrentRow | WindowFrameBound::Preceding(_));
     }
     let partition = windows.first().map_or_else(Vec::new, |window| window.partition_by().to_vec());
-    Ok((!row.is_nothing()).then_some((Window { row, partition, whole }, all)))
+    let (mut each, mut arrays) = (Row::default(), 0.0);
+    if all {
+        for (at, field) in schema.fields().iter().enumerate() {
+            match width(field.data_type()) {
+                Some(bytes) => each.bytes += bytes as f64,
+                None => each.add(&Row { of: [(at, 1.0)].into(), ..Row::default() }, 1.0),
+            }
+        }
+        for window in windows {
+            each.bytes += width(window.field()?.data_type()).unwrap_or(0) as f64;
+            arrays += 1.0;
+        }
+    }
+    Ok((all || !row.is_nothing()).then_some((Window { row, each, arrays, partition, whole }, all)))
 }
 
 fn gathers(aggregate: &AggregateFunctionExpr) -> bool {
@@ -594,6 +623,7 @@ impl Gathered {
         let (schema, makes, left, rooms, times, held) = (input.schema(), self.makes.clone(), self.left.clone(), self.rooms.clone(), self.times, self.held);
         // What it was given last is held by the time it asks for more.
         let (mut last, mut so_far) = (0, SoFar::default());
+        let what = if matches!(*self.makes, Makes::OfAllBefore(_)) { WINDOWS } else { GATHERS };
         let gathered = input.map(move |batch| {
             let batch = batch?;
             let (bytes, with) = makes.of(&batch, &so_far, Look::All)?;
@@ -601,9 +631,9 @@ impl Gathered {
             let mut room = rooms[partition].lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(room) = room.as_mut() {
                 room.less(std::mem::replace(&mut last, bytes.saturating_mul(held)));
-                room.more(GATHERS, bytes.saturating_mul(times))?;
+                room.more(what, bytes.saturating_mul(times))?;
             } else {
-                (last, *room) = (bytes.saturating_mul(held), Some(left.room(GATHERS, bytes.saturating_mul(times))?));
+                (last, *room) = (bytes.saturating_mul(held), Some(left.room(what, bytes.saturating_mul(times))?));
             }
             Ok(batch)
         });
@@ -612,6 +642,8 @@ impl Gathered {
 }
 
 const GATHERS: &str = "a step that gathers values";
+
+const WINDOWS: &str = "a window";
 
 as_its_input!(Gathered, input, |this, input| Gathered { input, makes: this.makes.clone(), times: this.times, held: this.held, left: this.left.clone(), rooms: this.rooms.clone() });
 
@@ -796,7 +828,7 @@ mod tests {
             assert_eq!(whole(&got.unwrap()), whole(&plain(&sql).await), "{sql}");
             if node == "Gathered" {
                 let why = rows(&sql, &small, 2).await.0.expect_err("answered").to_string();
-                assert!(why.contains("a step that gathers values was to make "), "{why}");
+                assert!(why.contains("a window was to make "), "{why}");
             } else {
                 assert_eq!(whole(&rows(&sql, &small, 2).await.0.unwrap()), whole(&plain(&sql).await), "{sql}");
             }
@@ -827,5 +859,23 @@ mod tests {
         let (got, plan) = rows(many, &left, 4).await;
         assert_eq!(whole(&got.unwrap()), whole(&plain(many).await), "{plan}");
         assert_eq!((left.promised(), left.refused()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_window_is_asked_for_the_rows_it_keeps_and_for_an_array_of_each_partition() {
+        let over = |by: &str| format!("select max(n) as n, sum(s) as s, count(*) as c from (select count(*) over (partition by {by}) as n, sum(value) over (partition by {by}) as s from range(0, 100000))");
+        // Two arrays of each of 100,000 partitions, of 300 bytes and one number.
+        for (full, fits) in [(80, true), (45, false)] {
+            let left = left(full, 1);
+            let got = rows(&over("value"), &left, 1).await.0;
+            match got {
+                Ok(got) => assert!(fits && whole(&got) == whole(&plain(&over("value")).await)),
+                Err(why) => assert!(!fits && why.to_string().contains("a window was to make"), "{why}"),
+            }
+            assert_eq!(left.promised(), 0);
+        }
+        // And of five next to nothing: the rows once more.
+        let left = left(10, 1);
+        assert_eq!(whole(&rows(&over("value % 5"), &left, 1).await.0.unwrap()), whole(&plain(&over("value % 5")).await));
     }
 }
