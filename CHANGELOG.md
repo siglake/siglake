@@ -1616,7 +1616,10 @@
   Not held yet: a gathered manifest is read from the list of its files
   beside it and, where that list is gone or cannot be read, from the
   manifest itself with no look at its length, and upkeep takes what it
-  lists. That takes two damaged objects and not one.
+  lists. That takes two damaged objects and not one; where a bit of such
+  a list is changed and the list can still be read, one is enough ("A
+  changed bit in what a table keeps of its files", under "Not in it
+  yet").
 
   Each takes an object that ends at that one byte, which is damage in a
   store and not a write that was cut short: a list or a manifest cut
@@ -3203,8 +3206,9 @@
     in 6 of 6. A reader of 16 GiB answered the quarter in 6 of 6.
   - A pattern that is each row's own text. `where regexp_like(body, body)`
     makes a pattern of every row, and those are counted to no question: 1.9
-    to 2.9 GiB on 16 threads over 64 files. It ended a reader of 2 GiB in 8
-    of 12 runs, and 1.0.1 in 7 of 12; none of 3 or of 4 GiB.
+    to 2.9 GiB on 16 threads over 64 files. It and two spellings like it
+    ended a reader of 2 GiB in 8 of 12 runs, and 1.0.1 in 7 of 12; none of
+    3 or of 4 GiB.
   - What is made while a question is planned, which can be given up and does
     not stop for it.
   - Many questions at once that take much as they begin: 48 that each count
@@ -3391,16 +3395,20 @@
   (select from (select 1 as a) g2)) as a from (select 1 as a) g1`). The
   reader goes on after each. 1.0.1 answers them the same. Planned for
   1.0.3.
-- **What the requests under way hold, bounded together.** A server takes
-  several requests at once and holds each while it is unpacked, and a zstd
-  body in one frame that does not say how long it is unpacked holds more
-  than one that does. Four senders at once of bodies that unpack to 250 MiB
-  were taken by a server of 3 GiB where the frame says its size, at 2.1 GiB,
-  and where the body is a frame for each MiB without one, at 2.9 GiB; they
-  ended it where one frame holds the body and says no size. Three such
-  senders ended it too, and two and one were taken, at 2.6 and 3.0 GiB.
-  1.0.1 was ended by one such sender, and by four senders of bodies of 60
-  MiB in six of seven ways of packing them. Planned for 1.0.3.
+- **What the requests under way hold, bounded together.** They are not
+  counted together yet ("A short request that is very large", above: one
+  worker in 3 GiB was ended by four requests at once of 256 MiB
+  decompressed), and how a body is packed tells as well: a zstd body in one
+  frame that does not say how long it is unpacked holds more than one that
+  does. In another run, of other bodies, four senders at once of 250 MiB
+  decompressed were taken by a server of one worker in 3 GiB where the
+  frame says its size, at 2.1 GiB, and where the body is a frame for each
+  MiB without one, at 2.8 GiB; they ended it where one frame holds the body
+  and says no size. Three such senders ended it too, and two and one were
+  taken, at 2.6 and 2.9 GiB. 1.0.1 was ended by one such sender, and by
+  four senders of bodies of 60 MiB in six of seven ways of packing them.
+  Planned for 1.0.3; a smaller `--max-decompressed-mb` is what bounds it
+  until then.
 - **A question may still end a reader, or hold it for long, that the bounds on
   planning let through.** They reckon by how a question is written ("What a
   question may take" in
