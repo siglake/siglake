@@ -67,6 +67,9 @@ async fn a_question_in_order_is_answered_whatever_its_functions_are_given() {
         // One that only cuts, and one that makes nothing: no room is wanted for it.
         ("select distinct length(lpad(body, cast(severity_number as bigint) * 200000000, '')) as l, lpad(body, cast(severity_number as bigint) * 200000000, null) as n, lpad(null, severity_number * 1000, body) as o from logs", r#"[{"l":20}]"#),
         ("select lpad('a', -1, null) as x, length(rpad('ä', 20000, 'é')) as l", r#"[{"l":20000}]"#),
+        // Of a text that is null there is none to pad, whatever it was to be padded to and with.
+        ("select lpad(null, 3000000000 + severity_number) as x, rpad(body, 3000000000 + severity_number, null) as y, body from logs order by timestamp limit 1", r#"[{"body":"call 000000 answered"}]"#),
+        ("select lpad(cast(null as varchar), 3000000000) as x, length(lpad(body, 5, 'é')) as l, rpad(body, 22, '😀é') as r, lpad('aé', 4, '日') as c from logs order by timestamp limit 1", r#"[{"l":5,"r":"call 000000 answered😀é😀","c":"日日aé"}]"#),
         // As JSON is as text, of a column that is never null and of one that may be.
         ("select x, count(*) as n from (select cast(cast(severity_number as JSON) as bigint) as x from logs) q group by x", r#"[{"x":9,"n":40}]"#),
         ("select distinct cast(cast(severity_number as JSON) as varchar) as x from logs", r#"[{"x":"9"}]"#),
@@ -94,6 +97,12 @@ async fn a_text_padded_past_what_there_is_room_for_is_refused() {
         ("select rpad(body, cast(severity_number as bigint) * 1000000000) as x from logs", true),
         ("select lpad(body, cast(severity_number as bigint) * 100000000, body) as x from logs", false),
         ("select rpad(body, 900000000, service_name) as x from logs", false),
+        // Fewer characters than a column holds bytes, and more bytes.
+        ("select count(x) as n from (select lpad(body, 15000000, '😀') as x from logs) q", false),
+        ("select count(x) as n from (select lpad(body, 30000000, 'é') as x from logs) q", false),
+        ("select count(x) as n from (select rpad(body, 20000000, '日') as x from logs) q", false),
+        ("select count(x) as n from (select lpad(body, 2500000 * severity_number, 'a😀') as x from logs) q", false),
+        ("select length(rpad('a', 600000000, '😀')) as x", false),
     ] {
         let why = engine.run_within(sql, Within::default()).await.err().unwrap_or_else(|| panic!("{sql} was answered"));
         let said = match at_fault {
@@ -103,5 +112,59 @@ async fn a_text_padded_past_what_there_is_room_for_is_refused() {
         };
         assert!(said, "{sql}: {why:?}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What is damaged in the store is named to whoever asks: the data file whose
+/// page cannot be read, whichever step of the question reads it, and the
+/// index whose footer does not say where the index is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_file_is_named_where_a_question_fails_by_it() {
+    use parquet::file::metadata::ParquetMetaDataReader;
+    let (engine, dir) = reader("damaged-page").await;
+    let at = dir.join("logs/data/only.parquet");
+    let file = std::fs::read(&at).unwrap();
+    let footer = ParquetMetaDataReader::new().parse_and_finish(&bytes::Bytes::from(file.clone())).unwrap();
+    let damaged = |column: &str| {
+        let mut file = file.clone();
+        for column in footer.row_groups().iter().flat_map(|group| group.columns()).filter(|of| of.column_path().string() == column) {
+            let (from, len) = column.byte_range();
+            // The page itself, after its header.
+            file[(from + len / 2) as usize..(from + len) as usize].fill(0xa5);
+        }
+        file
+    };
+    for (column, sql) in [
+        ("body", "select body from logs"),
+        ("body", "select severity_number from logs where length(body) = 3"),
+        ("body", "select body from logs order by timestamp desc limit 3"),
+        ("body", "select count(distinct body) as n from logs"),
+        ("timestamp", "select timestamp from logs order by timestamp"),
+        ("timestamp", "select body from logs order by timestamp desc limit 3"),
+        ("service_name", "select service_name, count(*) as n from logs group by service_name"),
+    ] {
+        std::fs::write(&at, damaged(column)).unwrap();
+        // A reader that kept nothing of the file as it was.
+        let engine = Engine::with_catalog(&[("logs".to_string(), format!("file://{}", dir.join("logs").display()))], &Options::default(), None).unwrap();
+        let why = engine.run_within(sql, Within::default()).await.err().unwrap_or_else(|| panic!("{sql} was answered of a damaged {column}"));
+        assert!(matches!(why, Unanswered::Failed(_)), "{sql}: {why:?}");
+        assert_eq!(why.to_string().matches("data/only.parquet").count(), 1, "{sql}: {why}");
+        // A fault of the question's, met while the file is read, is not the file's.
+        std::fs::write(&at, &file).unwrap();
+        let why = engine.run_within("select body from logs where cast(body as bigint) = 1", Within::default()).await.err().unwrap();
+        assert!(matches!(why, Unanswered::Question(_)) && !why.to_string().contains("only.parquet"), "{why}");
+    }
+    let index = dir.join("logs/index/only.puffin");
+    let whole = std::fs::read(&index).unwrap();
+    for key in ["\"offset\"", "\"length\"", "\"blobs\"", "\"type\""] {
+        let mut file = whole.clone();
+        let at = (0..file.len() - key.len()).rev().filter(|at| &file[*at..at + key.len()] == key.as_bytes()).last().unwrap();
+        file[at + 2] ^= 1;
+        std::fs::write(&index, file).unwrap();
+        let engine = Engine::with_catalog(&[("logs".to_string(), format!("file://{}", dir.join("logs").display()))], &Options::default(), None).unwrap();
+        let why = engine.run_within("select body from logs where word_terms(body, 'answered 000007')", Within::default()).await.err().unwrap_or_else(|| panic!("answered with {key} damaged"));
+        assert!(matches!(why, Unanswered::Failed(_)) && why.to_string().contains("index/only.puffin"), "{key}: {why:?}");
+    }
+    drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
