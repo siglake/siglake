@@ -1804,8 +1804,8 @@ What this does not do:
   question in SQL is.) It takes from the same room for memory as every
   question does: with 256 MiB for questions (`--questions-memory-mib`) and
   24 such questions at once of a table made to be a nuisance, of four
-  million different keys, about one in ten of the short questions beside
-  them that read rows was given up (507: 123 of 1,301), and none of those
+  million different keys, about one in eighteen of the short questions
+  beside them that read rows was given up (507: 71 of 1,269), and none of those
   that an index answers or that read nothing.
 - The plan's bytes are the most its scans may read: the columns whole of
   every row group left, though an index chose a few of its rows, and

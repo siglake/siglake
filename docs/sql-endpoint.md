@@ -1387,14 +1387,14 @@ between questions.
 **Where SQL is quicker.** The keys are found sooner here, and in a small
 part of the time where the range is long. So are the values under a key
 over a long range, where a look at the latest row groups is enough. Not so
-everywhere: of very many different keys the first 10,000 in order took 206
-ms here and 116 ms in SQL (5.2 million, in as many records), and any
-10,000 took SQL 13 ms; the values of one of the table's own columns
+everywhere: of very many different keys the first 10,000 in order took 150
+ms here and 112 ms in SQL (5.2 million, in as many records), and any
+10,000 took SQL 94 ms; the values of one of the table's own columns
 over all of a table are SQL's to give out of the indexes (`select distinct
-service_name from acme.logs`, 23 ms where this took 194 in a table of a
+service_name from acme.logs`, 23 ms where this took 192 in a table of a
 billion records), and a key of very many values, of which any thousand will
 do, is asked in SQL with a `limit` and no order, which ends at the first
-thousand it meets (0.9 s there, and 22 s here with every row group asked
+thousand it meets (1.0 s there, and 21 s here with every row group asked
 for, since these are the first in their order).
 
 **A question like any other.** It bears a token as a question in SQL does

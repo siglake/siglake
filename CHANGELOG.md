@@ -21,17 +21,17 @@
 
   On a machine of 16 cores, asked again and again (and, in brackets, read
   for the first time). The keys in SQL are by the statement above, which
-  reads one map of a table's twelve; of all twelve they took 4.7 s and
-  45 s:
+  reads one map of a table's twelve; of all twelve they took 4.6 s and
+  44 s:
 
   | | this | in SQL |
   |---|---|---|
-  | every key of a day of 100 million log records, on a local disk | 6 ms (47 ms) | 2.5 s (4.9 s) |
+  | every key of a day of 100 million log records, on a local disk | 5 ms (45 ms) | 2.4 s (3.5 to 4.2 s) |
   | every key of a billion log records in an object store | 20 ms (0.6 to 1.4 s) | 10 s (10 s) |
-  | the values under one key there, of the latest 16 row groups of 1,983 | 158 ms (0.9 s) | 8.2 s (8.7 s), of all |
-  | the same of every row group, asked for with `row_groups` | 7.8 s (8.3 s) | 8.2 s (8.7 s) |
-  | the 1,000 first of a key's very many values there, of every row group | 22 s (21 s) | 0.9 s (1.2 s) for any 1,000 |
-  | the 1,000 first values of a column of the table's own there | 194 ms (0.7 s) | 23 ms (0.3 s) for any 1,000 |
+  | the values under one key there, of the latest 16 row groups of 1,983 | 166 ms (0.3 s) | 7.6 s (7.6 s), of all |
+  | the same of every row group, asked for with `row_groups` | 7.8 s (7.9 s) | 7.6 s (7.6 s) |
+  | the 1,000 first of a key's very many values there, of every row group | 21 s (20 s) | 1.0 s (1.2 s) for any 1,000 |
+  | the 1,000 first values of a column of the table's own there | 192 ms (0.5 s) | 23 ms (0.2 s) for any 1,000 |
 
   So the keys are this address's to tell, and the values under one of the
   latest row groups. A column's values over a whole table, which SQL has
