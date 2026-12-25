@@ -1736,7 +1736,8 @@ fn there_is_room_for_one_request_for_a_part_however_little_is_told() {
 }
 
 /// A request that does not come to its end is let go of when its time is
-/// over, with its room.
+/// over, with its room; and one whose connection ends before then, at once.
+/// Each is counted.
 #[test]
 fn a_request_for_a_part_has_a_time_to_come_in() {
     let dir = std::env::temp_dir().join(format!("siglake-parts-comes-{}", std::process::id()));
@@ -1756,6 +1757,12 @@ fn a_request_for_a_part_has_a_time_to_come_in() {
     drips.join().unwrap();
     comes_to(&asked, "siglake_query_peer_requests_bytes", 0);
     assert_eq!(metric(&asked, r#"siglake_query_peer_requests_refused{why="late"}"#), 1);
+    let mut cut = sent(at, borne_for(at, Some(1 << 20)).as_bytes());
+    comes_to(&asked, "siglake_query_peer_requests_bytes", 1 << 20);
+    std::io::Write::write_all(&mut cut, &[b'x'; 1000]).unwrap();
+    cut.shutdown(std::net::Shutdown::Write).unwrap();
+    comes_to(&asked, "siglake_query_peer_requests_bytes", 0);
+    assert_eq!((metric(&asked, r#"siglake_query_peer_requests_refused{why="ended"}"#), metric(&asked, r#"siglake_query_peer_requests_refused{why="late"}"#)), (1, 1));
     questions.shutdown_timeout(Duration::from_secs(5));
     std::fs::remove_dir_all(&dir).unwrap();
 }

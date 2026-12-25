@@ -1945,16 +1945,16 @@ there are parts.
 
 ### When a part does not come
 
-- **Refused, or its reader not reached.** A reader that is asked for a
-  part and has no place for it, plans less for one question, is of another
-  release, no longer has the version, or was not given the secret refuses
-  it at once; one that is away is not reached within a second. The asked
-  reader runs that part itself, at the same version, and the question is
-  answered as if it had come. The reader that gave none is left out of the
-  questions of the next 5 seconds, and where peers are found by a name,
-  until it has said again which reader it is. A reader is left out for what
-  it lacks and not for what the question does: one whose part was refused
-  for memory (507), or for a mistake in its words, is asked for the next.
+- **Refused, or its reader not reached.** A reader that is asked for a part and
+  has no place for it, plans less for one question, is of another release, no
+  longer has the version, was told a smaller `--max-question-bytes`, or was not
+  given the secret refuses it at once; one that is away is not reached within a
+  second. The asked reader runs that part itself, at the same version, and the
+  question is answered as if it had come. The reader that gave none is left out
+  of the questions of the next 5 seconds, and where peers are found by a name,
+  until it has said again which reader it is. A reader is left out for what it
+  lacks and not for what the question does: one whose part was refused for
+  memory (507), or for a mistake in its words, is asked for the next.
 - **Silent.** A reader that is at work on a part says twice a second that it
   is there, from half a second after it was asked until the part has ended.
   One of which nothing comes for `--peers-silent-seconds` (3 unless told) is
@@ -2003,41 +2003,51 @@ and every question is answered throughout.
 ### What readers say to each other
 
 Before anything of a question is said, the two readers show each other that
-they were started with the same secret: each makes a proof with it over
-random bytes of its own, and the one that is asked, and then the request for
-a part, over the other's as well. The secret is never sent. What is said
-then is sealed (AES-256-GCM, with keys made for that one request of the
-secret and of both readers' bytes): the question, the versions of its tables,
-which workspaces its asker may read, and the reply. Each proof is of one use:
-what a reader asks another with is answered once, within half a minute of the
-time it was made, and a request for a part is let in once, by the reader it
-was sealed for, by a proof over its length that is looked at before any of it
-is read. So whoever hears a reader and says the same again is told nothing
-and has the other read nothing. The clocks of two readers are to be no more
-than 5 seconds apart, as they are kept by any service that sets a machine's:
-readers further apart answer no part of each other's questions, and every
-question still.
+they were started with the same secret: each makes a proof with it over random
+bytes of its own, and the one that is asked, and then the request for a part,
+over the other's as well. The secret is never sent. What is said then is sealed
+(AES-256-GCM, with keys made for that one request of the secret and of both
+readers' bytes): the question, the versions of its tables, which workspaces its
+asker may read, and the reply. What a reader asks another with is answered
+within half a minute of the time it was made, before or after, and once while
+the reader that answers runs and its clock goes forward: one started anew, or
+whose clock was set back by more than half a minute, may answer it once more,
+and what it says then opens nothing. A request for a part is let in once, by
+the reader it was sealed for, by a proof over its length that is looked at
+before any of it is read, and that only the secret makes. So whoever hears a
+reader and says the same again has the other read nothing. The clocks of two
+readers are to be no more than 5 seconds apart, as they are kept by any service
+that sets a machine's. A reader answers no part of a question of one whose
+clock is more than 5 seconds ahead of its own, and nothing at all to one 30
+seconds or more apart, either way; one whose clock is behind by less than that
+is answered its parts, which are read at the versions that its asker names, so
+that no answer differs by it. Every question is answered still.
 
 What that keeps, and what it does not:
 
 - **Whoever answers for the peers' name, or at a peer's address, or stands
   between two readers** learns that they speak, when, and how much, and can
   keep them from speaking. They learn no secret, token, question or row, and
-  can put no answer in a peer's place: what they change or make up is not
-  opened, and is a part that did not come. The asked reader runs it itself, at
-  once, and its log and `siglake_query_parts_not_given{why="secret"}` say so.
-  Where nothing comes, or bytes that never make a whole piece of a reply,
-  however steadily, it waits for `--peers-silent-seconds`, counted anew once
-  the peer has shown who it is, and no longer, and says `silent`; from one who
-  holds back the parts and lets the readers show each other that they are
-  there, the questions of every few seconds wait so anew. One who lets the true
-  pieces of a reply by one at a time, each a little before that time is over,
-  can keep a question waiting so long for every piece, which is not told from a
-  peer that is slow: questions that one reader answered within a second took 17
-  to 20 seconds so, for seven or eight pieces, and a part that is longer at
-  work sends two more each second, up to the question's own time
-  (`--max-seconds`, `timeout_ms`). They can keep what they heard, and open it
-  if they come by the secret later.
+  can put no answer in a peer's place: what they change of what is sealed is
+  not opened, and what they make up in the clear is no reply of a peer's. Each
+  is a part that did not come, and the asked reader runs it itself, at once.
+  Its log and `siglake_query_parts_not_given` say so, by why: a reply that was
+  changed is counted `secret`; a request that was changed is refused by the
+  peer (403) and counted `refused`, with a line that says it may have been
+  changed on its way or sent to another reader at the same address; what is
+  made up in the clear is counted as what it says it is (`busy`, `refused`,
+  `time`, `secret` or `failed`). Where nothing comes, or bytes that never make
+  a whole piece of a reply, however steadily, it waits for
+  `--peers-silent-seconds`, counted anew once the peer has shown who it is, and
+  no longer, and says `silent`; from one who holds back the parts and lets the
+  readers show each other that they are there, the questions of every few
+  seconds wait so anew. One who lets the true pieces of a reply by one at a
+  time, each a little before that time is over, can keep a question waiting so
+  long for every piece, which is not told from a peer that is slow: questions
+  that one reader answered within a second took 17 to 20 seconds so, for seven
+  or eight pieces, and a part that is longer at work sends two more each
+  second, up to the question's own time (`--max-seconds`, `timeout_ms`). They
+  can keep what they heard, and open it if they come by the secret later.
 - **Whoever has the secret** may read every table of every reader of the
   deployment, and may answer in a peer's place: a reader takes the word of
   one that has it for what a question's asker may read. Keep it as a token
@@ -2048,11 +2058,15 @@ What that keeps, and what it does not:
   32 bytes; that they are random is for whoever makes it to see to
   (`openssl rand -hex 32`).
 
-So plain `http` between readers gives nothing of a question away. That is
-all it does. Where anybody else can listen or send between the readers, one of
-two things is **required**: TLS to every reader with its certificate checked,
-or a network that is the readers' own, by a rule that lets none but them reach
-one another there. They keep away whoever would
+So plain `http` between readers gives nothing of a question away. That is all
+it does. Where anybody else can hear what goes between the readers, one of two
+things is **required**: TLS to every reader with its certificate checked, or a
+network on which none but the readers hear what goes between two of them, one
+that encrypts what goes between the pods or the machines. A rule of who may
+reach a reader is not that: the readers answer each other on the port they
+answer everybody on, so a rule has to let in whoever asks them questions, and
+it keeps nobody from hearing what goes between two readers. Either keeps away
+whoever would
 
 - take what a reader has just shown of itself and use it first, in its place;
 - begin requests in the place of a peer's and end none. Each holds its room
@@ -2074,20 +2088,19 @@ is to be for the name in the address, of an authority the machine trusts, or
 one in the PEM file that `SSL_CERT_FILE` names where the reader is started. A
 name given with `--peers-name` is asked by http at each address it answers:
 there the network has to see to it, by encrypting what goes between the pods or
-the machines or by such a rule. The readers answer each other on the port they
-answer everybody on, so a rule that knows ports and not paths has to let in
-whatever asks them questions as well
-(`deploy/k8s/components/peers/kustomization.yaml` says what that is on
-Kubernetes).
+the machines. A rule that knows ports and not paths has to let in whatever asks
+the readers questions as well (`deploy/k8s/components/peers/kustomization.yaml`
+says what that is on Kubernetes).
 
-What readers say to each other is their own and no part of the API: `GET
-/peer` and `POST /peer`, which may change from one release to the next. What
-does not show that it is a peer is refused there (403, the kind `part`)
-before anything it says is looked at; a reader that was not given a secret
-does not know the path at all. A request for a part says how long it is, has
-its room before any of it is read (`--peer-requests-mib`) and has 10 seconds
-to come: whoever begins thousands of them has a reader hold no more than it
-was told.
+What readers say to each other is their own and no part of the API: `GET /peer`
+and `POST /peer`, which may change from one release to the next. A request
+there that does not say how long it is is refused first (411, the kind
+`request`); what does not show that it is a peer is refused then (403, the kind
+`part`), before anything more it says is looked at. A reader that was not given
+a secret does not know the path at all. A request for a part says how long it
+is, has its room before any of it is read (`--peer-requests-mib`) and has 10
+seconds to come: whoever begins thousands of them has a reader hold no more
+than it was told.
 
 A reader that was told the names it is asked under (`--allow`) holds its
 peers to them as it holds anyone. One that asks it for a part by a name
@@ -2109,7 +2122,7 @@ where it was told them (`--peers`, `--peers-name`):
 | `siglake_query_questions_in_parts` | questions it asked in parts |
 | `siglake_query_parts_asked` | the parts of those that it asked of peers: all but its own |
 | `siglake_query_parts_run_here` | those of them it ran itself in a peer's place. Against `parts_asked`, this is how often the peers do not give what they are asked for: some while readers are replaced or one is full, none otherwise |
-| `siglake_query_parts_not_given{why="..."}` | parts that a peer did not give, or not all of, by why. Of the question: `question` (a mistake in it), `memory` (it may hold no more, there or here). Of the peer: `away` (not reached), `silent` (nothing came of it, or no whole piece), `certificate` (no TLS session with it), `secret` (one of the two does not show the other that it has the deployment's secret, or was given none, or what came was not sealed by it), `busy` (no place, or not ready), `refused` (another release, or it does not have the table, or not at that version, or its clock is of another time), `time` (the question's time was over there), `failed` (anything else) |
+| `siglake_query_parts_not_given{why="..."}` | parts that a peer did not give, or not all of, by why. Of the question: `question` (a mistake in it), `memory` (it may hold no more, there or here). Of the peer: `away` (not reached), `silent` (nothing came of it, or no whole piece), `certificate` (no TLS session with it), `secret` (one of the two does not show the other that it has the deployment's secret, or was given none, or what came was not sealed by it), `busy` (no place, or not ready), `refused` (another release, or it does not have the table, or not at that version, or its clock is of another time, or it takes no request so long, which is another `--max-question-bytes`, or was not told how long one is, or did not take it for the one sealed for it, which is another reader at the same address or a request changed on its way: the log says which), `time` (the question's time was over there), `failed` (anything else) |
 | `siglake_query_parts_lost` | parts lost when some of their rows had been taken, or that the reader could not run in the peer's place: each a question asked again of this reader alone, or failed |
 
 And of what it answered for them, where it was given the secret:
@@ -2124,7 +2137,7 @@ And of what it answered for them, where it was given the secret:
 | `siglake_query_parts_refused` | parts among `siglake_query_questions_refused`: no place for one, a table that the question's asker may not read, another release, a version it no longer has |
 | `siglake_query_parts_refused_without_secret` | requests at `/peer` that did not show that they were a peer's: begun as nothing, and counted nowhere else |
 | `siglake_query_peer_requests_bytes` | what requests for parts hold now that are coming and are not opened yet, by the lengths they say (`--peer-requests-mib` at the most) |
-| `siglake_query_peer_requests_refused{why="..."}` | requests at `/peer` that were not read, or not to their end, and are counted nowhere else: `length` (longer than one may be, or it does not say how long it is), `room` (the others that are coming hold what they may), `late` (it had not come 10 seconds after its head), `over` (half a minute old or more, or of a time to come, by this reader's clock, or used already). Peers whose clocks agree send none but `room` over a network that works: `over` says that a clock is wrong, or that somebody sends again what a reader sent |
+| `siglake_query_peer_requests_refused{why="..."}` | requests at `/peer` that were not read, or not to their end, and are counted nowhere else: `length` (longer than one may be, or it does not say how long it is), `room` (the others that are coming hold what they may), `late` (it had not come 10 seconds after its head), `over` (made half a minute or more before or after now, by this reader's clock, or used already), `ended` (its connection ended, or its body broke off, before all of it had come). Readers whose clocks agree, that were told one `--max-question-bytes` and between which the requests are handed on whole, send none but `room`, and `ended` where a reader gave up its request before all of it had come (after `--peers-silent-seconds`) or a connection broke: `over` says that a clock is wrong, or that somebody sends again what a reader sent; `length`, that the readers were told different lengths, or that what stands between them does not hand on `content-length`. The reader that sent such a request says it in its log; this one does not |
 
 `/stats` says of each table how parts were asked at other versions than the
 one the reader held: `versions_read_for_parts` is the versions it read for

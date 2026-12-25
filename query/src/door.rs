@@ -10,8 +10,12 @@
 //!
 //! 1. The reader that asks sends 32 random bytes and the time by its clock,
 //!    with a proof over them that it has the secret (`GET /peer`,
-//!    [`Door::asks`]). It is answered once, and within [`GOOD_FOR`] of that
-//!    time.
+//!    [`Door::asks`]). It is answered within [`GOOD_FOR`] of that time,
+//!    either way, and once while the reader runs and its clock goes forward:
+//!    what it answered it keeps in memory for twice as long by a clock of its
+//!    own. Started anew, or with its clock set back by more than that, it
+//!    may answer it once more; what it says then opens nothing, since a
+//!    request is let in by a proof that only the secret makes (step 3).
 //! 2. The reader that is asked says which reader it is and of which build,
 //!    with bytes of its own and a proof made over all of it and over the
 //!    asker's bytes ([`Door::answers`]). So the proof is of now, and was
@@ -34,8 +38,9 @@
 //!
 //! The bytes of the reader that is asked say when they were made, and are
 //! good for [`GOOD_FOR`] and for one request. So whoever hears what is said
-//! and says it again is answered nothing by it: not which reader this is,
-//! and not a byte of a request is taken from them. What a reader keeps for
+//! and says it again is answered nothing by it that opens anything, and
+//! not a byte of a request is taken from them; nor, but as step 1 says, is
+//! it told which reader this is. What a reader keeps for
 //! that is the bytes of what it let in, for as long as they would be good,
 //! and it lets in what was made with the secret: nobody else has it keep
 //! anything.

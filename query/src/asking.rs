@@ -795,9 +795,10 @@ impl Asks {
             // and its first piece have one time to come in between them.
             let mut reply = heard(silent, async {
                 let reply = client.bearing(HeaderName::from_static(PEER), header(&borne)).send(hyper::Method::POST, WHO, None, Some(sealed), false).await.map_err(NoPart::failed)?;
-                // It has shown that it is a peer: one that does not know now what it gave then is another.
+                // It has shown that it is a peer: one that does not take the request now for the one
+                // sealed for it is another, or was sent another.
                 if reply.status == 403 {
-                    return Err(NoPart::of(Lacks::Version, "one reader said which it is, and another was sent the part: an address is to be one reader's, and not one that is shared out between several"));
+                    return Err(NoPart::of(Lacks::Version, "the request was not taken for the one sealed for the reader that said which it is, 403: either the address leads to more than one reader and another was sent it, where an address is to be one reader's, or what stands between the two changed it on its way"));
                 }
                 Opening::of(reply, opens, silent).await
             })
@@ -1075,6 +1076,14 @@ impl NoPart {
         // A reader that was not given a secret does not know the path a part is asked at.
         if status == 404 {
             return NoPart::of(Lacks::Secret, "it answers no reader: was it started with the deployment's secret?");
+        }
+        // A reader refuses a request for a part by its length before it looks at what it bears,
+        // and says nothing of that in its own log.
+        if status == 413 {
+            return NoPart::of(Lacks::Version, "it takes no request for a part as long as this one, 413: the readers of a deployment are to be told one --max-question-bytes");
+        }
+        if status == 411 {
+            return NoPart::of(Lacks::Version, "it was not told how long the request is, 411: what stands between the two readers is to hand on content-length");
         }
         let why = NoPart::said(status, &kind_of(said), format!("it replied {status}: {:?}", String::from_utf8_lossy(said).trim()));
         let lacks = if why.lacks.is_the_questions() { Lacks::Answer } else { why.lacks };
@@ -2657,6 +2666,12 @@ mod tests {
         // secret, which does not know the path, or one with another; and no mistake of the question's.
         for (status, said, lacks) in [(404, "{\"kind\": \"path\"}", Lacks::Secret), (404, "none", Lacks::Secret), (403, "{\"kind\": \"part\"}", Lacks::Secret), (507, "{\"kind\": \"memory\"}", Lacks::Answer), (502, "a proxy's", Lacks::Answer)] {
             assert_eq!(NoPart::unsealed(status, said.as_bytes()).lacks, lacks, "{status} {said}");
+        }
+        // A request refused by its length, which the reader that refuses it says nothing of in its
+        // log: refused, and why, in this one's.
+        for (status, said, why) in [(413, "{\"kind\": \"size\"}", "--max-question-bytes"), (411, "{\"kind\": \"request\"}", "content-length")] {
+            let none = NoPart::unsealed(status, said.as_bytes());
+            assert!(none.lacks == Lacks::Version && none.why.contains(why) && none.why.contains(&status.to_string()), "{status}: {none:?}");
         }
         assert_eq!(Lacks::ALL.map(|lacks| Lacks::ALL[lacks as usize]), Lacks::ALL);
         assert_eq!(Lacks::ALL.map(Lacks::is_the_questions), std::array::from_fn(|nth| nth < 2));

@@ -242,10 +242,13 @@ enum NotLetIn {
     Late,
     /// What it bears is good no longer, or was used ([`Shut::Over`]).
     Over,
+    /// Its connection ended, or its body was not what it said, before all
+    /// of it had come.
+    Ended,
 }
 
 impl NotLetIn {
-    const ALL: [NotLetIn; 4] = [NotLetIn::Length, NotLetIn::Room, NotLetIn::Late, NotLetIn::Over];
+    const ALL: [NotLetIn; 5] = [NotLetIn::Length, NotLetIn::Room, NotLetIn::Late, NotLetIn::Over, NotLetIn::Ended];
 
     /// As `/metrics` names it.
     fn name(self) -> &'static str {
@@ -254,6 +257,7 @@ impl NotLetIn {
             NotLetIn::Room => "room",
             NotLetIn::Late => "late",
             NotLetIn::Over => "over",
+            NotLetIn::Ended => "ended",
         }
     }
 }
@@ -2562,7 +2566,7 @@ fn shut(served: &Served, why: Shut) -> Response<Body> {
         Shut::NotShown => not_a_peers(served),
         Shut::Over => {
             let apart = crate::shared::CLOCKS_APART.as_secs();
-            let said = format!("the request was made half a minute ago or more, or is of a time to come, by this reader's clock, or it was answered already: it is to be asked anew, and the clocks of two readers that answer each other's parts are no more than {apart} s apart");
+            let said = format!("the request was made half a minute or more before or after now by this reader's clock, or it was answered already: it is to be asked anew, and the clocks of two readers that answer each other's parts are no more than {apart} s apart");
             served.not_let_in(NotLetIn::Over, StatusCode::CONFLICT, "part", said)
         }
     }
@@ -2610,7 +2614,7 @@ where
     let sealed = match tokio::time::timeout(within, body_into(Vec::with_capacity(long as usize), request.into_body(), long as usize)).await {
         Ok(Ok(Some(sealed))) => sealed,
         Ok(Ok(None)) => return too_long(),
-        Ok(Err(err)) => return unanswered(StatusCode::BAD_REQUEST, "request", err),
+        Ok(Err(err)) => return served.not_let_in(NotLetIn::Ended, StatusCode::BAD_REQUEST, "request", err),
         Err(_) => return served.not_let_in(NotLetIn::Late, StatusCode::REQUEST_TIMEOUT, "request", format!("the request had not come after {} s", within.as_secs_f64())),
     };
     let (asks, seals) = match door.opens(&given, &sealed) {

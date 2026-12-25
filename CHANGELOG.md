@@ -32,9 +32,9 @@
   `deploy/k8s/components/peers`), with `--parts-from-mib` for the size
   from which a question is asked in parts. The secret is never sent, nor
   is a token: two readers show each other that they have the secret before
-  anything of a question is said, and seal what they say then. What shows it
-  is good once and for half a minute, and what requests hold before they are
-  known to be a peer's is bounded before any of it is read
+  anything of a question is said, and seal what they say then. A proof is
+  good for half a minute and a request is let in once, and what requests hold
+  before they are known to be a peer's is bounded before any of it is read
   (`--peer-requests-mib`, 64 unless told). Whoever has the secret may read
   every table of the readers. A reader asks only readers of its own release,
   so a deployment is upgraded with every question answered.
@@ -68,9 +68,12 @@
     second took 17 to 20 so, and a long one may take until its own time is
     over. And they can begin requests in a peer's place, and hold the room
     that the peers' own need, so that the reader that asks runs the parts
-    itself. On a network where others can listen or send, TLS to every reader
-    with its certificate checked, or a rule that lets only the readers reach
-    one another, is required: it keeps away the second.
+    itself. On a network where others can hear what goes between the readers,
+    one of two is required, and either keeps away the second: TLS to every
+    reader with its certificate checked, or a network that encrypts what goes
+    between the pods or the machines. A rule of who may reach a reader does
+    not, since the readers answer each other on the port that everybody asks
+    them on.
   - `deploy/k8s/components/peers` brings neither: the readers ask each other
     by plain http on the port they answer everybody on, which no
     NetworkPolicy tells apart. It says what one has to let in. It has not
