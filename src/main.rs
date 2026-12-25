@@ -13,7 +13,9 @@ static GLOBAL: siglake::heap::Counted = siglake::heap::Counted::new();
 struct Cli {
     /// Where a merge puts by the sections of an index that it cannot send
     /// to the store yet: a directory on a local disk, made if it is not
-    /// there. `none` holds them in memory. Without this, a directory in the
+    /// there. `none` holds them in memory. Without this, `merge-scratch` in
+    /// the log's directory (`--wal-dir`) of `siglake ingest`, and for the
+    /// other commands, or a server without a log, a directory in the
     /// system's place for temporary files: name a directory on a disk where
     /// that place is itself held in memory.
     #[arg(long, global = true, value_name = "DIR")]
@@ -283,6 +285,19 @@ fn main() -> ExitCode {
     served().unwrap_or_else(ended)
 }
 
+/// Where this process's merges put by what they cannot send yet, if that
+/// is said here ([`siglake::merge::set_scratch`]): where `--scratch-dir`
+/// says, or for a server with a log on the disk of its log. The system's
+/// place for temporary files is held in memory on many, and what a
+/// server's merges put by there ended it in a small container.
+fn scratch_told(cli: &Cli) -> Option<Option<std::path::PathBuf>> {
+    match (&cli.scratch_dir, &cli.command) {
+        (Some(dir), _) => Some((dir.as_os_str() != "none").then(|| dir.clone())),
+        (None, Command::Ingest(args)) => args.wal().map(|dir| Some(dir.join(siglake::merge::SCRATCH_IN_LOG))),
+        (None, _) => None,
+    }
+}
+
 /// Every other command: this program's own.
 fn served() -> Result<ExitCode> {
     siglake::heap::count_if_asked();
@@ -291,8 +306,8 @@ fn served() -> Result<ExitCode> {
         eprintln!("no room was made for file descriptors ahead of need: {err}");
     }
     let cli = Cli::from_arg_matches(&command().get_matches()).unwrap_or_else(|err| err.exit());
-    if let Some(dir) = cli.scratch_dir {
-        siglake::merge::set_scratch((dir.as_os_str() != "none").then_some(dir));
+    if let Some(dir) = scratch_told(&cli) {
+        siglake::merge::set_scratch(dir);
     }
     siglake::merge::set_held(cli.merge_read_ahead_mib.map(|mib| mib << 20), cli.merge_uploads);
     if let Some(rows) = cli.merge_small_group_rows {
@@ -373,6 +388,15 @@ mod tests {
     fn ingest_is_still_answered_to_as_serve() {
         // The name 1.0.0 had for it, kept for a release and not listed.
         assert!(matches!(told(&["serve", "--sink", "file:///tmp/t"]).map(|cli| cli.command), Ok(Command::Ingest(_))));
+        // A server with a log puts by on its disk unless told otherwise; the
+        // other commands, and a server without a log, where they did.
+        let scratch = |words: &[&str]| scratch_told(&told(words).unwrap());
+        let log = ["ingest", "--sink", "file:///tmp/t", "--wal-dir", "/data/wal"];
+        assert_eq!(scratch(&log), Some(Some(std::path::PathBuf::from("/data/wal/merge-scratch"))));
+        assert_eq!(scratch(&[&log[..], &["--scratch-dir", "/data/s"]].concat()), Some(Some(std::path::PathBuf::from("/data/s"))));
+        assert_eq!(scratch(&[&log[..], &["--scratch-dir", "none"]].concat()), Some(None));
+        assert_eq!(scratch(&[&log[..], &["--no-wal"]].concat()), None);
+        assert_eq!(scratch(&["merge", "--table", "file:///tmp/t"]), None);
         let help = command().render_help().to_string();
         assert!(!help.lines().any(|line| line.trim_start().starts_with("serve")), "{help}");
     }

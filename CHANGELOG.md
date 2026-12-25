@@ -80,6 +80,27 @@
 
 ### Changed
 
+- **A server with a log puts what its merges set aside on the disk of its
+  log.** A merge puts parts of an index by on a scratch disk
+  (`--scratch-dir`), and in every release until now a server not told where
+  put them in the system's place for temporary files. Where that is held in
+  memory, as `/tmp` is on many systems and in many containers, it is memory
+  the container is charged for, and the server counted none of it: one of
+  four workers in 3 GiB, sent long stack traces as fast as it took them (two
+  tables of logs and one of traces), was ended after 64.5 s. Now `siglake
+  ingest` with a log puts them in `merge-scratch` in the log's directory
+  (`--wal-dir`) unless told otherwise. The same load went on for its three
+  minutes twice, at 2,404 and 2,423 MiB, and so did three tables of logs,
+  traces and metrics of mixed kinds, at 2,546 and 2,361 MiB, with as many rows
+  a second as before. Folds put by there too: up to 8 GiB, or half of that disk where
+  that is less (`--merge-fold-room-mib`). The compactor, and a server without
+  a log, put them where they did; `--scratch-dir none` holds them in memory.
+  **Open:** a merge that puts by on a disk is counted as needing less memory,
+  and one load holds more than that: one worker in 3 GiB told
+  `--ingest-threads 2` and sent rows of 900 letters at random went on for
+  three minutes with the scratch in a `/tmp` in memory, twice, and is ended
+  with it on the log's disk, three times of three, after 55 to 130 s.
+  `--ingest-memory-mb 1536` holds one worker sent them.
 - **A server that is told to stop says what it waits for, and begins no
   merge.** A stop waits for the merge a table has under way, which takes
   seconds and for rows whose words are mostly their own minutes, and in

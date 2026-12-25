@@ -1363,6 +1363,11 @@ pub fn set_small_group_rows(rows: usize) {
 
 static SCRATCH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
 
+/// The directory in its log's (`--wal-dir`) that a server puts by in where
+/// nobody named one ([`set_scratch`]). Its files have no names: no start
+/// takes it for a part of the log.
+pub const SCRATCH_IN_LOG: &str = "merge-scratch";
+
 /// Name the directory this process's merges put by what they cannot send
 /// yet ([`Streaming::scratch`]), or say that there is none. Counts when it
 /// is said before the first merge; without it the directory is one in the

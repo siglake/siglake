@@ -53,9 +53,21 @@ prototype's repository, before the code moved here.
   two and a half to three million log records.
 - **A scratch disk for merges** (`--scratch-dir`), for the server and the
   compactor: a merge puts parts of an index there in place of holding them in
-  memory. Without the setting it is the system's place for temporary files,
-  which should not be one held in memory: what waits there is then memory of
-  the server's.
+  memory. Without the setting a server with a log puts them in
+  `merge-scratch` in the log's directory (`--wal-dir`), on the disk of its
+  log; the compactor, and a server without a log, in the system's place for
+  temporary files, which should not be one held in memory: what waits there
+  is then memory of the process's: with `/tmp` held in memory, a server of
+  four workers in 3 GiB sent long stack traces as fast as it took them was
+  ended after 64.5 s, and with them on the disk of its log went on for three
+  minutes, twice. A merge that puts by on a disk is counted as needing less
+  memory, and one load holds more than that: one worker in 3 GiB told
+  `--ingest-threads 2`, sent rows of letters at random (below, "What it does
+  not hold"), went on with the merges' scratch in a `/tmp` in memory, twice,
+  and was ended with it on the disk of its log three times of three, after 55
+  to 130 s. With `--ingest-memory-mb 1536` one worker sent them went on,
+  twice (its threads for requests not told). Folds put by there too: up to
+  8 GiB, or half of the disk where that is less (`--merge-fold-room-mib`).
 - **A Postgres database for the catalog** (`SIGLAKE_CATALOG`), when there is
   more than one table. It holds a row a table (the two tables Iceberg's JDBC
   catalog keeps, and one of siglake's own that says which program keeps each
