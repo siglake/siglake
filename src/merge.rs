@@ -3286,6 +3286,10 @@ struct Once {
     /// Whether each of the sources' row groups is of a row group that may
     /// come to keep more than it may: of any other nothing is looked at.
     looked: Vec<bool>,
+    /// For each row group looked at, by the last of the sources' row groups
+    /// it is put together of: how many times it may be ended at the most
+    /// ([`Once::ends_most`]).
+    ends: Vec<(usize, usize)>,
     /// The most bytes a dictionary may be: what is let mostly, or more where
     /// a source's is longer already.
     most: u64,
@@ -3306,9 +3310,26 @@ impl Once {
             let all = |column: usize| kept[begins..=end].iter().filter_map(|kept| kept[column]).map(|(_, bytes)| bytes).sum::<u64>();
             let may = end > begins && (0..KEPT.len()).any(|column| all(column) >= once.most);
             once.looked[begins..=end].fill(may);
+            if may {
+                once.ends.push((end, Once::ends_most((0..KEPT.len()).map(all), once.most).min(end - begins)));
+            }
             begins = end + 1;
         }
         once
+    }
+
+    /// How many times a row group put together of sources whose columns
+    /// keep `all` bytes once, summed source by source, may be ended at the
+    /// most, where each is ended before a source whose strings new to it
+    /// come to `most` with its own ([`Once::ends_before`]). Those of each
+    /// end are of the sources since the end before it and of the one it
+    /// ends before, so a source's bytes are in two of them at the most:
+    /// a column is the cause of no more ends than twice its bytes are
+    /// `most`. Sources that keep the same strings keep them once in the
+    /// row group, and end it no more than they would alone; counted by
+    /// their bytes, as this does, they may be counted more.
+    fn ends_most(all: impl Iterator<Item = u64>, most: u64) -> usize {
+        all.map(|bytes| (bytes.saturating_mul(2) / most.max(1)) as usize).sum()
     }
 
     /// Takes in what the sources' `i`th row group keeps once, the `group`th
@@ -3426,24 +3447,20 @@ impl Layout {
 
     /// The small row groups a merge of `footers` may write at the most: the
     /// layout's, where a row group put together of several that [`Once`] may
-    /// end before any of them counts as as many as it is made of. That is
-    /// what the bound of [`Together::most`] counts, before anything is
-    /// written: counted as the layout has them, files of more than the bound
-    /// were made, and none of them was named full.
+    /// end counts as one more for each time it may be ended, each part
+    /// counted small ([`Once::ends_most`]). That is what the bound of
+    /// [`Together::most`] counts, before anything is written: counted as
+    /// the layout has them, files of more than the bound were made, and
+    /// none of them was named full. Counted as one for each of the sources'
+    /// row groups, a merge of sources that all say the same long strings,
+    /// which make one row group, was named full of them.
     fn small_at_most(footers: &[&ParquetMetaData], together: Together) -> usize {
         let layout = Layout::of(footers, together);
         if !layout.again.contains(&true) {
             return layout.small;
         }
         let once = Once::of(footers, &layout, crate::parquet_out::ParquetOptions::default().dictionary_page_bytes);
-        let (mut small, mut begins) = (layout.small, 0);
-        for end in (0..layout.ends.len()).filter(|&i| layout.ends[i]) {
-            if once.looked[begins..=end].contains(&true) {
-                small += end - begins + 1 - usize::from(layout.small_at[end]);
-            }
-            begins = end + 1;
-        }
-        small
+        once.ends.iter().fold(layout.small, |small, &(end, ends)| small + ends + 1 - usize::from(layout.small_at[end]))
     }
 }
 
@@ -6920,6 +6937,24 @@ pub(crate) mod tests {
         assert!(put_by_for(Some(&elsewhere), u64::MAX).0.is_some());
         BESIDE_LOG_FOR.lock().unwrap().retain(|(beside, _, _)| beside != &dir);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Sources that all say the same long strings keep them once in the row
+    /// group they are put together in, and end it at no source: a merge of
+    /// so many of them that their bytes, counted for each, would be a row
+    /// group each is one file of one row group, and is not named full.
+    #[test]
+    fn a_merge_of_sources_that_say_the_same_long_strings_is_one_row_group_and_not_full() {
+        for (n, counted) in [(520usize, 3usize), (1_100, 5)] {
+            let sources: Vec<Source> = (0..n).map(|_| source(&crate::room::tests::said_by_resources(Shape::Otel, b"ab", 8_200, 5), "")).collect();
+            let footers: Vec<ParquetMetaData> = sources.iter().map(|source| footer_of(&source.data, "").unwrap()).collect();
+            let footers: Vec<&ParquetMetaData> = footers.iter().collect();
+            let now = Together::default();
+            assert_eq!((Layout::of(&footers, now).small, Layout::small_at_most(&footers, now)), (1, counted), "{n}");
+            assert_eq!(is_full_of(&footers, now).map_err(|err| format!("{err:#}")), Ok(false), "{n}");
+            let built = build_as(&sources, Shape::Otel, now).unwrap();
+            assert_eq!((built.metadata.num_row_groups(), built.metadata.file_metadata().num_rows(), built.full), (1, 10 * n as i64, false), "{n}");
+        }
     }
 
     /// A file is made with 1,024 row groups that are few rows and few stored

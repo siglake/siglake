@@ -88,8 +88,11 @@
   a busy reader asked for one pod's latest rows answers 2,033 questions a
   second for 3,224, since there are more row groups to look in. A merge makes
   no file of more than 1,024 small row groups, and names one of 512 or more
-  full so that no merge takes it again, counting each row group that it may
-  end early as the row groups it is made of. 30 million rows of 50,000 pods
+  full so that no merge takes it again, counting a row group put together of
+  several that it may end early as one more for each time twice the strings
+  its sources keep once come to what a row group keeps, and no more than it
+  is made of: sources that all say the same long strings make one row group,
+  and are counted as a few. 30 million rows of 50,000 pods
   with 16,000 bytes each, merged until nothing more was taken (`siglake
   merge --target-rows 40000000`), were three files of 702, 983 and 134 small
   row groups, and of 832, 945 and 125 again, the first two of each named
