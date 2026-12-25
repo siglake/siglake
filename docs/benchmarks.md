@@ -80,39 +80,46 @@ like for like. With them, ten billion rows load at 5.8% less.
 
 The newest figures are of release 1.0.1, as its page on GitHub holds its
 programs, with every setting at its default: the index holds the
-resource's and scope's attribute values too. The logs were loaded and asked
-by the rule above on 24 December 2026, on the same machine type, Hippodrome
-in six turns and the hard corpus in three. The traces and the metrics are
-the benchmark repository's trials of 20 December 2026, on an m9gd.4xlarge
-(16 arm64 vCPU, one NVMe disk) in the same region: for each question a
-reader just started, with the page cache dropped, is asked once cold and
-five times more, in five rounds for the smaller set of traces and in three
-for the others, and every answer is compared with the truth, which DuckDB
-makes.
+resource's and scope's attribute values too. The logs were loaded and
+asked by the rule above on 24 December 2026, on the same machine type,
+Hippodrome in six turns of three asks and the hard corpus in three turns
+of one cold ask and five more, where release 1.0.0's figures below have
+three asks in each of six. The traces and the metrics are the benchmark
+repository's trials of 20 December 2026, on an m9gd.4xlarge (16 arm64
+vCPU, one NVMe disk) in the same region: for each question a reader just
+started, with the page cache dropped, is asked once cold and five times
+more, in five rounds for the smaller set of traces and in three for the
+others, and every answer is compared with the truth, which DuckDB makes.
 
 | | release, day | load, until every row is in the table | load, until nothing is left to merge | stored, a row, span or point | cold / warm / fully cached, and the questions answered |
 |---|---|---|---|---|---|
 | Hippodrome's logs, a billion rows | 1.0.1, 24 December | 5,403,537 rows/s (2,214 MiB/s) | 5,300,222 rows/s (2,172 MiB/s) | 33.7 bytes (25.0 data, 8.7 index) | 129.3 / 63.7 / 20.1 ms, 57 of 57 |
 | the hard corpus, a billion rows | 1.0.1, 24 December | 2,786,473 rows/s (2,186 MiB/s) | 2,537,032 rows/s (1,991 MiB/s) | 61.4 bytes (42.3 data, 19.1 index) | 115.6 / 24.4 / 6.1 ms, 16 of 16 |
-| the hard corpus, ten billion rows | 1.0.1, 24 December | 2,819,162 rows/s (2,212 MiB/s), with no merge of new rows under way | 2,275,488 rows/s (1,786 MiB/s) | 60.2 bytes (41.6 data, 18.6 index) | 218.9 / 88.8 / 11.0 ms, 16 of 16 |
+| the hard corpus, ten billion rows | 1.0.1, 24 December | 2,831,992 rows/s (2,222 MiB/s) | 2,275,488 rows/s (1,785 MiB/s) | 60.2 bytes (41.6 data, 18.6 index) | 218.9 / 88.8 / 11.0 ms, 16 of 16 |
 | agent traces, 2,023,391 spans | 1.0.1, 20 December | 73,611 spans/s (4,557 MiB/s) | 10,532 spans/s (652 MiB/s) | 7,290.7 bytes (7,288.0 data, 2.7 index) | 517.7 / none / 131.1 ms, 20 of 20 |
 | agent traces, 16,165,160 spans | 1.0.1, 20 December | 88,533 spans/s (5,453 MiB/s) | 8,087 spans/s (498 MiB/s) | 7,289.1 bytes (7,286.4 data, 2.7 index) | 899.1 / none / 226.4 ms, 17 of 20 |
 | metrics, 1,004,992,911 points over 7 days | 1.0.1, 20 December | 6,742,565 points/s (2,062 MiB/s) | 5,589,526 points/s (1,709 MiB/s) | 22.56 bytes (20.37 data, 2.19 index) | 494.9 / none / 202.5 ms, 17 of 18 |
 | metrics, 10,086,793,150 points over 14 days | 1.0.1, 20 December | 6,294,482 points/s (1,957 MiB/s) | 4,793,341 points/s (1,490 MiB/s) | 28.67 bytes (25.44 data, 3.23 index) | 1,282.8 / none / 559.0 ms, 17 of 18 |
 
 MiB/s is of uncompressed OTLP protobuf: 429.70 bytes a row of Hippodrome's
-logs and 822.78 of the hard corpus, and for the traces and the metrics the
-bytes of the requests their records name. *Until nothing is left to merge*
-runs until the sender saw the table at rest, its last merge in it. At ten
-billion log rows the record gives the time until every row was committed
-and no merge of rows just written was under way, and not the commit alone.
-The traces and the metrics were asked of a reader on its defaults, so a
-question asked again there is fully cached, and there is no warm figure.
-Three questions of the larger set of traces, searches of the prompts and
-outputs, had no answer within the 60 s a request is given; asked once more
-with the reader's own limit of 300 s, each was answered, and right, in 101
-to 103 s. Of the metrics, the count of every series ever seen was refused
-for memory (507) at either size. They are in no mean.
+logs and 822.78 of the hard corpus (822.77 at ten billion rows), and for
+the traces and the metrics the bytes of the requests their records name.
+*Until nothing is left to merge* runs until the table came to rest with
+its last merge in it, as the sender found it. The traces and the metrics
+were asked of a reader on its defaults, so a question asked again there is
+fully cached by the rule above, and there is no warm figure. Asked again,
+some of them read the store again about as much as cold: three searches of
+the smaller set of traces 14.6 GB each, nearly all of its table's 14.7 GB
+of data, and of the metrics the average over the whole span 2.3 GB at a
+billion points and 38.3 GB at ten billion. Three questions of the larger
+set of traces, searches of the prompts and outputs, had no answer within
+the 60 s a request is given; asked once more with the reader's own limit
+of 300 s, each was answered, and right, in 101 to 103 s. Of the metrics,
+the count of every series ever seen was refused for memory (507) at either
+size. They are in no mean. The hard corpus's warm mean at a billion rows
+is of fifteen later asks a question where 1.0.0's is of twelve; by the
+first three asks of each turn alone it is 25.8 ms. No lower figure here is
+to be read as a gain of the defaults.
 
 ## The figures it is set beside
 
