@@ -274,6 +274,42 @@ class Runs(unittest.TestCase):
             self.assertFalse(os.path.exists(f"{TOP}/beside/out-{n}/three.log"))
 
 
+class Numbers(unittest.TestCase):
+    """`test_ending.py` ends what is its own by number: a number used again by another process is neither its own nor ended."""
+
+    def test_a_number_used_again(self):
+        import socket
+        import test_ending
+        env = {k: v for k, v in os.environ.items() if k != "SIGLAKE_FUZZ_RUN"}
+        other = subprocess.Popen([*PYTHON, "-c", "import base, time; print(base.RUN, flush=True); time.sleep(60)"], cwd=HERE, env=env, stdout=subprocess.PIPE, text=True)
+        plain = subprocess.Popen(["sleep", "60"], env=env)  # nothing of this run in what it was started with
+        named = socket.socket(socket.AF_UNIX)
+        try:
+            run = other.stdout.readline().strip()
+            test_ending.OWN["began"][other.pid] = "1"  # a driver it began that had this number, at another time
+            named.bind(f"\0siglake-fuzz-run-{base.RUN}-{plain.pid}-1")  # a name of this run's that says the sleep's number, of another time
+            theirs = {}
+            ours = test_ending.there(theirs)
+            self.assertNotIn(other.pid, ours)
+            self.assertNotIn(run, test_ending.OWN["runs"])
+            self.assertIn(other.pid, theirs)
+            self.assertNotIn(plain.pid, ours)
+            test_ending.SEEN.update({other.pid: "1", plain.pid: "1"})
+            test_ending.ended([other.pid, plain.pid])
+            time.sleep(0.5)
+            self.assertEqual((other.poll(), plain.poll()), (None, None))
+            test_ending.SEEN[plain.pid] = base.processes()[plain.pid]["began"]
+            test_ending.ended([plain.pid])
+            self.assertEqual(plain.wait(10), -9)
+        finally:
+            named.close()
+            for p in (other, plain):
+                p.poll() is None and p.kill()  # by its own number
+                p.wait()
+            other.stdout.close()
+            test_ending.OWN["began"].pop(other.pid, None)
+
+
 class Drivers(unittest.TestCase):
     """The drivers that work in a directory a person names, told the wrong one."""
 

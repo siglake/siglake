@@ -192,11 +192,22 @@ def _run():
 
 
 RUN = _run()
-NAMED = socket.socket(socket.AF_UNIX)  # `@siglake-fuzz-run-RUN-PID` in /proc/net/unix while this process or a worker of it is there: see `others`
-try:
-    NAMED.bind(f"\0siglake-fuzz-run-{RUN}-{os.getpid()}")
-except OSError:
-    pass
+
+
+def _named():
+    """A name of this process's own, `@siglake-fuzz-run-RUN-PID-BEGAN` in /proc/net/unix, there while it is: see `runs`. BEGAN is when the
+    process began, in the kernel's ticks, so that a number used again by another process is not taken for this one."""
+    named = socket.socket(socket.AF_UNIX)
+    try:
+        with open("/proc/self/stat") as f:
+            began = f.read().rpartition(")")[2].split()[19]
+        named.bind(f"\0siglake-fuzz-run-{RUN}-{os.getpid()}-{began}")
+    except (OSError, IndexError):
+        pass
+    return named
+
+
+NAMED = _named()
 
 
 class Over(RuntimeError):
@@ -363,10 +374,11 @@ def runs():
             names = [line.split()[-1] for line in f if line.rstrip().split()[-1:] and line.split()[-1].startswith("@siglake-fuzz-run-")]
     except OSError:
         names = []
-    for name in names:
-        if of := re.fullmatch(r"@siglake-fuzz-run-(.*)-(\d+)", name):
+    now = processes()
+    for name in names:  # a name is a process's while that number began when the name says: else the number is another's now
+        if (of := re.fullmatch(r"@siglake-fuzz-run-(\d+-\d+)-(\d+)-(\d+)", name)) and now.get(int(of.group(2)), {}).get("began") == of.group(3):
             out.setdefault(int(of.group(2)), (of.group(1), name[1:]))
-    for pid, x in processes().items():
+    for pid, x in now.items():
         if pid in out or x["over"]:
             continue
         try:
@@ -494,8 +506,11 @@ def stop_all():
 
 
 def _forked():
-    """In a worker: nothing that runs is its own yet, what the terminal says is its parent's to hear, and it is told to end when its parent is no more."""
-    global STARTING
+    """In a worker: nothing that runs is its own yet, what the terminal says is its parent's to hear, and it is told to end when its parent is no
+    more. It holds a name of its own."""
+    global STARTING, NAMED
+    NAMED.close()  # its parent's, which it holds no longer
+    NAMED = _named()
     parent, OWN["pid"], OWN["guard"] = OWN["pid"], os.getpid(), None
     Capped.running, STARTING = set(), threading.RLock()
     LAST.clear()

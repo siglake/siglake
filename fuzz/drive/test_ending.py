@@ -58,18 +58,21 @@ CASES = [  # what is started; the step whose process the signal goes to, if not 
 ]
 
 
-OWN = {"began": set(), "runs": {base.RUN}}  # the drivers this test began and has not yet waited for, and the runs that are this test's
+OWN = {"began": {}, "runs": {base.RUN}}  # the drivers this test began and has not yet waited for, each with when it began; the runs that are this test's
+SEEN = {}  # when each process that `there` gave began, by which it is ended, if at all, and not another of the same number
 
 
 def there(theirs=None):
     """The processes of this test's runs, what each was started with: those begun with its mark, and those of a run whose first process it began,
-    in that run's groups too. Never another run's, whose processes go into `theirs`, if it is given."""
-    out, mine, runs = {}, f"SIGLAKE_FUZZ_TEST={os.getpid()}".encode(), base.runs()
+    in that run's groups too, while that process is the very one it began (a number may be used again). Never another run's, whose processes
+    go into `theirs`, if it is given."""
+    out, mine, runs, now = {}, f"SIGLAKE_FUZZ_TEST={os.getpid()}".encode(), base.runs(), base.processes()
     for run, _ in runs.values():
-        if run.split("-")[0].isdigit() and int(run.split("-")[0]) in OWN["began"]:
+        first = int(run.split("-")[0]) if run.split("-")[0].isdigit() else None
+        if first in OWN["began"] and now.get(first, {}).get("began") == OWN["began"][first]:
             OWN["runs"].add(run)
     guard = base.OWN["guard"] and base.OWN["guard"].pid  # this test's own, which is there until it ends
-    for pid, x in base.processes().items():
+    for pid, x in now.items():
         if x["over"] or pid in (os.getpid(), guard):
             continue
         try:
@@ -83,7 +86,7 @@ def there(theirs=None):
         except OSError:
             continue
         if ours or pid in runs and runs[pid][0] in OWN["runs"]:
-            out[pid] = words
+            out[pid], SEEN[pid] = words, x["began"]
         elif pid in runs and theirs is not None:
             theirs[pid] = f"{runs[pid][0]}: {words[:80]}"
     return out
@@ -115,7 +118,7 @@ def one(args, n, command, step, number, group, most, during=None):
     theirs = {}
     with open(f"{out}.log", "wb") as log:
         p = begun(words, log)
-        OWN["began"].add(p.pid)
+        OWN["began"][p.pid] = base.processes().get(p.pid, {}).get("began")  # not waited for yet, so the number is its own
         end, was = time.time() + args.wait, {}
         while time.time() < end and p.poll() is None:  # at work: so many programs at once, or searches
             was = there()
@@ -154,15 +157,22 @@ def one(args, n, command, step, number, group, most, during=None):
         still = [x for x in heard if not base.free(x)]
         if left or still:
             told["fault"] = f"left: {kinds(left)}, ports {still}"
-            for pid in left:
-                try:
-                    os.kill(pid, KILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
+            ended(left)
         p.poll() is None and p.kill()
         p.wait()
-        OWN["began"].discard(p.pid)  # its number may be another's from now on
+        OWN["began"].pop(p.pid, None)  # its number may be another's from now on
     return told
+
+
+def ended(pids):
+    """Each by its own number, if that number still began when `there` saw it: never another process that has it now."""
+    now = base.processes()
+    for pid in pids:
+        if pid in SEEN and now.get(pid, {}).get("began") == SEEN[pid]:
+            try:
+                os.kill(pid, KILL)
+            except (ProcessLookupError, PermissionError):
+                pass
 
 
 FOREIGN = """

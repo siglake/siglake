@@ -114,8 +114,9 @@ for the next question; the next night makes them anew under the same names.
 with every reader, server and search it had started, within a few seconds; what
 a night had found by then is in `found.json`. After a `kill -9` they end too. A
 night looks for another run before it begins: a process in a group of the
-suite's, a driver of it (each holds a name of its own in `/proc/net/unix`,
-`@siglake-fuzz-run-...`), and a process begun with another run's
+suite's, a driver of it or a worker of one (each holds a name of its own in
+`/proc/net/unix`, `@siglake-fuzz-run-RUN-PID-BEGAN`, which is not taken for
+another process that has the same number later), and a process begun with another run's
 `SIGLAKE_FUZZ_RUN`, as the searches of `decoders.py` are; not the processes
 it comes from, such as a test that begins it. Where there are any it says
 which, and stops with 2. `python3 test_ending.py PROGRAMS OUT
