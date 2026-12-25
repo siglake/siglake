@@ -28,6 +28,7 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 
 import again
 import base
@@ -96,44 +97,56 @@ def given_again(step, programs, out, path):
 
 
 def beside(rows, out, programs, other, table):
-    """Each finding that is not of the allowed list, given to both builds again: what each does goes into its row."""
-    inputs, end = {}, time.time() + ONCE_MORE
+    """Each finding that is not of the allowed list, given to both builds again: what each does goes into its row. One that could not be, for
+    an error of the giving (a port that is held, a reader of the other build that will not start), is not given again and counts as new: what
+    went wrong is returned, each with the last two lines of its traceback."""
+    inputs, end, failed = {}, time.time() + ONCE_MORE, []
     for path in glob.glob(f"{out}/*/*/found.json"):
         with open(path) as f:
             inputs[path.split("/")[-3], json.load(f)["group"]] = os.path.dirname(path) + "/input"
     for n, row in enumerate(rows):
-        path, step = inputs.get((row["step"], row["group"])), row["step"]
         if row["allowed"]:
             continue
-        if step == "stored" and row.get("beside"):  # which tried it on both at once
-            new = row["group"].split(": ")[0] not in row["beside"][0]
-            row["again"] = {"this": "a fault", "beside": row["beside"][1] if new else "the same", "new": new}
-        elif step not in ASKED and step not in SENT or not path or time.time() > end:
-            row["again"] = {"not given again": "there is no time left" if path and time.time() > end else "no driver gives it to another build"}
-        elif step in ASKED:
-            with open(path) as f:
-                sql = f.read()
-            does = {"this": [], "beside": []}
-            for _ in range(TIMES):
-                for name, where in (("this", programs), ("beside", other)):
-                    does[name].append(again.asked(where, sql, table, ASKED[step], 10))
-                if not (new := again.worse(does["this"], does["beside"])):
-                    break
-            row["again"] = {name: " and ".join(dict.fromkeys(str(x["fault"] or x["status"]) for x in of)) for name, of in does.items()}
-            row["again"].update({"new": new, "in full": does})
-        else:
-            does, same = {}, {}
+        try:
+            given(n, row, inputs, end, out, programs, other, table)
+        except Exception as e:  # noqa: BLE001: whatever it is, the night goes on to its end and says it
+            failed.append((f"{row['step']}: {row['group'][:80]}: {e!r}"[:300], traceback.format_exc().strip().splitlines()[-2:]))
+            row["again"] = {"not given again": f"giving it again failed: {e!r}"[:200]}
+    return failed
+
+
+def given(n, row, inputs, end, out, programs, other, table):
+    """One finding given to both builds again."""
+    path, step = inputs.get((row["step"], row["group"])), row["step"]
+    if step == "stored" and row.get("beside"):  # which tried it on both at once
+        new = row["group"].split(": ")[0] not in row["beside"][0]
+        row["again"] = {"this": "a fault", "beside": row["beside"][1] if new else "the same", "new": new}
+    elif step not in ASKED and step not in SENT or not path or time.time() > end:
+        row["again"] = {"not given again": "there is no time left" if path and time.time() > end else "no driver gives it to another build"}
+    elif step in ASKED:
+        with open(path) as f:
+            sql = f.read()
+        does = {"this": [], "beside": []}
+        for _ in range(TIMES):
             for name, where in (("this", programs), ("beside", other)):
-                for k in range(TIMES):
-                    does[name] = given_again(step, where, f"{out}/again/{n}-{name}-{k}", path)
-                    same[name] = any(x in row["group"] for x in does[name] or ())
-                    if same[name] or does[name] is None:
-                        break
-            if None in does.values():
-                row["again"] = {"not given again": "its driver could not"}
-                continue
-            row["again"] = {name: "the same" if same[name] else ", ".join(faults)[:80] or "no fault" for name, faults in does.items()}
-            row["again"]["new"] = not same["beside"]
+                does[name].append(again.asked(where, sql, table, ASKED[step], 10))
+            if not (new := again.new(does["this"], does["beside"])):
+                break
+        row["again"] = {name: " and ".join(dict.fromkeys(str(x["fault"] or x["status"]) for x in of)) for name, of in does.items()}
+        row["again"].update({"new": new, **({"came back in neither": True} if again.neither(does["this"], does["beside"]) else {}), "in full": does})
+    else:
+        does, same = {}, {}
+        for name, where in (("this", programs), ("beside", other)):
+            for k in range(TIMES):
+                does[name] = given_again(step, where, f"{out}/again/{n}-{name}-{k}", path)
+                same[name] = any(x in row["group"] for x in does[name] or ())
+                if same[name] or does[name] is None:
+                    break
+        if None in does.values():
+            row["again"] = {"not given again": "its driver could not"}
+            return
+        row["again"] = {name: "the same" if same[name] else ", ".join(faults)[:80] or "no fault" for name, faults in does.items()}
+        row["again"]["new"] = not same["beside"]
 
 
 def found_by(name, where):
@@ -182,6 +195,46 @@ def replies(step, where):
     for (who, status, _), n in kinds.items():
         statuses[f"{who} {status}"] += n
     return {"step": step, "statuses": dict(sorted(statuses.items())), "not 200": [{"who": who, "status": status, "words": words, "times": n} for (who, status, words), n in kinds.most_common() if status != "200"]}
+
+
+def said(where, pid):
+    """The status a step's driver said it ends with (`base.Found.end`), or None where it said none."""
+    for path in glob.glob(f"{where}/*.ended"):
+        try:
+            with open(path) as f:
+                told = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if told.get("pid") == pid:
+            return told.get("status")
+    return None
+
+
+def why_not(code, said, faults, left, log):
+    """Why a step is said not to have run, or None where it ran. A driver ends with 1 where it found something and with 2 where a case of its own
+    could not be run, and says so (`said`); with `base.WORKER_GONE` where a worker of it is no more. Python ends with 1 too, on an error that
+    nobody caught: a 0 or a 1 that the driver did not say is not taken for one."""
+    if left:
+        return f"these processes of it could not be ended: {left}"
+    if code is None:
+        return "it was ended, for it took longer than its time"
+    if code < 0:
+        return f"it was killed by {signal.Signals(-code).name}"
+    if code == base.WORKER_GONE:
+        return f"a worker of it ended, and it did not run in full: {last_words(log)}"
+    if code in (0, 1) and said == code and (code == 0 or faults):
+        return None
+    if code in (0, 1):
+        return f"it ended with {code} and did not say so itself: {last_words(log)}"
+    return f"it ended with {code}: {last_words(log)}"
+
+
+def summed(rows, ran, not_begun):
+    """The kinds of fault outside the allowed list, those of them that are new, the steps that did not run with why, and the status."""
+    outside = [row for row in rows if not row["allowed"]]
+    new = [row for row in outside if row.get("again", {}).get("new", True)]
+    not_run = {s["step"]: s["why"] for s in ran if not s["ran"]} | {name: "it was not begun" for name in not_begun}
+    return outside, new, not_run, bool(new) + 2 * bool(not_run)
 
 
 def last_words(path):
@@ -288,8 +341,7 @@ def main():
             step.wait()
         faults = found_by(name, f"{out}/{name}")
         told.append(replies(name, answered))
-        # They end with 1 where they found something and with 2 where a case of theirs could not be run; any other end is none of theirs.
-        why = f"these processes of it could not be ended: {left}" if left else "it was ended, for it took longer than its time" if code is None else f"it was killed by {signal.Signals(-code).name}" if code < 0 else None if code == 0 or code == 1 and faults else f"it ended with {code}: {last_words(f'{out}/{name}.log')}"
+        why = why_not(code, said(f"{out}/{name}", step.pid), faults, left, f"{out}/{name}.log")
         if name == "noticed":
             why = why or (None if faults else "one row was altered and nothing was noticed")
             faults = []
@@ -297,8 +349,9 @@ def main():
         ran.append({"step": name, "ran": why is None, "minutes": round((time.time() - started) / 60, 1), "kinds of fault": len(faults), "outside the list": sum(not x["allowed"] for x in faults), "replies": told[-1]["statuses"], **({"why": why, "killed": True} if why and (code is None or code < 0) else {"why": why} if why else {})})
         print(json.dumps(ran[-1]), flush=True)
         write()
-    if other and not left:
-        beside(rows, out, programs, other, table)
+    if other and not left and (failed := beside(rows, out, programs, other, table)):
+        ran.append({"step": "again", "ran": False, "why": f"{len(failed)} of the findings could not be given again; the first: {failed[0][0]}", "its last lines": failed[0][1]})
+        print(json.dumps(ran[-1]), flush=True)
     write()
     every = collections.Counter()
     for step in told:
@@ -310,14 +363,11 @@ def main():
             for kind in refused:
                 print(f"{step['step']}: {kind['who']} told {kind['status']} {kind['times']} times: {kind['words']}", flush=True)
     print(json.dumps({"every reply": dict(sorted(every.items()))}), flush=True)
-    outside = [row for row in rows if not row["allowed"]]
-    new = [row for row in outside if row.get("again", {}).get("new", True)]
+    outside, new, not_run, status = summed(rows, ran, [s[0] for s in steps[len(ran):]])
     for row in outside:
         does = row.get("again")
-        words = "" if not does else f"; {does['not given again']}, so it counts as new" if "not given again" in does else f"; given again: {does['this']}, the other build: {does['beside']}{', NEW' if does['new'] else ''}"
+        words = "" if not does else f"; {does['not given again']}, so it counts as new" if "not given again" in does else "; given again, it came back in neither build, so it counts as new" if does.get("came back in neither") else f"; given again: {does['this']}, the other build: {does['beside']}{', NEW' if does['new'] else ''}"
         print(f"{row['step']}: {row['group'][:200]} ({row['times']} times){words}", flush=True)
-    not_run = {s["step"]: s["why"] for s in ran if not s["ran"]} | {s[0]: "it was not begun" for s in steps[len(ran):]}
-    status = bool(new) + 2 * bool(not_run)
     print(json.dumps({"steps that ran": [s["step"] for s in ran if s["ran"]], "steps that did not": not_run, "of them killed": [s["step"] for s in ran if s.get("killed")]}), flush=True)
     print(json.dumps({"kinds of fault": len(rows), "on the list": len(rows) - len(outside), "the other build does too": len(outside) - len(new), "new": len(new), "status": status}), flush=True)
     raise SystemExit(status)

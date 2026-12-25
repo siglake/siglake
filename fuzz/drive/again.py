@@ -58,6 +58,17 @@ def worse(this, other):
     return False
 
 
+def neither(this, other):
+    """Whether neither build did anything wrong with it, any of the times it was given."""
+    return not any(x["fault"] for x in [*this, *other])
+
+
+def new(this, other):
+    """Whether a finding is new by what both builds did when it was given again: this one does worse, or neither did anything wrong, for it was
+    there once and may come again only beside others."""
+    return worse(this, other) or neither(this, other)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("inputs", nargs="+")

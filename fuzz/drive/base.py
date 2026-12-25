@@ -748,8 +748,13 @@ class Found:
         rows = self.write()
         if self.broken or not ran:
             print(f"{len(self.broken)} could not be run, the first: {self.broken[0]}" if self.broken else nothing, file=sys.stderr, flush=True)
-            raise SystemExit(2)
-        raise SystemExit(1 if any(not x["allowed"] for x in rows) else 0)
+            code = 2
+        else:
+            code = 1 if any(not x["allowed"] for x in rows) else 0
+        # Python ends with 1 too, on an error nobody caught: what the driver says here is how the night tells the one from the other.
+        with open(f"{self.out}/{self.target}.ended", "w") as f:
+            json.dump({"status": code, "pid": os.getpid()}, f)
+        raise SystemExit(code)
 
     def write(self):
         """One directory for each kind, and the table of them all."""
@@ -769,6 +774,9 @@ class Found:
         return rows
 
 
+WORKER_GONE = 4  # how a driver ends whose worker is no more, whatever it found before: `night.py` goes by it
+
+
 def heard(done, crew):
     """The next thing a worker tells. A worker that is no more tells nothing, and its driver would wait for it for ever."""
     while True:
@@ -777,7 +785,8 @@ def heard(done, crew):
             return done.get(timeout=2)
         except queue.Empty:
             if gone:
-                raise SystemExit(f"{len(gone)} of the {len(crew)} workers ended ({', '.join(str(x.exitcode) for x in gone)}): this run did not do what it should") from None
+                print(f"{len(gone)} of the {len(crew)} workers ended ({', '.join(str(x.exitcode) for x in gone)}): this run did not do what it should", file=sys.stderr, flush=True)
+                raise SystemExit(WORKER_GONE) from None
 
 
 def allowed(path):
