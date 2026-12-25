@@ -207,19 +207,19 @@ fn scans_by_time(node: &Arc<dyn ExecutionPlan>, key: Option<usize>, filtered: bo
 
 /// Whether a scan of rows found by reading their times, of which `read`
 /// says what was read, keeps the streams it was planned with
-/// ([`streams_for_a_few`]). Each row group found so holds a row at the
-/// time the sort keeps from or past it, and has a stream: none is begun
-/// that holds no such row. Under a sort by the time to the nanosecond
-/// the scan is given row groups beside those, whose rows at that time
-/// the table's column does not tell apart: the ones that reach it and go
-/// no further, unread, and the ones read of whose rows at that time some
-/// were not held, whole ([`crate::bound::TimesRead`]). Those are read under
-/// the sort's own word, which passes by the ones it has no more use for
-/// when they are begun a few at a time, and by none of those begun
-/// together. So where they are more than the few streams, a thousand row
-/// groups of rows inside one microsecond it may be, the scan is held to
-/// the few as one left to the footers is, its row groups in the order of
-/// their times.
+/// ([`streams_for_a_few`]). Each row group found so holds a row at the time
+/// the sort keeps from or past it, and has a stream: none is begun that
+/// holds no such row. Under a sort by the time to the nanosecond, or by
+/// another column after the time, the scan is given row groups beside
+/// those, whose rows at that time the table's column does not tell apart:
+/// the ones that reach it and go no further, unread, and the ones read of
+/// whose rows at that time some were not held, whole
+/// ([`crate::bound::TimesRead`]). Those are read under the sort's own word,
+/// which passes by the ones it has no more use for when they are begun a
+/// few at a time, and by none of those begun together. So where they are
+/// more than the few streams, a thousand row groups of rows inside one
+/// microsecond it may be, the scan is held to the few as one left to the
+/// footers is, its row groups in the order of their times.
 fn found_with_few_beside(read: &crate::bound::TimesRead) -> bool {
     read.unread_at_bound.saturating_add(read.whole_at_bound) <= FEW_STREAMS as u64
 }
@@ -1679,7 +1679,7 @@ mod tests {
         use datafusion::logical_expr::{col as named, lit};
         let options = Options { scan_partitions: 128, target_partitions: 16, ..Options::default() };
         let second = |row: usize| 1_700_000_000_000_000_000 + row as i64 * 1_000_000_000;
-        let latest = Some(crate::provider::Newest { rows: 5, latest: true, finer: true });
+        let latest = Some(crate::provider::Newest { rows: 5, latest: true, finer: true, level_ns: 1 });
         let dir = Scratch::new("bound-told");
         let at = eight_files(&dir.0).await;
         let engine = crate::Engine::with_catalog(&[("logs".to_string(), at)], &options, None).unwrap();

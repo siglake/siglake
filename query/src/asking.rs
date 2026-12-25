@@ -770,7 +770,12 @@ impl Asks {
     /// ([`Read`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ask(self: &Arc<Self>, peer: &Arc<Peer>, asking: &Asking<'_>, part: usize, of: usize, asked_ns: i64, versions: &BTreeMap<String, At>, room: &Arc<dyn MemoryPool>) -> Asked {
-        let mut body = json!({"query": asking.sql, "share": Sent::said(part, of, asked_ns, versions), "workspaces": asking.workspaces});
+        let mut body = json!({"query": asking.words.text, "share": Sent::said(part, of, asked_ns, versions), "workspaces": asking.workspaces});
+        // The values the question names go beside it, as they came. A
+        // question without any is asked in the words it was before.
+        if !asking.words.values.is_empty() {
+            body["values"] = asking.words.values.iter().map(crate::values::Value::said).collect();
+        }
         // The time the question has left is the part's, and a little more:
         // this reader says when the question's time is over, and lets go of
         // the part then ([`PART_OVER`]).
@@ -927,10 +932,11 @@ fn listed(those: &[String]) -> String {
 }
 
 /// What a question is asked of the peers with, beside what the reader
-/// makes of it: its words as they came, the workspaces whose tables its
-/// asker may read (none said, every one's), and when it is given up.
+/// makes of it: its words as they came, with the values they name, the
+/// workspaces whose tables its asker may read (none said, every one's), and
+/// when it is given up.
 pub(crate) struct Asking<'a> {
-    pub(crate) sql: &'a str,
+    pub(crate) words: crate::values::Words<'a>,
     pub(crate) workspaces: Option<&'a [String]>,
     pub(crate) until: Option<tokio::time::Instant>,
 }
@@ -2136,7 +2142,7 @@ mod tests {
     /// where `at_their_ends`.
     async fn part_as(asks: &Arc<Asks>, here: Vec<RecordBatch>, columns: Option<SchemaRef>, at_their_ends: bool) -> (std::result::Result<PartExec, String>, Arc<Divided>) {
         let peer = asks.at_hand().remove(0);
-        let asking = Asking { sql: "select 1", workspaces: None, until: None };
+        let asking = Asking { words: "select 1".into(), workspaces: None, until: None };
         let coming = asks.ask(&peer, &asking, 1, 2, 0, &BTreeMap::new(), &unbounded()).begun().await.map_err(|none| none.why);
         let divided = Arc::new(Divided::of(2, if at_their_ends { Kind::Sorted } else { Kind::States }, at_their_ends));
         let ran: Here = Arc::new(move |_task: Arc<TaskContext>| -> Pin<Box<dyn Future<Output = Result<SendableRecordBatchStream>> + Send>> {
@@ -2291,7 +2297,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_peer_is_left_out_for_what_it_lacks_and_not_for_a_mistake_of_the_askers() {
-        let asking = Asking { sql: "select 1", workspaces: None, until: None };
+        let asking = Asking { words: "select 1".into(), workspaces: None, until: None };
         for (status, said, questions) in [
             // The question's own: this reader finds the same in its own part.
             (400, r#"{"error":"the question does not hold: no column of that name","kind":"question"}"#, true),
@@ -2339,7 +2345,7 @@ mod tests {
     #[tokio::test]
     async fn a_part_there_is_no_room_for_is_refused_as_a_step_of_the_plan_is() {
         let (frames, batches) = reply_of(9);
-        let asking = Asking { sql: "select 1", workspaces: None, until: None };
+        let asking = Asking { words: "select 1".into(), workspaces: None, until: None };
         // Room for the beginning of the reply and not for all that waits, and for not even that.
         let (first, last): (usize, usize) = (frames[0].len(), batches.iter().map(get_record_batch_memory_size).sum());
         for (room, begins) in [(first + last / 2, true), (first / 2, false)] {
@@ -2374,7 +2380,7 @@ mod tests {
     #[tokio::test]
     async fn the_parts_run_in_the_place_of_peers_are_planned_one_after_another() {
         let (frames, batches) = reply();
-        let asking = Asking { sql: "select 1", workspaces: None, until: None };
+        let asking = Asking { words: "select 1".into(), workspaces: None, until: None };
         // Each reply ends after its columns.
         let asks = asks(replies(frames, 1));
         let peer = asks.at_hand().remove(0);
@@ -2720,7 +2726,7 @@ mod tests {
     #[tokio::test]
     async fn nothing_is_said_to_what_does_not_show_that_it_is_a_peer() {
         let (some, build) = (["a-workspace".to_string()], crate::shared::build());
-        let asking = Asking { sql: "select words_of_the_question", workspaces: Some(&some), until: None };
+        let asking = Asking { words: "select words_of_the_question".into(), workspaces: Some(&some), until: None };
         let as_a_reader = json!({"id": "b", "build": build, "with": "00".repeat(56), "shows": "00".repeat(32)}).to_string();
         let strangers: [(&str, Takes); 4] = [
             ("says that it is a reader, and shows nothing", says(200, Box::leak(as_a_reader.into_boxed_str()))),
@@ -2748,7 +2754,7 @@ mod tests {
     #[tokio::test]
     async fn what_is_between_two_readers_reads_nothing_and_changes_nothing_unseen() {
         let some = ["a-workspace".to_string()];
-        let asking = Asking { sql: "select words_of_the_question", workspaces: Some(&some), until: None };
+        let asking = Asking { words: "select words_of_the_question".into(), workspaces: Some(&some), until: None };
         let (frames, batches) = reply();
         let one = |asks: Arc<Asks>| {
             let asking = Asking { ..asking };
@@ -2812,7 +2818,7 @@ mod tests {
         // And what its asker may read, as this reader held the question to it: every workspace, or some.
         let some = ["acme".to_string(), "other".to_string()];
         for (until, workspaces) in [(Some(tokio::time::Instant::now() + twenty), None), (Some(tokio::time::Instant::now()), Some(&some[..])), (None, Some(&some[..0]))] {
-            assert!(asks.ask(&peer, &Asking { sql: "select 1", workspaces, until }, 1, 2, 0, &BTreeMap::new(), &unbounded()).begun().await.is_ok());
+            assert!(asks.ask(&peer, &Asking { words: "select 1".into(), workspaces, until }, 1, 2, 0, &BTreeMap::new(), &unbounded()).begun().await.is_ok());
         }
         let told = told.lock().unwrap().clone();
         let more = PART_OVER.as_millis() as u64;

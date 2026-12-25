@@ -44,6 +44,7 @@ pub mod soon;
 pub mod store;
 pub mod text;
 pub mod udf;
+pub mod values;
 pub mod whose;
 mod written;
 
@@ -73,6 +74,7 @@ use crate::parquet_io::Footers;
 use crate::provider::attributes::{self, Look, RowsUnder};
 use crate::provider::{LogsTable, ScanOptions};
 use crate::store::{Counted, Reads, Slices};
+use crate::values::Words;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -436,10 +438,18 @@ fn workspace_named(named: &datafusion::common::TableReference) -> &str {
 /// asker's token, run and counted in one way.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Put<'a> {
-    /// A question in SQL.
-    Sql(&'a str),
+    /// A question in SQL, with the values it names where they were sent
+    /// beside it.
+    Sql(Words<'a>),
     /// One about the keys or the values of a table's attributes.
     Attributes(&'a Arc<attributes::Asked>),
+}
+
+/// A question in SQL, as its words and the values they name.
+impl<'a> From<Words<'a>> for Put<'a> {
+    fn from(words: Words<'a>) -> Self {
+        Put::Sql(words)
+    }
 }
 
 /// Why a question was not answered.
@@ -668,6 +678,16 @@ impl Unanswered {
     fn to_its_asker(self, whole: bool) -> Unanswered {
         match self {
             Unanswered::Memory(said) if !whole => Unanswered::Memory(anyhow::Error::msg(held::of_its_own(&format!("{said:#}")).to_string())),
+            other => other,
+        }
+    }
+
+    /// As it is told of a question whose values were sent apart: what the
+    /// engine refuses of one is told with what each of them is
+    /// ([`Words::said_of`]).
+    fn asked_with(self, words: Words<'_>) -> Unanswered {
+        match self {
+            Unanswered::Question(said) if !words.values.is_empty() => Unanswered::Question(anyhow::Error::msg(words.said_of(format!("{said:#}")))),
             other => other,
         }
     }
@@ -1847,6 +1867,23 @@ impl Engine {
         Ok(listed)
     }
 
+    /// The table a question names `name`, and how long it keeps its rows by
+    /// its own word, as its newest version says. It is found, held to `may`
+    /// and said not to be there as in `DESCRIBE` of it, and of its files
+    /// nothing is read.
+    pub async fn described(&self, name: &str, may: Option<&[String]>) -> Result<(Listed, siglake::iceberg::Retention), Unanswered> {
+        let named = siglake_client::ask::quoted(name);
+        let sql = format!("DESCRIBE {named}");
+        let of = |err| self.unasked(&sql, err);
+        self.load_named(&sql).await.map_err(Unanswered::failed)?;
+        self.asked(&sql, may).await.map_err(of)?;
+        let provider = self.ctx.table_provider(datafusion::common::TableReference::parse_str(&named)).await.map_err(of)?;
+        let Some(table) = provider.downcast_ref::<LogsTable>() else { return Err(Unanswered::Table(anyhow::anyhow!("{name:?} is no table of the reader's"))) };
+        let retention = table.retention().await.map_err(Unanswered::failed)?;
+        let workspace = self.registry.workspace_of(table).unwrap_or_default();
+        Ok((Listed { name: name.to_string(), table: name.rsplit('.').next().unwrap_or(name).to_string(), workspace }, retention))
+    }
+
     /// The workspaces whose tables a question names: the namespace of each
     /// table named as `namespace.table`, and the default workspace for one
     /// named alone, which is a table the reader was started with or, with
@@ -1907,12 +1944,13 @@ impl Engine {
     /// looked at so that it does not rest on that. What is no table of the
     /// reader's is of no workspace where it is known to read none
     /// ([`reads_no_table`]), and is refused where it is not known.
-    async fn reads_within(&self, sql: &str, plan: &datafusion::logical_expr::LogicalPlan, may: &[String]) -> datafusion::error::Result<bool> {
+    async fn reads_within(&self, sql: impl Into<Words<'_>>, plan: &datafusion::logical_expr::LogicalPlan, may: &[String]) -> datafusion::error::Result<bool> {
         use datafusion::catalog::TableProvider;
         use datafusion::common::tree_node::TreeNodeRecursion;
         use datafusion::logical_expr::{LogicalPlan, Show, ShowKind};
         use datafusion::sql::parser::Statement;
         use datafusion::sql::sqlparser::ast::Statement as Sql;
+        let sql = sql.into();
         let allowed = |provider: &Arc<dyn TableProvider>| match table_read(provider.as_ref()) {
             None => reads_no_table(provider.as_ref()),
             // One the reader does not know as its own is of no workspace
@@ -1936,7 +1974,9 @@ impl Engine {
             // they are of, which is made once more here.
             LogicalPlan::Show(Show { kind: ShowKind::Describe { .. }, .. }) => {
                 let state = self.ctx.state();
-                let Statement::Statement(statement) = chains::read(&state, sql)? else { return Ok(false) };
+                let mut statement = chains::read(&state, sql.text)?;
+                values::put(&mut statement, sql, chains::dialect_of(&state).as_ref())?;
+                let Statement::Statement(statement) = statement else { return Ok(false) };
                 let Sql::Explain { statement: described, .. } = *statement else { return Ok(false) };
                 scans_allowed(&state.statement_to_plan(Statement::Statement(described)).await?)
             }
@@ -1949,14 +1989,17 @@ impl Engine {
     /// a table of a workspace that is not among `may`, when that is given:
     /// the plan decides what is read, and not the words it was made of.
     /// Nothing has been read of a table's rows or indexes by then.
-    async fn asked(&self, sql: &str, may: Option<&[String]>) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
-        let state = self.ctx.state();
-        let statement = chains::read(&state, sql)?;
+    async fn asked(&self, sql: impl Into<Words<'_>>, may: Option<&[String]>) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
+        let (state, sql) = (self.ctx.state(), sql.into());
+        let mut statement = chains::read(&state, sql.text)?;
         // Refused by what is read of it, before a plan is made: a statement
         // that does not read, and EXPLAIN of one that is no question (of
         // SHOW, of DESCRIBE, of another EXPLAIN), whose plan has no scan of
         // the table it names for a token to be held to.
         chains::asks(&statement)?;
+        // From here on the question is the one with its values written out:
+        // what is measured of it is measured with them.
+        values::put(&mut statement, sql, chains::dialect_of(&state).as_ref())?;
         let functions = |name: &str| state.table_functions().contains_key(name);
         let options = state.config_options();
         let lowered = options.sql_parser.enable_ident_normalization;
@@ -1992,7 +2035,7 @@ impl Engine {
 
     /// [`Engine::asked`], with the names the statement only calls for rows
     /// known to this task.
-    async fn framed(&self, sql: &str, state: datafusion::execution::session_state::SessionState, statement: datafusion::sql::parser::Statement, may: Option<&[String]>) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
+    async fn framed(&self, sql: Words<'_>, state: datafusion::execution::session_state::SessionState, statement: datafusion::sql::parser::Statement, may: Option<&[String]>) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
         let reads = datafusion::execution::context::SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
         let plan = state.statement_to_plan(statement).await?;
         reads.verify_plan(&plan)?;
@@ -2208,7 +2251,8 @@ impl Engine {
         // reader plans. It is told from its words where they show it, so
         // that its plan is not arranged once more for this.
         let few = chains::Room::of(&state).no_more_than(asking::PLANNED_BY_EACH);
-        let statement = chains::read(&state, asking.sql).map_err(Unanswered::of)?;
+        let mut statement = chains::read(&state, asking.words.text).map_err(Unanswered::of)?;
+        values::put(&mut statement, asking.words, chains::dialect_of(&state).as_ref()).map_err(Unanswered::of)?;
         if self.measured(&state, &statement, few).await.is_err() || written::held(&logical, few).is_err() {
             return Ok(None);
         }
@@ -2514,13 +2558,14 @@ impl Engine {
     /// asker's doing is not said to be. Given `may`, a plan that reads of
     /// a workspace not among them is refused as the question would be
     /// ([`Within::workspaces`]).
-    pub async fn explained(&self, sql: &str, may: Option<&[String]>) -> Result<String, Unanswered> {
+    pub async fn explained(&self, sql: impl Into<Words<'_>>, may: Option<&[String]>) -> Result<String, Unanswered> {
         let (question, mine) = (self.watch.begin(), self.mine());
         question.counts(&mine.own());
-        question.or_over(self.plan_told(sql, may)).await
+        let sql = sql.into();
+        question.or_over(self.plan_told(sql, may)).await.map_err(|why| why.asked_with(sql))
     }
 
-    async fn plan_told(&self, sql: &str, may: Option<&[String]>) -> Result<String, Unanswered> {
+    async fn plan_told(&self, sql: Words<'_>, may: Option<&[String]>) -> Result<String, Unanswered> {
         #[cfg(test)]
         self.fault();
         // Making a plan reads of the files' metadata as a question does,
@@ -2528,8 +2573,8 @@ impl Engine {
         // the plan is made, and what it took past the allowance is let go
         // of when it has been made or given up ([`settle`]).
         let _ended = self.settling.begin();
-        self.load_named(sql).await.map_err(Unanswered::failed)?;
-        let frame = self.asked(sql, may).await.map_err(|err| self.unasked(sql, err))?;
+        self.load_named(sql.text).await.map_err(Unanswered::failed)?;
+        let frame = self.asked(sql, may).await.map_err(|err| self.unasked(sql.text, err))?;
         // What the scans were planned to read, before any row is: the files,
         // row groups and rows the tables' lists, indexes and footers left,
         // and the bytes the columns asked for take in them, as they are
@@ -2591,7 +2636,7 @@ impl Engine {
 
     /// The answer to `sql` within what a question may take, or why there is none.
     pub async fn run_within(&self, sql: &str, within: Within) -> Result<Answer, Unanswered> {
-        self.run_known(Put::Sql(sql), within, &|_| ()).await
+        self.run_known(Put::Sql(sql.into()), within, &|_| ()).await
     }
 
     /// The answer to what is `asked` of a table's attributes within what a
@@ -2604,9 +2649,10 @@ impl Engine {
 
     /// [`Engine::run_within`], with `told` told why there is no answer the
     /// moment it is known, where the reply then waits ([`Told`]).
-    pub(crate) async fn run_known(&self, put: Put<'_>, within: Within, told: &(dyn Fn(&Unanswered) + Send + Sync)) -> Result<Answer, Unanswered> {
+    pub(crate) async fn run_known(&self, put: impl Into<Put<'_>>, within: Within, told: &(dyn Fn(&Unanswered) + Send + Sync)) -> Result<Answer, Unanswered> {
         #[cfg(test)]
         self.fault();
+        let put = put.into();
         let until = within.time.and_then(|limit| tokio::time::Instant::now().checked_add(limit));
         let mut mine = self.mine();
         let question = self.watch.begin();
@@ -2633,6 +2679,7 @@ impl Engine {
         // waits for it ([`held::Gone`]).
         let answer = answer.map_err(|why| match (put, why) {
             (Put::Attributes(_), Unanswered::Size(most)) => attributes::too_long("what was found", most),
+            (Put::Sql(words), why) => why.to_its_asker(within.of_every_workspace()).asked_with(words),
             (_, why) => why.to_its_asker(within.of_every_workspace()),
         });
         if let Err(why) = &answer {
@@ -2733,7 +2780,7 @@ impl Engine {
     /// What is `put`, as DataFusion holds it.
     async fn frame_of(&self, put: Put<'_>, may: Option<&[String]>) -> Result<datafusion::dataframe::DataFrame, Unanswered> {
         match put {
-            Put::Sql(sql) => self.asked(sql, may).await.map_err(|err| self.unasked(sql, err)),
+            Put::Sql(sql) => self.asked(sql, may).await.map_err(|err| self.unasked(sql.text, err)),
             Put::Attributes(asked) => self.asked_of_attributes(asked, may).await.map_err(Unanswered::of),
         }
     }
@@ -2777,7 +2824,7 @@ impl Engine {
         // A look at attributes reads its table as its plan is made: nothing
         // of the plan rests on what the table's indexes hold.
         if let Put::Sql(sql) = put {
-            self.load_named(sql).await.map_err(Unanswered::failed)?;
+            self.load_named(sql.text).await.map_err(Unanswered::failed)?;
         }
         begun.loaded = started.elapsed();
         // What this question holds of the scans' room, whichever of its scans holds it.
@@ -2806,7 +2853,7 @@ impl Engine {
                 // What is asked of a table's attributes has no words in SQL that a peer
                 // could be asked a part of: it is answered by this reader alone.
                 let asking = match put {
-                    Put::Sql(sql) if !alone => Some(asking::Asking { sql, workspaces: within.workspaces.as_deref(), until }),
+                    Put::Sql(sql) if !alone => Some(asking::Asking { words: sql, workspaces: within.workspaces.as_deref(), until }),
                     _ => None,
                 };
                 let (plan, context, parts) = parquet_io::PLANNED_FOR.scope(share.clone(), self.planned_for(frame, &question, mine, asking.as_ref())).await?;
@@ -2875,8 +2922,8 @@ impl Engine {
 
     /// [`Engine::rows_within`], with `told` told why there is no answer the
     /// moment it is known, here and as the rows are read ([`Told`]).
-    pub(crate) async fn rows_known(&self, sql: &str, within: Within, told: Option<Told>) -> Result<Rows, Unanswered> {
-        self.rows_begun(sql, within, told, None).await
+    pub(crate) async fn rows_known(&self, sql: impl Into<Words<'_>>, within: Within, told: Option<Told>) -> Result<Rows, Unanswered> {
+        self.rows_begun(sql.into(), within, told, None).await
     }
 
     /// The part `sent` of the question `sql`, a batch at a time: what the
@@ -2889,13 +2936,13 @@ impl Engine {
     /// the columns the terms the part was planned on and the words of its
     /// cut. Refused, and not failed, where this reader does not answer the
     /// part as it was asked ([`Unanswered::Part`]).
-    pub(crate) async fn part_known(&self, sql: &str, within: Within, sent: shared::Sent, told: Option<Told>) -> Result<Rows, Unanswered> {
-        self.rows_begun(sql, within, told, Some(sent)).await
+    pub(crate) async fn part_known(&self, sql: impl Into<Words<'_>>, within: Within, sent: shared::Sent, told: Option<Told>) -> Result<Rows, Unanswered> {
+        self.rows_begun(sql.into(), within, told, Some(sent)).await
     }
 
     /// [`Engine::rows_known`], or [`Engine::part_known`] where the question
     /// is asked for a `part` of it.
-    async fn rows_begun(&self, sql: &str, within: Within, told: Option<Told>, part: Option<shared::Sent>) -> Result<Rows, Unanswered> {
+    async fn rows_begun(&self, sql: Words<'_>, within: Within, told: Option<Told>, part: Option<shared::Sent>) -> Result<Rows, Unanswered> {
         let until = within.time.map(|limit| (tokio::time::Instant::now() + limit, limit));
         let whole = within.of_every_workspace();
         let mut mine = self.mine();
@@ -2909,7 +2956,7 @@ impl Engine {
             if let Some(sent) = &part {
                 sent.of_this_build().map_err(Unanswered::of)?;
             }
-            self.load_named(sql).await.map_err(Unanswered::failed)?;
+            self.load_named(sql.text).await.map_err(Unanswered::failed)?;
             begun.loaded = started.elapsed();
             // What this question holds of the scans' room, whichever of its scans holds it.
             let share = begun.share.clone();
@@ -2922,7 +2969,7 @@ impl Engine {
             let (columns, schema, stream, first) = loop {
                 // As in [`Engine::answer`].
                 share.plans_again();
-                let frame = Engine::of_question(self.asked(sql, within.workspaces.as_deref()).await.map_err(|err| self.unasked(sql, err))?, &mine);
+                let frame = Engine::of_question(self.asked(sql, within.workspaces.as_deref()).await.map_err(|err| self.unasked(sql.text, err))?, &mine);
                 let scanned = self.scanned(frame.logical_plan());
                 begun.scanned = scanned.iter().map(|(name, _)| name.clone()).collect();
                 begun.framed = started.elapsed();
@@ -2938,7 +2985,7 @@ impl Engine {
                         // in parts, with what its request bore and the
                         // time it has left.
                         None => {
-                            let asking = (!alone).then(|| asking::Asking { sql, workspaces: within.workspaces.as_deref(), until: until.map(|(at, _)| at) });
+                            let asking = (!alone).then(|| asking::Asking { words: sql, workspaces: within.workspaces.as_deref(), until: until.map(|(at, _)| at) });
                             self.planned_for(frame, &question, &mine, asking.as_ref()).await.map(|(plan, context, divided)| (plan, context, None, divided))
                         }
                     }
@@ -3016,7 +3063,7 @@ impl Engine {
             Ok((columns, schema, stream, first, begun)) => Ok(Rows { columns, schema, stream: Some(stream), first, watched, left: within.rows, until, truncated: false, rows: 0, begun, mine, failed: None, told, beside: None }),
             // As a question answered whole is told ([`Engine::run_within`]).
             Err(why) => {
-                let why = why.to_its_asker(whole);
+                let why = why.to_its_asker(whole).asked_with(sql);
                 if !matches!(why, Unanswered::Time(_)) {
                     if let Some(told) = &told {
                         told(&why);

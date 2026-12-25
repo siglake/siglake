@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, ListArray, StructArray};
 use arrow::datatypes::DataType;
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
@@ -29,7 +29,50 @@ impl TextFunction {
 /// Every text search function, and the one that reads an attribute
 /// whichever type it was sent as.
 pub fn all() -> Vec<ScalarUDF> {
-    FUNCTIONS.iter().map(|name| ScalarUDF::new_from_impl(TextFunction::new(name))).chain([attribute()]).collect()
+    FUNCTIONS.iter().map(|name| ScalarUDF::new_from_impl(TextFunction::new(name))).chain([attribute(), map_entries()]).collect()
+}
+
+/// `map_entries(map)`: the map's entries, a list of `{key, value}`.
+/// DataFusion's (56.0.0) puts the list together of the map's own entries
+/// and of fields it names itself, and a table's are not those: they carry
+/// the numbers of their columns. It then ended the question with a fault.
+/// Here the entries are given the fields that the answer is said to have.
+fn map_entries() -> ScalarUDF {
+    ScalarUDF::new_from_impl(MapEntries { inner: datafusion::functions_nested::map_entries::map_entries_udf() })
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct MapEntries {
+    inner: Arc<ScalarUDF>,
+}
+
+impl ScalarUDFImpl for MapEntries {
+    fn name(&self) -> &str {
+        "map_entries"
+    }
+
+    fn signature(&self) -> &Signature {
+        self.inner.signature()
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        self.inner.return_type(arg_types)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [maps] = args.args.as_slice() else { return Err(DataFusionError::Plan("map_entries is of one map".to_string())) };
+        let maps = maps.to_array(args.number_rows)?;
+        let Some(maps) = maps.as_map_opt() else { return Err(DataFusionError::Plan("map_entries is of a map".to_string())) };
+        let said = self.inner.return_type(&[maps.data_type().clone()])?;
+        let DataType::List(entry) = &said else { return Err(DataFusionError::Internal(format!("the entries of a map are said to be {said}"))) };
+        let DataType::Struct(fields) = entry.data_type() else { return Err(DataFusionError::Internal(format!("an entry of a map is said to be {}", entry.data_type()))) };
+        let entries = StructArray::try_new(fields.clone(), maps.entries().columns().to_vec(), None)?;
+        Ok(ColumnarValue::Array(Arc::new(ListArray::try_new(entry.clone(), maps.offsets().clone(), Arc::new(entries), maps.nulls().cloned())?)))
+    }
+
+    fn documentation(&self) -> Option<&datafusion::logical_expr::Documentation> {
+        self.inner.documentation()
+    }
 }
 
 /// `attribute(map, 'key')`: the value a row holds under `key` among the
@@ -281,5 +324,68 @@ mod tests {
         assert!(said.contains("a table's own column of attributes"), "{said}");
         let said = format!("{:#}", asked("SELECT attribute(span_attributes, i) FROM spans").await.unwrap_err());
         assert!(said.contains("string literal"), "{said}");
+    }
+
+    /// The digests of `abc`, as each algorithm's own description has them.
+    const OF_ABC: [(&str, &str); 8] = [
+        ("md5", "900150983cd24fb0d6963f7d28e17f72"),
+        ("sha224", "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"),
+        ("sha256", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+        ("sha384", "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"),
+        ("sha512", "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"),
+        ("blake2s", "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"),
+        ("blake2b", "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"),
+        ("blake3", "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"),
+    ];
+
+    /// The first row of what `sql` asks of no table.
+    async fn row(sql: &str) -> Result<serde_json::Value, String> {
+        let engine = crate::Engine::with_catalog(&[], &crate::Options::default(), None).unwrap();
+        let answer = engine.run(sql).await.map_err(|why| format!("{why:#}"))?;
+        Ok(serde_json::from_str::<serde_json::Value>(&answer.to_json().unwrap()).unwrap()["rows"][0].clone())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn digests_are_what_their_algorithms_say() {
+        for (name, abc) in OF_ABC {
+            // As a constant and as a column, of text and of the bytes it is.
+            let by_name = format!("digest(a, '{name}')");
+            let own = if name.starts_with("blake") { by_name.clone() } else { format!("{name}(a)") };
+            let of = |from: &str| format!("select {own} as own, {by_name} as by_name, {} as empty from {from}", own.replace("(a", "(''"));
+            for from in ["(select 'abc' as a)", "(select arrow_cast(column1, 'Utf8View') as a from (values ('abc'), (null)))", "(select arrow_cast(column1, 'Dictionary(Int32, Utf8)') as a from (values ('abc'), (null)))", "(select decode(column1, 'hex') as a from (values ('616263'), (null)))"] {
+                let row = row(&of(from)).await.unwrap_or_else(|why| panic!("{name} of {from}: {why}"));
+                assert_eq!((row["own"].as_str(), row["by_name"].as_str()), (Some(abc), Some(abc)), "{name} of {from}");
+                assert!(row["empty"].as_str().is_some_and(|empty| empty.len() == abc.len() && empty != abc), "{name}: {row}");
+            }
+            assert_eq!(row(&format!("select {own} is null as none from (values (null), ('abc')) t(a)")).await.unwrap()["none"], true, "{name}");
+        }
+        // The one that is text, and the others as text.
+        assert_eq!(row("select arrow_typeof(md5('abc')) as md5, arrow_typeof(sha256('abc')) as sha, encode(sha224('abc'), 'hex') as hex").await.unwrap(), serde_json::json!({"md5": "Utf8View", "sha": "Binary", "hex": OF_ABC[1].1}));
+        for (wrong, why) in [("digest('abc', 'md4')", "no built-in digest algorithm named 'md4'"), ("md5(map(['a'], ['b']))", "md5"), ("sha256()", "sha256")] {
+            let said = row(&format!("select {wrong}")).await.unwrap_err();
+            assert!(said.contains(why), "{wrong}: {said}");
+        }
+    }
+
+    /// A digest is short, and what it is of may not be: a text too long to be
+    /// made is refused under one in the words it is refused in by itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_digest_of_a_text_too_long_to_be_made_is_refused_as_the_text_is() {
+        for made in ["repeat('x', 2147483648)", "repeat('x', 2147483648 + value)", "rpad('x', 2147483648 + value, 'y')"] {
+            let alone = row(&format!("select {made} as made from range(0, 1)")).await.unwrap_err();
+            for (name, _) in OF_ABC {
+                let said = row(&format!("select digest({made}, '{name}') as made from range(0, 1)")).await.unwrap_err();
+                assert_eq!(said, alone, "{name} of {made}");
+            }
+        }
+    }
+
+    /// A question may call what the reader's manifest names, a function of
+    /// each family.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_family_of_functions_is_there() {
+        let sql = "select ln(1.0) as math, encode('a', 'hex') as encoding, md5('') is null as crypto, date_part('year', timestamp '2026-12-24T00:00:00Z') as datetime, \
+                   regexp_like('ab', '^a') as regex, btrim(' a ') as string, character_length('é') as unicode, array_length([1, 2]) as nested";
+        assert_eq!(row(sql).await.unwrap(), serde_json::json!({"math": 0.0, "encoding": "61", "crypto": false, "datetime": 2026, "regex": true, "string": "a", "unicode": 1, "nested": 2}));
     }
 }

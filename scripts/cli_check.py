@@ -52,6 +52,7 @@ if sys.argv[1] == "logs":
 
 L, ROOT = sys.argv[2], sys.argv[3]
 B, W = os.environ["CLIENT"], os.environ["WORK"]
+CORE = os.environ.get("CORE", "")
 INSPECTOR = os.environ.get("INSPECTOR", "")
 OPEN, TOK, ONE, SMALL, NOCAT = (f"http://127.0.0.1:{port}" for port in (7290, 7291, 7292, 7293, 7294))
 FAKE_PORT, TLS_PORT = 7399, 7443
@@ -758,6 +759,33 @@ code, out, err = run(["status"], endpoint=TOK, SIGLAKE_TOKEN=asker)
 check("status with a token: asking allowed with it", code == 0 and "allowed with a token, of 3 tables" in out.decode(), (code, out, err[:300]))
 code, out, err = run(["status"], endpoint=TOK)
 check("status without one where one is needed: the reader is ready, asking is refused, exit 4", code == 4 and "ready     yes" in out.decode() and "refused without a token" in out.decode(), (code, out, err[:300]))
+
+# One table told of, held to its workspace, as the catalog has the table at that moment: what it says of how
+# long it keeps its rows is set, changed and taken away by the program that has the catalog and the store.
+one_table = lambda name, token=None: api(f"/api/v1/tables/{name}", token=token, base=TOK)
+kind_of = lambda reply: json.loads(reply[1]).get("kind")
+# A reader before 1.0.3 has no such address, and says so with the kind `request`.
+if CORE and kind_of(one_table(f"{L}.logs", asker)) != "request":
+    seconds = lambda name, token: json.loads(one_table(name, token)[1]).get("retention_seconds", "not said")
+    told = one_table(f"{L}.logs")
+    check("one table, without a token where one is needed: 401", told[0] == 401 and kind_of(told) == "token", told)
+    told = one_table(f"{L}.logs", asker)
+    check("one table, with its workspace's token: its name, its workspace, and nothing said of its rows", told[0] == 200 and json.loads(told[1]) == {"name": f"{L}.logs", "workspace": L, "table": "logs", "retention_seconds": None}, told)
+    there, nowhere = one_table(f"{L}.logs", other), one_table(f"{L}.nope", other)
+    check("one table, with another workspace's token: 403, in the same words whether it is there", there[0] == nowhere[0] == 403 and kind_of(there) == "token" and there == nowhere, (there, nowhere))
+    check("one table, with a token that may only send: 403", one_table(f"{L}.logs", TOKENS["sender"])[0] == 403)
+    told = one_table(f"{L}o.logs", other)
+    check("the other workspace's, with its own token", told[0] == 200 and json.loads(told[1])["workspace"] == L + "o", told)
+    told = one_table(f"{L}.nope", asker)
+    check("one table that is not in the catalog: 404", told[0] == 404 and kind_of(told) == "table", told)
+    for args, wanted in ((["--retention-secs", "86400"], 86400), (["--retention-secs", "7200"], 7200), (["--forever"], 0), (["--as-told"], None)):
+        done = subprocess.run([CORE, "retention", f"{L}.logs", "--tables-root", ROOT] + args, capture_output=True, text=True, timeout=600)
+        check(f"retention {' '.join(args)}: the reader says it at the next asking, and of no other table", done.returncode == 0 and seconds(f"{L}.logs", asker) == wanted and seconds(f"{L}.traces", asker) is None, (done.returncode, done.stderr[-300:], one_table(f"{L}.logs", asker)))
+        if wanted == 86400:
+            code, out, err = run(["describe", f"{L}.logs", "--format", "table", "--errors", "text"], endpoint=TOK, SIGLAKE_TOKEN=asker)
+            check("describe drawn as a table, with a token: it says how long the rows are kept", code == 0 and "for 1 day" in err, (code, err[:300]))
+else:
+    skipped.append("one table told of, and its rows kept by the catalog's word")
 
 code, out, err = run(["profile", "list"], endpoint=None)
 check("no profile kept: an empty list", code == 0 and out == b"", (code, out, err))

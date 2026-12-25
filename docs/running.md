@@ -675,9 +675,10 @@ Service's in a cluster, a container's in Compose), so until a name is
 listed it holds no request to its name. A page open in a browser inside
 that network can then read by GET, under a name it has pointed at the
 reader's address, what the reader says without a question: `/stats`,
-`/held`, `/heap`, `/heap/allocator`, `/metrics`, `/api/v1/tables`,
-`/api/v1/version` and `/readyz`, which is the reader's counts, what it
-holds and the names of its tables. It reads no rows: a question is a
+`/held`, `/heap`, `/heap/allocator`, `/metrics`, `/api/v1/tables` and
+what is under it, `/api/v1/version` and `/readyz`, which is the reader's
+counts, what it holds, the names of its tables and how long each keeps
+its rows. It reads no rows: a question is a
 POST, a page's POST bears the page's origin, and that is refused
 wherever the reader listens. A reader without tokens that listens so
 says this in a line when it starts. A reader in a container listens so
@@ -698,10 +699,24 @@ frame, a navigation, a `fetch` told `no-cors`. Under a name the reader
 knows, its address in figures among them, such a request is answered.
 The page reads nothing of the reply, and the work of the answer is done
 all the same: `/held`, `/heap` and `/api/v1/tables` each cost a walk of
-what the reader holds or an asking of the catalog. No question is asked
-so, since a question is a POST. `Sec-Fetch-Site`, by which a browser
-says what kind of request it makes, is not looked at: that is not
-built. Tokens close it for every address that asks for one.
+what the reader holds or an asking of the catalog, and
+`/api/v1/tables/<name>` a read of the table's metadata. No question is
+asked so, since a question is a POST. `Sec-Fetch-Site`, by which a browser
+says what kind of request it makes, is not looked at: that is not built.
+Tokens close it for every address that asks for one.
+
+**A page can keep questions out of a reader without tokens so.** A request
+for `/api/v1/tables/<name>` has a place among the questions answered at
+once (`--max-questions`) until it is answered, ten seconds at the most. A
+page that has a browser fetch it as an image, as often as the reader has
+places, has them all where the store is slow, and every question is told
+503 meanwhile: four images did so to a reader of four places. Such a
+request bears no token, so a reader with tokens refuses it (401) before it
+has a place. What those who hold tokens may take of the places, by this
+address as by questions, is bounded by `questions_at_once` of their
+workspace ([below](#what-a-workspace-may-ask-at-once)). A reader without
+tokens that is given such a file holds each workspace to it as well, which
+leaves places to questions of the others.
 
 **A reader on loopback behind something that rewrites `Host`.** A
 reverse proxy that sends the reader the reader's own address as `Host`,
@@ -953,6 +968,7 @@ A table keeps its rows for ever unless told otherwise. `--retention-secs N`
 when the table or workspace is made, or `siglake retention` afterwards, writes
 it down with the table; `--retention-secs` on the compactor (or on a server
 that keeps its own table) is what tables that say nothing are held to.
+A reader tells what a table says, at `GET /api/v1/tables/<name>`.
 Retention drops whole files once the newest row of each is older, at the
 program's next look over the store (`--upkeep-interval-secs`, ten minutes),
 so a changed retention can take that long to be followed.

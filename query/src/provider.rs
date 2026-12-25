@@ -1390,6 +1390,13 @@ impl LogsTable {
         Ok(self.part(Some(share), &loaded)?.expect("a part"))
     }
 
+    /// How long the table keeps its rows by its own word: read of its newest
+    /// version each time it is asked, for what the reader holds of a table
+    /// (its files) does not say it.
+    pub(crate) async fn retention(&self) -> anyhow::Result<siglake::iceberg::Retention> {
+        siglake::iceberg::Table::retention_at(&self.plain).await?.with_context(|| format!("there is no table at {}", self.store.url))
+    }
+
     /// Whether the table's files came from its file list. `None` until the
     /// table has been read.
     pub fn listed(&self) -> Option<bool> {
@@ -1445,16 +1452,16 @@ impl LogsTable {
         self.schema.index_of(name).expect("a column of the logs table")
     }
 
-    /// Whether the sort `newest` is of tells apart rows that are at one
-    /// time in the table's time column: it goes by `timestamp_ns`, and the
-    /// column counts in a coarser unit, or in one that is not known.
-    fn tells_apart(&self, newest: Newest) -> bool {
-        newest.finer && self.time_unit_ns() != Some(1)
+    /// Whether the table's time column counts in a coarser unit than the
+    /// nanosecond, or in one that is not known: a sort by `timestamp_ns`
+    /// then tells apart rows that are at one time in it.
+    pub(crate) fn counts_coarser(&self) -> bool {
+        self.time_unit_ns() != Some(1)
     }
 
     /// Nanoseconds to one unit of the time column, in which a footer gives a
     /// row group's times.
-    fn time_unit_ns(&self) -> Option<i64> {
+    pub(crate) fn time_unit_ns(&self) -> Option<i64> {
         match self.schema.field(self.column_index(col::TIMESTAMP)).data_type() {
             DataType::Timestamp(TimeUnit::Second, _) => Some(1_000_000_000),
             DataType::Timestamp(TimeUnit::Millisecond, _) => Some(1_000_000),
@@ -1796,7 +1803,7 @@ impl LogsTable {
         };
         let before = units.len();
         let unit_ns = self.time_unit_ns().unwrap_or(1);
-        let apart = self.tells_apart(newest);
+        let apart = newest.finer;
         let mut slots: Vec<Option<Unit>> = units.into_iter().map(Some).collect();
         let mut wave: Vec<Unit> = order.into_iter().map(|at| slots[at].take().expect("each row group once")).collect();
         let mut unread = wave.split_off(first);
@@ -4524,11 +4531,20 @@ pub(crate) struct Newest {
     pub rows: u64,
     /// The latest: the query sorts by time, descending.
     pub latest: bool,
-    /// The sort goes by `timestamp_ns`, the time to the nanosecond, and
-    /// not by the table's time column. Where that column counts in a
-    /// coarser unit, rows at one time of it are not ties to the sort:
-    /// which of them it keeps, their times in that column do not tell.
+    /// Rows at one time of the table's time column are not ties to the
+    /// sort: which of them it keeps, their times in that column do not
+    /// tell. It goes by `timestamp_ns`, the time to the nanosecond, where
+    /// that column counts in a coarser unit; or it goes on by another
+    /// column after the time.
     pub finer: bool,
+    /// Nanoseconds within which two rows are at one time to the sort's
+    /// first column and yet are no ties: the unit of the table's time
+    /// column, where the sort goes by that column and then on by another.
+    /// What a file says of its times, which it does to the nanosecond, is
+    /// compared in whole ones of these. 1 where a nanosecond apart is one
+    /// row before the other, to a sort by `timestamp_ns`, and where rows
+    /// at one time are ties whichever of them are kept.
+    pub level_ns: i64,
 }
 
 impl Newest {
@@ -4556,6 +4572,16 @@ impl Newest {
         } else {
             first <= bound
         }
+    }
+
+    /// Whether `file` may hold a row on the kept side of `bound`, a time to
+    /// the nanosecond as the file's own are. One that ends short of the
+    /// bound within the bound's own microsecond holds rows that are at the
+    /// bound to a sort by the microsecond, and which of those it keeps its
+    /// next column says ([`Newest::level_ns`]).
+    fn file_reaches(&self, file: &File, bound: i64) -> bool {
+        let level = |time: i64| time.div_euclid(self.level_ns);
+        self.reaches((level(file.min_ts_ns), level(file.max_ts_ns)), level(bound))
     }
 
     /// The first time past `bound` on the kept side: what reaches it goes
@@ -4800,7 +4826,9 @@ impl LogsTable {
             // them are in its stretch of time: once the files asked hold
             // enough rows at or past some time, no file that stops short of
             // that time matters. The files nearest that end are asked first,
-            // then whichever others reach the time they give.
+            // then whichever others reach the time they give, or the
+            // microsecond it is in where the sort goes by that and then by
+            // another column ([`Newest::file_reaches`]).
             (Some(newest), _) => {
                 let mut rest = inside;
                 if !newest.latest {
@@ -4818,14 +4846,14 @@ impl LogsTable {
                     first = usize::MAX;
                 }
                 if let Some(time) = bound {
-                    rest.retain(|f| newest.reaches((f.min_ts_ns, f.max_ts_ns), time));
+                    rest.retain(|f| newest.file_reaches(f, time));
                     if !rest.is_empty() {
                         answered.extend(ask(rest, true).await?);
                     }
                     // More rows are known now, so the time may be a nearer one.
                     let time = newest.bound(answered.iter().map(&stretch)).unwrap_or(time);
-                    answered.retain(|(f, _)| newest.reaches((f.min_ts_ns, f.max_ts_ns), time));
-                    cut.retain(|(f, _)| newest.reaches((f.min_ts_ns, f.max_ts_ns), time));
+                    answered.retain(|(f, _)| newest.file_reaches(f, time));
+                    cut.retain(|(f, _)| newest.file_reaches(f, time));
                 }
                 answered
             }
@@ -5051,7 +5079,7 @@ impl LogsTable {
                         let before = checked.len() + keyed_units.len();
                         // As many rows as are kept are in hand at the bound or past it. Where rows at
                         // the bound are ties, only what goes past it can still hold a row kept.
-                        let apart = self.tells_apart(newest);
+                        let apart = newest.finer;
                         checked = beside_the_bound(self.paged(checked).await?, newest, read.bound, apart);
                         keyed_units = beside_the_bound(self.paged(keyed_units).await?, newest, read.bound, apart);
                         self.work.row_groups_out_of_reach.fetch_add((before - checked.len() - keyed_units.len()) as u64, Relaxed);
@@ -5546,7 +5574,7 @@ mod tests {
         let held = |read: &[(Unit, Counted)]| read.iter().map(|(_, kept)| kept.rows().to_vec()).collect::<Vec<_>>();
         // Five rows kept, the latest, and the bound at 7. Two rows are past it, so three of the six at it are wanted:
         // the two of the row groups that hold a row past it first, then one of the first other row group read.
-        let latest = Newest { rows: 5, latest: true, finer: false };
+        let latest = Newest { rows: 5, latest: true, finer: false, level_ns: 1 };
         let mut four = vec![read(0, &[(0, 7), (1, 7)], 5, true), read(1, &[(0, 7), (1, 9)], 5, true), read(2, &[(0, 7), (1, 7)], 5, true), read(3, &[(0, 8), (1, 7)], 5, true)];
         ties_wanted(&mut four, latest, 7);
         assert_eq!(held(&four), [vec![(0, 7)], vec![(0, 7), (1, 9)], vec![], vec![(0, 8), (1, 7)]]);
@@ -5554,13 +5582,13 @@ mod tests {
         ties_wanted(&mut four, latest, 7);
         assert_eq!(held(&four), [vec![(0, 7)], vec![(0, 7), (1, 9)], vec![], vec![(0, 8), (1, 7)]]);
         // The earliest: past the bound is before it.
-        let earliest = Newest { rows: 2, latest: false, finer: false };
+        let earliest = Newest { rows: 2, latest: false, finer: false, level_ns: 1 };
         let mut two = vec![read(0, &[(0, 7), (1, 7)], 2, false), read(1, &[(0, 3), (1, 7)], 2, false)];
         ties_wanted(&mut two, earliest, 7);
         assert_eq!(held(&two), [vec![], vec![(0, 3), (1, 7)]]);
         // Every row at one time: as many as are kept, from the first row groups read.
         let mut level = vec![read(0, &[(0, 7), (1, 7)], 3, true), read(1, &[(0, 7), (1, 7)], 3, true), read(2, &[(0, 7), (1, 7)], 3, true)];
-        ties_wanted(&mut level, Newest { rows: 3, latest: true, finer: false }, 7);
+        ties_wanted(&mut level, Newest { rows: 3, latest: true, finer: false, level_ns: 1 }, 7);
         assert_eq!(held(&level), [vec![(0, 7), (1, 7)], vec![(0, 7)], vec![]]);
     }
 
@@ -5619,7 +5647,7 @@ mod tests {
             Box::pin(RecordBatchStreamAdapter::new(schema, futures::stream::iter(batches)))
         };
         let five = || vec![vec![Some(5), Some(9), Some(7)], vec![Some(9), Some(1)]];
-        let latest = |rows| Newest { rows, latest: true, finer: false };
+        let latest = |rows| Newest { rows, latest: true, finer: false, level_ns: 1 };
         let reading = |most: u64, rows: u64| Counted::reading(most, true, rows, count_of(&pool));
         // The two latest of five rows in two batches, each at its place among the five.
         let read = read_times(batches(false, five()), 5, latest(2), None, reading(2, 5)).await.unwrap();
@@ -5655,7 +5683,7 @@ mod tests {
         };
         let which = |units: Vec<Unit>| units.iter().map(|unit| unit.row_group).collect::<Vec<_>>();
         let both = |(read, unread): (Vec<Unit>, Vec<Unit>)| (which(read), which(unread));
-        let (latest, earliest) = (Newest { rows: 5, latest: true, finer: false }, Newest { rows: 5, latest: false, finer: false });
+        let (latest, earliest) = (Newest { rows: 5, latest: true, finer: false, level_ns: 1 }, Newest { rows: 5, latest: false, finer: false, level_ns: 1 });
         let (last, first) = (i64::MAX, i64::MIN);
         // A bound with times past it: what goes past it is read, and what goes no further is handed
         // back where rows at the bound are told apart.
@@ -5688,7 +5716,7 @@ mod tests {
         let file = Arc::new(File { key: Path::from("f"), size: 0, rows: 0, min_ts_ns: 0, max_ts_ns: 0, index: None, tail: 0 });
         let units: Vec<Unit> = (0..6).map(|row_group| Unit { file: file.clone(), row_group, begins: 0, access: RowGroupAccess::Scan, rows: 40, times: Some((0, 10 * row_group as i64)), footer: None }).collect();
         let time = |may_be_missing: bool| arrow::datatypes::Field::new(col::TIMESTAMP, DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), may_be_missing);
-        let latest = Newest { rows: 5, latest: true, finer: false };
+        let latest = Newest { rows: 5, latest: true, finer: false, level_ns: 1 };
         assert_eq!(first_read_of(&time(false), &units, latest), Some((vec![5, 4, 3, 2, 1, 0], 4)));
         assert_eq!(first_read_of(&time(true), &units, latest), None);
     }
@@ -5701,7 +5729,7 @@ mod tests {
         assert_eq!((a_round_of(128, 8_193), a_round_of(128, 100_000), a_round_of(128, 1_000_000), a_round_of(128, u64::MAX)), (127, 10, 1, 1));
         assert_eq!((a_round_of(0, 5), a_round_of(128, 0)), (1, 128));
         // What goes past a time is the next time on the side kept, where there is one.
-        let (latest, earliest) = (Newest { rows: 1, latest: true, finer: false }, Newest { rows: 1, latest: false, finer: false });
+        let (latest, earliest) = (Newest { rows: 1, latest: true, finer: false, level_ns: 1 }, Newest { rows: 1, latest: false, finer: false, level_ns: 1 });
         assert_eq!((latest.past(7), earliest.past(7), latest.past(i64::MAX), earliest.past(i64::MIN)), (Some(8), Some(6), None, None));
     }
 
@@ -5709,7 +5737,7 @@ mod tests {
     fn the_row_groups_read_first_for_their_times_are_those_that_end_latest() {
         let file = Arc::new(File { key: Path::from("f"), size: 0, rows: 0, min_ts_ns: 0, max_ts_ns: 0, index: None, tail: 0 });
         let unit = |row_group: usize, times: Option<(i64, i64)>, rows: u64| Unit { file: file.clone(), row_group, begins: 0, access: RowGroupAccess::Scan, rows, times, footer: None };
-        let (latest, earliest) = (|rows| Newest { rows, latest: true, finer: false }, |rows| Newest { rows, latest: false, finer: false });
+        let (latest, earliest) = (|rows| Newest { rows, latest: true, finer: false, level_ns: 1 }, |rows| Newest { rows, latest: false, finer: false, level_ns: 1 });
         // Six row groups that span one another, ten rows each, as a table gives them.
         let six = || vec![unit(0, Some((0, 95)), 10), unit(1, Some((5, 99)), 10), unit(2, Some((2, 90)), 10), unit(3, Some((9, 97)), 10), unit(4, Some((1, 99)), 10), unit(5, Some((7, 60)), 10)];
         // Two are read first, the two that end latest: of two that end together, the one the table gave first.
@@ -5746,7 +5774,7 @@ mod tests {
         let file = Arc::new(File { key: Path::from("f"), size: 0, rows: 0, min_ts_ns: 0, max_ts_ns: 0, index: None, tail: 0 });
         let unit = |row_group: usize, times: Option<(i64, i64)>, rows: u64| Unit { file: file.clone(), row_group, begins: 0, access: RowGroupAccess::Scan, rows, times, footer: None };
         let kept = |units: Vec<Unit>, newest: Newest| within_reach(units, Vec::new(), newest).0.iter().map(|unit| unit.row_group).collect::<Vec<usize>>();
-        let (latest, earliest) = (|rows| Newest { rows, latest: true, finer: false }, |rows| Newest { rows, latest: false, finer: false });
+        let (latest, earliest) = (|rows| Newest { rows, latest: true, finer: false, level_ns: 1 }, |rows| Newest { rows, latest: false, finer: false, level_ns: 1 });
         // Four row groups whose times overlap, as the files of one commit do.
         let four = || vec![unit(0, Some((0, 50)), 10), unit(1, Some((20, 70)), 10), unit(2, Some((40, 90)), 10), unit(3, Some((60, 100)), 10)];
         // The latest ten are at or after 60, where the last row group begins: the first stops short of it.
@@ -5787,7 +5815,7 @@ mod tests {
         let pages = |times: [(i64, i64); 4]| Pages { pages: times.iter().enumerate().map(|(i, &times)| PageTimes { first_row: i as u64 * 10, rows: 10, times }).collect(), group_rows: 40 };
         let unit = |row_group: usize, access: RowGroupAccess, rows: u64| Unit { file: file.clone(), row_group, begins: 0, access, rows, times: Some((0, 100)), footer: None };
         let two = || vec![(unit(0, RowGroupAccess::Scan, 40), Some(pages([(0, 100), (5, 90), (10, 95), (20, 99)]))), (unit(1, RowGroupAccess::Scan, 40), Some(pages([(1, 98), (2, 97), (3, 50), (4, 96)])))];
-        let (latest, earliest) = (|rows| Newest { rows, latest: true, finer: false }, |rows| Newest { rows, latest: false, finer: false });
+        let (latest, earliest) = (|rows| Newest { rows, latest: true, finer: false, level_ns: 1 }, |rows| Newest { rows, latest: false, finer: false, level_ns: 1 });
         let selectors = |unit: &Unit| match &unit.access {
             RowGroupAccess::Selection(selection) => selection.iter().map(|selector| (selector.skip, selector.row_count)).collect::<Vec<_>>(),
             RowGroupAccess::Scan => vec![(false, unit.rows as usize)],
@@ -5871,8 +5899,8 @@ mod tests {
     fn the_newest_rows_need_only_the_files_that_reach_them() {
         // Stretches of time and the rows each holds, newest first.
         let stretches = [(90, 100, 5), (70, 95, 10), (60, 80, 100), (10, 50, 1000)];
-        let latest = |rows| Newest { rows, latest: true, finer: false };
-        let earliest = |rows| Newest { rows, latest: false, finer: false };
+        let latest = |rows| Newest { rows, latest: true, finer: false, level_ns: 1 };
+        let earliest = |rows| Newest { rows, latest: false, finer: false, level_ns: 1 };
         // Five rows are at 90 or later, fifteen at 70 or later.
         assert_eq!(latest(5).bound(stretches.into_iter()), Some(90));
         assert_eq!(latest(6).bound(stretches.into_iter()), Some(70));

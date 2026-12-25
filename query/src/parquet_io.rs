@@ -241,7 +241,7 @@ struct HeldFooter {
     /// `whole` as the scans that read a map of attributes by key read it
     /// ([`crate::short::view`]), the last few ways it was read so, each
     /// with what it is read from and the bytes it takes beside `whole`.
-    views: Vec<(Vec<crate::short::Swap>, Arc<ParquetMetaData>, usize)>,
+    views: Vec<(crate::short::Way, Arc<ParquetMetaData>, usize)>,
     /// When it was last asked for ([`crate::index::asked_now`]).
     asked: u64,
 }
@@ -500,15 +500,16 @@ impl Footers {
     /// `footer`, of the data file at `location`, as a scan that asks
     /// `asked` of its maps of attributes is to read it by: with what it
     /// says of a file's copy of the short ones where the map's is, in the
-    /// row groups whose copy holds all that is asked. The footer itself
-    /// for a file without a copy, as most are.
+    /// row groups whose copy holds all that is asked, and with a list of
+    /// the keys where a map is of which nothing else is asked. The footer
+    /// itself where neither is so, as of a file without a copy.
     pub fn by_key(&self, location: &Path, footer: Arc<ParquetMetaData>, asked: &crate::short::Asked) -> Arc<ParquetMetaData> {
-        let Some(swaps) = crate::short::swaps(&footer, asked) else { return footer };
-        let kept = |held: &HashMap<Path, HeldFooter>| held.get(location).and_then(|entry| entry.views.iter().find(|(of, ..)| *of == swaps).map(|(_, view, _)| view.clone()));
+        let Some(way) = crate::short::way(&footer, asked) else { return footer };
+        let kept = |held: &HashMap<Path, HeldFooter>| held.get(location).and_then(|entry| entry.views.iter().find(|(of, ..)| *of == way).map(|(_, view, _)| view.clone()));
         if let Some(view) = kept(&self.held.lock().expect("footer cache")) {
             return view;
         }
-        let Ok(view) = crate::short::view(&footer, &swaps) else { return footer };
+        let Ok(view) = crate::short::view(&footer, &way) else { return footer };
         // What it takes beside the footer: all it says of the row groups
         // a second time. Where the pages are is the footer's own.
         let bytes = view.memory_size();
@@ -516,10 +517,10 @@ impl Footers {
         let mut held = self.held.lock().expect("footer cache");
         // Kept beside the footer it was made of, while that is held.
         if let Some(entry) = held.get_mut(location).filter(|entry| entry.whole.get().is_some_and(|(whole, _)| Arc::ptr_eq(whole, &footer))) {
-            if let Some((_, first, _)) = entry.views.iter().find(|(of, ..)| *of == swaps) {
+            if let Some((_, first, _)) = entry.views.iter().find(|(of, ..)| *of == way) {
                 return first.clone();
             }
-            entry.views.insert(0, (swaps, view.clone(), bytes));
+            entry.views.insert(0, (way, view.clone(), bytes));
             entry.views.truncate(VIEWS_KEPT);
         }
         view

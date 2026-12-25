@@ -983,7 +983,7 @@ impl Server {
     async fn describe_table(&self, arguments: Arguments<'_>) -> Result<Told, Failure> {
         arguments.only(&["table"])?;
         let table = arguments.text("table")?.trim();
-        let asked = Asked { query: format!("DESCRIBE {}", ask::quoted(table)), max_rows: None, timeout: Some(self.own_time()) };
+        let asked = Asked { query: format!("DESCRIBE {}", ask::quoted(table)), values: Vec::new(), max_rows: None, timeout: Some(self.own_time()) };
         let client = self.client_for(self.own_time());
         let _turn = self.turn().await;
         let described = self.within(self.own_time(), async {
@@ -1098,7 +1098,7 @@ impl Server {
             _ => arguments.count("timeout_seconds")?.filter(|seconds| *seconds > 0).ok_or_else(|| arguments.wrong("timeout_seconds is a number of seconds above 0".into()))?.min(limits.most_seconds) as f64,
         };
         let time = Duration::from_secs_f64(seconds.max(0.001));
-        let asked = Asked { query: sql.to_string(), max_rows: Some(most_rows), timeout: Some(time) };
+        let asked = Asked { query: sql.to_string(), values: Vec::new(), max_rows: Some(most_rows), timeout: Some(time) };
 
         let client = self.client_for(time);
         let _turn = self.turn().await;
@@ -1163,7 +1163,7 @@ impl Server {
 
     async fn explain_query(&self, arguments: Arguments<'_>) -> Result<Told, Failure> {
         arguments.only(&["sql"])?;
-        let asked = Asked { query: arguments.text("sql")?.to_string(), max_rows: None, timeout: Some(self.own_time()) };
+        let asked = Asked { query: arguments.text("sql")?.to_string(), values: Vec::new(), max_rows: None, timeout: Some(self.own_time()) };
         // No more of the plan is read than a call may have.
         let most = usize::try_from(self.limits.most_bytes).unwrap_or(usize::MAX);
         let client = self.client_for(self.own_time());

@@ -19,13 +19,87 @@ Authorization: Bearer <token>        only where the reader has tokens
 | key | | |
 |---|---|---|
 | `query` | text, required | one SQL statement |
+| `values` | a list of texts, numbers, `true`, `false` and `null` | what the statement names as `$1`, `$2` and so on: [below](#values-beside-the-sql) |
 | `max_rows` | whole number, 0 or more | the most rows of the answer; the rest are left out and the answer says so |
 | `timeout_ms` | whole number above 0 | give the question up after this long |
 
 `max_rows` and `timeout_ms` take less than the reader gives, never more: a
 value above the reader's own is the reader's own. A key that is not one of
-the three is refused, and not passed over: a limit misspelt would be no
+the four is refused, and not passed over: a limit misspelt would be no
 limit.
+
+### Values beside the SQL
+
+A question that a program makes of what a person typed is best sent in two
+parts, the SQL and the values, with each value named where it belongs:
+
+```json
+{"query": "select timestamp, body from acme.logs where service_name = $1 and word_terms(body, $2) and timestamp >= $3 order by timestamp desc limit $4",
+ "values": ["cart", "o'neil", "2026-12-24T07:00:00Z", 100]}
+```
+
+`$1` is the first of the list. One may be named more than once, and in any
+order. A value is never read as SQL: the statement is parsed with the
+places empty, and the values are put into what was parsed. So a value may
+hold a quote, a semicolon, a comment, `$1` or a zero byte, and is compared
+and returned as it was sent, with nothing to escape.
+
+To everything after that, the question is the one with its values written
+out as literals. It is answered by the same indexes, a function that takes
+a literal takes a value, the plan (`/api/v1/explain`) shows it in its
+place, and the bounds on a question ([below](#what-a-question-may-take))
+count what it holds. Its length counts too, each time it is named: a
+question that would be longer written out than one may be
+(`--max-question-bytes`) is refused (413).
+
+| sent as | is in SQL |
+|---|---|
+| a text | a quoted text |
+| a whole number | `BIGINT`, and above 9,223,372,036,854,775,807 an unsigned number of 64 bits |
+| a number with a fraction or an exponent, and a whole one of more than 64 bits | `DOUBLE`, up to the largest there is (1.8e308) |
+| `true`, `false`, `null` | the same |
+
+**A time** has no kind of its own in JSON. Send it as text, as RFC 3339
+has it (`2026-12-24T07:00:00Z`): compared with a column of times it is a
+time, as a quoted text is. Where nothing says that it is one, say so:
+`timestamp $1`, or `cast($1 as timestamp)`. So with an interval:
+`interval $1` with `"5 minutes"`, and by itself where a window's reach is
+said, `range between $1 preceding and current row`. Of a column that is a
+whole number of nanoseconds (`timestamp_ns`) a whole number is sent, and a
+program whose numbers are floats keeps 53 bits of it, which a time in
+nanoseconds does not fit: send it as text there and write
+`cast($1 as bigint)`.
+
+**Name the columns of the answer** with `as` where a value is in what they
+are made of. A column without a name has the expression's, and the value is
+in it as a literal is: `select lower($1)` with `"cart"` is the column
+`lower(Utf8("cart"))`, of another name for each value and as long as the
+value is.
+
+What is refused, each with 400 and words that say which value it is:
+
+- **Too few and too many** (kind `question`). `$3` with two values sent,
+  and a value that the question does not name. Within quotes `'$1'` is
+  text and names nothing.
+- **A list or an object** (kind `request`). Name each value by itself:
+  `service_name in ($1, $2, $3)`.
+- **What JSON has no value for** (kind `request`): a number larger than a
+  double holds (`1e400`), `NaN`, half of a letter that is said in two
+  (`"\ud800"`), a line's end within a text that is not written `\n`.
+- **A value that cannot be what it is put for** (kind `question`): a text
+  after `limit`, a word compared with a number. The words are the engine's,
+  and after them what kind each value was. The engine's say the value back,
+  whole and however long it is, as they do one written into the SQL: a
+  program that keeps the refusals it is told keeps what a person typed.
+- **A place where SQL takes no value** (kind `question`): the name of a
+  table, of a column or of a type, an alias, and a value alone as what to
+  `order by` or `group by`, in a window, a `rollup` or a list of several as
+  well, where a number is the place of a column. An expression that has a
+  value in it is taken there: `group by date_bin($1, timestamp)`.
+- **Another way to name one** (kind `question`): `?`, `:1`, `$name`.
+
+`siglake sql` and `siglake explain` send them with `--value` and `--values`
+([cli.md](cli.md#asking)).
 
 `POST /api/v1/explain` takes the same body and replies with the plan as
 text. It reads no row, but for the one kind of question said below.
@@ -1120,6 +1194,59 @@ and earlier) is read as it is: its numbers and booleans are text in the map
 of the set's name, the three maps beside it are null, and `attribute()`
 reads it like any other.
 
+**The keys a row has** are `map_keys(log_attributes)`, a list, and the
+values are not read for it where a question takes nothing else of that map:
+
+```sql
+select key, count(*) from (select unnest(map_keys(log_attributes)) as key from acme.logs) group by 1 order by 2 desc
+```
+
+Three steps of a plan hide from the scan what is read above them, and the
+map is read whole there: a window of an aggregate (`count(*) over (...)`),
+an `unnest` of another column, and a join by no equality. Take the keys in a
+subquery beneath such a step.
+
+`map_values(log_attributes)` is the list of the values, and
+`map_entries(log_attributes)` that of both, `{"key": ..., "value": ...}`
+for each entry. Each is null where the row has no such map.
+
+**The newest rows**, or the oldest, are found without reading the others:
+`order by timestamp desc limit 100`, by `timestamp_ns` as well, with
+conditions an index or the time answers. Rows of one time come in no order
+of their own, and may come in another the next time. A second column to
+order by settles it: `order by timestamp_ns desc, span_id`. Every row that
+may be at the time of the last one kept is read for it, and that column of
+it, so most lists take longer so than by the time alone. What it saves is
+the reading of the other rows the conditions leave. Of a table of a billion
+rows, with no condition or by a word that millions of them hold, such a
+list takes a quarter to two thirds of the time that reading them all takes.
+It saves next to nothing where the conditions leave half the rows of a
+table of some millions, and nothing where neither an index nor the time
+answers a condition, for every row is looked through then. Three kinds of
+list are slower by some milliseconds, since the newest are looked at first
+and the others after them: one whose conditions leave a third of the rows,
+in every file (of 8 million rows 26 ms for 24 with the body, and 8 for 6
+with the time alone), one whose conditions leave some thousands of rows (23
+ms for 19), and one whose conditions no row holds (14 ms for 10).
+
+**Digests.** `md5(body)` gives text, 32 hexadecimal digits. `sha224`,
+`sha256`, `sha384` and `sha512` give binary, which JSON and CSV show as
+lowercase hex; `encode(sha256(body), 'hex')` is text in SQL too, to
+compare or to group by. `digest(body, 'blake3')` takes the algorithm by
+name: any of these, `blake2b`, `blake2s` or `blake3`. Each takes text or
+binary, and gives null for null. An id of a table (`trace_id`, `span_id`)
+is binary of a fixed length, which they take when it is cast:
+`md5(cast(trace_id as bytea))`. So two rows with one text are told
+without the text, and a value that is not to be shown is shown as its
+digest:
+
+```sql
+select md5(body) as message, count(*) from acme.logs group by 1 order by 2 desc limit 20
+```
+
+A digest hides no value that can be guessed: whoever has a list of names
+can work out the digest of each.
+
 **Long values.** A map is one column of a data file, its values one after
 another: to read the name of the model a span called is to read the
 conversation the span carries beside it. So where long values are most of
@@ -1221,7 +1348,33 @@ as a question does, and the list is of the workspaces the token may ask of:
 401 with no token the file names, and an empty list for a token that may
 only send. The catalog is asked each time, so a table made a moment ago is
 there, and no table is read for the list; while the catalog is away the
-answer is 503 with the kind `catalog`. `information_schema` and every
+answer is 503 with the kind `catalog`.
+
+`GET /api/v1/tables/acme.logs` is of one table, and says how long it keeps
+its rows:
+
+```json
+{"name": "acme.logs", "workspace": "acme", "table": "logs", "retention_seconds": 2592000}
+```
+
+`retention_seconds` is the table's own word, as `siglake retention` prints
+it: a number of seconds, 0 for ever, and `null` where the table says
+nothing. One that says nothing keeps its rows as long as the program that
+keeps the table is told (`--retention-secs`), which a reader does not know.
+What is dropped is whole files, each once its newest row is past that time,
+so rows older than it are found
+([running.md](running.md#how-long-rows-are-kept)). A table that is not
+there is 404 with the kind `table`, and with tokens the request is held to
+the table's workspace as a question is. A byte of the name that a path has
+a use for is said by its number: `/api/v1/tables/a%2Fb` is of the table
+`a/b`. The table's metadata is read for it at each request. So the request
+has a place among the questions answered at once, the reader's
+(`--max-questions`, 503) and its workspace's (429), and is counted as one.
+It is given up sooner than a question: after ten seconds, or
+`--max-seconds` where that is less (504). The reader tells how long rows
+are kept and does not set it: `siglake retention` does.
+
+`information_schema` and every
 `SHOW` statement (`SHOW TABLES`, `SHOW COLUMNS`, `SHOW ALL`) are off, 400
 with the kind `question`: they would say every table to anyone. `DESCRIBE`
 is asked of a table or of a question, and of a workspace as any question

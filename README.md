@@ -194,7 +194,8 @@ time ([docs/mcp.md](docs/mcp.md)).
 
 1. **Find the tables.** `GET /api/v1/tables` lists what may be asked:
    `{"tables": [{"name": "acme.logs", "workspace": "acme", "table": "logs"}, ...]}`.
-   `information_schema` and `SHOW` are off.
+   `information_schema` and `SHOW` are off. `GET /api/v1/tables/acme.logs`
+   says of one how long it keeps its rows (`retention_seconds`).
 2. **Read a table's columns.** `{"query": "describe acme.logs"}` answers a
    row a column, with its type as SQL meets it (`Utf8`, `Int64`,
    `Map(Utf8, Int64)`). Every
@@ -209,7 +210,8 @@ time ([docs/mcp.md](docs/mcp.md)).
 3. **Bound every question.** Give a time range
    (`timestamp > now() - interval '15 minutes'`), a `limit`, and in the
    request `"max_rows"` and `"timeout_ms"`. An answer cut short says
-   `"truncated": true`.
+   `"truncated": true`. Send a value that somebody typed beside the SQL
+   and not in it: `service_name = $1` and `"values": ["cart"]`.
 4. **Search text with the word functions**, not `LIKE`:
    `word_terms(body, 'failed order')`, `word_any`, `word_prefix`,
    `word_pattern`, `word_phrase`. They are answered from the index; `LIKE`

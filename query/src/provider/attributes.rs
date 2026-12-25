@@ -1027,7 +1027,7 @@ impl Look {
         // What the rows are read from is what is counted: of a map its
         // file's copy of the short values, where the key has no other.
         let maps = self.places.iter().filter(|place| place.of != Of::Column).map(|place| (place.column.clone(), asked.values_of.iter().map(|of| of.key.clone()).collect())).collect();
-        let (by_key, mut read_as) = (crate::short::Asked { maps }, AHashMap::new());
+        let (by_key, mut read_as) = (crate::short::Asked { maps, ..Default::default() }, AHashMap::new());
         while let Some((at, places)) = holding.peek() {
             let unit = &units[*at];
             let footer = read_as.entry(&unit.file.key).or_insert_with(|| unit.footer.as_ref().map(|footer| self.table.footers.by_key(&unit.file.key, footer.clone(), &by_key)));

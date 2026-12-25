@@ -130,6 +130,30 @@
   of a reader's `/mcp`, beside the four there were. Of a reader before
   this release it fails, and says what to ask in SQL instead.
 
+- **Values are sent beside the SQL.** A question names them `$1`, `$2`, and
+  a fourth key of the request has them in that order: `"values": ["cart",
+  20]`. A program that made a question of what a person typed had to quote
+  it into the SQL, and a value that was quoted wrong was SQL. A value sent
+  so is never read as SQL, whatever it holds. The question is planned,
+  answered by the indexes and held to every bound as the same question
+  with its values written out. `POST /api/v1/explain` takes them, and
+  `siglake sql` and `siglake explain` with `--value` and `--values`. Too
+  few, too many, and one that cannot stand where it is named are refused
+  (400) by its name ("Values beside the SQL" in docs/sql-endpoint.md). Name
+  the answer's columns with `as`: one made of a value is named after it
+  otherwise.
+- **Digests in SQL**: `md5`, `sha224`, `sha256`, `sha384` and `sha512`, and
+  `digest(text, 'blake3')`, which takes `blake2b`, `blake2s` and each of
+  the others by name. Of text or of binary, a column or a constant, and of
+  a `trace_id` or a `span_id` once it is cast to `bytea` ("Digests" in
+  docs/sql-endpoint.md).
+- **A reader tells how long a table keeps its rows**: `GET
+  /api/v1/tables/acme.logs` has it as `retention_seconds`, and `siglake
+  describe` says it beside a table drawn on a terminal. Until now only
+  `siglake retention` told it, which needs the store the tables are in.
+  The reader does not set it. The request has a question's place for as
+  long as it takes, ten seconds at the most, and is counted as one.
+
 ### Changed
 
 - **A token of some workspaces is refused a plan that reads what the reader
@@ -223,12 +247,34 @@
   the same bytes in the same order: nothing of a file or of a question
   changes.
 
+- **The newest rows in an order that is settled are found without reading
+  the others.** `order by timestamp desc, span_id limit 100` read every
+  row the conditions left, where `order by timestamp desc limit 100` reads
+  those of a few row groups. Both now do. The newest 100 of a billion rows
+  in an object store, asked again and again of a reader with 16
+  processors, take 75 to 100 ms where they took 260 to 270, and about 70
+  by the time alone. Three kinds of list are slower by what it takes to
+  look at the newest first, as a list by the time alone is: one whose
+  conditions leave some thousands of rows (24 ms for 19), one of few
+  columns or of rows spread over every file, which are read as quickly
+  whole (8.4 ms for 6.3, 26 for 24), and one whose conditions no row holds
+  (13.5 ms for 9.8; asked first of a reader just started, about 200 ms for
+  110, and 8 requests to the store more). `--no-newest-first` is the way
+  back, for lists by the time alone with them.
+- **`map_keys(log_attributes)` reads the keys of a map and not its
+  values**, where a question takes nothing else of the map: in a join by
+  an equality too, and not above a window of an aggregate, an `unnest` of
+  another column or a join by no equality.
+
 ### Fixed
 
 - An answer of rows without columns (`select from logs limit 3`) that was
   asked for as an Arrow stream failed at its first rows, so that what was
   sent ended short. It is whole. As a Parquet file it is refused as before,
   in words that say why.
+
+- `map_entries` of a table's column ended the question with a fault of the
+  reader's own (500). It is answered.
 
 ## 1.0.2, 25 December 2026
 

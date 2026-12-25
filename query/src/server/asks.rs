@@ -291,6 +291,44 @@ async fn a_question_asked_in_parts_is_answered_as_by_one_reader_at_each_cut() {
     }
 }
 
+/// The values a question names go with its parts: every reader puts them
+/// where the question names them, and plans the question it would be with
+/// them written out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_with_values_beside_it_is_asked_in_parts_as_with_them_written_out() {
+    let (from, to) = (time(250), time(1_650));
+    let questions = [
+        ("states",
+         "select service_name, severity_text, count(*) as n, min(timestamp_ns) as first from logs where timestamp_ns >= $1 and timestamp_ns < $2 group by service_name, severity_text".to_string(),
+         json!([from, to]),
+         format!("select service_name, severity_text, count(*) as n, min(timestamp_ns) as first from logs where timestamp_ns >= {from} and timestamp_ns < {to} group by service_name, severity_text")),
+        ("states",
+         "select $1 as said, count(distinct trace_id) as traces, sum($4 * severity_number) as less, sum($5 * severity_number) as part, count(*) as n from logs where log_attributes[$2] = $3 or body = $1 or body = $6 group by $1 || ''".to_string(),
+         json!(["it's -- a '; $2", "model", "m1", -2, 0.5, null]),
+         "select 'it''s -- a ''; $2' as said, count(distinct trace_id) as traces, sum(-2 * severity_number) as less, sum(0.5 * severity_number) as part, count(*) as n from logs where log_attributes['model'] = 'm1' or body = 'it''s -- a ''; $2' or body = null group by 'it''s -- a ''; $2' || ''".to_string()),
+        ("sorted",
+         "select body, length(body) as letters from logs order by letters desc, body limit $1".to_string(),
+         json!([10]),
+         "select body, length(body) as letters from logs order by letters desc, body limit 10".to_string()),
+    ];
+    for of in [2, 4] {
+        let readers = Readers::of("values", of).await;
+        let (asker, alone) = (readers.asker().await, readers.alone().await);
+        for (cut, sql, values, written) in &questions {
+            let (whole, _) = answered(&alone, written).await;
+            assert!(!whole.is_empty(), "{written}");
+            let (status, reply) = sent(&asker, Request::post("/api/v1/sql"), &json!({"query": sql, "values": values}).to_string()).await;
+            assert_eq!(status, StatusCode::OK, "{sql}: {reply}");
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            let rows = reply["rows"].as_array().unwrap().iter().map(Value::to_string).collect();
+            assert_eq!(held(sql, rows), held(sql, whole), "{of} readers: {sql}");
+            assert_eq!(reply["stats"]["parts"], parts(of, cut, 0), "{of} readers: {sql}: {}", reply["stats"]);
+        }
+        readers.none_failed().await;
+        readers.gone();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_that_gains_nothing_by_parts_is_asked_of_nobody() {
     for of in [2, 4] {
@@ -648,7 +686,7 @@ async fn a_question_asked_in_parts_is_of_the_lane_of_the_whole_question() {
         async move {
             let (question, mine) = (engine.lanes.question(), engine.mine());
             let frame = crate::shared::tests::asked(&engine, STATES).await;
-            let asking = Asking { sql: STATES, workspaces: None, until: None };
+            let asking = Asking { words: STATES.into(), workspaces: None, until: None };
             let planned = engine.planned_for(frame, &question, &mine, Some(&asking));
             let (plan, _, divided) = crate::parquet_io::PLANNED_FOR.scope(question.share().clone(), planned).await.unwrap_or_else(|why| panic!("{why}"));
             assert!(divided.is_some(), "the question was to be asked in parts");
@@ -1154,7 +1192,7 @@ async fn the_questions_of_a_table_that_is_there_asked_of_peers_answer_as_the_who
                     .scope(asked_of.share().clone(), async {
                         // The question's count of what it holds, kept until its rows are read.
                         let mine = asker.mine();
-                        let asking = Asking { sql, workspaces: None, until: None };
+                        let asking = Asking { words: sql.into(), workspaces: None, until: None };
                         let (plan, task, divided) = asker.planned_for(frame, &asked_of, &mine, Some(&asking)).await.map_err(|err| err.to_string())?;
                         let planned = began.elapsed().as_secs_f64();
                         let together = gave(plan, task, &keys, most, within * 4).await?;
