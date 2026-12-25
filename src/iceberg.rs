@@ -5986,9 +5986,9 @@ mod tests {
         // So does a process that has read nothing of the table, from the
         // list beside the manifest; and where that list is gone, from the
         // manifest. So does a handle that opens the table.
-        gathered_cache().lock().unwrap().clear();
+        forget_gathered(&store, &HashSet::new());
         assert_eq!(sorted(&read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().files), sorted(&before.files));
-        gathered_cache().lock().unwrap().clear();
+        forget_gathered(&store, &HashSet::new());
         std::fs::remove_file(dir.join(&part)).unwrap();
         assert_eq!(sorted(&read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().files), sorted(&before.files));
         let mut other = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
@@ -6378,16 +6378,16 @@ mod tests {
                     let bytes = changed(&sound, bit);
                     list.iter().for_each(|path| std::fs::write(path, &bytes).unwrap());
                     let (what, before) = (format!("bit {bit} of {bits} of {}", list[0].display()), lists_passed_over());
-                    gathered_cache().lock().unwrap().clear();
+                    forget_gathered(&store, &HashSet::new());
                     let read = read_snapshot(&store, Shape::Otel).await.unwrap_or_else(|err| panic!("{what}: {err:#}")).unwrap();
                     assert_eq!((read.version, read.rows, &read.files), (version, 100, &truth.files), "{what}");
-                    gathered_cache().lock().unwrap().clear();
+                    forget_gathered(&store, &HashSet::new());
                     let (first, _) = read_snapshot_first(&store, Shape::Otel).await.unwrap_or_else(|err| panic!("{what}: {err:#}")).unwrap();
                     assert_eq!((first.version, first.rows, &first.files), (version, 100, &truth.files), "{what}");
-                    gathered_cache().lock().unwrap().clear();
+                    forget_gathered(&store, &HashSet::new());
                     let refs = version_refs(&store, Shape::Otel, version, true).await.unwrap().unwrap();
                     assert_eq!((refs.partial, refs.objects.keys().collect::<HashSet<_>>()), (false, named.objects.keys().collect()), "{what}");
-                    gathered_cache().lock().unwrap().clear();
+                    forget_gathered(&store, &HashSet::new());
                     let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
                     assert_eq!(opened.list_files().await.unwrap().iter().flat_map(|files| files.iter().cloned()).collect::<Vec<_>>(), truth.files, "{what}");
                     // Counted, unless it still says the same: a few bits of a frame's header say nothing of what is in it.
@@ -6403,7 +6403,7 @@ mod tests {
                 assert_eq!(std::fs::read(&current).unwrap(), sound, "bit {bit}");
                 assert!(!table.republish().await.unwrap());
             }
-            gathered_cache().lock().unwrap().clear();
+            forget_gathered(&store, &HashSet::new());
             assert!(read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().listed);
             std::fs::remove_dir_all(dir).ok();
         }
@@ -6444,7 +6444,7 @@ mod tests {
             std::fs::write(name, plain(&bytes)).unwrap();
         }
         assert!(!names.iter().any(has_sum));
-        gathered_cache().lock().unwrap().clear();
+        forget_gathered(&store, &HashSet::new());
         for read in [read_snapshot(&store, Shape::Otel).await.unwrap().unwrap(), read_snapshot_first(&store, Shape::Otel).await.unwrap().unwrap().0] {
             assert_eq!((read.listed, &read.files), (true, &truth.files));
         }
@@ -6578,7 +6578,7 @@ mod tests {
     }
 
     async fn a_look(store: &Store, keep: Duration, dry_run: bool) -> (Result<()>, [u64; 4]) {
-        gathered_cache().lock().unwrap().clear();
+        forget_gathered(store, &HashSet::new());
         let cfg = crate::upkeep::UpkeepConfig { keep, interval: Duration::ZERO, orphans_after: Some(Duration::ZERO), retention: None };
         let mut report = crate::upkeep::Report::default();
         let ended = crate::upkeep::run(store, Shape::Otel, &cfg, dry_run, &mut report).await;
@@ -6644,13 +6644,13 @@ mod tests {
             assert_ne!(moved(text.clone()), text, "{name}");
             std::fs::write(dir.join(name), zstd::bulk::compress(moved(text).as_bytes(), 3).unwrap()).unwrap();
         }
-        gathered_cache().lock().unwrap().clear();
+        forget_gathered(&store, &HashSet::new());
         let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
         let since = Duration::from_millis(now_ms() as u64 - 1_750_000_000_000);
         assert_eq!(crate::upkeep::drop_old(&mut opened, since, &HashSet::new(), true).await.unwrap(), crate::upkeep::Dropped::default());
         stored_file(&dir, &store, 10);
         opened.append(&[counted(&store, 10)], None).await.unwrap();
-        gathered_cache().lock().unwrap().clear();
+        forget_gathered(&store, &HashSet::new());
         let read = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
         assert_eq!((read.version, read.listed, &read.files[..7]), (12, true, &truth[..]));
         for name in ["metadata/v12.files.json.zst", CURRENT_LIST, &part] {
@@ -6671,7 +6671,7 @@ mod tests {
         for (name, bytes) in was.iter().filter(|(name, bytes)| std::fs::read(dir.join(name)).ok().as_ref() != Some(bytes)) {
             std::fs::write(dir.join(name), bytes).unwrap();
         }
-        gathered_cache().lock().unwrap().clear();
+        forget_gathered(&Store::open(&SinkSpec::Local(dir.to_path_buf()), "us-west-2").unwrap().unwrap(), &HashSet::new());
     }
 
     /// Whichever bit of a manifest is changed, a commit's or a gathered one,
@@ -6708,7 +6708,7 @@ mod tests {
                         true => drop(opened.append(&[counted(&store, 10)], None).await.unwrap()),
                         false => drop(opened.republish().await),
                     }
-                    gathered_cache().lock().unwrap().clear();
+                    forget_gathered(&store, &HashSet::new());
                     let read = read_snapshot(&store, Shape::Otel).await.unwrap_or_else(|err| panic!("bit {bit} of {name}, commits {commits}: {err:#}")).unwrap();
                     assert!(read.listed && read.files[..7] == truth[..], "bit {bit} of {name}, commits {commits}: {:?}", read.files.iter().zip(&truth).find(|(read, truth)| read != truth));
                     put_back(&dir, &was);
@@ -6823,14 +6823,14 @@ mod tests {
                 "copy" => drop(std::fs::copy(file(named), file(&another)).unwrap()),
                 _ => {}
             }
-            gathered_cache().lock().unwrap().clear();
+            forget_gathered(&store, &HashSet::new());
             let before = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().files;
             assert_ne!(before, read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap().files, "{what}");
-            gathered_cache().lock().unwrap().clear();
+            forget_gathered(&store, &HashSet::new());
             stored_file(&dir, &store, 10);
             let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
             opened.append(&[counted(&store, 10)], None).await.unwrap();
-            gathered_cache().lock().unwrap().clear();
+            forget_gathered(&store, &HashSet::new());
             let after = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
             assert_eq!((after.version, after.listed, &after.files[..7]), (12, true, &before[..]), "{what}");
             let has_sum = |name: &str| std::fs::read(dir.join(name)).unwrap()[4] & 4 != 0;
@@ -6877,13 +6877,13 @@ mod tests {
             files.as_array_mut().unwrap().pop().unwrap();
             std::fs::write(dir.join(name), zstd::bulk::compress(list.to_string().as_bytes(), 3).unwrap()).unwrap();
         }
-        gathered_cache().lock().unwrap().clear();
+        forget_gathered(&store, &HashSet::new());
         let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
         assert!(opened.republish().await.unwrap());
         for name in ["metadata/v11.files.json.zst", CURRENT_LIST, &part] {
             assert!(std::fs::read(dir.join(name)).unwrap()[4] & 4 != 0, "{name}");
         }
-        gathered_cache().lock().unwrap().clear();
+        forget_gathered(&store, &HashSet::new());
         let read = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
         assert!(read.listed && read.files == truth, "{:?}", read.files);
         std::fs::remove_dir_all(dir).ok();
@@ -6898,7 +6898,7 @@ mod tests {
         let part = its_part(&store, &table_at_rest(&dir, &store).await);
         let names = ["metadata/v11.files.json.zst", CURRENT_LIST, &part];
         let open = || async {
-            gathered_cache().lock().unwrap().clear();
+            forget_gathered(&store, &HashSet::new());
             Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap()
         };
         let mut table = open().await;
@@ -7026,7 +7026,7 @@ mod tests {
         let before = stored(&dir);
         let (ended, _) = one_look(&store, false).await;
         assert_eq!(stored(&dir), before, "{ended:?}");
-        gathered_cache().lock().unwrap().clear();
+        forget_gathered(&store, &HashSet::new());
         let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
         for said in [ended.unwrap_err(), opened.list_files().await.unwrap_err()] {
             assert!(format!("{said:#}").contains("lists 2 files of 20 rows, and the version that names it says 3 of 30"), "{said:#}");
@@ -7096,7 +7096,7 @@ mod tests {
                 files
             };
             let the_same = async || {
-                gathered_cache().lock().unwrap().clear();
+                forget_gathered(&store, &HashSet::new());
                 let read = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
                 assert_eq!((read.version, read.rows, sorted(read.files)), (13, before.rows, sorted(before.files.clone())), "{what}");
             };
@@ -7335,7 +7335,7 @@ mod tests {
         nobody().await;
         lost(one_look(&store, false).await.0.unwrap_err());
         assert_eq!(stored(&dir), before);
-        gathered_cache().lock().unwrap().clear();
+        forget_gathered(&store, &HashSet::new());
         let read = read_snapshot_first(&store, Shape::Otel).await.unwrap().unwrap().0;
         assert_eq!((read.version, read.rows), (11, table.total_rows()));
         // The hint fell behind: upkeep has the version's list to tell by.
@@ -7382,7 +7382,7 @@ mod tests {
         }
         assert_eq!(stored(&dir), stays);
         assert_eq!(Table::go_on_from(&store, 11).await.unwrap(), 12);
-        gathered_cache().lock().unwrap().clear();
+        forget_gathered(&store, &HashSet::new());
         // Before anyone writes the newest list again a reader finds none, and goes by the version's own.
         assert!(!dir.join(CURRENT_LIST).exists());
         let read = read_snapshot_first(&store, Shape::Otel).await.unwrap().unwrap().0;
@@ -7473,7 +7473,7 @@ mod tests {
             assert!(before.iter().filter(|name| name.contains("-00-") && !name.contains("00001.") && !name.contains("00002.")).all(|name| left.contains(name)), "{lists}: {left:?}");
             let said = format!("{:#}", ended.unwrap_err());
             assert!(said.contains(&manifest), "{lists}: {said}");
-            gathered_cache().lock().unwrap().clear();
+            forget_gathered(&store, &HashSet::new());
             let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
             let said = format!("{:#}", opened.list_files().await.unwrap_err());
             assert!(said.contains(&manifest), "{lists}: {said}");
