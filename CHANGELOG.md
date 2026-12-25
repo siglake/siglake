@@ -50,7 +50,7 @@
   is kept in memory for its merge, and a merge waits for up to ten seconds
   for room, and then goes ahead: the number is a target, which the batches
   give way to, and not a bound on the process. Told 2,288 MiB in 8 GiB, a
-  server of one worker sent rows of letters held 3.4 to 4.4 GiB of its own.
+  server of one worker sent rows of letters held 3.3 to 4.3 GiB of its own.
   The allocator's own is counted with it, and given back while memory is
   short; so is what merges put by where `--scratch-dir` is in memory, as `/tmp` is on
   many systems, which a container is charged for and nothing counted. Both
@@ -89,30 +89,37 @@
   1.0.2 ends a row group of a batch's file where the different values of a
   resource's or a scope's attributes fill a dictionary, and so says a long
   value of each of many pods once in it. A merge put such row groups together
-  again until they were as many rows as a row group may be, and what came after
-  the first 8 MiB was written in every row, in this and every release before: a
-  million rows of 10,000 pods with 8,000 bytes each were 39.4 bytes of file a
-  row as they were taken and 88.8 once merged. Now a merge ends a row group
-  where the next of its sources' would have it keep more than that, so a merged
-  file has no more row groups than its sources had, and a fold writes its files
-  as a batch's are ("A request that is more than one file" in docs/running.md).
-  What reads many rows of such a file takes 0.4 to 0.7 of the time, or as much;
-  a busy reader asked for one pod's latest rows answers 2,033 questions a
-  second for 3,224, since there are more row groups to look in. A merge makes
-  no file of more than 1,024 small row groups, and names one of 512 or more
-  full so that no merge takes it again, counting a row group put together of
-  several that it may end early as one more for each time twice the strings
-  its sources keep once come to what a row group keeps, and no more than it
-  is made of: sources that all say the same long strings make one row group,
-  and are counted as a few. 30 million rows of 50,000 pods
-  with 16,000 bytes each, merged until nothing more was taken (`siglake
-  merge --target-rows 40000000`), were three files of 741, 956 and 235 small
-  row groups, and of 722, 973 and 56 again, the first two of each named
-  full; 1.0.2 made one file of 112 and of 111 row groups, 130.7 and 125.5
-  bytes a row for 31.7 and 30.1. A reader asked by sixteen at once counts one
-  pod's rows in such files 733 and 830 times a second, for 1,906 and 2,175 of
+  again until they were as many rows as a row group may be, and what came
+  after the first 8 MiB was written in every row, in this and every release
+  before: a million rows of 10,000 pods with 8,000 bytes each were 39.4 bytes
+  of file a row as they were taken and 88.8 once merged. Now a merge ends a
+  row group where the next of its sources' would have it keep more than that,
+  so a merged file has no more row groups than its sources had, and a fold
+  writes its files as a batch's are ("A request that is more than one file" in
+  docs/running.md). What reads many rows of such a file takes 0.4 to 0.7 of
+  the time, or as much; a busy reader asked for one pod's latest rows answers
+  2,033 questions a second for 3,224, since there are more row groups to look
+  in. A merge makes no file of more than 1,024 small row groups, and names one
+  of 512 or more full so that no merge takes it again, counting a row group
+  put together of several that it may end early as one more for each time
+  twice the strings its sources keep once come to what a row group keeps, and
+  no more than it is made of: sources that all say the same long strings make
+  one row group, and are counted as a few while the strings they share are
+  few. Where they share much the count is too high, and a file is named full
+  sooner than it need be: 600 sources that each kept the same 4 MB of strings,
+  as the batches of a steady fleet may, were counted as 578 row groups at the
+  most, made 12, and their file was named full and is merged no further. No
+  row is lost; such a table is left with more files, which a reader opens
+  each, than merges would make of it. 30 million rows of 50,000 pods with
+  16,000 bytes each, merged until nothing more was taken (`siglake merge
+  --target-rows 40000000`), were three files of 741, 956 and 235 small row
+  groups, and of 722, 973 and 56 again, the first two of each named full;
+  1.0.2 made one file of 112 and of 111 row groups, 130.7 and 125.5 bytes a
+  row for 31.7 and 30.1. A reader asked by sixteen at once counts one pod's
+  rows in such files 733 and 830 times a second, for 1,906 and 2,175 of
   1.0.2's file, and answers every column of the latest 100 rows 593 and 405
-  times a second for 1 and 2. A file merged by an earlier release stays as it is.
+  times a second for 1 and 2. A file merged by an earlier release stays as it
+  is.
 - **A name that a request says once is held once until it is in the file.** In
   the tables of logs, traces and metrics a batch kept a resource's and a
   scope's attributes once, and copied into every row the service's name, the
@@ -140,30 +147,36 @@
   (`--scratch-dir`), and in every release until now a server not told where
   put them in the system's place for temporary files. Where that is held in
   memory, as `/tmp` is on many systems and in many containers, it is memory
-  the container is charged for, and the server counted none of it: one of
-  four workers in 3 GiB, sent long stack traces as fast as it took them (two
-  tables of logs and one of traces), was ended after 64.5 s. Now `siglake
-  ingest` with a log puts them in `merge-scratch` in the log's directory
-  (`--wal-dir`) unless told otherwise. The same load went on for its three
-  minutes twice, at 2,304 and 2,337 MiB, and so did three tables of logs,
-  traces and metrics of mixed kinds, at 2,308 MiB both times. What a merge
-  puts by there is counted as memory all the same, as where it is held in
-  memory. Folds put by there too: up to 8 GiB, or half of that disk where
-  that is less (`--merge-fold-room-mib`). What merges and folds put by on the
-  log's disk leaves the log the room it may still come to, and for its
-  segments in no batch yet what the server holds of requests before they wait
-  (the MiB it says for `--max-segments`) or a sixteenth of the disk, whichever
-  is more: a log that cannot be written ends the server. A merge that would
-  need more there holds it in memory, counted in the new
+  the container is charged for, and the server counted none of it: one of four
+  workers in 3 GiB, sent long stack traces as fast as it took them (two tables
+  of logs and one of traces), was ended after 64.5 s. Now `siglake ingest`
+  with a log puts them in `merge-scratch` in the log's directory (`--wal-dir`)
+  unless told otherwise. The same load went on for its three minutes twice, at
+  2,304 and 2,337 MiB, and so did three tables of logs, traces and metrics of
+  mixed kinds, at 2,308 MiB both times. What a merge puts by there is counted
+  as memory all the same, as where it is held in memory. Folds put by there
+  too: up to 8 GiB, or half of that disk where that is less
+  (`--merge-fold-room-mib`). What merges and folds put by on the log's disk
+  leaves the log the room it may still come to, and for its segments in no
+  batch yet what the server holds of requests before they wait (the MiB it
+  says for `--max-segments`) or a sixteenth of the disk, whichever is more: a
+  log that cannot be written ends the server. A merge that would need more
+  there holds it in memory, counted in the new
   `siglake_merges_put_by_in_memory`, and a fold takes three quarters of what
-  is left at the most, or waits. On a log's disk of 16 GiB, five tables sent
-  rows of 2,400 bytes as fast as they were taken, their late rows folded, and
-  one table's commits refused for 300 s: the log came to its bound, the disk
-  to 12,353 MiB used at the most of the 15,120 it had, 26 merges held in
-  memory what they would have put by, and every row was there once. A
-  `--max-uncommitted-mb` at or past what that disk has free leaves them no
-  room there at all. The compactor, and a server without a log, put them where
-  they did; `--scratch-dir none` holds them in memory.
+  is left at the most, or waits. The room is less by all the log may still
+  come to, so it is merges of large indexes that are held in memory, and long
+  before the log is full: on a log's disk of 16 GiB the first was within 85 s,
+  when less than a fifth of the log's 7,977 MiB was behind rows not yet
+  committed. Those take the process past its target: in 4 GiB, its log on a
+  disk of 4 GiB, the load below held 3,790 to 3,878 MiB for a target of 2,944,
+  three times of three, and every row was there once. On a log's disk of 16
+  GiB, five tables sent rows of 2,400 bytes as fast as they were taken, their
+  late rows folded, and one table's commits refused for 300 s: the log came to
+  its bound, the disk to 12,353 MiB used at the most of the 15,120 it had, 26
+  merges held in memory what they would have put by, and every row was there
+  once. A `--max-uncommitted-mb` at or past what that disk has free leaves
+  them no room there at all. The compactor, and a server without a log, put
+  them where they did; `--scratch-dir none` holds them in memory.
 - **A server that is told to stop says what it waits for, and begins no
   merge.** A stop waits for the merge a table has under way, which takes
   seconds and for rows whose words are mostly their own minutes, and in

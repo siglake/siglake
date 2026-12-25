@@ -53,38 +53,48 @@ prototype's repository, before the code moved here.
   two and a half to three million log records.
 - **A scratch disk for merges** (`--scratch-dir`), for the server and the
   compactor: a merge puts parts of an index there in place of holding them in
-  memory. Without the setting a server with a log puts them in
-  `merge-scratch` in the log's directory (`--wal-dir`), on the disk of its
-  log; the compactor, and a server without a log, in the system's place for
-  temporary files, which should not be one held in memory: what waits there
-  is then memory of the process's: with `/tmp` held in memory, a server of
-  four workers in 3 GiB sent long stack traces as fast as it took them was
-  ended after 64.5 s, and with them on the disk of its log went on for three
-  minutes, twice. What a merge puts by there is counted as memory all the
-  same, as where it is held in memory. Folds put by there too: up to 8 GiB,
-  or half of the disk where that is less (`--merge-fold-room-mib`). On the
-  log's disk what they put by leaves the log the room it may still come to
-  (`--max-uncommitted-mb` less what it has, and for its segments in no batch
-  yet, which no count has, the most the server holds of requests before they
-  wait, as its line `requests wait when N MiB of them are held
-  (--max-segments)` says, or a sixteenth of the disk, whichever is more),
-  since a log that cannot be written ends the server: a merge whose sources'
-  indexes come to more than is left holds what it would have put by in memory,
-  counted (`siglake_merges_put_by_in_memory`), and a fold has three quarters
-  of what is left at the most, or waits (`siglake_folds_left`). On a log's
-  disk of 16 GiB (15,120 MiB free to the server), five tables sent rows of
-  2,400 bytes as fast as they were taken, eight workers in 16 GiB, their late
-  rows folded (`--merge-fold-day-rows 500000`), and one table's commits
-  refused from 180 s for 300 s: the log came to its bound (7,718 MiB behind
-  rows not yet committed), the disk to 12,353 MiB used at the most, 26 merges
-  held in memory what they would have put by, the server held 13,005 MiB at
-  the most, and every row was there once. A `--max-uncommitted-mb` told at or
-  past what the log's disk has free leaves merges and folds no room on it at
-  all: every merge then holds in memory what it would have put by, and every
-  fold waits, for as long as the log is under its bound. The manifests in
-  `deploy/k8s` give the server and the compactor `--scratch-dir=/scratch`, an
-  `emptyDir` on the node's own disk: what is put by is then neither on the
-  log's volume, nor in memory.
+  memory. Without the setting a server with a log puts them in `merge-scratch`
+  in the log's directory (`--wal-dir`), on the disk of its log; the compactor,
+  and a server without a log, in the system's place for temporary files, which
+  should not be one held in memory: what waits there is then memory of the
+  process's: with `/tmp` held in memory, a server of four workers in 3 GiB
+  sent long stack traces as fast as it took them was ended after 64.5 s, and
+  with them on the disk of its log went on for three minutes, twice. What a
+  merge puts by there is counted as memory all the same, as where it is held
+  in memory. Folds put by there too: up to 8 GiB, or half of the disk where
+  that is less (`--merge-fold-room-mib`). On the log's disk what they put by
+  leaves the log the room it may still come to (`--max-uncommitted-mb` less
+  what it has, and for its segments in no batch yet, which no count has, the
+  most the server holds of requests before they wait, as its line `requests
+  wait when N MiB of them are held (--max-segments)` says, or a sixteenth of
+  the disk, whichever is more), since a log that cannot be written ends the
+  server: a merge whose sources' indexes come to more than is left holds what
+  it would have put by in memory, counted (`siglake_merges_put_by_in_memory`),
+  and a fold has three quarters of what is left at the most, or waits
+  (`siglake_folds_left`). The room is less by all the log may still come to,
+  so it is merges of large indexes that are held in memory, and long before
+  the log is full: in the run on a disk of 16 GiB below the first was within
+  85 s, when less than a fifth of the log's 7,977 MiB was behind rows not yet
+  committed. Such a merge is held to nothing but the merges in flight, and
+  takes the process past `--ingest-memory-mb`: that load in 4 GiB, its log on
+  a disk of 4 GiB (1,975 MiB its bound), held 3,790 to 3,878 MiB of its own
+  for a target of 2,944, four merges in memory each time, and every row was
+  there once, three times of three. Nor does the room count the segments whose
+  rows are committed and whose delete failed: they stay on the log's disk,
+  named by every commit, until a delete goes through. On a log's disk of 16
+  GiB (15,120 MiB free to the server), five tables sent rows of 2,400 bytes as
+  fast as they were taken, eight workers in 16 GiB, their late rows folded
+  (`--merge-fold-day-rows 500000`), and one table's commits refused from 180 s
+  for 300 s: the log came to its bound (7,718 MiB behind rows not yet
+  committed), the disk to 12,353 MiB used at the most, 26 merges held in
+  memory what they would have put by, the server held 13,005 MiB at the most,
+  and every row was there once. A `--max-uncommitted-mb` told at or past what
+  the log's disk has free leaves merges and folds no room on it at all: every
+  merge then holds in memory what it would have put by, and every fold waits,
+  for as long as the log is under its bound. The manifests in `deploy/k8s`
+  give the server and the compactor `--scratch-dir=/scratch`, an `emptyDir` on
+  the node's own disk: what is put by is then neither on the log's volume, nor
+  in memory.
 - **A Postgres database for the catalog** (`SIGLAKE_CATALOG`), when there is
   more than one table. It holds a row a table (the two tables Iceberg's JDBC
   catalog keeps, and one of siglake's own that says which program keeps each
@@ -2339,7 +2349,7 @@ very long strings may need more than the quarter that is left by themselves.
 but a merge that has its turn waits for room in it for 10 s at the most, and
 then goes ahead, so the process may hold more than it is told. Told 2,288 MiB
 in 8 GiB, a server of one worker (`--ingest-threads 2`) sent rows of letters
-by three tables held 4,314 MiB of its own at the most, and 3.4 to 4.4 GiB in
+by three tables held 4,314 MiB of its own at the most, and 3.3 to 4.3 GiB in
 other runs of the same, while its count said its merges needed up to
 6,308 MiB; every row was there once. So a smaller `--ingest-memory-mb` does
 not leave room in the same container for anything else: give a sidecar a
@@ -2807,18 +2817,25 @@ goes by what its pages hold, or takes seven rows at a time. A merge puts the
 small row groups of its sources together only as far as the rows read at one
 time stay within that 1 GiB, and copies the others as they are. A row group
 that is copied stays one, and takes 1.7 KB of its file's footer in a table of
-log records, which whoever opens the file reads whole. So a merge makes no file
-of more than 1,024 row groups of fewer than 65,536 rows and 8 MiB each: its
-sources go to as many files as that takes, and a file with 512 of them or more
-is taken by no merge again, which the `-full` at the end of its name says. A
-table with many such rows is left with a file for every 512 to 1,024 of its row
-groups; one without them does not come near it. 1.0.0 and 1.0.1 did neither.
-There a question of such a column failed with `index overflow decoding byte
-array`, and so did the merge of such files, again and again; the files are as
-they should be, and this release reads them and merges them. A question goes
-through every byte all the same, some 4 GiB a second and processor: of twelve
-requests whose rows repeat 123 GiB together, 7 MiB in each of 18,000, one that
-reads the column took 7 s on 16 processors and held 9.4 GB.
+log records, which whoever opens the file reads whole. So a merge makes no
+file of more than 1,024 row groups of fewer than 65,536 rows and 8 MiB each:
+its sources go to as many files as that takes, and a file with 512 of them or
+more is taken by no merge again, which the `-full` at the end of its name
+says. A table with many such rows is left with a file for every 512 to 1,024
+of its row groups; one without them does not come near it. A merge counts a
+row group it puts together of several as one more for each time twice the
+strings its sources keep once come to what a row group keeps, which is too
+high where they all keep the same: 600 sources that each kept the same 4 MB of
+strings, as the batches of a steady fleet may, were counted as 578 row groups,
+made 12, and their file was named full. So such a table is left with more
+files than merges would make of it, which a reader opens each; no row is lost.
+1.0.0 and 1.0.1 did neither. There a question of such a column failed with
+`index overflow decoding byte array`, and so did the merge of such files,
+again and again; the files are as they should be, and this release reads them
+and merges them. A question goes through every byte all the same, some 4 GiB a
+second and processor: of twelve requests whose rows repeat 123 GiB together, 7
+MiB in each of 18,000, one that reads the column took 7 s on 16 processors and
+held 9.4 GB.
 
 **A long attribute of each of many pods** comes to the same without anybody
 meaning it, since a batch holds the rows of many senders. What each pod's
