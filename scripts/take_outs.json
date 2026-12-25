@@ -1361,6 +1361,13 @@
     ]
   },
   {
+    "name": "a-table-let-go-of-keeps-its-gathered-manifests",
+    "file": "query/src/provider.rs",
+    "by": "reader: a_table_let_go_of_leaves_nothing_kept_of_its_gathered_manifests",
+    "old": "        siglake::iceberg::forget_gathered_at(named.iter().map(String::as_str), |_| false);",
+    "new": "        siglake::iceberg::forget_gathered_at(named.iter().map(String::as_str), |_| true);"
+  },
+  {
     "name": "no-replay",
     "file": "src/server.rs",
     "by": "end-to-end: killed told workspace",

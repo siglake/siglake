@@ -301,6 +301,9 @@ impl Registry {
         for one in &gone {
             self.metadata_bytes.fetch_sub(one.metadata_bytes.load(Relaxed), Relaxed);
             self.own_bytes.fetch_sub(one.own_bytes.load(Relaxed), Relaxed);
+            // And what the process keeps of the table's gathered manifests,
+            // which nothing else lets go of once no reader holds the table.
+            one.table.let_go_of_gathered();
         }
         if !gone.is_empty() && self.let_go.fetch_add(gone.len() as u64, Relaxed) == 0 {
             let why = match gone.len() > past {
@@ -1205,6 +1208,34 @@ pub(crate) mod tests {
         let newest = catalog.current(&TableName::parse("one.logs").unwrap()).await.unwrap().unwrap();
         std::fs::remove_file(newest.strip_prefix("file://").unwrap()).unwrap();
         assert!(count(&engine, "one.logs").await.unwrap_err().to_string().contains("which is not in the store"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the process keeps of a table's gathered manifests goes with the
+    /// table when it is let go of, and is read again by the next question
+    /// that names it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_let_go_of_leaves_nothing_kept_of_its_gathered_manifests() {
+        let dir = scratch("let-go-gathered");
+        let catalog = Catalog::memory();
+        let mut one = written(&catalog, &dir, "one.logs").await;
+        write(&mut one, "first", 3).await;
+        write(&mut one, "second", 3).await;
+        let sources = one.1.manifests().to_vec();
+        one.1.regather(&sources, 10, &|_| false).await.unwrap().unwrap();
+        // What the writer read of them is not the reader's.
+        let gathered: Vec<String> = one.1.manifests().iter().map(|manifest| manifest.path.clone()).collect();
+        siglake::iceberg::forget_gathered_at(gathered.iter().map(String::as_str), |_| false);
+        let kept = || siglake::iceberg::gathered_kept(&one.0);
+        assert_eq!(kept(), (0, 0));
+        made(Some(&catalog), &dir, "two.logs", siglake::batch::Shape::Otel).await;
+        let engine = Engine::with_catalog(&[], &Options { tables_kept: 1, ..Options::default() }, Some(catalog.clone())).unwrap();
+        assert!(count(&engine, "one.logs").await.unwrap().contains(r#""n":6"#));
+        assert_eq!((has(&engine).await, kept()), (vec!["one.logs".to_string()], (1, 2)));
+        count(&engine, "two.logs").await.unwrap();
+        assert_eq!((has(&engine).await, kept()), (vec!["two.logs".to_string()], (0, 0)));
+        assert!(count(&engine, "one.logs").await.unwrap().contains(r#""n":6"#));
+        assert_eq!((has(&engine).await, kept()), (vec!["one.logs".to_string()], (1, 2)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

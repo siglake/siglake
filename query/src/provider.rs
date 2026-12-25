@@ -1450,6 +1450,23 @@ impl LogsTable {
         self.forget(&mut told);
     }
 
+    /// Lets go of what the process keeps of the gathered manifests the
+    /// table's versions name: the version held, those kept for parts of
+    /// questions, and those let go of whose manifests are not forgotten
+    /// yet ([`Told::gone`]). For a table the reader lets go of whole
+    /// ([`crate::kept::Registry::let_go`]): its versions go with it, and
+    /// what the process keeps of their manifests would stay for as long as
+    /// it runs, counted against nothing. A question that names the table
+    /// again reads them again.
+    pub(crate) fn let_go_of_gathered(&self) {
+        let mut told = self.told.lock().expect(TOLD);
+        let gone = told.gone.take().unwrap_or_default();
+        let versions = self.current().into_iter().chain(told.versions.iter().map(|(_, kept, _)| kept.clone()));
+        let named: Vec<String> = versions.flat_map(|version| version.gathered.clone()).chain(gone).collect();
+        drop(told);
+        siglake::iceberg::forget_gathered_at(named.iter().map(String::as_str), |_| false);
+    }
+
     /// This table through another store, for a test: one that holds a read
     /// back, or fails it. `through` is given the store this table reads its
     /// versions by. Nothing of the table is read yet, and what is read of
