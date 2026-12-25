@@ -126,9 +126,20 @@
   on them in the same 3 GiB (0.40 s). Now a start reads two tables at a
   time, two segments ahead of a table's workers: each of those logs came up
   three times of three, with every row that had been acknowledged there
-  once, after 13.1 to 14.3 s at 2,274 to 2,500 MiB. A log that comes up both
+  once, after 13.1 to 14.4 s at 2,259 to 2,500 MiB. A log that comes up both
   ways is all in its tables 7 in 100 later where it holds many small tables,
-  and a third sooner where it holds one large one. **Open:** a log of the
+  and a third sooner where it holds one large one. A start listens later
+  than 1.0.2's, once each table's workers have taken all but two segments of
+  its log: the longest table's took 0.41 s for 0.10 (twelve tables of
+  requests of 4,000 rows) and 6.05 s for 4.24 (one table of 3,043 MiB). A
+  table whose files the store refuses does not hold the start: the rest of
+  its log is read back after the server listens, as the store takes its
+  files again, and the requests in it are known meanwhile, so that one sent
+  again is not taken twice. A server of eight workers in 8 GiB, ended while
+  the store refused one table of three and started again, listened after
+  1.5 s, and read back the last 30 of that table's 63 segments over 97.5 s
+  after; with ten tables of twelve refused, four workers, it listened after
+  3.8 s. Every acknowledged row was there once. **Open:** a log of the
   rows of 200 tables, which a server of 3 GiB had been ended by under their
   load, ends it at each start still, within 1.5 s, as it ends 1.0.2: each
   table's first worker holds its rows, whatever is counted. Started with

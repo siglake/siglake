@@ -755,6 +755,10 @@ struct OpenTable {
     seed: u64,
     /// Set once the table is being closed: no thread is given a lane of it.
     closing: AtomicBool,
+    /// Whether the rest of its log is still read back, as the store takes
+    /// its files again ([`read_rest`]): it is not closed for want of
+    /// requests meanwhile.
+    reading: Arc<AtomicBool>,
 }
 
 impl OpenTable {
@@ -1229,30 +1233,34 @@ impl Tables {
         // alone and which no sender knows.
         let seed = crate::seen::seed(log.as_deref().unwrap_or(&name.to_string()));
         let engine = Engine::start_shared(&args, self.metrics.clone(), log, Some(&self.shared), Some(taken.mended.clone()))?;
+        let mut reading = Arc::new(AtomicBool::new(false));
         if let (Some(dir), Some((root, _))) = (&wal_dir, &self.wal) {
             let at_damage = crate::wal::AtDamage { stop: self.stop_at_damage, root: root.clone(), most: self.most };
-            if let Err(err) = replay(&engine, dir, args.shape, &self.metrics, self.seen.as_deref(), &at_damage) {
-                if err.downcast_ref::<crate::wal::Damaged>().is_some() {
-                    // Counted as a file found damaged, once: the table is
-                    // not opened again by this run, nor its log read. Its
-                    // bytes are not: nothing was left out of a file that
-                    // nothing was replayed of.
-                    if self.damaged.lock().expect("the logs found damaged").insert(name.to_string(), reason(&err)).is_none() {
-                        self.metrics.wal_damaged_files.fetch_add(1, Relaxed);
+            match replay(&engine, dir, args.shape, &self.metrics, self.seen.as_ref(), &at_damage) {
+                Ok(still) => reading = still,
+                Err(err) => {
+                    if err.downcast_ref::<crate::wal::Damaged>().is_some() {
+                        // Counted as a file found damaged, once: the table is
+                        // not opened again by this run, nor its log read. Its
+                        // bytes are not: nothing was left out of a file that
+                        // nothing was replayed of.
+                        if self.damaged.lock().expect("the logs found damaged").insert(name.to_string(), reason(&err)).is_none() {
+                            self.metrics.wal_damaged_files.fetch_add(1, Relaxed);
+                        }
                     }
+                    // The files read before the one that failed were handed to
+                    // the engine, and an engine that is let go of commits what
+                    // it was handed, behind whoever let go of it. The next
+                    // opening of this table would find those files in the log
+                    // still, named by no commit yet, and read their rows in a
+                    // second time. So the engine is seen out here: what it
+                    // was handed is committed, and its files are let go of,
+                    // before the table can be opened again.
+                    if let Err(late) = engine.shutdown() {
+                        eprintln!("the table {name}: what was read of its log before it could not be read on was not committed, and is read again when the table is next opened: {late:#}");
+                    }
+                    return Err(err);
                 }
-                // The files read before the one that failed were handed to
-                // the engine, and an engine that is let go of commits what
-                // it was handed, behind whoever let go of it. The next
-                // opening of this table would find those files in the log
-                // still, named by no commit yet, and read their rows in a
-                // second time. So the engine is seen out here: what it
-                // was handed is committed, and its files are let go of,
-                // before the table can be opened again.
-                if let Err(late) = engine.shutdown() {
-                    eprintln!("the table {name}: what was read of its log before it could not be read on was not committed, and is read again when the table is next opened: {late:#}");
-                }
-                return Err(err);
             }
         }
         Ok(OpenTable {
@@ -1265,6 +1273,7 @@ impl Tables {
             workspace: Arc::from(name.namespace.as_str()),
             seed,
             closing: AtomicBool::new(false),
+            reading,
         })
     }
 
@@ -1767,11 +1776,12 @@ impl Tables {
             let mut open = self.open.blocking_lock();
             // Closing a table waits until the store has its files, and one is
             // closed after another: one whose files the store refuses is
-            // left for when it takes them.
+            // left for when it takes them, and so is one whose log is still
+            // read back, which waits for that too.
             let mut without: Vec<(u64, String)> = open
                 .iter()
                 .filter_map(|(key, slot)| match slot {
-                    Slot::Open(table) if table.refused() => None,
+                    Slot::Open(table) if table.refused() || table.reading.load(Relaxed) => None,
                     Slot::Open(table) => Some((now.saturating_sub(table.used.load(Relaxed)), key.clone())),
                     Slot::Opening(_) | Slot::Closing(_) => None,
                 })
@@ -2067,8 +2077,20 @@ fn walkdir(dir: &std::path::Path) -> Vec<PathBuf> {
 ///
 /// It reads no more than [`READ_AHEAD`] segments ahead of what the table's
 /// workers have taken: what is read back is held in memory whole, and
-/// counted nowhere.
-fn replay(engine: &Engine, dir: &std::path::Path, shape: crate::batch::Shape, metrics: &Metrics, seen: Option<&crate::seen::Seen>, at_damage: &crate::wal::AtDamage) -> Result<()> {
+/// counted nowhere. Where they have stopped taking them because the store
+/// refuses the table's files ([`crate::sink::Refused::held_back`]), the
+/// opening does not wait for the store, nor does a start, which listens
+/// only when its tables are open: the requests of the segments not read
+/// yet are remembered ([`crate::wal::keys_read_back`]), so that one sent
+/// again is answered as taken, and a thread of the table reads them back in
+/// their order as its workers take them ([`read_rest`]). Returned: whether
+/// that thread still reads, which it does until it has read them all or
+/// the table is closed. Not so where the server is told to stop at damage,
+/// at which the opening is to stop, nor where a file of them cannot be
+/// read: the opening then waits for the workers, as it does for workers
+/// held for want of memory.
+fn replay(engine: &Engine, dir: &std::path::Path, shape: crate::batch::Shape, metrics: &Arc<Metrics>, seen: Option<&Arc<crate::seen::Seen>>, at_damage: &crate::wal::AtDamage) -> Result<Arc<AtomicBool>> {
+    let reading = Arc::new(AtomicBool::new(false));
     let committed = engine.logged().map(crate::wal::recorded).unwrap_or_default();
     let (left, let_go) = crate::wal::left(dir, shape, &committed, &at_damage.most)?;
     if let_go > 0 {
@@ -2081,30 +2103,77 @@ fn replay(engine: &Engine, dir: &std::path::Path, shape: crate::batch::Shape, me
         seen.load(dir);
     }
     if left.is_empty() {
-        return Ok(());
+        return Ok(reading);
     }
     // One at a time, each when the workers have room for it and have taken
     // all but a few of those read before.
     let (sender, started) = (engine.sender(), std::time::Instant::now());
-    let (mut segments, mut rows, mut bytes) = (0u64, 0u64, 0u64);
-    // What of the log was not replayed, to be said: torn ends, the files
-    // that held nothing whole and were deleted, and, file by file, damage.
-    let (mut torn, mut emptied) = ((0u64, 0u64), 0u64);
-    // And the two ends a loss of power leaves, each in words of its own.
-    let (mut unwritten, mut lengthened) = ((0u64, 0u64), (0u64, 0u64));
-    for path in &left {
+    let mut read = Replayed::default();
+    // Whether the rest has been looked at to be read later, once.
+    let mut looked = false;
+    for (at, path) in left.iter().enumerate() {
         while sender.queued() >= READ_AHEAD {
+            if !looked && !at_damage.stop && sender.refused().held_back() {
+                looked = true;
+                let rest = &left[at..];
+                let keys: Option<Vec<crate::seen::Key>> = rest.iter().map(|path| crate::wal::keys_read_back(path, shape, &at_damage.most)).collect::<Option<Vec<_>>>().map(|keys| keys.concat());
+                if let Some(keys) = keys {
+                    if let Some(seen) = seen {
+                        seen.read_back(&keys);
+                    }
+                    let (weak, rest, shape, metrics, seen, at_damage, still) = (sender.weak(), rest.to_vec(), shape, metrics.clone(), seen.cloned(), at_damage.clone(), reading.clone());
+                    reading.store(true, Relaxed);
+                    let (many, dir_said) = (rest.len(), dir.display().to_string());
+                    match std::thread::Builder::new().name("wal-rest".into()).spawn(move || read_rest(weak, rest, shape, &metrics, seen.as_deref(), &at_damage, &still)) {
+                        Ok(_) => {
+                            read.say(started, "");
+                            eprintln!("the store refuses the files of the table whose log is {dir_said}: the {many} wal segments of it not read back yet are read back as its workers take them, and nothing waits for them; the {} requests in them are remembered, and one sent again is answered as taken", keys.len());
+                            return Ok(reading);
+                        }
+                        Err(err) => {
+                            reading.store(false, Relaxed);
+                            eprintln!("the rest of the log {dir_said} is read back now, as its workers take it, for want of a thread to read it later: {err}");
+                        }
+                    }
+                }
+            }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+        let Some(segment) = read.one(path, shape, metrics, seen.map(|seen| &**seen), at_damage)? else { continue };
+        sender.send(segment);
+    }
+    read.say(started, "");
+    Ok(reading)
+}
+
+/// What one table's log was read back of ([`replay`], [`read_rest`]).
+#[derive(Default, Clone, Copy)]
+struct Replayed {
+    segments: u64,
+    rows: u64,
+    bytes: u64,
+    /// Torn ends, and their bytes.
+    torn: (u64, u64),
+    /// The files that held nothing whole, and were deleted.
+    emptied: u64,
+    /// The two ends a loss of power leaves, each in words of its own.
+    unwritten: (u64, u64),
+    lengthened: (u64, u64),
+}
+
+impl Replayed {
+    /// Read back the segment file `path`, and count it: its segment, if it
+    /// held a whole request.
+    fn one(&mut self, path: &std::path::Path, shape: crate::batch::Shape, metrics: &Metrics, seen: Option<&crate::seen::Seen>, at_damage: &crate::wal::AtDamage) -> Result<Option<Segment>> {
         let read = crate::wal::read_back(path, shape, at_damage)?;
         if read.torn > 0 {
-            torn = (torn.0 + 1, torn.1 + read.torn);
+            self.torn = (self.torn.0 + 1, self.torn.1 + read.torn);
         }
         if read.unwritten > 0 {
-            unwritten = (unwritten.0 + 1, unwritten.1 + read.unwritten);
+            self.unwritten = (self.unwritten.0 + 1, self.unwritten.1 + read.unwritten);
         }
         if read.lengthened > 0 {
-            lengthened = (lengthened.0 + 1, lengthened.1 + read.lengthened);
+            self.lengthened = (self.lengthened.0 + 1, self.lengthened.1 + read.lengthened);
         }
         if let Some(damage) = &read.damage {
             // Said where it is found, and counted for as long as the
@@ -2117,43 +2186,94 @@ fn replay(engine: &Engine, dir: &std::path::Path, shape: crate::batch::Shape, me
         }
         // A damaged file with nothing whole in it is kept, and said with
         // its damage: not one of these.
-        emptied += (read.deleted && read.damage.is_none()) as u64;
-        let Some(segment) = read.segment else { continue };
+        self.emptied += (read.deleted && read.damage.is_none()) as u64;
+        let Some(segment) = read.segment else { return Ok(None) };
         if let Some(seen) = seen {
             seen.read_back(&segment.keys);
         }
-        segments += 1;
-        rows += segment.records;
-        bytes += segment.bytes as u64;
+        self.segments += 1;
+        self.rows += segment.records;
+        self.bytes += segment.bytes as u64;
         metrics.records_in.fetch_add(segment.records, Relaxed);
         metrics.bytes_in.fetch_add(segment.bytes as u64, Relaxed);
-        sender.send(segment);
+        Ok(Some(segment))
     }
-    eprintln!("replayed {segments} wal segments ({rows} rows, {} MiB) in {:.2} s", bytes >> 20, started.elapsed().as_secs_f64());
-    // A server told --wal-sync none answers before it writes: said with each.
-    const UNSYNCED: &str = "Where the log is synced (--wal-sync data, the default) nothing in them was acknowledged; a server told --wal-sync none answers a request before it is written to the log, and what a kill or a loss of power kept from the log may have been acknowledged";
-    if torn.0 > 0 {
-        eprintln!(
-            "{} wal segments ended torn, as a server stopped in the middle of a write leaves them: the {} bytes after their last whole request were not replayed. {UNSYNCED}",
-            torn.0, torn.1
-        );
+
+    /// Say what was read back since `started`: `of` says of what, where
+    /// it is not all of a table's log read before it was opened.
+    fn say(&self, started: std::time::Instant, of: &str) {
+        let Replayed { segments, rows, bytes, torn, emptied, unwritten, lengthened } = *self;
+        eprintln!("replayed {segments} wal segments ({rows} rows, {} MiB){of} in {:.2} s", bytes >> 20, started.elapsed().as_secs_f64());
+        // A server told --wal-sync none answers before it writes: said with each.
+        const UNSYNCED: &str = "Where the log is synced (--wal-sync data, the default) nothing in them was acknowledged; a server told --wal-sync none answers a request before it is written to the log, and what a kill or a loss of power kept from the log may have been acknowledged";
+        if torn.0 > 0 {
+            eprintln!(
+                "{} wal segments ended torn, as a server stopped in the middle of a write leaves them: the {} bytes after their last whole request were not replayed. {UNSYNCED}",
+                torn.0, torn.1
+            );
+        }
+        if unwritten.0 > 0 {
+            eprintln!(
+                "{} wal segments ended in bytes their file system never wrote, as a loss of power in the middle of a write leaves them: the {} bytes at their ends lie in blocks it had set aside and not written, are no part of what the server wrote, and were not replayed. {UNSYNCED}",
+                unwritten.0, unwritten.1
+            );
+        }
+        if lengthened.0 > 0 {
+            eprintln!(
+                "{} wal segments ended in a length without its bytes, as a loss of power leaves them where the file system had taken a file's new length and not yet written the bytes: the {} bytes after their last whole request are nothing to the file's end, inside one block of the file system, and were not replayed. {UNSYNCED}",
+                lengthened.0, lengthened.1
+            );
+        }
+        if emptied > 0 {
+            eprintln!("{emptied} files of the log held no whole request and were deleted: they held nothing at all, or a torn end, and no damage");
+        }
     }
-    if unwritten.0 > 0 {
-        eprintln!(
-            "{} wal segments ended in bytes their file system never wrote, as a loss of power in the middle of a write leaves them: the {} bytes at their ends lie in blocks it had set aside and not written, are no part of what the server wrote, and were not replayed. {UNSYNCED}",
-            unwritten.0, unwritten.1
-        );
+}
+
+/// Read back the rest of a table's log, `rest`, in its order, each segment
+/// when the workers have taken all but [`READ_AHEAD`] of those before it,
+/// as [`replay`] would have but for a store that refused the table's files.
+/// The sender is held weakly: where the table is closed, or the server
+/// stops, before all of it is read, what is not stays in the log, named by
+/// no commit, and is read back when the table is next opened. So is all
+/// from a file that cannot be read, and is said. `reading` is cleared at
+/// the end.
+fn read_rest(sender: crate::pipeline::WeakSegmentSender, rest: Vec<PathBuf>, shape: crate::batch::Shape, metrics: &Metrics, seen: Option<&crate::seen::Seen>, at_damage: &crate::wal::AtDamage, reading: &AtomicBool) {
+    let started = std::time::Instant::now();
+    let mut read = Replayed::default();
+    let mut stopped = None;
+    'rest: for (at, path) in rest.iter().enumerate() {
+        loop {
+            let Some(sender) = sender.upgrade() else {
+                stopped = Some((at, "the table was closed".to_string()));
+                break 'rest;
+            };
+            if sender.queued() < READ_AHEAD {
+                break;
+            }
+            drop(sender);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let segment = match read.one(path, shape, metrics, seen, at_damage) {
+            Ok(Some(segment)) => segment,
+            Ok(None) => continue,
+            Err(err) => {
+                stopped = Some((at, format!("{err:#}")));
+                break 'rest;
+            }
+        };
+        // Its workers gone since: it is read back again at the next
+        // opening, as a segment that the start that read it had not sent.
+        if !sender.upgrade().is_some_and(|sender| sender.send(segment)) {
+            stopped = Some((at, "the table was closed".to_string()));
+            break 'rest;
+        }
     }
-    if lengthened.0 > 0 {
-        eprintln!(
-            "{} wal segments ended in a length without its bytes, as a loss of power leaves them where the file system had taken a file's new length and not yet written the bytes: the {} bytes after their last whole request are nothing to the file's end, inside one block of the file system, and were not replayed. {UNSYNCED}",
-            lengthened.0, lengthened.1
-        );
+    read.say(started, ", the rest of a log read back as the store took its table's files");
+    if let Some((at, why)) = stopped {
+        eprintln!("{} wal segments of the log {} were not read back: {why}. They stay in the log, and are read back when the table is next opened", rest.len() - at, rest[0].parent().and_then(std::path::Path::parent).map_or(String::new(), |dir| dir.display().to_string()));
     }
-    if emptied > 0 {
-        eprintln!("{emptied} files of the log held no whole request and were deleted: they held nothing at all, or a torn end, and no damage");
-    }
-    Ok(())
+    reading.store(false, Relaxed);
 }
 
 /// Everything one ingest thread owns.
@@ -3261,7 +3381,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
         // them was stopped in the middle of.
         crate::wal::clear_copies(dir);
         metrics.wal_damaged_kept_bytes.store(crate::wal::damaged_kept_bytes(dir), Relaxed);
-        replay(&engine, dir, args.engine.shape, metrics, seen.as_deref(), &crate::wal::AtDamage { stop: args.wal_stop_at_damage, root: dir.clone(), most })?;
+        replay(&engine, dir, args.engine.shape, metrics, seen.as_ref(), &crate::wal::AtDamage { stop: args.wal_stop_at_damage, root: dir.clone(), most })?;
     }
     // One log writer thread an ingest thread, for the server's own log and
     // for those of the tables its requests name.
@@ -6819,6 +6939,53 @@ mod tests {
             drop(writing);
             read.join().unwrap().unwrap();
             assert_eq!(ahead, 3 * 4_000, "the segment its worker took and two");
+        });
+        assert_eq!(metrics.records_in.load(Relaxed), 8 * 4_000);
+        drop(shard);
+        engine.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_start_does_not_wait_for_a_table_whose_files_the_store_refuses() {
+        let dir = scratch("refused-at-start");
+        let wal = dir.join("wal");
+        let keys: Vec<crate::seen::Key> = (1..=8u8).map(|n| [n; 16]).collect();
+        {
+            let writer = WalWriter::spawn(wal.join("shard-00"), 0, WalSync::Data, Arc::new(Metrics::default())).unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            for (segment, key) in keys.iter().enumerate() {
+                writer.open_segment(segment as u64);
+                let seq = writer.append(segment as u64, logs(4_000), Encoding::Identity, Some(*key));
+                rt.block_on(writer.wait_durable(seq)).unwrap();
+                writer.close_segment(segment as u64);
+            }
+        }
+        // The table's worker takes one segment and waits, as for the store,
+        // and the store has refused one of its files.
+        let (metrics, engine, _, shard) = begun(&["--sink", "null", "--no-wal", "--ingest-memory-mb", "1"]);
+        let mut other = engine.held().batch();
+        other.holds(100 << 10);
+        let writing = other.writes();
+        engine.sender().refused().refused_once_for_tests();
+        let seen = Arc::new(crate::seen::Seen::new(600, 1 << 20));
+        let at_damage = crate::wal::AtDamage { stop: false, root: wal.clone(), most: crate::wal::Most::written_down() };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| tx.send(replay(&engine, &wal, crate::batch::Shape::Otel, &metrics, Some(&seen), &at_damage).unwrap()).unwrap());
+            let opened = rx.recv_timeout(Duration::from_secs(5));
+            let (read, known) = (metrics.records_in.load(Relaxed), keys.iter().filter(|key| seen.before(key).is_some()).count());
+            // The workers go on, whatever was found: nothing is left waiting.
+            drop(writing);
+            let reading = opened.expect("the opening waited for the store");
+            assert!(read < 8 * 4_000, "{read} rows read back before the opening ended");
+            assert_eq!(known, 8, "every request of the log is remembered when the table is open");
+            // The rest is read back as the workers take it, once.
+            let began = Instant::now();
+            while reading.load(Relaxed) && began.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!reading.load(Relaxed));
         });
         assert_eq!(metrics.records_in.load(Relaxed), 8 * 4_000);
         drop(shard);

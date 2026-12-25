@@ -4252,7 +4252,37 @@ it unless told, the same load went on, twice with two workers and twice with
 four, at 2,987 MiB at the most.) Where a log comes up both ways, all
 of it is in its tables 7 in 100 later where it holds many small tables
 (twelve: 11.1 s for 10.1 to 10.4; 200: 11.1 s for 10.3 to 10.4) and a third
-sooner where it holds one large one (845 MB: 10.1 s for 15.1).
+sooner where it holds one large one (845 MB: 10.1 s for 15.1). The same
+log of twelve tables and four workers came up again three times of three
+after 14.1 to 14.4 s at 2,259 to 2,269 MiB, `/readyz` answering 200 after 5.1
+to 5.6 s of it.
+
+A start listens later than 1.0.2's does: once each table's workers have
+taken all but two segments of its log. The longest table's took 0.41 s where
+1.0.2's took 0.10 (twelve tables of requests of 4,000 rows), and 6.05 s for
+4.24 (one table of 3,043 MiB). Its line "replayed N wal segments ... in X s"
+says how long.
+
+**A table whose files the store refuses at a start** does not hold it. Its
+workers take segments of its log while they can; once the store's refusals
+hold them, the start goes on, and the rest of that table's log is read back
+after the server listens, two segments ahead of its workers, as the store
+takes its files again ("the rest of a log read back as the store took its
+table's files"). The requests in the rest are known from the start, so one
+that a sender sends again is answered as one taken, and not taken twice
+(`--remember-requests`). The table is not closed for want of requests while
+that goes on; a server stopped before then leaves the rest in the log, read
+back the next time the table is opened. A server of eight workers in 8 GiB,
+two tables sent requests of 4,000 rows and a third requests of 8,000 rows of
+900 bytes of letters each, the third refused from 10 s for 110 s and the
+server killed 40 s into that, listened 1.5 s after it was
+started again: it read 33 of the refused table's segments before it listened
+(1.83 s), and the other 30 over 97.5 s after, as the store took its files.
+The two other tables took 19,986 and 19,950 rows a second meanwhile, every
+acknowledged row was there once, and the server held 8,059 MiB at the most
+over both its lives. With ten tables of twelve refused (four workers, from
+15 s for 110 s, killed 40 s into that) it listened after 3.8 s, and the two
+others took 35,213 and 35,176 rows a second meanwhile.
 
 **Open: a log of very many tables.** Each table's first worker holds the rows
 read back for it, whatever the server counts, so a log of the rows of many

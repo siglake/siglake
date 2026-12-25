@@ -751,6 +751,21 @@ pub struct SegmentSender {
     refused: Arc<crate::sink::Refused>,
 }
 
+/// A [`SegmentSender`] held weakly ([`SegmentSender::weak`]).
+pub(crate) struct WeakSegmentSender {
+    tx: flume::WeakSender<Segment>,
+    metrics: Arc<Metrics>,
+    turns: Arc<Turns>,
+    refused: Arc<crate::sink::Refused>,
+}
+
+impl WeakSegmentSender {
+    /// The sender, while another is there.
+    pub(crate) fn upgrade(&self) -> Option<SegmentSender> {
+        Some(SegmentSender { tx: self.tx.upgrade()?, metrics: self.metrics.clone(), turns: self.turns.clone(), refused: self.refused.clone() })
+    }
+}
+
 impl SegmentSender {
     fn account(&self) {
         self.metrics.segments.fetch_add(1, Relaxed);
@@ -760,6 +775,13 @@ impl SegmentSender {
     /// Whether the store takes the files the segments become.
     pub(crate) fn refused(&self) -> &crate::sink::Refused {
         &self.refused
+    }
+
+    /// One that keeps nobody's workers waiting for it: the pipeline's
+    /// workers end when its other senders are gone, and it then sends
+    /// nothing.
+    pub(crate) fn weak(&self) -> WeakSegmentSender {
+        WeakSegmentSender { tx: self.tx.downgrade(), metrics: self.metrics.clone(), turns: self.turns.clone(), refused: self.refused.clone() }
     }
 
     /// How many segments wait in the queue now: none where nobody is left
