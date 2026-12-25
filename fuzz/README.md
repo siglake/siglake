@@ -65,11 +65,13 @@ How it ends, which its last two lines have in words too:
 |---|---|
 | 0 | every step ran, and nothing new was found |
 | 1 | every step ran, and something new was found |
-| 2 | nothing new was found, but a step did not run, was killed, could not run one of its cases, lost a worker, or did not notice the fault put there on purpose, which the first step asks about, or the findings could not be given to the other build (`again`): this is no pass |
+| 2 | nothing new was found, but a step did not run, was killed, could not run one of its cases, lost a worker, or did not notice the fault put there on purpose, which the first step asks about, or the findings could not be given to the other build (`again`): this is no pass. Also a night that refused before anything was begun (another run's processes there, an OUT that has a run, a program that does not run), whose one line says why |
 | 3 | something new was found, and a step did not run as it should |
 
 New is what is not on the list `--allowed` names, nor done by the build that
-`--beside` names too. The list is yours to begin, with the faults you know and
+`--beside` names too. The last line's "the other build does too" counts each
+finding that the other build gives again, also one that this build no longer
+gives again. The list is yours to begin, with the faults you know and
 leave (below): there is none here, and without one and without `--beside`
 everything that is found is new. A step on its own ends with 0, 1 and 2 by the same
 rules, but for the other build, and with 4 where a worker of it ended: it did
@@ -143,7 +145,12 @@ needs, beyond the above:
    `fuzz/Cargo.toml` takes `siglake` from `..` and the reader from `../query`,
    and `build.sh` copies `../query/Cargo.lock`. The repository holds the
    product's tree at the version to be tested, with this directory in it as
-   `fuzz/`.
+   `fuzz/`. The job below builds the targets alone: it neither brings the
+   tree up to date nor builds PROGRAMS, and tests what PROGRAMS holds, the
+   same each week until somebody changes it. Whoever keeps the job moves the
+   tree to the version to be tested and builds PROGRAMS from it (2) before the
+   night, and at each release puts that release's programs into the directory
+   `--beside` names.
 2. **The two builds.** PROGRAMS is a directory with `siglake` and
    `siglake-query` of that tree: `cargo build --release --locked` at the top
    and in `query/`, both programs copied into one directory. `--beside` names
@@ -165,7 +172,9 @@ needs, beyond the above:
    `OUT/found.json`'s `found` becomes one of the list as `{"name": "why it
    is left", "group": "^" + the group with its signs escaped + "$",
    "target": the row's "step"}`. A 1 without the last two lines is the
-   night's own error: its log says which.
+   night's own error: its log says which. The list has to be there before
+   the first night, if only empty: `echo '[]' > /srv/fuzz/known.json`.
+   Without it the night ends at once with an error, 1.
 8. **Programs**: Python 3.9 or later, `zstd`, `gzip`, `tar`, `sudo`,
    `systemd-run`, and the Rust toolchain of the tree's `rust-toolchain.toml`.
 9. **`test_ending.py`** after a change to the suite, not every week: it wants
@@ -176,9 +185,14 @@ needs, beyond the above:
 11. **The job.** The night takes 90 minutes, up to 25 more with `--beside`,
     and a step may run up to `--over`, 600 s, past its share: give it the
     machine for three hours. The targets are built first, a few minutes. As
-    a line of `crontab -e`, Sunday at 01:00, with the tree in `/srv/fuzz/tree`:
+    two lines of `crontab -e`, Sunday at 01:00, with the tree in
+    `/srv/fuzz/tree`. cron's own `PATH` is `/usr/bin:/bin`, where rustup's
+    `cargo` is not: the first line names the directory rustup put it in, here
+    for a user `fuzz` (cron does not expand `~` or `$HOME` there). Without it
+    `build.sh` ends with "cargo: not found" and no night begins.
 
     ```
+    PATH=/home/fuzz/.cargo/bin:/usr/local/bin:/usr/bin:/bin
     0 1 * * 0  cd /srv/fuzz/tree/fuzz && ./build.sh /srv/fuzz/target && cd drive && SIGLAKE_FUZZ_ROOT=/srv/fuzz/runs python3 night.py /srv/fuzz/programs /srv/fuzz/out/$(date +\%F) --allowed /srv/fuzz/known.json --decoders /srv/fuzz/target/$(uname -m)-unknown-linux-gnu/release/decoders --beside /srv/fuzz/last-release > /srv/fuzz/$(date +\%F).log 2>&1
     ```
 
@@ -188,7 +202,7 @@ needs, beyond the above:
     |---|---|
     | 0 | nothing |
     | 1 | each kind the last lines call new is given again by hand (below), on a quiet machine; a fault becomes an issue, or, where it is known and left, a row of the list |
-    | 2 | a step did not run in full: the last line names it and why, and `OUT/STEP.log` has what it said. Mend the cause (a held port, a full disk, the machine's memory, the suite) and run that step alone with `--only`. No pass, whatever was found |
+    | 2 | a step did not run in full: the last line names it and why, and `OUT/STEP.log` has what it said. Mend the cause (a held port, a full disk, the machine's memory, the suite) and run that step alone with `--only`. No pass, whatever was found. Or the night refused before it began anything, and its one line says why (below) |
     | 3 | both |
     | another | the night itself ended: 130 or 143 by a signal, 1 without its last two lines by an error. `OUT/found.json` has what it had found by then |
 
@@ -261,7 +275,9 @@ every time it was seen. `OUT/STEP.log` is what the step said as it went.
   again, and count as new. Run the driver, or the target, of the other build by
   hand. A fault that comes back in neither build counts as new too, since it
   was there once and may come only beside others: the last lines say "it came
-  back in neither build". A finding that could not be given again for an
+  back in neither build". One that the other build gives again and this one
+  no longer does is not new: it is counted with what "the other build does
+  too". A finding that could not be given again for an
   error (a port that is held, a reader of the other build that will not
   start on the table) counts as new, and the night says that `again` did not
   run, and why: status 2 or 3.
