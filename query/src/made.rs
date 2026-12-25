@@ -871,11 +871,13 @@ mod tests {
         let none = left(90);
         let why = rows(sql, &none, 1).await.0.expect_err("answered").to_string();
         assert!(why.contains("a step of the question was to make 96 MiB"), "{why}");
-        // There is room for one of them at a time.
+        // There is room for one of them at a time, and four parts that ask at once.
         let one = left(120);
-        let (got, plan) = rows(sql, &one, 4).await;
-        assert!(plan.contains("FewRows"), "{plan}");
-        assert_eq!(whole(&got.unwrap()), whole(&plain(sql).await));
+        let parts = (0..4).map(|at| format!("select value from range({}, {})", at * 6, at * 6 + 6)).collect::<Vec<_>>().join(" union all ");
+        let sql = sql.replace("range(0, 8)", &format!("({parts})"));
+        let (got, plan) = rows(&sql, &one, 4).await;
+        assert!(plan.contains("FewRows") && plan.contains("UnionExec"), "{plan}");
+        assert_eq!(whole(&got.unwrap()), whole(&plain(&sql).await));
         assert_eq!((one.promised(), one.refused()), (0, 0));
     }
 

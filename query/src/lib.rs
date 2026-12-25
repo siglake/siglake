@@ -2717,18 +2717,28 @@ mod tests {
         // So is each, whatever step of it was refused and in what words.
         let engine = of(1, 1);
         let held = another(&engine);
-        for _ in 0..20 {
-            let said = refused(engine.run_within(SQL, Within::default()).await);
-            assert!(said.contains("after the question had waited"), "{said}");
+        let sorted = "select max(r) as r from (select row_number() over (order by value % 1000, value) as r from range(0, 4000000))";
+        let joined = "select count(*) as n from range(0, 4000000) a join range(0, 4000000) b on a.value = b.value";
+        for sql in [SQL, sorted, joined, SQL, sorted, joined] {
+            let said = refused(engine.run_within(sql, Within::default()).await);
+            assert!(said.contains("after the question had waited"), "{sql}: {said}");
         }
         drop(held);
-        // It holds nothing as it waits, and is answered when there is room.
+        // It holds nothing as it waits, and is answered when there is room. It
+        // stands in no line before a task of it that is slow to end has.
         let engine = of(1, 60_000);
         let held = another(&engine);
+        *engine.held_after.lock().unwrap() = Some((1 << 20, Duration::from_secs(3600)));
         let asked = tokio::spawn({
             let engine = engine.clone();
             async move { engine.run_within(SQL, Within::default()).await }
         });
+        while (engine.memory_waited().replies, engine.waits_for_memory().0) == (0, 0) && !asked.is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!((engine.memory_waited().replies, engine.waits_for_memory().0), (1, 0));
+        *engine.held_after.lock().unwrap() = None;
+        engine.held_no_longer.notify_one();
         while engine.waits_for_memory().0 == 0 {
             if asked.is_finished() {
                 panic!("it did not wait: {:?}, {:?}", asked.await.unwrap().map(|answer| answer.stats), engine.waits_for_memory());

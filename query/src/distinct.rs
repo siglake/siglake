@@ -800,15 +800,16 @@ mod tests {
         let refused = (0..4_000_000u32).step_by(8000).find(|from| set.update_batch(&[ids(*from..*from + 8000)], &[0; 8000], None, 1).is_err());
         assert!(refused.is_some_and(|at| at > 2_000_000), "{refused:?}");
         assert!(set.table.capacity() as u64 * 8 <= 40 * MIB, "{}", set.table.capacity());
-        // Some ten pairs of so many groups have the same 32 bits for a hash.
+        // What has the same 32 bits for a hash is told by its group and by its value.
         let left = Left::of(0, 0, 32 * MIB, || 0, || {});
         let mut set = Found::of(&DataType::FixedSizeBinary(4), &left).unwrap();
-        let groups: Vec<usize> = (0..300_000).collect();
-        for groups in groups.chunks(8000) {
-            let same: ArrayRef = Arc::new(FixedSizeBinaryArray::try_from_iter(groups.iter().map(|_| [7u8; 4])).unwrap());
-            set.update_batch(&[same], groups, None, groups[groups.len() - 1] + 1).unwrap();
+        set.update_batch(&[ids(0..10)], &[0; 10], None, 2).unwrap();
+        set.grow(5, 0).unwrap();
+        let hash = set.hash(0, &[7; 4]);
+        for (group, value) in [(0, [7; 4]), (1, [7; 4]), (1, [8; 4]), (0, [7; 4]), (1, [7; 4])] {
+            set.found(group, &value, hash).unwrap();
         }
-        assert!(set.evaluate(EmitTo::All).unwrap().as_primitive::<arrow::datatypes::Int64Type>().values().iter().all(|count| *count == 1));
+        assert_eq!(set.evaluate(EmitTo::All).unwrap().as_primitive::<arrow::datatypes::Int64Type>().values(), &[11, 2]);
     }
 
     #[test]
