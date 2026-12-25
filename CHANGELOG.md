@@ -62,9 +62,9 @@
   and 172,079 of one busy table, for 188,010. Very many tables are spread over
   servers (`--max-tables`): 60 went on in 3 GiB, 100 did not. And the bound
   costs where there is memory to spare: eight workers in 16 GiB took one
-  table at 1,203,020 to 1,243,190 rows a second, where 1.0.2 took 1,349,857
-  and 1,367,381 (9 in 100 less); told `--ingest-memory-mb 0`, 1,374,903 and
-  1,366,021. New in `/metrics`:
+  table at 1,166,051 to 1,183,095 rows a second, where 1.0.2 took 1,346,816
+  to 1,367,381 (13 in 100 less); told `--ingest-memory-mb 0`, 1,347,296.
+  New in `/metrics`:
   `siglake_memory_short`, `siglake_batches_held_bytes`,
   `siglake_batches_cut_by_memory`, `siglake_batches_waiting`,
   `siglake_batches_waited_ns`, `siglake_merge_need_bytes` and
@@ -143,17 +143,12 @@
   tables of logs and one of traces), was ended after 64.5 s. Now `siglake
   ingest` with a log puts them in `merge-scratch` in the log's directory
   (`--wal-dir`) unless told otherwise. The same load went on for its three
-  minutes twice, at 2,404 and 2,423 MiB, and so did three tables of logs,
-  traces and metrics of mixed kinds, at 2,546 and 2,361 MiB, with as many rows
-  a second as before. Folds put by there too: up to 8 GiB, or half of that disk where
+  minutes twice, at 2,304 and 2,337 MiB, and so did three tables of logs,
+  traces and metrics of mixed kinds, at 2,308 MiB both times. What a merge
+  puts by there is counted as memory all the same, as where it is held in
+  memory. Folds put by there too: up to 8 GiB, or half of that disk where
   that is less (`--merge-fold-room-mib`). The compactor, and a server without
   a log, put them where they did; `--scratch-dir none` holds them in memory.
-  **Open:** a merge that puts by on a disk is counted as needing less memory,
-  and one load holds more than that: one worker in 3 GiB told
-  `--ingest-threads 2` and sent rows of 900 letters at random went on for
-  three minutes with the scratch in a `/tmp` in memory, twice, and is ended
-  with it on the log's disk, three times of three, after 55 to 130 s.
-  `--ingest-memory-mb 1536` holds one worker sent them.
 - **A server that is told to stop says what it waits for, and begins no
   merge.** A stop waits for the merge a table has under way, which takes
   seconds and for rows whose words are mostly their own minutes, and in

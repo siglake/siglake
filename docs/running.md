@@ -60,14 +60,9 @@ prototype's repository, before the code moved here.
   is then memory of the process's: with `/tmp` held in memory, a server of
   four workers in 3 GiB sent long stack traces as fast as it took them was
   ended after 64.5 s, and with them on the disk of its log went on for three
-  minutes, twice. A merge that puts by on a disk is counted as needing less
-  memory, and one load holds more than that: one worker in 3 GiB told
-  `--ingest-threads 2`, sent rows of letters at random (below, "What it does
-  not hold"), went on with the merges' scratch in a `/tmp` in memory, twice,
-  and was ended with it on the disk of its log three times of three, after 55
-  to 130 s. With `--ingest-memory-mb 1536` one worker sent them went on,
-  twice (its threads for requests not told). Folds put by there too: up to
-  8 GiB, or half of the disk where that is less (`--merge-fold-room-mib`).
+  minutes, twice. What a merge puts by there is counted as memory all the
+  same, as where it is held in memory. Folds put by there too: up to 8 GiB,
+  or half of the disk where that is less (`--merge-fold-room-mib`).
 - **A Postgres database for the catalog** (`SIGLAKE_CATALOG`), when there is
   more than one table. It holds a row a table (the two tables Iceberg's JDBC
   catalog keeps, and one of siglake's own that says which program keeps each
@@ -2283,7 +2278,7 @@ table, and the most the process held:
 
 | sent | workers | the default | `--ingest-memory-mb 1536` |
 |---|---|---|---|
-| three tables of logs whose rows are 900 letters at random, 8,000 a request | 1 | ended after 1 s; told `--ingest-threads 2` too, three times of three, after 55 to 130 s | 64,902 and 65,702; 2,919 and 2,837 MiB |
+| three tables of logs whose rows are 900 letters at random, 8,000 a request | 1 | ended after 1 s; told `--ingest-threads 2`, it went on three times of three, 113,802 to 120,438 and 2,851 MiB | 64,902 and 65,702; 2,919 and 2,837 MiB |
 | the same | 2 | ended twice, within 1 s | 65,137 to 66,737; 2,840 MiB |
 | the same | 4 | ended twice, within 1 s | 67,537 to 68,667; 2,886 MiB |
 | the same | 16 | ended within 1 s | with 1024: 55,912 to 58,313; 2,826 MiB |
@@ -2309,9 +2304,9 @@ each table:
 
 The default costs where there is memory to spare too: in 16 GiB a server of
 eight workers, sent one table as fast as it took it, a minute each, took
-1,203,020, 1,239,909, 1,235,028 and 1,243,190 rows a second, where 1.0.2 took
-1,349,857 and 1,367,381 (9 in 100 less), and told `--ingest-memory-mb 0`,
-1,374,903 and 1,366,021. One request that is much
+1,166,051, 1,176,934, 1,178,134 and 1,183,095 rows a second, where 1.0.2 took
+1,346,816, 1,349,857, 1,356,659 and 1,367,381 (13 in 100 less), and told
+`--ingest-memory-mb 0`, 1,347,296. One request that is much
 more in its columns than it was sent as ("A request that is more than one
 file"), a batch of one row of a hundred megabytes, or a merge of files with
 very long strings may need more than the quarter that is left by themselves.
