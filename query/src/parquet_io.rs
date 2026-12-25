@@ -143,6 +143,18 @@ struct HeldFooter {
     asked: u64,
 }
 
+impl HeldFooter {
+    /// The bytes in memory of the forms a scan reads.
+    fn scanned(&self) -> usize {
+        self.whole.get().map_or(0, |(_, bytes)| *bytes) + self.views.iter().map(|(_, _, bytes)| bytes).sum::<usize>()
+    }
+
+    /// The bytes it is kept packed in.
+    fn kept(&self) -> usize {
+        self.packed.as_ref().map_or(0, |packed| packed.len())
+    }
+}
+
 /// The ways a footer is kept as scans by key read it: a scan mostly reads
 /// every row group that has a copy from the copy, whatever its keys.
 const VIEWS_KEPT: usize = 2;
@@ -253,9 +265,11 @@ impl Footers {
         shape
     }
 
-    /// The footers held as a scan reads them.
-    pub fn held(&self) -> usize {
-        self.held.lock().expect("footer cache").values().filter(|footer| footer.whole.initialized()).count()
+    /// The footers held as a scan reads them, and the bytes of all that is held:
+    /// what [`Footers::asked`] says of each, without a list of them.
+    pub fn held(&self) -> (usize, u64) {
+        let held = self.held.lock().expect("footer cache");
+        held.values().fold((0, 0), |(footers, bytes), footer| (footers + usize::from(footer.whole.initialized()), bytes + (footer.scanned() + footer.kept()) as u64))
     }
 
     /// The footers kept packed, and their bytes.
@@ -268,13 +282,7 @@ impl Footers {
     /// the form a scan reads, and the bytes it is kept packed in.
     pub fn asked(&self) -> Vec<(u64, Path, usize, usize)> {
         let held = self.held.lock().expect("footer cache");
-        held.iter()
-            .map(|(path, footer)| {
-                let views: usize = footer.views.iter().map(|(_, _, bytes)| bytes).sum();
-                (footer.asked, path.clone(), footer.whole.get().map_or(0, |(_, bytes)| *bytes) + views, footer.packed.as_ref().map_or(0, |packed| packed.len()))
-            })
-            .filter(|(_, _, whole, packed)| whole + packed > 0)
-            .collect()
+        held.iter().map(|(path, footer)| (footer.asked, path.clone(), footer.scanned(), footer.kept())).filter(|(_, _, whole, packed)| whole + packed > 0).collect()
     }
 
     /// Let go of the footers of the data files `keep` does not want. They
@@ -1921,8 +1929,9 @@ mod tests {
         while footers.packed().0 == 0 {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
-        assert_eq!((footers.held(), footers.packed().0, footers.read.load(Relaxed)), (1, 1, 1));
+        assert_eq!((footers.packed().0, footers.read.load(Relaxed)), (1, 1));
         let (_, _, whole, packed) = footers.asked().pop().unwrap();
+        assert_eq!(footers.held(), (1, (whole + packed) as u64));
         assert!(packed * 4 < whole, "{packed} bytes packed of {whole}");
         // Its size was counted when it was made and is said the same after.
         assert_eq!((whole, footers.asked().pop().unwrap().2), (first.memory_size(), whole));
@@ -1936,7 +1945,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
         let gone = footers.hold_packed(|_| true);
-        assert_eq!((footers.held(), footers.packed().0), (0, 1));
+        assert_eq!((footers.held(), footers.packed().0), ((0, packed as u64), 1));
         assert!(footers.held.try_lock().is_ok() && Arc::strong_count(&first) == 2, "freed under the cache's lock");
         drop(gone);
         assert_eq!(Arc::strong_count(&first), 1);
@@ -1944,7 +1953,7 @@ mod tests {
         let again = footers.get(&store, &path, size).await.unwrap();
         // Made again, its size is counted again: not what the first took.
         assert_eq!(footers.asked().pop().unwrap().2, again.memory_size());
-        assert_eq!((footers.read.load(Relaxed), footers.unpacked.load(Relaxed), footers.held()), (1, 1, 1));
+        assert_eq!((footers.read.load(Relaxed), footers.unpacked.load(Relaxed), footers.held().0), (1, 1, 1));
         assert!(!Arc::ptr_eq(&first, &again));
         assert_eq!(again.file_metadata().num_rows(), 1000);
         // Either way it says what its rows hold, and that any number of
@@ -1981,7 +1990,7 @@ mod tests {
         // cache's lock as well, both its forms.
         assert_eq!(Arc::strong_count(&again), 2);
         let gone = footers.retain(|_| false);
-        assert_eq!((footers.held(), footers.packed().0), (0, 0));
+        assert_eq!((footers.held().0, footers.packed().0), (0, 0));
         assert!(footers.held.try_lock().is_ok() && Arc::strong_count(&again) == 2, "freed under the cache's lock");
         drop(gone);
         assert_eq!(Arc::strong_count(&again), 1);
@@ -1997,7 +2006,7 @@ mod tests {
         // Read whole, nothing is kept packed and letting go lets go of all.
         let whole = Footers::new(1 << 10);
         whole.get(&store, &path, size).await.unwrap();
-        assert_eq!((whole.held(), whole.packed().0), (1, 0));
+        assert_eq!((whole.held().0, whole.packed().0), (1, 0));
         drop(whole.hold_packed(|_| true));
         assert!(whole.asked().is_empty());
     }
@@ -2802,10 +2811,10 @@ mod tests {
         // footer: nothing is asked of the store, and no footer is held.
         gone.let_go(None);
         assert!(footers.get(&of_gone, &path, bytes.len() as u64).await.is_err());
-        assert_eq!((footers.held(), footers.read.load(Relaxed), reads.gets.load(Relaxed)), (0, 0, 0));
+        assert_eq!((footers.held().0, footers.read.load(Relaxed), reads.gets.load(Relaxed)), (0, 0, 0));
         // A scan of another reading asks for it, and has it read.
         let footer = footers.get(&of_next, &path, bytes.len() as u64).await.unwrap();
-        assert_eq!((footers.held(), footers.read.load(Relaxed), footer.num_row_groups() > 0), (1, 1, true));
+        assert_eq!((footers.held().0, footers.read.load(Relaxed), footer.num_row_groups() > 0), (1, 1, true));
         // It is held from then on, and no one's asking reads it again:
         // the scan of the reading let go of has it as any has.
         let asked = reads.gets.load(Relaxed);

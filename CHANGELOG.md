@@ -53,6 +53,15 @@
   0.5 s. What it costs is that the files' own figures, and reading the other
   columns only where the first holds, are of no use to what is asked of such a
   column.
+- **A question over many files is planned sooner.** 1.0.2 took some microsecond
+  longer than 1.0.1 for each file in a question's range (`max(body)` over 4,096
+  files 12.2 ms where it took 7.8), for what a question says of the bytes it is
+  planned to read, and for what is held of its files being listed at the end of
+  the one before. The bytes are said from what is found once in each file, and
+  files whose footers are held are gone through many to a task. The same takes
+  3.1 ms, the newest ten rows 4.6 where 1.0.2 took 14.9 and 1.0.1 10.5, and a
+  count of the rows with a word 5.7 where they took 8.0 and 6.3. A question
+  over few of a table's files is planned in the time of those few, as before.
 - **Steps that double are planned quickly.** Six and eight steps of `case when
   a > 1 then a + 1 else a end` over a table of two files, asked for the least,
   took 27 and 350 ms to plan in 1.0.2 and 21 and 272 in 1.0.1. They take 2.2

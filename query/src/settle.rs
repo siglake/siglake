@@ -273,6 +273,12 @@ impl Settling {
         // lists are those of the form a scan reads.
         let mut held: Vec<(u64, usize, bool, object_store::path::Path, usize, usize, usize)> = Vec::new();
         let tables = self.registry.all();
+        // Mostly it is within them, and then nothing need be listed: of the
+        // 4,096 files of a table that is most of what a settling takes, beside
+        // the next question.
+        if tables.iter().map(|(_, table)| table.indexes.held().1 as u64 + table.footers.held().1).sum::<u64>() <= self.metadata_cache_bytes {
+            return Parted::default();
+        }
         for (n, (_, table)) in tables.iter().enumerate() {
             held.extend(table.indexes.asked().into_iter().map(|(asked, path, bytes, blocks, lists)| (asked, n, true, path, bytes, blocks, lists)));
             held.extend(table.footers.asked().into_iter().map(|(asked, path, whole, packed)| (asked, n, false, path, whole + packed, 0, whole)));

@@ -1510,7 +1510,7 @@ impl Engine {
                 json!({
                     "directories": directories, "directory_bytes": directory_bytes, "directory_bytes_stored": stored, "directories_in_runs": in_runs, "list_bytes": list_bytes,
                     "index_row_groups": groups, "blocks": blocks, "first_term_bytes": first_term_bytes, "listed_terms": listed, "listed_term_bytes": listed_term_bytes,
-                    "footers": table.footers.held(), "footer_bytes": footer_bytes, "footer_bytes_without_pages": footer_bytes_without_pages,
+                    "footers": table.footers.held().0, "footer_bytes": footer_bytes, "footer_bytes_without_pages": footer_bytes_without_pages,
                     "footers_packed": footers_packed, "footer_packed_bytes": footer_packed_bytes,
                     "row_groups": row_groups, "column_chunks": column_chunks, "pages": pages,
                 }),
@@ -1539,6 +1539,7 @@ impl Engine {
         let mut tables = serde_json::Map::new();
         for (name, table) in &self.tables() {
             let (index_files, directory_bytes) = table.indexes.held();
+            let (footers_held, footer_bytes) = table.footers.held();
             let (work, index, packs) = (&table.work, &table.indexes.work, &table.packs.work);
             tables.insert(
                 name.clone(),
@@ -1585,8 +1586,8 @@ impl Engine {
                     "tally_us": packs.tally_ns.load(Relaxed) / 1000,
                     "pack_terms_us": packs.terms_ns.load(Relaxed) / 1000,
                     "footers_read": table.footers.read.load(Relaxed),
-                    "footers_held": table.footers.held(),
-                    "footer_bytes": table.footers.asked().iter().map(|held| (held.2 + held.3) as u64).sum::<u64>(),
+                    "footers_held": footers_held,
+                    "footer_bytes": footer_bytes,
                     "footers_unpacked": table.footers.unpacked.load(Relaxed),
                     "footer_pack_us": table.footers.pack_ns.load(Relaxed) / 1000,
                     "footer_unpack_us": table.footers.unpack_ns.load(Relaxed) / 1000,

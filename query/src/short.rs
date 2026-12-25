@@ -1160,11 +1160,11 @@ pub(crate) mod tests {
                     tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                 }
                 drop(table.footers.hold_packed(|_| true));
-                assert_eq!((table.footers.held(), table.footers.packed().0), (0, 1));
+                assert_eq!((table.footers.held().0, table.footers.packed().0), (0, 1));
             }
             let (answer, _) = answered(&engine, sql).await;
             assert_eq!(&answer, wanted, "from a footer that was packed: {sql}");
-            assert!(engine.tables().iter().all(|(_, table)| table.footers.held() == 1), "{sql}");
+            assert!(engine.tables().iter().all(|(_, table)| table.footers.held().0 == 1), "{sql}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
