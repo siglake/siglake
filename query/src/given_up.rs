@@ -320,7 +320,7 @@ impl Watch {
 
     /// The questions under way, those that are over with tasks at work still
     /// among them.
-    fn under_way(&self) -> Vec<Arc<Question>> {
+    pub(crate) fn under_way(&self) -> Vec<Arc<Question>> {
         let mut questions = self.questions.lock().expect("the questions watched");
         questions.retain(|question| question.strong_count() > 0);
         questions.iter().filter_map(Weak::upgrade).collect()

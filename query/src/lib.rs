@@ -2219,6 +2219,10 @@ impl Engine {
         let mut mine = self.mine();
         // When it was refused first, and how often it was begun again since.
         let (mut first, mut again, mut wanted) = (None, 0, turns::Holds::default());
+        // The question as it was last begun: watched until its asker is told
+        // and what it held is back, below, and not counted back by the watch
+        // before that ([`given_up`]).
+        let mut last = None;
         let answer = loop {
             let (question, began) = (self.watch.begin(), asked.elapsed());
             question.counts(&mine.own());
@@ -2232,7 +2236,10 @@ impl Engine {
             if let (Ok(answer), 1..) = (&mut answer, again) {
                 answer.stats["waited_for_memory_ms"] = json!(began.as_secs_f64() * 1e3);
             }
-            let Err(Unanswered::Memory(why)) = answer else { break answer };
+            let Err(Unanswered::Memory(why)) = answer else {
+                last = Some(question);
+                break answer;
+            };
             // Refused, while others hold much: they are waited for, and it is
             // begun again ([`turns`]).
             let had = turns::Holds { counted: mine.own().most() as u64, taken: question.had() }.at_least(wanted);
@@ -2240,6 +2247,7 @@ impl Engine {
             let said = why.to_string();
             let for_others = (mine.own().was_refused() || held::is_of_all(&said)) && !said.starts_with(TOO_MUCH_TEXT);
             if !for_others || first.is_none() && !self.turns.is_much(others) {
+                last = Some(question);
                 break Err(Unanswered::Memory(why));
             }
             let first = *first.get_or_insert_with(tokio::time::Instant::now);
@@ -2271,6 +2279,7 @@ impl Engine {
                 mine.back(until).await;
             }
         }
+        drop(last);
         answer
     }
 
@@ -2802,6 +2811,19 @@ mod tests {
             Err(Unanswered::Memory(why)) => assert!(why.to_string().contains("refused by the last rule"), "{why}"),
             other => panic!("{:?}", other.map(|answer| answer.stats)),
         }
+    }
+
+    /// A question that is refused is watched until its asker is told and what
+    /// it held is back: until then the watch does not count what it held as
+    /// back, though no task of it is left.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_refused_is_watched_until_its_asker_is_told() {
+        let engine = Engine::with_catalog(&[], &Options { memory_full_bytes: 1 << 30, ..Options::default() }, None).unwrap();
+        let watched = std::sync::Mutex::new(None);
+        let said = engine.run_known("select length(repeat('x', 20000000)) as n from range(0, 3)", Within::default(), &|_| *watched.lock().unwrap() = Some(engine.watch.under_way().len())).await;
+        assert!(matches!(said, Err(Unanswered::Memory(_))), "{:?}", said.map(|answer| answer.stats));
+        assert_eq!(*watched.lock().unwrap(), Some(1));
+        assert!(engine.watch.under_way().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
