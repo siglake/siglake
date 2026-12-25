@@ -603,11 +603,18 @@ const NAMES_TABLES: [&str; 3] = ["siglake_query_table_version", "siglake_query_t
 /// lines that name tables ([`NAMES_TABLES`]) are left out unless `tables`,
 /// and a comment says that they are: a reader with tokens says them to a
 /// token for every workspace, as it does what else it says of its tables
-/// ([`OF_ITSELF`]).
-fn prometheus(engine: &Engine, served: &Served, tables: bool) -> String {
+/// ([`OF_ITSELF`]). Those of parts answered for peers are said where it
+/// `answers` them, and those of parts asked of them where it asks: a
+/// reader told of no peer says what a reader without peers said before
+/// there were any.
+fn prometheus(engine: &Engine, served: &Served, tables: bool, answers: bool) -> String {
     use std::fmt::Write;
     let mut text = siglake::version::metric("siglake_query");
     questions(served, &mut text);
+    if answers {
+        answered_for_peers(served, &mut text);
+        let _ = writeln!(text, "siglake_query_versions_for_parts_bytes {}", engine.versions_for_parts());
+    }
     let ((user, sys), (gets, bytes)) = (siglake::metrics::cpu_seconds(), engine.reads.snapshot());
     let _ = writeln!(text, "siglake_query_cpu_user_s {user}");
     let _ = writeln!(text, "siglake_query_cpu_sys_s {sys}");
@@ -616,23 +623,24 @@ fn prometheus(engine: &Engine, served: &Served, tables: bool) -> String {
     let _ = writeln!(text, "siglake_query_store_bytes {bytes}");
     // The readers this one asks for parts of its questions ([`crate::asking`]): how many a
     // question asked now would be asked of, and the lookups of their name that gave no
-    // answer. Noughts for a reader that asks nobody.
-    let (at_hand, lookups_failed) = engine.peers_counted();
-    let _ = writeln!(text, "siglake_query_peers_at_hand {at_hand}");
-    let _ = writeln!(text, "siglake_query_peers_lookups_failed {lookups_failed}");
-    // And what it has asked of them: the questions it asked in parts, the parts of those that
-    // it asked of peers, those of them it ran in the peer's place, and those that were lost
-    // when some of their rows had been taken, each the failure of its question as it was
-    // asked in parts.
-    let [in_parts, asked, run_here, lost] = engine.parts_asked();
-    let _ = writeln!(text, "siglake_query_questions_in_parts {in_parts}");
-    let _ = writeln!(text, "siglake_query_parts_asked {asked}");
-    let _ = writeln!(text, "siglake_query_parts_run_here {run_here}");
-    let _ = writeln!(text, "siglake_query_parts_lost {lost}");
-    for (why, parts) in engine.parts_not_given() {
-        let _ = writeln!(text, "siglake_query_parts_not_given{{why=\"{why}\"}} {parts}");
+    // answer.
+    if engine.asks_peers() {
+        let (at_hand, lookups_failed) = engine.peers_counted();
+        let _ = writeln!(text, "siglake_query_peers_at_hand {at_hand}");
+        let _ = writeln!(text, "siglake_query_peers_lookups_failed {lookups_failed}");
+        // And what it has asked of them: the questions it asked in parts, the parts of those
+        // that it asked of peers, those of them it ran in the peer's place, and those that were
+        // lost when some of their rows had been taken, each the failure of its question as it
+        // was asked in parts.
+        let [in_parts, asked, run_here, lost] = engine.parts_asked();
+        let _ = writeln!(text, "siglake_query_questions_in_parts {in_parts}");
+        let _ = writeln!(text, "siglake_query_parts_asked {asked}");
+        let _ = writeln!(text, "siglake_query_parts_run_here {run_here}");
+        let _ = writeln!(text, "siglake_query_parts_lost {lost}");
+        for (why, parts) in engine.parts_not_given() {
+            let _ = writeln!(text, "siglake_query_parts_not_given{{why=\"{why}\"}} {parts}");
+        }
     }
-    let _ = writeln!(text, "siglake_query_versions_for_parts_bytes {}", engine.versions_for_parts());
     let held = engine.questions_memory();
     let _ = writeln!(text, "siglake_query_questions_memory_bytes {held}");
     let _ = writeln!(text, "siglake_query_questions_memory_limit_bytes {}", engine.questions_memory_limit());
@@ -749,9 +757,22 @@ fn questions(served: &Served, text: &mut String) {
     let _ = writeln!(text, "siglake_query_questions_out_of_memory {}", served.out_of_memory.load(Relaxed));
     let _ = writeln!(text, "siglake_query_questions_refused {}", served.refused.load(Relaxed));
     let _ = writeln!(text, "siglake_query_workspace_questions_refused {}", served.workspaces_refused.load(Relaxed));
-    // The parts of other readers' questions among those ([`crate::asking`]): each is one of
-    // the questions counted above as well, but those that did not bear the deployment's
-    // secret, which were begun as nothing.
+    let _ = writeln!(text, "# TYPE siglake_query_question_seconds histogram");
+    for (bound, count) in WITHIN_SECS.iter().zip(within) {
+        let _ = writeln!(text, "siglake_query_question_seconds_bucket{{le=\"{bound}\"}} {count}");
+    }
+    let _ = writeln!(text, "siglake_query_question_seconds_bucket{{le=\"+Inf\"}} {ended}");
+    let _ = writeln!(text, "siglake_query_question_seconds_sum {seconds}");
+    let _ = writeln!(text, "siglake_query_question_seconds_count {ended}");
+}
+
+/// The lines about parts of other readers' questions ([`crate::asking`]),
+/// of a reader that answers them: those among its questions, each one of
+/// the questions counted in [`questions`] as well, and the requests for
+/// them that were not let in, which are counted nowhere else. A reader
+/// that answers none has none of these lines.
+fn answered_for_peers(served: &Served, text: &mut String) {
+    use std::fmt::Write;
     let _ = writeln!(text, "siglake_query_parts_under_way {}", served.parts_under_way.load(Relaxed));
     let _ = writeln!(text, "siglake_query_parts_for_peers {}", served.parts.load(Relaxed));
     let _ = writeln!(text, "siglake_query_parts_refused {}", served.parts_refused.load(Relaxed));
@@ -760,13 +781,6 @@ fn questions(served: &Served, text: &mut String) {
     for (why, count) in NotLetIn::ALL.iter().zip(&served.unopened.refused) {
         let _ = writeln!(text, "siglake_query_peer_requests_refused{{why=\"{}\"}} {}", why.name(), count.load(Relaxed));
     }
-    let _ = writeln!(text, "# TYPE siglake_query_question_seconds histogram");
-    for (bound, count) in WITHIN_SECS.iter().zip(within) {
-        let _ = writeln!(text, "siglake_query_question_seconds_bucket{{le=\"{bound}\"}} {count}");
-    }
-    let _ = writeln!(text, "siglake_query_question_seconds_bucket{{le=\"+Inf\"}} {ended}");
-    let _ = writeln!(text, "siglake_query_question_seconds_sum {seconds}");
-    let _ = writeln!(text, "siglake_query_question_seconds_count {ended}");
 }
 
 /// What a request of HTTP/1.0 for CSV or an Arrow stream is told (400, of
@@ -2164,6 +2178,9 @@ impl Endpoint {
     /// The lines of `/metrics` about the threads that parts are answered
     /// with, of a reader that has some.
     fn threads_counted(&self) -> String {
+        if self.peers.get().is_none() {
+            return String::new();
+        }
         let threads = self.parts_on.get().map_or(0, |parts| parts.metrics().num_workers());
         format!("siglake_query_parts_threads {threads}\nsiglake_query_parts_left_at_work {}\n", self.parts_at_work.left())
     }
@@ -2302,7 +2319,7 @@ where
         // tables, which are for whoever may be told of every workspace.
         (&Method::GET, "/metrics") => {
             let tables = of_itself(tokens.as_deref(), request.headers().get(hyper::header::AUTHORIZATION).map(|value| value.as_bytes())).is_ok();
-            reply(StatusCode::OK, "text/plain; version=0.0.4", prometheus(&engine, &served, tables) + &endpoint.at_work.counted() + &endpoint.threads_counted() + &endpoint.allowed().counted("siglake_query") + &endpoint.mcp.counted(&endpoint))
+            reply(StatusCode::OK, "text/plain; version=0.0.4", prometheus(&engine, &served, tables, peers.is_some()) + &endpoint.at_work.counted() + &endpoint.threads_counted() + &endpoint.allowed().counted("siglake_query") + &endpoint.mcp.counted(&endpoint))
         }
         (&Method::GET, "/held") => diagnosed(&endpoint, "application/json", move || engine.held().to_string()).await,
         (&Method::GET, "/heap") => diagnosed(&endpoint, "text/plain", || siglake::heap::sites(80)).await,
@@ -2838,6 +2855,7 @@ mod tests {
     pub(super) fn metric(endpoint: &Endpoint, name: &str) -> u64 {
         let mut text = String::new();
         questions(&endpoint.served, &mut text);
+        answered_for_peers(&endpoint.served, &mut text);
         text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok()).unwrap_or_else(|| panic!("{name} in {text}"))
     }
 
@@ -3027,7 +3045,7 @@ mod tests {
         }
         // Nothing is on its way back, and no wait was given up.
         settled(&endpoint).await;
-        let told = super::prometheus(&endpoint.engine, &endpoint.served, true);
+        let told = super::prometheus(&endpoint.engine, &endpoint.served, true, false);
         assert!(told.contains("siglake_query_questions_memory_returning_bytes 0\n") && told.contains("siglake_query_questions_memory_not_back 0\n") && told.contains("siglake_query_questions_memory_replies_waited "), "{told}");
         let waited = endpoint.engine.memory_waited();
         assert_eq!((endpoint.engine.questions_memory_returning(), waited.not_back), (0, 0), "{waited:?}");
@@ -3111,7 +3129,7 @@ mod tests {
         assert!(said.len() > 2 && as_long(began), "{} lines, the last after {:?}", said.len(), began.elapsed());
         let waited = endpoint.engine.memory_waited();
         assert!((waited.seconds - 5.0 * slow.as_secs_f64()).abs() < slow.as_secs_f64() / 2.0 && waited.not_back == 0, "{waited:?}");
-        let told = super::prometheus(&endpoint.engine, &endpoint.served, true);
+        let told = super::prometheus(&endpoint.engine, &endpoint.served, true, false);
         assert!(told.contains("siglake_query_questions_memory_replies_waited 5\n"), "{told}");
         // Held for longer than the question may take: the reply waits until
         // the question's time is over and no longer, and says what the
@@ -3265,7 +3283,7 @@ mod tests {
         // The most they held is remembered, and is within what they might.
         let (limit, peak) = (endpoint.engine.questions_memory_limit(), endpoint.engine.questions_memory_peak());
         assert!(limit == 8 << 20 && peak > 0 && peak <= limit, "{peak} of {limit}");
-        let told = super::prometheus(&endpoint.engine, &endpoint.served, true);
+        let told = super::prometheus(&endpoint.engine, &endpoint.served, true, false);
         assert!(told.contains(&format!("siglake_query_questions_memory_limit_bytes {limit}\n")) && told.contains(&format!("siglake_query_questions_memory_peak_bytes {peak}\n")), "{told}");
         let (status, reply) = whole(&endpoint, &apart(1000)).await;
         assert_eq!((status, &reply["rows"]), (StatusCode::OK, &json!([{"n": 1000}])), "{reply}");
@@ -3819,16 +3837,16 @@ mod tests {
         assert!(served.place(std::slice::from_ref(&name), &held_to).is_err());
         // Without the tables' lines no workspace is named; how many were
         // told to come back is one number.
-        let open = prometheus(&engine, &served, false);
+        let open = prometheus(&engine, &served, false, false);
         assert!(!open.contains("workspace=") && !open.contains("fake_metric") && open.contains("\nsiglake_query_workspace_questions_refused 1\n"), "{open}");
         // With them the name is on one line, as a label's value is written.
-        let all = prometheus(&engine, &served, true);
+        let all = prometheus(&engine, &served, true, false);
         assert!(all.contains("\nsiglake_query_workspace_questions_under_way{workspace=\"x\\\"} 1\\nfake_metric 1\\n#\"} 1\n"), "{all}");
         assert!(!all.lines().any(|line| line.starts_with("fake_metric")), "{all}");
         // Let go, the name is kept nowhere.
         drop(place);
         assert!(served.placed.lock().unwrap().is_empty());
-        assert!(!prometheus(&engine, &served, true).contains("workspace="));
+        assert!(!prometheus(&engine, &served, true, false).contains("workspace="));
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -3872,9 +3890,13 @@ mod tests {
             assert!(text.lines().any(|l| l == line), "{line} in {text}");
         }
         assert!(text.contains("siglake_query_questions_out_of_time 0\nsiglake_query_questions_out_of_memory 0\nsiglake_query_questions_refused 1\n"), "{text}");
-        // None of them was a part of another reader's question.
-        assert!(text.contains("siglake_query_parts_under_way 0\nsiglake_query_parts_for_peers 0\nsiglake_query_parts_refused 0\nsiglake_query_parts_refused_without_secret 0\n"), "{text}");
-        assert_eq!(text.lines().count(), 12 + 1 + NotLetIn::ALL.len() + WITHIN_SECS.len() + 3);
+        // As many lines as a reader without peers said before there were any.
+        assert_eq!(text.lines().count(), 8 + WITHIN_SECS.len() + 3, "{text}");
+        // None of them was a part of another reader's question, as a reader that answers parts says.
+        let mut parts = String::new();
+        answered_for_peers(&served, &mut parts);
+        assert!(parts.starts_with("siglake_query_parts_under_way 0\nsiglake_query_parts_for_peers 0\nsiglake_query_parts_refused 0\nsiglake_query_parts_refused_without_secret 0\n"), "{parts}");
+        assert_eq!(parts.lines().count(), 4 + 1 + NotLetIn::ALL.len(), "{parts}");
         // A part of another reader's question that had no answer: failed, unless that reader let go of it.
         // A part either way, and one of the reader's questions.
         for (let_go, counted, parts) in [(false, "siglake_query_questions 3\nsiglake_query_questions_failed 2\n", 1), (true, "siglake_query_questions 4\nsiglake_query_questions_failed 2\n", 2)] {
@@ -3883,6 +3905,7 @@ mod tests {
             drop(part);
             let mut text = String::new();
             questions(&served, &mut text);
+            answered_for_peers(&served, &mut text);
             assert!(text.starts_with(&format!("siglake_query_questions_under_way 0\n{counted}")), "let go of {let_go}: {text}");
             assert!(text.contains(&format!("siglake_query_parts_for_peers {parts}\nsiglake_query_parts_refused 0\n")), "let go of {let_go}: {text}");
         }
@@ -3893,6 +3916,7 @@ mod tests {
         drop(part);
         let mut text = String::new();
         questions(&served, &mut text);
+        answered_for_peers(&served, &mut text);
         assert!(text.contains("siglake_query_questions_refused 2\n") && text.contains("siglake_query_parts_for_peers 2\nsiglake_query_parts_refused 1\n"), "{text}");
     }
 

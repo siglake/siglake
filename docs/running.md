@@ -2098,7 +2098,9 @@ such.
 
 ### What a reader says of it
 
-At `/metrics`, of what a reader asked of its peers:
+A reader told of no peer and given no secret has none of these lines at
+`/metrics`, as before there were peers. Of what a reader asked of its peers,
+where it was told them (`--peers`, `--peers-name`):
 
 | | |
 |---|---|
@@ -2110,7 +2112,7 @@ At `/metrics`, of what a reader asked of its peers:
 | `siglake_query_parts_not_given{why="..."}` | parts that a peer did not give, or not all of, by why. Of the question: `question` (a mistake in it), `memory` (it may hold no more, there or here). Of the peer: `away` (not reached), `silent` (nothing came of it, or no whole piece), `certificate` (no TLS session with it), `secret` (one of the two does not show the other that it has the deployment's secret, or was given none, or what came was not sealed by it), `busy` (no place, or not ready), `refused` (another release, or it does not have the table, or not at that version, or its clock is of another time), `time` (the question's time was over there), `failed` (anything else) |
 | `siglake_query_parts_lost` | parts lost when some of their rows had been taken, or that the reader could not run in the peer's place: each a question asked again of this reader alone, or failed |
 
-And of what it answered for them:
+And of what it answered for them, where it was given the secret:
 
 | | |
 |---|---|

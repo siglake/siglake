@@ -503,6 +503,33 @@ async fn measured(reader: &Arc<Endpoint>, name: &str) -> u64 {
     text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok()).unwrap_or_else(|| panic!("{name} in {text}"))
 }
 
+/// The names at `/metrics` of what `reader` says there.
+async fn names_measured(reader: &Arc<Endpoint>) -> std::collections::BTreeSet<String> {
+    let (status, text) = sent(reader, Request::get("/metrics"), "").await;
+    assert_eq!(status, StatusCode::OK);
+    text.lines().filter(|line| !line.starts_with('#')).map(|line| line.split([' ', '{']).next().unwrap().to_string()).collect()
+}
+
+/// A reader told of no peer says at `/metrics` what a reader without peers
+/// said before there were any: no line of parts or of peers. One that
+/// answers parts says the lines of those, and one that asks for them the
+/// lines of that besides.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_told_of_no_peer_says_nothing_of_peers_at_metrics() {
+    let readers = Readers::of("said", 2).await;
+    let answered = ["parts_under_way", "parts_for_peers", "parts_refused", "parts_refused_without_secret", "peer_requests_bytes", "peer_requests_refused", "versions_for_parts_bytes", "parts_threads", "parts_left_at_work"];
+    let asked = ["peers_at_hand", "peers_lookups_failed", "questions_in_parts", "parts_asked", "parts_run_here", "parts_lost", "parts_not_given"];
+    let of = |names: &[&str]| -> std::collections::BTreeSet<String> { names.iter().map(|name| format!("siglake_query_{name}")).collect() };
+    let alone = names_measured(&readers.alone().await).await;
+    assert!(alone.iter().all(|name| !name.contains("peer") && !name.contains("part")), "{alone:?}");
+    // Each of the others says the same, and its own lines beside them.
+    let answers = names_measured(&readers.asked[0]).await;
+    assert_eq!(answers, alone.union(&of(&answered)).cloned().collect());
+    let asks = names_measured(&readers.asker().await).await;
+    assert_eq!(asks, answers.union(&of(&asked)).cloned().collect());
+    readers.gone();
+}
+
 /// The readers of a deployment come and go while questions are asked of
 /// one that looks them up by their name. Every question is answered as
 /// one reader answers it, and none fails: a reader that came is asked from

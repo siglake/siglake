@@ -1604,6 +1604,11 @@ impl Engine {
         self.versions_for_parts.held()
     }
 
+    /// Whether the reader was told peers to ask ([`Engine::asks_parts`]).
+    pub(crate) fn asks_peers(&self) -> bool {
+        self.asks.get().is_some()
+    }
+
     /// How many peers a question asked now would be asked of, and how many
     /// lookups of the peers' name gave no answer: noughts for a reader that
     /// asks nobody.
