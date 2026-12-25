@@ -525,6 +525,11 @@ pub struct Counted {
     /// Ranged reads out at once, over every question: a read past so many
     /// waits for one of them to finish. `None`: as many as are asked for.
     gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// As many again for what parts of other readers' questions read where
+    /// they are answered ([`crate::home`]): one that is being read when
+    /// the threads of the parts are all in long turns keeps its place
+    /// until they are not.
+    gate_of_parts: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 /// A table's store as one question's scan reads it: each read says whose
@@ -1172,7 +1177,7 @@ impl Drop for Giving {
 
 impl Counted {
     pub fn new(inner: Arc<dyn ObjectStore>, reads: Arc<Reads>) -> Self {
-        Counted { inner, reads, second_after: None, allowance: AtomicI64::new(ALLOWANCE_MAX), earns: READ_EARNS, most: ALLOWANCE_MAX, sooner: None, pace: None, gate: None }
+        Counted { inner, reads, second_after: None, allowance: AtomicI64::new(ALLOWANCE_MAX), earns: READ_EARNS, most: ALLOWANCE_MAX, sooner: None, pace: None, gate: None, gate_of_parts: None }
     }
 
     /// Send ranged reads no faster than `bytes_a_second`, after a first
@@ -1183,7 +1188,8 @@ impl Counted {
 
     /// Keep no more than `reads` ranged reads out at once. 0: no bound.
     pub fn with_at_once(self, reads: usize) -> Self {
-        Counted { gate: (reads > 0).then(|| Arc::new(tokio::sync::Semaphore::new(reads))), ..self }
+        let gate = || (reads > 0).then(|| Arc::new(tokio::sync::Semaphore::new(reads)));
+        Counted { gate: gate(), gate_of_parts: gate(), ..self }
     }
 
     /// Send a ranged read again when it has not finished after `after`.
@@ -1204,18 +1210,30 @@ impl Counted {
     }
 
     /// One read's headers, timed.
-    async fn headers(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+    async fn headers(inner: &dyn ObjectStore, reads: &Reads, location: &Path, options: GetOptions) -> Result<GetResult> {
         let started = Instant::now();
-        let result = self.inner.get_opts(location, options).await?;
-        Reads::count(&self.reads.wait_ns, &self.reads.slow, started.elapsed());
+        let result = inner.get_opts(location, options).await?;
+        Reads::count(&reads.wait_ns, &reads.slow, started.elapsed());
         Ok(result)
+    }
+
+    /// One read with its body: a part's on the threads the reader's own
+    /// questions are answered on, since what it leaves behind it is used by
+    /// those as well ([`crate::home`]), and any other where it is asked for.
+    async fn whole(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        if !crate::home::is_away() {
+            return Counted::with_its_body(&*self.inner, &self.reads, location, options).await;
+        }
+        let (inner, reads, location) = (self.inner.clone(), self.reads.clone(), location.clone());
+        let read = async move { Counted::with_its_body(&*inner, &reads, &location, options).await };
+        crate::home::at_home_while_wanted(read).await.map_err(|gone| object_store::Error::Generic { store: "siglake", source: gone.into() })?
     }
 
     /// One ranged read with its body, which every caller of one waits for:
     /// the time to its headers and the time through its body are counted
     /// apart, and so is the longest the body stood still.
-    async fn whole(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
-        let mut result = self.headers(location, options).await?;
+    async fn with_its_body(inner: &dyn ObjectStore, reads: &Reads, location: &Path, options: GetOptions) -> Result<GetResult> {
+        let mut result = Counted::headers(inner, reads, location, options).await?;
         let mut stream = match std::mem::replace(&mut result.payload, GetResultPayload::Stream(futures::stream::empty().boxed())) {
             GetResultPayload::Stream(stream) => stream,
             file => {
@@ -1232,8 +1250,8 @@ impl Counted {
             last = now;
             parts.push(part?);
         }
-        Reads::count(&self.reads.body_ns, &self.reads.slow_body, started.elapsed());
-        self.reads.longest_gap_ns.fetch_max(gap.as_nanos() as u64, Relaxed);
+        Reads::count(&reads.body_ns, &reads.slow_body, started.elapsed());
+        reads.longest_gap_ns.fetch_max(gap.as_nanos() as u64, Relaxed);
         // The body in memory of its own size, also where it came in one
         // part: a part is cut from the buffer the connection reads into,
         // which may be many times as long and stays in memory for as long
@@ -1353,14 +1371,14 @@ impl ObjectStore for Counted {
         // turned away there, or let go of while it waits there, is not
         // sent, and is no request.
         self.reads.gets.fetch_add(1, Relaxed);
-        let _turn = match &self.gate {
+        let _turn = match if crate::home::is_away() { &self.gate_of_parts } else { &self.gate } {
             Some(gate) if ranged => gate.acquire().await.ok(),
             _ => None,
         };
         let result = match self.second_after {
             Some(after) if ranged => self.get_twice(location, options, after).await?,
-            _ if ranged => self.whole(location, options).await?,
-            _ => self.headers(location, options).await?,
+            _ if ranged || crate::home::is_away() => self.whole(location, options).await?,
+            _ => Counted::headers(&*self.inner, &self.reads, location, options).await?,
         };
         self.reads.bytes.fetch_add(result.range.end - result.range.start, Relaxed);
         if let Some(question) = &question {
@@ -1599,6 +1617,112 @@ mod tests {
         let reads = Arc::new(Reads::default());
         let slow = SlowFirst { inner, reads: AtomicU64::new(0), slow, fails };
         (Counted::new(Arc::new(slow), reads.clone()).with_second_after(second_after), reads, key)
+    }
+
+    /// Says on which thread it is asked and its bodies are read, and never
+    /// ends the read of `b`.
+    #[derive(Debug, Default)]
+    struct SaysWhere {
+        inner: InMemory,
+        on: Arc<std::sync::Mutex<Vec<String>>>,
+        under_way: Arc<AtomicU64>,
+    }
+
+    impl fmt::Display for SaysWhere {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("says where")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for SaysWhere {
+        async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+            struct UnderWay(Arc<AtomicU64>);
+            impl Drop for UnderWay {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Relaxed);
+                }
+            }
+            self.under_way.fetch_add(1, Relaxed);
+            let _under_way = UnderWay(self.under_way.clone());
+            let on = || std::thread::current().name().unwrap_or_default().to_string();
+            self.on.lock().unwrap().push(on());
+            if location.as_ref() == "b" {
+                std::future::pending::<()>().await;
+            }
+            let mut result = self.inner.get_opts(location, options).await?;
+            let GetResultPayload::Stream(body) = std::mem::replace(&mut result.payload, GetResultPayload::Stream(futures::stream::empty().boxed())) else { panic!("a body in memory") };
+            let said = self.on.clone();
+            result.payload = GetResultPayload::Stream(body.inspect(move |_| said.lock().unwrap().push(on())).boxed());
+            Ok(result)
+        }
+
+        fn delete_stream(&self, locations: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// A read that a part asks of the store is sent and taken on the threads
+    /// the reader's own questions are answered on, whichever kind of read it
+    /// is, and any other where it is asked for: a connection that a part had
+    /// opened would stand still with the parts' threads, for whoever is given
+    /// it next. And it is ended when the part lets go of it.
+    #[test]
+    fn a_part_reads_of_the_store_on_the_readers_own_threads() {
+        let home = tokio::runtime::Builder::new_multi_thread().worker_threads(1).thread_name("home").enable_all().build().unwrap();
+        let parts = crate::home::for_parts(1, home.handle().clone()).unwrap();
+        let (on, under_way) = (Arc::new(std::sync::Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
+        let inner = SaysWhere { inner: InMemory::new(), on: on.clone(), under_way: under_way.clone() };
+        home.block_on(inner.put(&Path::from("a"), PutPayload::from_static(b"0123456789"))).unwrap();
+        for second_after in [None, Some(Duration::from_secs(60))] {
+            let store = Arc::new(Counted::new(Arc::new(SaysWhere { inner: inner.inner.fork(), on: on.clone(), under_way: under_way.clone() }), Arc::new(Reads::default())).with_second_after(second_after));
+            for (threads, name) in [(&parts, "home"), (&home, "home")] {
+                let reads = store.clone();
+                let read = threads.block_on(threads.spawn(async move {
+                    let key = Path::from("a");
+                    (reads.get_range(&key, 2..5).await.unwrap(), reads.get(&key).await.unwrap().bytes().await.unwrap())
+                }));
+                assert_eq!(read.unwrap(), (Bytes::from_static(b"234"), Bytes::from_static(b"0123456789")));
+                let on = std::mem::take(&mut *on.lock().unwrap());
+                assert!(on.len() >= 4 && on.iter().all(|on| on == name), "{on:?}");
+            }
+            // One that nobody waits for any more is no longer under way.
+            let reads = store.clone();
+            let waits = parts.spawn(async move { reads.get_range(&Path::from("b"), 0..1).await });
+            let until = |many: u64| {
+                let began = Instant::now();
+                while under_way.load(Relaxed) != many && began.elapsed() < Duration::from_secs(20) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(under_way.load(Relaxed), many);
+            };
+            until(1);
+            waits.abort();
+            until(0);
+            on.lock().unwrap().clear();
+        }
+        home.shutdown_background();
+        parts.shutdown_background();
     }
 
     /// A megabyte a second: a question asks for half a second of reads at

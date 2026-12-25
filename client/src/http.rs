@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{HeaderMap, HeaderValue};
+use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Frame, Incoming};
@@ -139,6 +139,9 @@ pub struct Client {
     /// Where the reader asks itself: what takes each request in place of a
     /// connection, and the `Authorization` the request is given.
     within: Option<(Takes, Option<HeaderValue>)>,
+    /// What each request bears beside what every client's does
+    /// ([`Client::bearing`]).
+    borne: Vec<(HeaderName, HeaderValue)>,
 }
 
 /// What goes wrong in a body that was handed over and came off no wire.
@@ -174,7 +177,7 @@ impl Client {
     pub fn new(resolved: &Resolved) -> Result<Client, Failure> {
         let target = Target::parse(&resolved.endpoint)?;
         let tls = if target.https { Some(Arc::new(trust(resolved.ca_file.as_deref())?)) } else { None };
-        Ok(Client { target, token: resolved.token.clone(), tls, connect_timeout: resolved.connect_timeout, wait: Some(DEFAULT_WAIT), said_by: resolved.said_by.clone(), token_withheld: resolved.token_withheld.clone(), within: None })
+        Ok(Client { target, token: resolved.token.clone(), tls, connect_timeout: resolved.connect_timeout, wait: Some(DEFAULT_WAIT), said_by: resolved.said_by.clone(), token_withheld: resolved.token_withheld.clone(), within: None, borne: Vec::new() })
     }
 
     /// The client of a reader that asks itself: each request is given to
@@ -192,7 +195,21 @@ impl Client {
             said_by: "the reader itself".into(),
             token_withheld: None,
             within: Some((takes, authorization)),
+            borne: Vec::new(),
         }
+    }
+
+    /// The same client, each of whose requests bears `value` as its header
+    /// `name` as well, over a wire or handed over. For a reader that asks
+    /// another reader of its deployment, which has no token of its own:
+    /// what shows it to be of the deployment, and the `Authorization` of
+    /// the asker whose question it passes on, as that came. Nothing here
+    /// knows what is borne: [`Client::has_token`] and
+    /// [`Client::sends_a_token_in_the_clear`] say what they said.
+    pub fn bearing(&self, name: HeaderName, value: HeaderValue) -> Client {
+        let mut client = self.clone();
+        client.borne.push((name, value));
+        client
     }
 
     /// The same client, waiting this long for a reply to begin and for each
@@ -276,6 +293,9 @@ impl Client {
             bearer.set_sensitive(true);
             request = request.header(http::header::AUTHORIZATION, bearer);
         }
+        for (name, value) in &self.borne {
+            request = request.header(name.clone(), value.clone());
+        }
         let request = match body {
             Some(body) => request.header(http::header::CONTENT_TYPE, "application/json").body(Full::new(Bytes::from(body))),
             None => request.body(Full::new(Bytes::new())),
@@ -316,6 +336,9 @@ impl Client {
         }
         if let Some(authorization) = authorization {
             request = request.header(http::header::AUTHORIZATION, authorization.clone());
+        }
+        for (name, value) in &self.borne {
+            request = request.header(name.clone(), value.clone());
         }
         let request = match body {
             Some(body) => request.header(http::header::CONTENT_TYPE, "application/json").body(Full::new(Bytes::from(body))),
@@ -623,5 +646,43 @@ mod tests {
         assert_eq!(reply.chunk().await.unwrap().as_deref(), Some(&b"some"[..]));
         let ended = reply.chunk().await.unwrap_err();
         assert_eq!(ended.kind, Kind::Incomplete, "{ended:?}");
+    }
+
+    #[tokio::test]
+    async fn what_a_client_is_told_to_bear_goes_with_each_request_handed_over_or_over_a_wire() {
+        let borne = |client: &Client| client.bearing(HeaderName::from_static("siglake-peer"), HeaderValue::from_static("of the deployment")).bearing(http::header::AUTHORIZATION, HeaderValue::from_static("Bearer a-token"));
+        // Handed over.
+        let seen = Seen::default();
+        let nothing = || http::Response::builder().status(200).body(Full::new(Bytes::new()).map_err(Fault::from).boxed_unsync()).unwrap();
+        let plain = Client::within(taking(seen.clone(), nothing), None);
+        borne(&plain).send(http::Method::POST, "/api/v1/sql", None, Some(b"{}".to_vec()), false).await.unwrap();
+        // The client it was made of bears no more than it did.
+        plain.send(http::Method::POST, "/api/v1/sql", None, Some(b"{}".to_vec()), false).await.unwrap();
+        {
+            let seen = seen.lock().unwrap();
+            let of = |headers: &HeaderMap, name: &str| headers.get(name).map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
+            assert_eq!((of(&seen[0].2, "siglake-peer").as_deref(), of(&seen[0].2, "authorization").as_deref()), (Some("of the deployment"), Some("Bearer a-token")));
+            assert_eq!((of(&seen[1].2, "siglake-peer"), of(&seen[1].2, "authorization")), (None, None));
+        }
+        // Over a wire: what a listener reads of the request, which has no body.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let read = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (mut request, mut some) = (Vec::new(), [0u8; 4096]);
+            while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                let n = stream.read(&mut some).await.unwrap();
+                assert!(n > 0, "the request ended before its headers did");
+                request.extend_from_slice(&some[..n]);
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await.unwrap();
+            String::from_utf8_lossy(&request).to_ascii_lowercase()
+        });
+        let wire = Client::new(&Resolved { endpoint: format!("http://{address}"), token: None, ca_file: None, said_by: "a test".into(), token_withheld: None, connect_timeout: Duration::from_secs(5) }).unwrap();
+        let reply = borne(&wire).send(http::Method::GET, "/api/v1/tables", None, None, false).await.unwrap();
+        assert_eq!(reply.status, 200);
+        let request = read.await.unwrap();
+        assert!(request.contains("\r\nsiglake-peer: of the deployment\r\n") && request.contains("\r\nauthorization: bearer a-token\r\n"), "{request}");
     }
 }

@@ -532,6 +532,30 @@ pub(crate) mod tests {
         b.finish().0
     }
 
+    /// Log records, each of its number in `rows` (`record 7`), all of one
+    /// resource with an attribute `k` of a megabyte: a file of a few
+    /// kilobytes whose rows each say that megabyte.
+    pub(crate) fn of_a_long_value(rows: std::ops::Range<usize>) -> RecordBatch {
+        use siglake::pb::{put_bytes, put_fixed64};
+        let message = |fields: &[(u32, &[u8])]| {
+            let mut out = Vec::new();
+            fields.iter().for_each(|(field, bytes)| put_bytes(&mut out, *field, bytes));
+            out
+        };
+        let long = message(&[(1, b"k"), (2, &message(&[(1, &b"v".repeat(1 << 20))]))]);
+        let mut under = Vec::new();
+        for i in rows {
+            let mut row = Vec::new();
+            put_fixed64(&mut row, 1, 1_797_000_000_000_000_000 + i as u64);
+            put_bytes(&mut row, 5, &message(&[(1, format!("record {i}").as_bytes())]));
+            put_bytes(&mut under, 2, &row);
+        }
+        let mut rows = siglake::otlp::Rows::new(Shape::Otel);
+        rows.note_sources();
+        rows.decode(&message(&[(1, &[message(&[(1, &message(&[(1, &long)]))]), message(&[(2, &under)])].concat())]));
+        rows.finish().0
+    }
+
     /// An empty table of logs under `dir`: where it is, and what writes it.
     pub(crate) async fn made(dir: &std::path::Path, name: &str) -> (String, Store, Table) {
         made_of(dir, name, Shape::Otel).await

@@ -774,6 +774,11 @@ pub struct Snapshot {
     /// The table's term packs, see [`crate::pack`]: where each is, in full,
     /// and what the table says of it.
     pub packs: Vec<PackRef>,
+    /// The gathered manifests whose files the version's list names apart,
+    /// each by its location: what this process keeps the files of once it
+    /// has read them ([`forget_gathered_at`]). None for a version read from
+    /// its manifests.
+    pub gathered: Vec<String>,
 }
 
 /// The layout of a file list this code writes: one that may name the files
@@ -922,6 +927,29 @@ fn forget_gathered(store: &Store, current: &HashSet<&str>) {
     gathered_cache().lock().expect("gathered files").retain(|path, _| !path.starts_with(&under) || current.contains(path.as_str()));
 }
 
+/// Let go of what this process has read of the gathered manifests at
+/// `gone`, each by its location ([`Snapshot::gathered`]), but for those
+/// `kept` wants. For a reader that lets go of a version it read beside the
+/// table's newest ([`read_snapshot_at`]): what such a version alone names
+/// is let go by no read of a newest list where the reader follows the
+/// table no further, or the newest has no list, and would stay for as long
+/// as the process runs.
+pub fn forget_gathered_at<'a>(gone: impl IntoIterator<Item = &'a str>, kept: impl Fn(&str) -> bool) {
+    let mut read = gathered_cache().lock().expect("gathered files");
+    for path in gone.into_iter().filter(|path| !kept(path)) {
+        read.remove(path);
+    }
+}
+
+/// How many gathered manifests of the table at `store` this process keeps
+/// the files of, and how many files those are.
+pub fn gathered_kept(store: &Store) -> (usize, usize) {
+    let under = format!("{}/metadata/", store.url.trim_end_matches('/'));
+    let read = gathered_cache().lock().expect("gathered files");
+    let of_table = || read.iter().filter(|(path, _)| path.starts_with(&under));
+    (of_table().count(), of_table().map(|(_, files)| files.len()).sum())
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct ListedFile {
     path: String,
@@ -1023,7 +1051,13 @@ impl FileList {
     /// gathered manifest are read from the object beside it unless this
     /// process has read them. `None` when they are not to be had, or are
     /// not as many files and rows as the list says.
-    async fn groups(&mut self, store: &Store, shape: Shape) -> Result<Option<Vec<(String, Arc<Vec<LiveFile>>)>>> {
+    ///
+    /// With `newest`, what this process has read of gathered manifests the
+    /// list does not name is let go: the list is the table's newest, and
+    /// nothing later names them. Not so for the list of an earlier version
+    /// read beside the newest ([`read_snapshot_at`]), which would let go of
+    /// what the newest names and the earlier did not yet.
+    async fn groups(&mut self, store: &Store, shape: Shape, newest: bool) -> Result<Option<Vec<(String, Arc<Vec<LiveFile>>)>>> {
         let manifests = std::mem::take(&mut self.manifests);
         let mut fetches: Vec<BoxFuture<'static, Result<Option<Arc<Vec<LiveFile>>>>>> = Vec::new();
         for manifest in manifests.iter().filter(|manifest| manifest.apart.is_some()) {
@@ -1043,7 +1077,9 @@ impl FileList {
             };
             groups.push((path, files));
         }
-        forget_gathered(store, &groups.iter().map(|(path, _)| path.as_str()).collect());
+        if newest {
+            forget_gathered(store, &groups.iter().map(|(path, _)| path.as_str()).collect());
+        }
         Ok(Some(groups))
     }
 
@@ -1051,11 +1087,18 @@ impl FileList {
     /// lists as many rows as it says the table holds. `None` when the list
     /// names the files of a gathered manifest and they cannot be read: the
     /// manifests say the same.
-    async fn checked(mut self, store: &Store, shape: Shape) -> Result<Option<Snapshot>> {
+    async fn checked(self, store: &Store, shape: Shape) -> Result<Option<Snapshot>> {
+        self.checked_as(store, shape, true).await
+    }
+
+    /// [`FileList::checked`], of the table's newest version or, with
+    /// `newest` false, of an earlier one read beside it.
+    async fn checked_as(mut self, store: &Store, shape: Shape, newest: bool) -> Result<Option<Snapshot>> {
         if self.shape != shape.to_string() {
             bail!("the table at {} does not have the columns of the {shape} shape", store.url);
         }
-        let Some(groups) = self.groups(store, shape).await? else {
+        let gathered: Vec<String> = self.manifests.iter().filter(|manifest| manifest.apart.is_some()).map(|manifest| lengthen(store, &manifest.path)).collect();
+        let Some(groups) = self.groups(store, shape, newest).await? else {
             eprintln!("the file list of version {} of {} names files listed apart that cannot be read, reading the manifests instead", self.version, store.url);
             return Ok(None);
         };
@@ -1065,7 +1108,7 @@ impl FileList {
             bail!("the file list of {} lists {listed} rows and says the table holds {}", store.url, self.rows);
         }
         let packs = self.packs.into_iter().map(|pack| PackRef { path: lengthen(store, &pack.path), ..pack }).collect();
-        Ok(Some(Snapshot { version: self.version, snapshot_id: self.snapshot_id, rows: self.rows, files, positions: self.positions, fields: self.fields, listed: true, packs }))
+        Ok(Some(Snapshot { version: self.version, snapshot_id: self.snapshot_id, rows: self.rows, files, positions: self.positions, fields: self.fields, listed: true, packs, gathered }))
     }
 }
 
@@ -1205,6 +1248,96 @@ pub async fn read_snapshot_from_manifests(store: &Store, shape: Shape) -> Result
     manifests_snapshot(store, shape, newest).await
 }
 
+/// What [`read_snapshot_at`] found of the version it was asked for.
+#[derive(Debug)]
+pub enum ReadAt {
+    /// The version: every data file it holds.
+    Read(Snapshot),
+    /// The store does not have the version: there was never such a one, or
+    /// the table's upkeep has taken it out. It has no list of files that is
+    /// the version's, or has one that names a gathered manifest which is no
+    /// longer there, as at the end of a retirement; and no metadata.
+    Gone,
+    /// The version has no list of files that was read, and this program
+    /// cannot name its metadata to look for it: the table is kept in a
+    /// catalog, whose metadata files are not named by their version alone,
+    /// and this program has not met this one's name
+    /// ([`crate::catalog::Pointer::file`]). The store may hold the version,
+    /// and may not.
+    Unnamed,
+}
+
+impl ReadAt {
+    /// The version, where it was read.
+    pub fn read(self) -> Option<Snapshot> {
+        match self {
+            ReadAt::Read(snapshot) => Some(snapshot),
+            ReadAt::Gone | ReadAt::Unnamed => None,
+        }
+    }
+}
+
+/// Read version `version` of the table, which need not be its newest: every
+/// data file that version holds, for a reader that answers from a later or
+/// an earlier version and is asked for this one beside it.
+///
+/// [`ReadAt::Gone`] when the store does not have the version: there was
+/// never such a one, or the table's upkeep has taken it out
+/// ([`crate::upkeep`]: a version leaves the store once another has stood in
+/// its place for the grace period, what it alone named first, then its
+/// metadata, then its list). The answer is never the files of a version of
+/// another number in its place, and never no files for a version that held
+/// some.
+///
+/// **Whoever asks must hold the answer to what it knows of the version**:
+/// how many files it lists and which. A number may be another version's than
+/// the one that was meant. On a table without a catalog a version is
+/// whatever stands at its name, and a writer that was silent for longer than
+/// versions are kept may put one of its own at a name that upkeep has freed,
+/// until it finds that out and takes it away; one that such a writer of an
+/// earlier release left stays. A reader that is asked for a part of a
+/// question is told a digest of the version's list, and refuses the part
+/// where the list it read is another.
+///
+/// One request where the version has a list of its files and `lists` is
+/// true; otherwise its metadata and its manifests. A table kept in a
+/// catalog names its metadata files otherwise than by their version alone,
+/// and of those only the ones this program has met are read: of another,
+/// where no list was read, the answer is [`ReadAt::Unnamed`], which says
+/// nothing of what the store holds.
+///
+/// What is not told from here: a version that is being taken out while it
+/// is read. Its list goes last, so for a while the list is there and some
+/// of what it names is not. Then the list is still the version's files,
+/// and whoever reads one of them is told by the store that it is gone; the
+/// version without its list is read from its metadata only while the
+/// manifests that names are all there, and fails where one is not.
+pub async fn read_snapshot_at(store: &Store, shape: Shape, version: u64, lists: bool) -> Result<ReadAt> {
+    if lists {
+        if let Some(bytes) = get(store, &file_list_key(store, version)).await? {
+            match FileList::decode(&bytes) {
+                Ok(list) if readable(list.format) && list.version == version => {
+                    if let Some(snapshot) = list.checked_as(store, shape, false).await? {
+                        return Ok(ReadAt::Read(snapshot));
+                    }
+                }
+                // Written some other way, or another version's: the manifests say.
+                Ok(_) => {}
+                Err(err) => eprintln!("the file list of version {version} cannot be read, reading the manifests instead: {err:#}"),
+            }
+        }
+    }
+    let key = match &store.pointer {
+        Some(pointer) => match pointer.file(version) {
+            Some(relative) => store.key(&relative),
+            None => return Ok(ReadAt::Unnamed),
+        },
+        None => Table::metadata_key(store, version),
+    };
+    let Some(bytes) = get(store, &key).await? else { return Ok(ReadAt::Gone) };
+    Ok(manifests_snapshot(store, shape, Some((version, bytes))).await?.map_or(ReadAt::Gone, ReadAt::Read))
+}
+
 /// The current snapshot of a table kept in a catalog. The catalog is asked
 /// which version that is, together with the file list under its fixed name:
 /// one round of requests when that list is the version's, which it is unless
@@ -1329,7 +1462,7 @@ async fn manifests_snapshot(store: &Store, shape: Shape, newest: Option<(u64, By
     let packs: Vec<PackRef> = term_packs(&doc).into_iter().map(|pack| PackRef { path: lengthen(store, &pack.path), ..pack }).collect();
     let state = TableState { version, doc, manifests: Vec::new(), aggregates: None, location: None };
     let Some(snapshot) = state.current_snapshot() else {
-        return Ok(Some(Snapshot { version, snapshot_id: -1, rows: 0, files: Vec::new(), positions, fields, listed: false, packs }));
+        return Ok(Some(Snapshot { version, snapshot_id: -1, rows: 0, files: Vec::new(), positions, fields, listed: false, packs, gathered: Vec::new() }));
     };
     let snapshot_id = snapshot.get("snapshot-id").and_then(Value::as_i64).unwrap_or(-1);
     let relative = |url: &str| -> Result<String> {
@@ -1350,7 +1483,7 @@ async fn manifests_snapshot(store: &Store, shape: Shape, newest: Option<(u64, By
     if rows != state.total("total-records") {
         bail!("the manifests of {} list {rows} rows and its snapshot says {}", store.url, state.total("total-records"));
     }
-    Ok(Some(Snapshot { version, snapshot_id, rows, files, positions, fields, listed: false, packs }))
+    Ok(Some(Snapshot { version, snapshot_id, rows, files, positions, fields, listed: false, packs, gathered: Vec::new() }))
 }
 
 fn new_snapshot_id() -> i64 {
@@ -2711,7 +2844,7 @@ impl Table {
         if !readable(list.format) || list.version != self.state.version || list.manifests.len() != self.state.manifests.len() {
             return;
         }
-        let Ok(Some(groups)) = list.groups(&self.store, self.options.shape).await else { return };
+        let Ok(Some(groups)) = list.groups(&self.store, self.options.shape, true).await else { return };
         let mut listed = HashMap::with_capacity(groups.len());
         for (manifest, (path, files)) in self.state.manifests.iter().zip(groups) {
             let rows: u64 = files.iter().map(|f| f.rows).sum();
@@ -5273,6 +5406,142 @@ mod tests {
         assert!(table.manifests().iter().all(|m| !is_gathered(&m.path)));
         assert_eq!((table.manifests().len(), table.total_rows()), (2, 80));
         assert_eq!(names(&read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().files), ["f3.parquet", "f5.parquet"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_earlier_version_read_beside_the_newest_lets_go_of_nothing_the_newest_names() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-beside-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        // Versions 2 and 3 add files in manifests of their own; version 4
+        // gathers both manifests into one, whose files are listed beside it
+        // and kept by whoever has read them.
+        table.append(&[file(1), file(2)], None).await.unwrap();
+        table.append(&[file(3)], None).await.unwrap();
+        let sources = table.manifests().to_vec();
+        assert_eq!(table.regather(&sources, 10, &|_| false).await.unwrap().unwrap().version, 4);
+        let gathered = table.manifests()[0].path.clone();
+        assert!(is_gathered(&gathered));
+        let read = |path: &str| gathered_cache().lock().unwrap().contains_key(path);
+        let newest = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert!((newest.version, newest.files.len()) == (4, 3) && read(&gathered));
+        // The version before the gathering names no gathered manifest. Read
+        // by its number, beside the newest, it is the files it held, and
+        // what the newest names is kept: the next read of the newest asks
+        // the store for no manifest's files again.
+        let earlier = read_snapshot_at(&store, Shape::Otel, 3, true).await.unwrap().read().unwrap();
+        assert_eq!((earlier.version, earlier.listed, earlier.files.len()), (3, true, 3));
+        assert!(read(&gathered));
+        // Read as the table's newest, a list lets go of what it does not
+        // name: so would that version's, were it read so.
+        let list = FileList::decode(&std::fs::read(dir.join("metadata/v3.files.json.zst")).unwrap()).unwrap();
+        assert_eq!(list.checked(&store, Shape::Otel).await.unwrap().unwrap().files.len(), 3);
+        assert!(!read(&gathered));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_version_whose_gathered_manifest_is_leaving_is_read_as_its_own_files_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-leaving-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let sorted = |files: &[LiveFile]| -> Vec<LiveFile> {
+            let mut files = files.to_vec();
+            files.sort_by(|a, b| a.path.cmp(&b.path));
+            files
+        };
+        // Versions 2 and 3 add files in manifests of their own, version 4
+        // gathers both manifests into one, version 5 adds a file beside it,
+        // and version 6 writes the gathered manifest again without a file:
+        // versions 4 and 5 name the first gathered manifest, 6 the second.
+        table.append(&[file(1), file(2)], None).await.unwrap();
+        table.append(&[file(3)], None).await.unwrap();
+        let sources = table.manifests().to_vec();
+        assert_eq!(table.regather(&sources, 10, &|_| false).await.unwrap().unwrap().version, 4);
+        let first = table.manifests()[0].clone();
+        table.append(&[file(4)], None).await.unwrap();
+        let fifth = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((fifth.version, fifth.files.len(), &fifth.gathered), (5, 4, &vec![first.path.clone()]));
+        assert_eq!(table.regather(&[first.clone()], 10, &|f: &LiveFile| f.path.ends_with("f2.parquet")).await.unwrap().unwrap().version, 6);
+        let second = table.manifests().iter().find(|manifest| is_gathered(&manifest.path)).unwrap().path.clone();
+        assert!(second != first.path);
+        let part = |manifest: &str| dir.join(part_name(&inside(&store, manifest).unwrap()).unwrap());
+        // Version 5 by its number, as a process reads it that has read
+        // nothing of its gathered manifest.
+        let read = |lists: bool| {
+            let (store, gathered) = (store.clone(), first.path.clone());
+            async move {
+                forget_gathered_at([gathered.as_str()], |_| false);
+                read_snapshot_at(&store, Shape::Otel, 5, lists).await
+            }
+        };
+        let is_fifth = |read: ReadAt, listed: bool| {
+            let read = read.read().expect("the version");
+            assert_eq!((read.version, read.snapshot_id, read.rows, read.listed, sorted(&read.files)), (5, fifth.snapshot_id, fifth.rows, listed, sorted(&fifth.files)));
+            read.gathered
+        };
+        // Whole: from its list, which names the gathered manifest's files
+        // apart, and says which manifest that is; and from its manifests.
+        assert_eq!(is_fifth(read(true).await.unwrap(), true), [first.path.clone()]);
+        assert!(is_fifth(read(false).await.unwrap(), false).is_empty());
+
+        // What the process keeps of a gathered manifest once it has read
+        // it is let go by the manifest's name, and not where it is still
+        // wanted. (Another test may empty what the process keeps at any
+        // moment: what is held here is tried again then.)
+        let kept = || gathered_cache().lock().unwrap().contains_key(&first.path);
+        let stays_where_wanted = || async {
+            for _ in 0..5 {
+                read_snapshot_at(&store, Shape::Otel, 5, true).await.unwrap();
+                let of_table = gathered_kept(&store);
+                forget_gathered_at([first.path.as_str()], |path| path == first.path);
+                if of_table.0 >= 1 && of_table.1 >= 3 && kept() {
+                    return true;
+                }
+            }
+            false
+        };
+        assert!(stays_where_wanted().await);
+        forget_gathered_at([first.path.as_str()], |_| false);
+        assert!(!kept());
+
+        // The list beside the manifest gone: the manifest itself says its
+        // files, and the version is read from its list as before.
+        let beside = std::fs::read(part(&first.path)).unwrap();
+        std::fs::remove_file(part(&first.path)).unwrap();
+        is_fifth(read(true).await.unwrap(), true);
+        // The list of another manifest in its place, which names other
+        // files than the version's list counts for this one: it is not
+        // taken, and the version is read from its manifests.
+        std::fs::write(part(&first.path), std::fs::read(part(&second)).unwrap()).unwrap();
+        is_fifth(read(true).await.unwrap(), false);
+        std::fs::write(part(&first.path), &beside).unwrap();
+        // The manifest gone and its list there, as the store has them
+        // between two deletes of a look that retires the version: the list
+        // says the manifest's files.
+        let manifest = dir.join(inside(&store, &first.path).unwrap());
+        let stored = std::fs::read(&manifest).unwrap();
+        std::fs::remove_file(&manifest).unwrap();
+        is_fifth(read(true).await.unwrap(), true);
+        // Both gone: the version's list cannot say its files, and its
+        // metadata names a manifest that is not there. The read fails, in
+        // words that say what is missing: it is not a version of the files
+        // listed beside the gathered ones, and not no version.
+        std::fs::remove_file(part(&first.path)).unwrap();
+        for lists in [true, false] {
+            let failed = format!("{:#}", read(lists).await.unwrap_err());
+            assert!(failed.contains("is missing"), "{failed}");
+        }
+        // Its metadata gone as well: the version is gone.
+        std::fs::remove_file(dir.join("metadata/v5.metadata.json")).unwrap();
+        for lists in [true, false] {
+            assert!(matches!(read(lists).await.unwrap(), ReadAt::Gone));
+        }
+        // The version after it is as it was throughout.
+        std::fs::write(&manifest, stored).unwrap();
+        let newest = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((newest.version, newest.files.len(), newest.gathered), (6, 3, vec![second]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

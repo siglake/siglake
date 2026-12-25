@@ -143,6 +143,21 @@ questions and is never one itself.
   workspace: on a reader with tokens they are said to a token that may
   ask of every workspace (`"ask": ["*"]`), and anyone else has
   `left_out` in their place, which says so.
+  Where the reader asked its peers for parts of the question
+  ([running.md](running.md#a-question-answered-by-several-readers)),
+  `parts` says of how many it was, where its plan was cut, how many of
+  them the reader ran in a peer's place and how many of the peers' parts
+  are in its sums (`{"of": 4, "cut": "states", "run_here": 0, "summed":
+  3}`). What is counted to the question, `planned`, `read_bytes` and the
+  five figures of its plan above, is then the sum of its parts: the
+  reader's own and what each peer's part said it took (a file that
+  several parts read stretches of is among the files of each; and each
+  part plans for itself, so the sum may be a row group more than the
+  reader alone would plan). The table's other figures and the reader's
+  own sums are of the reader that was asked.
+  `"asked_again_alone": true` is a question answered by the reader alone
+  after a part of it was lost, or when there was no room for its parts
+  together.
 
 The reader holds a whole answer in memory before it sends it, which is why
 there is a most to its rows.
@@ -980,6 +995,8 @@ change.
 | 503 | `long` | the question is a long one by its plan, and the reader is answering as many of those as it does at once (`--long-questions`); ask again after the seconds `Retry-After` says, 3 to 8 |
 | 503 | `catalog` | the catalog could not be reached to find or read a table the question names; ask again (`Retry-After: 1`). Tables the reader has read are answered for meanwhile, from the last version it saw |
 | 503 | `store` | a read from the store failed, after as many tries as the store's client makes; nothing is wrong with the question: ask again (`Retry-After: 1`) |
+| 503 | `peer` | a reader that answered a part of the question was lost when some of the part had been taken, and rows of the answer had been sent: said in the last line of an answer sent as lines of JSON, with the reader and the part. Ask again. An answer sent whole does not fail so: the reader answers it again by itself |
+| 403, 409 | `part` | asked at `/peer`, where the readers of one deployment ask each other for parts of a question: no part of this API ([running.md](running.md#what-readers-say-to-each-other)) |
 | 504 | `time` | the question ran as long as it may |
 | 507 | `memory` | the question needs more than questions may hold; or its answer, asked for whole, is of more bytes than the reader holds of one (`--max-answer-bytes`): ask for fewer rows or columns. The words say which, but where a step that would have written rows to disk was refused more memory: they may be that step's own then (`Resources exhausted: Memory Exhausted while SpillPool (DiskManager is disabled)`), and mean that the questions together, or the reader, hold as much as they may. Go by the kind |
 | 500 | `failed` | the reader itself failed |
@@ -1369,6 +1386,10 @@ answered or not), `questions_failed`, `questions_out_of_time`,
 `questions_out_of_memory`, `questions_refused` (told to come back, or
 refused for its token once its plan was made, and not counted as ended),
 `question_seconds` (a histogram),
+`parts_for_peers` and `parts_refused` (the parts of other readers'
+questions among those that ended and among those refused, where readers
+answer a question together: [running.md](running.md#what-a-reader-says-of-it)
+has these and what a reader counts of its own asking),
 `questions_memory_bytes` (held now), `questions_memory_limit_bytes` (the
 most they may hold, 0 for none) and `questions_memory_peak_bytes` (the most
 they have held since the reader started). Of what is held now,

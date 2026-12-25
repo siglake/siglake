@@ -280,6 +280,8 @@ impl Footers {
             (entry.whole.clone(), entry.packed.clone())
         };
         let read = footer.get_or_try_init(|| async {
+            #[cfg(test)]
+            assert!(!crate::home::is_away(), "a footer that others may wait for is read at home");
             // Let go since it was read, and kept packed: made again from that.
             if let Some(packed) = packed {
                 let started = Instant::now();
@@ -334,6 +336,24 @@ impl Footers {
             Ok::<_, ParquetError>((metadata, bytes))
         });
         Ok(read.await?.0.clone())
+    }
+
+    /// [`Footers::get`], for a question. Whoever asks for a footer that is
+    /// being read waits for whoever reads it, so for a part of another
+    /// reader's question one that is not held is read at home
+    /// ([`crate::home`]).
+    pub async fn of_file(self: &Arc<Self>, store: Arc<dyn ObjectStore>, location: &Path, size: u64) -> Result<Arc<ParquetMetaData>> {
+        if !crate::home::is_away() {
+            return self.get(store.as_ref(), location, size).await;
+        }
+        if let Some(entry) = self.held.lock().expect("footer cache").get_mut(location) {
+            if let Some((held, _)) = entry.whole.get() {
+                entry.asked = crate::index::asked_now();
+                return Ok(held.clone());
+            }
+        }
+        let (footers, location) = (self.clone(), location.clone());
+        crate::home::at_home(async move { footers.get(store.as_ref(), &location, size).await }).await.map_err(|gone| ParquetError::External(Box::new(gone)))?
     }
 
     /// `footer`, of the data file at `location`, as a scan that asks
@@ -686,6 +706,11 @@ pub struct ScanRoom {
     /// for their turn.
     reading: AtomicU64,
     turn: tokio::sync::Mutex<()>,
+    /// The same line of the row groups that parts of other readers'
+    /// questions wait to read: whoever is first in a line looks on the
+    /// threads it was asked on, and those that parts have may all be in
+    /// long turns ([`crate::home`]).
+    turn_of_parts: tokio::sync::Mutex<()>,
     /// What the room's time is counted from.
     began: tokio::time::Instant,
     /// The runtime the questions are answered on, where the reader has
@@ -1196,6 +1221,7 @@ impl ScanRoom {
             eased_ns: AtomicU64::new(0),
             reading: AtomicU64::new(0),
             turn: tokio::sync::Mutex::new(()),
+            turn_of_parts: tokio::sync::Mutex::new(()),
             began: tokio::time::Instant::now(),
             home: Default::default(),
             home_gone: Default::default(),
@@ -1240,7 +1266,7 @@ impl ScanRoom {
         let began = Instant::now();
         self.eased.fetch_add(1, Relaxed);
         {
-            let _turn = self.turn.lock().await;
+            let _turn = if crate::home::is_away() { &self.turn_of_parts } else { &self.turn }.lock().await;
             loop {
                 if self.memory.now() <= self.high {
                     self.reading.fetch_add(1, Relaxed);
@@ -1709,7 +1735,7 @@ impl Reader {
 
     /// The file's footer as this scan reads it ([`Footers::by_key`]).
     async fn footer(&self) -> Result<Arc<ParquetMetaData>> {
-        let footer = self.footers.get(self.store.as_ref(), &self.location, self.size).await?;
+        let footer = self.footers.of_file(self.store.clone(), &self.location, self.size).await?;
         Ok(match &self.asked {
             Some(asked) => self.footers.by_key(&self.location, footer, asked),
             None => footer,

@@ -1,5 +1,91 @@
 # Changelog
 
+## 1.0.3, not yet released
+
+### New
+
+- **The readers of a deployment answer a question together.** A reader
+  that is told its peers asks them for parts of a question that reads a
+  gibibyte or more: each reads a part of the table's rows, and the reader
+  that was asked puts the parts together. Aggregates are asked so, and
+  sorts that keep a few rows by anything but the table's time; the latest
+  rows, rows that would all cross to one reader, aggregates that keep
+  every value they are given (two distinct counts, `median`, `array_agg`),
+  and questions of two tables stay the asked reader's. The answer is the
+  one a reader gives alone. A reader answers parts with threads and in
+  places of their own (`--parts-threads`, `--parts-at-once`), so that
+  whatever its peers ask of it, its own askers have all of theirs. A part
+  that a peer refuses, or that is lost before its rows were taken, is run
+  by the reader that asked, and so is that of a peer of which nothing
+  comes for three seconds (`--peers-silent-seconds`), which is asked for
+  no other until it says that it is there; a question whose part is lost
+  later, or that has no room for its parts together, is answered again by
+  that reader alone, and fails only where rows of its answer were sent
+  already. What a question may take holds for each part where it is
+  answered, and a question reckoned at more than a tenth of a second to
+  plan is asked of one reader. What those rules do not hold back is met by
+  every reader that is asked, where without peers one is.
+
+  Off unless set: a secret every reader is started with (`--peer-secret`,
+  `SIGLAKE_PEER_SECRET_FILE`) and the others' addresses (`--peers`) or a
+  name that answers them all (`--peers-name`, a headless Service:
+  `deploy/k8s/components/peers`), with `--parts-from-mib` for the size
+  from which a question is asked in parts. The secret is never sent, nor
+  is a token: two readers show each other that they have the secret before
+  anything of a question is said, and seal what they say then. A proof is
+  good for half a minute and a request is let in once, and what requests hold
+  before they are known to be a peer's is bounded before any of it is read
+  (`--peer-requests-mib`, 64 unless told). Whoever has the secret may read
+  every table of the readers. A reader asks only readers of its own release,
+  so a deployment is upgraded with every question answered.
+
+  A question of nearly as many groups as rows, a count of distinct long
+  texts, is slower in parts than in one reader. An answer's `stats` say
+  `parts`, and `planned` and `read_bytes` are then the sum of its parts;
+  `/metrics` counts the questions asked in parts, their parts, those run
+  in a peer's place and why, and those lost, and on the reader that
+  answers them the parts among its questions. Tried with up to five
+  readers on one machine, and not yet on several: no published figure is
+  of a question asked in parts ("A question answered by several readers"
+  in docs/running.md).
+
+  **What is still open:**
+
+  - Three small readers gain next to nothing by parts as they are set: a peer
+    answers them with half its threads, so that its own askers lose nothing,
+    and the rows are dealt evenly whatever each reader gives. As many threads
+    for parts as for a reader's own askers give the time back, and cost a
+    crowd of short questions most of its answers. To deal the rows by the
+    threads that each reader gives is likely to be the better mend.
+  - An aggregate's steps hold more than is counted to its question, in parts
+    as in one reader: near twice as much in a grouping of 125 million rows
+    by `trace_id`. The aggregates that keep every value they are given hold
+    the most so, and ended readers: they are asked of one reader.
+  - Whoever stands between two readers, or answers for the peers' name and
+    reaches one of them, can still cost time, though they change no answer
+    and end no reader. They can let the true pieces of a reply by slowly,
+    each a little before its peer counts as silent: questions of less than a
+    second took 17 to 20 so, and a long one may take until its own time is
+    over. And they can begin requests in a peer's place, and hold the room
+    that the peers' own need, so that the reader that asks runs the parts
+    itself. On a network where others can hear what goes between the readers,
+    one of two is required, and either keeps away the second: TLS to every
+    reader with its certificate checked, or a network that encrypts what goes
+    between the pods or the machines. A rule of who may reach a reader does
+    not, since the readers answer each other on the port that everybody asks
+    them on.
+  - `deploy/k8s/components/peers` brings neither: the readers ask each other
+    by plain http on the port they answer everybody on, which no
+    NetworkPolicy tells apart. It says what one has to let in. It has not
+    been applied to a cluster.
+
+### Fixed
+
+- An answer of rows without columns (`select from logs limit 3`) that was
+  asked for as an Arrow stream failed at its first rows, so that what was
+  sent ended short. It is whole. As a Parquet file it is refused as before,
+  in words that say why.
+
 ## 1.0.2, 25 December 2026
 
 ### Moving from 1.0.1

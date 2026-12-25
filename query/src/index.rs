@@ -799,12 +799,44 @@ impl Indexes {
     /// so it stays when what was read of them is let go; what was said of
     /// the table's files before is forgotten.
     pub fn tell_tails(&self, tails: impl IntoIterator<Item = (Path, u64)>) {
-        let tails: HashMap<Path, u64> = tails.into_iter().collect();
+        self.tell_tails_keeping(tails, |_| false);
+    }
+
+    /// The same when the reader comes to answer from another version of the
+    /// table: `tails` are that version's, and how index files are opened is
+    /// decided from them alone. Of what was said before, what `beside`
+    /// wants stays: the index files of the versions the reader keeps beside
+    /// the one it answers from ([`Indexes::tell_tails_beside`]).
+    pub fn tell_tails_keeping(&self, tails: impl IntoIterator<Item = (Path, u64)>, beside: impl Fn(&Path) -> bool) {
+        let mut tails: HashMap<Path, u64> = tails.into_iter().collect();
         // Directories that would not stay held together are not read whole.
         if let Open::FirstPast(bytes) = self.open_by {
             self.first.store(tails.values().sum::<u64>() > bytes, Relaxed);
         }
-        *self.tails.lock().expect("index tails") = tails;
+        let mut told = self.tails.lock().expect("index tails");
+        for (path, tail) in told.drain().filter(|(path, _)| beside(path)) {
+            tails.entry(path).or_insert(tail);
+        }
+        *told = tails;
+    }
+
+    /// What a version of the table says of its index files that the reader
+    /// reads beside the one it answers its own questions from: added to
+    /// what was said. How index files are opened stays as the version it
+    /// answers from decided it.
+    pub fn tell_tails_beside(&self, tails: impl IntoIterator<Item = (Path, u64)>) {
+        self.tails.lock().expect("index tails").extend(tails);
+    }
+
+    /// Forget what the table said of the index files `keep` does not want.
+    pub fn forget_tails(&self, keep: impl Fn(&Path) -> bool) {
+        self.tails.lock().expect("index tails").retain(|path, _| keep(path));
+    }
+
+    /// Of how many index files the table has said where their directories
+    /// lie, and whether index files are opened by their first levels now.
+    pub fn tails_told(&self) -> (usize, bool) {
+        (self.tails.lock().expect("index tails").len(), self.first.load(Relaxed))
     }
 
     /// Open the index file at `key`, `size` bytes long.

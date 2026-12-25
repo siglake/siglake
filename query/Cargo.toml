@@ -27,7 +27,7 @@ siglake = { path = ".." }
 siglake-client = { path = "../client" }
 ahash = "0.8"
 anyhow = "1"
-arrow = { version = "60", default-features = false, features = ["ipc", "json"] }
+arrow = { version = "60", default-features = false, features = ["ipc", "ipc_compression", "json"] }
 async-trait = "0.1"
 aws-lc-rs = "1"
 bytes = "1"

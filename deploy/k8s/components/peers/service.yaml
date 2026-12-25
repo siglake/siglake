@@ -1,0 +1,19 @@
+# The readers by a name that answers every one of them: no address of its
+# own, so a lookup of `siglake-query-peers` gives the address of each ready
+# pod. It is what a reader looks up to find the others (--peers-name); askers
+# go on asking at `siglake-query`. It names the base's namespace itself, as
+# an overlay need not name one: in another namespace than the readers' it
+# would answer nothing.
+apiVersion: v1
+kind: Service
+metadata:
+  name: siglake-query-peers
+  namespace: siglake
+  labels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: query}
+spec:
+  clusterIP: None
+  selector: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: query}
+  ports:
+    - name: http
+      port: 7280
+      targetPort: http
