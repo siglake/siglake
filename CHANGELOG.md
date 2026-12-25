@@ -35,16 +35,16 @@
   What it costs:
   - A question that makes more than some 48 MB of constants, on a reader of 8
     GiB, is refused (507), where up to 1.7 GB were answered with 6.4 GiB held:
-    `length(repeat('x', 1500000000))`. A plan was seen to hold one 160 times over
-    where an aggregate by a key is of it, and 5 to 12 times in a condition or a
-    column, and where it stands is not known as it is made. So they may come to
-    a 160th of what the reader has left of `--memory-full-mib`. In `explain` what
-    is past the first MiB of them stands as it was written.
-  - Rows of which a step makes so much that it is given few of them at a time are
-    made on fewer threads at once where the reader has not ten times that left;
-    and a step that makes one text or list of more than some 760 MB of a row is
-    refused, as in `select count(*) from (select unnest(range(0, 200000000)))`,
-    which was answered in 30 s with 7.4 GiB held.
+    `length(repeat('x', 1500000000))`. A plan was seen to hold one 160 times
+    over where an aggregate by a key is of it, and 5 to 12 times in a condition
+    or a column, and where it stands is not known as it is made. So they may
+    come to a 160th of what the reader has left of `--memory-full-mib`. In
+    `explain` what is past the first MiB of them stands as it was written.
+  - Rows of which a step makes so much that it is given few of them at a time
+    are made on fewer threads at once where the reader has not ten times that
+    left; and a step that makes one text or list of more than some 760 MB of a
+    row is refused, as in `select count(*) from (select unnest(range(0,
+    200000000)))`, which was answered in 30 s with 7.4 GiB held.
   - `string_agg` and `array_agg` are refused once what they hold, and what it
     takes to hand it on, are more than the reader has. On one of 8 GiB with
     nothing else to do up to 1 GiB of texts gathered take as long as they did,
@@ -109,13 +109,13 @@
   the reader is told how many may (`--memory-waiting`; 0, and so none, unless
   given). It gives back what it has, holds nothing while it waits, and is begun
   again in its turn, for `--memory-wait-ms` at the most (10 seconds). Together
-  with `--memory-high-mib` at the value of `--memory-full-mib` it had a reader of
-  8 GiB on 16 threads give 1.6 to 98 times the heavy answers it gave under five of
-  six loads, none of the sixth as before, and 1.6 to 8 times the short ones
-  beside them. It is no default: on 4 GiB and 8 threads more than 1 of 100 short
-  questions were refused with it in four of the six, which was the bound. "What
-  a reader holds" in docs/running.md has every figure, for which readers the two
-  are worth setting, and what they cost.
+  with `--memory-high-mib` at the value of `--memory-full-mib` it had a reader
+  of 8 GiB on 16 threads give 1.6 to 98 times the heavy answers it gave under
+  five of six loads, none of the sixth as before, and 1.6 to 8 times the short
+  ones beside them. It is no default: on 4 GiB and 8 threads more than 1 of 100
+  short questions were refused with it in four of the six, which was the bound.
+  "What a reader holds" in docs/running.md has every figure, for which readers
+  the two are worth setting, and what they cost.
 
 ### Fixed
 
@@ -138,10 +138,10 @@
   "What a question may take" in docs/sql-endpoint.md. Of what 1.0.2's list has
   under this head, the first two entries are refused now but for these, which
   1.0.2 has as well (the releases before it were not asked them):
-  - A grouping, a `union` or a distinct count by a long text that is made of each
-    row, as `count(distinct repeat(body || 'x', 100000))`: asked alone it ended a
-    reader of 8 GiB in 4 of 88 runs, and 1.0.2 in 23 of 31. Every thread has a
-    batch in hand when the question is refused, and ends that first.
+  - A grouping, a `union` or a distinct count by a long text that is made of
+    each row, as `count(distinct repeat(body || 'x', 100000))`: asked alone it
+    ended a reader of 8 GiB in 4 of 88 runs, and 1.0.2 in 23 of 31. Every thread
+    has a batch in hand when the question is refused, and ends that first.
   - Steps that do not say what they are about to make: a sort, a join, `unnest`,
     and `array_agg(distinct ...)` over a window. No question of these was found
     that ends a reader of 8 GiB asked alone.
@@ -153,8 +153,9 @@
     runs, within 0.7 s, where one asker is answered in 0.5 s with 3.2 GiB held:
     that is what the joins hold as they run. A reader of 4 GiB on 8 threads was
     ended by the first in 2 of 3 runs of a minute, and by 26 mixed heavy
-    questions in 1 of 3. Fewer questions at once (`--max-questions`) or a lower
-    `--memory-full-mib` is what there is against all of it.
+    questions in 1 of 3; 1.0.2 was not asked at that size. Fewer questions at
+    once (`--max-questions`) or a lower `--memory-full-mib` is what there is
+    against all of it.
   - What a question that was given up still holds is counted as on its way back
     for up to 0.4 s, and no other is given up for it meanwhile.
   - A long text that is made of each row in a `where` is made of a whole batch,
