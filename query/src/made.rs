@@ -704,6 +704,11 @@ impl FewRows {
             let (makes, left) = (makes.clone(), left.clone());
             async move {
                 drop(room);
+                // A piece of the batch in hand is made with no wait for any
+                // other: the thread is given up between pieces now and then, as
+                // a task that waits does, so that others run, and a question
+                // given up ends here, not once the rest of its batch is made.
+                tokio::task::coop::consume_budget().await;
                 let batch = match rest.take() {
                     Some(batch) => batch,
                     None => match input.next().await {
@@ -1005,6 +1010,36 @@ mod tests {
             // Nor was any of it asked for, and refused, to find those rows.
             assert_eq!((left.promised(), left.refused()), (0, 0), "{sql}");
         }
+    }
+
+    /// A step given a batch a few rows at a time gives up its thread between
+    /// them now and then, as a task that waits does: one that is given up is
+    /// ended there, and others run meanwhile.
+    #[tokio::test]
+    async fn a_step_given_few_rows_gives_up_its_thread_between_them() {
+        // A row of 1.2 MB at a time, of one batch of 300.
+        let left = left(1000, 1);
+        let sql = "select repeat(cast(value + 100 as varchar), 400000) as s from range(0, 300)";
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1).with_extension(left.clone()));
+        crate::reckoned::register(&ctx, &left).unwrap();
+        let asked = ctx.sql(sql).await.unwrap();
+        let task = Arc::new(asked.task_ctx());
+        let plan = few_rows(asked.create_physical_plan().await.unwrap(), &task).unwrap();
+        assert!(datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string().contains("FewRows"));
+        let mut rows = plan.execute(0, task).unwrap();
+        let (mut given, mut times, mut waited) = (0, 0, 0);
+        loop {
+            match futures::poll!(rows.next()) {
+                std::task::Poll::Ready(Some(batch)) => (given, times) = (given + batch.unwrap().num_rows(), times + 1),
+                std::task::Poll::Ready(None) => break,
+                std::task::Poll::Pending => {
+                    waited += 1;
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        assert_eq!(given, 300);
+        assert!(times >= 150 && waited >= 1, "{times} pieces, {waited} times given up");
     }
 
     #[tokio::test(flavor = "multi_thread")]
