@@ -509,6 +509,9 @@ fn an_answer_too_long_to_be_sent_whole_is_refused_before_its_memory_is_taken() {
 fn a_question_that_takes_more_than_the_reader_may_hold_is_given_up_and_the_others_go_on() {
     let reader = started("watched", &["--listen", "127.0.0.1:0", "--memory-full-mib", "1024", "--memory-ahead-ms", "150"], &[]);
     // Lists of texts, as were asked here before, are refused now before they are made.
+    // This rests on `array_agg(distinct ...)` over a window not asking for what it
+    // keeps before it keeps it: the day that step asks first, this one is refused
+    // as the first was, and the watch is to be given another question here.
     let greedy = "select max(array_length(l)) as n from (select array_agg(distinct value) over (partition by value % 7) as l from range(0, 40000000))";
     let short = "select sum(value) as n from range(0, 100000)";
     let answered = |(status, said): &(String, String)| status == "200" && said.contains("4999950000");

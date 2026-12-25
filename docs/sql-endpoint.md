@@ -328,7 +328,7 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 | memory a step is about to make, where it can tell | `--memory-full-mib` | what the reader holds less than that | 507, kind `memory`, before it is made |
 | memory the questions under way hold together | `--questions-memory-mib` | half of the reader's memory beside what it keeps | 507, kind `memory` |
 | memory the reader holds, whatever is counted | `--memory-full-mib` | fifteen sixteenths of the reader's memory | 507, kind `memory`, for a question that asks for more past it, and for the one that holds the most |
-| questions that wait for memory that others hold | `--memory-waiting`, `--memory-wait-ms` | none, 10 seconds | 507, kind `memory`, as if it had not waited: with how long it had |
+| questions that wait for memory that others hold | `--memory-waiting`, `--memory-wait-ms` | none, 10 seconds | 507, kind `memory`, as if it had not waited: with how long it had. To be tried, not recommended: one refused a second time waits until `--memory-wait-ms` is over, even when nothing else holds memory ([running](running.md#what-a-reader-holds)) |
 
 0 for any of the reader's own means no most.
 

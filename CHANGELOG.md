@@ -13,16 +13,18 @@
   ten askings of ten, and the reader answers the next question:
   - *A function told to make much*, or that makes many times what it is given:
     `repeat`, `lpad`, `rpad`, `range`, `generate_series`, `array_repeat`,
-    `array_resize`, `make_array`, `concat`, `||`, `concat_ws`, `overlay`,
+    `array_resize`, `make_array`, `concat`, `concat_ws`, `overlay`,
     `array_concat`, `array_append`, `array_prepend`, `array_to_string`,
     `encode`, `replace`, `regexp_replace` and `translate`. How much it will be
     is reckoned from what the function is given, and of a constant from how
-    often a plan was seen to hold one. One value of more than a fifth of the
-    reader's memory is refused as the asker's (400; `--longest-value-mib`), and
-    what the reader has not left at that moment is refused for memory (507). Of
-    546 questions made to take much, 320 ended a reader of 8 GiB of 1.0.2, each
-    asked once and alone. Asked three times over, one of them ended it now,
-    once: it is the first under "Not in it yet".
+    often a plan was seen to hold one; of one in a branch of a `case`, for the
+    rows that take that branch. `a || b` is reckoned so only in a question that
+    also calls one of these or writes out a text of 64 KiB or more. One value of
+    more than a fifth of the reader's memory is refused as the asker's (400;
+    `--longest-value-mib`), and what the reader has not left at that moment is
+    refused for memory (507). Of 546 questions made to take much, 320 ended a
+    reader of 8 GiB of 1.0.2, each asked once and alone. Asked three times over,
+    one of them ended it now, once: it is the first under "Not in it yet".
   - *Very many made columns*: `select severity_number + 0 as c0,
     severity_number + 1 as c1, ...` of 5,000 such. A step that makes much of
     each row is given fewer rows at a time, as many as it makes 32 MiB of
@@ -50,7 +52,7 @@
     nothing else to do up to 1 GiB of texts gathered take as long as they did,
     and 1.5 GiB 0.55 to 0.8 s for 0.3 to 0.5, for the parts of the grouping wait
     for each other's room there. From about there on some are refused that were
-    answered: 1.2 GiB of a table's texts in three groups 7 times of 300. Of 2
+    answered: 1.2 GiB of a table's texts in three groups 3 times of 100. Of 2
     GiB more are, and all from 2.5 GiB on. 1.0.2 answered `array_agg` of 2 GiB,
     and was ended by `string_agg` of 2 GiB and by most that gathered more.
   - A question that makes a long text of each of very many rows and keeps a
@@ -64,6 +66,17 @@
     in 100 longer (0.1 to 1.1 ms), and a window by trace id 3 to 5. A text of 2
     MB that is written in the question and cut anew for each row (`left('...',
     severity_number)`) took 0.46 s for 0.26.
+  - A long text written out in a branch of a `case` is counted beside every
+    row, whether its branch is taken or not, and the rows are given a few at a
+    time: `max(length(case when severity_number > 100 then repeat('x', 1000000)
+    else body end))`, whose branch no row takes, took 0.14 s for 0.024. A call
+    there, as `repeat(body, 100000)`, is reckoned for the rows that take it.
+  - `replace` of one letter by more than one looks once more at each byte of
+    the texts: `count(*)` of rows `where replace(body, 'a', 'bb') like '%bbc%'`
+    over 40,000 texts of 14.5 KB took 0.98 s for 0.90. Where what is put in is
+    no longer than what it is put for, and of `regexp_replace` where it is no
+    longer than the least the pattern finds, nothing is looked at; other forms
+    of either are looked at row by row.
 
   How much room is asked for the copies of a long text, ten times what a step
   makes of its rows and 160 times a constant, was set in a second try. What it
