@@ -1302,6 +1302,23 @@
     ]
   },
   {
+    "name": "an-unreadable-list-of-an-earlier-version-is-not-counted",
+    "file": "src/iceberg.rs",
+    "by": "core: a_list_that_cannot_be_read_is_counted_of_an_earlier_version_as_of_the_newest",
+    "old": [
+      "            let list = sound(store, format_args!(\"the file list of version {version}\"), FileList::decode(&bytes));",
+      "            match list {",
+      "                Some(list) if readable(list.format) && list.version == version => {",
+      "                    if let Some(snapshot) = list.checked_as(store, shape, false).await? {"
+    ],
+    "new": [
+      "            let list = FileList::decode(&bytes).ok();",
+      "            match list {",
+      "                Some(list) if readable(list.format) && list.version == version => {",
+      "                    if let Some(snapshot) = list.checked_as(store, shape, false).await? {"
+    ]
+  },
+  {
     "name": "by-key-out",
     "file": "query/src/provider.rs",
     "by": "reader: spans_asked_for_by_trace",

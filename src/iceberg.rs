@@ -1640,15 +1640,18 @@ impl ReadAt {
 pub async fn read_snapshot_at(store: &Store, shape: Shape, version: u64, lists: bool) -> Result<ReadAt> {
     if lists {
         if let Some(bytes) = get(store, &file_list_key(store, version)).await? {
-            match FileList::decode(&bytes) {
-                Ok(list) if readable(list.format) && list.version == version => {
+            // Bound before the match: what `format_args!` makes is not to be
+            // held over the read below.
+            let list = sound(store, format_args!("the file list of version {version}"), FileList::decode(&bytes));
+            match list {
+                Some(list) if readable(list.format) && list.version == version => {
                     if let Some(snapshot) = list.checked_as(store, shape, false).await? {
                         return Ok(ReadAt::Read(snapshot));
                     }
                 }
-                // Written some other way, or another version's: the manifests say.
-                Ok(_) => {}
-                Err(err) => eprintln!("the file list of version {version} cannot be read, reading the manifests instead: {err:#}"),
+                // Written some other way, another version's, or not to be
+                // read, which is counted: the manifests say.
+                _ => {}
             }
         }
     }
@@ -6029,6 +6032,34 @@ mod tests {
         assert!(table.manifests().iter().all(|m| !is_gathered(&m.path)));
         assert_eq!((table.manifests().len(), table.total_rows()), (2, 80));
         assert_eq!(names(&read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().files), ["f3.parquet", "f5.parquet"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A list of files that cannot be read is passed over and counted, of
+    /// an earlier version read by its number ([`read_snapshot_at`]) as of
+    /// the newest, and the version is read from its manifests.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_list_that_cannot_be_read_is_counted_of_an_earlier_version_as_of_the_newest() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-cut-lists-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let file = |n: u64| DataFile { path: store.url_for(&format!("data/f{n}.parquet")), ..file(n) };
+        table.append(&[file(1), file(2)], None).await.unwrap();
+        table.append(&[file(3)], None).await.unwrap();
+        table.append(&[file(4)], None).await.unwrap();
+        let newest = table.version();
+        for (version, files) in [(newest, 4), (newest - 1, 3)] {
+            let list = dir.join(format!("metadata/v{version}.files.json.zst"));
+            let bytes = std::fs::read(&list).unwrap();
+            std::fs::write(&list, &bytes[..bytes.len() / 2]).unwrap();
+            let before = lists_passed_over();
+            let read = match version == newest {
+                true => read_snapshot(&store, Shape::Otel).await.unwrap().unwrap(),
+                false => read_snapshot_at(&store, Shape::Otel, version, true).await.unwrap().read().unwrap(),
+            };
+            assert!(lists_passed_over() > before, "version {version}");
+            assert_eq!((read.version, read.files.len(), read.listed), (version, files, false));
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
