@@ -751,21 +751,6 @@ pub struct SegmentSender {
     refused: Arc<crate::sink::Refused>,
 }
 
-/// A [`SegmentSender`] held weakly ([`SegmentSender::weak`]).
-pub(crate) struct WeakSegmentSender {
-    tx: flume::WeakSender<Segment>,
-    metrics: Arc<Metrics>,
-    turns: Arc<Turns>,
-    refused: Arc<crate::sink::Refused>,
-}
-
-impl WeakSegmentSender {
-    /// The sender, while another is there.
-    pub(crate) fn upgrade(&self) -> Option<SegmentSender> {
-        Some(SegmentSender { tx: self.tx.upgrade()?, metrics: self.metrics.clone(), turns: self.turns.clone(), refused: self.refused.clone() })
-    }
-}
-
 impl SegmentSender {
     fn account(&self) {
         self.metrics.segments.fetch_add(1, Relaxed);
@@ -775,19 +760,6 @@ impl SegmentSender {
     /// Whether the store takes the files the segments become.
     pub(crate) fn refused(&self) -> &crate::sink::Refused {
         &self.refused
-    }
-
-    /// One that keeps nobody's workers waiting for it: the pipeline's
-    /// workers end when its other senders are gone, and it then sends
-    /// nothing.
-    pub(crate) fn weak(&self) -> WeakSegmentSender {
-        WeakSegmentSender { tx: self.tx.downgrade(), metrics: self.metrics.clone(), turns: self.turns.clone(), refused: self.refused.clone() }
-    }
-
-    /// How many segments wait in the queue now: none where nobody is left
-    /// to take them, as a send then ends at once.
-    pub fn queued(&self) -> usize {
-        if self.tx.is_disconnected() { 0 } else { self.tx.len() }
     }
 
     /// Queue a segment from a plain thread, blocking while the queue is full.
@@ -1353,29 +1325,6 @@ mod tests {
         assert!(turns.waiting[6].load(SeqCst));
         turns.queued(2);
         assert!(!turns.waiting[6].load(SeqCst));
-    }
-
-    /// What waits in the queue is none where nobody is left to take it: a
-    /// start that waits for the workers to take all but a few of what it
-    /// read back does not wait for workers that are gone.
-    #[test]
-    fn nothing_is_queued_for_workers_that_are_gone() {
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-        let metrics = Arc::new(Metrics::default());
-        let (done, _files) = flume::unbounded();
-        let uploader = Arc::new(Uploader::new(rt.handle().clone(), None, &crate::sink::UploadOptions::default(), metrics.clone(), done, crate::sink::Waiting::new(1 << 10, 0, 1 << 10)));
-        let pipeline = Pipeline::start(PipelineConfig::default(), uploader, metrics).unwrap();
-        let mut sender = pipeline.sender();
-        let (tx, rx) = flume::bounded(4);
-        sender.tx = tx;
-        for number in 0..2u8 {
-            assert!(sender.send(Segment { from: Vec::new(), keys: vec![[number; 16]], bytes: 0, records: 0, payloads: Vec::new(), created: Instant::now(), wal_path: None, logged: 0, permit: None, synced: None }));
-        }
-        assert_eq!(sender.queued(), 2);
-        drop(rx);
-        assert_eq!(sender.queued(), 0);
-        drop(sender);
-        pipeline.shutdown();
     }
 
     #[test]

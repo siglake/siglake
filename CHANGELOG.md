@@ -126,34 +126,6 @@
   attribute of the resource, and so does this release (15.93 s). A reader's
   `--max-seconds` bounds it: told 4, it answered 504 after 4.06 s. Rows with
   a time each take 0.07 s.
-- **A server comes up on its own log in the memory it ran in, but for a log
-  of very many tables.** In every release until now a start read back the
-  logs of sixteen tables at once, each as far ahead of its workers as its
-  queue went, with nothing of it counted. The logs of twelve tables sent
-  requests of 20,000 rows, left by a server of two or four workers in 3 GiB
-  that their load had ended, ended 1.0.2 within a second when it was started
-  on them in the same 3 GiB (0.40 s). Now a start reads two tables at a
-  time, two segments ahead of a table's workers: each of those logs came up
-  three times of three, with every row that had been acknowledged there
-  once, after 13.1 to 14.4 s at 2,259 to 2,500 MiB. A log that comes up both
-  ways is all in its tables 7 in 100 later where it holds many small tables,
-  and a third sooner where it holds one large one. A start listens later
-  than 1.0.2's, once each table's workers have taken all but two segments of
-  its log: the longest table's took 0.41 s for 0.10 (twelve tables of
-  requests of 4,000 rows) and 6.05 s for 4.24 (one table of 3,043 MiB). A
-  table whose files the store refuses does not hold the start: the rest of
-  its log is read back after the server listens, as the store takes its
-  files again, and the requests in it are known meanwhile, so that one sent
-  again is not taken twice. A server of eight workers in 8 GiB, ended while
-  the store refused one table of three and started again, listened after
-  1.5 s, and read back the last 30 of that table's 63 segments over 97.5 s
-  after; with ten tables of twelve refused, four workers, it listened after
-  3.8 s. Every acknowledged row was there once. **Open:** a log of the
-  rows of 200 tables, which a server of 3 GiB had been ended by under their
-  load, ends it at each start still, within 1.5 s, as it ends 1.0.2: each
-  table's first worker holds its rows, whatever is counted. Started with
-  4 GiB once, it came up with 3,806 MiB at the most ("What a start holds" in
-  docs/running.md).
 
 ### Changed
 

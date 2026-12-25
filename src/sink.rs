@@ -1727,13 +1727,6 @@ impl Refused {
         *self.is.borrow()
     }
 
-    /// Whether its workers leave the others the last quarter of the room
-    /// now: from the first of its files that the store refused until it
-    /// takes one.
-    pub fn held_back(&self) -> bool {
-        *self.held_back.borrow()
-    }
-
     /// A file of the table is on its way.
     fn sent(&self) {
         let mut since = self.since();

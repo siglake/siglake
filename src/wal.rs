@@ -1531,7 +1531,20 @@ pub fn left(wal_dir: &Path, shape: crate::batch::Shape, committed: &HashSet<Segm
     let mut keys: Vec<Key> = Vec::new();
     for path in &gone {
         // One that cannot be read is let go all the same: its rows are in the table.
-        keys.extend(keys_read_back(path, shape, most).unwrap_or_default());
+        if let Ok((_, data, written)) = bytes_of(path) {
+            // Read as the start that replayed it read it ([`read_back`]):
+            // the same frames, in their order, under the same bounds, a
+            // found one that is refused taking of the file's room here
+            // what it took there.
+            let mut held = Together::default();
+            for frame in through(&data, written.unwrap_or(data.len()), most.logged).frames {
+                // One that was followed and has no key says nothing here,
+                // and is not decompressed to be asked.
+                if (frame.key.is_some() || frame.found) && request_of(&data, &frame, shape, most, &mut held).is_ok() {
+                    keys.extend(frame.key);
+                }
+            }
+        }
     }
     crate::seen::keep(&gone, &keys)?;
     for path in &gone {
@@ -1554,26 +1567,6 @@ pub fn left(wal_dir: &Path, shape: crate::batch::Shape, committed: &HashSet<Segm
         bail!("sync {} before its segments are replayed", dir.display());
     }
     Ok((paths, gone.len()))
-}
-
-/// The keys of the requests of the segment file at `path` that a start
-/// reads back as `shape`'s ([`read_back`]), read as it reads them: the same
-/// frames, in their order, under the same bounds, a found one that is
-/// refused taking of the file's room here what it took there. Nothing of
-/// the file is kept, deleted or said, and no request is held but the one
-/// being looked at. None where the file cannot be read.
-pub fn keys_read_back(path: &Path, shape: crate::batch::Shape, most: &Most) -> Option<Vec<Key>> {
-    let (_, data, written) = bytes_of(path).ok()?;
-    let mut held = Together::default();
-    let mut keys = Vec::new();
-    for frame in through(&data, written.unwrap_or(data.len()), most.logged).frames {
-        // One that was followed and has no key says nothing here, and is
-        // not decompressed to be asked.
-        if (frame.key.is_some() || frame.found) && request_of(&data, &frame, shape, most, &mut held).is_ok() {
-            keys.extend(frame.key);
-        }
-    }
-    Some(keys)
 }
 
 /// Under a server's log directory: the damaged files a start replayed what
