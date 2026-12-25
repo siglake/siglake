@@ -1851,6 +1851,9 @@ impl Engine {
     /// known to this task.
     async fn framed(&self, sql: &str, state: datafusion::execution::session_state::SessionState, statement: datafusion::sql::parser::Statement, may: Option<&[String]>) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
         let reads = datafusion::execution::context::SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
+        if matches!(statement, datafusion::sql::parser::Statement::Explain(_)) {
+            whose::here().iter().for_each(|watched| watched.explains());
+        }
         let plan = state.statement_to_plan(statement).await?;
         reads.verify_plan(&plan)?;
         written::held(&plan, chains::Room::of(&state))?;

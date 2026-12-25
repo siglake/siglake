@@ -82,6 +82,8 @@ pub(crate) struct Question {
     /// worked out as it was made.
     runs: AtomicBool,
     planned: AtomicU64,
+    /// Its plan is what is asked for (`explain`).
+    explained: AtomicBool,
     /// Why one of them was not made, where that ends the question.
     refused: OnceLock<Refused>,
     /// What it held, in bytes, when it was given up, and why it was.
@@ -123,6 +125,15 @@ impl Question {
 
     pub(crate) fn is_run(&self) -> bool {
         self.runs.load(SeqCst)
+    }
+
+    /// It is asked for its plan, which writes out what is worked out for it.
+    pub(crate) fn explains(&self) {
+        self.explained.store(true, SeqCst);
+    }
+
+    pub(crate) fn is_explained(&self) -> bool {
+        self.explained.load(SeqCst)
     }
 
     /// A text of `bytes` is worked out of others of `given`, as the plan is
@@ -289,7 +300,7 @@ impl Watch {
     fn one_more(&self) -> Arc<Question> {
         // Told apart from the others only where they are watched.
         let number = if self.full > 0 { Number::new() } else { Number::none() };
-        let question = Arc::new(Question { number, own: Mutex::new(Weak::new()), over: AtomicBool::new(false), runs: AtomicBool::new(false), planned: AtomicU64::new(0), refused: OnceLock::new(), why: OnceLock::new(), told: tokio::sync::Notify::new() });
+        let question = Arc::new(Question { number, own: Mutex::new(Weak::new()), over: AtomicBool::new(false), runs: AtomicBool::new(false), planned: AtomicU64::new(0), explained: AtomicBool::new(false), refused: OnceLock::new(), why: OnceLock::new(), told: tokio::sync::Notify::new() });
         if self.full > 0 {
             self.questions.lock().expect("the questions watched").push(Arc::downgrade(&question));
         }

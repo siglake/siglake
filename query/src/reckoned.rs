@@ -426,6 +426,12 @@ fn asked(left: &Arc<Left>, name: &str, made: Made, of: &DataType, given: &[Colum
     if planning.as_ref().is_some_and(|question| question.refused().is_some()) {
         return Ok(Asked::Nothing(ScalarValue::try_from(of)?));
     }
+    // A plan that is told is written out at each stage of its making, with all
+    // that was worked out for it: past a little of that, what more there is
+    // stands in it as it was asked for.
+    if planning.as_ref().is_some_and(|question| question.is_explained() && question.planned(bytes, 0) > EXPLAINED) {
+        return Err(DataFusionError::Execution(format!("what {name} makes is not worked out for a plan that is told")));
+    }
     if bytes < LITTLE || bytes < LEAST && !constant(given) {
         return Ok(Asked::Made(None));
     }
@@ -464,12 +470,16 @@ fn asked(left: &Arc<Left>, name: &str, made: Made, of: &DataType, given: &[Colum
 }
 
 /// How many times over there is to be room for the texts that are worked out
-/// as a question is planned. Each step of the making has them to itself: they
-/// were seen to take 6.4 times what they are, with 1,200 texts of a megabyte
-/// each, and 6 with ten of a hundred put together. And as much again may be
-/// the allocator's still, which gives nothing back within a second unless it
-/// is asked.
-const PLANNED: u64 = 12;
+/// as a question is planned. Each step of the making has them to itself, and
+/// what an aggregate is of is written out in its names besides: a text of 100
+/// MB was held 5 to 12 times over where it stood in a condition, a column or a
+/// window, 50 to 95 times in an aggregate, and 160 times in one by a key. Where
+/// it stands is not known as it is made. The longest that this lets through had
+/// a reader of 8 GiB hold 7.2 GiB.
+const PLANNED: u64 = 160;
+
+/// The bytes that are worked out for a plan that is told.
+const EXPLAINED: u64 = 1 << 20;
 
 /// Less than this of one value is not looked at.
 const LITTLE: u64 = 64 << 10;
@@ -943,9 +953,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_question_is_refused_as_it_is_planned_for_what_its_plan_would_hold() {
         // Far more than the process of these tests holds, and far less than what is asked for.
-        let engine = Engine::with_catalog(&[], &Options { memory_full_bytes: 4 << 30, longest_value_bytes: 1 << 30, memory_watch: false, ..Options::default() }, None).unwrap();
+        let engine = Engine::with_catalog(&[], &Options { memory_full_bytes: 16 << 30, longest_value_bytes: 1 << 30, memory_watch: false, ..Options::default() }, None).unwrap();
         let list = |texts: usize| format!("select array_length([{}]) n", vec!["repeat('x', 1000000)"; texts].join(", "));
-        assert!(engine.run(&list(30)).await.unwrap().to_json().unwrap().contains("\"n\":30"));
+        assert!(engine.run(&list(20)).await.unwrap().to_json().unwrap().contains("\"n\":20"));
         assert_eq!(engine.steps_refused(), 0);
         let Err(Unanswered::Memory(why)) = engine.run_within(&list(600), Within::default()).await else { panic!("answered") };
         assert!(why.to_string().starts_with("the plan of the question, with the texts that repeat makes in it, was to make "), "{why}");
@@ -954,7 +964,21 @@ mod tests {
             assert!(matches!(engine.run_within(&format!("select length({texts}) n"), Within::default()).await, Err(Unanswered::Memory(_))), "{texts}");
         }
         assert!(matches!(engine.run_within("select range(0, 2000000000) n", Within::default()).await, Err(Unanswered::Question(_))));
-        assert!(engine.run("select length(repeat('x', 50000000)) n").await.unwrap().to_json().unwrap().contains("\"n\":50000000"));
+        assert!(engine.run("select length(repeat('x', 20000000)) n").await.unwrap().to_json().unwrap().contains("\"n\":20000000"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plan_that_is_told_has_no_long_constants_written_out() {
+        let engine = Engine::with_catalog(&[], &Options::default(), None).unwrap();
+        let told = async |sql: &str| engine.run(sql).await.unwrap().to_json().unwrap();
+        for sql in ["explain select repeat('x', 5000000) x", "explain verbose select value from range(0, 9) order by translate(repeat('a', 5000000), 'a', 'b'), value", "explain analyze select length(repeat('x', 5000000) || value) n from range(0, 9)"] {
+            let plan = told(sql).await;
+            assert!(plan.contains("5000000") && plan.len() < 200_000, "{sql}: {}", plan.len());
+        }
+        // All of them together, and what is little is worked out.
+        let many = told(&format!("explain select {}", (0..40).map(|at| format!("repeat('{}', 100000) c{at}", at % 10)).collect::<Vec<_>>().join(", "))).await;
+        assert!(many.contains("0000000000") && many.contains("repeat(") && many.len() < 8 << 20, "{}", many.len());
+        assert!(told("explain select repeat('ab', 3) x").await.contains("ababab"));
     }
 
     #[tokio::test]
