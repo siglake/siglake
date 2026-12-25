@@ -47,12 +47,11 @@ fn standing(file: &[u8]) -> Vec<(usize, usize)> {
 }
 
 pub fn log(data: &[u8]) {
+    // A directory of this process's in $TMPDIR, there while an input is read and gone after it, unless the input ended the target: then what was
+    // read is left in it, beside the input.
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
-    let root = ROOT.get_or_init(|| {
-        let root = std::env::temp_dir().join(format!("siglake-fuzz-log-{}", std::process::id()));
-        std::fs::create_dir_all(&root).expect("a directory for the log");
-        root
-    });
+    let root = ROOT.get_or_init(|| std::env::temp_dir().join(format!("siglake-fuzz-log-{}", std::process::id())));
+    std::fs::create_dir_all(root).expect("a directory for the log");
     let mut d = Drawn(data);
     let (mut file, mut frames) = (Vec::new(), Vec::new());
     for n in 0..1 + d.below(6) {
@@ -131,4 +130,5 @@ pub fn log(data: &[u8]) {
     }
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir_all(root.join(DAMAGED_DIR));
+    let _ = std::fs::remove_dir(root); // empty by now: what is not is left
 }

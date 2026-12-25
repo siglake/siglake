@@ -10,6 +10,10 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 # kept. `cargo test --release` here takes the file this leaves, and `tests/cases.rs` fails on any other.
 [ Cargo.lock -nt ../query/Cargo.lock ] || cp ../query/Cargo.lock Cargo.lock
 if [ "${1:-}" = test ]; then
+    # The `log` target writes in $TMPDIR: beside the build, and not in /tmp, which may be memory.
+    mkdir -p "${2:-target}/tmp"
+    export TMPDIR
+    TMPDIR=$(cd "${2:-target}/tmp" && pwd)
     exec cargo test --release --target-dir "${2:-target}"
 fi
 host=$(rustc -vV | sed -n 's/^host: //p')
