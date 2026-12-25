@@ -60,7 +60,13 @@
   that a server in 3 GiB is still ended by at the default: rows of 900 letters
   at random, which do not compress, with one, two, four and sixteen workers,
   within a second; text of base64 with two workers, once of two; and 200
-  tables sent a request a second each, as 1.0.2 is, also in 6 GiB.
+  tables sent a request a second each, as 1.0.2 is, also in 6 GiB. And the
+  log such a load leaves may end the server again at each start, as it ends
+  1.0.2: what a start reads back is in no count. Of three such logs, of
+  twelve and of 200 tables, two ended a server started on them in the same
+  3 GiB, after 0.49 and 1.24 s, and the third came up at 3,036 MiB; in 4 GiB
+  each came up, every row there once after 10.1 to 10.9 s, at 3,424 to
+  3,559 MiB ("What a start holds" in docs/running.md).
   `--ingest-memory-mb 1536` (half of the memory) holds all but the last with
   one, two and four workers, and 1024 (a third) the letters with sixteen, at
   some cost to ordinary rows: 115,919, 153,274 and 152,874 rows a second of

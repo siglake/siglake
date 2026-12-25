@@ -4258,6 +4258,21 @@ stopped, 6.1 s after it was told to: every table is let go
 A store that refuses a table's files keeps a stop waiting for as long as it
 does, and the lines say that too.
 
+**What a start holds.** A server reads back the log of each table that has
+rows in it before it listens, sixteen tables at once, each as far ahead of its
+workers as the table's queue goes, and what it reads back is in no count:
+`--ingest-memory-mb` does not hold it. So a log that a load left behind when
+it ended a small server may end it again at each start, as it ends 1.0.2.
+Three such logs were left by a server of two or four workers in 3 GiB, two
+of twelve tables sent requests of 20,000 rows and one of 200 tables sent a
+request a second each. Started on them in the same 3 GiB, the server was
+ended after 0.49 s (twelve tables, two workers) and 1.24 s (200 tables), and
+came up on the third (twelve tables, four workers) at 3,036 MiB. In 4 GiB it
+came up on each, every acknowledged row there once after 10.1 to 10.9 s, at
+3,424 to 3,559 MiB, and in 6 GiB on the two of twelve tables at 4,577 and
+4,578 MiB. A server that has stopped so is started once with more memory
+than it ran in, or its tables are spread over more servers (`--max-tables`).
+
 A server's name among a table's writers (`--writer`, the host's name by
 default) is on its commits: two servers must not share one.
 
