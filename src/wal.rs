@@ -4074,11 +4074,20 @@ mod tests {
             let read = through(bytes, 4096, Most::WRITTEN_DOWN);
             assert_eq!((read.ends, read.torn, read.amiss, read.damaged.len()), (bytes.len(), None, None, 0));
         }
-        // Bytes set aside after it are still none of the file's.
+        // Bytes set aside after it are still none of the file's: all of them
+        // where the file system sets blocks aside without writing them, as
+        // ext4 and xfs do, and where it writes the block the file's end lies
+        // in and sets aside the blocks after it, as btrfs and an overlay on
+        // it do, those of the blocks after it. Both are asked of it.
         put(&files[0].0, 1);
         set_aside(&path, 5000).unwrap();
+        let written = written_until(&File::open(&path).unwrap(), 4097 + 5000).unwrap();
+        if ["ext4", "xfs"].iter().any(|kind| file_system_of(&dir).starts_with(kind)) {
+            assert_eq!(written, 4096);
+        }
+        assert!(written == 4096 || (4097..4097 + 5000).contains(&written), "written until {written}");
         let read = read_back(&path, shape, &stopping(&path)).unwrap();
-        assert_eq!((rows(&read), read.unwritten, read.torn, read.damage.is_none()), (Some(3), 5000, 0, true));
+        assert_eq!((rows(&read), read.unwritten, read.torn, read.damage.is_none()), (Some(3), 4097 + 5000 - written.max(4097), 0, true));
         // One found after bytes that are none is whole in the same way.
         let after = [&fa[..], &scrambled(40)[..], &filling(4097 - fa.len() - 40)[..]].concat();
         put(&after, 1);
