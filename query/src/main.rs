@@ -148,6 +148,9 @@ struct Common {
     /// that waits is not counted among those answered at once. 0: one that is
     /// refused is told so at once (507). Two for each thread, with
     /// `--memory-high-mib` at the value of `--memory-full-mib`, is what was tried.
+    /// To be tried, and not recommended: a question that is begun again and
+    /// refused a second time waits until `--memory-wait-ms` is over and is then
+    /// refused, even when nothing else holds memory.
     #[arg(long, default_value_t = 0)]
     memory_waiting: usize,
     /// The most milliseconds such a question waits, from when it was first

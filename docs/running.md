@@ -1341,7 +1341,7 @@ For `siglake query`:
 | `--scans-memory-mib` | a quarter of the reader's memory beside what it keeps | What the scans of all questions may hold of the row groups they are reading (1,484 MiB of 8 GiB). A row group for which there is no room waits, and those that wait take turns by question ([long questions beside short ones](#long-questions-beside-short-ones)). 0 is no most: 48 askers of questions that read every row then end a reader of 8 GiB. |
 | `--memory-high-mib` | four fifths of the reader's memory | The memory the reader holds past which no row group is started while another is being read. 0: no such mark. |
 | `--memory-full-mib` | fifteen sixteenths of the reader's memory | The memory the reader holds past which a question that asks for more is given up (507), and the one that holds the most whether it asks or not, and past which the reader has its allocator hand back what was freed whole before a question is told that it failed: the reply waits for that, not past the question's own time, and the allocator is not asked within a second of the last asking, nor for an asker who has gone. 0: no such mark, and a reader that holds more than it counts is killed at its limit. |
-| `--memory-waiting` | 0 | How many questions refused for the memory that others hold may wait for it, each to be begun again in its turn ([what a reader holds](#what-a-reader-holds)). One that waits is not counted among those answered at once (`--max-questions`). One more than this is refused at once (507), and with 0 every one is. Give it together with `--memory-high-mib`. |
+| `--memory-waiting` | 0 | How many questions refused for the memory that others hold may wait for it, each to be begun again in its turn. One that waits is not counted among those answered at once (`--max-questions`). One more than this is refused at once (507), and with 0 every one is. To be tried, together with `--memory-high-mib`, and not recommended: a question that is begun again and refused a second time waits until `--memory-wait-ms` is over and is then refused, even when nothing else holds memory ([what a reader holds](#what-a-reader-holds) says more). |
 | `--memory-wait-ms` | 10,000 | The longest such a question waits, from when it was refused first, however often it is begun again. Past it the asker is told the refusal, and how long the question had waited. A question's own time goes on while it waits. |
 | `--longest-value-mib` | a fifth of the reader's memory | The most that a function may be asked to make one value of, as `repeat('x', 2000000000)` and `range(0, 2000000000)` are (1,638 MiB of 8 GiB). One asked for more is refused before it makes any (400, kind `question`). 0: as much as the reader has left ([what a reader holds](#what-a-reader-holds)). |
 | `--no-memory-watch` | off | Past that mark give up only a question that asks for more, and not the one that holds the most ([what a reader holds](#what-a-reader-holds)). |
@@ -3167,8 +3167,8 @@ processors idle, is that. More memory or more readers are what it wants, and
 fewer questions at once (`--max-questions`, [holding long questions
 apart](#holding-long-questions-apart)) keep it off.
 
-**Two settings for a reader that many heavy questions share with short ones.**
-Give both or neither:
+**Two settings to be tried where many heavy questions share a reader with short
+ones.** Give both or neither:
 
 - `--memory-high-mib` at the value of `--memory-full-mib` (7680 on a reader of
   8 GiB) has questions refused instead of all waiting for one row group at a
@@ -3185,11 +3185,14 @@ Give both or neither:
   (`waited_for_memory_ms`). A question is refused at once, as without it, where
   nobody else holds much, for its answer's size, and where its rows are sent as
   they are read (`application/x-ndjson` and its kind): what was sent cannot be
-  taken back. **A fault that is known and not mended:** a question that was
-  begun again and is refused a second time waits for the room it was given the
-  first time as well as for its own, and so may wait `--memory-wait-ms` to its
-  end, and be refused, though nobody holds anything by then. The figures below
-  were measured with it.
+  taken back.
+
+**`--memory-waiting` has a fault that is known and not mended.** A question that
+is begun again and refused a second time waits until `--memory-wait-ms` is over
+and is then refused, even when nothing else holds memory: the room it was given
+the first time is counted as taken still while it waits. The figures below were
+measured with this fault in, and whether they change once it is mended is not
+known.
 
 Six loads were run with both and with neither, on readers of two sizes, three
 rounds of a minute each beside 15 askers of short questions: 24 askers of a
@@ -3225,13 +3228,15 @@ come back as well (503), and asked again at once: that is not in the tables.
 No answer differed. The two are no default because one of the five bounds that
 were written down before the run did not hold: that no more than 1 of 100 short
 questions be refused with them. It held in every load at 8 GiB, and at 4 GiB it
-did not in four of the six. So they are worth setting on a reader of 8 GiB and
-16 threads that is asked like this, and on one of 4 GiB only where one short
-question of 20 may be refused. No other size was tried. What they cost: the time
-within which half of the short questions are answered is up to five times as
-long, some are refused that waited before and were answered, as in the mixed
-load at 8 GiB (69 where 3 were), work is done twice, and a refusal of a heavy one
-comes up to 10 s later than it did.
+did not in four of the six. So they are to be tried, and not recommended, on a
+reader of 8 GiB and 16 threads that is asked like this, and on one of 4 GiB only
+where one short question of 20 may be refused; and on either with the fault
+named above, by which a question refused twice is told so only when its wait is
+over. No other size was tried. What they cost: the time within which half of the
+short questions are answered is up to five times as long, some are refused that
+waited before and were answered, as in the mixed load at 8 GiB (69 where 3
+were), work is done twice, and a refusal of a heavy one comes up to 10 s later
+than it did.
 
 They do not keep a reader alive. That of 4 GiB was ended by the load of
 different texts in two of three runs with neither and in one of three with

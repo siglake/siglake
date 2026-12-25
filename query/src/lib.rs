@@ -2757,6 +2757,53 @@ mod tests {
         assert!(answer.stats["waited_for_memory_ms"].is_null());
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a question that is refused a second time waits for itself: known in 1.0.3, to be turned on with the mend, due in 1.0.4"]
+    async fn a_question_refused_again_waits_for_as_much_as_before_and_not_for_itself() {
+        use datafusion::execution::memory_pool::MemoryConsumer;
+        // There is no room for all it needs at any time.
+        const SQL: &str = "select count(*) as n from range(0, 8000000) a join range(0, 8000000) b on a.value = b.value";
+        let options = Options { questions_memory_bytes: 64 << 20, memory_waiting: 1, memory_wait_ms: 60_000, target_partitions: 2, ..Options::default() };
+        let engine = Arc::new(Engine::with_catalog(&[], &options, None).unwrap());
+        let others_hold = |mib: usize| {
+            let mine = engine.mine();
+            let holds = MemoryConsumer::new("another question").register(&mine.env().memory_pool);
+            holds.grow(mib << 20);
+            (mine, holds)
+        };
+        let some = others_hold(30);
+        *engine.slow_to_begin.lock().unwrap() = Some(Duration::from_millis(300));
+        let asked = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.run_within(SQL, Within::default()).await }
+        });
+        let until = |counted: (usize, u64, u64)| {
+            let (engine, asked) = (engine.clone(), &asked);
+            async move {
+                let began = Instant::now();
+                while engine.waits_for_memory() != counted {
+                    assert!(!asked.is_finished() && began.elapsed() < Duration::from_secs(10), "{:?} and not {counted:?}", engine.waits_for_memory());
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        };
+        until((1, 1, 0)).await;
+        drop(some);
+        until((0, 1, 1)).await;
+        // As it begins others take nearly all: it is refused with little had.
+        let most = others_hold(62);
+        until((1, 2, 1)).await;
+        // It is not begun for as much as it had this time.
+        let some = others_hold(30);
+        drop(most);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(engine.waits_for_memory(), (1, 2, 1));
+        // Nobody holds anything now: it is begun again.
+        drop(some);
+        until((0, 2, 2)).await;
+        asked.abort();
+    }
+
     /// Whatever holds a text, and however often: an answer is of no fewer
     /// bytes than are counted before it is written, and of few more where
     /// text is all there is.

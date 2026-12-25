@@ -114,8 +114,12 @@
   five of six loads, none of the sixth as before, and 1.6 to 8 times the short
   ones beside them. It is no default: on 4 GiB and 8 threads more than 1 of 100
   short questions were refused with it in four of the six, which was the bound.
+  It is to be tried, and not recommended: a question that is begun again and
+  refused a second time waits until `--memory-wait-ms` is over and is then
+  refused, even when nothing else holds memory. These figures were measured with
+  that fault in, and it is not known whether they change once it is mended.
   "What a reader holds" in docs/running.md has every figure, for which readers
-  the two are worth setting, and what they cost.
+  the two are to be tried, and what they cost.
 
 ### Fixed
 
@@ -160,11 +164,9 @@
     for up to 0.4 s, and no other is given up for it meanwhile.
   - A long text that is made of each row in a `where` is made of a whole batch,
     and is refused for memory (507) where fewer rows would have fitted.
-- **A question that waits a second time waits for itself.** With
-  `--memory-waiting`, which is off unless given, one that was begun again and is
-  refused once more stands in line with the room it was promised before still
-  counted as taken: it may wait `--memory-wait-ms` to its end and be refused
-  though nobody holds anything by then.
+- **With `--memory-waiting` a question refused a second time waits in vain**, as
+  is said above: the room it was given the first time is counted as taken still.
+  The setting is new and is off unless it is given.
 
 ## 1.0.2, not yet released
 
