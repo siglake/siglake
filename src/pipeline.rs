@@ -1074,6 +1074,8 @@ impl Worker {
         };
         // No more batches are written at one time than there is room for.
         let mut writing = holds.writes();
+        #[cfg(test)]
+        tests::paused(&self.cfg.table);
         let (batch, info) = builder.finish();
         if self.cfg.stage == Stage::Decode {
             let_go(tokens);
@@ -1371,6 +1373,98 @@ mod tests {
     thread_local! {
         /// How often this thread's flushes had the allocator give back.
         pub(super) static GAVE_BACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The tables whose workers wait, once their batch is being written,
+    /// for as long as a test names them here; and whether one has.
+    static PAUSED: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn paused(table: &str) {
+        loop {
+            match PAUSED.lock().unwrap().iter_mut().find(|(paused, _)| paused == table) {
+                Some((_, reached)) => *reached = true,
+                None => return,
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A worker of `table` held to a count of the server's that may hold
+    /// `most`, with so many requests of 100 rows before it and no more; and
+    /// what each of them holds in a batch.
+    fn counted_worker(rt: &tokio::runtime::Runtime, most: u64, table: &str, requests: usize) -> (Worker, Arc<Held>, Arc<Metrics>, flume::Receiver<crate::sink::StoredFile>, u64) {
+        let request = Bytes::from(crate::room::tests::request(Shape::Otel, 100, 100, &[]));
+        let (mut worker, metrics, files) = worker_alone(rt, PipelineConfig { max_batch_age: Duration::from_secs(30), ..PipelineConfig::default() });
+        let held = Held::new(most, metrics.clone(), || 0);
+        (worker.cfg.held, worker.cfg.table) = (Some(held.clone()), table.to_string());
+        let (tx, rx) = flume::bounded(32);
+        worker.rx = rx;
+        for number in 0..requests as u8 {
+            metrics.queue_depth.fetch_add(1, Relaxed);
+            tx.send(Segment { from: Vec::new(), keys: vec![[number; 16]], bytes: request.len(), records: 100, payloads: vec![request.clone()], created: Instant::now(), wal_path: Some(PathBuf::from(format!("segment-{number}"))), logged: 10, permit: None, synced: None }).unwrap();
+        }
+        (worker, held, metrics, files, crate::held::of_rows(request.len(), request.len(), 100))
+    }
+
+    /// A batch being written is one that the others wait for until it is
+    /// written, where there is no room for two.
+    #[test]
+    fn a_batch_being_written_is_waited_for_by_the_others() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let table = "s3://bucket/a-batch-being-written";
+        let (worker, held, _, files, _) = counted_worker(&rt, 1, table, 1);
+        PAUSED.lock().unwrap().push((table.to_string(), false));
+        let reached = || PAUSED.lock().unwrap().iter().any(|(paused, reached)| paused == table && *reached);
+        let (waited, written) = std::thread::scope(|scope| {
+            let works = scope.spawn(|| worker.run());
+            let began = Instant::now();
+            // In the writing of its batch.
+            while !reached() && began.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let other = scope.spawn(|| {
+                let mut other = held.batch();
+                other.holds(100 << 10);
+                drop(other.writes());
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            let waited = !other.is_finished();
+            PAUSED.lock().unwrap().retain(|(paused, _)| paused != table);
+            other.join().unwrap();
+            works.join().unwrap();
+            (waited, files.recv_timeout(Duration::from_secs(10)).map(|file| file.rows))
+        });
+        assert_eq!((waited, written.ok()), (true, Some(100)));
+    }
+
+    /// While the process holds far more than it may, and another batch is
+    /// being written, a worker takes no more rows: it waits for that one.
+    #[test]
+    fn a_worker_takes_no_more_rows_while_the_process_is_far_past_and_another_is_written() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let (worker, held, metrics, files, _) = counted_worker(&rt, 100 << 20, "s3://bucket/far-past", 5);
+        let mut other = held.batch();
+        other.holds(100 << 10);
+        let writing = other.writes();
+        held.seen_for_tests((100 << 20) + (20 << 20));
+        let (first, all) = std::thread::scope(|scope| {
+            let works = scope.spawn(|| worker.run());
+            let began = Instant::now();
+            while metrics.rows_decoded.load(Relaxed) < 100 && began.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            let first = metrics.rows_decoded.load(Relaxed);
+            held.seen_for_tests(0);
+            drop(writing);
+            works.join().unwrap();
+            (first, metrics.rows_decoded.load(Relaxed))
+        });
+        assert_eq!((first, all), (100, 500));
+        let mut rows = 0;
+        while rows < 500 {
+            rows += files.recv_timeout(Duration::from_secs(10)).expect("a file").rows;
+        }
     }
 
     /// A worker of `cfg` with nothing before it and no store behind it,
@@ -1797,16 +1891,29 @@ mod tests {
                 };
                 let waited = within(&|| metrics.sort_ns.load(Relaxed) > sorted && (!by_the_store || metrics.files_encoded.load(Relaxed) == encoded + 2));
                 std::thread::sleep(Duration::from_millis(100));
-                let other = scope.spawn(|| {
-                    let mut other = held.batch();
+                // Another batch is written meanwhile, and is still.
+                let (began, release) = (flume::bounded(1), flume::bounded::<()>(1));
+                let (theirs, says, waits_for) = (held.clone(), began.0.clone(), release.1.clone());
+                let other = scope.spawn(move || {
+                    let mut other = theirs.batch();
                     other.holds(100 << 10);
-                    drop(other.writes());
+                    let writing = other.writes();
+                    says.send(()).unwrap();
+                    let _ = waits_for.recv();
+                    drop(writing);
                 });
-                let went = within(&|| other.is_finished()) && !waits.is_finished();
-                // Whatever came of it, the worker goes on now.
+                let went = began.1.recv_timeout(Duration::from_secs(20)).is_ok() && !waits.is_finished();
+                // Whatever came of it, the worker goes on now, and with no
+                // room for two it waits for that one to be written.
                 sent.refusing.store(false, Relaxed);
                 drop(first);
+                let back = within(&|| metrics.batches_waiting.load(Relaxed) == 1) && !waits.is_finished();
+                std::thread::sleep(Duration::from_millis(100));
+                let still = !waits.is_finished();
+                release.0.send(()).unwrap();
+                other.join().unwrap();
                 assert!(waited && went, "by the store {by_the_store}: another batch waits for a worker that waits");
+                assert!(back && still, "by the store {by_the_store}: a worker that waited goes on beside the batch begun meanwhile");
             });
             let mut stored = 0;
             while stored < 300 {

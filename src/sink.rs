@@ -1584,6 +1584,13 @@ impl Waiting {
         let _ = self.room.set(Arc::downgrade(held));
     }
 
+    /// So many MiB of files on their way, for as long as what this gives is
+    /// kept: for a test.
+    #[cfg(test)]
+    pub(crate) fn on_their_way_for_tests(&self, mib: u32) -> OwnedSemaphorePermit {
+        self.under_way.clone().try_acquire_many_owned(mib).expect("the room")
+    }
+
     /// The MiB of the files on their way to the store now, of every table.
     pub(crate) fn on_their_way(&self) -> u32 {
         self.most_under_way - (self.under_way.available_permits() as u32).min(self.most_under_way)

@@ -177,6 +177,18 @@ impl Held {
         self.most == 0 || self.others() + self.all.load(Relaxed) <= self.most
     }
 
+    /// What the parts beside the batches say that they hold, for a test.
+    #[cfg(test)]
+    pub(crate) fn said_for_tests(&self) -> u64 {
+        (self.beside)() + self.requests.get().map_or(0, |requests| requests())
+    }
+
+    /// As the process is seen to hold `resident`, for a test.
+    #[cfg(test)]
+    pub(crate) fn seen_for_tests(&self, resident: u64) {
+        self.sees(resident);
+    }
+
     /// The process holds so much. Says whether that is short of memory: from
     /// when it holds the allowance until it holds three quarters of it.
     fn sees(&self, resident: u64) -> bool {
@@ -698,5 +710,136 @@ mod tests {
         two.join().unwrap();
         drop(writing);
         assert_eq!((metrics.batches_held_bytes.load(Relaxed), held.now().writing), (0, 0));
+    }
+
+    /// Two that are written at one time are together no more than there
+    /// is room for, however they come; a race, so many turns.
+    #[test]
+    fn two_written_at_once_have_room_for_both() {
+        let (held, _, _) = thousand();
+        let wrote = Mutex::new((0u64, 0u64));
+        let (both, over) = (AtomicU64::new(0), AtomicU64::new(0));
+        std::thread::scope(|scope| {
+            for who in 0..3u64 {
+                let (held, wrote, both, over) = (&held, &wrote, &both, &over);
+                scope.spawn(move || {
+                    let mut batch = held.batch();
+                    for turn in 0..400_000u64 {
+                        let rows = (60 + 30 * ((who * 3 + turn * 7) % 4)) * KIB;
+                        batch.holds(rows);
+                        let mut writing = batch.writes();
+                        for goes_on in [false, true] {
+                            {
+                                let mut now = wrote.lock().unwrap();
+                                *now = (now.0 + 4 * rows, now.1 + 1);
+                                if now.1 > 1 {
+                                    both.fetch_add(1, Relaxed);
+                                    over.fetch_add(u64::from(now.0 > 1000 * KIB), Relaxed);
+                                }
+                            }
+                            (0..turn % 64).for_each(|_| std::hint::spin_loop());
+                            {
+                                let mut now = wrote.lock().unwrap();
+                                *now = (now.0 - 4 * rows, now.1 - 1);
+                            }
+                            if goes_on || turn % 3 > 0 {
+                                break;
+                            }
+                            writing.aside();
+                            writing.back();
+                        }
+                        drop(writing);
+                    }
+                });
+            }
+        });
+        let now = held.now();
+        assert_eq!((over.load(Relaxed), held.all.load(Relaxed), held.written.load(Relaxed), now.writing, now.returning, now.sharers, now.given - now.next), (0, 0, 0, 0, 0, 0, 0));
+        assert!(both.load(Relaxed) > 100);
+    }
+
+    /// Whatever workers do and in whatever order, none waits for ever
+    /// and all that was counted is given back.
+    #[test]
+    fn counts_come_back_to_nought_and_none_waits_for_ever() {
+        let (held, others, metrics) = thousand();
+        let (turns, over) = (AtomicU64::new(0), std::sync::atomic::AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let (held, others, turns, over) = (&held, &others, &turns, &over);
+            let workers: Vec<_> = (0..12u64)
+                .map(|who| {
+                    scope.spawn(move || {
+                        let mut state = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(who + 1);
+                        let mut next = move |most: u64| {
+                            state ^= state << 13;
+                            state ^= state >> 7;
+                            state ^= state << 17;
+                            state % most
+                        };
+                        let mut batch = held.batch();
+                        for _ in 0..20_000 {
+                            turns.fetch_add(1, Relaxed);
+                            if who > 3 && !batch.joins() {
+                                batch.ended();
+                                std::thread::yield_now();
+                                continue;
+                            }
+                            let mut rows = 0;
+                            for _ in 0..next(6) {
+                                rows += next(90) * KIB;
+                                if batch.holds(rows) {
+                                    break;
+                                }
+                                batch.rests();
+                            }
+                            if next(10) == 0 {
+                                batch.ended();
+                                continue;
+                            }
+                            let mut writing = batch.writes();
+                            for _ in 0..next(4) {
+                                if next(2) == 0 {
+                                    writing.aside();
+                                }
+                                if next(2) == 0 {
+                                    writing.back();
+                                }
+                            }
+                            if next(2) == 0 {
+                                writing.done();
+                                writing.aside();
+                            }
+                        }
+                    })
+                })
+                .collect();
+            scope.spawn(move || {
+                let mut at = 0u64;
+                while !over.load(Relaxed) {
+                    at += 1;
+                    others.store([0, 500, 9000, 100][at as usize % 4] * KIB, Relaxed);
+                    held.sees([0, 1200, 900, 1300, 100][at as usize % 5] * KIB);
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                held.sees(0);
+            });
+            let mut before = (turns.load(Relaxed), Instant::now());
+            while workers.iter().any(|worker| !worker.is_finished()) {
+                std::thread::sleep(Duration::from_millis(50));
+                let now = turns.load(Relaxed);
+                if now != before.0 {
+                    before = (now, Instant::now());
+                }
+                if before.1.elapsed() > Duration::from_secs(20) {
+                    let now = held.now();
+                    eprintln!("nobody has gone on for 20 s: writing {}, returning {}, given {}, next {}, sharers {}, all {}, room {}", now.writing, now.returning, now.given, now.next, now.sharers, held.all.load(Relaxed), held.room());
+                    std::process::abort();
+                }
+            }
+            over.store(true, Relaxed);
+        });
+        let now = held.now();
+        assert_eq!((held.all.load(Relaxed), held.written.load(Relaxed), now.writing, now.returning, now.sharers, now.given - now.next), (0, 0, 0, 0, 0, 0));
+        assert_eq!((metrics.batches_held_bytes.load(Relaxed), metrics.batches_waiting.load(Relaxed)), (0, 0));
     }
 }

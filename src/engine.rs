@@ -909,6 +909,45 @@ mod tests {
     use super::*;
     use std::sync::atomic::Ordering::Relaxed;
 
+    /// What the parts of ingest hold beside the batches is in the count of
+    /// the server's: the files kept for merges, what the merges at work need
+    /// and the files on their way to the store. And what the process holds
+    /// is looked at.
+    #[test]
+    fn the_parts_of_ingest_are_in_the_servers_count() {
+        #[derive(clap::Parser)]
+        struct Program {
+            #[command(flatten)]
+            engine: EngineArgs,
+        }
+        let args = |mib: &str| <Program as clap::Parser>::try_parse_from(["siglake", "--ingest-memory-mb", mib, "--max-uploads-mb", "4096"]).unwrap().engine;
+        let metrics = Arc::new(Metrics::default());
+        let shared = Shared::new(&args("100000"), &metrics).unwrap();
+        assert_eq!(shared.held.said_for_tests(), 0);
+        for (gauge, bytes) in [(&metrics.merge_held_bytes, 3 << 20), (&metrics.uncommitted_kept_bytes, 5 << 20)] {
+            gauge.store(bytes, Relaxed);
+            assert_eq!(shared.held.said_for_tests(), bytes);
+            gauge.store(0, Relaxed);
+        }
+        let need = shared.merge_places.needs_for_tests(&metrics, 7 << 20);
+        assert_eq!(shared.held.said_for_tests(), 7 << 20);
+        drop(need);
+        let on_their_way = shared.waiting.on_their_way_for_tests(11);
+        assert_eq!(shared.held.said_for_tests(), 11 << 20);
+        drop(on_their_way);
+        assert_eq!(shared.held.said_for_tests(), 0);
+        drop(shared);
+        // One that may hold a MiB is short of it at once.
+        let metrics = Arc::new(Metrics::default());
+        let shared = Shared::new(&args("1"), &metrics).unwrap();
+        let began = std::time::Instant::now();
+        while metrics.memory_short.load(Relaxed) == 0 && began.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(shared);
+        assert_eq!(metrics.memory_short.load(Relaxed), 1);
+    }
+
     /// The events table has no column for each field, and an index of those is
     /// refused before a server listens: a worker met it with its first file,
     /// whose rows were acknowledged, and ended the server at every start.

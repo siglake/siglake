@@ -6768,6 +6768,27 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The requests that wait are in the count of the server's, and its
+    /// engine's workers are held to it: a batch is cut where it has no room.
+    #[test]
+    fn a_servers_count_has_its_requests_and_holds_its_workers() {
+        let (_, engine, _, shard) = begun(&["--sink", "null", "--no-wal"]);
+        assert_eq!(engine.held().said_for_tests(), 0);
+        let waiting = shard.permits.clone().try_acquire_many_owned(3).unwrap();
+        assert_eq!(engine.held().said_for_tests(), 3 * PERMIT_BYTES as u64);
+        drop(waiting);
+        assert_eq!(engine.held().said_for_tests(), 0);
+        drop(shard);
+        engine.shutdown().unwrap();
+        // One that may hold a MiB cuts the batch of requests of more.
+        let (metrics, engine, _, shard) = begun(&["--sink", "null", "--no-wal", "--ingest-memory-mb", "1"]);
+        assert_eq!(give(&shard, &[(None, 30_000), (None, 30_000)]), vec![Ok(()), Ok(())]);
+        drop(shard);
+        engine.shutdown().unwrap();
+        assert_eq!(metrics.records_in.load(Relaxed), 60_000);
+        assert!(metrics.batches_cut_by_memory.load(Relaxed) > 0);
+    }
+
     /// A start reads no more of a table's log than two segments ahead of
     /// what its workers have taken.
     #[test]

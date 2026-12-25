@@ -1450,6 +1450,13 @@ impl Places {
         self.need.load(Relaxed)
     }
 
+    /// A merge at work that needs `bytes`, for as long as what this gives is
+    /// kept: for a test.
+    #[cfg(test)]
+    pub(crate) fn needs_for_tests(&self, metrics: &Arc<Metrics>, bytes: u64) -> impl Sized {
+        Need::of(&self.need, metrics, bytes)
+    }
+
     /// `jobs` merged files of fresh commits built at once, and `old_jobs`
     /// merges of old files under way.
     pub fn new(jobs: usize, old_jobs: usize) -> Places {
