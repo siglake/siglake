@@ -476,6 +476,10 @@ fn asked(left: &Arc<Left>, name: &str, made: Made, of: &DataType, given: &[Colum
 /// window, 50 to 95 times in an aggregate, and 160 times in one by a key. Where
 /// it stands is not known as it is made. The longest that this lets through had
 /// a reader of 8 GiB hold 7.2 GiB.
+///
+/// What it costs: a question that makes more than a 160th of what the reader has
+/// left of such texts, 48 MB on one of 8 GiB, is refused wherever they stand, and
+/// one in a condition or a column would have had room for ten times as many.
 const PLANNED: u64 = 160;
 
 /// The bytes that are worked out for a plan that is told.

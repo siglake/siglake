@@ -562,6 +562,12 @@ const STEP: &str = "a step of the question";
 /// when the question is refused and end it first, a count of different texts of
 /// 11 MB each ended a reader of 8 GiB in 9 of 20 runs with room for 3, in one
 /// with room for 6, and in none with room for 10. The parts wait for it in turn.
+///
+/// What it costs: such a step goes on in fewer parts at a time where the reader
+/// has not that much left, and is refused where one row's is more than a tenth
+/// of what the reader may hold, 768 MiB of 8 GiB. And it is a floor and no
+/// bound: the same count over another table ended a reader in 2 of 30 runs with
+/// it.
 const COPIES: u64 = 10;
 
 /// `merge`, without what stands in its order that is of nothing but constants
