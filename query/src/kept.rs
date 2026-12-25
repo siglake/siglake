@@ -605,7 +605,7 @@ impl Namespace {
             Ok(()) => Ok(()),
             Err(why) => {
                 eprintln!("the table {name} cannot be read as it was last seen, at {metadata}: {why:#}");
-                Err(why)
+                Err(away)
             }
         }
     }
@@ -1236,6 +1236,29 @@ pub(crate) mod tests {
         assert_eq!((has(&engine).await, kept()), (vec!["two.logs".to_string()], (0, 0)));
         assert!(count(&engine, "one.logs").await.unwrap().contains(r#""n":6"#));
         assert_eq!((has(&engine).await, kept()), (vec!["one.logs".to_string()], (1, 2)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A table let go of, asked about while the catalog is away, whose
+    /// version last seen the store has lost: the asker is told the catalog
+    /// is away, and asks again once it is back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_let_go_of_that_cannot_be_read_as_last_seen_is_told_as_the_catalog_away() {
+        let dir = scratch("let-go-lost");
+        let catalog = Catalog::memory();
+        let mut one = written(&catalog, &dir, "one.logs").await;
+        write(&mut one, "first", 3).await;
+        made(Some(&catalog), &dir, "two.logs", siglake::batch::Shape::Otel).await;
+        let engine = Engine::with_catalog(&[], &Options { tables_kept: 1, file_list: false, ..Options::default() }, Some(catalog.clone())).unwrap();
+        count(&engine, "one.logs").await.unwrap();
+        count(&engine, "two.logs").await.unwrap();
+        assert_eq!(has(&engine).await, ["two.logs"]);
+        let seen = catalog.current(&TableName::parse("one.logs").unwrap()).await.unwrap().unwrap();
+        std::fs::remove_file(seen.strip_prefix("file://").unwrap()).unwrap();
+        catalog.go_away(true);
+        let why = engine.run_within("select count(*) from one.logs", Within::default()).await.err().expect("answered");
+        assert!(matches!(why, Unanswered::Away(_)), "{why:?}");
+        catalog.go_away(false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

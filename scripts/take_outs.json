@@ -1383,6 +1383,19 @@
     "new": "        siglake::iceberg::forget_gathered_at(named.iter().map(String::as_str), |_| true);"
   },
   {
+    "name": "a-table-not-read-as-last-seen-is-told-as-failed",
+    "file": "query/src/kept.rs",
+    "by": "reader: a_table_let_go_of_that_cannot_be_read_as_last_seen_is_told_as_the_catalog_away",
+    "old": [
+      "                eprintln!(\"the table {name} cannot be read as it was last seen, at {metadata}: {why:#}\");",
+      "                Err(away)"
+    ],
+    "new": [
+      "                eprintln!(\"the table {name} cannot be read as it was last seen, at {metadata}: {why:#}\");",
+      "                Err(why)"
+    ]
+  },
+  {
     "name": "no-replay",
     "file": "src/server.rs",
     "by": "end-to-end: killed told workspace",
