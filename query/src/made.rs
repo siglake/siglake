@@ -48,13 +48,16 @@ use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::{Column, Literal};
+use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::logical_expr::WindowFrameBound;
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::window::{PlainAggregateWindowExpr, WindowExpr};
-use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+use datafusion::physical_expr::utils::collect_columns;
+use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr, ScalarFunctionExpr};
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateInputMode, AggregateOutputMode};
 use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties};
@@ -498,6 +501,9 @@ pub(crate) fn few_rows(plan: Arc<dyn ExecutionPlan>, task: &TaskContext) -> Resu
     let Some(left) = task.session_config().get_extension::<Left>() else { return Ok(plan) };
     let rows = task.session_config().batch_size();
     plan.transform_up(|step| {
+        if let Some(merge) = step.downcast_ref::<SortPreservingMergeExec>() {
+            return Ok(by_no_long_constant(merge).map_or(Transformed::no(step), Transformed::yes));
+        }
         let ours = crate::distinct::counted_here(&step, &left)?;
         let (counted_here, step) = (ours.is_some(), ours.unwrap_or(step));
         let most = left.batch(step.output_partitioning().partition_count());
@@ -547,6 +553,43 @@ pub(crate) fn few_rows(plan: Arc<dyn ExecutionPlan>, task: &TaskContext) -> Resu
     .data()
 }
 
+const STEP: &str = "a step of the question";
+
+/// How many times over there is to be room for what a step makes of rows that
+/// make so much that few are given it at a time. One part of a step alone was
+/// seen to hold two to four times what it makes of a row: the text as it grows,
+/// and what a grouping or a sort keeps of it. Of sixteen, which all are at one
+/// when the question is refused and end it first, a count of different texts of
+/// 11 MB each ended a reader of 8 GiB in 9 of 20 runs with room for 3, in one
+/// with room for 6, and in none with room for 10. The parts wait for it in turn.
+const COPIES: u64 = 10;
+
+/// `merge`, without what stands in its order that is of nothing but constants
+/// and long: it puts no row before another, and is laid beside each to compare
+/// them. Nothing where there is none.
+fn by_no_long_constant(merge: &SortPreservingMergeExec) -> Option<Arc<dyn ExecutionPlan>> {
+    let is_long = |by: &PhysicalSortExpr| match by.expr.downcast_ref::<Literal>() {
+        Some(one) => long(one.value()) >= LONG,
+        None => {
+            let mut makes = false;
+            let _ = by.expr.apply(|part| {
+                makes |= crate::reckoned::makes_more(part).is_some();
+                Ok(if makes { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+            });
+            makes && collect_columns(&by.expr).is_empty() && !is_volatile(&by.expr)
+        }
+    };
+    let (long, by): (Vec<_>, Vec<_>) = merge.expr().iter().cloned().partition(is_long);
+    // One is to be there, and any that is the same for each row does.
+    let none = || long.first().map(|by| PhysicalSortExpr { expr: Arc::new(Literal::new(ScalarValue::Int64(Some(0)))), options: by.options });
+    let by = if by.is_empty() { none().into_iter().collect() } else { by };
+    let by = LexOrdering::new(by).filter(|_| !long.is_empty())?;
+    Some(Arc::new(SortPreservingMergeExec::new(by, merge.input().clone()).with_fetch(merge.fetch())))
+}
+
+/// A constant of so many bytes is a long one.
+const LONG: f64 = 65536.0;
+
 /// Its input, as many rows at a time as the step over it makes `most` bytes
 /// of, and one at the least.
 #[derive(Debug)]
@@ -561,48 +604,48 @@ impl FewRows {
     fn run(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let input = self.input.execute(partition, context)?;
         let (schema, makes, most, left) = (input.schema(), self.makes.clone(), self.most, self.left.clone());
-        let mut input = input.fuse();
-        // What is left of the batch in hand; and the room for what the step is
-        // making of the rows it was given last, until it asks for more.
-        let (mut rest, mut _room, mut so_far) = (None::<RecordBatch>, None, SoFar::default());
-        // As many rows as are looked at first: no more than twice those that
+        // Its input, what is left of the batch in hand, and the room for what the
+        // step is making of the rows it was given last, until it asks for more.
+        // And as many rows as are looked at first: no more than twice those that
         // were given last, or each cut would go through all that are left.
-        let mut first = usize::MAX;
-        let mut cut = move |batch: RecordBatch, rest: &mut Option<RecordBatch>| -> Result<(RecordBatch, Room)> {
-            let tried = batch.num_rows().min(first);
-            let mut rows = tried;
-            let mut made = makes.of(&batch.slice(0, rows), &so_far, Look::No)?;
-            if made.0 > most {
-                made = makes.of(&batch.slice(0, rows), &so_far, Look::Some)?;
+        let at = (input.fuse(), None::<RecordBatch>, None::<Room>, SoFar::default(), usize::MAX);
+        let few = futures::stream::try_unfold(at, move |(mut input, mut rest, room, mut so_far, mut first)| {
+            let (makes, left) = (makes.clone(), left.clone());
+            async move {
+                drop(room);
+                let batch = match rest.take() {
+                    Some(batch) => batch,
+                    None => match input.next().await {
+                        Some(batch) => batch?,
+                        None => return Ok(None),
+                    },
+                };
+                let tried = batch.num_rows().min(first);
+                let mut rows = tried;
+                let mut made = makes.of(&batch.slice(0, rows), &so_far, Look::No)?;
+                if made.0 > most {
+                    made = makes.of(&batch.slice(0, rows), &so_far, Look::Some)?;
+                }
+                // By halves: the long rows may lie together.
+                while made.0 > most && rows > 1 {
+                    rows = rows.div_ceil(2);
+                    made = makes.of(&batch.slice(0, rows), &so_far, Look::Some)?;
+                }
+                if rows < tried || rows == first {
+                    first = rows.saturating_mul(2);
+                }
+                so_far = made.1;
+                let few = batch.slice(0, rows);
+                let room = match (&*makes, rows < batch.num_rows() || made.0 > most) {
+                    (Makes::OfEach(_), true) => left.room_in_turn(STEP, made.0.saturating_mul(COPIES)).await,
+                    _ => left.room(STEP, made.0),
+                };
+                let room = room.map_err(|why| makes.asks_too_much(&few, &left).map_or(why, |why| DataFusionError::External(Box::new(why))))?;
+                if rows < batch.num_rows() {
+                    rest = Some(batch.slice(rows, batch.num_rows() - rows));
+                }
+                Ok(Some((few, (input, rest, Some(room), so_far, first))))
             }
-            // By halves: the long rows may lie together.
-            while made.0 > most && rows > 1 {
-                rows = rows.div_ceil(2);
-                made = makes.of(&batch.slice(0, rows), &so_far, Look::Some)?;
-            }
-            if rows < tried || rows == first {
-                first = rows.saturating_mul(2);
-            }
-            so_far = made.1;
-            let room = left.room("a step of the question", made.0).map_err(|why| makes.asks_too_much(&batch.slice(0, rows), &left).map_or(why, |why| DataFusionError::External(Box::new(why))))?;
-            if rows < batch.num_rows() {
-                *rest = Some(batch.slice(rows, batch.num_rows() - rows));
-            }
-            Ok((batch.slice(0, rows), room))
-        };
-        let few = futures::stream::poll_fn(move |cx| {
-            _room = None;
-            let batch = match rest.take() {
-                Some(batch) => batch,
-                None => match futures::ready!(input.poll_next_unpin(cx)) {
-                    Some(Ok(batch)) => batch,
-                    ended => return std::task::Poll::Ready(ended),
-                },
-            };
-            std::task::Poll::Ready(Some(cut(batch, &mut rest).map(|(few, room)| {
-                _room = Some(room);
-                few
-            })))
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, few)))
     }
@@ -772,7 +815,7 @@ mod tests {
         // And where a number is all that is kept of what a call makes. All the
         // texts of either are more than a column may hold, which is 2 GiB.
         for sql in [
-            "select max(length(repeat('x', 200000000 + value))) as m, count(*) as n from range(0, 12)",
+            "select max(length(repeat('x', 50000000 + value))) as m, count(*) as n from range(0, 50)",
             "select value % 2 as k, sum(length(repeat(chr(cast(97 + value % 20 as int)), 1000000 + value))) as m from range(0, 3000) group by 1 order by 1",
             "select sum(case when repeat('x', 1000000 + value) like '%y%' then 1 else 2 end) as m from range(0, 3000)",
         ] {
@@ -790,7 +833,7 @@ mod tests {
         // More threads are to make less each, down to a mebibyte.
         assert_eq!((left.batch(1), super::tests::left(1000, 32).batch(1), super::tests::left(1000, 32).batch(4), super::tests::left(1000, 32).batch(1000)), (MIB, 32 * MIB, 1000 * MIB / 64, MIB));
         // What there is no room for though it is of one row is refused before it is made.
-        let sql = format!("select {} from (select repeat('x', 1000000) as t from range(0, 2))", (0..200).map(|at| format!("t || '{at}' as c{at}")).collect::<Vec<_>>().join(", "));
+        let sql = format!("select {} from (select repeat('x', 1000000) as t from range(0, 2))", (0..80).map(|at| format!("t || '{at}' as c{at}")).collect::<Vec<_>>().join(", "));
         let said = |rows: Result<Vec<RecordBatch>>| match rows {
             Err(DataFusionError::External(why)) => why.downcast_ref::<Refused>().expect("refused").to_string(),
             other => panic!("{:?}", other.map(|rows| rows.len())),
@@ -812,6 +855,44 @@ mod tests {
             }
             assert_eq!(small.promised(), 0);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_step_given_few_rows_has_room_for_the_copies_of_what_it_makes_and_its_parts_take_turns() {
+        // Ten million bytes of each of eight rows, on four threads.
+        let sql = "select max(repeat(chr(cast(97 + value as int)), 10000000)) as m from range(0, 8)";
+        let left = |full: u64| Left::of(full * MIB, 100 * MIB, 32 * MIB, || 0, || {});
+        let none = left(90);
+        let why = rows(sql, &none, 1).await.0.expect_err("answered").to_string();
+        assert!(why.contains("a step of the question was to make 96 MiB"), "{why}");
+        // There is room for one of them at a time.
+        let one = left(120);
+        let (got, plan) = rows(sql, &one, 4).await;
+        assert!(plan.contains("FewRows"), "{plan}");
+        assert_eq!(whole(&got.unwrap()), whole(&plain(sql).await));
+        assert_eq!((one.promised(), one.refused()), (0, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_long_constant_is_not_laid_beside_the_rows_that_a_merge_compares() {
+        let left = left(1000, 32);
+        let text = "translate(repeat('a', 1000000), 'a', 'b')";
+        for (by, stays) in [(format!("{text}, value desc"), "[value@0 DESC]"), (format!("value % 7, {text} desc, value"), "value@0 ASC NULLS LAST]")] {
+            let sql = format!("select value from (select value from range(0, 5000) union all select value from range(5000, 10000)) order by {by} limit 9");
+            let (got, plan) = rows(&sql, &left, 4).await;
+            assert!(plan.contains("SortPreservingMergeExec") && plan.contains(stays) && !plan.contains("bbbb"), "{}", &plan[..plan.len().min(2000)]);
+            assert_eq!(whole(&got.unwrap()), whole(&plain(&sql).await), "{by}");
+        }
+        // One that stands alone, or that is short or no constant, and an order is an order still.
+        let of = |by: Vec<Arc<dyn PhysicalExpr>>| {
+            let empty = Arc::new(datafusion::physical_plan::empty::EmptyExec::new(Arc::new(Schema::empty())));
+            SortPreservingMergeExec::new(LexOrdering::new(by.into_iter().map(PhysicalSortExpr::new_default)).unwrap(), empty).with_fetch(Some(3))
+        };
+        let text = |bytes: usize| Arc::new(Literal::new(ScalarValue::from("b".repeat(bytes)))) as Arc<dyn PhysicalExpr>;
+        let alone = by_no_long_constant(&of(vec![text(70000)])).unwrap();
+        let alone = alone.downcast_ref::<SortPreservingMergeExec>().unwrap();
+        assert_eq!((alone.expr().to_string().as_str(), alone.fetch()), ("0 ASC", Some(3)));
+        assert!(by_no_long_constant(&of(vec![text(60000), Arc::new(Column::new("a", 0))])).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
