@@ -464,30 +464,39 @@ fn every_thread_that_reads_a_question_has_the_stack_for_it() {
 /// system ended it. The first here would be 2 GB, twice over while the reply
 /// is made of it; the others are one row, which is written whole or not, and
 /// the last two hold one text in many places.
+///
+/// The first reader has that bound alone: what a step is about to make is not
+/// asked for, nor is one value held to a length, for by these some are refused
+/// first, and which depends on the memory of the machine. The second has them
+/// as they are untold: there each is refused as well, by one or another.
 #[test]
 fn an_answer_too_long_to_be_sent_whole_is_refused_before_its_memory_is_taken() {
-    // One thread: each makes a batch of the rows, whatever becomes of them.
-    let reader = started("long", &["--listen", "127.0.0.1:0", "--threads", "1", "--max-answer-bytes", "50000000"], &[]);
-    let of = |sql: &str| asked(reader.at, "POST /api/v1/sql HTTP/1.1", &["host: localhost", "content-type: application/json"], &format!("{{\"query\": \"{sql}\"}}"));
-    let ask = |letters: u64, rows: u64| of(&format!("select repeat('x', {letters} + value % 2) as s from range(0, {rows})"));
     let one = "arrow_cast(repeat('x', 1000000 + value), 'Utf8View')";
-    for reply in [ask(20_000, 100_000), ask(300_000_000, 1), of(&format!("select array_repeat({one}, 3000) as s from range(0, 1)")), of(&format!("select map(['k'], [array_repeat(named_struct('a', {one}), 3000)]) as s from range(0, 1)"))] {
-        assert!(status(&reply) == "507" && reply.contains("50000000 bytes"), "{} bytes: {}", reply.len(), &reply[..reply.len().min(1000)]);
+    let of = |letters: u64, rows: u64| format!("select repeat('x', {letters} + value % 2) as s from range(0, {rows})");
+    let long = [of(20_000, 100_000), of(300_000_000, 1), format!("select array_repeat({one}, 3000) as s from range(0, 1)"), format!("select map(['k'], [array_repeat(named_struct('a', {one}), 3000)]) as s from range(0, 1)")];
+    for (name, bounds) in [("long", &["--memory-full-mib", "0", "--longest-value-mib", "0"][..]), ("long-untold", &[])] {
+        // One thread: each makes a batch of the rows, whatever becomes of them.
+        let reader = started(name, &[&["--listen", "127.0.0.1:0", "--threads", "1", "--max-answer-bytes", "50000000"], bounds].concat(), &[]);
+        let ask = |sql: &str| asked(reader.at, "POST /api/v1/sql HTTP/1.1", &["host: localhost", "content-type: application/json"], &format!("{{\"query\": \"{sql}\"}}"));
+        for reply in long.iter().map(|sql| ask(sql)) {
+            let refused = if bounds.is_empty() { ["507", "400"].contains(&status(&reply)) } else { status(&reply) == "507" && reply.contains("50000000 bytes") };
+            assert!(refused, "{name}, {} bytes: {}", reply.len(), &reply[..reply.len().min(1000)]);
+        }
+        // The most the process has held, as Linux says it.
+        if let Ok(said) = std::fs::read_to_string(format!("/proc/{}/status", reader.child.as_ref().unwrap().id())) {
+            let most: u64 = said.lines().find_map(|line| line.strip_prefix("VmHWM:")?.split_whitespace().next()?.parse().ok()).unwrap();
+            assert!(most < 900 << 10, "{name}: the reader has held {most} KiB");
+        }
+        let reply = ask(&of(20_000, 1_000));
+        assert!(status(&reply) == "200" && reply.len() > 20_000_000, "{name}, {} bytes: {}", reply.len(), &reply[..reply.len().min(1000)]);
     }
-    // The most the process has held, as Linux says it.
-    if let Ok(said) = std::fs::read_to_string(format!("/proc/{}/status", reader.child.as_ref().unwrap().id())) {
-        let most: u64 = said.lines().find_map(|line| line.strip_prefix("VmHWM:")?.split_whitespace().next()?.parse().ok()).unwrap();
-        assert!(most < 900 << 10, "the reader has held {most} KiB");
-    }
-    let reply = ask(20_000, 1_000);
-    assert!(status(&reply) == "200" && reply.len() > 20_000_000, "{} bytes: {}", reply.len(), &reply[..reply.len().min(1000)]);
 }
 
 /// A question that takes more memory than the reader may hold is refused,
 /// and the reader goes on: it answers the others, or refuses one that asks
 /// for more in that moment, and has its memory back after. The greedy one
-/// here makes lists of 4 GB of text, which its steps do not count as they
-/// take it. The watch of the reader's memory gives it up, unless a step of
+/// here keeps the different ones of 40 million numbers over a window, which it
+/// neither counts as it takes them nor asks for before. The watch of the reader's memory gives it up, unless a step of
 /// it asks for more between two looks and is refused first, so it is asked
 /// until the watch has: without the watch it never is.
 ///
@@ -499,8 +508,8 @@ fn an_answer_too_long_to_be_sent_whole_is_refused_before_its_memory_is_taken() {
 #[test]
 fn a_question_that_takes_more_than_the_reader_may_hold_is_given_up_and_the_others_go_on() {
     let reader = started("watched", &["--listen", "127.0.0.1:0", "--memory-full-mib", "1024", "--memory-ahead-ms", "150"], &[]);
-    // Texts of 1,000 letters in lists that are handed on whole.
-    let greedy = "select k, array_agg(v) as l from (select value % 7 as k, repeat('x', 1000 + value % 9) as v from range(0, 4000000)) group by k";
+    // Lists of texts, as were asked here before, are refused now before they are made.
+    let greedy = "select max(array_length(l)) as n from (select array_agg(distinct value) over (partition by value % 7) as l from range(0, 40000000))";
     let short = "select sum(value) as n from range(0, 100000)";
     let answered = |(status, said): &(String, String)| status == "200" && said.contains("4999950000");
     // In the reader's words, or in those of the step that asked.
