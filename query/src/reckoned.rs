@@ -607,6 +607,9 @@ fn grown(name: &str, args: &[ColumnarValue], rows: usize, much: u64) -> Made {
     if most < much {
         return Made::default();
     }
+    if let Some(made) = unlooked(name, args, rows) {
+        return made;
+    }
     // By the rows' own values from here on: a part of an array may be a
     // small one of much that is held.
     let given = args.iter().map(|arg| held(arg, rows)).fold(0, u64::saturating_add);
@@ -668,6 +671,80 @@ fn grown(name: &str, args: &[ColumnarValue], rows: usize, much: u64) -> Made {
             let made = Made { bytes: given, beside: 0, longest: given / rows.max(1) as u64 };
             if name == "concat" { made } else { made.with(given) }
         }
+    }
+}
+
+/// What `replace` or `regexp_replace` makes of `args` for `rows` rows, without
+/// a look at what each finds, where that can be told. What is put in the place
+/// of what is found is no longer than it, and nothing in the place of nothing:
+/// no more is made than the text. Or what is found is of one letter that is a
+/// byte, and is counted in all the text at once.
+///
+/// Each look was a pass over every text before the function made it, and took
+/// a fifth to a third of its time over texts of 14 KB.
+fn unlooked(name: &str, args: &[ColumnarValue], rows: usize) -> Option<Made> {
+    let word = |at: usize| match args.get(at)? {
+        ColumnarValue::Scalar(one) => one.try_as_str().flatten(),
+        ColumnarValue::Array(_) => None,
+    };
+    let (text, found, to) = (args.first()?, word(1)?, word(2)?);
+    let shortest = match name {
+        "replace" => found.len(),
+        // The pattern as it is asked for, with its flags; what is put back of
+        // what was found, never.
+        "regexp_replace" if !to.contains(['$', '\\']) => {
+            let flags = match args.get(3) {
+                Some(_) => word(3)?.replace('g', ""),
+                None => String::new(),
+            };
+            let pattern = if flags.is_empty() { found.to_string() } else { format!("(?{flags}){found}") };
+            // One that finds nothing makes no more than the text.
+            regex_syntax::parse(&pattern).ok()?.properties().minimum_len().unwrap_or(usize::MAX)
+        }
+        _ => return None,
+    };
+    let (bytes, longest) = (held(text, rows), longest_of(text));
+    if shortest > 0 && to.len() <= shortest {
+        return Some(Made { bytes, beside: 0, longest }.as_it_grows());
+    }
+    let ([letter], true) = (found.as_bytes(), name == "replace") else { return None };
+    let found = values_of(text)?.iter().filter(|byte| *byte == letter).count() as u64;
+    let more = (to.len() as u64).saturating_sub(1);
+    let longest = longest.saturating_add(longest.min(found).saturating_mul(more));
+    // One that may be long is looked at row by row.
+    (longest < LEAST).then(|| Made { bytes: bytes.saturating_add(found.saturating_mul(more)), beside: 0, longest }.as_it_grows())
+}
+
+/// The bytes of the longest text of `value`.
+fn longest_of(value: &ColumnarValue) -> u64 {
+    match lengths(value) {
+        Of::Each(each) => each.into_iter().flatten().max().unwrap_or(0).max(0) as u64,
+        Of::One(one) => one.unwrap_or(0).max(0) as u64,
+    }
+}
+
+/// The bytes of all the texts of `value` together, where they lie together.
+fn values_of(value: &ColumnarValue) -> Option<&[u8]> {
+    let ColumnarValue::Array(array) = value else { return value_of(value) };
+    match array.data_type() {
+        DataType::Utf8 => {
+            let texts = array.as_string::<i32>();
+            let (from, to) = (*texts.value_offsets().first()? as usize, *texts.value_offsets().last()? as usize);
+            texts.values().get(from..to)
+        }
+        DataType::LargeUtf8 => {
+            let texts = array.as_string::<i64>();
+            let (from, to) = (*texts.value_offsets().first()? as usize, *texts.value_offsets().last()? as usize);
+            texts.values().get(from..to)
+        }
+        _ => None,
+    }
+}
+
+fn value_of(value: &ColumnarValue) -> Option<&[u8]> {
+    match value {
+        ColumnarValue::Scalar(one) => one.try_as_str().flatten().map(str::as_bytes),
+        ColumnarValue::Array(_) => None,
     }
 }
 
@@ -1037,6 +1114,47 @@ mod tests {
         to_timestamp_seconds to_unixtime trunc try_cast_to_type union_extract union_tag upper uuid version with_metadata word_any word_pattern
         word_phrase word_prefix word_terms
     ";
+
+    /// What is put in the place of what `replace` and `regexp_replace` find, where
+    /// it is no longer, is reckoned without a look at each row: it is no more
+    /// than the text. And where `replace` finds one letter, by a count of it in
+    /// all the text. In 1.0.3 as it was first made each looked at every row.
+    #[test]
+    fn what_cannot_grow_is_reckoned_without_a_look_at_each_row() {
+        let texts = ColumnarValue::Array(Arc::new(arrow::array::StringArray::from(vec!["an id 0a1b2c3d and  so", "", "abc   abc", "deadbeef!"])));
+        let word = |word: &str| ColumnarValue::Scalar(ScalarValue::from(word));
+        let (ctx, _) = within(4000, 0);
+        let all = held(&texts, 4);
+        for (name, args, bytes) in [
+            ("replace", vec![texts.clone(), word("e"), word("E")], Some(all)),
+            ("replace", vec![texts.clone(), word("abc"), word("")], Some(all)),
+            // Six of it, each made two.
+            ("replace", vec![texts.clone(), word("a"), word("bb")], Some(all + 6)),
+            ("regexp_replace", vec![texts.clone(), word("[0-9a-f]{8}"), word("<id>"), word("g")], Some(all)),
+            ("regexp_replace", vec![texts.clone(), word("\\s+"), word(" "), word("g")], Some(all)),
+            ("regexp_replace", vec![texts.clone(), word("ABC"), word("xyz"), word("gi")], Some(all)),
+            ("regexp_replace", vec![texts.clone(), word("z{4}"), word("abcd")], Some(all)),
+            // What may be longer than what it finds, or is put back of it, is looked at.
+            ("replace", vec![texts.clone(), word(""), word("x")], None),
+            ("replace", vec![texts.clone(), word("ab"), word("xyz")], None),
+            ("regexp_replace", vec![texts.clone(), word("[0-9]+"), word("<n>"), word("g")], None),
+            ("regexp_replace", vec![texts.clone(), word("x*"), word("y"), word("g")], None),
+            ("regexp_replace", vec![texts.clone(), word("(a)bc"), word("$1"), word("g")], None),
+        ] {
+            let made = unlooked(name, &args, 4);
+            assert_eq!(made.map(|made| made.bytes), bytes, "{name} {args:?}");
+            // And it is no less than what is made.
+            let of = ctx.udf(name).unwrap();
+            let fields: Vec<FieldRef> = args.iter().map(|arg| Arc::new(Field::new("a", arg.data_type(), true))).collect();
+            let scalars: Vec<Option<&ScalarValue>> = args.iter().map(|arg| if let ColumnarValue::Scalar(one) = arg { Some(one) } else { None }).collect();
+            let return_field = of.inner().return_field_from_args(ReturnFieldArgs { arg_fields: &fields, scalar_arguments: &scalars }).unwrap();
+            let its = of.invoke_with_args(ScalarFunctionArgs { args: args.clone(), arg_fields: fields, number_rows: 4, return_field, config_options: Arc::default() }).unwrap().to_array(4).unwrap();
+            let longest = (0..4).map(|row| crate::made::bytes_of(&its.slice(row, 1)) as u64).max().unwrap();
+            if let Some(made) = made {
+                assert!(made.bytes >= crate::made::bytes_of(&its) as u64 && made.longest >= longest, "{name} {args:?}: {made:?}");
+            }
+        }
+    }
 
     /// What each function is reckoned to make beside what it makes, for some
     /// of what it may be given.

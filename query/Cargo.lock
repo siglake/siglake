@@ -3334,6 +3334,7 @@ dependencies = [
  "object_store",
  "parquet",
  "regex",
+ "regex-syntax",
  "serde",
  "serde_json",
  "siglake",
