@@ -83,13 +83,14 @@ programs, with every setting at its default: the index holds the
 resource's and scope's attribute values too. The logs were loaded and
 asked by the rule above on 24 December 2026, on the same machine type,
 Hippodrome in six turns of three asks and the hard corpus in three turns
-of one cold ask and five more, where release 1.0.0's figures below have
-three asks in each of six. The traces and the metrics are the benchmark
-repository's trials of 20 December 2026, on an m9gd.4xlarge (16 arm64
-vCPU, one NVMe disk) in the same region: for each question a reader just
-started, with the page cache dropped, is asked once cold and five times
-more, in five rounds for the smaller set of traces and in three for the
-others, and every answer is compared with the truth, which DuckDB makes.
+of one cold ask and five more, as release 1.0.0's ten billion rows below
+were, where its billion rows below have three asks in each of six. The
+traces and the metrics are the benchmark repository's trials of 20
+December 2026, on an m9gd.4xlarge (16 arm64 vCPU, one NVMe disk) in the
+same region: for each question a reader just started, with the page cache
+dropped, is asked once cold and five times more, in five rounds for the
+smaller set of traces and in three for the others, and every answer is
+compared with the truth, which DuckDB makes.
 
 | | release, day | load, until every row is in the table | load, until nothing is left to merge | stored, a row, span or point | cold / warm / fully cached, and the questions answered |
 |---|---|---|---|---|---|
@@ -108,18 +109,19 @@ the traces and the metrics the bytes of the requests their records name.
 its last merge in it, as the sender found it. The traces and the metrics
 were asked of a reader on its defaults, so a question asked again there is
 fully cached by the rule above, and there is no warm figure. Asked again,
-some of them read the store again about as much as cold: three searches of
-the smaller set of traces 14.6 GB each, nearly all of its table's 14.7 GB
-of data, and of the metrics the average over the whole span 2.3 GB at a
-billion points and 38.3 GB at ten billion. Three questions of the larger
-set of traces, searches of the prompts and outputs, had no answer within
-the 60 s a request is given; asked once more with the reader's own limit
-of 300 s, each was answered, and right, in 101 to 103 s. Of the metrics,
-the count of every series ever seen was refused for memory (507) at either
-size. They are in no mean. The hard corpus's warm mean at a billion rows
-is of fifteen later asks a question where 1.0.0's is of twelve; by the
-first three asks of each turn alone it is 25.8 ms. No lower figure here is
-to be read as a gain of the defaults.
+some of them read from the store again most of what they read cold: three
+searches of the smaller set of traces 14.6 GB each, nearly all of its
+table's 14.7 GB of data, and of the metrics the average over the whole
+span 2.3 GB of 3.3 at a billion points and 38.3 GB of 39.8 at ten billion.
+Three questions of the larger set of traces, searches of the prompts and
+outputs, had no answer within the 60 s a request is given; asked once more
+with the reader's own limit of 300 s, each was answered, and right, in 101
+to 103 s. Of the metrics, the count of every series ever seen was refused
+for memory (507) at either size. They are in no mean. The hard corpus's
+warm mean at a billion rows is of fifteen later asks a question where
+1.0.0's is of twelve; by the first three asks of each turn alone it is
+25.8 ms. No lower figure of 24 December is to be read as a gain of the
+defaults.
 
 ## The figures it is set beside
 

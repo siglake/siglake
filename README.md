@@ -45,7 +45,7 @@ metrics. Cold is the first ask of a reader that has just started; warm is
 asked again with data caches off; fully cached is asked again of a reader on
 its defaults. The traces and metrics were asked only of a reader on its
 defaults, so there is no warm figure, and some of their questions read the
-store again when asked again: the searches of the smaller set of traces
+store again when asked again: three searches of the smaller set of traces
 nearly the whole table each time. Three questions of the larger set of
 traces had no answer within the 60 s a request is given, and one of the
 metrics at either size was refused for memory; they are in no mean. The logs
