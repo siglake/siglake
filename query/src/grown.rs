@@ -202,7 +202,9 @@ impl Run {
         self.has(partition, None);
         *turn = Turn::default();
         let (more, times) = if rows.is_some() { (part.may_make(), 2) } else { (held, 1) };
-        if more < LEAST || left.has(self.seen.of_all() * times) {
+        // Many questions at once would each find room for itself, and all grow.
+        let all = self.seen.of_all().max(self.seen.pool.reserved() as u64);
+        if more < LEAST || left.has(all * times) {
             return Ok(());
         }
         self.has(partition, Some(left.room_in_turn(WHAT, more).await?));
@@ -325,6 +327,28 @@ mod tests {
     }
 
     const MANY: &str = "select count(*) c, sum(k) k, max(n) n from (select value * 7919 % 4000037 k, count(*) n from range(0, 6000000) group by 1)";
+
+    #[tokio::test]
+    async fn a_part_asks_where_there_is_room_for_its_question_and_not_for_what_all_of_them_hold() {
+        let left = Left::of(50 * MIB, 0, 32 * MIB, || 0, || {});
+        let task = SessionContext::new().task_ctx();
+        let another = MemoryConsumer::new("another question").register(task.memory_pool());
+        let seen = Arc::new(Seen { pool: task.memory_pool().clone(), parts: vec![Part::default()] });
+        let run = Run { grouping: crate::held::with_memory(&task, seen.clone()), seen, input: task, rooms: vec![Mutex::default()] };
+        let part = &run.seen.parts[0];
+        part.rows.store(1_000_000, Relaxed);
+        part.grows(4 << 20);
+        part.rows.store(3_000_000, Relaxed);
+        let rows = RecordBatch::new_empty(Arc::new(arrow::datatypes::Schema::empty()));
+        // There is room for this one twice over, and for it with the other.
+        another.grow(20 << 20);
+        run.turn(0, &mut Turn::default(), Some(&rows), &left).await.unwrap();
+        assert_eq!(left.promised(), 0);
+        // Not where all may double.
+        another.grow(10 << 20);
+        run.turn(0, &mut Turn::default(), Some(&rows), &left).await.unwrap();
+        assert_eq!(left.promised(), 4 * MIB * TIMES);
+    }
 
     #[tokio::test]
     async fn a_part_asks_for_all_it_holds_at_its_end_though_its_turn_is_not_over() {
