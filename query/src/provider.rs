@@ -1490,6 +1490,13 @@ impl LogsTable {
         self.told.lock().expect(TOLD).left = VecDeque::from([(version, at)]);
     }
 
+    /// The version the versions kept for parts of questions know the
+    /// reader to answer from ([`Told::held`]), for a test.
+    #[cfg(test)]
+    pub(crate) fn told_held(&self) -> Option<u64> {
+        self.told.lock().expect(TOLD).held
+    }
+
     /// The versions kept for parts of questions, for a test.
     #[cfg(test)]
     pub(crate) fn told_versions(&self) -> Vec<u64> {

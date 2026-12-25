@@ -1413,6 +1413,31 @@
     ]
   },
   {
+    "name": "a-table-read-as-last-seen-tells-no-index-files",
+    "file": "query/src/provider.rs",
+    "by": "reader: a_table_read_as_it_was_last_seen_is_held_as_one_the_catalog_names",
+    "old": [
+      "        // indexes' directories told, and kept for no part beside itself.",
+      "        self.indexes.tell_tails(loaded.tails());"
+    ],
+    "new": [
+      "        // indexes' directories told, and kept for no part beside itself."
+    ]
+  },
+  {
+    "name": "a-table-read-as-last-seen-is-not-held-for-parts",
+    "file": "query/src/provider.rs",
+    "by": "reader: a_table_read_as_it_was_last_seen_is_held_as_one_the_catalog_names",
+    "old": [
+      "        told.held = Some(loaded.version);",
+      "        *self.loaded.write().expect(\"the table's version\") = Some(loaded);"
+    ],
+    "new": [
+      "        told.held = None;",
+      "        *self.loaded.write().expect(\"the table's version\") = Some(loaded);"
+    ]
+  },
+  {
     "name": "no-replay",
     "file": "src/server.rs",
     "by": "end-to-end: killed told workspace",

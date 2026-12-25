@@ -1262,6 +1262,37 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A table read as it was last seen, while the catalog is away, is held
+    /// as one read as the catalog names it: its indexes are told where the
+    /// directories of its files' indexes lie, and the versions kept for
+    /// parts of questions know it is the one the reader answers from.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_read_as_it_was_last_seen_is_held_as_one_the_catalog_names() {
+        let dir = scratch("let-go-held");
+        let catalog = Catalog::memory();
+        let mut one = written(&catalog, &dir, "one.logs").await;
+        write(&mut one, "first", 3).await;
+        write(&mut one, "second", 3).await;
+        made(Some(&catalog), &dir, "two.logs", siglake::batch::Shape::Otel).await;
+        let engine = Engine::with_catalog(&[], &Options { tables_kept: 1, ..Options::default() }, Some(catalog.clone())).unwrap();
+        let held = |engine: &Engine| {
+            let table = engine.registry.all().into_iter().find(|kept| kept.name == "one.logs").expect("one.logs").table.clone();
+            (table.indexes.tails_told(), table.told_held(), table.snapshot().map(|(version, rows, _)| (version, rows)))
+        };
+        count(&engine, "one.logs").await.unwrap();
+        assert_eq!(has(&engine).await, ["one.logs"]);
+        let named = held(&engine);
+        assert!(named.0 .0 > 0 && named.1.is_some() && named.2.map(|(version, _)| version) == named.1, "{named:?}");
+        count(&engine, "two.logs").await.unwrap();
+        assert_eq!(has(&engine).await, ["two.logs"]);
+        catalog.go_away(true);
+        assert!(count(&engine, "one.logs").await.unwrap().contains(r#""n":6"#));
+        assert_eq!(has(&engine).await, ["one.logs"]);
+        assert_eq!(held(&engine), named);
+        catalog.go_away(false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_tables_let_go_of_are_those_asked_about_longest_ago_and_none_a_question_holds() {
         let dir = scratch("let-go-order");
