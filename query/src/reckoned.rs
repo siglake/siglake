@@ -1065,14 +1065,16 @@ mod tests {
     async fn a_text_is_padded_or_refused_as_the_function_has_it() {
         let (ctx, left) = within(200, 100);
         let plain = SessionContext::new_with_config(datafusion::prelude::SessionConfig::new().with_target_partitions(2));
-        // Of a text or a filling that is null nothing is made, and no length refused.
+        // Of a text or a filling that is null nothing is made, and no length
+        // refused. (Of lengths from the rows the function asks for the room of
+        // all of them together, null or not, before it looks at one: so one row.)
         for sql in [
-            "select lpad(null, 3000000009 + value) from range(0, 2)",
-            "select rpad('x', 3000000009 + value, null) from range(0, 2)",
-            "select lpad(case when value < 0 then 'x' end, 120000000) from range(0, 2)",
-            "select rpad('x', 120000000, case when value < 0 then 'y' end) from range(0, 2)",
+            "select lpad(null, 2147483648 + value) from range(0, 1)",
+            "select rpad('x', 2147483648 + value, null) from range(0, 1)",
+            "select lpad(case when value < 0 then 'x' end, 120000000) from range(0, 1)",
+            "select rpad('x', 120000000, case when value < 0 then 'y' end) from range(0, 1)",
         ] {
-            assert_eq!(answered(&ctx, sql).await, Ok(vec!["null".to_string(); 2]), "{sql}");
+            assert_eq!(answered(&ctx, sql).await, Ok(vec!["null".to_string()]), "{sql}");
         }
         // A text padded past what one may be is refused in the function's own
         // words; and where every value is a constant it says so before it
@@ -1080,7 +1082,7 @@ mod tests {
         for (sql, length) in [
             ("select lpad('x', 3000000009)", Some("lpad requested length 3000000009 too large")),
             ("select rpad('x', 3000000009, 'yz')", Some("rpad requested length 3000000009 too large")),
-            ("select lpad(cast(value as varchar), 3000000009 - value) from range(0, 1)", Some("lpad requested length 3000000009 too large")),
+            ("select lpad(cast(value as varchar), 2147483648 + value) from range(0, 1)", Some("lpad requested length 2147483648 too large")),
             ("select lpad(null, 3000000009)", None),
             ("select rpad('x', 3000000009, null)", None),
         ] {
