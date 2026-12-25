@@ -9,8 +9,8 @@
   counted, if it was, once it was there, and one question ended a reader of 8
   GiB with every other question it was answering. Three ways were named in
   1.0.2's "Not in it yet"; each ended such a reader in every run or nearly,
-  and 1.0.0 and 1.0.1 as well. By default each of the three was refused now, ten
-  times of ten, and the reader answered the next question:
+  and 1.0.0 and 1.0.1 as well. By default each of the three is refused now, in
+  ten askings of ten, and the reader answers the next question:
   - *A function told to make much*, or that makes many times what it is given:
     `repeat`, `lpad`, `rpad`, `range`, `generate_series`, `array_repeat`,
     `array_resize`, `make_array`, `concat`, `||`, `concat_ws`, `overlay`,
@@ -86,8 +86,9 @@
   in every one. 1.0.2 has them all. 1.0.1 has the first two, and was not asked
   the others:
   - `select severity_text, count(distinct body), count(distinct trace_id) from
-    logs where ... group by 1` over 31 of 125 million rows is answered now, in
-    3 s with 7 GiB held, and over 44 million and more it is refused (507).
+    logs where ... group by 1` over 31 of 125 million rows is answered now in 57
+    of 60 askings, in 3 s with 7 GiB held, and refused (507) in the others. Over
+    44 million and more it is refused.
   - `select count(distinct trace_id), count(distinct span_id) from logs` over
     all 125 million is answered, in 6.4 s with 5 GiB held.
   - `select count(distinct span_id) from logs` over as many, all different, is
