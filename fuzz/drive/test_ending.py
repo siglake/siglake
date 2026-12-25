@@ -2,8 +2,11 @@
 
 Each case starts a driver, waits until it is at work, ends it by a signal (to it alone, as `kill` does, or to its whole group, as a terminal does),
 and looks for a minute: no process of the run may be there and nothing may listen at its ports. It says how long the last was there. A step of a
-night that is killed, a night that is killed, and a night begun beside what another left have cases of their own. SIGLAKE_FUZZ_ROOT has to be a
-directory that no other run is using. Ends with 1 when something was left.
+night that is killed, a night that is killed, and a night begun beside what another left have cases of their own; `--only foreign` is a case
+with another run begun beside it, which has to be left alone. SIGLAKE_FUZZ_ROOT has to be a directory that no other run is using.
+
+It ends and looks at the processes of its own runs alone, and never another run's: it does not begin where another run is there (status 2), and
+passes over a case, with a line that says why, where one is there when the case would begin. Ends with 1 when something was left.
 """
 import argparse
 import json
@@ -12,6 +15,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 import base
@@ -54,22 +58,34 @@ CASES = [  # what is started; the step whose process the signal goes to, if not 
 ]
 
 
-def there():
-    """The processes that this one started, or one of those did, by a word in what they were started with, and those of the suite's groups: what each is."""
-    out, mine = {}, f"SIGLAKE_FUZZ_TEST={os.getpid()}".encode()
-    of_groups = {pid for of in base.groups("siglake-fuzz-").values() for pid in of}
+OWN = {"began": set(), "runs": {base.RUN}}  # the drivers this test began and has not yet waited for, and the runs that are this test's
+
+
+def there(theirs=None):
+    """The processes of this test's runs, what each was started with: those begun with its mark, and those of a run whose first process it began,
+    in that run's groups too. Never another run's, whose processes go into `theirs`, if it is given."""
+    out, mine, runs = {}, f"SIGLAKE_FUZZ_TEST={os.getpid()}".encode(), base.runs()
+    for run, _ in runs.values():
+        if run.split("-")[0].isdigit() and int(run.split("-")[0]) in OWN["began"]:
+            OWN["runs"].add(run)
+    guard = base.OWN["guard"] and base.OWN["guard"].pid  # this test's own, which is there until it ends
     for pid, x in base.processes().items():
-        if x["over"] or pid == os.getpid():
+        if x["over"] or pid in (os.getpid(), guard):
             continue
         try:
             with open(f"/proc/{pid}/environ", "rb") as f:
                 ours = mine in f.read().split(b"\0")
+        except OSError:
+            ours = False
+        try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
                 words = f.read().replace(b"\0", b" ").decode(errors="replace")
         except OSError:
             continue
-        if ours or pid in of_groups:
+        if ours or pid in runs and runs[pid][0] in OWN["runs"]:
             out[pid] = words
+        elif pid in runs and theirs is not None:
+            theirs[pid] = f"{runs[pid][0]}: {words[:80]}"
     return out
 
 
@@ -90,12 +106,16 @@ def begun(command, out, group=True):
     return subprocess.Popen([sys.executable, *command], cwd=HERE, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=group, preexec_fn=lambda: [signal.signal(x, signal.SIG_DFL) for x in (INT, HUP)])
 
 
-def one(args, n, command, step, number, group, most):
+def one(args, n, command, step, number, group, most, during=None):
     out = f"{args.out}/{n}"
     words = command.format(p=args.programs, d=args.decoders, o=out).split()
     told = {"case": command.split(" --port")[0].format(p="PROGRAMS", d="DECODERS", o="OUT"), "signal": number.name, "to": step or ("its group" if group else "it alone")}
+    if theirs := base.others(OWN["runs"], wait=10):
+        return {**told, "passed over": f"another run of the suite is there, which this test does not end: {theirs}"}
+    theirs = {}
     with open(f"{out}.log", "wb") as log:
         p = begun(words, log)
+        OWN["began"].add(p.pid)
         end, was = time.time() + args.wait, {}
         while time.time() < end and p.poll() is None:  # at work: so many programs at once, or searches
             was = there()
@@ -112,6 +132,8 @@ def one(args, n, command, step, number, group, most):
             to = next(pid for pid, words in there().items() if f"{step} " in words and base.processes()[pid]["parent"] == p.pid)
         (os.killpg if group else os.kill)(to, number)
         at, last = time.time(), 0
+        if during:
+            threading.Thread(target=during, daemon=True).start()
         if step:
             p.wait(600)
             with open(f"{out}/found.json") as f:
@@ -121,12 +143,14 @@ def one(args, n, command, step, number, group, most):
             at = time.time()
         left = {}
         while time.time() < at + args.look:
-            left = there()
+            left = there(theirs)
             if left or any(not base.free(x) for x in heard):
                 last = time.time() - at
             time.sleep(0.2)
         told["seconds until the last was gone"] = round(last, 1)
         told["ended with"] = p.poll()
+        if theirs:
+            told["another run was there, and was left alone"] = sorted(set(theirs.values()))[:4]
         still = [x for x in heard if not base.free(x)]
         if left or still:
             told["fault"] = f"left: {kinds(left)}, ports {still}"
@@ -137,7 +161,47 @@ def one(args, n, command, step, number, group, most):
                     pass
         p.poll() is None and p.kill()
         p.wait()
+        OWN["began"].discard(p.pid)  # its number may be another's from now on
     return told
+
+
+FOREIGN = """
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import base
+program = base.Capped("foreign", ["sleep", "300"], "100M", sys.argv[2])
+while not program.find():
+    time.sleep(0.1)
+print(program.pid, flush=True)
+program.process.wait()
+"""
+
+
+def foreign(args):
+    """The ctrl-c case of `answers.py`, with another run of the suite begun 10 s after the signal, as a person may begin one: a program of its own
+    in a group of its own, under another root. The test must neither end it nor say that the driver left it."""
+    other = {}
+
+    def begin():
+        time.sleep(10)
+        env = {k: v for k, v in os.environ.items() if k not in ("SIGLAKE_FUZZ_TEST", "SIGLAKE_FUZZ_RUN")}
+        env["SIGLAKE_FUZZ_ROOT"] = f"{args.out}/foreign-root"
+        other["p"] = subprocess.Popen([sys.executable, "-c", FOREIGN, HERE, f"{args.out}/foreign.log"], env=env, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True, start_new_session=True)
+        other["pid"] = int(other["p"].stdout.readline() or 0)
+
+    case = next(c for c in CASES if c[0].startswith("answers.py") and c[2] == INT)
+    try:
+        told = {**one(args, "foreign", *case, during=begin), "case": "answers.py, ctrl-c, with another run begun beside it 10 s later"}
+        now = base.processes()
+        alive = bool(other.get("pid")) and other["pid"] in now and not now[other["pid"]]["over"]
+    finally:
+        if other.get("p"):  # by its own number: it ends its program as any run that is told to end does
+            other["p"].terminate()
+            other["p"].wait(60)
+    if "passed over" in told:
+        return told
+    told["the other run's program was there at the end"] = alive
+    return told if alive or "fault" in told else {**told, "fault": "the other run's program was ended"}
 
 
 def beside(args):
@@ -165,20 +229,26 @@ def main():
     os.makedirs(args.out)
     os.environ["SIGLAKE_FUZZ_ROOT"], os.environ["SIGLAKE_FUZZ_TEST"] = base.root(), str(os.getpid())
     os.environ.pop("SIGLAKE_FUZZ_RUN")  # each is a run of its own
-    if left := there():
-        raise SystemExit(f"there is a run already: {kinds(left)}")
-    wrong = ran = 0
+    if left := base.others(wait=10):
+        print(f"another run of the suite is there, which this test would be beside and does not end: {left}. Nothing was begun", file=sys.stderr)
+        raise SystemExit(2)
+    wrong = ran = over = 0
     for n, case in enumerate(CASES):
-        if not any(x in f"{case[0]} {case[1]} {case[2].name}" for x in args.only.split(",")) or "{d}" in case[0] and not args.decoders:
+        if not any(x in f"{case[0]} {case[1]} {case[2].name}" for x in args.only.split(",")):
+            continue
+        if "{d}" in case[0] and not args.decoders:
+            print(json.dumps({"case": case[0].format(p="PROGRAMS", d="DECODERS", o="OUT"), "passed over": "no --decoders"}), flush=True)
+            over += 1
             continue
         told = one(args, n, *case)
         print(json.dumps(told), flush=True)
-        wrong, ran = wrong + ("fault" in told), ran + 1
-    if not args.only or "beside" in args.only:
-        told = beside(args)
-        print(json.dumps(told), flush=True)
-        wrong, ran = wrong + ("fault" in told), ran + 1
-    print(json.dumps({"cases": ran, "with something left": wrong}), flush=True)
+        wrong, ran, over = wrong + ("fault" in told), ran + ("passed over" not in told), over + ("passed over" in told)
+    for name, case in (("beside", beside), ("foreign", foreign)):
+        if not args.only and name == "beside" or name in args.only.split(","):
+            told = case(args)
+            print(json.dumps(told), flush=True)
+            wrong, ran, over = wrong + ("fault" in told), ran + ("passed over" not in told), over + ("passed over" in told)
+    print(json.dumps({"cases": ran, "with something left": wrong, "passed over": over}), flush=True)
     raise SystemExit(1 if wrong or not ran else 0)
 
 

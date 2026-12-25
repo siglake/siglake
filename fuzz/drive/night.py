@@ -235,8 +235,8 @@ def main():
     if os.path.exists(f"{out}/steps.json") or os.path.exists(f"{out}/found.json"):
         refuse(f"{out} has a run already")
     base.hold("night")  # two at once would share the names of their runs, and the machine
-    if left := base.groups("siglake-fuzz-"):
-        refuse(f"programs of another run of this suite are there, which would be in the way of this one: {json.dumps(left)}. End that run, or, if it is no more, these processes")
+    if left := base.others(wait=10, groups_too=True):
+        refuse(f"processes of another run of this suite are there, which would be in the way of this one: {json.dumps(left)}. End that run, or, if it is no more, these processes")
     base.guard()
     base.adopt()
     os.makedirs(out, exist_ok=True)

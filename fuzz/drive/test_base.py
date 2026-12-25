@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 
@@ -37,9 +38,18 @@ def victim(path):
     return f"{path}/keep-me.txt"
 
 
-def drive(*words, root=f"{TOP}/runs"):
-    done = subprocess.run([*PYTHON, *words], cwd=HERE, env={**os.environ, "SIGLAKE_FUZZ_ROOT": root}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+def drive(*words, root=f"{TOP}/runs", **more):
+    done = subprocess.run([*PYTHON, *words], cwd=HERE, env={**os.environ, "SIGLAKE_FUZZ_ROOT": root, **more}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
     return done.returncode, done.stdout
+
+
+def stand_in(path, words):
+    """A program that is not one: a script of the shell."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write("#!/bin/sh\n" + words + "\n")
+    os.chmod(path, 0o755)
+    return path
 
 
 class Removing(unittest.TestCase):
@@ -161,6 +171,60 @@ class Databases(unittest.TestCase):
             catalog.ask = was
         self.assertEqual(asked, [f"create database {made[0]}", f"create database {made[1]}", f"drop database {made[0]} with (force)", f"drop database {made[1]} with (force)"])
         self.assertTrue(all(re.fullmatch(r"siglake_fuzz_[0-9_]+", name) and len(name) < 64 for name in made))
+
+
+class Runs(unittest.TestCase):
+    def test_a_run_that_is_not_its_own(self):
+        stranger = subprocess.Popen(["sleep", "60"])
+        try:
+            time.sleep(0.1)
+            for run in ("", "x", "1-5", f"{os.getpid()}", f"{os.getpid()}-1", f"{os.getpid()}-x", f"{stranger.pid}-{int(time.time())}", f"1-{int(time.time())}"):
+                code, said = drive("-c", "import base; print('imported')", SIGLAKE_FUZZ_RUN=run)
+                self.assertEqual(code, 2, f"{run!r}: {said}")
+                self.assertTrue("SIGLAKE_FUZZ_RUN" in said and "imported" not in said, said)
+        finally:
+            stranger.kill()  # by its own number
+            stranger.wait()
+        for run in (base.RUN, f"{os.getpid()}-{int(time.time())}"):
+            code, said = drive("-c", "import base; print(base.RUN)", SIGLAKE_FUZZ_RUN=run)
+            self.assertEqual((code, said.strip()), (0, run))
+
+    def test_a_night_after_another_run(self):
+        """What is left of a run that has just ended, its guard last, is gone in a moment: a night begun then waits for it."""
+        programs = f"{TOP}/after/programs"
+        for name in ("siglake", "siglake-query"):
+            stand_in(f"{programs}/{name}", "exit 0")
+        env = {k: v for k, v in os.environ.items() if k != "SIGLAKE_FUZZ_RUN"}
+        other = subprocess.Popen(["sleep", "3"], env={**env, "SIGLAKE_FUZZ_RUN": "1-1"})
+        try:
+            code, said = drive("night.py", programs, f"{TOP}/after/out", "--only", "three", "--minutes", "0.1")
+        finally:
+            other.wait()
+        self.assertNotIn("another run", said)
+        self.assertTrue(os.path.exists(f"{TOP}/after/out/three.log"), said[-400:])
+
+    def test_a_night_beside_another_run(self):
+        """A search of `decoders.py` is in no group and has its run in what it was started with; a driver a person started has neither, and holds
+        a name of its own. A night begun beside either says so and begins nothing."""
+        programs = f"{TOP}/beside/programs"
+        for name in ("siglake", "siglake-query"):
+            stand_in(f"{programs}/{name}", "exit 0")
+        for n, (words, more) in enumerate(((["sleep", "60"], {"SIGLAKE_FUZZ_RUN": "1-1"}), ([*PYTHON, "-c", "import base, time; print('ready', flush=True); time.sleep(60)"], {}))):
+            env = {k: v for k, v in os.environ.items() if k != "SIGLAKE_FUZZ_RUN"}
+            other = subprocess.Popen(words, cwd=HERE, env={**env, **more}, stdout=subprocess.PIPE, text=True)
+            try:
+                if more:
+                    time.sleep(0.5)
+                else:
+                    other.stdout.readline()
+                code, said = drive("night.py", programs, f"{TOP}/beside/out-{n}", "--only", "three", "--minutes", "1")
+            finally:
+                other.kill()  # by its own number
+                other.wait()
+                other.stdout.close()
+            self.assertEqual(code, 2, said[-400:])
+            self.assertIn(str(other.pid), said)
+            self.assertFalse(os.path.exists(f"{TOP}/beside/out-{n}/three.log"))
 
 
 class Drivers(unittest.TestCase):

@@ -141,7 +141,58 @@ def make(name, under=None):
 
 
 SLICE = "/sys/fs/cgroup/system.slice"
-RUN = os.environ.setdefault("SIGLAKE_FUZZ_RUN", f"{os.getpid()}-{int(time.time())}")  # in the name of every group: a night's, for all its steps
+
+
+def _began(pid):
+    """When a process began, in seconds since 1970; None where it is not there."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            ticks = int(f.read().rpartition(")")[2].split()[19])
+        with open("/proc/stat") as f:
+            boot = next(int(line.split()[1]) for line in f if line.startswith("btime "))
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+    return boot + ticks / os.sysconf("SC_CLK_TCK")
+
+
+def _ancestors():
+    """This process and those it comes from, but the first of the machine."""
+    out, up = set(), os.getpid()
+    while up > 1 and up not in out:
+        out.add(up)
+        try:
+            with open(f"/proc/{up}/stat") as f:
+                up = int(f.read().rpartition(")")[2].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return out
+
+
+def _run():
+    """The run this process is of: in the name of every group, a night's for all its steps. One that is given has to be PID-SECONDS of this process
+    or of one it comes from, begun by SECONDS: one that is empty, or another run's, would name groups that are not this run's, and a sweep
+    after a KILL would miss them, or end another run's."""
+    given = os.environ.get("SIGLAKE_FUZZ_RUN")
+    if given is None:
+        return os.environ.setdefault("SIGLAKE_FUZZ_RUN", f"{os.getpid()}-{int(time.time())}")
+    of = re.fullmatch(r"([1-9][0-9]*)-([0-9]{1,12})", given)
+    if of and __name__ == "__main__":  # `guard`, whose driver may be gone already
+        return given
+    pid, at = (int(of.group(1)), int(of.group(2))) if of else (0, 0)
+    began = _began(pid) if pid in _ancestors() else None
+    if began is None or began > at + 2:
+        print(f"SIGLAKE_FUZZ_RUN is {given!r}, which is not of this run: only the suite sets it, as PID-SECONDS of a process that this one comes "
+              f"from. Start a run without it. Nothing was begun", file=sys.stderr, flush=True)
+        raise SystemExit(2)
+    return given
+
+
+RUN = _run()
+NAMED = socket.socket(socket.AF_UNIX)  # `@siglake-fuzz-run-RUN-PID` in /proc/net/unix while this process or a worker of it is there: see `others`
+try:
+    NAMED.bind(f"\0siglake-fuzz-run-{RUN}-{os.getpid()}")
+except OSError:
+    pass
 
 
 class Over(RuntimeError):
@@ -296,6 +347,50 @@ def groups(prefix):
     return out
 
 
+def runs():
+    """Every process of this suite on the machine, by the run it is of, and where that was seen: in the group it is in, in a name it holds, as
+    every process that takes `base` in does, or in what it was started with, as the searches of `decoders.py` are."""
+    out = {}
+    for name, pids in groups("siglake-fuzz-").items():
+        of = re.match(r"siglake-fuzz-(\d+-\d+)-", name)
+        out.update((pid, (of.group(1) if of else name, name)) for pid in pids)
+    try:
+        with open("/proc/net/unix") as f:
+            names = [line.split()[-1] for line in f if line.rstrip().split()[-1:] and line.split()[-1].startswith("@siglake-fuzz-run-")]
+    except OSError:
+        names = []
+    for name in names:
+        if of := re.fullmatch(r"@siglake-fuzz-run-(.*)-(\d+)", name):
+            out.setdefault(int(of.group(2)), (of.group(1), name[1:]))
+    for pid, x in processes().items():
+        if pid in out or x["over"]:
+            continue
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                run = next((w.split(b"=", 1)[1].decode(errors="replace") for w in f.read().split(b"\0") if w.startswith(b"SIGLAKE_FUZZ_RUN=")), None)
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                words = f.read().replace(b"\0", b" ").decode(errors="replace")[:120]
+        except OSError:
+            continue
+        if run is not None:
+            out[pid] = (run, words)
+    return out
+
+
+def others(own=(), wait=0, groups_too=False):
+    """The processes of other runs of this suite: of a run that is neither this one, nor of `own`, nor that of a process this one comes from, as
+    a test that begins a night is; with `groups_too`, every process of the suite's groups as well. Each with its run and where it was seen.
+    Those that are still there after `wait` seconds: a run that has just ended takes a moment to be gone, its guard last."""
+    end = time.time() + wait
+    while True:
+        seen, up = runs(), _ancestors()
+        ours = {RUN, *own} | {seen[pid][0] for pid in up if pid in seen}
+        left = {pid: f"{run}: {where}" for pid, (run, where) in seen.items() if (run not in ours or groups_too and where.endswith(".scope")) and pid not in up}
+        if not left or time.time() >= end:
+            return left
+        time.sleep(0.5)
+
+
 def swept(prefix=None, tree=None, most=30):
     """End every process of the groups whose names begin so, and the process `tree` with all that come from it, but not this one: each by its own
     number, until none has been there for a moment. What is still there after `most` seconds."""
@@ -334,7 +429,8 @@ def mine():
 def guard():
     """A process of its own that waits for this one to be gone, by whatever way, and then ends what is left of its groups."""
     if OWN["guard"] is None:
-        OWN["guard"] = subprocess.Popen([sys.executable, os.path.abspath(__file__), mine()], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        OWN["guard"] = subprocess.Popen([sys.executable, os.path.abspath(__file__), mine()], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                                        env={**os.environ, "SIGLAKE_FUZZ_RUN": RUN})  # of this run, though a test that begins runs of their own has it out of its environment
 
 
 def adopt():
