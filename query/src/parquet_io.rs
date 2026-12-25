@@ -87,6 +87,41 @@ fn unpack(packed: &[u8]) -> Result<ParquetMetaData> {
     ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Optional).parse_and_finish(&raw)
 }
 
+/// A data file's footer, and what the plan of every scan of the file asks of
+/// it that takes a look at the names of all its columns, or at what the file says
+/// beside them. That is found once, as the footer is read: a plan over 4,096 files
+/// spent 3 of its 12 ms looking.
+#[derive(Debug, Clone)]
+pub struct Footer {
+    whole: Arc<ParquetMetaData>,
+    /// Which of [`Footers::roots`] are its columns.
+    roots: u32,
+    /// Whether some of its rows may be read fewer at a time than others:
+    /// [`LONG_KEY`], [`siglake::room::WIDE_KEY`].
+    pub long: bool,
+}
+
+impl Footer {
+    /// What tells its columns from those of files written otherwise.
+    pub fn columns(&self) -> u32 {
+        self.roots
+    }
+
+    /// For tests: a footer that no cache holds.
+    #[cfg(test)]
+    pub fn by_itself(whole: Arc<ParquetMetaData>) -> Footer {
+        Footers::new(0).told(whole)
+    }
+}
+
+impl std::ops::Deref for Footer {
+    type Target = Arc<ParquetMetaData>;
+
+    fn deref(&self) -> &Arc<ParquetMetaData> {
+        &self.whole
+    }
+}
+
 /// What is held of one data file's footer.
 #[derive(Debug, Default)]
 struct HeldFooter {
@@ -97,7 +132,7 @@ struct HeldFooter {
     /// [`Footers::asked`], which is called under the cache's lock at the
     /// beginning and the end of every question, is not to walk a thousand
     /// footers another question has just read.
-    whole: Arc<OnceCell<(Arc<ParquetMetaData>, usize)>>,
+    whole: Arc<OnceCell<(Footer, usize)>>,
     /// As it is kept when `whole` is let go, see [`pack`].
     packed: Option<Bytes>,
     /// `whole` as the scans that read a map of attributes by key read it
@@ -116,6 +151,10 @@ const VIEWS_KEPT: usize = 2;
 #[derive(Debug)]
 pub struct Footers {
     held: Arc<Mutex<HashMap<Path, HeldFooter>>>,
+    /// The columns that the leaves of the files' row groups belong to, leaf by
+    /// leaf, each list once: files written alike have the same, and a table's
+    /// mostly are.
+    roots: Mutex<Vec<Arc<[String]>>>,
     /// The least bytes read from the end of a data file in the hope of
     /// holding its footer and page indexes.
     hint: usize,
@@ -147,6 +186,7 @@ impl Footers {
     pub fn new(hint: usize) -> Self {
         Footers {
             held: Default::default(),
+            roots: Default::default(),
             hint,
             read: AtomicU64::new(0),
             unpacked: AtomicU64::new(0),
@@ -198,7 +238,7 @@ impl Footers {
     /// the same without anything of the pages, row groups, column chunks,
     /// and pages.
     pub fn shape(&self) -> [u64; 5] {
-        let held: Vec<Arc<ParquetMetaData>> = self.held.lock().expect("footer cache").values().filter_map(|footer| footer.whole.get().map(|(whole, _)| whole.clone())).collect();
+        let held: Vec<Arc<ParquetMetaData>> = self.held.lock().expect("footer cache").values().filter_map(|footer| footer.whole.get().map(|(footer, _)| footer.whole.clone())).collect();
         let mut shape = [0u64; 5];
         for footer in held {
             shape[0] += footer.memory_size() as u64;
@@ -270,9 +310,43 @@ impl Footers {
         Parted::of(gone)
     }
 
+    /// `whole`, with what is asked of it by every scan.
+    fn told(&self, whole: Arc<ParquetMetaData>) -> Footer {
+        let columns = whole.file_metadata().schema_descr().columns();
+        let of = || columns.iter().map(|leaf| leaf.path().parts().first().map_or("", String::as_str));
+        let mut roots = self.roots.lock().expect("columns of footers");
+        let at = roots.iter().position(|roots| roots.len() == columns.len() && roots.iter().map(String::as_str).eq(of())).unwrap_or_else(|| {
+            roots.push(of().map(str::to_string).collect());
+            roots.len() - 1
+        });
+        let long = whole.file_metadata().key_value_metadata().is_some_and(|said| said.iter().any(|said| said.key == LONG_KEY || said.key == siglake::room::WIDE_KEY));
+        Footer { roots: at as u32, long, whole }
+    }
+
+    /// The leaves of `footer`'s row groups that belong to the columns named in
+    /// `columns`, or all of them when there is no list. They are the same for
+    /// every footer of the same columns ([`Footer::columns`]).
+    pub fn leaves(&self, footer: &Footer, columns: Option<&HashSet<String>>) -> Vec<usize> {
+        let roots = self.roots.lock().expect("columns of footers")[footer.roots as usize].clone();
+        (0..roots.len()).filter(|leaf| columns.is_none_or(|columns| columns.contains(&roots[*leaf]))).collect()
+    }
+
+    /// The footers of the data files at `locations` that are held as a scan
+    /// reads them, each as [`Footers::get`] gives it.
+    pub fn those_held<'a>(&self, locations: impl Iterator<Item = &'a Path>) -> Vec<Option<Footer>> {
+        let mut held = self.held.lock().expect("footer cache");
+        let mut one = |location| {
+            let entry = held.get_mut(location)?;
+            let (footer, _) = entry.whole.get()?;
+            entry.asked = crate::index::asked_now();
+            Some(footer.clone())
+        };
+        locations.map(&mut one).collect()
+    }
+
     /// The footer of the data file at `location`, read from the store the
     /// first time it is asked for: once, however many ask at that time.
-    pub async fn get(&self, store: &dyn ObjectStore, location: &Path, size: u64) -> Result<Arc<ParquetMetaData>> {
+    pub async fn get(&self, store: &dyn ObjectStore, location: &Path, size: u64) -> Result<Footer> {
         let (footer, packed) = {
             let mut held = self.held.lock().expect("footer cache");
             let entry = held.entry(location.clone()).or_default();
@@ -287,7 +361,7 @@ impl Footers {
                     self.unpacked.fetch_add(1, Relaxed);
                     self.unpack_ns.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
                     let bytes = metadata.memory_size();
-                    return Ok((Arc::new(metadata), bytes));
+                    return Ok((self.told(Arc::new(metadata)), bytes));
                 }
             }
             let hint = self.hint.max((size / FOOTER_SHARE).min(FOOTER_MAX) as usize);
@@ -331,7 +405,7 @@ impl Footers {
                 });
             }
             let bytes = metadata.memory_size();
-            Ok::<_, ParquetError>((metadata, bytes))
+            Ok::<_, ParquetError>((self.told(metadata), bytes))
         });
         Ok(read.await?.0.clone())
     }
@@ -354,7 +428,7 @@ impl Footers {
         let view = Arc::new(view);
         let mut held = self.held.lock().expect("footer cache");
         // Kept beside the footer it was made of, while that is held.
-        if let Some(entry) = held.get_mut(location).filter(|entry| entry.whole.get().is_some_and(|(whole, _)| Arc::ptr_eq(whole, &footer))) {
+        if let Some(entry) = held.get_mut(location).filter(|entry| entry.whole.get().is_some_and(|(held, _)| Arc::ptr_eq(held, &footer))) {
             if let Some((_, first, _)) = entry.views.iter().find(|(of, ..)| *of == swaps) {
                 return first.clone();
             }
@@ -1709,7 +1783,7 @@ impl Reader {
 
     /// The file's footer as this scan reads it ([`Footers::by_key`]).
     async fn footer(&self) -> Result<Arc<ParquetMetaData>> {
-        let footer = self.footers.get(self.store.as_ref(), &self.location, self.size).await?;
+        let footer = self.footers.get(self.store.as_ref(), &self.location, self.size).await?.whole;
         Ok(match &self.asked {
             Some(asked) => self.footers.by_key(&self.location, footer, asked),
             None => footer,

@@ -673,7 +673,7 @@ pub(crate) mod tests {
         let path = object_store::path::Path::from("data/a.parquet");
         store.put(&path, file.bytes.clone().into()).await.unwrap();
         let footers = Footers::new(1 << 10);
-        let whole = footers.get(&store, &path, file.bytes.len() as u64).await.unwrap();
+        let whole = Arc::clone(&*footers.get(&store, &path, file.bytes.len() as u64).await.unwrap());
         let counted = || footers.asked().pop().map_or(0, |held| held.2);
         let alone = counted();
         assert_eq!(alone, whole.memory_size());

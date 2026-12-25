@@ -83,7 +83,7 @@ use siglake::sink::Store;
 use crate::bound::{Counted, Said, TimesRead, TimesUnread};
 use crate::index::{Bitmap, Indexes, Matched, Node};
 use crate::pack::{Overlays, PackAt, Packs, Tallied};
-use crate::parquet_io::{long_texts, rows_holding, short_texts, Factory, Footers, Reads, RoomShare, LONGEST_SHORT, LONG_KEY};
+use crate::parquet_io::{long_texts, rows_holding, short_texts, Factory, Footer, Footers, Reads, RoomShare, LONGEST_SHORT};
 use crate::text::{Indexed, Text, ATTRIBUTE, FUNCTIONS};
 use crate::udf::literal_string;
 
@@ -1089,59 +1089,66 @@ impl LogsTable {
     /// part of the table ([`crate::shared`]), the row groups that are not
     /// the part's are left out, and are not counted either.
     async fn placed_units(&self, files: Vec<(File, Option<Bitmap>)>, placing: Option<(TimeRange, i64, bool)>, of: Option<Arc<crate::shared::Part>>) -> Result<(Vec<(Place, Unit)>, u64)> {
+        // A file whose footer is held waits for nothing, and it takes half a
+        // microsecond to say what is read of it: less than a task of its own
+        // does. Such files are gone through many to a task, side by side where
+        // there are many, and here where they are few.
+        let mut held: Vec<Option<Footer>> = Vec::with_capacity(files.len());
+        for some in files.chunks(LOOKED_UP_AT_ONCE) {
+            held.extend(self.footers.those_held(some.iter().map(|(file, _)| &file.key)));
+        }
+        let much = |chosen: &Option<Bitmap>, footer: &Footer| footer.num_row_groups() + chosen.as_ref().map_or(0, |chosen| chosen.count() as usize / 16);
+        let all: usize = files.iter().zip(&held).filter_map(|((_, chosen), footer)| Some(much(chosen, footer.as_ref()?))).sum();
+        let mut lots: Vec<Lot> = Vec::new();
+        let mut left = 0;
+        for ((file, chosen), footer) in files.into_iter().zip(held) {
+            let Some(footer) = footer else {
+                lots.push(Lot::Unread(file, chosen));
+                left = 0;
+                continue;
+            };
+            let its = much(&chosen, &footer);
+            match lots.last_mut() {
+                Some(Lot::Held(lot)) if left > 0 => lot.push((file, chosen, footer)),
+                _ => {
+                    lots.push(Lot::Held(vec![(file, chosen, footer)]));
+                    left = A_LOT;
+                }
+            }
+            left = left.saturating_sub(its);
+        }
+        let few = all <= A_LOT && lots.iter().all(|lot| matches!(lot, Lot::Held(_)));
         let lookups = self.options.lookups.max(1);
-        let per_file: Vec<(Vec<(Place, Unit)>, u64)> = in_order(futures::stream::iter(files.into_iter().map(|(file, chosen)| {
+        let placed: Vec<Placed> = in_order(futures::stream::iter(lots.into_iter().map(|lot| {
             let (footers, store, of) = (self.footers.clone(), self.asking(), of.clone());
             async move {
-                tokio::spawn(async move {
-                    let footer = footers.get(store.as_ref(), &file.key, file.size).await.with_context(|| format!("read the footer of {}", file.key))?;
-                    let sizes: Vec<u64> = footer.row_groups().iter().map(|group| group.num_rows() as u64).collect();
-                    // The row groups that are the part's, each by the row it
-                    // begins at: told only where the scan is of a part.
-                    let held: Option<Vec<bool>> = of.as_ref().map(|part| {
-                        let mut at = 0u64;
-                        sizes
-                            .iter()
-                            .map(|rows| {
-                                let held = part.holds(&file.key, file.size, file.rows, at);
-                                at += rows;
-                                held
-                            })
-                            .collect()
-                    });
-                    // Between which times each row group's rows lie, where its footer says.
-                    let time = footer.file_metadata().schema_descr().columns().iter().position(|column| column.path().string() == col::TIMESTAMP);
-                    let times: Vec<Option<(i64, i64)>> = footer
-                        .row_groups()
-                        .iter()
-                        .map(|group| match time.and_then(|time| group.column(time).statistics()) {
-                            Some(ParquetStatistics::Int64(times)) => times.min_opt().copied().zip(times.max_opt().copied()),
-                            _ => None,
-                        })
-                        .collect();
-                    let places: Vec<Place> = times.iter().map(|times| times.zip(placing).map_or(Place::Cut, |(times, (range, unit_ns, _))| range.place(times, unit_ns))).collect();
-                    let counted: Vec<bool> = places.iter().map(|place| *place == Place::Outside || (*place == Place::Inside && placing.is_some_and(|(_, _, count_only)| count_only))).collect();
-                    let accesses = row_group_accesses(&sizes, chosen.as_ref(), &counted).with_context(|| format!("choose the rows of {}", file.key))?;
-                    let file = Arc::new(file);
-                    let mut outside = 0u64;
-                    let mut units: Vec<(Place, Unit)> = Vec::new();
-                    let begin: Vec<u64> = sizes.iter().scan(0u64, |next, rows| Some(std::mem::replace(next, *next + rows))).collect();
-                    for (row_group, (access, rows)) in accesses.into_iter().enumerate().filter(|(row_group, (_, rows))| *rows > 0 && held.as_ref().is_none_or(|held| held[*row_group])) {
-                        match places[row_group] {
-                            Place::Outside => outside += 1,
-                            place => units.push((place, Unit { file: file.clone(), row_group, begins: begin[row_group], access, rows, times: times[row_group], footer: Some(footer.clone()) })),
+                let work = async move {
+                    match lot {
+                        Lot::Held(files) => {
+                            let mut placed = (Vec::with_capacity(files.len()), 0);
+                            for (file, chosen, footer) in files {
+                                let (units, outside) = units_in(file, chosen, footer, placing, of.as_deref())?;
+                                placed.0.extend(units);
+                                placed.1 += outside;
+                            }
+                            anyhow::Ok(placed)
+                        }
+                        Lot::Unread(file, chosen) => {
+                            let footer = footers.get(store.as_ref(), &file.key, file.size).await.with_context(|| format!("read the footer of {}", file.key))?;
+                            units_in(file, chosen, footer, placing, of.as_deref())
                         }
                     }
-                    anyhow::Ok((units, outside))
-                })
-                .await
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
+                };
+                match few {
+                    true => work.await,
+                    false => tokio::spawn(work).await.map_err(|e| DataFusionError::External(Box::new(e)))?,
+                }
                 .map_err(df)
             }
         })), lookups)
         .await?;
-        let outside = per_file.iter().map(|(_, outside)| outside).sum();
-        Ok((per_file.into_iter().flat_map(|(units, _)| units).collect(), outside))
+        let outside = placed.iter().map(|(_, outside)| outside).sum();
+        Ok((placed.into_iter().flat_map(|(units, _)| units).collect(), outside))
     }
 
     /// The table's store as the question whose plan is being made reads
@@ -1195,6 +1202,24 @@ impl LogsTable {
         self.parquet_of(units, projection, predicate, limit, known, None, Some(state))
     }
 
+    /// The bytes that `units` are reckoned to be read of for `columns`, and at the
+    /// most ([`Unit::bytes`]). Which leaves the columns are is looked for once for
+    /// all files of the same columns.
+    fn bytes_of(&self, units: &[Unit], columns: Option<&HashSet<String>>) -> (u64, u64) {
+        let mut leaves: Option<(u32, Vec<usize>)> = None;
+        let (mut bytes, mut most) = (0u64, 0u64);
+        for unit in units {
+            let Some(footer) = &unit.footer else { continue };
+            let (_, leaves) = match &mut leaves {
+                Some(known) if known.0 == footer.columns() => known,
+                other => other.insert((footer.columns(), self.footers.leaves(footer, columns))),
+            };
+            let of_it = unit.bytes(leaves);
+            (bytes, most) = (bytes + of_it.0, most + of_it.1);
+        }
+        (bytes, most)
+    }
+
     /// [`LogsTable::parquet`], with what `times` says beside each row group:
     /// what was read when the rows to read of `units` were found by reading
     /// their times ([`LogsTable::found_by_reading`]), or what would be,
@@ -1221,7 +1246,7 @@ impl LogsTable {
         // What the question is planned to read, said before a row is read:
         // the bytes as they are reckoned, and at the most.
         if of_the_plan.is_some() {
-            let (bytes, most) = units.iter().map(|unit| unit.bytes(columns.as_ref())).fold((0u64, 0u64), |sum, each| (sum.0 + each.0, sum.1 + each.1));
+            let (bytes, most) = self.bytes_of(&units, columns.as_ref());
             self.plans([0, 0, 0, bytes, most]);
         }
         let long = LongRows::of(&units, columns.as_ref(), &self.footers, self.options.batch_text);
@@ -1887,7 +1912,7 @@ struct Unit {
     times: Option<(i64, i64)>,
     /// The file's footer, which says how many bytes each column of the row
     /// group takes in the file. None for a unit made up in a test.
-    footer: Option<Arc<ParquetMetaData>>,
+    footer: Option<Footer>,
 }
 
 impl Unit {
@@ -1948,37 +1973,29 @@ impl Unit {
         std::mem::size_of::<PartitionedFile>() + self.file.key.as_ref().len() + 512 + chosen * std::mem::size_of::<RowSelector>() + others
     }
 
-    /// The bytes the chunks of `columns` take in this row group, every
-    /// column without a list, by what the file's footer says of them: two
-    /// figures. The second is the chunks whole, the most that reading
-    /// them takes from the store. The first is the same but of a row
+    /// The bytes the chunks of `leaves` take in this row group, by what the
+    /// file's footer says of them: two figures. The second is the chunks
+    /// whole, the most that reading them takes from the store. The first is the same but of a row
     /// group an index chose some rows of, where it is as much of that as
     /// the rows to read are of its rows. That share is a reckoning and no
     /// bound: the pages the chosen rows lie in are fetched whole, which
     /// is nearer the second where the rows are spread over the row group
     /// and can be less than the first where they lie together in small
     /// pages.
-    fn bytes(&self, columns: Option<&HashSet<String>>) -> (u64, u64) {
+    fn bytes(&self, leaves: &[usize]) -> (u64, u64) {
         let Some(footer) = &self.footer else { return (0, 0) };
         let group = footer.row_group(self.row_group);
-        let chunks: u64 = group
-            .columns()
-            .iter()
-            .filter(|chunk| columns.is_none_or(|wanted| chunk.column_path().parts().first().is_some_and(|top| wanted.contains(top))))
-            .map(|chunk| chunk.compressed_size().max(0) as u64)
-            .sum();
+        let chunks: u64 = leaves.iter().map(|leaf| group.column(*leaf).compressed_size().max(0) as u64).sum();
         match group.num_rows() as u64 {
             rows if rows > self.rows => ((chunks as u128 * self.rows as u128 / rows as u128) as u64, chunks),
             _ => (chunks, chunks),
         }
     }
 
-    /// Whether it may have rows that are read fewer at a time than others:
-    /// its footer, where that is said beside it ([`LONG_KEY`],
-    /// [`siglake::room::WIDE_KEY`]).
+    /// Its footer, where it may have rows that are read fewer at a time than
+    /// others ([`Footer::long`]).
     fn long(&self) -> Option<&Arc<ParquetMetaData>> {
-        let long = |said: &parquet::file::metadata::KeyValue| said.key == LONG_KEY || said.key == siglake::room::WIDE_KEY;
-        self.footer.as_ref().filter(|footer| footer.file_metadata().key_value_metadata().is_some_and(|said| said.iter().any(long)))
+        self.footer.as_ref().filter(|footer| footer.long).map(|footer| &**footer)
     }
 }
 
@@ -2844,6 +2861,64 @@ fn beside_the_bound(units: Vec<(Unit, Option<Pages>)>, newest: Newest, bound: i6
         Some(reach) => pages_within_reach(units, newest, reach),
         None => Vec::new(),
     }
+}
+
+/// The row groups to read, each with where it lies in a time range, and how many
+/// that hold chosen rows lie outside it ([`LogsTable::placed_units`]).
+type Placed = (Vec<(Place, Unit)>, u64);
+
+/// Files that one task goes through ([`LogsTable::placed_units`]).
+enum Lot {
+    Held(Vec<(File, Option<Bitmap>, Footer)>),
+    /// Its footer is to be read first.
+    Unread(File, Option<Bitmap>),
+}
+
+/// How many row groups' worth of files is a lot, some hundred microseconds; and
+/// how many files' footers are looked up at a time, with nobody else at them.
+const A_LOT: usize = 256;
+const LOOKED_UP_AT_ONCE: usize = 256;
+
+/// The row groups of `file` to read, by what its `footer` says of them.
+fn units_in(file: File, chosen: Option<Bitmap>, footer: Footer, placing: Option<(TimeRange, i64, bool)>, of: Option<&crate::shared::Part>) -> anyhow::Result<Placed> {
+    let sizes: Vec<u64> = footer.row_groups().iter().map(|group| group.num_rows() as u64).collect();
+    // The row groups that are the part's, each by the row it begins at: told
+    // only where the scan is of a part.
+    let held: Option<Vec<bool>> = of.map(|part| {
+        let mut at = 0u64;
+        sizes
+            .iter()
+            .map(|rows| {
+                let held = part.holds(&file.key, file.size, file.rows, at);
+                at += rows;
+                held
+            })
+            .collect()
+    });
+    // Between which times each row group's rows lie, where its footer says.
+    let time = footer.file_metadata().schema_descr().columns().iter().position(|column| column.path().string() == col::TIMESTAMP);
+    let times: Vec<Option<(i64, i64)>> = footer
+        .row_groups()
+        .iter()
+        .map(|group| match time.and_then(|time| group.column(time).statistics()) {
+            Some(ParquetStatistics::Int64(times)) => times.min_opt().copied().zip(times.max_opt().copied()),
+            _ => None,
+        })
+        .collect();
+    let places: Vec<Place> = times.iter().map(|times| times.zip(placing).map_or(Place::Cut, |(times, (range, unit_ns, _))| range.place(times, unit_ns))).collect();
+    let counted: Vec<bool> = places.iter().map(|place| *place == Place::Outside || (*place == Place::Inside && placing.is_some_and(|(_, _, count_only)| count_only))).collect();
+    let accesses = row_group_accesses(&sizes, chosen.as_ref(), &counted).with_context(|| format!("choose the rows of {}", file.key))?;
+    let file = Arc::new(file);
+    let mut outside = 0u64;
+    let mut units: Vec<(Place, Unit)> = Vec::new();
+    let begin: Vec<u64> = sizes.iter().scan(0u64, |next, rows| Some(std::mem::replace(next, *next + rows))).collect();
+    for (row_group, (access, rows)) in accesses.into_iter().enumerate().filter(|(row_group, (_, rows))| *rows > 0 && held.as_ref().is_none_or(|held| held[*row_group])) {
+        match places[row_group] {
+            Place::Outside => outside += 1,
+            place => units.push((place, Unit { file: file.clone(), row_group, begins: begin[row_group], access, rows, times: times[row_group], footer: Some(footer.clone()) })),
+        }
+    }
+    Ok((units, outside))
 }
 
 /// What to read of each row group of a file whose row groups hold `sizes`
@@ -5604,6 +5679,68 @@ mod tests {
         assert!((1..READ_ROWS).contains(&read), "{read}");
     }
 
+    /// What is read of files is told in the files' order and the same, whether
+    /// their footers are held and they are gone through many to a task, or one of
+    /// them is still to be read. And a scan's columns are found by their names in
+    /// each file, whatever others it has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn files_gone_through_many_to_a_task_are_told_as_each_by_itself() {
+        use crate::short::tests::{made, put_as, records};
+        let dir = std::env::temp_dir().join(format!("siglake-provider-lots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (location, store, mut table) = made(&dir, "logs").await;
+        // 520 row groups in seven files, a second to a row, of which every other file has copies of the short attributes: columns more.
+        for file in 0..7 {
+            let rows = if file == 3 { 1_600 } else { 400 };
+            let how = siglake::parquet_out::ParquetOptions { row_group_rows: if file == 3 { 4 } else { 20 }, ..Default::default() };
+            put_as(&store, &mut table, &format!("f{file}"), &records(file * 10_000, rows, "prompt"), Shape::Otel, file % 2 == 0, &how).await;
+        }
+        let engine = crate::Engine::with_catalog(&[("logs".to_string(), location)], &crate::Options::default(), None).unwrap();
+        engine.run("select max(body) as b from logs").await.unwrap();
+        let logs = engine.tables().remove(0).1;
+        let mut files: Vec<(File, Option<Bitmap>)> = logs.current().unwrap().files.iter().map(|file| (file.clone(), None)).collect();
+        for (n, (file, chosen)) in files.iter_mut().enumerate().filter(|(n, _)| n % 3 > 0) {
+            let rows = chosen.insert(Bitmap::empty(file.rows as u32));
+            (0..file.rows as u32).filter(|row| (row / 30 + row % 3) as usize % (n + 1) == 0).for_each(|row| rows.set(row));
+        }
+        // It ends within the third file and within the sixth.
+        let (lo, hi) = (1_700_000_000_000_000_000 + 20_111 * 1_000_000_000, 1_700_000_000_000_000_000 + 50_111 * 1_000_000_000);
+        let placing = Some((TimeRange { lo, hi }, logs.time_unit_ns().unwrap(), false));
+        let said = |placed: &[(Place, Unit)]| placed.iter().map(|(place, unit)| format!("{place:?} {} {} {} {:?} {} {:?}", unit.file.key, unit.row_group, unit.begins, unit.access, unit.rows, unit.times)).collect::<Vec<_>>();
+        let forget = |keep: &dyn Fn(usize) -> bool| drop(logs.footers.retain(|path| files.iter().position(|(file, _)| file.key == *path).is_none_or(keep)));
+        for few in [files.len(), 2] {
+            let files = &files[..few];
+            for held in [&|_| true, &|n| n % 2 == 0, &|_| false] as [&dyn Fn(usize) -> bool; 3] {
+                let (mut each, mut outside) = (Vec::new(), 0);
+                for (file, chosen) in files {
+                    let footer = logs.footers.get(logs.asking().as_ref(), &file.key, file.size).await.unwrap();
+                    let (units, beyond) = units_in(file.clone(), chosen.clone(), footer, placing, None).unwrap();
+                    each.extend(units);
+                    outside += beyond;
+                }
+                assert!(each.len() > 10 && outside > 10 || few == 2);
+                forget(held);
+                let (placed, beyond) = logs.placed_units(files.to_vec(), placing, None).await.unwrap();
+                assert_eq!((said(&placed), beyond), (said(&each), outside));
+            }
+        }
+        // By name, whatever columns the file before had.
+        let mut kinds = HashSet::new();
+        for wanted in [None, Some(HashSet::from(["body".to_string()])), Some(HashSet::from(["log_attributes".to_string(), "severity_number".to_string()])), Some(HashSet::new())] {
+            let (units, mut by_name) = (logs.placed_units(files.clone(), None, None).await.unwrap().0.into_iter().map(|(_, unit)| unit).collect::<Vec<_>>(), (0, 0));
+            for unit in &units {
+                let footer = unit.footer.as_ref().unwrap();
+                kinds.insert(footer.columns());
+                let group = footer.row_group(unit.row_group);
+                let bytes: u64 = group.columns().iter().filter(|leaf| wanted.as_ref().is_none_or(|wanted| wanted.contains(&leaf.column_path().parts()[0]))).map(|leaf| leaf.compressed_size() as u64).sum();
+                by_name = (by_name.0 + bytes * unit.rows / group.num_rows() as u64, by_name.1 + bytes);
+            }
+            assert_eq!(logs.bytes_of(&units, wanted.as_ref()), by_name, "{wanted:?}");
+        }
+        assert_eq!(kinds.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The footer of the only data file under `dir`.
     fn engine_footer(dir: &std::path::Path) -> ParquetMetaData {
         let mut dirs = vec![dir.to_path_buf()];
@@ -5796,7 +5933,7 @@ mod tests {
                     };
                     let mut wanted = ParquetAccessPlan::new_none(groups);
                     wanted.set(row_group, access.clone());
-                    let unit = Unit { file: file.clone(), row_group, begins: (row_group * each) as u64, access, rows, times: None, footer: Some(footer.clone()) };
+                    let unit = Unit { file: file.clone(), row_group, begins: (row_group * each) as u64, access, rows, times: None, footer: Some(Footer::by_itself(footer.clone())) };
                     let (came, held) = (place(&unit.access), unit.held() - std::mem::size_of::<PartitionedFile>() - "f0".len() - 512);
                     let told = unit.told(PartitionedFile::new("f0", 1)).unwrap();
                     let said = match (told.extension::<ParquetAccessPlan>(), told.extension::<ParquetRowSelection>()) {
