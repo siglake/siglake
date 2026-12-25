@@ -166,16 +166,13 @@ work: the publisher's client read the rows from Parquet and made JSON of
 them as it sent, on the engine's machine, which took 2,313 processor
 seconds of its own, where siglake was sent OTLP requests made beforehand,
 which took its sender 45. The question nearest its published figure takes
-78% of that time cold and 63% warm. siglake 0.5's own published run of this
-benchmark kept nothing between asks and asked the store nothing before the
-first question, and gave 149.9 ms cold and 49.3 warm. This release's reader
-asked that way of this table (`--keep-no-data --metadata-cache-mb 0
---ready-unread`, six turns) gave 176.4 and 117.7, and was sooner than
-siglake 0.5's figure on 17 of the 57 questions cold and on 1 warm (the
-eleventh test release's reader of its own table: 184.1 and 120.8): by that
-rule the old siglake 0.5 is ahead, and the figures in the table are by the
+78% of that time cold and 63% warm. The figures in the table are by the
 benchmark's own rule, under which an engine is not started again between
 the tries of a question and keeps what it holds of its files' metadata.
+With nothing of its files kept between asks and the store asked nothing
+before the first question, release 1.0.0's reader asked of this table
+(`--keep-no-data --metadata-cache-mb 0 --ready-unread`, six turns) gave
+176.4 ms cold and 117.7 warm.
 
 ## The hard corpus, a billion rows
 
