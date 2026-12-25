@@ -165,15 +165,16 @@
     that ends a reader of 8 GiB asked alone.
   - Many questions at once that each take much as they begin. 24 askers of
     `count(distinct body)` over 37 GB of texts ended a reader of 8 GiB in 10 of
-    41 runs of 45 s, and 48 askers of the different ones of 600 values of 3 MB
-    in 3 of 35, where 1.0.2 was ended by the second in 5 of 5. Four askers of a
-    table of 128,000 rows joined with itself eight times ended one in 3 of 3
-    runs, within 0.7 s, where one asker is answered in 0.5 s with 3.2 GiB held:
-    that is what the joins hold as they run. A reader of 4 GiB on 8 threads was
-    ended by the first in 2 of 3 runs of a minute, and by 26 mixed heavy
-    questions in 1 of 3; 1.0.2 was not asked at that size. Fewer questions at
-    once (`--max-questions`) or a lower `--memory-full-mib` is what there is
-    against all of it.
+    41 runs of 45 s, and two such askers, with fifteen light ones beside, in 1
+    of 10 runs of a minute, where 1.0.2 was ended in 4 of 6; and 48 askers of
+    the different ones of 600 values of 3 MB in 3 of 35, where 1.0.2 was ended
+    by those in 5 of 5. Four askers of a table of 128,000 rows joined with
+    itself eight times ended one in 3 of 3 runs, within 0.7 s, where one asker
+    is answered in 0.5 s with 3.2 GiB held: that is what the joins hold as they
+    run. A reader of 4 GiB on 8 threads was ended by the first in 2 of 3 runs of
+    a minute, and by 26 mixed heavy questions in 1 of 3; 1.0.2 was not asked at
+    that size. Fewer questions at once (`--max-questions`) or a lower
+    `--memory-full-mib` is what there is against all of it.
   - What a question that was given up still holds is counted as on its way back
     for up to 0.4 s, and no other is given up for it meanwhile.
   - A long text that is made of each row in a `where` is made of a whole batch,
