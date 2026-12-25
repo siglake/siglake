@@ -324,8 +324,11 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 | questions answered at once | `--max-questions` | four for each thread the reader answers with | 503, kind `busy`, `Retry-After: 1` |
 | questions of one workspace answered at once | `questions_at_once` in the file of limits (`--limits`) | no most | 429, kind `busy`, `Retry-After: 1` |
 | long questions answered at once | `--long-questions`, where `--long-mib` or `--long-rows` says what a long question is | no most, and no question is long | 503, kind `long`, `Retry-After` of 3 to 8 seconds, after waiting `--long-wait-ms` for a place |
+| bytes of one value that a function is asked to make (`repeat`, `range`) | `--longest-value-mib` | a fifth of the reader's memory | 400, kind `question` |
+| memory a step is about to make, where it can tell | `--memory-full-mib` | what the reader holds less than that | 507, kind `memory`, before it is made |
 | memory the questions under way hold together | `--questions-memory-mib` | half of the reader's memory beside what it keeps | 507, kind `memory` |
 | memory the reader holds, whatever is counted | `--memory-full-mib` | fifteen sixteenths of the reader's memory | 507, kind `memory`, for a question that asks for more past it, and for the one that holds the most |
+| questions that wait for memory that others hold | `--memory-waiting`, `--memory-wait-ms` | none, 10 seconds | 507, kind `memory`, as if it had not waited: with how long it had |
 
 0 for any of the reader's own means no most.
 
@@ -553,14 +556,10 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   may be does not look for a cut. The default is 5 KiB for each of 100,000
   rows, and is as long a text as JavaScript holds in Chrome or in Node. Three
   things it does not bound:
-  - *The rows on their way.* They are made a batch at a time, of up to 8,192
-    rows, and counted after. That is little of a table's rows, and where they
-    are long fewer are read at a time (`--batch-text-mib`). Of a function
-    that makes each of megabytes it is not: ten columns of `repeat('x',
-    200000)` had a reader hold 15.8 GB before the first batch was counted and
-    the question refused. Nor of what a question makes of its own constants,
-    which is worked out while it is planned: a list of 3,000 times one text
-    of a million letters took 12.6 GB. Either ends a reader that has less.
+  - *The rows on their way.* They are made a batch at a time and counted
+    after. A batch is of up to 8,192 rows, and of fewer where they are long
+    or much is made of each (`--batch-text-mib`): of ten columns of
+    `repeat('x', 200000)` some ten rows.
   - *An answer sent as its rows are read* (`application/x-ndjson`, an Arrow
     stream, CSV, a Parquet file). It may be of any length, and the reader
     holds about four batches of it for as long as its asker is slow to take
@@ -886,26 +885,30 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 - **What can still end a reader.** Some steps take memory that nothing counts,
   and the giving up of the question that holds the most is the last line and
   no bound: the reader looks every few milliseconds, a step cannot be stopped
-  in the middle, and what a question held takes a moment to come back. A
-  reader that is given a limit by its container can be ended by these, in
-  1.0.0 and 1.0.1 as well:
-  - a call that makes one huge value, or a long one for each row, in most
-    places where a question can put it: `range` and `generate_series` of some
-    2^31 numbers, and `unnest` over one; `repeat`, `lpad` and `rpad` to 2 GB
-    or by a column; `array_repeat`, `array_resize`, `make_array`,
-    `array_concat` and `array_to_string` of such; `concat`, `||`, `concat_ws`,
-    `replace`, `regexp_replace` and `encode` over a `repeat`. `select range(0,
-    2147483647)` and `select max(length(repeat(body, 200000))) from logs` each
-    end one of 8 GiB within four seconds;
-  - another step that takes gigabytes in one go: `a.b || c.b` of texts of 60
-    KB over a cross join, a gigabyte on each thread, ends one of 8 GiB, and
-    `array_agg` or `string_agg` of more long texts than the reader has memory
-    for can end one;
+  in the middle, and what a question held takes a moment to come back. The
+  steps that can tell what they are about to make ask for it first
+  ([what a reader holds](running.md#what-a-reader-holds)): the functions that
+  make as much as they are told or many times what they are given, a step that
+  makes many columns or long ones, `string_agg` and `array_agg`, over a window
+  as well, distinct counts, the table that a grouping finds its groups by, and
+  the rows that a window keeps. In 1.0.2 each of these ended a reader of 8 GiB.
+  A reader that is given a limit by its container can still be ended by these:
+  - a grouping, a `union` or a distinct count by a long text that is made of
+    each row, as `count(distinct repeat(body || 'x', 100000))`: asked alone it
+    ended one of 8 GiB in 4 of 88 runs;
+  - a step that makes gigabytes in one go and does not say so. A sort, a join,
+    `unnest`, and `array_agg(distinct ...)` over a window do not. No question
+    of that kind was found that ends a reader of 8 GiB when it is asked alone,
+    but some came to within 0.3 GiB of what it has before they were given up;
   - what is made while a question is planned, which can be marked as given up
     and is not stopped by it: calls of a function in one another through many
     `with`s;
-  - many questions at once that take much as they begin: 48 that each count
-    the different ones of 600 values of 3 MB end one of 8 GiB;
+  - many questions at once that take much as they begin: 24 askers of
+    `count(distinct body)` over 37 GB of texts ended one of 8 GiB in 10 of 41
+    runs of 45 s, 48 that each count the different ones of 600 values of 3 MB
+    in 3 of 35, and four of a table of 128,000 rows joined with itself eight
+    times in 3 of 3. One of 4 GiB on 8 threads was ended by the first in 2 of 3
+    runs of a minute, and by 26 mixed heavy questions in 1 of 3;
   - several questions at once for whole rows of a table that an earlier
     release wrote, with rows of megabytes close together: four over 480 rows
     of 8 MB among 1.8 million end one of 8 GiB, two are mostly refused, and
