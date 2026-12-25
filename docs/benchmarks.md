@@ -7,17 +7,14 @@
 One run of each benchmark, what it was run on, and how to run it
 again. Every figure here is from a result line under `results/`, and the
 status dashboard's data is built from the same lines
-(`dashboard/build_data.py`). Every benchmark here is of 18 December 2026,
-run with the programs of release `1.0.0` as its page on GitHub holds them
-(`scripts/release_bench.sh` and `scripts/ten_billion.sh` with
-`RELEASE_PUBLISHED=1`): the two of a billion rows on arm64 and on x86, the
-ten billion rows on arm64. They are not the newest: release `1.0.1` was
-measured the same way on 20 December. Its Hippodrome figures are within 2%
-of these. Its sixteen operations took 38.7 ms warm where these took 27.2,
-since two counts of a planted word each made a request of the store where
-1.0.0's table needed none, and by them OpenSearch is ahead warm on eight
-operations of fifteen and not on six. Fully cached they took 7.5 ms where
-these took 6.6.
+(`dashboard/build_data.py`), but for the traces and the metrics, which are
+the benchmark repository's. The newest figures are release `1.0.1`'s on its
+defaults, of 20 and 24 December 2026 ([Release 1.0.1 on its
+defaults](#release-101-on-its-defaults)). Every other benchmark here is of
+18 December 2026, run with the programs of release `1.0.0` as its page on
+GitHub holds them (`scripts/release_bench.sh` and `scripts/ten_billion.sh`
+with `RELEASE_PUBLISHED=1`): the two of a billion rows on arm64 and on x86,
+the ten billion rows on arm64, with the index named under the rule below.
 
 ## The machine and the rule
 
@@ -36,10 +33,9 @@ machine.
   beside another system's time until every row could be asked for. The
   server goes on merging after it, and the questions were asked of the
   table as that left it. Release 1.0.0's sender did not measure when the
-  merges ended. Release 1.0.1's did, on 20 December: until nothing was left
-  to merge its loads were 4,693,391 rows/s (1,923 MiB/s) for Hippodrome,
-  2,695,640 (2,115) for the hard corpus's billion rows and 2,462,222
-  (1,932) for its ten billion. MiB/s is of uncompressed OTLP protobuf.
+  merges ended; release 1.0.1's does ([Release 1.0.1 on its
+  defaults](#release-101-on-its-defaults)). MiB/s is of uncompressed OTLP
+  protobuf.
 - **Cold.** The first ask of a reader just started and ready, with the
   machine's page cache dropped. Before it says it is ready a reader has
   read the table's version and its list of files, in two or three small
@@ -79,6 +75,44 @@ values, which a server has also built by default since later on 15
 December. The figures they are set beside were made without, so the
 benchmark scripts now name their index without them, and a run again stays
 like for like. With them, ten billion rows load at 5.8% less.
+
+## Release 1.0.1 on its defaults
+
+The newest figures are of release 1.0.1, as its page on GitHub holds its
+programs, with every setting at its default: the index holds the
+resource's and scope's attribute values too. The logs were loaded and asked
+by the rule above on 24 December 2026, on the same machine type, Hippodrome
+in six turns and the hard corpus in three. The traces and the metrics are
+the benchmark repository's trials of 20 December 2026, on an m9gd.4xlarge
+(16 arm64 vCPU, one NVMe disk) in the same region: for each question a
+reader just started, with the page cache dropped, is asked once cold and
+five times more, in five rounds for the smaller set of traces and in three
+for the others, and every answer is compared with the truth, which DuckDB
+makes.
+
+| | release, day | load, until every row is in the table | load, until nothing is left to merge | stored, a row, span or point | cold / warm / fully cached, and the questions answered |
+|---|---|---|---|---|---|
+| Hippodrome's logs, a billion rows | 1.0.1, 24 December | 5,403,537 rows/s (2,214 MiB/s) | 5,300,222 rows/s (2,172 MiB/s) | 33.7 bytes (25.0 data, 8.7 index) | 129.3 / 63.7 / 20.1 ms, 57 of 57 |
+| the hard corpus, a billion rows | 1.0.1, 24 December | 2,786,473 rows/s (2,186 MiB/s) | 2,537,032 rows/s (1,991 MiB/s) | 61.4 bytes (42.3 data, 19.1 index) | 115.6 / 24.4 / 6.1 ms, 16 of 16 |
+| the hard corpus, ten billion rows | 1.0.1, 24 December | 2,819,162 rows/s (2,212 MiB/s), with no merge of new rows under way | 2,275,488 rows/s (1,786 MiB/s) | 60.2 bytes (41.6 data, 18.6 index) | 218.9 / 88.8 / 11.0 ms, 16 of 16 |
+| agent traces, 2,023,391 spans | 1.0.1, 20 December | 73,611 spans/s (4,557 MiB/s) | 10,532 spans/s (652 MiB/s) | 7,290.7 bytes (7,288.0 data, 2.7 index) | 517.7 / none / 131.1 ms, 20 of 20 |
+| agent traces, 16,165,160 spans | 1.0.1, 20 December | 88,533 spans/s (5,453 MiB/s) | 8,087 spans/s (498 MiB/s) | 7,289.1 bytes (7,286.4 data, 2.7 index) | 899.1 / none / 226.4 ms, 17 of 20 |
+| metrics, 1,004,992,911 points over 7 days | 1.0.1, 20 December | 6,742,565 points/s (2,062 MiB/s) | 5,589,526 points/s (1,709 MiB/s) | 22.56 bytes (20.37 data, 2.19 index) | 494.9 / none / 202.5 ms, 17 of 18 |
+| metrics, 10,086,793,150 points over 14 days | 1.0.1, 20 December | 6,294,482 points/s (1,957 MiB/s) | 4,793,341 points/s (1,490 MiB/s) | 28.67 bytes (25.44 data, 3.23 index) | 1,282.8 / none / 559.0 ms, 17 of 18 |
+
+MiB/s is of uncompressed OTLP protobuf: 429.70 bytes a row of Hippodrome's
+logs and 822.78 of the hard corpus, and for the traces and the metrics the
+bytes of the requests their records name. *Until nothing is left to merge*
+runs until the sender saw the table at rest, its last merge in it. At ten
+billion log rows the record gives the time until every row was committed
+and no merge of rows just written was under way, and not the commit alone.
+The traces and the metrics were asked of a reader on its defaults, so a
+question asked again there is fully cached, and there is no warm figure.
+Three questions of the larger set of traces, searches of the prompts and
+outputs, had no answer within the 60 s a request is given; asked once more
+with the reader's own limit of 300 s, each was answered, and right, in 101
+to 103 s. Of the metrics, the count of every series ever seen was refused
+for memory (507) at either size. They are in no mean.
 
 ## The figures it is set beside
 
@@ -152,7 +186,7 @@ six turns.
 |---|---|---|
 | load, acknowledged | 5,757,076 rows/s (2,359 MiB/s) | |
 | load, until every row is in the table and can be asked for | 5,526,685 rows/s (2,265 MiB/s) | 464,619 rows/s |
-| load, until nothing is left to merge (siglake's by release 1.0.1, 20 December) | 4,693,391 rows/s (1,923 MiB/s) | 457,943 rows/s |
+| load, until nothing is left to merge | not measured by 1.0.0's sender | 457,943 rows/s |
 | stored | 29.8 bytes a row (25.0 data, 4.8 index), 97 files | 45.2 bytes a row |
 | 57 questions, cold | 140.1 ms | 515.2 ms |
 | 57 questions, warm | 67.7 ms | 344.4 ms |
@@ -160,19 +194,18 @@ six turns.
 | questions ahead, cold and warm | 57 of 57, 57 of 57 | |
 | first answers of each turn the same as DuckDB's | 57 of 57 | |
 
-The load is 11.9 times the published one until every row can be asked for,
-and 10.2 times until nothing is left to merge. The two are not the same
-work: the publisher's client read the rows from Parquet and made JSON of
-them as it sent, on the engine's machine, which took 2,313 processor
-seconds of its own, where siglake was sent OTLP requests made beforehand,
-which took its sender 45. The question nearest its published figure takes
-78% of that time cold and 63% warm. The figures in the table are by the
-benchmark's own rule, under which an engine is not started again between
-the tries of a question and keeps what it holds of its files' metadata.
-With nothing of its files kept between asks and the store asked nothing
-before the first question, release 1.0.0's reader asked of this table
-(`--keep-no-data --metadata-cache-mb 0 --ready-unread`, six turns) gave
-176.4 ms cold and 117.7 warm.
+The load is 11.9 times the published one until every row can be asked for.
+The two are not the same work: the publisher's client read the rows from
+Parquet and made JSON of them as it sent, on the engine's machine, which
+took 2,313 processor seconds of its own, where siglake was sent OTLP
+requests made beforehand, which took its sender 45. The question nearest
+its published figure takes 78% of that time cold and 63% warm. The figures
+in the table are by the benchmark's own rule, under which an engine is not
+started again between the tries of a question and keeps what it holds of
+its files' metadata. With nothing of its files kept between asks and the
+store asked nothing before the first question, release 1.0.0's reader
+asked of this table (`--keep-no-data --metadata-cache-mb 0
+--ready-unread`, six turns) gave 176.4 ms cold and 117.7 warm.
 
 ## The hard corpus, a billion rows
 
@@ -413,10 +446,8 @@ table asked as the server left it.
 The server was then left for 886 s, 75 of them set waits, while it merged
 old files and folded 348,642,881 late rows into their days in 29 folds. The
 third rate counts all of that time, so it is the least the rate can have
-been; release 1.0.1's load of 20 December, whose sender measured it, was
-2,462,222 rows/s (1,932 MiB/s). The run of 17 December that this replaces,
-by 0.1.0-test.8, gave 235.5 ms cold, 95.1 warm and 11.5 fully cached in 347
-files.
+been. The run of 17 December that this replaces, by 0.1.0-test.8, gave
+235.5 ms cold, 95.1 warm and 11.5 fully cached in 347 files.
 
 Quickwit 0.9.3 was loaded and asked on 18 December by the benchmark
 repository's trials as at a billion rows: one m8gd.4xlarge, its index in

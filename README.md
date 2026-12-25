@@ -26,23 +26,36 @@ by its path and counted its rows and their attributes as DuckDB did.
 
 ## How fast
 
-One 16-core Graviton machine (m8gd.4xlarge) writing to S3:
+Release 1.0.1 on its defaults, as its page on GitHub holds its programs, on
+one machine of 16 arm64 vCPU writing to S3 in the same region:
 
-| | Hippodrome logs, 1 billion rows | hard 90-day corpus, 1 billion rows | the same corpus, 10 billion rows |
-|---|---|---|---|
-| ingest, until every row is in the table | 5.53M rows/s (2,265 MiB/s of OTLP) | 3.03M rows/s (2,378 MiB/s) | 3.07M rows/s (2,412 MiB/s) |
-| ingest, until nothing is left to merge (release 1.0.1) | 4.69M rows/s (1,923 MiB/s) | 2.70M rows/s (2,115 MiB/s) | 2.46M rows/s (1,932 MiB/s) |
-| stored, data and index together | 29.8 bytes a row | 54.1 bytes a row | 53.0 bytes a row |
-| benchmark questions: cold / warm / fully cached | 140 / 68 / 21 ms | 124 / 27 / 6.6 ms | 208 / 94 / 11.3 ms |
+| | release, day | ingest, until every row is in the table | ingest, until nothing is left to merge | stored, data and index together | questions: cold / warm / fully cached |
+|---|---|---|---|---|---|
+| Hippodrome logs, 1 billion rows | 1.0.1, 24 December | 5.40M rows/s (2,214 MiB/s of OTLP) | 5.30M rows/s (2,172 MiB/s) | 33.7 bytes a row | 129.3 / 63.7 / 20.1 ms |
+| hard 90-day log corpus, 1 billion rows | 1.0.1, 24 December | 2.79M rows/s (2,186 MiB/s) | 2.54M rows/s (1,991 MiB/s) | 61.4 bytes a row | 115.6 / 24.4 / 6.1 ms |
+| the same corpus, 10 billion rows | 1.0.1, 24 December | 2.82M rows/s (2,212 MiB/s), with no merge of new rows under way | 2.28M rows/s (1,786 MiB/s) | 60.2 bytes a row | 218.9 / 88.8 / 11.0 ms |
+| agent traces, 2.0 million spans | 1.0.1, 20 December | 73,611 spans/s (4,557 MiB/s) | 10,532 spans/s (652 MiB/s) | 7,291 bytes a span | 517.7 / none / 131.1 ms |
+| agent traces, 16.2 million spans | 1.0.1, 20 December | 88,533 spans/s (5,453 MiB/s) | 8,087 spans/s (498 MiB/s) | 7,289 bytes a span | 899.1 / none / 226.4 ms, 17 of 20 questions |
+| metrics, 1 billion points over 7 days | 1.0.1, 20 December | 6.74M points/s (2,062 MiB/s) | 5.59M points/s (1,709 MiB/s) | 22.6 bytes a point | 494.9 / none / 202.5 ms, 17 of 18 questions |
+| metrics, 10 billion points over 14 days | 1.0.1, 20 December | 6.29M points/s (1,957 MiB/s) | 4.79M points/s (1,490 MiB/s) | 28.7 bytes a point | 1,282.8 / none / 559.0 ms, 17 of 18 questions |
 
 Times are geometric means over a benchmark's questions: 57 for Hippodrome,
-16 operations for the hard corpus. Cold is the first ask of a reader that
-has just started; warm is asked again with data caches off; fully cached
-keeps everything. These are release 1.0.0's figures, but for the row that
-names 1.0.1. [docs/benchmarks.md](docs/benchmarks.md) has the rule behind
-each word, the figures of other systems they are set beside and who
-measured those, the same release on an x86 machine, and the commands to run
-each benchmark again; the questions are under `bench/`.
+16 operations for the hard log corpus, 20 for the traces and 18 for the
+metrics. Cold is the first ask of a reader that has just started; warm is
+asked again with data caches off; fully cached keeps everything. The traces
+and metrics were asked of a reader on its defaults, so a question asked
+again is fully cached there, and there is no warm figure. Three questions of
+the larger set of traces had no answer within the 60 s a request is given,
+and one of the metrics at either size was refused for memory; they are in
+no mean. At ten billion log rows the record gives the time until every row
+was committed and no merge of rows just written was under way, and not the
+commit alone. The logs were measured on an m8gd.4xlarge (16 Graviton4
+vCPU), the traces and metrics on an m9gd.4xlarge.
+[docs/benchmarks.md](docs/benchmarks.md) has the rule behind each word,
+release 1.0.0's figures with the figures of other systems they are set
+beside and who measured those, the same release on an x86 machine, and the
+commands to run each benchmark of logs again; their questions are under
+`bench/`.
 
 ## Try it
 
@@ -238,7 +251,7 @@ Measured and supported today:
 
 - Linux on arm64 and on x86-64 (processors of the level `x86-64-v3`: Intel
   Core and Xeon since Haswell, AMD since Excavator), against Amazon S3; the
-  figures above are Graviton's. Google Cloud Storage (`gs://`) is taken
+  figures above are of arm64. Google Cloud Storage (`gs://`) is taken
   wherever S3 is, and
   has been through the checks docs/running.md names, on one machine there.
   `file://` is there for a trial on one machine. Other stores have not
