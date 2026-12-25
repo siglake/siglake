@@ -68,6 +68,16 @@ pub(crate) fn parquet(scan: &DataSourceExec) -> Option<(&FileScanConfig, &Parque
     scan.downcast_to_file_source::<ParquetSource>()
 }
 
+/// `source`, made anew of the source `like` scans with, naming the files it
+/// cannot read where that one does: a scan taken in turns makes one for each
+/// turn ([`crate::figures`]).
+pub(crate) fn as_in(like: &FileScanConfig, source: Arc<dyn FileSource>) -> Arc<dyn FileSource> {
+    match like.file_source.downcast_ref::<Named>() {
+        Some(_) => Arc::new(Named(source)),
+        None => source,
+    }
+}
+
 /// A file that could not be read, and why.
 #[derive(Debug)]
 struct OfFile {

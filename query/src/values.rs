@@ -562,33 +562,36 @@ mod tests {
         }
     }
 
+    /// Each value written into the text where it is named.
+    fn written(sql: &str, values: &[Value]) -> String {
+        let mut written = sql.to_string();
+        for (at, value) in values.iter().enumerate().rev() {
+            let literal = match value {
+                Value::Text(text) => format!("'{}'", text.replace('\'', "''")),
+                Value::Number(number) => number.clone(),
+                Value::Boolean(is) => is.to_string(),
+                Value::Null => "null".into(),
+            };
+            written = written.replace(&format!("${}", at + 1), &literal);
+        }
+        written
+    }
+
+    /// `n` `with`s over `range(0, 9)`, each `step` of the one before, `last` of the last.
+    fn withs(n: usize, step: &str, last: &str) -> String {
+        let steps: String = (1..n).map(|at| format!(", w{at} as (select {step} as a from w{})", at - 1)).collect();
+        format!("with w0 as (select value as a from range(0, 9)){steps} {last} w{}", n - 1)
+    }
+
     /// What the reader counts of a question before it plans it, it counts of
     /// the question with its values in place: what is refused where it is
     /// written out is refused, in the same words, where its values are sent
     /// apart, and what is answered is answered.
     #[test]
     fn a_value_does_not_get_past_the_bounds() {
-        /// Each value written into the text where it is named.
-        fn written(sql: &str, values: &[Value]) -> String {
-            let mut written = sql.to_string();
-            for (at, value) in values.iter().enumerate().rev() {
-                let literal = match value {
-                    Value::Text(text) => format!("'{}'", text.replace('\'', "''")),
-                    Value::Number(number) => number.clone(),
-                    Value::Boolean(is) => is.to_string(),
-                    Value::Null => "null".into(),
-                };
-                written = written.replace(&format!("${}", at + 1), &literal);
-            }
-            written
-        }
         on_threads(async {
             let deep = |n: usize| format!("{}Int64{}", "List(".repeat(n), ")".repeat(n));
             let chain = |n: usize| (0..n).map(|_| "value = $1").collect::<Vec<_>>().join(" or ");
-            let withs = |n: usize, step: &str, last: &str| {
-                let steps: String = (1..n).map(|at| format!(", w{at} as (select {step} as a from w{})", at - 1)).collect();
-                format!("with w0 as (select value as a from range(0, 9)){steps} {last} w{}", n - 1)
-            };
             for (seconds, sql, values, refused) in [
                 // A type that is given as text.
                 (10.0, "select arrow_cast(null, $1)".to_string(), vec![text(&deep(1_001))], Some("a type is given to a function as text and has 1001 levels")),
@@ -614,7 +617,10 @@ mod tests {
                 (10.0, "select md5(repeat(repeat($1, $2), $3)) as d".to_string(), vec![text("x"), number("65536"), number("32768")], Some("string size overflow on repeat")),
                 (10.0, "select length(repeat($1, $2)) as n".to_string(), vec![text("x"), number("20000")], None),
             ] {
-                let engine = engine(seconds);
+                // With no column made first (`--max-filter-parts 0`), which makes
+                // some of these cheap: those are asked under the defaults by the
+                // test after this one.
+                let engine = Engine::with_catalog(&[], &Options { max_planning_seconds: seconds, max_filter_parts: 0, ..Options::default() }, None).unwrap();
                 let (apart, whole) = (asked(&engine, &sql, &values).await, asked(&engine, &written(&sql, &values), &[]).await);
                 let named = &sql[..sql.len().min(120)];
                 match refused {
@@ -624,6 +630,31 @@ mod tests {
                         assert_eq!(apart.split(" (of the values sent").next(), Some(whole.as_str()), "{named}");
                     }
                     None => assert_eq!(apart.unwrap_or_else(|why| panic!("{named}: {why}")), whole.unwrap_or_else(|why| panic!("{named}: {why}")), "{named}"),
+                }
+            }
+        });
+    }
+
+    /// A column that a filter would write out long is made first, and some of
+    /// the questions above that the bounds refuse without it are cheap with
+    /// it. Under the reader's defaults each of those is answered, or refused,
+    /// alike with its values sent apart and written out: none gets past a
+    /// bound by being sent apart.
+    #[test]
+    fn a_question_a_column_made_first_answers_is_answered_alike_with_its_values_written_out() {
+        on_threads(async {
+            let engine = Engine::with_catalog(&[], &Options::default(), None).unwrap();
+            for (sql, values) in [
+                (withs(30, "a + $1 * a", "select count(*) from") + " where a > $1", vec![number("3")]),
+                (withs(9, "case when a = $1 then $2 when a = $3 then $4 when a = $5 then $6 else a end", "select count(*) from") + " where a = $1", (1..=6).map(|n| number(&n.to_string())).collect()),
+                (withs(14, "a || $1 || a", "select max(length(a)) from").replace("value as a", "cast(value as varchar) as a"), vec![text("x")]),
+            ] {
+                let (apart, whole) = (asked(&engine, &sql, &values).await, asked(&engine, &written(&sql, &values), &[]).await);
+                let named = &sql[..sql.len().min(120)];
+                match (apart, whole) {
+                    (Ok(apart), Ok(whole)) => assert_eq!(apart, whole, "{named}"),
+                    (Err(apart), Err(whole)) => assert_eq!(apart.split(" (of the values sent").next(), Some(whole.as_str()), "{named}"),
+                    (apart, whole) => panic!("{named}: sent apart {apart:?}, written out {whole:?}"),
                 }
             }
         });

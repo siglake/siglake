@@ -1354,8 +1354,9 @@ For `siglake query`:
 | `--tables-kept-mib` | one part in 32 of the reader's memory | How much those tables may hold together of themselves: 60 KiB are counted of each, and with the list of its files and the directories and tallies of its term packs some 450 bytes more for each file, so 4,096 tables of 40 files count as 310 MiB, which is what they were measured to take. What `--metadata-cache-mb` counts is not in it. Past it those asked about longest ago are let go of as past `--tables-kept`, but for the sixteen asked about last, however large they are. 256 MiB of 8 GiB. 0: any number. |
 | `--keep-no-data` | off | Keep nothing of the files' contents between questions: what the published warm figures are measured with. |
 | `--follow-ms` | 1000 | How often a newer version of each table is looked for. |
-| `--max-seconds` | 300 | The longest a question may run (504). Its asker is told within a tenth of a second of its being over, whatever the question is doing, and the reading of rows for it ends. It does not end the making of a plan, which goes on to its end on one processor: `--max-planning-seconds` bounds that. How soon processors are given back is under "What a question may take" in [sql-endpoint.md](sql-endpoint.md). |
-| `--max-planning-seconds` | 10 | How long a question may take to be planned, as the reader reckons it before it makes the plan: a longer one is refused at once (400), and the words say what of it is too much and how to ask it otherwise. It is no clock. The reader counts the parts of the question as they will be planned, its joins, the sets of columns it groups by and the fields of the types it makes, and holds each to a most that was put for some ten seconds on an AWS m9gd processor and about a GiB of memory with the allocator's huge pages off (what a plan holds of a table's row groups is not in it, and some questions take several times that); the setting moves all of them by the same share, so 20 lets through twice of each and a question that needs twice the memory. Start a reader whose askers you do not all know with 3: at 10 and at 5 there are questions of a few hundred bytes that pass and end a reader of 8 GiB, and at 3 none that was tried did, asked alone ([what it costs](sql-endpoint.md#what-a-question-may-take)). 0: no such bound, and a question of a few hundred bytes can hold a processor for hours or take all the memory there is, with nothing that ends it but the reader's own end. It does not lift what keeps the reader standing, which is the same at every setting: 2,000 operators and 500 steps over one another, 1,000 levels of a type given as text, 5,000 `with`s and some 16 in one another, and 120 aggregates or windows over all rows over one another, which with more never end ([what a question may take](sql-endpoint.md#what-a-question-may-take)). |
+| `--max-seconds` | 300 | The longest a question may run (504). Its asker is told within a tenth of a second of its being over, whatever the question is doing, and the reading of rows for it ends. The making of its plan ends between two of its steps, and a step that is long goes on to its end on one processor: `--max-planning-seconds` bounds that. How soon processors are given back is under "What a question may take" in [sql-endpoint.md](sql-endpoint.md). |
+| `--max-planning-seconds` | 3 | How long a question may take to be planned, as the reader reckons it before it makes the plan: a longer one is refused at once (400), and the words say what of it is too much and how to ask it otherwise. It is no clock. The reader counts the parts of the question as they will be planned, its joins, the sets of columns it groups by and the fields of the types it makes, and holds each to a most that was put for so many seconds on an AWS m9gd processor (what a plan holds of a table's row groups is not in it, and some questions take several times that); the setting moves all of them by the same share, so 6 lets through twice of each and a question that needs twice the memory. It was 10 before 1.0.3. One of 14,400 attributes to sort by was planned for 30 s at 10 in 1.0.2, and is refused now. Raise it where your own questions are refused and you know who asks ([what each setting lets through](sql-endpoint.md#what-a-question-may-take)). 0: no such bound, and a question of a few hundred bytes can hold a processor for hours or take all the memory there is, with nothing that ends it but the reader's own end. It does not lift what keeps the reader standing, which is the same at every setting: 2,000 operators and 500 steps over one another, 1,000 levels of a type given as text, 5,000 `with`s and some 16 in one another, and 120 aggregates or windows over all rows over one another, which with more never end ([what a question may take](sql-endpoint.md#what-a-question-may-take)). |
+| `--max-filter-parts` | 1,000 | How many parts there may be to go through again for each file that a question opens: the operators, columns and values of what the files are asked by, with every column written out as what it stands for, and what a column made by many casts is asked for its type. Past it the longest of those columns are worked out for every row and then asked, as the question is written, so that a chain of `with`s which clean a column one upon another is planned and answered in little time and memory. What is asked of such a column is then not told by what the files know of their values, and a value that cannot be made (a `cast` of a text that is no number) fails the question in rows that a `where` over it would have passed by ([what a question may take](sql-endpoint.md#what-a-question-may-take)). 0: any number, and at a higher `--max-planning-seconds` one question can then end the reader. |
 | `--max-rows` | 100,000 | The most rows of an answer sent whole; a longer one is cut and says so. An answer sent as its rows are read (lines of JSON, an Arrow stream, CSV, a Parquet file) is not cut. |
 | `--max-answer-bytes` | 512 MiB | The most bytes of the rows of an answer sent whole, as they are sent; a longer one is refused (507), and the reader holds no more of its text than this. Of a look at a table's attributes both what it found and the reply are held to it. It holds an answer twice over while it makes the reply (of a look, in what was measured, two to four times what is counted here where it found 10,000 long keys, and three to seven times where it found as many long values; where little is counted more times over and little in all, 9 MiB for 0.75 and 25 for 1.2): lower it for a reader of little memory. The rows on their way, up to 8,192 at a time, are not in it, and an answer sent as its rows are read has no most ([what a question may take](sql-endpoint.md#what-a-question-may-take)). 0: no most, and one question's answer can take all the memory there is. |
 | `--max-question-bytes` | 1 MiB | The longest question (413). |
@@ -2619,32 +2620,45 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
 
 A question whose asker is gone, or was told that its time is over, ends when
 the turn it is in on a thread does. That is within milliseconds for most, and
-within seconds for one over many files whose columns take long to work out.
-But the making of a plan is one turn, and nothing can stop it from outside: a
-question whose plan has no end in any time one would wait keeps its thread,
-and a processor's time, until the reader ends. What the reader reckons to take
-long to plan it refuses before it is planned (`--max-planning-seconds`), and
-every question of that kind that was known when this was written is refused
-so. What follows is for one that is let through all the same, or where that
-bound is lifted. `siglake_query_questions_left_at_work` is how many questions
-there are now whose askers are gone and that a thread is still in a turn of,
-half a second later. They have given back their places among the questions
-answered at once.
+within seconds for one over many files whose columns take long to work out. The
+making of its plan is given up too, between two of its steps: of nine questions
+that would have planned for one second to hours, given up after 0.6 s, four
+gave their processor back within 0.3 s and two within 7 s.
 
-**With as many of them as it has threads a reader answers no question any
-more.** So from `--unwell-at` of them on (13 on 16 processors, where fewer
-than a quarter of the threads are left) it answers `/healthz` with 503, half a
-second to a second after so many askers have gone, and says so in its log. The
-manifest's liveness probe asks for that every 10 seconds, and after six such
-answers in a row Kubernetes starts the reader again: about a minute, in which
-a reader that has no thread left answers no question. `/readyz` says no with
-it, so that in that minute questions go to the other readers; where there is
-no other, whoever asks is told at once that there is none, and does not wait
-for one that answers nobody. A reader that has fewer of them goes on with the
-threads it has left. On a reader of one thread the number is 1 and on one of
-two it is 2, since with more it would never be said: there one or two such
-questions, or costly ones that are asked and given up again and again, have
-the reader started again after a minute.
+What is not ended is one step of it: one of the planner's rules at one place of
+the question, or a part of making what runs out of what was planned. A step
+that has no end in any time one would wait keeps a processor and what it holds
+until the reader ends. What the reader reckons to take long to plan it refuses
+before it is planned (`--max-planning-seconds`), and every question of that
+kind that was known when this was written is refused or answered. What follows
+is for one that is let through all the same, or where that bound is lifted.
+`siglake_query_questions_left_at_work` is how many questions there are now
+whose askers are gone and that a thread is still in a turn of, half a second
+later. They have given back their places among the questions answered at once.
+
+**Such a step keeps no thread that others are answered by.** A question that
+takes more than about a tenth of a second to plan, as the reader reckons it, is
+planned beside those threads. With one more of them than there are threads,
+none of which had an end, a short question was answered in 0.01 s on 4 threads
+and in 0.14 s at the most on 16. As many such questions are planned at once as
+the reader has threads (`--threads`), and one more waits until one of them is
+planned or its own time is over: with as many that have no end, no other
+question that is long to plan is answered, and those that are short share the
+processors with them. What has a thread for long is a question that runs, and
+works out a costly column over many rows in one turn.
+
+**So a reader says when it is to be started again.** From `--unwell-at` of them
+on (13 on 16 processors, where fewer than a quarter are left) it answers
+`/healthz` with 503, half a second to a second after so many askers have gone,
+and says so in its log. The manifest's liveness probe asks for that every 10
+seconds, and after six such answers in a row Kubernetes starts the reader
+again: about a minute. `/readyz` says no with it, so that in that minute
+questions go to the other readers; where there is no other, whoever asks is
+told at once that there is none. A reader that has fewer of them goes on. On a
+reader of one thread the number is 1 and on one of two it is 2, since with more
+it would never be said: there one or two such questions, or costly ones that
+are asked and given up again and again, have the reader started again after a
+minute.
 
 **A reader that runs without an orchestrator is started again by nothing**:
 watch the gauge there, and start the reader again when it stays above none.
@@ -2659,36 +2673,33 @@ asker of a question whose plan took five seconds, gone after one: no from
 0.5 s to 5.4 s), and not for the liveness probe; on 16 threads, sixteen such
 askers had them say no for under a second.
 
-**Spare threads** (`--spare-threads`, none unless told) have the reader go on
-answering meanwhile. They sleep until threads have been half a second in their
-turns while questions wait for one, and as many as those are let in;
+**Spare threads** (`--spare-threads`, none unless told) are for questions that
+have all threads as they run. They sleep until threads have been half a second
+in their turns while questions wait for one, and as many as those are let in;
 `siglake_query_spare_threads_let_in` says how many are, of
 `siglake_query_spare_threads`. `/healthz` says no from the same number of
 questions on, with them or without. **They are to be tried, and not for
-production in this release**: with them an ordinary question may, seldom,
-stand still until its time is over, and many askers of a costly plan can end
-the reader (the fifth and seventh lines below). Give a reader few of them,
-and only one that has memory to spare. What they are worth, and what they cost, on 16
-processors:
+production in this release**: with them an ordinary question may, seldom, stand
+still until its time is over (the last line below). Give a reader few of them,
+and only one that has memory to spare. What they are worth, and what they cost,
+on 16 processors:
 
 | | none | 64 spare threads |
 |---|---|---|
 | The slowest answer to a short question, asked once a second beside one asker of a question over many files whose columns take long to work out | 4.3 s | 0.2 s |
 | The same beside sixteen | one not answered within 5 s | 0.7 s |
-| The same beside 64 askers of a question of eight steps that is costly to plan | 1.4 s | 0.1 s |
-| An answer beside 32 questions left at work whose plans have no end | none | 0.01 s |
-| 64 askers at once of one of nine steps (2 s and 0.3 to 0.4 GiB for one asker), a reader of 8 GiB | lives, 3.4 and 4.8 GiB held | **ended for its memory in 4 to 5 s**, in 4 of 4 runs |
+| The same beside 64 askers of a question that takes 2.5 s to plan | 0.07 s | 0.01 s |
+| An answer beside 32 questions left at work whose plans have no end | 0.01 s | 0.01 s |
 | The middle answer to a short question, 64 askers of it at once and nothing else | 1.02 and 14.5 ms | 1.09 and 15.7 ms, none let in |
 | Three ordinary questions of a table of many small row groups, four askers, 20 s allowed: on a quiet machine, and on one whose processors other programs had all taken | 278 of 278 answered, the slowest in 1.3 s; 180 of 180, the slowest in 15 s | 276 of 277, **one not answered in 20 s** while the others took 1.3 s at the most; **26 of 88 not answered in 20 s** |
 
-The fifth line is why a reader has none unless told. The making of a plan is
-one turn, so no more plans are made at once than there are threads, and
-nothing counts what a plan holds while it is made: with spare threads as many
-more are made at once as are let in, and the reader's limits on memory do not
-see them. And spare threads go by how long a thread has worked and not by what
-it does, which the runtime says once in 61 turns: honest questions whose turns
-take 8 ms and more, with others waiting, may have them let in as well, and
-there are more threads than processors for that while.
+The last line is why a reader has none unless told. Spare threads go by how
+long a thread has worked and not by what it does, which the runtime says once
+in 61 turns: honest questions whose turns take 8 ms and more, with others
+waiting, may have them let in as well, and there are more threads than
+processors for that while. For questions that are long to plan they are worth
+little since 1.0.3, which plans those beside the threads that answer: the
+third and the fourth line were measured on it, and the others on 1.0.2.
 
 The log tells of the first of them, and no more than once a minute of another:
 when it was asked, its length in bytes, the workspaces it names, and the first

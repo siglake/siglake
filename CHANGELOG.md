@@ -2,6 +2,43 @@
 
 ## 1.0.3, not yet released
 
+### Moving from 1.0.2
+
+- **A reader plans for three seconds and no longer for ten**, unless it is
+  told: `--max-planning-seconds` is 3. At 10 one question of 700 bytes could
+  end a reader of 8 GiB ("What a question may take" in
+  [docs/sql-endpoint.md](docs/sql-endpoint.md#what-a-question-may-take)). Each
+  bound that goes by that setting is three tenths of what it was, so questions
+  near one are refused (400) that 1.0.2 answered: a sum of more than some
+  1,730 columns, a list of more than 19,300 values that rows are filtered by,
+  more than 450 joins, with those of a `with` counted wherever it is named,
+  and more than 3,000 sets of columns to group by. The words of a refusal name
+  the setting, and the page has a table of the most that pass at each. Chains
+  of `with`s that clean a column one upon another are not among them: many
+  more steps of those are answered than before, and so are long chains of `or`
+  and `and`, below.
+- **Rows are sorted and parted by fewer keys at once**, at
+  `--max-planning-seconds 10` too: some 4,300 attributes at 3 and 7,900 at 10
+  to sort by, and 350 and 640 for the `partition by` of a window. 1.0.2 let
+  through a sort by 14,400, which was planned for 30 s, and a window parted by
+  1,000, which took 24 s.
+- **A long sum, or a text put together of many, is refused sooner** beside
+  another column that is selected or grouped by, and where a condition holds
+  something equal to a value: some 760 terms pass at 3 and 1,140 at 10 (`select
+  a + b + ... as k, body from logs`), and 430 and 650 of them with `where
+  log_attributes['k'] = 'x'`. Of `coalesce`s of an attribute it is 340 and 510,
+  190 and 290, and 45 and 62 where a window parts its rows by them. 1.0.2 let
+  through a sum of 1,998, which took 14 s to plan, and a window over 80
+  attributes, which took 13: twice as many take six to sixteen times as long
+  there. By itself such a sum is bounded as said above.
+- **A filter on a column that many `with`s made may fail where 1.0.2 answered
+  it**, if a value of the column cannot be made in a row that the filter would
+  have passed by: a `cast` of a text that is no number, or of a number too
+  large for its type. It is worked out for every row now where it is long, and
+  then asked. The words are those of any such value (400); `try_cast` makes a
+  null of it, and `--max-filter-parts 0` plans such a question as 1.0.2 did.
+  Of 307,430 made-up questions of one to eight `with`s four failed so.
+
 ### New
 
 - **The readers of a deployment answer a question together.** A reader
@@ -295,6 +332,60 @@
   answered from them. No writer of this program gives its files any yet, so
   nothing is compared of them and no question takes longer.
 
+- **A column that a filter would write out long is made first and then asked**
+  (`--max-filter-parts`, 1,000 parts unless told). `with`s that clean a column
+  one upon another (`case when a = '' then null else a end`,
+  `coalesce(nullif(a, 'x'), 'none')`, a `case` of twenty `when`s) and are then
+  filtered, joined or ordered by it, or asked for its `max`, were written out
+  by that filter at two to twenty times the length for each step, for every
+  file anew. Ten such steps ended a reader of 8 GiB, and of a `case` of twenty
+  `when`s two were all that 1.0.2 let through. 498 steps of the first are
+  answered now in 0.3 s, 223 of the second in 0.1 s and 212 of the third in
+  0.5 s. What it costs is that the files' own figures, and reading the other
+  columns only where the first holds, are of no use to what is asked of such a
+  column.
+- **A question over many files is planned sooner.** 1.0.2 took some microsecond
+  longer than 1.0.1 for each file in a question's range (`max(body)` over 4,096
+  files 12.2 ms where it took 7.8), for what a question says of the bytes it is
+  planned to read, and for what is held of its files being listed at the end of
+  the one before. The bytes are said from what is found once in each file, and
+  files whose footers are held are gone through many to a task. The same takes
+  3.1 ms, the newest ten rows 4.6 where 1.0.2 took 14.9 and 1.0.1 10.5, and a
+  count of the rows with a word 5.7 where they took 8.0 and 6.3. A question
+  over few of a table's files is planned in the time of those few, as before.
+- **Steps that double are planned quickly.** Six and eight steps of `case when
+  a > 1 then a + 1 else a end` over a table of two files, asked for the least,
+  took 26 and 348 ms to plan in 1.0.2 and 21 and 277 in 1.0.1. They take 1.6
+  and 2.0 ms.
+- **A long `or`, or `and`, is planned in halves.** Twice as many terms took
+  four times as long: 1,000 of `coalesce(log_attributes['k'], '') = 'x'` took
+  2.2 s to plan and 1,000 of `coalesce(log_attributes['k'],
+  resource_attributes['k']) = 'x'` 3.5, and 1,996 of either were refused. 1,000
+  take 0.2 and 0.3 s now and 1,996 take 0.6 and 0.8 s, and 1,996 of
+  `coalesce(severity_text, '') = 'x'` 0.1 where they took 4.5. Some 2,000 terms
+  are the most of any, for how deep they stand and no longer for what they
+  take. A list, `a in ('x', 'y')`, takes less than 0.1 s and is still the
+  better way to ask.
+- **The making of a plan is given up when nobody waits for it**: when the
+  question's time is over, its asker has gone or it is given up for memory. It
+  went on to its end before, on a thread that answers questions, and as many
+  such as a reader has threads had it answer nobody. It now ends between two
+  of its steps, and what takes more than about a tenth of a second to plan is
+  planned beside those threads. One step is still not ended: of nine questions
+  made to plan for one second to hours with every bound lifted, three were in
+  one that was at work 40 s after they were given up. Others were answered
+  meanwhile, in 0.14 s at the most.
+- **A question that reads a large table in many places holds less**, and is
+  planned sooner. What is read, a row group at a time, was in a plan three
+  times as it was made, some 2 kB for each row group of each scan, and is there
+  once: a `union all` of 400 `select`s over a table of 20,409 row groups takes
+  6.3 GiB and 10 s to plan with every bound lifted, where it took 16.4 GiB and
+  17 s. As a question ran, each took up to 7 kB more, for figures that only
+  `explain analyze` shows. They are held for 256 at a time: 400 `select`s over
+  a table of 4,000 row groups held 14.7 GiB and hold 3.8, in 12 s where they
+  took 19 s. `explain verbose` shows a stand-in for the files of a scan of more
+  than 256 until `RowGroupsNamed`.
+
 ### Fixed
 
 - An answer of rows without columns (`select from logs limit 3`) that was
@@ -469,6 +560,25 @@
   threads at once, are as they were: see 1.0.2's list of what can end a
   reader.
 
+- **`select severity_number / 4 as k, count(*) as n from logs where
+  severity_number / 4 = 4 group by 1` is answered.** Where rows were filtered
+  by an expression being equal to a value that stands in it, and then grouped
+  or sorted by the same, the question was refused with 400
+  (`SanityCheckPlan`), in every release.
+- **Rows sorted by what a condition holds equal to a value are not refused.**
+  `select coalesce(log_attributes['a'], log_attributes['b']) as k,
+  timestamp_ns as n from logs where ... and coalesce(log_attributes['a'],
+  log_attributes['b']) = 'x' order by k, n` could be refused with 400
+  (`SanityCheckPlan`), by what else its `where` asked, and was in every
+  release. So was a `group by` of two expressions that are each held equal to
+  a value, where the value of one stands in the other
+  (`severity_number % 7 = 5 and severity_number % 5 = 2`).
+- **A union of a table's column and one that a `coalesce` of an attribute
+  makes is grouped and made distinct.** `select x, count(*) as n from (select
+  service_name as x from logs union all select coalesce(log_attributes['k'],
+  'none') from logs) group by x` was refused with 500 in every release, for a
+  note that the one's column carries beside its type and the other's does not.
+
 ### Not in it yet
 
 - **A checksum of what a data file holds.** Parquet has a place for one in
@@ -488,6 +598,20 @@
 - **A sum of what a manifest and a version's metadata say.** A changed bit of
   one deletes nothing any more (above), but it can still leave rows out of an
   answer, or have the next commit begin from what it says, with no word.
+
+- **A bound on what plans hold.** A plan holds some 1 kB for each row group of
+  each scan in it, and what several hold together is not counted. The mark of
+  the reader's memory refuses what is too much (507): 200 `select`s in one
+  question over a table of 20,409 row groups, by a reader of 8 GiB.
+- **The scans of one question do not share what they know of a table**: each
+  names every row group for itself.
+- **An end to one step of planning.** One that has no end keeps a processor
+  and what it holds until the reader ends. None is known that is let through
+  at 3.
+- What is long to plan and not counted so: a `distinct` of 16,000 columns takes
+  6 s, and 8,000 aggregates with a filter each 3.4 s. A long expression that is
+  all a `select` asks for may take a third more than the setting says: a text
+  put together of 992 attributes takes 3.9 s at 3.
 
 ## 1.0.2, 25 December 2026
 

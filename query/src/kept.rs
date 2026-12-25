@@ -1416,7 +1416,7 @@ pub(crate) mod tests {
             assert_eq!(engine.registry.gone_through.load(Relaxed), through, "keep_data {} and {} bytes", options.keep_data, options.metadata_cache_bytes);
             // And what it keeps is what it was told to, of every table.
             for (name, table) in engine.tables() {
-                assert_eq!(table.footers.held() + table.indexes.held().0 == 0, keeps_none, "{name}");
+                assert_eq!(table.footers.held().0 + table.indexes.held().0 == 0, keeps_none, "{name}");
             }
         }
         let _ = std::fs::remove_dir_all(&dir);

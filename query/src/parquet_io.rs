@@ -225,6 +225,41 @@ pub(crate) fn of_its_dictionary(page: &[u8]) -> Option<bool> {
     }
 }
 
+/// A data file's footer, and what the plan of every scan of the file asks of
+/// it that takes a look at the names of all its columns, or at what the file says
+/// beside them. That is found once, as the footer is read: a plan over 4,096 files
+/// spent 3 of its 12 ms looking.
+#[derive(Debug, Clone)]
+pub struct Footer {
+    whole: Arc<ParquetMetaData>,
+    /// Which of [`Footers::roots`] are its columns.
+    roots: u32,
+    /// Whether some of its rows may be read fewer at a time than others:
+    /// [`LONG_KEY`], [`siglake::room::WIDE_KEY`].
+    pub long: bool,
+}
+
+impl Footer {
+    /// What tells its columns from those of files written otherwise.
+    pub fn columns(&self) -> u32 {
+        self.roots
+    }
+
+    /// For tests: a footer that no cache holds.
+    #[cfg(test)]
+    pub fn by_itself(whole: Arc<ParquetMetaData>) -> Footer {
+        Footers::new(0).told(whole)
+    }
+}
+
+impl std::ops::Deref for Footer {
+    type Target = Arc<ParquetMetaData>;
+
+    fn deref(&self) -> &Arc<ParquetMetaData> {
+        &self.whole
+    }
+}
+
 /// What is held of one data file's footer.
 #[derive(Debug, Default)]
 struct HeldFooter {
@@ -235,7 +270,7 @@ struct HeldFooter {
     /// [`Footers::asked`], which is called under the cache's lock at the
     /// beginning and the end of every question, is not to walk a thousand
     /// footers another question has just read.
-    whole: Arc<OnceCell<(Arc<ParquetMetaData>, usize)>>,
+    whole: Arc<OnceCell<(Footer, usize)>>,
     /// As it is kept when `whole` is let go, see [`pack`].
     packed: Option<Bytes>,
     /// `whole` as the scans that read a map of attributes by key read it
@@ -246,6 +281,18 @@ struct HeldFooter {
     asked: u64,
 }
 
+impl HeldFooter {
+    /// The bytes in memory of the forms a scan reads.
+    fn scanned(&self) -> usize {
+        self.whole.get().map_or(0, |(_, bytes)| *bytes) + self.views.iter().map(|(_, _, bytes)| bytes).sum::<usize>()
+    }
+
+    /// The bytes it is kept packed in.
+    fn kept(&self) -> usize {
+        self.packed.as_ref().map_or(0, |packed| packed.len())
+    }
+}
+
 /// The ways a footer is kept as scans by key read it: a scan mostly reads
 /// every row group that has a copy from the copy, whatever its keys.
 const VIEWS_KEPT: usize = 2;
@@ -254,6 +301,10 @@ const VIEWS_KEPT: usize = 2;
 #[derive(Debug)]
 pub struct Footers {
     held: Arc<Mutex<HashMap<Path, HeldFooter>>>,
+    /// The columns that the leaves of the files' row groups belong to, leaf by
+    /// leaf, each list once: files written alike have the same, and a table's
+    /// mostly are.
+    roots: Mutex<Vec<Arc<[String]>>>,
     /// The least bytes read from the end of a data file in the hope of
     /// holding its footer and page indexes.
     hint: usize,
@@ -285,6 +336,7 @@ impl Footers {
     pub fn new(hint: usize) -> Self {
         Footers {
             held: Default::default(),
+            roots: Default::default(),
             hint,
             read: AtomicU64::new(0),
             unpacked: AtomicU64::new(0),
@@ -336,7 +388,7 @@ impl Footers {
     /// the same without anything of the pages, row groups, column chunks,
     /// and pages.
     pub fn shape(&self) -> [u64; 5] {
-        let held: Vec<Arc<ParquetMetaData>> = self.held.lock().expect("footer cache").values().filter_map(|footer| footer.whole.get().map(|(whole, _)| whole.clone())).collect();
+        let held: Vec<Arc<ParquetMetaData>> = self.held.lock().expect("footer cache").values().filter_map(|footer| footer.whole.get().map(|(footer, _)| footer.whole.clone())).collect();
         let mut shape = [0u64; 5];
         for footer in held {
             shape[0] += footer.memory_size() as u64;
@@ -351,9 +403,11 @@ impl Footers {
         shape
     }
 
-    /// The footers held as a scan reads them.
-    pub fn held(&self) -> usize {
-        self.held.lock().expect("footer cache").values().filter(|footer| footer.whole.initialized()).count()
+    /// The footers held as a scan reads them, and the bytes of all that is held:
+    /// what [`Footers::asked`] says of each, without a list of them.
+    pub fn held(&self) -> (usize, u64) {
+        let held = self.held.lock().expect("footer cache");
+        held.values().fold((0, 0), |(footers, bytes), footer| (footers + usize::from(footer.whole.initialized()), bytes + (footer.scanned() + footer.kept()) as u64))
     }
 
     /// The footers kept packed, and their bytes.
@@ -366,13 +420,7 @@ impl Footers {
     /// the form a scan reads, and the bytes it is kept packed in.
     pub fn asked(&self) -> Vec<(u64, Path, usize, usize)> {
         let held = self.held.lock().expect("footer cache");
-        held.iter()
-            .map(|(path, footer)| {
-                let views: usize = footer.views.iter().map(|(_, _, bytes)| bytes).sum();
-                (footer.asked, path.clone(), footer.whole.get().map_or(0, |(_, bytes)| *bytes) + views, footer.packed.as_ref().map_or(0, |packed| packed.len()))
-            })
-            .filter(|(_, _, whole, packed)| whole + packed > 0)
-            .collect()
+        held.iter().map(|(path, footer)| (footer.asked, path.clone(), footer.scanned(), footer.kept())).filter(|(_, _, whole, packed)| whole + packed > 0).collect()
     }
 
     /// The bytes of the footers held, in the forms they are held in.
@@ -420,9 +468,43 @@ impl Footers {
         Parted::of(gone)
     }
 
+    /// `whole`, with what is asked of it by every scan.
+    fn told(&self, whole: Arc<ParquetMetaData>) -> Footer {
+        let columns = whole.file_metadata().schema_descr().columns();
+        let of = || columns.iter().map(|leaf| leaf.path().parts().first().map_or("", String::as_str));
+        let mut roots = self.roots.lock().expect("columns of footers");
+        let at = roots.iter().position(|roots| roots.len() == columns.len() && roots.iter().map(String::as_str).eq(of())).unwrap_or_else(|| {
+            roots.push(of().map(str::to_string).collect());
+            roots.len() - 1
+        });
+        let long = whole.file_metadata().key_value_metadata().is_some_and(|said| said.iter().any(|said| said.key == LONG_KEY || said.key == siglake::room::WIDE_KEY));
+        Footer { roots: at as u32, long, whole }
+    }
+
+    /// The leaves of `footer`'s row groups that belong to the columns named in
+    /// `columns`, or all of them when there is no list. They are the same for
+    /// every footer of the same columns ([`Footer::columns`]).
+    pub fn leaves(&self, footer: &Footer, columns: Option<&HashSet<String>>) -> Vec<usize> {
+        let roots = self.roots.lock().expect("columns of footers")[footer.roots as usize].clone();
+        (0..roots.len()).filter(|leaf| columns.is_none_or(|columns| columns.contains(&roots[*leaf]))).collect()
+    }
+
+    /// The footers of the data files at `locations` that are held as a scan
+    /// reads them, each as [`Footers::get`] gives it.
+    pub fn those_held<'a>(&self, locations: impl Iterator<Item = &'a Path>) -> Vec<Option<Footer>> {
+        let mut held = self.held.lock().expect("footer cache");
+        let mut one = |location| {
+            let entry = held.get_mut(location)?;
+            let (footer, _) = entry.whole.get()?;
+            entry.asked = crate::index::asked_now();
+            Some(footer.clone())
+        };
+        locations.map(&mut one).collect()
+    }
+
     /// The footer of the data file at `location`, read from the store the
     /// first time it is asked for: once, however many ask at that time.
-    pub async fn get(&self, store: &dyn ObjectStore, location: &Path, size: u64) -> Result<Arc<ParquetMetaData>> {
+    pub async fn get(&self, store: &dyn ObjectStore, location: &Path, size: u64) -> Result<Footer> {
         let (footer, packed) = {
             let mut held = self.held.lock().expect("footer cache");
             let entry = held.entry(location.clone()).or_default();
@@ -439,7 +521,7 @@ impl Footers {
                     self.unpacked.fetch_add(1, Relaxed);
                     self.unpack_ns.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
                     let bytes = metadata.memory_size();
-                    return Ok((Arc::new(metadata), bytes));
+                    return Ok((self.told(Arc::new(metadata)), bytes));
                 }
             }
             let hint = self.hint.max((size / FOOTER_SHARE).min(FOOTER_MAX) as usize);
@@ -486,7 +568,7 @@ impl Footers {
                 });
             }
             let bytes = metadata.memory_size();
-            Ok::<_, ParquetError>((metadata, bytes))
+            Ok::<_, ParquetError>((self.told(metadata), bytes))
         });
         Ok(read.await?.0.clone())
     }
@@ -495,7 +577,7 @@ impl Footers {
     /// being read waits for whoever reads it, so for a part of another
     /// reader's question one that is not held is read at home
     /// ([`crate::home`]).
-    pub async fn of_file(self: &Arc<Self>, store: Arc<dyn ObjectStore>, location: &Path, size: u64) -> Result<Arc<ParquetMetaData>> {
+    pub async fn of_file(self: &Arc<Self>, store: Arc<dyn ObjectStore>, location: &Path, size: u64) -> Result<Footer> {
         if !crate::home::is_away() {
             return self.get(store.as_ref(), location, size).await;
         }
@@ -528,7 +610,7 @@ impl Footers {
         let view = Arc::new(view);
         let mut held = self.held.lock().expect("footer cache");
         // Kept beside the footer it was made of, while that is held.
-        if let Some(entry) = held.get_mut(location).filter(|entry| entry.whole.get().is_some_and(|(whole, _)| Arc::ptr_eq(whole, &footer))) {
+        if let Some(entry) = held.get_mut(location).filter(|entry| entry.whole.get().is_some_and(|(held, _)| Arc::ptr_eq(held, &footer))) {
             if let Some((_, first, _)) = entry.views.iter().find(|(of, ..)| *of == way) {
                 return first.clone();
             }
@@ -1898,7 +1980,7 @@ impl Reader {
 
     /// The file's footer as this scan reads it ([`Footers::by_key`]).
     async fn footer(&self) -> Result<Arc<ParquetMetaData>> {
-        let footer = self.footers.of_file(self.store.clone(), &self.location, self.size).await?;
+        let footer = self.footers.of_file(self.store.clone(), &self.location, self.size).await?.whole;
         Ok(match &self.asked {
             Some(asked) => self.footers.by_key(&self.location, footer, asked),
             None => footer,
@@ -2090,8 +2172,9 @@ mod tests {
         while footers.packed().0 == 0 {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
-        assert_eq!((footers.held(), footers.packed().0, footers.read.load(Relaxed)), (1, 1, 1));
+        assert_eq!((footers.packed().0, footers.read.load(Relaxed)), (1, 1));
         let (_, _, whole, packed) = footers.asked().pop().unwrap();
+        assert_eq!(footers.held(), (1, (whole + packed) as u64));
         assert!(packed * 4 < whole, "{packed} bytes packed of {whole}");
         // Its size was counted when it was made and is said the same after.
         assert_eq!((whole, footers.asked().pop().unwrap().2), (first.memory_size(), whole));
@@ -2105,7 +2188,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
         let gone = footers.hold_packed(|_| true);
-        assert_eq!((footers.held(), footers.packed().0), (0, 1));
+        assert_eq!((footers.held(), footers.packed().0), ((0, packed as u64), 1));
         assert!(footers.held.try_lock().is_ok() && Arc::strong_count(&first) == 2, "freed under the cache's lock");
         drop(gone);
         assert_eq!(Arc::strong_count(&first), 1);
@@ -2113,7 +2196,7 @@ mod tests {
         let again = footers.get(&store, &path, size).await.unwrap();
         // Made again, its size is counted again: not what the first took.
         assert_eq!(footers.asked().pop().unwrap().2, again.memory_size());
-        assert_eq!((footers.read.load(Relaxed), footers.unpacked.load(Relaxed), footers.held()), (1, 1, 1));
+        assert_eq!((footers.read.load(Relaxed), footers.unpacked.load(Relaxed), footers.held().0), (1, 1, 1));
         assert!(!Arc::ptr_eq(&first, &again));
         assert_eq!(again.file_metadata().num_rows(), 1000);
         // Either way it says what its rows hold, and that any number of
@@ -2150,7 +2233,7 @@ mod tests {
         // cache's lock as well, both its forms.
         assert_eq!(Arc::strong_count(&again), 2);
         let gone = footers.retain(|_| false);
-        assert_eq!((footers.held(), footers.packed().0), (0, 0));
+        assert_eq!((footers.held().0, footers.packed().0), (0, 0));
         assert!(footers.held.try_lock().is_ok() && Arc::strong_count(&again) == 2, "freed under the cache's lock");
         drop(gone);
         assert_eq!(Arc::strong_count(&again), 1);
@@ -2166,7 +2249,7 @@ mod tests {
         // Read whole, nothing is kept packed and letting go lets go of all.
         let whole = Footers::new(1 << 10);
         whole.get(&store, &path, size).await.unwrap();
-        assert_eq!((whole.held(), whole.packed().0), (1, 0));
+        assert_eq!((whole.held().0, whole.packed().0), (1, 0));
         drop(whole.hold_packed(|_| true));
         assert!(whole.asked().is_empty());
     }
@@ -2971,10 +3054,10 @@ mod tests {
         // footer: nothing is asked of the store, and no footer is held.
         gone.let_go(None);
         assert!(footers.get(&of_gone, &path, bytes.len() as u64).await.is_err());
-        assert_eq!((footers.held(), footers.read.load(Relaxed), reads.gets.load(Relaxed)), (0, 0, 0));
+        assert_eq!((footers.held().0, footers.read.load(Relaxed), reads.gets.load(Relaxed)), (0, 0, 0));
         // A scan of another reading asks for it, and has it read.
         let footer = footers.get(&of_next, &path, bytes.len() as u64).await.unwrap();
-        assert_eq!((footers.held(), footers.read.load(Relaxed), footer.num_row_groups() > 0), (1, 1, true));
+        assert_eq!((footers.held().0, footers.read.load(Relaxed), footer.num_row_groups() > 0), (1, 1, true));
         // It is held from then on, and no one's asking reads it again:
         // the scan of the reading let go of has it as any has.
         let asked = reads.gets.load(Relaxed);

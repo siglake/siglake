@@ -1255,6 +1255,8 @@ pub(crate) struct Leave {
     reads: std::sync::Mutex<(std::sync::Weak<crate::parquet_io::RoomShare>, Option<std::sync::Weak<crate::parquet_io::ScanRoom>>)>,
     /// The work has been let go of.
     gone: std::sync::atomic::AtomicBool,
+    /// The question is long to plan ([`crate::still_asked::aside`]).
+    long: std::sync::atomic::AtomicBool,
 }
 
 impl Leave {
@@ -1301,6 +1303,22 @@ impl Leave {
 /// `work`, whose question `leave` is told of when it has one ([`Mine::of`]).
 pub(crate) async fn leaving<T>(leave: Arc<Leave>, work: impl std::future::Future<Output = T>) -> T {
     LEAVE.scope(leave, work).await
+}
+
+/// The question that this task works on is long to plan.
+pub(crate) fn takes_long() {
+    let _ = LEAVE.try_with(|leave| leave.long.store(true, std::sync::atomic::Ordering::Relaxed));
+}
+
+/// Whether [`takes_long`] was said of it.
+pub(crate) fn is_long() -> bool {
+    LEAVE.try_with(|leave| leave.long.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(false)
+}
+
+/// Whether the work this task is of was let go of: its asker is gone, or was
+/// told that its time is over.
+pub(crate) fn is_let_go() -> bool {
+    LEAVE.try_with(|leave| leave.gone.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false)
 }
 
 /// The question this task's work is for reads its tables by `share`, and

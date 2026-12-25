@@ -1030,7 +1030,7 @@ impl Look {
         let (by_key, mut read_as) = (crate::short::Asked { maps, ..Default::default() }, AHashMap::new());
         while let Some((at, places)) = holding.peek() {
             let unit = &units[*at];
-            let footer = read_as.entry(&unit.file.key).or_insert_with(|| unit.footer.as_ref().map(|footer| self.table.footers.by_key(&unit.file.key, footer.clone(), &by_key)));
+            let footer = read_as.entry(&unit.file.key).or_insert_with(|| unit.footer.as_ref().map(|footer| self.table.footers.by_key(&unit.file.key, (**footer).clone(), &by_key)));
             let columns = places.iter().map(|&place| self.places[place].column.as_str()).collect();
             let more = footer.as_ref().map_or((0, 0), |footer| taken(footer.row_group(unit.row_group), &columns));
             if !goes_on(asked.row_groups, row_groups, rows, bytes + more.0, opened + more.1) {
@@ -2147,7 +2147,10 @@ pub(crate) mod tests {
             (2, 1, 448, vec![(keys(3_000), Some((to_read, LESS_BY_EITHER))), (keys(1_500), None), (values(3_000), Some((to_read, LESS_BY_TIME))), (values(1), Some((to_read, LESS_BY_TIME)))]),
             (1, 1, 640, vec![(values(3_000), Some((to_read, LESS_BY_EITHER))), (values(1_500), Some((to_read, LESS_BY_EITHER))), (values(10), Some((indexes, LESS_BY_EITHER))), (values(0), Some((indexes, LESS_BY_EITHER)))]),
             (1, 1, 900, vec![(values(3_000), Some((to_read, LESS_BY_EITHER))), (values(10), None)]),
-            (1, 3, 2_000, vec![(values(3_000), Some((to_read, LESS_BY_EITHER))), (values(2_500), Some((indexes, LESS_BY_EITHER))), (values(10), None)]),
+            // The units of the 3,000 row groups the look is at, and two for each of the three maps of each
+            // of the 2,500 whose rows are to be read; and 448 KiB more: what is noted of the 3,000 row
+            // groups (375 KiB), and half of the 138 KiB asked for the 500 left to the indexes.
+            (1, 3, listing(3_000 + 6 * 2_500) / 1024 + 448, vec![(values(3_000), Some((to_read, LESS_BY_EITHER))), (values(2_500), Some((indexes, LESS_BY_EITHER))), (values(10), None)]),
         ] {
             let (location, store, mut table) = made_as(&dir.join(format!("{files}-{kib}")), "logs", TableOptions::default()).await;
             let each = 3_000 / files;

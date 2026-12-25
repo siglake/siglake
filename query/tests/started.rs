@@ -318,14 +318,16 @@ fn ask(reader: &Started, lines: &[&str], sql: &str) -> (String, String) {
 /// 1.0.1 a sum of 1,000 terms did. One that is too long is refused, and the
 /// longest there may be are answered, by one program that goes on. With
 /// tokens a question is parsed on the threads that take connections, to see
-/// what it asks of before it waits for its turn.
+/// what it asks of before it waits for its turn. The readers are told to plan
+/// for ten seconds: at what they do untold, some of these are refused for how
+/// long they take, before they are as deep as they may be.
 #[test]
 fn a_long_chain_is_refused_or_answered_and_the_program_goes_on() {
     let tokens = directory("chains-tokens");
     let file = tokens.join("tokens.json");
     std::fs::write(&file, r#"{"tokens": [{"name": "operators", "token": "all of it", "ask": ["*"]}]}"#).unwrap();
-    let open = started("chains", &["--listen", "127.0.0.1:0", "--long-threads", "1"], &[]);
-    let held = started("chains-held", &["--listen", "127.0.0.1:0", "--long-threads", "1", "--tokens", file.to_str().unwrap()], &[]);
+    let open = started("chains", &["--listen", "127.0.0.1:0", "--long-threads", "1", "--max-planning-seconds", "10"], &[]);
+    let held = started("chains-held", &["--listen", "127.0.0.1:0", "--long-threads", "1", "--max-planning-seconds", "10", "--tokens", file.to_str().unwrap()], &[]);
     let few = "from range(0, 10)";
     for (reader, bearer) in [(&open, &[] as &[&str]), (&held, &["authorization: Bearer all of it"])] {
         let ask = |sql: &str| ask(reader, bearer, sql);
@@ -360,8 +362,6 @@ fn a_long_chain_is_refused_or_answered_and_the_program_goes_on() {
     let twice = "select a + a as a from PREV";
     let ask = |sql: &str| ask(&open, &[], sql);
     for (sql, says) in [
-        (withs(40, twice, "select count(*) as n from LAST where a = 1"), "too large to be planned"),
-        (withs(40, twice, "select max(a) as n from LAST"), "too large to be planned"),
         (withs(2, &format!("select a{} as a from PREV", " + 1".repeat(1_990)), "select count(*) as n from LAST where a = 1"), "too long a chain"),
         (withs(40, "select a from PREV union all select a from PREV", "select count(*) as n from LAST"), "too large to be planned"),
         (format!("select value between 0 and 1{} as n {few}", " between false and true".repeat(40)), "too large to be planned"),
@@ -386,8 +386,11 @@ fn a_long_chain_is_refused_or_answered_and_the_program_goes_on() {
         let (status, said) = ask(&sql);
         assert!(status == "400" && said.contains(says), "{}: {said}", &sql[..80.min(sql.len())]);
     }
-    // Forty that are not filtered by are answered, and so is the program:
-    // it is the one that was started.
+    // Forty that double a column are answered, whether rows are kept by it or
+    // not: written out it is of 2 to the 40th parts, and it is made first. And
+    // so is the program: it is the one that was started.
+    assert_eq!(ask(&withs(40, twice, "select count(*) as n from LAST where a = 1")), ("200".to_string(), "n\n0\n".to_string()));
+    assert_eq!(ask(&withs(40, twice, "select max(a) as n from LAST")), ("200".to_string(), format!("n\n{}\n", 1u64 << 40)));
     assert_eq!(ask(&withs(40, twice, "select a as n from LAST order by a")), ("200".to_string(), format!("n\n0\n{}\n", 1u64 << 40)));
     // A type of nearly as many levels as one may have.
     assert_eq!(ask(&format!("select arrow_cast(null, '{}Int32{}') is null as n", "List(".repeat(990), ")".repeat(990))), ("200".to_string(), "n\ntrue\n".to_string()));
@@ -535,17 +538,18 @@ fn a_question_that_takes_more_than_the_reader_may_hold_is_given_up_and_the_other
     }
 }
 
-/// The making of a plan is one turn of a thread, and is not ended when its
-/// asker is gone: in 1.0.1 as many plans without an end as a reader had
-/// threads kept it from every answer after them. Here are eight,
-/// as many as it answers at once, of a reader with four threads and eight
-/// to spare. Half of their askers go, and the others are told that their
-/// time is over.
+/// One step of a plan's making is one turn of a thread, and is not ended when
+/// its asker is gone: in 1.0.1 as many plans without an end as a reader had
+/// threads kept it from every answer after them. Here are eight, as many as
+/// it answers at once, of a reader with four threads and none to spare. It
+/// plans four of them at once, each beside its threads. Half of their askers
+/// go, and the others are told that their time is over; and those that
+/// waited to be planned are gone with that.
 #[test]
 fn questions_whose_plans_have_no_end_keep_no_other_from_its_answer_and_the_reader_says_how_many_they_are() {
     // With the bounds as a reader has them untold, such a question is refused
     // before it is planned: this is of one that gets through all the same.
-    let reader = started("endless", &["--listen", "127.0.0.1:0", "--threads", "4", "--max-questions", "8", "--spare-threads", "8", "--unwell-at", "8", "--max-planning-seconds", "0"], &[]);
+    let reader = started("endless", &["--listen", "127.0.0.1:0", "--threads", "4", "--max-questions", "8", "--unwell-at", "4", "--max-planning-seconds", "0", "--max-filter-parts", "0"], &[]);
     let steps = chain(20, &|i| format!("t{} as (select cast(cast(a as varchar) in ('1', '2') as int) as a, b from t{i})", i + 1), ", ");
     let endless = format!("with t0 as (select 1 as a, 2 as b), {steps} select a from t20 where a = 1 or false limit 1");
     let get = |path: &str| asked(reader.at, &format!("GET {path} HTTP/1.1"), &["host: localhost"], "");
@@ -573,7 +577,7 @@ fn questions_whose_plans_have_no_end_keep_no_other_from_its_answer_and_the_reade
         assert!(began.elapsed() < Duration::from_secs(20), "no other question is answered");
         std::thread::sleep(Duration::from_millis(20));
     }
-    while !get("/metrics").contains("\nsiglake_query_questions_left_at_work 8\n") {
+    while !get("/metrics").contains("\nsiglake_query_questions_left_at_work 4\n") {
         assert!(began.elapsed() < Duration::from_secs(20), "{}", get("/metrics"));
         std::thread::sleep(Duration::from_millis(20));
     }
