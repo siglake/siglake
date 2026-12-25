@@ -538,12 +538,16 @@ fn made(name: &str, args: &[ColumnarValue], rows: usize) -> Made {
             made.with(made.longest)
         }
         // Of so many characters, as long as what fills it has them; a text that is longer is cut.
-        ("lpad" | "rpad", [_, length, fill @ ..]) => {
+        // Of a row whose text or filling is null nothing, and of one padded to
+        // more letters than a text may have nothing either: the function says
+        // why, in its own words, before it makes any.
+        ("lpad" | "rpad", [text, length, fill @ ..]) => {
             let wide = match fill.first() {
                 Some(fill @ ColumnarValue::Scalar(_)) => widest(fill),
                 _ => 1,
             };
-            each_row(rows, [&wholes(length)], |[length]| length.saturating_mul(wide))
+            let fill = fill.first().map_or(Of::One(Some(0)), there);
+            each_row(rows, [&wholes(length), &there(text), &fill], |[length, _, _]| if length > i32::MAX as u64 { 0 } else { length.saturating_mul(wide) })
         }
         // The number of the row is written out for each, twice.
         ("array_repeat", [item, times]) => {
@@ -854,6 +858,18 @@ fn of(array: Vec<Option<i64>>, one: bool) -> Of {
     }
 }
 
+/// Nought for each row of `value` that is not null, none for each that is.
+fn there(value: &ColumnarValue) -> Of {
+    match value {
+        ColumnarValue::Scalar(one) => Of::One((!one.is_null()).then_some(0)),
+        ColumnarValue::Array(array) if array.logical_null_count() == 0 => Of::One(Some(0)),
+        ColumnarValue::Array(array) => {
+            let nulls = array.logical_nulls();
+            Of::Each((0..array.len()).map(|row| nulls.as_ref().is_none_or(|nulls| nulls.is_valid(row)).then_some(0)).collect())
+        }
+    }
+}
+
 /// `value` as whole numbers.
 fn wholes(value: &ColumnarValue) -> Of {
     let Some((array, one)) = array_of(value) else { return Of::One(None) };
@@ -1026,6 +1042,54 @@ mod tests {
             }
             assert_eq!(left.promised(), 0, "{sql}");
         }
+    }
+
+    /// What `ctx` answers to `sql`, each value of the first column, or why it
+    /// does not.
+    async fn answered(ctx: &SessionContext, sql: &str) -> std::result::Result<Vec<String>, String> {
+        let rows = match ctx.sql(sql).await {
+            Ok(asked) => asked.collect().await.map_err(|why| why.to_string())?,
+            Err(why) => return Err(why.to_string()),
+        };
+        let value = |rows: &RecordBatch, row: usize| match rows.column(0).is_null(row) {
+            true => "null".to_string(),
+            false => arrow::util::display::array_value_to_string(rows.column(0), row).unwrap(),
+        };
+        Ok(rows.iter().flat_map(|rows| (0..rows.num_rows()).map(move |row| value(rows, row))).collect())
+    }
+
+    /// Of a padded text, what a row makes and why one is refused is the
+    /// function's own to say: what is reckoned of it only bounds the memory
+    /// it is to take.
+    #[tokio::test]
+    async fn a_text_is_padded_or_refused_as_the_function_has_it() {
+        let (ctx, left) = within(200, 100);
+        let plain = SessionContext::new_with_config(datafusion::prelude::SessionConfig::new().with_target_partitions(2));
+        // Of a text or a filling that is null nothing is made, and no length refused.
+        for sql in [
+            "select lpad(null, 3000000009 + value) from range(0, 2)",
+            "select rpad('x', 3000000009 + value, null) from range(0, 2)",
+            "select lpad(case when value < 0 then 'x' end, 120000000) from range(0, 2)",
+            "select rpad('x', 120000000, case when value < 0 then 'y' end) from range(0, 2)",
+        ] {
+            assert_eq!(answered(&ctx, sql).await, Ok(vec!["null".to_string(); 2]), "{sql}");
+        }
+        // A text padded past what one may be is refused in the function's own
+        // words; and where every value is a constant it says so before it
+        // looks whether the text is null.
+        for (sql, length) in [
+            ("select lpad('x', 3000000009)", Some("lpad requested length 3000000009 too large")),
+            ("select rpad('x', 3000000009, 'yz')", Some("rpad requested length 3000000009 too large")),
+            ("select lpad(cast(value as varchar), 3000000009 - value) from range(0, 1)", Some("lpad requested length 3000000009 too large")),
+            ("select lpad(null, 3000000009)", None),
+            ("select rpad('x', 3000000009, null)", None),
+        ] {
+            let said = answered(&ctx, sql).await;
+            assert_eq!(said, answered(&plain, sql).await, "{sql}");
+            let why = said.as_ref().err().map_or("", String::as_str);
+            assert!(length.is_none_or(|words| why.contains(words)) && !why.contains("was asked for"), "{sql}: {said:?}");
+        }
+        assert_eq!(left.promised(), 0);
     }
 
     /// The plan of a question holds what is worked out of nothing but
