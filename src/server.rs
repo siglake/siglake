@@ -916,6 +916,13 @@ static CATALOG_AWAY_FOR: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(V
 #[cfg(test)]
 static OPENING_FAILS_FOR: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
 
+/// The servers, each by the directory of its log, whose openings of a
+/// table each take this long, and how many of them are under way now and
+/// were at the most: for the tests of how many a start opens at once.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+static OPENINGS_TAKE: std::sync::Mutex<Vec<(PathBuf, Duration, Arc<(AtomicUsize, AtomicUsize)>)>> = std::sync::Mutex::new(Vec::new());
+
 /// The servers, each by the directory of its log, that find the catalog
 /// away where they ask it before they say they are ready: for the tests
 /// of what a server does while it waits for the catalog.
@@ -1213,6 +1220,13 @@ impl Tables {
             if OPENING_FAILS_FOR.lock().expect("the tables whose opening is made to fail").iter().any(|(log, table)| log == dir && table == &name.to_string()) {
                 let bytes = OPENING_FAILS_AT_LENGTH.lock().expect("the servers whose failures say much").iter().find(|(log, _)| log == dir).map_or(0, |(_, bytes)| *bytes);
                 anyhow::bail!("the opening of the table {name} was made to fail{}", " and says so at length".repeat(bytes / 22));
+            }
+            let takes = OPENINGS_TAKE.lock().expect("the servers whose openings take long").iter().find(|(log, _, _)| log == dir).map(|(_, long, count)| (*long, count.clone()));
+            if let Some((long, count)) = takes {
+                let now = count.0.fetch_add(1, Relaxed) + 1;
+                count.1.fetch_max(now, Relaxed);
+                std::thread::sleep(long);
+                count.0.fetch_sub(1, Relaxed);
             }
         }
         let args = self.settings_as_made(name, signal)?;
@@ -5316,6 +5330,44 @@ mod tests {
         for (table, rows) in [("a".to_string(), 3), ("t00".to_string(), 2), (format!("t{:02}", OTHERS - 1), 2)] {
             assert_eq!(rows_at(&dir.join(format!("root/acme/{table}"))), Some(rows));
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A start opens two tables at once ([`AT_START`]), each reading back
+    /// its log; a later look as many as [`AT_ONCE`].
+    #[test]
+    fn a_start_opens_two_tables_at_a_time_and_a_later_look_more() {
+        use clap::Parser;
+        let dir = scratch("two-at-a-start");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        let asked = Asked::parse_from(["serve", "--ingest-threads", "1", "--workers", "1", "--max-batch-age-secs", "0.1", "--commit-interval-secs", "0.1", "--remember-requests", "0", "--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir", wal.to_str().unwrap()]);
+        let metrics = Arc::new(Metrics::default());
+        let (engine, tables, shards) = begin(&asked.serve, &metrics).unwrap();
+        let tables = tables.unwrap();
+        // Ready, and so looking no more by itself.
+        passes_over(&tables);
+        let file = |table: &str| wal.join("tables").join(table).join("shard-00").join("0000000000001-00000000.wal");
+        let put = |tables: std::ops::Range<usize>| {
+            for n in tables {
+                let table = format!("acme.t{n:02}");
+                std::fs::create_dir_all(file(&table).parent().unwrap()).unwrap();
+                std::fs::write(file(&table), crate::wal::frame_of(&logs(2), Encoding::Identity, None)).unwrap();
+            }
+        };
+        let count = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        OPENINGS_TAKE.lock().unwrap().push((wal.clone(), Duration::from_millis(150), count.clone()));
+        put(0..6);
+        tables.reopen_by(true, &Instant::now).unwrap();
+        assert_eq!((count.1.load(Relaxed), tables.open.blocking_lock().len()), (AT_START, 6));
+        count.1.store(0, Relaxed);
+        put(6..12);
+        tables.reopen_by(false, &Instant::now).unwrap();
+        assert_eq!((count.1.load(Relaxed), tables.open.blocking_lock().len()), (6, 12));
+        OPENINGS_TAKE.lock().unwrap().retain(|(log, _, _)| log != &wal);
+        assert_eq!(metrics.records_in.load(Relaxed), 24);
+        drop(shards);
+        tables.shutdown().unwrap();
+        engine.shutdown().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

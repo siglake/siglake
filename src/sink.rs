@@ -5216,6 +5216,51 @@ pub(crate) mod tests {
         drop(others);
     }
 
+    /// Once the store takes a file of a table that it refused one of, the
+    /// table's files have all the room again, while others of them are
+    /// still on their way.
+    #[test]
+    fn a_table_has_all_the_room_again_once_the_store_takes_one_of_its_files() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let metrics = Arc::new(Metrics::default());
+        let waiting = Waiting::new(1 << 10, 0, 16);
+        let (store, _) = Sent::over(u64::MAX);
+        let (done, stored) = flume::unbounded();
+        let uploader = Arc::new(Uploader::new(rt.handle().clone(), Some(store), &UploadOptions::default(), metrics.clone(), done, waiting.clone()));
+        let one = arrow::array::RecordBatch::try_from_iter([("a", Arc::new(arrow::array::Int64Array::from(vec![1])) as arrow::array::ArrayRef)]).unwrap();
+        let metadata = crate::parquet_out::encode(&one, &parquet::file::properties::WriterProperties::new(), 0, Vec::new()).unwrap().metadata;
+        let job = FileJob {
+            relative_path: "data/0.parquet".to_string(),
+            bytes: Bytes::from(vec![0u8; 1 << 20]),
+            sidecar: None,
+            summary: None,
+            metadata,
+            rows: 1,
+            min_ts_ns: 0,
+            max_ts_ns: 0,
+            day: None,
+            tokens: BatchTokens::new(Vec::new(), 1, None),
+        };
+        // Twelve MiB of the other tables' files are on their way; the store
+        // refused two of the table's, and then took one.
+        let others = waiting.on_their_way_for_tests(12);
+        uploader.refused().refused_once_for_tests();
+        uploader.refused().refused_once_for_tests();
+        uploader.refused().taken_for_tests();
+        let handed = {
+            let uploader = uploader.clone();
+            std::thread::spawn(move || uploader.submit(job, &|_| {}, &mut || {}))
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        let went = handed.is_finished();
+        // So that nothing is left waiting, whatever it did.
+        uploader.refused().taken_for_tests();
+        handed.join().unwrap();
+        assert_eq!(stored.recv_timeout(Duration::from_secs(60)).expect("the table's file").relative_path, "data/0.parquet");
+        assert!(went, "the table's file waited for the last quarter of the room");
+        drop(others);
+    }
+
     /// A table whose files the store refuses has as many of them waiting as
     /// come, not as many as are sent at once; past a part of the room for
     /// them its senders are told no more, and its workers leave the last

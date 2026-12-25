@@ -1355,6 +1355,29 @@ mod tests {
         assert!(!turns.waiting[6].load(SeqCst));
     }
 
+    /// What waits in the queue is none where nobody is left to take it: a
+    /// start that waits for the workers to take all but a few of what it
+    /// read back does not wait for workers that are gone.
+    #[test]
+    fn nothing_is_queued_for_workers_that_are_gone() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let metrics = Arc::new(Metrics::default());
+        let (done, _files) = flume::unbounded();
+        let uploader = Arc::new(Uploader::new(rt.handle().clone(), None, &crate::sink::UploadOptions::default(), metrics.clone(), done, crate::sink::Waiting::new(1 << 10, 0, 1 << 10)));
+        let pipeline = Pipeline::start(PipelineConfig::default(), uploader, metrics).unwrap();
+        let mut sender = pipeline.sender();
+        let (tx, rx) = flume::bounded(4);
+        sender.tx = tx;
+        for number in 0..2u8 {
+            assert!(sender.send(Segment { from: Vec::new(), keys: vec![[number; 16]], bytes: 0, records: 0, payloads: Vec::new(), created: Instant::now(), wal_path: None, logged: 0, permit: None, synced: None }));
+        }
+        assert_eq!(sender.queued(), 2);
+        drop(rx);
+        assert_eq!(sender.queued(), 0);
+        drop(sender);
+        pipeline.shutdown();
+    }
+
     #[test]
     fn a_worker_that_joined_for_a_backlog_ends_when_none_comes_and_begins_again_with_the_next() {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
