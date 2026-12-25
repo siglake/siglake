@@ -1,0 +1,59 @@
+name: Bug report
+description: Something in Siglake does not work as documented
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. **Remove credentials, tokens and secrets from any log or config you paste.**
+        For a security problem, do not file it here: follow [SECURITY.md](https://github.com/siglake/siglake/blob/main/SECURITY.md).
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - ingest
+        - compaction
+        - query (the reader)
+        - client (CLI and MCP)
+        - deploy
+        - docs
+        - other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `siglake --version`, and `siglake-query --version` where the reader is the subject. For a documentation report, "latest release" is fine.
+    validations:
+      required: true
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      description: The impact, in your own terms. Maintainers map it to labels afterwards.
+      options:
+        - Rows lost or a wrong answer
+        - A process ends or cannot be used
+        - Works, but needs a workaround
+        - Too slow, or uses too much memory or disk
+        - Cosmetic or documentation
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: Who is hurt, and why this severity
+      description: Optional. Who is affected and how badly.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Commands, config and a log, with credentials removed.
+      render: shell
