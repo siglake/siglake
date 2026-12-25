@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security report
+    url: https://github.com/siglake/siglake/blob/main/SECURITY.md
+    about: Report a security problem privately, as SECURITY.md describes. Do not open a public issue.
