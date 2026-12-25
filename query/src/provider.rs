@@ -135,7 +135,9 @@ impl<F: std::future::Future> std::future::Future for Numbered<F> {
 /// ([`crate::held::counted`]). Every lookup made for a question is begun
 /// here.
 fn looked_up<T: Send + 'static>(own: Option<Arc<crate::held::Own>>, lookup: impl std::future::Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
-    tokio::spawn(crate::held::counted(own, lookup))
+    // Some kilobytes, which `counted` would hold in three places and a task copies
+    // whenever it is moved: put in one, where it stays.
+    tokio::spawn(crate::held::counted(own, Box::pin(lookup)))
 }
 
 fn df(err: anyhow::Error) -> DataFusionError {
