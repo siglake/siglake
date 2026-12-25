@@ -1351,7 +1351,7 @@ For `siglake query`:
 | `--metadata-cache-mb` | 500 | Index directories and Parquet footers kept between questions. |
 | `--dictionary-cache-mb` | 256 | Dictionary blocks of the word index kept between questions, those of all tables together: what they take in memory, with what each is known by, which for the blocks of small files is most of it. |
 | `--tables-kept` | 4096 | Of the tables found through the catalog, how many are kept: of each its version, its list of files and what was counted of it, some 81 KiB for a small table and more for one of many files. Past that number those asked about longest ago are let go of when a question ends, none that a question holds among them; the next question about one finds it in the catalog again and pays what the first about any table does ([what a reader holds](#what-a-reader-holds)), or reads it as it was where the catalog is away. The tables the reader was started with (`--table`) are neither counted nor let go of. 0: any number, as far as `--tables-kept-mib` allows; with both 0 every table that was ever asked about is kept, as up to 1.0.2. |
-| `--tables-kept-mib` | one part in 32 of the reader's memory | How much those tables may hold together of themselves: 60 KiB are counted of each, and with the list of its files and the directories and tallies of its term packs some 450 bytes more for each file, so 4,096 tables of 40 files count as 310 MiB, which is what they were measured to take. What `--metadata-cache-mb` counts is not in it. Past it those asked about longest ago are let go of as past `--tables-kept`, but for the sixteen asked about last, however large they are. 256 MiB of 8 GiB. 0: any number. |
+| `--tables-kept-mib` | one part in 32 of the reader's memory | How much those tables may hold together of themselves: 60 KiB are counted of each, and with the list of its files and the directories and tallies of its term packs some 450 bytes more for each file, so 4,096 tables of 40 files count as 310 MiB, which is what they were measured to take. What `--metadata-cache-mb` counts is not in it, and neither is what the reader keeps of the files named in the gathered manifests it has read, some 250 bytes a file (of a table of 200 files in one gathered manifest, 248 bytes a file, where 161 a file were counted of it): where tables are few and of many files they may hold up to about one and a half times the setting beyond it, some 390 MiB at 8 GiB. Past the setting those asked about longest ago are let go of as past `--tables-kept`, but for the sixteen asked about last, however large they are. 256 MiB of 8 GiB. 0: any number. |
 | `--keep-no-data` | off | Keep nothing of the files' contents between questions: what the published warm figures are measured with. |
 | `--follow-ms` | 1000 | How often a newer version of each table is looked for. |
 | `--max-seconds` | 300 | The longest a question may run (504). Its asker is told within a tenth of a second of its being over, whatever the question is doing, and the reading of rows for it ends. The making of its plan ends between two of its steps, and a step that is long goes on to its end on one processor: `--max-planning-seconds` bounds that. How soon processors are given back is under "What a question may take" in [sql-endpoint.md](sql-endpoint.md). |
@@ -2613,8 +2613,9 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   `siglake_query_tables_kept` is how many of those it keeps now,
   `_tables_kept_limit` the most it does once no question holds more
   (`--tables-kept`), and `_tables_let_go` how many times it let go of one;
-  `siglake_query_tables_kept_bytes` is what they hold of themselves and
-  `_tables_kept_bytes_limit` the most they may (`--tables-kept-mib`).
+  `siglake_query_tables_kept_bytes` is what is counted of what they hold of
+  themselves (not what is kept of the gathered manifests read for them) and
+  `_tables_kept_bytes_limit` the most it may be (`--tables-kept-mib`).
 
 ### Questions left at work
 
@@ -3681,7 +3682,10 @@ To see what holds a server's or a reader's memory:
   some 325 MiB of 4,096 such. Past that number those asked about longest ago
   are let go of, and so they are where the tables kept take more than
   `--tables-kept-mib` (256 MiB of 8 GiB) of themselves, which is some 3,400
-  tables of 40 files each. Asked about the three tables of 16,380 workspaces in
+  tables of 40 files each. What is kept of the files named in the gathered
+  manifests read for them, some 250 bytes a file, is not counted in that, so
+  tables few and of many files may hold up to about one and a half times the
+  setting beyond it. Asked about the three tables of 16,380 workspaces in
   turn, a reader held 407 MiB, and a question took what it took of a reader
   asked about one (`select 1` 0.16 ms where it was 0.14, one row 0.40 ms
   where it was 0.34 to 0.44 from one start to another); told to keep all of

@@ -49,8 +49,10 @@
   memory holds (`--tables-kept-mib`): past that those asked about longest ago
   are let go of, where 1.0.2 kept every one, and the next question about one
   pays what a first question pays. What a reader with a catalog gives its
-  questions is less by as much: 2,840 MiB of 8 GiB where it was 2,968. With
-  both settings 0 every table is kept, as before.
+  questions is less by as much: 2,840 MiB of 8 GiB where it was 2,968. What
+  is kept of the gathered manifests read for them is not counted, so tables
+  few and of many files may hold more than the setting ("And a most for what
+  they take", below). With both settings 0 every table is kept, as before.
 
 ### New
 
@@ -226,6 +228,11 @@
   sixteen asked about last. It is taken off what a reader with a catalog
   gives its questions: 2,840 MiB of 8 GiB where it was 2,968.
   `siglake_query_tables_kept_bytes` and `_tables_kept_bytes_limit` say both.
+  Not counted is what the reader keeps of the files named in the gathered
+  manifests it has read, some 250 bytes a file: of a table of 200 files in
+  one gathered manifest, 248 bytes a file, where 161 a file were counted of
+  it. So where tables are few and of many files they may hold up to about
+  one and a half times the setting beyond it, some 390 MiB at 8 GiB.
   With both settings 0 every table is kept, as before.
 
 ### Changed
