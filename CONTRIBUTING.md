@@ -92,6 +92,12 @@ README shows against them. The pages
 under [`docs/`](docs/) name the script behind each check and measurement
 they describe.
 
+[`fuzz/`](fuzz/README.md) looks for what no test has thought of: it sends
+built programs requests and questions that grow or are drawn at random, and
+spoils a table's files. It is not part of a pull request's run. A change to
+how requests, questions or stored files are read is worth its minutes, and
+what it found and was mended is kept there as a case.
+
 ## Submit a pull request
 
 Keep changes focused, explain the problem and the resulting behavior, and

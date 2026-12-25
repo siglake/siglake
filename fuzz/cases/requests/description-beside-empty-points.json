@@ -1,0 +1,1 @@
+{"why": "a metric's description was written out for each of its points", "request": {"signal": "gauge", "kind": "once", "said": [[3, ["description"], 1]], "size": 4096, "rows": 1048576, "times": 1}}

@@ -1,0 +1,6 @@
+Cargo.lock
+target/
+corpus/
+artifacts/
+coverage/
+__pycache__/

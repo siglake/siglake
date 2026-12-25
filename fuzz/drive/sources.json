@@ -1,0 +1,8574 @@
+{
+"datafusion": "56.0.0",
+"functions": [
+{
+"kind": "aggregate",
+"name": "any_value",
+"signature": "Any(1)",
+"takes": []
+},
+{
+"kind": "aggregate",
+"name": "approx_distinct",
+"signature": "Any(1)",
+"takes": []
+},
+{
+"kind": "aggregate",
+"name": "approx_median",
+"signature": "OneOf([Coercible([Implicit { desired_type: Float, implicit_coercion: ImplicitCoercion { allowed_source_types: [Numeric], default_casted_type: Float64 }, encoding_preservation: EncodingPreservation { p",
+"takes": [
+[
+"Float64"
+],
+[
+"Int64"
+],
+[
+"Decimal128(38, 10)"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "approx_percentile_cont",
+"signature": "OneOf([Coercible([Implicit { desired_type: Float, implicit_coercion: ImplicitCoercion { allowed_source_types: [Numeric], default_casted_type: Float64 }, encoding_preservation: EncodingPreservation { p",
+"takes": [
+[
+"Float64",
+"Float64"
+],
+[
+"Float64",
+"Int64"
+],
+[
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Float64"
+],
+[
+"Int64",
+"Int64"
+],
+[
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+],
+[
+"Float64",
+"Float64",
+"Int64"
+],
+[
+"Float64",
+"Float64",
+"Float64"
+],
+[
+"Float64",
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Float64",
+"Int64",
+"Int64"
+],
+[
+"Float64",
+"Int64",
+"Float64"
+],
+[
+"Float64",
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Float64",
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Float64",
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Float64",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Float64",
+"Int64"
+],
+[
+"Int64",
+"Float64",
+"Float64"
+],
+[
+"Int64",
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Int64",
+"Int64"
+],
+[
+"Int64",
+"Int64",
+"Float64"
+],
+[
+"Int64",
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Int64",
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Int64",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Float64",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Float64",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Int64",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Int64",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "approx_percentile_cont_with_weight",
+"signature": "OneOf([Coercible([Implicit { desired_type: Float, implicit_coercion: ImplicitCoercion { allowed_source_types: [Numeric], default_casted_type: Float64 }, encoding_preservation: EncodingPreservation { p",
+"takes": [
+[
+"Float64",
+"Float64",
+"Float64"
+],
+[
+"Float64",
+"Float64",
+"Int64"
+],
+[
+"Float64",
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Float64",
+"Int64",
+"Float64"
+],
+[
+"Float64",
+"Int64",
+"Int64"
+],
+[
+"Float64",
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Float64",
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Float64",
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Float64",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Float64",
+"Float64"
+],
+[
+"Int64",
+"Float64",
+"Int64"
+],
+[
+"Int64",
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Int64",
+"Float64"
+],
+[
+"Int64",
+"Int64",
+"Int64"
+],
+[
+"Int64",
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Int64",
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Int64",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Float64",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Float64",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Int64",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Int64",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+],
+[
+"Float64",
+"Float64",
+"Float64",
+"Int64"
+],
+[
+"Float64",
+"Float64",
+"Float64",
+"Float64"
+],
+[
+"Float64",
+"Float64",
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Float64",
+"Float64",
+"Int64",
+"Int64"
+],
+[
+"Float64",
+"Float64",
+"Int64",
+"Float64"
+],
+[
+"Float64",
+"Float64",
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Float64",
+"Float64",
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Float64",
+"Float64",
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Float64",
+"Float64",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+],
+[
+"Float64",
+"Int64",
+"Float64",
+"Int64"
+],
+[
+"Float64",
+"Int64",
+"Float64",
+"Float64"
+],
+[
+"Float64",
+"Int64",
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Float64",
+"Int64",
+"Int64",
+"Int64"
+],
+[
+"Float64",
+"Int64",
+"Int64",
+"Float64"
+],
+[
+"Float64",
+"Int64",
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Float64",
+"Int64",
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Float64",
+"Int64",
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Float64",
+"Int64",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+],
+[
+"Float64",
+"Decimal128(38, 10)",
+"Float64",
+"Int64"
+],
+[
+"Float64",
+"Decimal128(38, 10)",
+"Float64",
+"Float64"
+],
+[
+"Float64",
+"Decimal128(38, 10)",
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Float64",
+"Decimal128(38, 10)",
+"Int64",
+"Int64"
+],
+[
+"Float64",
+"Decimal128(38, 10)",
+"Int64",
+"Float64"
+],
+[
+"Float64",
+"Decimal128(38, 10)",
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Float64",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Float64",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Float64",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Float64",
+"Float64",
+"Int64"
+],
+[
+"Int64",
+"Float64",
+"Float64",
+"Float64"
+],
+[
+"Int64",
+"Float64",
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Float64",
+"Int64",
+"Int64"
+],
+[
+"Int64",
+"Float64",
+"Int64",
+"Float64"
+],
+[
+"Int64",
+"Float64",
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Float64",
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Int64",
+"Float64",
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Int64",
+"Float64",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Int64",
+"Float64",
+"Int64"
+],
+[
+"Int64",
+"Int64",
+"Float64",
+"Float64"
+],
+[
+"Int64",
+"Int64",
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Int64",
+"Int64",
+"Int64"
+],
+[
+"Int64",
+"Int64",
+"Int64",
+"Float64"
+],
+[
+"Int64",
+"Int64",
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Int64",
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Int64",
+"Int64",
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Int64",
+"Int64",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Decimal128(38, 10)",
+"Float64",
+"Int64"
+],
+[
+"Int64",
+"Decimal128(38, 10)",
+"Float64",
+"Float64"
+],
+[
+"Int64",
+"Decimal128(38, 10)",
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Decimal128(38, 10)",
+"Int64",
+"Int64"
+],
+[
+"Int64",
+"Decimal128(38, 10)",
+"Int64",
+"Float64"
+],
+[
+"Int64",
+"Decimal128(38, 10)",
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Int64",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Int64",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Float64",
+"Float64",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Float64",
+"Float64",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Float64",
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Float64",
+"Int64",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Float64",
+"Int64",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Float64",
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Float64",
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Float64",
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Float64",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Int64",
+"Float64",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Int64",
+"Float64",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Int64",
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Int64",
+"Int64",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Int64",
+"Int64",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Int64",
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Int64",
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Int64",
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Int64",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Float64",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Float64",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Int64",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Int64",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "array_agg",
+"signature": "Any(1)",
+"takes": []
+},
+{
+"kind": "aggregate",
+"name": "avg",
+"signature": "OneOf([Coercible([Exact { desired_type: Decimal, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }]), Coercible([Exact { desired_type: Duration, encoding_preservation: Encod",
+"takes": [
+[
+"Decimal128(38, 10)"
+],
+[
+"Duration(ns)"
+],
+[
+"Float64"
+],
+[
+"Int64"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "bit_and",
+"signature": "Coercible([Exact { desired_type: Integer, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }])",
+"takes": [
+[
+"Int64"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "bit_or",
+"signature": "Coercible([Exact { desired_type: Integer, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }])",
+"takes": [
+[
+"Int64"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "bit_xor",
+"signature": "Coercible([Exact { desired_type: Integer, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }])",
+"takes": [
+[
+"Int64"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "bool_and",
+"signature": "Exact([Boolean])",
+"takes": [
+[
+"Boolean"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "bool_or",
+"signature": "Exact([Boolean])",
+"takes": [
+[
+"Boolean"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "corr",
+"signature": "Exact([Float64, Float64])",
+"takes": [
+[
+"Float64",
+"Float64"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "count",
+"signature": "OneOf([VariadicAny, Nullary])",
+"takes": []
+},
+{
+"kind": "aggregate",
+"name": "covar_pop",
+"signature": "Exact([Float64, Float64])",
+"takes": [
+[
+"Float64",
+"Float64"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "covar_samp",
+"signature": "Exact([Float64, Float64])",
+"takes": [
+[
+"Float64",
+"Float64"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "first_value",
+"signature": "Any(1)",
+"takes": []
+},
+{
+"kind": "aggregate",
+"name": "grouping",
+"signature": "VariadicAny",
+"takes": []
+},
+{
+"kind": "aggregate",
+"name": "last_value",
+"signature": "Any(1)",
+"takes": []
+},
+{
+"kind": "aggregate",
+"name": "max",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "aggregate",
+"name": "median",
+"signature": "OneOf([Coercible([Exact { desired_type: Decimal, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }]), Coercible([Exact { desired_type: Float, encoding_preservation: Encoding",
+"takes": [
+[
+"Decimal128(38, 10)"
+],
+[
+"Float64"
+],
+[
+"Float64"
+],
+[
+"Int64"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "min",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "aggregate",
+"name": "nth_value",
+"signature": "Any(2)",
+"takes": []
+},
+{
+"kind": "aggregate",
+"name": "percentile_cont",
+"signature": "OneOf([Coercible([Exact { desired_type: Decimal, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Implicit { desired_type: Native(LogicalType(Native(Float64), Float64)), i",
+"takes": [
+[
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+],
+[
+"Float64",
+"Float64"
+],
+[
+"Float64",
+"Int64"
+],
+[
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Float64"
+],
+[
+"Int64",
+"Int64"
+],
+[
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "regr_avgx",
+"signature": "Exact([Float64, Float64])",
+"takes": [
+[
+"Float64",
+"Float64"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "regr_avgy",
+"signature": "Exact([Float64, Float64])",
+"takes": [
+[
+"Float64",
+"Float64"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "regr_count",
+"signature": "Exact([Float64, Float64])",
+"takes": [
+[
+"Float64",
+"Float64"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "regr_intercept",
+"signature": "Exact([Float64, Float64])",
+"takes": [
+[
+"Float64",
+"Float64"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "regr_r2",
+"signature": "Exact([Float64, Float64])",
+"takes": [
+[
+"Float64",
+"Float64"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "regr_slope",
+"signature": "Exact([Float64, Float64])",
+"takes": [
+[
+"Float64",
+"Float64"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "regr_sxx",
+"signature": "Exact([Float64, Float64])",
+"takes": [
+[
+"Float64",
+"Float64"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "regr_sxy",
+"signature": "Exact([Float64, Float64])",
+"takes": [
+[
+"Float64",
+"Float64"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "regr_syy",
+"signature": "Exact([Float64, Float64])",
+"takes": [
+[
+"Float64",
+"Float64"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "stddev",
+"signature": "Exact([Float64])",
+"takes": [
+[
+"Float64"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "stddev_pop",
+"signature": "Exact([Float64])",
+"takes": [
+[
+"Float64"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "string_agg",
+"signature": "OneOf([Exact([LargeUtf8, Utf8]), Exact([LargeUtf8, LargeUtf8]), Exact([LargeUtf8, Null]), Exact([LargeUtf8, Utf8View]), Exact([Utf8, Utf8]), Exact([Utf8, LargeUtf8]), Exact([Utf8, Null]), Exact([Utf8,",
+"takes": [
+[
+"LargeUtf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Null"
+],
+[
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8",
+"Utf8"
+],
+[
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Null"
+],
+[
+"Utf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8View"
+],
+[
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Null"
+],
+[
+"Utf8View",
+"Utf8"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "sum",
+"signature": "OneOf([Coercible([Exact { desired_type: Decimal, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }]), Coercible([Implicit { desired_type: Native(LogicalType(Native(UInt64), ",
+"takes": [
+[
+"Decimal128(38, 10)"
+],
+[
+"UInt64"
+],
+[
+"UInt8"
+],
+[
+"UInt16"
+],
+[
+"UInt32"
+],
+[
+"Int64"
+],
+[
+"Int8"
+],
+[
+"Int16"
+],
+[
+"Int32"
+],
+[
+"Float64"
+],
+[
+"Duration(ns)"
+],
+[
+"Interval(DayTime)"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "var",
+"signature": "Exact([Float64])",
+"takes": [
+[
+"Float64"
+]
+]
+},
+{
+"kind": "aggregate",
+"name": "var_pop",
+"signature": "Exact([Float64])",
+"takes": [
+[
+"Float64"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "abs",
+"signature": "Numeric(1)",
+"takes": [
+[
+"Int8"
+],
+[
+"Int16"
+],
+[
+"Int32"
+],
+[
+"Int64"
+],
+[
+"UInt8"
+],
+[
+"UInt16"
+],
+[
+"UInt32"
+],
+[
+"UInt64"
+],
+[
+"Float16"
+],
+[
+"Float32"
+],
+[
+"Float64"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "acos",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "acosh",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "array_add",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_any_value",
+"signature": "ArraySignature(Array { arguments: [Array], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_append",
+"signature": "ArraySignature(Array { arguments: [Array, Element], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_avg",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_compact",
+"signature": "ArraySignature(Array { arguments: [Array], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_concat",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_dims",
+"signature": "ArraySignature(Array { arguments: [Array], array_coercion: None })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_distance",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_distinct",
+"signature": "ArraySignature(Array { arguments: [Array], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_element",
+"signature": "ArraySignature(Array { arguments: [Array, Index], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_except",
+"signature": "ArraySignature(Array { arguments: [Array, Array], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_has",
+"signature": "ArraySignature(Array { arguments: [Array, Element], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_has_all",
+"signature": "ArraySignature(Array { arguments: [Array, Array], array_coercion: None })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_has_any",
+"signature": "ArraySignature(Array { arguments: [Array, Array], array_coercion: None })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_intersect",
+"signature": "ArraySignature(Array { arguments: [Array, Array], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_length",
+"signature": "OneOf([ArraySignature(Array { arguments: [Array], array_coercion: None }), ArraySignature(Array { arguments: [Array, Index], array_coercion: None })])",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_max",
+"signature": "ArraySignature(Array { arguments: [Array], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_min",
+"signature": "ArraySignature(Array { arguments: [Array], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_ndims",
+"signature": "ArraySignature(Array { arguments: [Array], array_coercion: None })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_normalize",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_pop_back",
+"signature": "ArraySignature(Array { arguments: [Array], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_pop_front",
+"signature": "ArraySignature(Array { arguments: [Array], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_position",
+"signature": "OneOf([ArraySignature(Array { arguments: [Array, Element], array_coercion: Some(FixedSizedListToList) }), ArraySignature(Array { arguments: [Array, Element, Index], array_coercion: Some(FixedSizedList",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_positions",
+"signature": "ArraySignature(Array { arguments: [Array, Element], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_prepend",
+"signature": "ArraySignature(Array { arguments: [Element, Array], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_product",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_remove",
+"signature": "ArraySignature(Array { arguments: [Array, Element], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_remove_all",
+"signature": "ArraySignature(Array { arguments: [Array, Element], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_remove_n",
+"signature": "ArraySignature(Array { arguments: [Array, Element, Index], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_repeat",
+"signature": "Coercible([Exact { desired_type: Any, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Implicit { desired_type: Native(LogicalType(Native(Int64), Int64)), implicit_coercio",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_replace",
+"signature": "ArraySignature(Array { arguments: [Array, Element, Element], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_replace_all",
+"signature": "ArraySignature(Array { arguments: [Array, Element, Element], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_replace_n",
+"signature": "ArraySignature(Array { arguments: [Array, Element, Element, Index], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_resize",
+"signature": "OneOf([ArraySignature(Array { arguments: [Array, Index], array_coercion: Some(FixedSizedListToList) }), ArraySignature(Array { arguments: [Array, Index, Element], array_coercion: Some(FixedSizedListTo",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_reverse",
+"signature": "ArraySignature(Array { arguments: [Array], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_scale",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_slice",
+"signature": "OneOf([ArraySignature(Array { arguments: [Array, Index, Index], array_coercion: Some(FixedSizedListToList) }), ArraySignature(Array { arguments: [Array, Index, Index, Index], array_coercion: Some(Fixe",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_sort",
+"signature": "OneOf([ArraySignature(Array { arguments: [Array], array_coercion: Some(FixedSizedListToList) }), ArraySignature(Array { arguments: [Array, String], array_coercion: Some(FixedSizedListToList) }), Array",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_subtract",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_sum",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_to_string",
+"signature": "OneOf([ArraySignature(Array { arguments: [Array, String, String], array_coercion: Some(FixedSizedListToList) }), ArraySignature(Array { arguments: [Array, String], array_coercion: Some(FixedSizedListT",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "array_union",
+"signature": "ArraySignature(Array { arguments: [Array, Array], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "arrays_zip",
+"signature": "VariadicAny",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "arrow_cast",
+"signature": "Coercible([Exact { desired_type: Any, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preserva",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "arrow_field",
+"signature": "Any(1)",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "arrow_metadata",
+"signature": "OneOf([Coercible([Exact { desired_type: Any, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }]), Coercible([Exact { desired_type: Any, encoding_preservation: EncodingPreser",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "arrow_try_cast",
+"signature": "Coercible([Exact { desired_type: Any, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preserva",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "arrow_typeof",
+"signature": "Any(1)",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "ascii",
+"signature": "Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: true } }])",
+"takes": [
+[
+"Utf8"
+],
+[
+"LargeUtf8"
+],
+[
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "asin",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "asinh",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "atan",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "atan2",
+"signature": "Uniform(2, [Float64, Float32])",
+"takes": [
+[
+"Float64",
+"Float64"
+],
+[
+"Float32",
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "atanh",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "attribute",
+"signature": "OneOf([Any(2), Any(5)])",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "bit_length",
+"signature": "Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: true } }])",
+"takes": [
+[
+"Utf8"
+],
+[
+"LargeUtf8"
+],
+[
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "btrim",
+"signature": "OneOf([Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Exact { desired_type: Native(LogicalT",
+"takes": [
+[
+"Utf8",
+"Utf8"
+],
+[
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8View"
+],
+[
+"Utf8"
+],
+[
+"LargeUtf8"
+],
+[
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "cardinality",
+"signature": "OneOf([ArraySignature(Array { arguments: [Array], array_coercion: Some(FixedSizedListToList) }), ArraySignature(MapArray)])",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "cast_to_type",
+"signature": "Coercible([Exact { desired_type: Any, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Exact { desired_type: Any, encoding_preservation: EncodingPreservation { preserve_di",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "cbrt",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "ceil",
+"signature": "OneOf([Coercible([Exact { desired_type: Decimal, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }]), Uniform(1, [Float64, Float32])])",
+"takes": [
+[
+"Decimal128(38, 10)"
+],
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "character_length",
+"signature": "Coercible([Implicit { desired_type: Native(LogicalType(Native(String), String)), implicit_coercion: ImplicitCoercion { allowed_source_types: [Any], default_casted_type: String }, encoding_preservation",
+"takes": [
+[
+"Utf8"
+],
+[
+"LargeUtf8"
+],
+[
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "chr",
+"signature": "Uniform(1, [Int64])",
+"takes": [
+[
+"Int64"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "coalesce",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "concat",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "concat_ws",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "contains",
+"signature": "Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Exact { desired_type: Native(LogicalType(Nat",
+"takes": [
+[
+"Utf8",
+"Utf8"
+],
+[
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "cos",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "cosh",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "cosine_distance",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "cot",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "current_date",
+"signature": "Nullary",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "current_time",
+"signature": "Nullary",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "date_bin",
+"signature": "OneOf([Exact([Interval(MonthDayNano), Timestamp(Nanosecond, None), Timestamp(Nanosecond, None)]), Exact([Interval(MonthDayNano), Timestamp(Nanosecond, Some(\"+TZ\")), Timestamp(Nanosecond, Some(\"+TZ\"))]",
+"takes": [
+[
+"Interval(MonthDayNano)",
+"Timestamp(ns)",
+"Timestamp(ns)"
+],
+[
+"Interval(MonthDayNano)",
+"Timestamp(ns, \"+TZ\")",
+"Timestamp(ns, \"+TZ\")"
+],
+[
+"Interval(DayTime)",
+"Timestamp(ns)",
+"Timestamp(ns)"
+],
+[
+"Interval(DayTime)",
+"Timestamp(ns, \"+TZ\")",
+"Timestamp(ns, \"+TZ\")"
+],
+[
+"Interval(MonthDayNano)",
+"Timestamp(ns)"
+],
+[
+"Interval(MonthDayNano)",
+"Timestamp(ns, \"+TZ\")"
+],
+[
+"Interval(DayTime)",
+"Timestamp(ns)"
+],
+[
+"Interval(DayTime)",
+"Timestamp(ns, \"+TZ\")"
+],
+[
+"Interval(DayTime)",
+"Time64(ns)",
+"Time64(ns)"
+],
+[
+"Interval(DayTime)",
+"Time64(ns)"
+],
+[
+"Interval(MonthDayNano)",
+"Time64(ns)",
+"Time64(ns)"
+],
+[
+"Interval(MonthDayNano)",
+"Time64(ns)"
+],
+[
+"Interval(MonthDayNano)",
+"Timestamp(\u00b5s)",
+"Timestamp(ns)"
+],
+[
+"Interval(MonthDayNano)",
+"Timestamp(\u00b5s, \"+TZ\")",
+"Timestamp(ns, \"+TZ\")"
+],
+[
+"Interval(DayTime)",
+"Timestamp(\u00b5s)",
+"Timestamp(ns)"
+],
+[
+"Interval(DayTime)",
+"Timestamp(\u00b5s, \"+TZ\")",
+"Timestamp(ns, \"+TZ\")"
+],
+[
+"Interval(MonthDayNano)",
+"Timestamp(\u00b5s)"
+],
+[
+"Interval(MonthDayNano)",
+"Timestamp(\u00b5s, \"+TZ\")"
+],
+[
+"Interval(DayTime)",
+"Timestamp(\u00b5s)"
+],
+[
+"Interval(DayTime)",
+"Timestamp(\u00b5s, \"+TZ\")"
+],
+[
+"Interval(DayTime)",
+"Time64(\u00b5s)",
+"Time64(\u00b5s)"
+],
+[
+"Interval(DayTime)",
+"Time64(\u00b5s)"
+],
+[
+"Interval(MonthDayNano)",
+"Time64(\u00b5s)",
+"Time64(\u00b5s)"
+],
+[
+"Interval(MonthDayNano)",
+"Time64(\u00b5s)"
+],
+[
+"Interval(MonthDayNano)",
+"Timestamp(ms)",
+"Timestamp(ns)"
+],
+[
+"Interval(MonthDayNano)",
+"Timestamp(ms, \"+TZ\")",
+"Timestamp(ns, \"+TZ\")"
+],
+[
+"Interval(DayTime)",
+"Timestamp(ms)",
+"Timestamp(ns)"
+],
+[
+"Interval(DayTime)",
+"Timestamp(ms, \"+TZ\")",
+"Timestamp(ns, \"+TZ\")"
+],
+[
+"Interval(MonthDayNano)",
+"Timestamp(ms)"
+],
+[
+"Interval(MonthDayNano)",
+"Timestamp(ms, \"+TZ\")"
+],
+[
+"Interval(DayTime)",
+"Timestamp(ms)"
+],
+[
+"Interval(DayTime)",
+"Timestamp(ms, \"+TZ\")"
+],
+[
+"Interval(MonthDayNano)",
+"Time32(ms)",
+"Time32(ms)"
+],
+[
+"Interval(MonthDayNano)",
+"Time32(ms)"
+],
+[
+"Interval(DayTime)",
+"Time32(ms)",
+"Time32(ms)"
+],
+[
+"Interval(DayTime)",
+"Time32(ms)"
+],
+[
+"Interval(MonthDayNano)",
+"Timestamp(s)",
+"Timestamp(ns)"
+],
+[
+"Interval(MonthDayNano)",
+"Timestamp(s, \"+TZ\")",
+"Timestamp(ns, \"+TZ\")"
+],
+[
+"Interval(DayTime)",
+"Timestamp(s)",
+"Timestamp(ns)"
+],
+[
+"Interval(DayTime)",
+"Timestamp(s, \"+TZ\")",
+"Timestamp(ns, \"+TZ\")"
+],
+[
+"Interval(MonthDayNano)",
+"Timestamp(s)"
+],
+[
+"Interval(MonthDayNano)",
+"Timestamp(s, \"+TZ\")"
+],
+[
+"Interval(DayTime)",
+"Timestamp(s)"
+],
+[
+"Interval(DayTime)",
+"Timestamp(s, \"+TZ\")"
+],
+[
+"Interval(MonthDayNano)",
+"Time32(s)",
+"Time32(s)"
+],
+[
+"Interval(MonthDayNano)",
+"Time32(s)"
+],
+[
+"Interval(DayTime)",
+"Time32(s)",
+"Time32(s)"
+],
+[
+"Interval(DayTime)",
+"Time32(s)"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "date_part",
+"signature": "OneOf([Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Implicit { desired_type: Timestamp, i",
+"takes": [
+[
+"Utf8",
+"Timestamp(ns)"
+],
+[
+"Utf8",
+"Timestamp(ns, \"+TZ\")"
+],
+[
+"Utf8",
+"Utf8"
+],
+[
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Timestamp(ns)"
+],
+[
+"LargeUtf8",
+"Timestamp(ns, \"+TZ\")"
+],
+[
+"LargeUtf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"Timestamp(ns)"
+],
+[
+"Utf8View",
+"Timestamp(ns, \"+TZ\")"
+],
+[
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8View"
+],
+[
+"Utf8",
+"Date32"
+],
+[
+"Utf8",
+"Date64"
+],
+[
+"LargeUtf8",
+"Date32"
+],
+[
+"LargeUtf8",
+"Date64"
+],
+[
+"Utf8View",
+"Date32"
+],
+[
+"Utf8View",
+"Date64"
+],
+[
+"Utf8",
+"Time64(ns)"
+],
+[
+"LargeUtf8",
+"Time64(ns)"
+],
+[
+"Utf8View",
+"Time64(ns)"
+],
+[
+"Utf8",
+"Interval(DayTime)"
+],
+[
+"LargeUtf8",
+"Interval(DayTime)"
+],
+[
+"Utf8View",
+"Interval(DayTime)"
+],
+[
+"Utf8",
+"Duration(ns)"
+],
+[
+"LargeUtf8",
+"Duration(ns)"
+],
+[
+"Utf8View",
+"Duration(ns)"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "date_trunc",
+"signature": "OneOf([Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Implicit { desired_type: Timestamp, i",
+"takes": [
+[
+"Utf8",
+"Timestamp(ns)"
+],
+[
+"Utf8",
+"Timestamp(ns, \"+TZ\")"
+],
+[
+"Utf8",
+"Utf8"
+],
+[
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8View"
+],
+[
+"Utf8",
+"Date32"
+],
+[
+"Utf8",
+"Date64"
+],
+[
+"LargeUtf8",
+"Timestamp(ns)"
+],
+[
+"LargeUtf8",
+"Timestamp(ns, \"+TZ\")"
+],
+[
+"LargeUtf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Date32"
+],
+[
+"LargeUtf8",
+"Date64"
+],
+[
+"Utf8View",
+"Timestamp(ns)"
+],
+[
+"Utf8View",
+"Timestamp(ns, \"+TZ\")"
+],
+[
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8View"
+],
+[
+"Utf8View",
+"Date32"
+],
+[
+"Utf8View",
+"Date64"
+],
+[
+"Utf8",
+"Time64(ns)"
+],
+[
+"LargeUtf8",
+"Time64(ns)"
+],
+[
+"Utf8View",
+"Time64(ns)"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "decode",
+"signature": "Coercible([Implicit { desired_type: Binary, implicit_coercion: ImplicitCoercion { allowed_source_types: [Native(LogicalType(Native(String), String))], default_casted_type: Binary }, encoding_preservat",
+"takes": [
+[
+"Binary",
+"Utf8"
+],
+[
+"Binary",
+"LargeUtf8"
+],
+[
+"Binary",
+"Utf8View"
+],
+[
+"Utf8",
+"Utf8"
+],
+[
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "degrees",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "empty",
+"signature": "ArraySignature(Array { arguments: [Array], array_coercion: None })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "encode",
+"signature": "Coercible([Implicit { desired_type: Binary, implicit_coercion: ImplicitCoercion { allowed_source_types: [Native(LogicalType(Native(String), String))], default_casted_type: Binary }, encoding_preservat",
+"takes": [
+[
+"Binary",
+"Utf8"
+],
+[
+"Binary",
+"LargeUtf8"
+],
+[
+"Binary",
+"Utf8View"
+],
+[
+"Utf8",
+"Utf8"
+],
+[
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "ends_with",
+"signature": "Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Exact { desired_type: Native(LogicalType(Nat",
+"takes": [
+[
+"Utf8",
+"Utf8"
+],
+[
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "exp",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "factorial",
+"signature": "Uniform(1, [Int64])",
+"takes": [
+[
+"Int64"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "file_row_index",
+"signature": "Nullary",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "find_in_set",
+"signature": "OneOf([Exact([Utf8View, Utf8View]), Exact([Utf8, Utf8]), Exact([LargeUtf8, LargeUtf8])])",
+"takes": [
+[
+"Utf8View",
+"Utf8View"
+],
+[
+"Utf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "flatten",
+"signature": "ArraySignature(Array { arguments: [Array], array_coercion: Some(FixedSizedListToList) })",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "floor",
+"signature": "OneOf([Coercible([Exact { desired_type: Decimal, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }]), Uniform(1, [Float64, Float32])])",
+"takes": [
+[
+"Decimal128(38, 10)"
+],
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "from_unixtime",
+"signature": "OneOf([Exact([Int64, Utf8]), Exact([Int64])])",
+"takes": [
+[
+"Int64",
+"Utf8"
+],
+[
+"Int64"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "gcd",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "generate_series",
+"signature": "OneOf([Coercible([Implicit { desired_type: Native(LogicalType(Native(Int64), Int64)), implicit_coercion: ImplicitCoercion { allowed_source_types: [Integer], default_casted_type: Int64 }, encoding_pres",
+"takes": [
+[
+"Int64"
+],
+[
+"Int64",
+"Int64"
+],
+[
+"Int64",
+"Int64",
+"Int64"
+],
+[
+"Date32",
+"Date32",
+"Interval(MonthDayNano)"
+],
+[
+"Date32",
+"Date32",
+"Interval(DayTime)"
+],
+[
+"Date32",
+"Date64",
+"Interval(MonthDayNano)"
+],
+[
+"Date32",
+"Date64",
+"Interval(DayTime)"
+],
+[
+"Date32",
+"Utf8",
+"Interval(MonthDayNano)"
+],
+[
+"Date32",
+"Utf8",
+"Interval(DayTime)"
+],
+[
+"Date32",
+"LargeUtf8",
+"Interval(MonthDayNano)"
+],
+[
+"Date32",
+"LargeUtf8",
+"Interval(DayTime)"
+],
+[
+"Date32",
+"Utf8View",
+"Interval(MonthDayNano)"
+],
+[
+"Date32",
+"Utf8View",
+"Interval(DayTime)"
+],
+[
+"Date64",
+"Date32",
+"Interval(MonthDayNano)"
+],
+[
+"Date64",
+"Date32",
+"Interval(DayTime)"
+],
+[
+"Date64",
+"Date64",
+"Interval(MonthDayNano)"
+],
+[
+"Date64",
+"Date64",
+"Interval(DayTime)"
+],
+[
+"Date64",
+"Utf8",
+"Interval(MonthDayNano)"
+],
+[
+"Date64",
+"Utf8",
+"Interval(DayTime)"
+],
+[
+"Date64",
+"LargeUtf8",
+"Interval(MonthDayNano)"
+],
+[
+"Date64",
+"LargeUtf8",
+"Interval(DayTime)"
+],
+[
+"Date64",
+"Utf8View",
+"Interval(MonthDayNano)"
+],
+[
+"Date64",
+"Utf8View",
+"Interval(DayTime)"
+],
+[
+"Utf8",
+"Date32",
+"Interval(MonthDayNano)"
+],
+[
+"Utf8",
+"Date32",
+"Interval(DayTime)"
+],
+[
+"Utf8",
+"Date64",
+"Interval(MonthDayNano)"
+],
+[
+"Utf8",
+"Date64",
+"Interval(DayTime)"
+],
+[
+"Utf8",
+"Utf8",
+"Interval(MonthDayNano)"
+],
+[
+"Utf8",
+"Utf8",
+"Interval(DayTime)"
+],
+[
+"Utf8",
+"LargeUtf8",
+"Interval(MonthDayNano)"
+],
+[
+"Utf8",
+"LargeUtf8",
+"Interval(DayTime)"
+],
+[
+"Utf8",
+"Utf8View",
+"Interval(MonthDayNano)"
+],
+[
+"Utf8",
+"Utf8View",
+"Interval(DayTime)"
+],
+[
+"LargeUtf8",
+"Date32",
+"Interval(MonthDayNano)"
+],
+[
+"LargeUtf8",
+"Date32",
+"Interval(DayTime)"
+],
+[
+"LargeUtf8",
+"Date64",
+"Interval(MonthDayNano)"
+],
+[
+"LargeUtf8",
+"Date64",
+"Interval(DayTime)"
+],
+[
+"LargeUtf8",
+"Utf8",
+"Interval(MonthDayNano)"
+],
+[
+"LargeUtf8",
+"Utf8",
+"Interval(DayTime)"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Interval(MonthDayNano)"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Interval(DayTime)"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"Interval(MonthDayNano)"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"Interval(DayTime)"
+],
+[
+"Utf8View",
+"Date32",
+"Interval(MonthDayNano)"
+],
+[
+"Utf8View",
+"Date32",
+"Interval(DayTime)"
+],
+[
+"Utf8View",
+"Date64",
+"Interval(MonthDayNano)"
+],
+[
+"Utf8View",
+"Date64",
+"Interval(DayTime)"
+],
+[
+"Utf8View",
+"Utf8",
+"Interval(MonthDayNano)"
+],
+[
+"Utf8View",
+"Utf8",
+"Interval(DayTime)"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"Interval(MonthDayNano)"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"Interval(DayTime)"
+],
+[
+"Utf8View",
+"Utf8View",
+"Interval(MonthDayNano)"
+],
+[
+"Utf8View",
+"Utf8View",
+"Interval(DayTime)"
+],
+[
+"Timestamp(ns)",
+"Timestamp(ns)",
+"Interval(MonthDayNano)"
+],
+[
+"Timestamp(ns)",
+"Timestamp(ns)",
+"Interval(DayTime)"
+],
+[
+"Timestamp(ns)",
+"Timestamp(ns, \"+TZ\")",
+"Interval(MonthDayNano)"
+],
+[
+"Timestamp(ns)",
+"Timestamp(ns, \"+TZ\")",
+"Interval(DayTime)"
+],
+[
+"Timestamp(ns, \"+TZ\")",
+"Timestamp(ns)",
+"Interval(MonthDayNano)"
+],
+[
+"Timestamp(ns, \"+TZ\")",
+"Timestamp(ns)",
+"Interval(DayTime)"
+],
+[
+"Timestamp(ns, \"+TZ\")",
+"Timestamp(ns, \"+TZ\")",
+"Interval(MonthDayNano)"
+],
+[
+"Timestamp(ns, \"+TZ\")",
+"Timestamp(ns, \"+TZ\")",
+"Interval(DayTime)"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "get_field",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "greatest",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "initcap",
+"signature": "Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: true } }])",
+"takes": [
+[
+"Utf8"
+],
+[
+"LargeUtf8"
+],
+[
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "inner_product",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "input_file_name",
+"signature": "Nullary",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "isnan",
+"signature": "Coercible([Exact { desired_type: Numeric, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }])",
+"takes": [
+[
+"Float64"
+],
+[
+"Int64"
+],
+[
+"Decimal128(38, 10)"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "iszero",
+"signature": "Coercible([Exact { desired_type: Numeric, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }])",
+"takes": [
+[
+"Float64"
+],
+[
+"Int64"
+],
+[
+"Decimal128(38, 10)"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "lcm",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "least",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "left",
+"signature": "OneOf([Exact([Utf8View, Int64]), Exact([Utf8, Int64]), Exact([LargeUtf8, Int64])])",
+"takes": [
+[
+"Utf8View",
+"Int64"
+],
+[
+"Utf8",
+"Int64"
+],
+[
+"LargeUtf8",
+"Int64"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "levenshtein",
+"signature": "Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Exact { desired_type: Native(LogicalType(Nat",
+"takes": [
+[
+"Utf8",
+"Utf8"
+],
+[
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "ln",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "log",
+"signature": "OneOf([Coercible([Exact { desired_type: Decimal, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }]), Coercible([Implicit { desired_type: Float, implicit_coercion: ImplicitC",
+"takes": [
+[
+"Decimal128(38, 10)"
+],
+[
+"Float64"
+],
+[
+"Int64"
+],
+[
+"Decimal128(38, 10)"
+],
+[
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+],
+[
+"Float16",
+"Float16"
+],
+[
+"Float32",
+"Float32"
+],
+[
+"Float32",
+"Float16"
+],
+[
+"Float16",
+"Float32"
+],
+[
+"Float16",
+"Float16"
+],
+[
+"Float64",
+"Float64"
+],
+[
+"Float64",
+"Int64"
+],
+[
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Float64"
+],
+[
+"Int64",
+"Int64"
+],
+[
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "log10",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "log2",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "lower",
+"signature": "Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: true } }])",
+"takes": [
+[
+"Utf8"
+],
+[
+"LargeUtf8"
+],
+[
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "lpad",
+"signature": "OneOf([Exact([Utf8View, Int64]), Exact([Utf8View, Int64, Utf8View]), Exact([Utf8View, Int64, Utf8]), Exact([Utf8View, Int64, LargeUtf8]), Exact([Utf8, Int64]), Exact([Utf8, Int64, Utf8View]), Exact([U",
+"takes": [
+[
+"Utf8View",
+"Int64"
+],
+[
+"Utf8View",
+"Int64",
+"Utf8View"
+],
+[
+"Utf8View",
+"Int64",
+"Utf8"
+],
+[
+"Utf8View",
+"Int64",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Int64"
+],
+[
+"Utf8",
+"Int64",
+"Utf8View"
+],
+[
+"Utf8",
+"Int64",
+"Utf8"
+],
+[
+"Utf8",
+"Int64",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Int64"
+],
+[
+"LargeUtf8",
+"Int64",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Int64",
+"Utf8"
+],
+[
+"LargeUtf8",
+"Int64",
+"LargeUtf8"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "ltrim",
+"signature": "OneOf([Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Exact { desired_type: Native(LogicalT",
+"takes": [
+[
+"Utf8",
+"Utf8"
+],
+[
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8View"
+],
+[
+"Utf8"
+],
+[
+"LargeUtf8"
+],
+[
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "make_array",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "make_date",
+"signature": "Coercible([Implicit { desired_type: Native(LogicalType(Native(Int32), Int32)), implicit_coercion: ImplicitCoercion { allowed_source_types: [Integer, Native(LogicalType(Native(String), String))], defau",
+"takes": [
+[
+"Int32",
+"Int32",
+"Int32"
+],
+[
+"Int32",
+"Int32",
+"Int64"
+],
+[
+"Int32",
+"Int32",
+"Utf8"
+],
+[
+"Int32",
+"Int32",
+"LargeUtf8"
+],
+[
+"Int32",
+"Int32",
+"Utf8View"
+],
+[
+"Int32",
+"Int64",
+"Int32"
+],
+[
+"Int32",
+"Int64",
+"Int64"
+],
+[
+"Int32",
+"Int64",
+"Utf8"
+],
+[
+"Int32",
+"Int64",
+"LargeUtf8"
+],
+[
+"Int32",
+"Int64",
+"Utf8View"
+],
+[
+"Int32",
+"Utf8",
+"Int32"
+],
+[
+"Int32",
+"Utf8",
+"Int64"
+],
+[
+"Int32",
+"Utf8",
+"Utf8"
+],
+[
+"Int32",
+"Utf8",
+"LargeUtf8"
+],
+[
+"Int32",
+"Utf8",
+"Utf8View"
+],
+[
+"Int32",
+"LargeUtf8",
+"Int32"
+],
+[
+"Int32",
+"LargeUtf8",
+"Int64"
+],
+[
+"Int32",
+"LargeUtf8",
+"Utf8"
+],
+[
+"Int32",
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"Int32",
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Int32",
+"Utf8View",
+"Int32"
+],
+[
+"Int32",
+"Utf8View",
+"Int64"
+],
+[
+"Int32",
+"Utf8View",
+"Utf8"
+],
+[
+"Int32",
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Int32",
+"Utf8View",
+"Utf8View"
+],
+[
+"Int64",
+"Int32",
+"Int32"
+],
+[
+"Int64",
+"Int32",
+"Int64"
+],
+[
+"Int64",
+"Int32",
+"Utf8"
+],
+[
+"Int64",
+"Int32",
+"LargeUtf8"
+],
+[
+"Int64",
+"Int32",
+"Utf8View"
+],
+[
+"Int64",
+"Int64",
+"Int32"
+],
+[
+"Int64",
+"Int64",
+"Int64"
+],
+[
+"Int64",
+"Int64",
+"Utf8"
+],
+[
+"Int64",
+"Int64",
+"LargeUtf8"
+],
+[
+"Int64",
+"Int64",
+"Utf8View"
+],
+[
+"Int64",
+"Utf8",
+"Int32"
+],
+[
+"Int64",
+"Utf8",
+"Int64"
+],
+[
+"Int64",
+"Utf8",
+"Utf8"
+],
+[
+"Int64",
+"Utf8",
+"LargeUtf8"
+],
+[
+"Int64",
+"Utf8",
+"Utf8View"
+],
+[
+"Int64",
+"LargeUtf8",
+"Int32"
+],
+[
+"Int64",
+"LargeUtf8",
+"Int64"
+],
+[
+"Int64",
+"LargeUtf8",
+"Utf8"
+],
+[
+"Int64",
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"Int64",
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Int64",
+"Utf8View",
+"Int32"
+],
+[
+"Int64",
+"Utf8View",
+"Int64"
+],
+[
+"Int64",
+"Utf8View",
+"Utf8"
+],
+[
+"Int64",
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Int64",
+"Utf8View",
+"Utf8View"
+],
+[
+"Utf8",
+"Int32",
+"Int32"
+],
+[
+"Utf8",
+"Int32",
+"Int64"
+],
+[
+"Utf8",
+"Int32",
+"Utf8"
+],
+[
+"Utf8",
+"Int32",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Int32",
+"Utf8View"
+],
+[
+"Utf8",
+"Int64",
+"Int32"
+],
+[
+"Utf8",
+"Int64",
+"Int64"
+],
+[
+"Utf8",
+"Int64",
+"Utf8"
+],
+[
+"Utf8",
+"Int64",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Int64",
+"Utf8View"
+],
+[
+"Utf8",
+"Utf8",
+"Int32"
+],
+[
+"Utf8",
+"Utf8",
+"Int64"
+],
+[
+"Utf8",
+"Utf8",
+"Utf8"
+],
+[
+"Utf8",
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8",
+"Utf8View"
+],
+[
+"Utf8",
+"LargeUtf8",
+"Int32"
+],
+[
+"Utf8",
+"LargeUtf8",
+"Int64"
+],
+[
+"Utf8",
+"LargeUtf8",
+"Utf8"
+],
+[
+"Utf8",
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8",
+"Utf8View",
+"Int32"
+],
+[
+"Utf8",
+"Utf8View",
+"Int64"
+],
+[
+"Utf8",
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8",
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8View",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Int32",
+"Int32"
+],
+[
+"LargeUtf8",
+"Int32",
+"Int64"
+],
+[
+"LargeUtf8",
+"Int32",
+"Utf8"
+],
+[
+"LargeUtf8",
+"Int32",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Int32",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Int64",
+"Int32"
+],
+[
+"LargeUtf8",
+"Int64",
+"Int64"
+],
+[
+"LargeUtf8",
+"Int64",
+"Utf8"
+],
+[
+"LargeUtf8",
+"Int64",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Int64",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8",
+"Int32"
+],
+[
+"LargeUtf8",
+"Utf8",
+"Int64"
+],
+[
+"LargeUtf8",
+"Utf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"Utf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Int32"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Int64"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"Int32"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"Int64"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"Utf8"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"Utf8View"
+],
+[
+"Utf8View",
+"Int32",
+"Int32"
+],
+[
+"Utf8View",
+"Int32",
+"Int64"
+],
+[
+"Utf8View",
+"Int32",
+"Utf8"
+],
+[
+"Utf8View",
+"Int32",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Int32",
+"Utf8View"
+],
+[
+"Utf8View",
+"Int64",
+"Int32"
+],
+[
+"Utf8View",
+"Int64",
+"Int64"
+],
+[
+"Utf8View",
+"Int64",
+"Utf8"
+],
+[
+"Utf8View",
+"Int64",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Int64",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8",
+"Int32"
+],
+[
+"Utf8View",
+"Utf8",
+"Int64"
+],
+[
+"Utf8View",
+"Utf8",
+"Utf8"
+],
+[
+"Utf8View",
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"Int32"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"Int64"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"Utf8"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8View",
+"Int32"
+],
+[
+"Utf8View",
+"Utf8View",
+"Int64"
+],
+[
+"Utf8View",
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8View",
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8View",
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "make_time",
+"signature": "Coercible([Implicit { desired_type: Native(LogicalType(Native(Int32), Int32)), implicit_coercion: ImplicitCoercion { allowed_source_types: [Integer, Native(LogicalType(Native(String), String))], defau",
+"takes": [
+[
+"Int32",
+"Int32",
+"Int32"
+],
+[
+"Int32",
+"Int32",
+"Int64"
+],
+[
+"Int32",
+"Int32",
+"Utf8"
+],
+[
+"Int32",
+"Int32",
+"LargeUtf8"
+],
+[
+"Int32",
+"Int32",
+"Utf8View"
+],
+[
+"Int32",
+"Int64",
+"Int32"
+],
+[
+"Int32",
+"Int64",
+"Int64"
+],
+[
+"Int32",
+"Int64",
+"Utf8"
+],
+[
+"Int32",
+"Int64",
+"LargeUtf8"
+],
+[
+"Int32",
+"Int64",
+"Utf8View"
+],
+[
+"Int32",
+"Utf8",
+"Int32"
+],
+[
+"Int32",
+"Utf8",
+"Int64"
+],
+[
+"Int32",
+"Utf8",
+"Utf8"
+],
+[
+"Int32",
+"Utf8",
+"LargeUtf8"
+],
+[
+"Int32",
+"Utf8",
+"Utf8View"
+],
+[
+"Int32",
+"LargeUtf8",
+"Int32"
+],
+[
+"Int32",
+"LargeUtf8",
+"Int64"
+],
+[
+"Int32",
+"LargeUtf8",
+"Utf8"
+],
+[
+"Int32",
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"Int32",
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Int32",
+"Utf8View",
+"Int32"
+],
+[
+"Int32",
+"Utf8View",
+"Int64"
+],
+[
+"Int32",
+"Utf8View",
+"Utf8"
+],
+[
+"Int32",
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Int32",
+"Utf8View",
+"Utf8View"
+],
+[
+"Int64",
+"Int32",
+"Int32"
+],
+[
+"Int64",
+"Int32",
+"Int64"
+],
+[
+"Int64",
+"Int32",
+"Utf8"
+],
+[
+"Int64",
+"Int32",
+"LargeUtf8"
+],
+[
+"Int64",
+"Int32",
+"Utf8View"
+],
+[
+"Int64",
+"Int64",
+"Int32"
+],
+[
+"Int64",
+"Int64",
+"Int64"
+],
+[
+"Int64",
+"Int64",
+"Utf8"
+],
+[
+"Int64",
+"Int64",
+"LargeUtf8"
+],
+[
+"Int64",
+"Int64",
+"Utf8View"
+],
+[
+"Int64",
+"Utf8",
+"Int32"
+],
+[
+"Int64",
+"Utf8",
+"Int64"
+],
+[
+"Int64",
+"Utf8",
+"Utf8"
+],
+[
+"Int64",
+"Utf8",
+"LargeUtf8"
+],
+[
+"Int64",
+"Utf8",
+"Utf8View"
+],
+[
+"Int64",
+"LargeUtf8",
+"Int32"
+],
+[
+"Int64",
+"LargeUtf8",
+"Int64"
+],
+[
+"Int64",
+"LargeUtf8",
+"Utf8"
+],
+[
+"Int64",
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"Int64",
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Int64",
+"Utf8View",
+"Int32"
+],
+[
+"Int64",
+"Utf8View",
+"Int64"
+],
+[
+"Int64",
+"Utf8View",
+"Utf8"
+],
+[
+"Int64",
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Int64",
+"Utf8View",
+"Utf8View"
+],
+[
+"Utf8",
+"Int32",
+"Int32"
+],
+[
+"Utf8",
+"Int32",
+"Int64"
+],
+[
+"Utf8",
+"Int32",
+"Utf8"
+],
+[
+"Utf8",
+"Int32",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Int32",
+"Utf8View"
+],
+[
+"Utf8",
+"Int64",
+"Int32"
+],
+[
+"Utf8",
+"Int64",
+"Int64"
+],
+[
+"Utf8",
+"Int64",
+"Utf8"
+],
+[
+"Utf8",
+"Int64",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Int64",
+"Utf8View"
+],
+[
+"Utf8",
+"Utf8",
+"Int32"
+],
+[
+"Utf8",
+"Utf8",
+"Int64"
+],
+[
+"Utf8",
+"Utf8",
+"Utf8"
+],
+[
+"Utf8",
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8",
+"Utf8View"
+],
+[
+"Utf8",
+"LargeUtf8",
+"Int32"
+],
+[
+"Utf8",
+"LargeUtf8",
+"Int64"
+],
+[
+"Utf8",
+"LargeUtf8",
+"Utf8"
+],
+[
+"Utf8",
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8",
+"Utf8View",
+"Int32"
+],
+[
+"Utf8",
+"Utf8View",
+"Int64"
+],
+[
+"Utf8",
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8",
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8View",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Int32",
+"Int32"
+],
+[
+"LargeUtf8",
+"Int32",
+"Int64"
+],
+[
+"LargeUtf8",
+"Int32",
+"Utf8"
+],
+[
+"LargeUtf8",
+"Int32",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Int32",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Int64",
+"Int32"
+],
+[
+"LargeUtf8",
+"Int64",
+"Int64"
+],
+[
+"LargeUtf8",
+"Int64",
+"Utf8"
+],
+[
+"LargeUtf8",
+"Int64",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Int64",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8",
+"Int32"
+],
+[
+"LargeUtf8",
+"Utf8",
+"Int64"
+],
+[
+"LargeUtf8",
+"Utf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"Utf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Int32"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Int64"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"Int32"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"Int64"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"Utf8"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"Utf8View"
+],
+[
+"Utf8View",
+"Int32",
+"Int32"
+],
+[
+"Utf8View",
+"Int32",
+"Int64"
+],
+[
+"Utf8View",
+"Int32",
+"Utf8"
+],
+[
+"Utf8View",
+"Int32",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Int32",
+"Utf8View"
+],
+[
+"Utf8View",
+"Int64",
+"Int32"
+],
+[
+"Utf8View",
+"Int64",
+"Int64"
+],
+[
+"Utf8View",
+"Int64",
+"Utf8"
+],
+[
+"Utf8View",
+"Int64",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Int64",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8",
+"Int32"
+],
+[
+"Utf8View",
+"Utf8",
+"Int64"
+],
+[
+"Utf8View",
+"Utf8",
+"Utf8"
+],
+[
+"Utf8View",
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"Int32"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"Int64"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"Utf8"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8View",
+"Int32"
+],
+[
+"Utf8View",
+"Utf8View",
+"Int64"
+],
+[
+"Utf8View",
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8View",
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8View",
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "map",
+"signature": "VariadicAny",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "map_entries",
+"signature": "ArraySignature(MapArray)",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "map_extract",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "map_keys",
+"signature": "ArraySignature(MapArray)",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "map_values",
+"signature": "ArraySignature(MapArray)",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "named_struct",
+"signature": "VariadicAny",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "nanvl",
+"signature": "OneOf([Coercible([Implicit { desired_type: Native(LogicalType(Native(Float64), Float64)), implicit_coercion: ImplicitCoercion { allowed_source_types: [Integer, Decimal], default_casted_type: Float64 }",
+"takes": [
+[
+"Float64",
+"Float64"
+],
+[
+"Float64",
+"Int64"
+],
+[
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Float64"
+],
+[
+"Int64",
+"Int64"
+],
+[
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+],
+[
+"Float64",
+"Float64"
+],
+[
+"Float64",
+"Int64"
+],
+[
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Float64"
+],
+[
+"Int64",
+"Int64"
+],
+[
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+],
+[
+"Float16",
+"Float16"
+],
+[
+"Float32",
+"Float32"
+],
+[
+"Float64",
+"Float64"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "now",
+"signature": "Nullary",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "nullif",
+"signature": "Comparable(2)",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "nvl",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "nvl2",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "octet_length",
+"signature": "OneOf([Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: true } }]), Coercible([Exact { desired_type: Bin",
+"takes": [
+[
+"Utf8"
+],
+[
+"LargeUtf8"
+],
+[
+"Utf8View"
+],
+[
+"Binary"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "overlay",
+"signature": "OneOf([Exact([Utf8View, Utf8View, Int64, Int64]), Exact([Utf8, Utf8, Int64, Int64]), Exact([LargeUtf8, LargeUtf8, Int64, Int64]), Exact([Utf8View, Utf8View, Int64]), Exact([Utf8, Utf8, Int64]), Exact(",
+"takes": [
+[
+"Utf8View",
+"Utf8View",
+"Int64",
+"Int64"
+],
+[
+"Utf8",
+"Utf8",
+"Int64",
+"Int64"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Int64",
+"Int64"
+],
+[
+"Utf8View",
+"Utf8View",
+"Int64"
+],
+[
+"Utf8",
+"Utf8",
+"Int64"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Int64"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "pi",
+"signature": "Nullary",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "power",
+"signature": "Coercible([Implicit { desired_type: Native(LogicalType(Native(Float64), Float64)), implicit_coercion: ImplicitCoercion { allowed_source_types: [Numeric], default_casted_type: Float64 }, encoding_prese",
+"takes": [
+[
+"Float64",
+"Float64"
+],
+[
+"Float64",
+"Int64"
+],
+[
+"Float64",
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Float64"
+],
+[
+"Int64",
+"Int64"
+],
+[
+"Int64",
+"Decimal128(38, 10)"
+],
+[
+"Decimal128(38, 10)",
+"Float64"
+],
+[
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Decimal128(38, 10)"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "radians",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "random",
+"signature": "Nullary",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "range",
+"signature": "OneOf([Coercible([Implicit { desired_type: Native(LogicalType(Native(Int64), Int64)), implicit_coercion: ImplicitCoercion { allowed_source_types: [Integer], default_casted_type: Int64 }, encoding_pres",
+"takes": [
+[
+"Int64"
+],
+[
+"Int64",
+"Int64"
+],
+[
+"Int64",
+"Int64",
+"Int64"
+],
+[
+"Date32",
+"Date32",
+"Interval(MonthDayNano)"
+],
+[
+"Date32",
+"Date32",
+"Interval(DayTime)"
+],
+[
+"Date32",
+"Date64",
+"Interval(MonthDayNano)"
+],
+[
+"Date32",
+"Date64",
+"Interval(DayTime)"
+],
+[
+"Date32",
+"Utf8",
+"Interval(MonthDayNano)"
+],
+[
+"Date32",
+"Utf8",
+"Interval(DayTime)"
+],
+[
+"Date32",
+"LargeUtf8",
+"Interval(MonthDayNano)"
+],
+[
+"Date32",
+"LargeUtf8",
+"Interval(DayTime)"
+],
+[
+"Date32",
+"Utf8View",
+"Interval(MonthDayNano)"
+],
+[
+"Date32",
+"Utf8View",
+"Interval(DayTime)"
+],
+[
+"Date64",
+"Date32",
+"Interval(MonthDayNano)"
+],
+[
+"Date64",
+"Date32",
+"Interval(DayTime)"
+],
+[
+"Date64",
+"Date64",
+"Interval(MonthDayNano)"
+],
+[
+"Date64",
+"Date64",
+"Interval(DayTime)"
+],
+[
+"Date64",
+"Utf8",
+"Interval(MonthDayNano)"
+],
+[
+"Date64",
+"Utf8",
+"Interval(DayTime)"
+],
+[
+"Date64",
+"LargeUtf8",
+"Interval(MonthDayNano)"
+],
+[
+"Date64",
+"LargeUtf8",
+"Interval(DayTime)"
+],
+[
+"Date64",
+"Utf8View",
+"Interval(MonthDayNano)"
+],
+[
+"Date64",
+"Utf8View",
+"Interval(DayTime)"
+],
+[
+"Utf8",
+"Date32",
+"Interval(MonthDayNano)"
+],
+[
+"Utf8",
+"Date32",
+"Interval(DayTime)"
+],
+[
+"Utf8",
+"Date64",
+"Interval(MonthDayNano)"
+],
+[
+"Utf8",
+"Date64",
+"Interval(DayTime)"
+],
+[
+"Utf8",
+"Utf8",
+"Interval(MonthDayNano)"
+],
+[
+"Utf8",
+"Utf8",
+"Interval(DayTime)"
+],
+[
+"Utf8",
+"LargeUtf8",
+"Interval(MonthDayNano)"
+],
+[
+"Utf8",
+"LargeUtf8",
+"Interval(DayTime)"
+],
+[
+"Utf8",
+"Utf8View",
+"Interval(MonthDayNano)"
+],
+[
+"Utf8",
+"Utf8View",
+"Interval(DayTime)"
+],
+[
+"LargeUtf8",
+"Date32",
+"Interval(MonthDayNano)"
+],
+[
+"LargeUtf8",
+"Date32",
+"Interval(DayTime)"
+],
+[
+"LargeUtf8",
+"Date64",
+"Interval(MonthDayNano)"
+],
+[
+"LargeUtf8",
+"Date64",
+"Interval(DayTime)"
+],
+[
+"LargeUtf8",
+"Utf8",
+"Interval(MonthDayNano)"
+],
+[
+"LargeUtf8",
+"Utf8",
+"Interval(DayTime)"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Interval(MonthDayNano)"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Interval(DayTime)"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"Interval(MonthDayNano)"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"Interval(DayTime)"
+],
+[
+"Utf8View",
+"Date32",
+"Interval(MonthDayNano)"
+],
+[
+"Utf8View",
+"Date32",
+"Interval(DayTime)"
+],
+[
+"Utf8View",
+"Date64",
+"Interval(MonthDayNano)"
+],
+[
+"Utf8View",
+"Date64",
+"Interval(DayTime)"
+],
+[
+"Utf8View",
+"Utf8",
+"Interval(MonthDayNano)"
+],
+[
+"Utf8View",
+"Utf8",
+"Interval(DayTime)"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"Interval(MonthDayNano)"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"Interval(DayTime)"
+],
+[
+"Utf8View",
+"Utf8View",
+"Interval(MonthDayNano)"
+],
+[
+"Utf8View",
+"Utf8View",
+"Interval(DayTime)"
+],
+[
+"Timestamp(ns)",
+"Timestamp(ns)",
+"Interval(MonthDayNano)"
+],
+[
+"Timestamp(ns)",
+"Timestamp(ns)",
+"Interval(DayTime)"
+],
+[
+"Timestamp(ns)",
+"Timestamp(ns, \"+TZ\")",
+"Interval(MonthDayNano)"
+],
+[
+"Timestamp(ns)",
+"Timestamp(ns, \"+TZ\")",
+"Interval(DayTime)"
+],
+[
+"Timestamp(ns, \"+TZ\")",
+"Timestamp(ns)",
+"Interval(MonthDayNano)"
+],
+[
+"Timestamp(ns, \"+TZ\")",
+"Timestamp(ns)",
+"Interval(DayTime)"
+],
+[
+"Timestamp(ns, \"+TZ\")",
+"Timestamp(ns, \"+TZ\")",
+"Interval(MonthDayNano)"
+],
+[
+"Timestamp(ns, \"+TZ\")",
+"Timestamp(ns, \"+TZ\")",
+"Interval(DayTime)"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "regexp_count",
+"signature": "OneOf([Uniform(2, [Utf8View, LargeUtf8, Utf8]), Exact([Utf8View, Utf8View, Int64]), Exact([LargeUtf8, LargeUtf8, Int64]), Exact([Utf8, Utf8, Int64]), Exact([Utf8View, Utf8View, Int64, Utf8View]), Exac",
+"takes": [
+[
+"Utf8View",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8"
+],
+[
+"Utf8View",
+"Utf8View",
+"Int64"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Int64"
+],
+[
+"Utf8",
+"Utf8",
+"Int64"
+],
+[
+"Utf8View",
+"Utf8View",
+"Int64",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Int64",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8",
+"Int64",
+"Utf8"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "regexp_instr",
+"signature": "OneOf([Uniform(2, [Utf8View, LargeUtf8, Utf8]), Exact([Utf8View, Utf8View, Int64]), Exact([LargeUtf8, LargeUtf8, Int64]), Exact([Utf8, Utf8, Int64]), Exact([Utf8View, Utf8View, Int64, Int64]), Exact([",
+"takes": [
+[
+"Utf8View",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8"
+],
+[
+"Utf8View",
+"Utf8View",
+"Int64"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Int64"
+],
+[
+"Utf8",
+"Utf8",
+"Int64"
+],
+[
+"Utf8View",
+"Utf8View",
+"Int64",
+"Int64"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Int64",
+"Int64"
+],
+[
+"Utf8",
+"Utf8",
+"Int64",
+"Int64"
+],
+[
+"Utf8View",
+"Utf8View",
+"Int64",
+"Int64",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Int64",
+"Int64",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8",
+"Int64",
+"Int64",
+"Utf8"
+],
+[
+"Utf8View",
+"Utf8View",
+"Int64",
+"Int64",
+"Utf8View",
+"Int64"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Int64",
+"Int64",
+"LargeUtf8",
+"Int64"
+],
+[
+"Utf8",
+"Utf8",
+"Int64",
+"Int64",
+"Utf8",
+"Int64"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "regexp_like",
+"signature": "OneOf([Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Exact { desired_type: Native(LogicalT",
+"takes": [
+[
+"Utf8",
+"Utf8"
+],
+[
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8View"
+],
+[
+"Utf8",
+"Utf8",
+"Utf8"
+],
+[
+"Utf8",
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8",
+"Utf8View"
+],
+[
+"Utf8",
+"LargeUtf8",
+"Utf8"
+],
+[
+"Utf8",
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8",
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8",
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8View",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"Utf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"Utf8"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8",
+"Utf8"
+],
+[
+"Utf8View",
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"Utf8"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8View",
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8View",
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "regexp_match",
+"signature": "OneOf([Exact([Utf8View, Utf8View]), Exact([Utf8, Utf8]), Exact([LargeUtf8, LargeUtf8]), Exact([Utf8View, Utf8View, Utf8View]), Exact([Utf8, Utf8, Utf8]), Exact([LargeUtf8, LargeUtf8, LargeUtf8])])",
+"takes": [
+[
+"Utf8View",
+"Utf8View"
+],
+[
+"Utf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8View",
+"Utf8View"
+],
+[
+"Utf8",
+"Utf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"LargeUtf8"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "regexp_replace",
+"signature": "UserDefined",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "repeat",
+"signature": "Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Implicit { desired_type: Native(LogicalType(",
+"takes": [
+[
+"Utf8",
+"Int64"
+],
+[
+"LargeUtf8",
+"Int64"
+],
+[
+"Utf8View",
+"Int64"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "replace",
+"signature": "Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Exact { desired_type: Native(LogicalType(Nat",
+"takes": [
+[
+"Utf8",
+"Utf8",
+"Utf8"
+],
+[
+"Utf8",
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8",
+"Utf8View"
+],
+[
+"Utf8",
+"LargeUtf8",
+"Utf8"
+],
+[
+"Utf8",
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8",
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8",
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8View",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"Utf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"Utf8"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8",
+"Utf8"
+],
+[
+"Utf8View",
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"Utf8"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8View",
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8View",
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "reverse",
+"signature": "Coercible([Implicit { desired_type: Native(LogicalType(Native(String), String)), implicit_coercion: ImplicitCoercion { allowed_source_types: [Any], default_casted_type: String }, encoding_preservation",
+"takes": [
+[
+"Utf8"
+],
+[
+"LargeUtf8"
+],
+[
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "right",
+"signature": "OneOf([Exact([Utf8View, Int64]), Exact([Utf8, Int64]), Exact([LargeUtf8, Int64])])",
+"takes": [
+[
+"Utf8View",
+"Int64"
+],
+[
+"Utf8",
+"Int64"
+],
+[
+"LargeUtf8",
+"Int64"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "round",
+"signature": "OneOf([Coercible([Exact { desired_type: Decimal, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Implicit { desired_type: Native(LogicalType(Native(Int32), Int32)), impli",
+"takes": [
+[
+"Decimal128(38, 10)",
+"Int32"
+],
+[
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Decimal128(38, 10)"
+],
+[
+"Int64",
+"Int32"
+],
+[
+"Int64",
+"Int64"
+],
+[
+"Int64"
+],
+[
+"Float32",
+"Int32"
+],
+[
+"Float32",
+"Int64"
+],
+[
+"Float32"
+],
+[
+"Float64",
+"Int32"
+],
+[
+"Float64",
+"Int64"
+],
+[
+"Int64",
+"Int32"
+],
+[
+"Int64",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Int32"
+],
+[
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Float64"
+],
+[
+"Int64"
+],
+[
+"Decimal128(38, 10)"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "rpad",
+"signature": "OneOf([Exact([Utf8View, Int64]), Exact([Utf8View, Int64, Utf8View]), Exact([Utf8View, Int64, Utf8]), Exact([Utf8View, Int64, LargeUtf8]), Exact([Utf8, Int64]), Exact([Utf8, Int64, Utf8View]), Exact([U",
+"takes": [
+[
+"Utf8View",
+"Int64"
+],
+[
+"Utf8View",
+"Int64",
+"Utf8View"
+],
+[
+"Utf8View",
+"Int64",
+"Utf8"
+],
+[
+"Utf8View",
+"Int64",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Int64"
+],
+[
+"Utf8",
+"Int64",
+"Utf8View"
+],
+[
+"Utf8",
+"Int64",
+"Utf8"
+],
+[
+"Utf8",
+"Int64",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Int64"
+],
+[
+"LargeUtf8",
+"Int64",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Int64",
+"Utf8"
+],
+[
+"LargeUtf8",
+"Int64",
+"LargeUtf8"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "rtrim",
+"signature": "OneOf([Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Exact { desired_type: Native(LogicalT",
+"takes": [
+[
+"Utf8",
+"Utf8"
+],
+[
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8View"
+],
+[
+"Utf8"
+],
+[
+"LargeUtf8"
+],
+[
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "signum",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "sin",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "sinh",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "split_part",
+"signature": "Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Exact { desired_type: Native(LogicalType(Nat",
+"takes": [
+[
+"Utf8",
+"Utf8",
+"Int64"
+],
+[
+"Utf8",
+"LargeUtf8",
+"Int64"
+],
+[
+"Utf8",
+"Utf8View",
+"Int64"
+],
+[
+"LargeUtf8",
+"Utf8",
+"Int64"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Int64"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"Int64"
+],
+[
+"Utf8View",
+"Utf8",
+"Int64"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"Int64"
+],
+[
+"Utf8View",
+"Utf8View",
+"Int64"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "sqrt",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "starts_with",
+"signature": "Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Exact { desired_type: Native(LogicalType(Nat",
+"takes": [
+[
+"Utf8",
+"Utf8"
+],
+[
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "string_to_array",
+"signature": "OneOf([Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Exact { desired_type: Native(LogicalT",
+"takes": [
+[
+"Utf8",
+"Utf8"
+],
+[
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8View"
+],
+[
+"Utf8",
+"Utf8",
+"Utf8"
+],
+[
+"Utf8",
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8",
+"Utf8View"
+],
+[
+"Utf8",
+"LargeUtf8",
+"Utf8"
+],
+[
+"Utf8",
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8",
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8",
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8View",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"Utf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"Utf8"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8View",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8",
+"Utf8"
+],
+[
+"Utf8View",
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"Utf8"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8View",
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8View",
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "strpos",
+"signature": "Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Exact { desired_type: Native(LogicalType(Nat",
+"takes": [
+[
+"Utf8",
+"Utf8"
+],
+[
+"Utf8",
+"LargeUtf8"
+],
+[
+"Utf8",
+"Utf8View"
+],
+[
+"LargeUtf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"LargeUtf8"
+],
+[
+"LargeUtf8",
+"Utf8View"
+],
+[
+"Utf8View",
+"Utf8"
+],
+[
+"Utf8View",
+"LargeUtf8"
+],
+[
+"Utf8View",
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "struct",
+"signature": "VariadicAny",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "substr",
+"signature": "OneOf([Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: true } }, Implicit { desired_type: Native(Logica",
+"takes": [
+[
+"Utf8",
+"Int64"
+],
+[
+"Utf8",
+"Int32"
+],
+[
+"LargeUtf8",
+"Int64"
+],
+[
+"LargeUtf8",
+"Int32"
+],
+[
+"Utf8View",
+"Int64"
+],
+[
+"Utf8View",
+"Int32"
+],
+[
+"Utf8",
+"Int64",
+"Int64"
+],
+[
+"Utf8",
+"Int64",
+"Int32"
+],
+[
+"Utf8",
+"Int32",
+"Int64"
+],
+[
+"Utf8",
+"Int32",
+"Int32"
+],
+[
+"LargeUtf8",
+"Int64",
+"Int64"
+],
+[
+"LargeUtf8",
+"Int64",
+"Int32"
+],
+[
+"LargeUtf8",
+"Int32",
+"Int64"
+],
+[
+"LargeUtf8",
+"Int32",
+"Int32"
+],
+[
+"Utf8View",
+"Int64",
+"Int64"
+],
+[
+"Utf8View",
+"Int64",
+"Int32"
+],
+[
+"Utf8View",
+"Int32",
+"Int64"
+],
+[
+"Utf8View",
+"Int32",
+"Int32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "substr_index",
+"signature": "OneOf([Exact([Utf8View, Utf8View, Int64]), Exact([Utf8, Utf8, Int64]), Exact([LargeUtf8, LargeUtf8, Int64])])",
+"takes": [
+[
+"Utf8View",
+"Utf8View",
+"Int64"
+],
+[
+"Utf8",
+"Utf8",
+"Int64"
+],
+[
+"LargeUtf8",
+"LargeUtf8",
+"Int64"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "tan",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "tanh",
+"signature": "Uniform(1, [Float64, Float32])",
+"takes": [
+[
+"Float64"
+],
+[
+"Float32"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "timezone",
+"signature": "Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Exact { desired_type: Any, encoding_preserva",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "to_char",
+"signature": "OneOf([Exact([Date32, Utf8]), Exact([Date64, Utf8]), Exact([Time64(Nanosecond), Utf8]), Exact([Time64(Microsecond), Utf8]), Exact([Time32(Millisecond), Utf8]), Exact([Time32(Second), Utf8]), Exact([Ti",
+"takes": [
+[
+"Date32",
+"Utf8"
+],
+[
+"Date64",
+"Utf8"
+],
+[
+"Time64(ns)",
+"Utf8"
+],
+[
+"Time64(\u00b5s)",
+"Utf8"
+],
+[
+"Time32(ms)",
+"Utf8"
+],
+[
+"Time32(s)",
+"Utf8"
+],
+[
+"Timestamp(ns, \"+TZ\")",
+"Utf8"
+],
+[
+"Timestamp(ns)",
+"Utf8"
+],
+[
+"Timestamp(\u00b5s, \"+TZ\")",
+"Utf8"
+],
+[
+"Timestamp(\u00b5s)",
+"Utf8"
+],
+[
+"Timestamp(ms, \"+TZ\")",
+"Utf8"
+],
+[
+"Timestamp(ms)",
+"Utf8"
+],
+[
+"Timestamp(s, \"+TZ\")",
+"Utf8"
+],
+[
+"Timestamp(s)",
+"Utf8"
+],
+[
+"Duration(ns)",
+"Utf8"
+],
+[
+"Duration(\u00b5s)",
+"Utf8"
+],
+[
+"Duration(ms)",
+"Utf8"
+],
+[
+"Duration(s)",
+"Utf8"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "to_date",
+"signature": "VariadicAny",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "to_hex",
+"signature": "Coercible([Exact { desired_type: Integer, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }])",
+"takes": [
+[
+"Int64"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "to_local_time",
+"signature": "Coercible([Exact { desired_type: Timestamp, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }])",
+"takes": [
+[
+"Timestamp(ns)"
+],
+[
+"Timestamp(ns, \"+TZ\")"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "to_time",
+"signature": "VariadicAny",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "to_timestamp",
+"signature": "VariadicAny",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "to_timestamp_micros",
+"signature": "VariadicAny",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "to_timestamp_millis",
+"signature": "VariadicAny",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "to_timestamp_nanos",
+"signature": "VariadicAny",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "to_timestamp_seconds",
+"signature": "VariadicAny",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "to_unixtime",
+"signature": "VariadicAny",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "translate",
+"signature": "OneOf([Exact([Utf8View, Utf8, Utf8]), Exact([Utf8, Utf8, Utf8]), Exact([LargeUtf8, Utf8, Utf8])])",
+"takes": [
+[
+"Utf8View",
+"Utf8",
+"Utf8"
+],
+[
+"Utf8",
+"Utf8",
+"Utf8"
+],
+[
+"LargeUtf8",
+"Utf8",
+"Utf8"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "trunc",
+"signature": "OneOf([Coercible([Exact { desired_type: Decimal, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Implicit { desired_type: Native(LogicalType(Native(Int64), Int64)), impli",
+"takes": [
+[
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Decimal128(38, 10)"
+],
+[
+"Float32",
+"Int64"
+],
+[
+"Float32"
+],
+[
+"Float64",
+"Int64"
+],
+[
+"Int64",
+"Int64"
+],
+[
+"Decimal128(38, 10)",
+"Int64"
+],
+[
+"Float64"
+],
+[
+"Int64"
+],
+[
+"Decimal128(38, 10)"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "try_cast_to_type",
+"signature": "Coercible([Exact { desired_type: Any, encoding_preservation: EncodingPreservation { preserve_dictionary: false } }, Exact { desired_type: Any, encoding_preservation: EncodingPreservation { preserve_di",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "union_extract",
+"signature": "Any(2)",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "union_tag",
+"signature": "Any(1)",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "upper",
+"signature": "Coercible([Exact { desired_type: Native(LogicalType(Native(String), String)), encoding_preservation: EncodingPreservation { preserve_dictionary: true } }])",
+"takes": [
+[
+"Utf8"
+],
+[
+"LargeUtf8"
+],
+[
+"Utf8View"
+]
+]
+},
+{
+"kind": "scalar",
+"name": "uuid",
+"signature": "Nullary",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "version",
+"signature": "Nullary",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "with_metadata",
+"signature": "VariadicAny",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "word_any",
+"signature": "Any(2)",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "word_pattern",
+"signature": "Any(2)",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "word_phrase",
+"signature": "Any(2)",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "word_prefix",
+"signature": "Any(2)",
+"takes": []
+},
+{
+"kind": "scalar",
+"name": "word_terms",
+"signature": "Any(2)",
+"takes": []
+},
+{
+"kind": "table",
+"name": "generate_series",
+"signature": "",
+"takes": []
+},
+{
+"kind": "table",
+"name": "range",
+"signature": "",
+"takes": []
+},
+{
+"kind": "window",
+"name": "cume_dist",
+"signature": "Nullary",
+"takes": []
+},
+{
+"kind": "window",
+"name": "dense_rank",
+"signature": "Nullary",
+"takes": []
+},
+{
+"kind": "window",
+"name": "first_value",
+"signature": "OneOf([Any(1), Any(2)])",
+"takes": []
+},
+{
+"kind": "window",
+"name": "lag",
+"signature": "OneOf([Any(1), Any(2), Any(3)])",
+"takes": []
+},
+{
+"kind": "window",
+"name": "last_value",
+"signature": "OneOf([Any(1), Any(2)])",
+"takes": []
+},
+{
+"kind": "window",
+"name": "lead",
+"signature": "OneOf([Any(1), Any(2), Any(3)])",
+"takes": []
+},
+{
+"kind": "window",
+"name": "nth_value",
+"signature": "OneOf([Any(1), Any(2)])",
+"takes": []
+},
+{
+"kind": "window",
+"name": "ntile",
+"signature": "Uniform(1, [UInt64, UInt32, UInt16, UInt8, Int64, Int32, Int16, Int8])",
+"takes": [
+[
+"UInt64"
+],
+[
+"UInt32"
+],
+[
+"UInt16"
+],
+[
+"UInt8"
+],
+[
+"Int64"
+],
+[
+"Int32"
+],
+[
+"Int16"
+],
+[
+"Int8"
+]
+]
+},
+{
+"kind": "window",
+"name": "percent_rank",
+"signature": "Nullary",
+"takes": []
+},
+{
+"kind": "window",
+"name": "rank",
+"signature": "Nullary",
+"takes": []
+},
+{
+"kind": "window",
+"name": "row_number",
+"signature": "Nullary",
+"takes": []
+}
+],
+"messages": {
+"AnyValue": [
+{
+"name": "string_value",
+"number": 1,
+"repeated": false,
+"type": "string"
+},
+{
+"name": "bool_value",
+"number": 2,
+"repeated": false,
+"type": "bool"
+},
+{
+"name": "int_value",
+"number": 3,
+"repeated": false,
+"type": "int64"
+},
+{
+"name": "double_value",
+"number": 4,
+"repeated": false,
+"type": "double"
+},
+{
+"name": "array_value",
+"number": 5,
+"repeated": false,
+"type": "ArrayValue"
+},
+{
+"name": "kvlist_value",
+"number": 6,
+"repeated": false,
+"type": "KeyValueList"
+},
+{
+"name": "bytes_value",
+"number": 7,
+"repeated": false,
+"type": "bytes"
+},
+{
+"name": "string_value_strindex",
+"number": 8,
+"repeated": false,
+"type": "int32"
+}
+],
+"ArrayValue": [
+{
+"name": "values",
+"number": 1,
+"repeated": true,
+"type": "AnyValue"
+}
+],
+"Buckets": [
+{
+"name": "offset",
+"number": 1,
+"repeated": false,
+"type": "sint32"
+},
+{
+"name": "bucket_counts",
+"number": 2,
+"repeated": true,
+"type": "uint64"
+}
+],
+"EntityRef": [
+{
+"name": "schema_url",
+"number": 1,
+"repeated": false,
+"type": "string"
+},
+{
+"name": "type",
+"number": 2,
+"repeated": false,
+"type": "string"
+},
+{
+"name": "id_keys",
+"number": 3,
+"repeated": true,
+"type": "string"
+},
+{
+"name": "description_keys",
+"number": 4,
+"repeated": true,
+"type": "string"
+}
+],
+"Event": [
+{
+"name": "time_unix_nano",
+"number": 1,
+"repeated": false,
+"type": "fixed64"
+},
+{
+"name": "name",
+"number": 2,
+"repeated": false,
+"type": "string"
+},
+{
+"name": "attributes",
+"number": 3,
+"repeated": true,
+"type": "KeyValue"
+},
+{
+"name": "dropped_attributes_count",
+"number": 4,
+"repeated": false,
+"type": "uint32"
+}
+],
+"Exemplar": [
+{
+"name": "filtered_attributes",
+"number": 7,
+"repeated": true,
+"type": "KeyValue"
+},
+{
+"name": "time_unix_nano",
+"number": 2,
+"repeated": false,
+"type": "fixed64"
+},
+{
+"name": "as_double",
+"number": 3,
+"repeated": false,
+"type": "double"
+},
+{
+"name": "as_int",
+"number": 6,
+"repeated": false,
+"type": "sfixed64"
+},
+{
+"name": "span_id",
+"number": 4,
+"repeated": false,
+"type": "bytes"
+},
+{
+"name": "trace_id",
+"number": 5,
+"repeated": false,
+"type": "bytes"
+}
+],
+"ExponentialHistogram": [
+{
+"name": "data_points",
+"number": 1,
+"repeated": true,
+"type": "ExponentialHistogramDataPoint"
+},
+{
+"name": "aggregation_temporality",
+"number": 2,
+"repeated": false,
+"type": "AggregationTemporality"
+}
+],
+"ExponentialHistogramDataPoint": [
+{
+"name": "attributes",
+"number": 1,
+"repeated": true,
+"type": "KeyValue"
+},
+{
+"name": "start_time_unix_nano",
+"number": 2,
+"repeated": false,
+"type": "fixed64"
+},
+{
+"name": "time_unix_nano",
+"number": 3,
+"repeated": false,
+"type": "fixed64"
+},
+{
+"name": "count",
+"number": 4,
+"repeated": false,
+"type": "fixed64"
+},
+{
+"name": "sum",
+"number": 5,
+"repeated": false,
+"type": "double"
+},
+{
+"name": "scale",
+"number": 6,
+"repeated": false,
+"type": "sint32"
+},
+{
+"name": "zero_count",
+"number": 7,
+"repeated": false,
+"type": "fixed64"
+},
+{
+"name": "positive",
+"number": 8,
+"repeated": false,
+"type": "Buckets"
+},
+{
+"name": "negative",
+"number": 9,
+"repeated": false,
+"type": "Buckets"
+},
+{
+"name": "flags",
+"number": 10,
+"repeated": false,
+"type": "uint32"
+},
+{
+"name": "exemplars",
+"number": 11,
+"repeated": true,
+"type": "Exemplar"
+},
+{
+"name": "min",
+"number": 12,
+"repeated": false,
+"type": "double"
+},
+{
+"name": "max",
+"number": 13,
+"repeated": false,
+"type": "double"
+},
+{
+"name": "zero_threshold",
+"number": 14,
+"repeated": false,
+"type": "double"
+}
+],
+"ExportLogsPartialSuccess": [
+{
+"name": "rejected_log_records",
+"number": 1,
+"repeated": false,
+"type": "int64"
+},
+{
+"name": "error_message",
+"number": 2,
+"repeated": false,
+"type": "string"
+}
+],
+"ExportLogsServiceRequest": [
+{
+"name": "resource_logs",
+"number": 1,
+"repeated": true,
+"type": "ResourceLogs"
+}
+],
+"ExportLogsServiceResponse": [
+{
+"name": "partial_success",
+"number": 1,
+"repeated": false,
+"type": "ExportLogsPartialSuccess"
+}
+],
+"ExportMetricsPartialSuccess": [
+{
+"name": "rejected_data_points",
+"number": 1,
+"repeated": false,
+"type": "int64"
+},
+{
+"name": "error_message",
+"number": 2,
+"repeated": false,
+"type": "string"
+}
+],
+"ExportMetricsServiceRequest": [
+{
+"name": "resource_metrics",
+"number": 1,
+"repeated": true,
+"type": "ResourceMetrics"
+}
+],
+"ExportMetricsServiceResponse": [
+{
+"name": "partial_success",
+"number": 1,
+"repeated": false,
+"type": "ExportMetricsPartialSuccess"
+}
+],
+"ExportTracePartialSuccess": [
+{
+"name": "rejected_spans",
+"number": 1,
+"repeated": false,
+"type": "int64"
+},
+{
+"name": "error_message",
+"number": 2,
+"repeated": false,
+"type": "string"
+}
+],
+"ExportTraceServiceRequest": [
+{
+"name": "resource_spans",
+"number": 1,
+"repeated": true,
+"type": "ResourceSpans"
+}
+],
+"ExportTraceServiceResponse": [
+{
+"name": "partial_success",
+"number": 1,
+"repeated": false,
+"type": "ExportTracePartialSuccess"
+}
+],
+"Gauge": [
+{
+"name": "data_points",
+"number": 1,
+"repeated": true,
+"type": "NumberDataPoint"
+}
+],
+"Histogram": [
+{
+"name": "data_points",
+"number": 1,
+"repeated": true,
+"type": "HistogramDataPoint"
+},
+{
+"name": "aggregation_temporality",
+"number": 2,
+"repeated": false,
+"type": "AggregationTemporality"
+}
+],
+"HistogramDataPoint": [
+{
+"name": "attributes",
+"number": 9,
+"repeated": true,
+"type": "KeyValue"
+},
+{
+"name": "start_time_unix_nano",
+"number": 2,
+"repeated": false,
+"type": "fixed64"
+},
+{
+"name": "time_unix_nano",
+"number": 3,
+"repeated": false,
+"type": "fixed64"
+},
+{
+"name": "count",
+"number": 4,
+"repeated": false,
+"type": "fixed64"
+},
+{
+"name": "sum",
+"number": 5,
+"repeated": false,
+"type": "double"
+},
+{
+"name": "bucket_counts",
+"number": 6,
+"repeated": true,
+"type": "fixed64"
+},
+{
+"name": "explicit_bounds",
+"number": 7,
+"repeated": true,
+"type": "double"
+},
+{
+"name": "exemplars",
+"number": 8,
+"repeated": true,
+"type": "Exemplar"
+},
+{
+"name": "flags",
+"number": 10,
+"repeated": false,
+"type": "uint32"
+},
+{
+"name": "min",
+"number": 11,
+"repeated": false,
+"type": "double"
+},
+{
+"name": "max",
+"number": 12,
+"repeated": false,
+"type": "double"
+}
+],
+"InstrumentationScope": [
+{
+"name": "name",
+"number": 1,
+"repeated": false,
+"type": "string"
+},
+{
+"name": "version",
+"number": 2,
+"repeated": false,
+"type": "string"
+},
+{
+"name": "attributes",
+"number": 3,
+"repeated": true,
+"type": "KeyValue"
+},
+{
+"name": "dropped_attributes_count",
+"number": 4,
+"repeated": false,
+"type": "uint32"
+}
+],
+"KeyValue": [
+{
+"name": "key",
+"number": 1,
+"repeated": false,
+"type": "string"
+},
+{
+"name": "value",
+"number": 2,
+"repeated": false,
+"type": "AnyValue"
+},
+{
+"name": "key_strindex",
+"number": 3,
+"repeated": false,
+"type": "int32"
+}
+],
+"KeyValueList": [
+{
+"name": "values",
+"number": 1,
+"repeated": true,
+"type": "KeyValue"
+}
+],
+"Link": [
+{
+"name": "trace_id",
+"number": 1,
+"repeated": false,
+"type": "bytes"
+},
+{
+"name": "span_id",
+"number": 2,
+"repeated": false,
+"type": "bytes"
+},
+{
+"name": "trace_state",
+"number": 3,
+"repeated": false,
+"type": "string"
+},
+{
+"name": "attributes",
+"number": 4,
+"repeated": true,
+"type": "KeyValue"
+},
+{
+"name": "dropped_attributes_count",
+"number": 5,
+"repeated": false,
+"type": "uint32"
+},
+{
+"name": "flags",
+"number": 6,
+"repeated": false,
+"type": "fixed32"
+}
+],
+"LogRecord": [
+{
+"name": "time_unix_nano",
+"number": 1,
+"repeated": false,
+"type": "fixed64"
+},
+{
+"name": "observed_time_unix_nano",
+"number": 11,
+"repeated": false,
+"type": "fixed64"
+},
+{
+"name": "severity_number",
+"number": 2,
+"repeated": false,
+"type": "SeverityNumber"
+},
+{
+"name": "severity_text",
+"number": 3,
+"repeated": false,
+"type": "string"
+},
+{
+"name": "body",
+"number": 5,
+"repeated": false,
+"type": "AnyValue"
+},
+{
+"name": "attributes",
+"number": 6,
+"repeated": true,
+"type": "KeyValue"
+},
+{
+"name": "dropped_attributes_count",
+"number": 7,
+"repeated": false,
+"type": "uint32"
+},
+{
+"name": "flags",
+"number": 8,
+"repeated": false,
+"type": "fixed32"
+},
+{
+"name": "trace_id",
+"number": 9,
+"repeated": false,
+"type": "bytes"
+},
+{
+"name": "span_id",
+"number": 10,
+"repeated": false,
+"type": "bytes"
+},
+{
+"name": "event_name",
+"number": 12,
+"repeated": false,
+"type": "string"
+}
+],
+"LogsData": [
+{
+"name": "resource_logs",
+"number": 1,
+"repeated": true,
+"type": "ResourceLogs"
+}
+],
+"Metric": [
+{
+"name": "name",
+"number": 1,
+"repeated": false,
+"type": "string"
+},
+{
+"name": "description",
+"number": 2,
+"repeated": false,
+"type": "string"
+},
+{
+"name": "unit",
+"number": 3,
+"repeated": false,
+"type": "string"
+},
+{
+"name": "gauge",
+"number": 5,
+"repeated": false,
+"type": "Gauge"
+},
+{
+"name": "sum",
+"number": 7,
+"repeated": false,
+"type": "Sum"
+},
+{
+"name": "histogram",
+"number": 9,
+"repeated": false,
+"type": "Histogram"
+},
+{
+"name": "exponential_histogram",
+"number": 10,
+"repeated": false,
+"type": "ExponentialHistogram"
+},
+{
+"name": "summary",
+"number": 11,
+"repeated": false,
+"type": "Summary"
+},
+{
+"name": "metadata",
+"number": 12,
+"repeated": true,
+"type": "KeyValue"
+}
+],
+"MetricsData": [
+{
+"name": "resource_metrics",
+"number": 1,
+"repeated": true,
+"type": "ResourceMetrics"
+}
+],
+"NumberDataPoint": [
+{
+"name": "attributes",
+"number": 7,
+"repeated": true,
+"type": "KeyValue"
+},
+{
+"name": "start_time_unix_nano",
+"number": 2,
+"repeated": false,
+"type": "fixed64"
+},
+{
+"name": "time_unix_nano",
+"number": 3,
+"repeated": false,
+"type": "fixed64"
+},
+{
+"name": "as_double",
+"number": 4,
+"repeated": false,
+"type": "double"
+},
+{
+"name": "as_int",
+"number": 6,
+"repeated": false,
+"type": "sfixed64"
+},
+{
+"name": "exemplars",
+"number": 5,
+"repeated": true,
+"type": "Exemplar"
+},
+{
+"name": "flags",
+"number": 8,
+"repeated": false,
+"type": "uint32"
+}
+],
+"Resource": [
+{
+"name": "attributes",
+"number": 1,
+"repeated": true,
+"type": "KeyValue"
+},
+{
+"name": "dropped_attributes_count",
+"number": 2,
+"repeated": false,
+"type": "uint32"
+},
+{
+"name": "entity_refs",
+"number": 3,
+"repeated": true,
+"type": "EntityRef"
+}
+],
+"ResourceLogs": [
+{
+"name": "resource",
+"number": 1,
+"repeated": false,
+"type": "Resource"
+},
+{
+"name": "scope_logs",
+"number": 2,
+"repeated": true,
+"type": "ScopeLogs"
+},
+{
+"name": "schema_url",
+"number": 3,
+"repeated": false,
+"type": "string"
+}
+],
+"ResourceMetrics": [
+{
+"name": "resource",
+"number": 1,
+"repeated": false,
+"type": "Resource"
+},
+{
+"name": "scope_metrics",
+"number": 2,
+"repeated": true,
+"type": "ScopeMetrics"
+},
+{
+"name": "schema_url",
+"number": 3,
+"repeated": false,
+"type": "string"
+}
+],
+"ResourceSpans": [
+{
+"name": "resource",
+"number": 1,
+"repeated": false,
+"type": "Resource"
+},
+{
+"name": "scope_spans",
+"number": 2,
+"repeated": true,
+"type": "ScopeSpans"
+},
+{
+"name": "schema_url",
+"number": 3,
+"repeated": false,
+"type": "string"
+}
+],
+"ScopeLogs": [
+{
+"name": "scope",
+"number": 1,
+"repeated": false,
+"type": "InstrumentationScope"
+},
+{
+"name": "log_records",
+"number": 2,
+"repeated": true,
+"type": "LogRecord"
+},
+{
+"name": "schema_url",
+"number": 3,
+"repeated": false,
+"type": "string"
+}
+],
+"ScopeMetrics": [
+{
+"name": "scope",
+"number": 1,
+"repeated": false,
+"type": "InstrumentationScope"
+},
+{
+"name": "metrics",
+"number": 2,
+"repeated": true,
+"type": "Metric"
+},
+{
+"name": "schema_url",
+"number": 3,
+"repeated": false,
+"type": "string"
+}
+],
+"ScopeSpans": [
+{
+"name": "scope",
+"number": 1,
+"repeated": false,
+"type": "InstrumentationScope"
+},
+{
+"name": "spans",
+"number": 2,
+"repeated": true,
+"type": "Span"
+},
+{
+"name": "schema_url",
+"number": 3,
+"repeated": false,
+"type": "string"
+}
+],
+"Span": [
+{
+"name": "trace_id",
+"number": 1,
+"repeated": false,
+"type": "bytes"
+},
+{
+"name": "span_id",
+"number": 2,
+"repeated": false,
+"type": "bytes"
+},
+{
+"name": "trace_state",
+"number": 3,
+"repeated": false,
+"type": "string"
+},
+{
+"name": "parent_span_id",
+"number": 4,
+"repeated": false,
+"type": "bytes"
+},
+{
+"name": "flags",
+"number": 16,
+"repeated": false,
+"type": "fixed32"
+},
+{
+"name": "name",
+"number": 5,
+"repeated": false,
+"type": "string"
+},
+{
+"name": "kind",
+"number": 6,
+"repeated": false,
+"type": "SpanKind"
+},
+{
+"name": "start_time_unix_nano",
+"number": 7,
+"repeated": false,
+"type": "fixed64"
+},
+{
+"name": "end_time_unix_nano",
+"number": 8,
+"repeated": false,
+"type": "fixed64"
+},
+{
+"name": "attributes",
+"number": 9,
+"repeated": true,
+"type": "KeyValue"
+},
+{
+"name": "dropped_attributes_count",
+"number": 10,
+"repeated": false,
+"type": "uint32"
+},
+{
+"name": "events",
+"number": 11,
+"repeated": true,
+"type": "Event"
+},
+{
+"name": "dropped_events_count",
+"number": 12,
+"repeated": false,
+"type": "uint32"
+},
+{
+"name": "links",
+"number": 13,
+"repeated": true,
+"type": "Link"
+},
+{
+"name": "dropped_links_count",
+"number": 14,
+"repeated": false,
+"type": "uint32"
+},
+{
+"name": "status",
+"number": 15,
+"repeated": false,
+"type": "Status"
+}
+],
+"Status": [
+{
+"name": "message",
+"number": 2,
+"repeated": false,
+"type": "string"
+},
+{
+"name": "code",
+"number": 3,
+"repeated": false,
+"type": "StatusCode"
+}
+],
+"Sum": [
+{
+"name": "data_points",
+"number": 1,
+"repeated": true,
+"type": "NumberDataPoint"
+},
+{
+"name": "aggregation_temporality",
+"number": 2,
+"repeated": false,
+"type": "AggregationTemporality"
+},
+{
+"name": "is_monotonic",
+"number": 3,
+"repeated": false,
+"type": "bool"
+}
+],
+"Summary": [
+{
+"name": "data_points",
+"number": 1,
+"repeated": true,
+"type": "SummaryDataPoint"
+}
+],
+"SummaryDataPoint": [
+{
+"name": "attributes",
+"number": 7,
+"repeated": true,
+"type": "KeyValue"
+},
+{
+"name": "start_time_unix_nano",
+"number": 2,
+"repeated": false,
+"type": "fixed64"
+},
+{
+"name": "time_unix_nano",
+"number": 3,
+"repeated": false,
+"type": "fixed64"
+},
+{
+"name": "count",
+"number": 4,
+"repeated": false,
+"type": "fixed64"
+},
+{
+"name": "sum",
+"number": 5,
+"repeated": false,
+"type": "double"
+},
+{
+"name": "quantile_values",
+"number": 6,
+"repeated": true,
+"type": "ValueAtQuantile"
+},
+{
+"name": "flags",
+"number": 8,
+"repeated": false,
+"type": "uint32"
+}
+],
+"TracesData": [
+{
+"name": "resource_spans",
+"number": 1,
+"repeated": true,
+"type": "ResourceSpans"
+}
+],
+"ValueAtQuantile": [
+{
+"name": "quantile",
+"number": 1,
+"repeated": false,
+"type": "double"
+},
+{
+"name": "value",
+"number": 2,
+"repeated": false,
+"type": "double"
+}
+]
+},
+"opentelemetry-proto": "0.33.1",
+"sqlparser": "0.63.0",
+"syntax": {
+"BinaryOperator": [
+"Plus",
+"Minus",
+"Multiply",
+"Divide",
+"Modulo",
+"StringConcat",
+"Gt",
+"Lt",
+"GtEq",
+"LtEq",
+"Spaceship",
+"Eq",
+"NotEq",
+"And",
+"Or",
+"Xor",
+"BitwiseOr",
+"BitwiseAnd",
+"BitwiseXor",
+"DuckIntegerDivide",
+"MyIntegerDivide",
+"Match",
+"Regexp",
+"Glob",
+"Custom",
+"PGBitwiseXor",
+"PGBitwiseShiftLeft",
+"PGBitwiseShiftRight",
+"PGExp",
+"PGOverlap",
+"PGRegexMatch",
+"PGRegexIMatch",
+"PGRegexNotMatch",
+"PGRegexNotIMatch",
+"PGLikeMatch",
+"PGILikeMatch",
+"PGNotLikeMatch",
+"PGNotILikeMatch",
+"PGStartsWith",
+"Arrow",
+"LongArrow",
+"HashArrow",
+"HashLongArrow",
+"AtAt",
+"AtArrow",
+"ArrowAt",
+"HashMinus",
+"AtQuestion",
+"Question",
+"QuestionAnd",
+"QuestionPipe",
+"PGCustomBinaryOperator",
+"Overlaps",
+"DoubleHash",
+"LtDashGt",
+"AndLt",
+"AndGt",
+"LtLtPipe",
+"PipeGtGt",
+"AndLtPipe",
+"PipeAndGt",
+"LtCaret",
+"GtCaret",
+"QuestionHash",
+"QuestionDash",
+"QuestionDashPipe",
+"QuestionDoublePipe",
+"At",
+"TildeEq",
+"Assignment"
+],
+"DataType": [
+"Table",
+"NamedTable",
+"Character",
+"Char",
+"CharacterVarying",
+"CharVarying",
+"Varchar",
+"Nvarchar",
+"Uuid",
+"CharacterLargeObject",
+"CharLargeObject",
+"Clob",
+"Binary",
+"Varbinary",
+"Blob",
+"TinyBlob",
+"MediumBlob",
+"LongBlob",
+"Bytes",
+"Numeric",
+"Decimal",
+"DecimalUnsigned",
+"BigNumeric",
+"BigDecimal",
+"Dec",
+"DecUnsigned",
+"Float",
+"FloatUnsigned",
+"TinyInt",
+"TinyIntUnsigned",
+"UTinyInt",
+"Int2",
+"Int2Unsigned",
+"SmallInt",
+"SmallIntUnsigned",
+"USmallInt",
+"MediumInt",
+"MediumIntUnsigned",
+"Int",
+"Int4",
+"Int8",
+"Int16",
+"Int32",
+"Int64",
+"Int128",
+"Int256",
+"Integer",
+"IntUnsigned",
+"Int4Unsigned",
+"IntegerUnsigned",
+"HugeInt",
+"UHugeInt",
+"UInt8",
+"UInt16",
+"UInt32",
+"UInt64",
+"UInt128",
+"UInt256",
+"BigInt",
+"BigIntUnsigned",
+"UBigInt",
+"Int8Unsigned",
+"Signed",
+"SignedInteger",
+"Unsigned",
+"UnsignedInteger",
+"Float4",
+"Float32",
+"Float64",
+"Real",
+"RealUnsigned",
+"Float8",
+"Double",
+"DoubleUnsigned",
+"DoublePrecision",
+"DoublePrecisionUnsigned",
+"Bool",
+"Boolean",
+"Date",
+"Date32",
+"Time",
+"Datetime",
+"Datetime64",
+"Timestamp",
+"TimestampNtz",
+"Interval",
+"JSON",
+"JSONB",
+"Regclass",
+"Text",
+"TinyText",
+"MediumText",
+"LongText",
+"String",
+"FixedString",
+"Bytea",
+"Bit",
+"BitVarying",
+"VarBit",
+"Custom",
+"Array",
+"Map",
+"Tuple",
+"Nested",
+"Enum",
+"Set",
+"Struct",
+"Union",
+"Nullable",
+"LowCardinality",
+"Unspecified",
+"Trigger",
+"AnyType",
+"GeometricType",
+"TsVector",
+"TsQuery"
+],
+"Expr": [
+"Identifier",
+"CompoundIdentifier",
+"CompoundFieldAccess",
+"JsonAccess",
+"IsFalse",
+"IsNotFalse",
+"IsTrue",
+"IsNotTrue",
+"IsNull",
+"IsNotNull",
+"IsUnknown",
+"IsNotUnknown",
+"IsDistinctFrom",
+"IsNotDistinctFrom",
+"IsJson",
+"IsNormalized",
+"InList",
+"InSubquery",
+"InUnnest",
+"Between",
+"BinaryOp",
+"Like",
+"ILike",
+"SimilarTo",
+"RLike",
+"AnyOp",
+"AllOp",
+"UnaryOp",
+"Convert",
+"Cast",
+"AtTimeZone",
+"Extract",
+"Ceil",
+"Floor",
+"Position",
+"Substring",
+"Trim",
+"Overlay",
+"Collate",
+"Nested",
+"Value",
+"Prefixed",
+"TypedString",
+"Function",
+"Case",
+"Exists",
+"Subquery",
+"GroupingSets",
+"Cube",
+"Rollup",
+"Tuple",
+"Struct",
+"Named",
+"Dictionary",
+"Map",
+"Array",
+"Interval",
+"MatchAgainst",
+"Wildcard",
+"QualifiedWildcard",
+"OuterJoin",
+"Prior",
+"Lambda",
+"MemberOf"
+],
+"JoinOperator": [
+"Join",
+"Inner",
+"Left",
+"LeftOuter",
+"Right",
+"RightOuter",
+"FullOuter",
+"CrossJoin",
+"Semi",
+"LeftSemi",
+"RightSemi",
+"Anti",
+"LeftAnti",
+"RightAnti",
+"CrossApply",
+"OuterApply",
+"AsOf",
+"StraightJoin",
+"ArrayJoin",
+"LeftArrayJoin",
+"InnerArrayJoin"
+],
+"PipeOperator": [
+"Limit",
+"Where",
+"OrderBy",
+"Select",
+"Extend",
+"Set",
+"Drop",
+"As",
+"Aggregate",
+"TableSample",
+"Rename",
+"Union",
+"Intersect",
+"Except",
+"Call",
+"Pivot",
+"Unpivot",
+"Join"
+],
+"SelectItem": [
+"UnnamedExpr",
+"ExprWithAlias",
+"ExprWithAliases",
+"QualifiedWildcard",
+"Wildcard"
+],
+"SetExpr": [
+"Select",
+"Query",
+"SetOperation",
+"Values",
+"Insert",
+"Update",
+"Delete",
+"Merge",
+"Table"
+],
+"TableFactor": [
+"Table",
+"Derived",
+"TableFunction",
+"Function",
+"UNNEST",
+"JsonTable",
+"OpenJsonTable",
+"NestedJoin",
+"Pivot",
+"Unpivot",
+"UnpivotExpr",
+"MatchRecognize",
+"XmlTable",
+"SemanticView"
+],
+"UnaryOperator": [
+"AtDashAt",
+"BangNot",
+"BitwiseNot",
+"DoubleAt",
+"Hash",
+"Plus",
+"Minus",
+"Not",
+"PGAbs",
+"PGCubeRoot",
+"PGPostfixFactorial",
+"PGPrefixFactorial",
+"PGSquareRoot",
+"QuestionDash",
+"QuestionPipe"
+]
+},
+"words": {
+"BinaryOperator": {
+"And": "AND",
+"AndGt": "&>",
+"AndLt": "&<",
+"AndLtPipe": "&<|",
+"Arrow": "->",
+"ArrowAt": "<@",
+"Assignment": ":=",
+"At": "@",
+"AtArrow": "@>",
+"AtAt": "@@",
+"AtQuestion": "@?",
+"BitwiseAnd": "&",
+"BitwiseOr": "|",
+"BitwiseXor": "^",
+"Divide": "/",
+"DoubleHash": "##",
+"DuckIntegerDivide": "//",
+"Eq": "=",
+"Glob": "GLOB",
+"Gt": ">",
+"GtCaret": ">^",
+"GtEq": ">=",
+"HashArrow": "#>",
+"HashLongArrow": "#>>",
+"HashMinus": "#-",
+"LongArrow": "->>",
+"Lt": "<",
+"LtCaret": "<^",
+"LtDashGt": "<->",
+"LtEq": "<=",
+"LtLtPipe": "<<|",
+"Match": "MATCH",
+"Minus": "-",
+"Modulo": "%",
+"Multiply": "*",
+"MyIntegerDivide": "DIV",
+"NotEq": "<>",
+"Or": "OR",
+"Overlaps": "OVERLAPS",
+"PGBitwiseShiftLeft": "<<",
+"PGBitwiseShiftRight": ">>",
+"PGBitwiseXor": "#",
+"PGExp": "^",
+"PGILikeMatch": "~~*",
+"PGLikeMatch": "~~",
+"PGNotILikeMatch": "!~~*",
+"PGNotLikeMatch": "!~~",
+"PGOverlap": "&&",
+"PGRegexIMatch": "~*",
+"PGRegexMatch": "~",
+"PGRegexNotIMatch": "!~*",
+"PGRegexNotMatch": "!~",
+"PGStartsWith": "^@",
+"PipeAndGt": "|&>",
+"PipeGtGt": "|>>",
+"Plus": "+",
+"Question": "?",
+"QuestionAnd": "?&",
+"QuestionDash": "?-",
+"QuestionDashPipe": "?-|",
+"QuestionDoublePipe": "?||",
+"QuestionHash": "?#",
+"QuestionPipe": "?|",
+"Regexp": "REGEXP",
+"Spaceship": "<=>",
+"StringConcat": "||",
+"TildeEq": "~=",
+"Xor": "XOR"
+},
+"DataType": {
+"AnyType": "ANY TYPE",
+"Array": "ARRAY",
+"BigDecimal": "BIGDECIMAL",
+"BigInt": "BIGINT",
+"BigIntUnsigned": "BIGINT",
+"BigNumeric": "BIGNUMERIC",
+"Binary": "BINARY",
+"Bit": "BIT",
+"BitVarying": "BIT VARYING",
+"Blob": "BLOB",
+"Bool": "BOOL",
+"Boolean": "BOOLEAN",
+"Bytea": "BYTEA",
+"Bytes": "BYTES",
+"Char": "CHAR",
+"CharLargeObject": "CHAR LARGE OBJECT",
+"CharVarying": "CHAR VARYING",
+"Character": "CHARACTER",
+"CharacterLargeObject": "CHARACTER LARGE OBJECT",
+"CharacterVarying": "CHARACTER VARYING",
+"Clob": "CLOB",
+"Date": "DATE",
+"Date32": "Date32",
+"Datetime": "DATETIME",
+"Datetime64": "DateTime64",
+"Dec": "DEC",
+"DecUnsigned": "DEC",
+"Decimal": "DECIMAL",
+"DecimalUnsigned": "DECIMAL",
+"Double": "DOUBLE",
+"DoublePrecision": "DOUBLE PRECISION",
+"DoublePrecisionUnsigned": "DOUBLE PRECISION UNSIGNED",
+"DoubleUnsigned": "DOUBLE",
+"Enum": "ENUM",
+"FixedString": "FixedString",
+"Float": "FLOAT",
+"Float32": "Float32",
+"Float4": "FLOAT4",
+"Float64": "FLOAT64",
+"Float8": "FLOAT8",
+"FloatUnsigned": "FLOAT",
+"HugeInt": "HUGEINT",
+"Int": "INT",
+"Int128": "Int128",
+"Int16": "Int16",
+"Int2": "INT2",
+"Int256": "Int256",
+"Int2Unsigned": "INT2",
+"Int32": "Int32",
+"Int4": "INT4",
+"Int4Unsigned": "INT4",
+"Int64": "INT64",
+"Int8": "INT8",
+"Int8Unsigned": "INT8",
+"IntUnsigned": "INT",
+"Integer": "INTEGER",
+"IntegerUnsigned": "INTEGER",
+"Interval": "INTERVAL",
+"JSON": "JSON",
+"JSONB": "JSONB",
+"LongBlob": "LONGBLOB",
+"LongText": "LONGTEXT",
+"LowCardinality": "LowCardinality",
+"Map": "Map",
+"MediumBlob": "MEDIUMBLOB",
+"MediumInt": "MEDIUMINT",
+"MediumIntUnsigned": "MEDIUMINT",
+"MediumText": "MEDIUMTEXT",
+"Nested": "Nested",
+"Nullable": "Nullable",
+"Numeric": "NUMERIC",
+"Nvarchar": "NVARCHAR",
+"Real": "REAL",
+"RealUnsigned": "REAL UNSIGNED",
+"Regclass": "REGCLASS",
+"Set": "SET",
+"Signed": "SIGNED",
+"SignedInteger": "SIGNED INTEGER",
+"SmallInt": "SMALLINT",
+"SmallIntUnsigned": "SMALLINT",
+"String": "STRING",
+"Struct": "STRUCT",
+"Table": "TABLE",
+"Text": "TEXT",
+"Time": "TIME",
+"Timestamp": "TIMESTAMP",
+"TimestampNtz": "TIMESTAMP_NTZ",
+"TinyBlob": "TINYBLOB",
+"TinyInt": "TINYINT",
+"TinyIntUnsigned": "TINYINT",
+"TinyText": "TINYTEXT",
+"Trigger": "TRIGGER",
+"TsQuery": "TSQUERY",
+"TsVector": "TSVECTOR",
+"Tuple": "Tuple",
+"UBigInt": "UBIGINT",
+"UHugeInt": "UHUGEINT",
+"UInt128": "UInt128",
+"UInt16": "UInt16",
+"UInt256": "UInt256",
+"UInt32": "UInt32",
+"UInt64": "UInt64",
+"UInt8": "UInt8",
+"USmallInt": "USMALLINT",
+"UTinyInt": "UTINYINT",
+"Union": "UNION",
+"Unsigned": "UNSIGNED",
+"UnsignedInteger": "UNSIGNED INTEGER",
+"Uuid": "UUID",
+"VarBit": "VARBIT",
+"Varbinary": "VARBINARY",
+"Varchar": "VARCHAR"
+},
+"UnaryOperator": {
+"AtDashAt": "@-@",
+"BangNot": "!",
+"BitwiseNot": "~",
+"DoubleAt": "@@",
+"Hash": "#",
+"Minus": "-",
+"Not": "NOT",
+"PGAbs": "@",
+"PGCubeRoot": "||/",
+"PGPostfixFactorial": "!",
+"PGPrefixFactorial": "!!",
+"PGSquareRoot": "|/",
+"Plus": "+",
+"QuestionDash": "?-",
+"QuestionPipe": "?|"
+}
+}
+}

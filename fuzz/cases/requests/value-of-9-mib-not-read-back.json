@@ -1,0 +1,1 @@
+{"why": "over 2 GiB of one column in one group of rows: stored, and no reader could read it", "request": {"signal": "logs", "kind": "once", "said": [[1, ["resource", "attributes", "value", "string_value"], 1]], "size": 9437184, "rows": 300, "times": 1}}
