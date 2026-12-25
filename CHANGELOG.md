@@ -27,9 +27,11 @@
   take some of the others' pace. With ten tables of twelve refused for 90 s,
   four workers in 8 GiB, the other two, sent 40,000 records a second each,
   were answered 36,324 and 36,368 a second, never more than 5 s without new
-  rows; with five of seven, 37,949 and 38,082. A larger
-  room holds it, for memory: with `--max-uploads-mb 3072`, 39,787 and 39,877
-  a second, and the server held 7,599 MiB at the most for 6,752. And one
+  rows; with five of seven, refused for 60 s, 37,949 and 38,082. A larger
+  room holds it, for memory: with `--max-uploads-mb 3072`, ten of twelve
+  refused, the two were answered 39,787 a second each, and the server held
+  7,538 MiB at the most, for 6,752 by default; five of seven, 39,877 each,
+  and 7,599 MiB for 6,306. And one
   refused table sent rows that do not compress may still stall the others:
   with eight workers in 8 GiB, once in four runs, the other two had no new
   row for 50 s; told `--ingest-memory-mb 4096`, half of the memory, they went
@@ -56,7 +58,8 @@
   at random, which do not compress, with one, two, four and sixteen workers,
   within a second; text of base64 with two workers, once of two; and 200
   tables sent a request a second each, as 1.0.2 is, also in 6 GiB.
-  `--ingest-memory-mb 1536` (half of the memory) holds all but the last, at
+  `--ingest-memory-mb 1536` (half of the memory) holds all but the last with
+  one, two and four workers, and 1024 (a third) the letters with sixteen, at
   some cost to ordinary rows: 115,919, 153,274 and 152,874 rows a second of
   logs, traces and metrics with two workers, for 153,893, 264,211 and 273,486,
   and 172,079 of one busy table, for 188,010. Very many tables are spread over

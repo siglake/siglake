@@ -2314,7 +2314,7 @@ each table:
 | the same | 4 | 197,103, 294,509 and 325,281 | 115,701, 148,618 and 150,801 |
 | one busy table of logs, twenty quiet ones, two minutes | 2 | 188,010 and 190,884 | 172,079 and 171,097 |
 | the same | 4 | 235,113 and 231,621 | 176,007 and 172,734 |
-| long stack traces, two tables of logs and one of spans, 500 a request | 4 | 38,574, 29,877 and 45,290 | 19,070, 18,849 and 27,440 |
+| long stack traces, two tables of logs and one of spans, 500 a request | 4 | 27,027, 35,571 and 40,050; 32,155, 31,448 and 42,310 (two runs) | 20,891, 20,974 and 29,747 |
 | logs, spans and points of mixed kinds, 1,000 a request | 4 | 78,066, 95,695 and 107,118 | 41,565, 56,951 and 54,018 |
 | twelve tables of logs, 20,000 rows a request | 4 | 72,669 and 73,154, the mean of a table | 34,728 |
 
@@ -3848,9 +3848,9 @@ request the client has given up on.
   with the room as it is by default: in the five seconds before any of them
   is told apart, files of each go out and wait, and the room for the others
   is its last quarter. Four workers in 8 GiB (`--max-uploads-mb` 1,024 there),
-  two tables sent 40,000 records a second each, 90 s of refusals; records a
-  second answered for each of the two, and the longest either had no new
-  rows:
+  two tables sent 40,000 records a second each, the others refused for 90 s
+  (ten of twelve) and 60 s (five of seven); records a second answered for each
+  of the two, and the longest either had no new rows:
 
   | refused at once | the default | `--max-uploads-mb 3072` |
   |---|---|---|
