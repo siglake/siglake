@@ -762,6 +762,12 @@ impl SegmentSender {
         &self.refused
     }
 
+    /// How many segments wait in the queue now: none where nobody is left
+    /// to take them, as a send then ends at once.
+    pub fn queued(&self) -> usize {
+        if self.tx.is_disconnected() { 0 } else { self.tx.len() }
+    }
+
     /// Queue a segment from a plain thread, blocking while the queue is full.
     pub fn send(&self, segment: Segment) -> bool {
         self.account();

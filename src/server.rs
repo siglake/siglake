@@ -1417,7 +1417,7 @@ impl Tables {
         let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
         let started = std::sync::Mutex::new(Vec::new());
         std::thread::scope(|scope| {
-            for _ in 0..left.len().min(AT_ONCE) {
+            for _ in 0..left.len().min(if starting { AT_START } else { AT_ONCE }) {
                 scope.spawn(|| {
                     while !failed.load(Relaxed) {
                         let Some(name) = left.get(next.fetch_add(1, Relaxed)) else { break };
@@ -1882,9 +1882,19 @@ impl Tables {
     }
 }
 
-/// How many tables a server starts on at once where it opens those an
-/// earlier run left rows of, and how many it ends at once when it leaves.
+/// How many tables a server opens at once where a look finds that an
+/// earlier run left rows of them, and how many it ends at once when it
+/// leaves.
 const AT_ONCE: usize = 16;
+
+/// How many it opens at once at its start, where each reads back what its
+/// log holds of it ([`replay`]). With sixteen, each reading as far ahead
+/// as its queue went, twelve tables whose log held 554 MB of requests of
+/// 20,000 rows ended a server of 3 GiB at every start, within a second.
+const AT_START: usize = 2;
+
+/// How many segments a table's log is read ahead of its workers at a start.
+const READ_AHEAD: usize = 2;
 
 /// A table to make under the root that servers of several tables are given,
 /// before any request names it.
@@ -2054,6 +2064,10 @@ fn walkdir(dir: &std::path::Path) -> Vec<PathBuf> {
 /// Replay into `engine` what an earlier run acknowledged of its table and
 /// did not commit: the segments left in the log at `dir`, but for those the
 /// last commit before this start says it covers.
+///
+/// It reads no more than [`READ_AHEAD`] segments ahead of what the table's
+/// workers have taken: what is read back is held in memory whole, and
+/// counted nowhere.
 fn replay(engine: &Engine, dir: &std::path::Path, shape: crate::batch::Shape, metrics: &Metrics, seen: Option<&crate::seen::Seen>, at_damage: &crate::wal::AtDamage) -> Result<()> {
     let committed = engine.logged().map(crate::wal::recorded).unwrap_or_default();
     let (left, let_go) = crate::wal::left(dir, shape, &committed, &at_damage.most)?;
@@ -2069,7 +2083,8 @@ fn replay(engine: &Engine, dir: &std::path::Path, shape: crate::batch::Shape, me
     if left.is_empty() {
         return Ok(());
     }
-    // One at a time, each when the workers have room for it.
+    // One at a time, each when the workers have room for it and have taken
+    // all but a few of those read before.
     let (sender, started) = (engine.sender(), std::time::Instant::now());
     let (mut segments, mut rows, mut bytes) = (0u64, 0u64, 0u64);
     // What of the log was not replayed, to be said: torn ends, the files
@@ -2078,6 +2093,9 @@ fn replay(engine: &Engine, dir: &std::path::Path, shape: crate::batch::Shape, me
     // And the two ends a loss of power leaves, each in words of its own.
     let (mut unwritten, mut lengthened) = ((0u64, 0u64), (0u64, 0u64));
     for path in &left {
+        while sender.queued() >= READ_AHEAD {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         let read = crate::wal::read_back(path, shape, at_damage)?;
         if read.torn > 0 {
             torn = (torn.0 + 1, torn.1 + read.torn);
@@ -6747,6 +6765,47 @@ mod tests {
         tables.unwrap().shutdown().unwrap();
         engine.shutdown().unwrap();
         assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(9));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A start reads no more of a table's log than two segments ahead of
+    /// what its workers have taken.
+    #[test]
+    fn a_start_reads_two_segments_of_a_tables_log_ahead_of_its_workers() {
+        let dir = scratch("read-ahead");
+        let wal = dir.join("wal");
+        {
+            let writer = WalWriter::spawn(wal.join("shard-00"), 0, WalSync::Data, Arc::new(Metrics::default())).unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            for segment in 0..8 {
+                writer.open_segment(segment);
+                let seq = writer.append(segment, logs(4_000), Encoding::Identity, None);
+                rt.block_on(writer.wait_durable(seq)).unwrap();
+                writer.close_segment(segment);
+            }
+        }
+        // The process is far past what it may hold, and another batch is
+        // being written: the table's worker takes one segment, and waits.
+        let (metrics, engine, _, shard) = begun(&["--sink", "null", "--no-wal", "--ingest-memory-mb", "1"]);
+        let mut other = engine.held().batch();
+        other.holds(100 << 10);
+        let writing = other.writes();
+        let at_damage = crate::wal::AtDamage { stop: false, root: wal.clone(), most: crate::wal::Most::written_down() };
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| replay(&engine, &wal, crate::batch::Shape::Otel, &metrics, None, &at_damage));
+            let began = Instant::now();
+            while metrics.records_in.load(Relaxed) < 3 * 4_000 && began.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            let ahead = metrics.records_in.load(Relaxed);
+            drop(writing);
+            read.join().unwrap().unwrap();
+            assert_eq!(ahead, 3 * 4_000, "the segment its worker took and two");
+        });
+        assert_eq!(metrics.records_in.load(Relaxed), 8 * 4_000);
+        drop(shard);
+        engine.shutdown().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

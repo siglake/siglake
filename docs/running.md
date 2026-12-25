@@ -2236,7 +2236,9 @@ where another worker had one within the last ten seconds, so that there is some
 for the next when that one is written. The requests wait for that in turn, and
 their senders with them. A table's first worker always begins, a batch of few rows
 waits for nothing, and one batch is written whatever else is held: a server that
-has too little for its load is slow and goes on.
+has too little for its load is slow, and goes on but for the loads that "What
+it does not hold" names below, and many tables each with a batch ("What a
+start holds" in "Stopping and starting again").
 
 The count is of what is known to be held, and the allocator keeps more: what is
 freed is given back to the system after a second, and an ingest server at full
@@ -4147,6 +4149,35 @@ stopped, 6.1 s after it was told to: every table is let go
 
 A store that refuses a table's files keeps a stop waiting for as long as it
 does, and the lines say that too.
+
+**What a start holds.** A server reads back the log of each table that has
+rows in it before it listens, two tables at a time, and a table's log no
+more than two segments ahead of what its workers have taken; what is read
+back is in no count. 1.0.2 reads sixteen tables at once, each as far ahead
+as its queue goes. The logs of twelve tables sent requests of 20,000 rows,
+554 MB and more, left by a server of two or four workers in 3 GiB that their
+load had ended (after 48.0 and 57.7 s, with its merges' scratch in a `/tmp`
+in memory), ended 1.0.2 within a second when it was started on them in the
+same 3 GiB. This release came up on each three times of three, every row
+that had been acknowledged there once, after 13.1 to 14.3 s at 2,274 to
+2,500 MiB. (With the merges' scratch on the log's disk, as this release has
+it unless told, the same load went on, twice with two workers and twice with
+four, at 2,987 MiB at the most.) Where a log comes up both ways, all
+of it is in its tables 7 in 100 later where it holds many small tables
+(twelve: 11.1 s for 10.1 to 10.4; 200: 11.1 s for 10.3 to 10.4) and a third
+sooner where it holds one large one (845 MB: 10.1 s for 15.1).
+
+**Open: a log of very many tables.** Each table's first worker holds the rows
+read back for it, whatever the server counts, so a log of the rows of many
+tables takes memory for each. 200 tables sent 3,000 rows a second each, a
+request a second, ended a server of two workers in 3 GiB after 5.3 s, and
+their log ended it again within 1.5 s at each of three starts, as it ends
+1.0.2; `--ingest-memory-mb 1024` did not hold it (5.4 s). Started on it with
+4 GiB the server came up, every row there after 11.5 s at 3,806 MiB at the
+most, and with 6 and 8 GiB at 4,707 and 6,259 MiB. So a server that has
+stopped with rows of many tables in its log is started with more memory than
+it ran in, once, or the tables are spread over more servers
+(`--max-tables`).
 
 A server's name among a table's writers (`--writer`, the host's name by
 default) is on its commits: two servers must not share one.

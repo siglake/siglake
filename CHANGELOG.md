@@ -77,6 +77,23 @@
   as they did. (A question that goes through that name in every row takes 16 s
   of the one file for 5 s of the 501: it is one row group, which one thread
   reads.) A metric's name is still written in every row.
+- **A server comes up on its own log in the memory it ran in, but for a log
+  of very many tables.** In every release until now a start read back the
+  logs of sixteen tables at once, each as far ahead of its workers as its
+  queue went, with nothing of it counted. The logs of twelve tables sent
+  requests of 20,000 rows, left by a server of two or four workers in 3 GiB
+  that their load had ended, ended 1.0.2 within a second when it was started
+  on them in the same 3 GiB (0.40 s). Now a start reads two tables at a
+  time, two segments ahead of a table's workers: each of those logs came up
+  three times of three, with every row that had been acknowledged there
+  once, after 13.1 to 14.3 s at 2,274 to 2,500 MiB. A log that comes up both
+  ways is all in its tables 7 in 100 later where it holds many small tables,
+  and a third sooner where it holds one large one. **Open:** a log of the
+  rows of 200 tables, which a server of 3 GiB had been ended by under their
+  load, ends it at each start still, within 1.5 s, as it ends 1.0.2: each
+  table's first worker holds its rows, whatever is counted. Started with
+  4 GiB once, it came up with 3,806 MiB at the most ("What a start holds" in
+  docs/running.md).
 
 ### Changed
 
