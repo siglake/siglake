@@ -53,6 +53,7 @@ macro_rules! counters {
                 snapshot.rewrites_given_up = rewrites.given_up;
                 snapshot.rewrites_left = rewrites.left;
                 [snapshot.looks_lost_after_put, snapshot.looks_lost_after_walk, snapshot.versions_taken_back, snapshot.versions_listed] = crate::iceberg::looks_counted();
+                snapshot.file_lists_passed_over = crate::iceberg::lists_passed_over();
                 // And these by the allocator.
                 snapshot.heap_committed_bytes = crate::heap::committed_bytes();
                 snapshot.heap_live_bytes = crate::heap::live_bytes();
@@ -119,6 +120,11 @@ counters! {
     looks_lost_after_walk,
     versions_taken_back,
     versions_listed,
+    /// Lists of a table's files that were there and could not be read, or
+    /// did not count the rows they say, and were passed over for the
+    /// manifests; and the times a damaged manifest was left out when others
+    /// were gathered ([`crate::iceberg::lists_passed_over`]).
+    file_lists_passed_over,
     /// What the allocator says it holds of the system's memory (on Linux
     /// with what it has given back still counted), and the bytes
     /// allocated and not freed when those are counted (gauges, see

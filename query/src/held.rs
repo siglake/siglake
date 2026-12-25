@@ -50,6 +50,24 @@ pub fn most_for(told_mib: Option<usize>, may_count_on: u64, kept: u64) -> usize 
     }
 }
 
+/// The share of the memory a reader may count on that the tables it found
+/// in the catalog may hold together of themselves unless it is told
+/// otherwise: one part in this many. With 8 GiB that is 256 MiB, 4,096
+/// small tables or 700 of forty files with a term pack.
+pub const TABLES_SHARE: u64 = 32;
+
+/// The bytes the tables found in the catalog may hold together of
+/// themselves ([`crate::Options::tables_kept_bytes`]): what the reader was told
+/// in MiB, where 0 is any number; told nothing, one part in
+/// [`TABLES_SHARE`] of the memory it may count on, and any number where that
+/// could not be read.
+pub fn tables_most_for(told_mib: Option<u64>, may_count_on: u64) -> u64 {
+    match told_mib {
+        Some(mib) => mib << 20,
+        None => may_count_on / TABLES_SHARE,
+    }
+}
+
 /// The share of the memory a reader may count on, beyond what it keeps
 /// between questions, that its scans may hold of the row groups they are
 /// reading unless it is told otherwise: one part in this many, half of

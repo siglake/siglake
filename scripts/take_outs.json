@@ -173,21 +173,23 @@
     "file": "src/iceberg.rs",
     "by": "core: a_manifest_list_or_a_manifest",
     "old": [
-      "    manifest.whole(&bytes)?;",
-      "    decode_manifest(&bytes, shape)",
+      "    Ok(manifest.whole(&bytes).and_then(|()| decode_manifest(&bytes, shape)).and_then(|files| manifest.counts(&files).map(|()| files)))",
       ""
     ],
     "new": [
-      "    decode_manifest(&bytes, shape)",
+      "    // The count goes with the length: a short manifest lists too few files, and the count alone refuses it.",
+      "    Ok(decode_manifest(&bytes, shape))",
       ""
     ]
   },
   {
     "name": "a-short-manifest-is-gathered-from",
     "file": "src/iceberg.rs",
-    "by": "core: a_manifest_list_or_a_manifest",
+    "by": "core: a_manifest_list_or_a_manifest a_manifest_with_any_bit_changed",
     "old": [
-      "            source.whole(bytes)?;",
+      "    if entries.len() != says.len() {",
+      "        bail!(\"it lists {} files, and the table's list says {}\", entries.len(), says.len());",
+      "    }",
       ""
     ],
     "new": ""
@@ -197,11 +199,14 @@
     "file": "src/iceberg.rs",
     "by": "core: a_manifest_list_or_a_manifest",
     "old": [
-      "                    Some(bytes) => manifest.whole(&bytes).and_then(|()| decode_manifest(&bytes, shape)).map(Some),",
+      "                manifest.whole(&bytes)?;",
+      "                let files = decode_manifest(&bytes, shape)?;",
+      "                manifest.counts(&files)?;",
       ""
     ],
     "new": [
-      "                    Some(bytes) => decode_manifest(&bytes, shape).map(Some),",
+      "                // The count goes with the length: a short manifest lists too few files, and the count alone refuses it.",
+      "                let files = decode_manifest(&bytes, shape)?;",
       ""
     ]
   },
@@ -275,11 +280,11 @@
     "file": "src/iceberg.rs",
     "by": "core: a_manifest_list_or_a_manifest",
     "old": [
-      "        if bytes.len() as i64 != self.length {",
+      "    match bytes.len() as i64 == length {",
       ""
     ],
     "new": [
-      "        if (bytes.len() as i64) < self.length {",
+      "    match bytes.len() as i64 >= length {",
       ""
     ]
   },
@@ -296,7 +301,7 @@
     "by": "core: a_manifest_list_or_a_manifest",
     "old": [
       "    if let Some(bytes) = get(store, &file_list_key(store, version)).await? {",
-      "        if let Ok(list) = FileList::decode(&bytes) {",
+      "        refs.unsummed = !has_sum(&bytes);",
       ""
     ],
     "new": [
@@ -304,7 +309,7 @@
       "        state.lists_its_rows(&decode_manifest_list(&bytes)?, &store.url)?;",
       "    }",
       "    if let Some(bytes) = get(store, &file_list_key(store, version)).await? {",
-      "        if let Ok(list) = FileList::decode(&bytes) {",
+      "        refs.unsummed = !has_sum(&bytes);",
       ""
     ]
   },
@@ -792,11 +797,11 @@
     "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
     "old": [
       "",
-      "                let mut table = Table { store, state, options, listed: HashMap::new(), list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now())"
+      "                let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now())"
     ],
     "new": [
       "",
-      "                let mut table = Table { store, state, options, listed: HashMap::new(), list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at((since_start() - 3_600_000, now_ms()))"
+      "                let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at((since_start() - 3_600_000, now_ms()))"
     ]
   },
   {
@@ -805,11 +810,11 @@
     "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
     "old": [
       "",
-      "                    let mut table = Table { store, state, options, listed: HashMap::new(), list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now())"
+      "                    let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now())"
     ],
     "new": [
       "",
-      "                    let mut table = Table { store, state, options, listed: HashMap::new(), list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at((since_start() - 3_600_000, now_ms()))"
+      "                    let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at((since_start() - 3_600_000, now_ms()))"
     ]
   },
   {
@@ -1334,10 +1339,13 @@
     "file": "query/src/index.rs",
     "by": "reader: a_damaged_index_file_or_pack_ends",
     "old": [
-      "        ensure!(dir.end <= blob_end - TRAILER_LEN as u64, \"the index directory of {key} is outside the index\");",
+      "        let dir = trailer.directory_within(length).map_err(damaged)?;",
       ""
     ],
-    "new": ""
+    "new": [
+      "        let dir = trailer.directory();",
+      ""
+    ]
   },
   {
     "name": "nothing-is-damaged-for-the-reader",
@@ -1497,11 +1505,11 @@
     "file": "src/upkeep.rs",
     "by": "end-to-end: merged",
     "old": [
-      "            if next.objects.contains_key(&path) || moved.contains(&path) {",
+      "            if next.objects.contains_key(&path) || moved.contains_key(&path) {",
       ""
     ],
     "new": [
-      "            if moved.contains(&path) {",
+      "            if moved.contains_key(&path) {",
       ""
     ]
   },

@@ -226,15 +226,26 @@ impl Settling {
         let mut gone = Parted::default();
         #[cfg(test)]
         gone.add(Parted::of(Freeing(self.freeing.clone())));
-        for (_, table) in &self.registry.all() {
-            if !self.keep_data {
-                gone.add(table.packs.forget());
-            }
-            if self.metadata_cache_bytes == 0 {
-                gone.add(table.indexes.retain(|_| false));
-                gone.add(table.footers.retain(|_| false));
+        // Only a table that a question has named since this was last done
+        // may hold more than it did then: there may be thousands of others,
+        // and none of them is looked at.
+        let touched = self.registry.touched();
+        if self.keeps_nothing() {
+            for kept in &touched {
+                let table = &kept.table;
+                if !self.keep_data {
+                    gone.add(table.packs.forget());
+                }
+                if self.metadata_cache_bytes == 0 {
+                    gone.add(table.indexes.retain(|_| false));
+                    gone.add(table.footers.retain(|_| false));
+                }
             }
         }
+        self.registry.measure(&touched);
+        // The tables past those that are kept, whole, and then what is
+        // held of the files' metadata past what is kept of that.
+        gone.add(Parted::of(self.registry.let_go()));
         gone.add(self.trim());
         gone
     }
@@ -266,20 +277,30 @@ impl Settling {
     /// a question begins in a reader that keeps nothing. A reader told to
     /// keep none of the files' metadata has taken all of it out before
     /// this counts, and this finds what has landed since, if anything.
+    ///
+    /// Every table is gone through for it, so it is done once more than is
+    /// allowed is held, and then until a sixteenth less is: a question that
+    /// reads a file's metadata into a reader that is full does not have it
+    /// done again for each file.
     fn trim(&self) -> Parted {
+        if self.registry.metadata_bytes() <= self.metadata_cache_bytes {
+            return Parted::default();
+        }
+        let allowed = self.metadata_cache_bytes - self.metadata_cache_bytes / 16;
         type Paths = std::collections::HashSet<object_store::path::Path>;
         // (when asked for, table, whether an index, path, bytes, of them entries of blocks, of them lists)
         // A footer's bytes are of both its forms, and in the place of the
         // lists are those of the form a scan reads.
         let mut held: Vec<(u64, usize, bool, object_store::path::Path, usize, usize, usize)> = Vec::new();
         let tables = self.registry.all();
-        for (n, (_, table)) in tables.iter().enumerate() {
+        for (n, table) in tables.iter().map(|kept| &kept.table).enumerate() {
             held.extend(table.indexes.asked().into_iter().map(|(asked, path, bytes, blocks, lists)| (asked, n, true, path, bytes, blocks, lists)));
             held.extend(table.footers.asked().into_iter().map(|(asked, path, whole, packed)| (asked, n, false, path, whole + packed, 0, whole)));
         }
         let mut bytes: u64 = held.iter().map(|h| h.4 as u64).sum();
         let mut parted = Parted::default();
-        if bytes <= self.metadata_cache_bytes {
+        if bytes <= allowed {
+            self.registry.measure(&tables);
             return parted;
         }
         held.sort_unstable_by_key(|h| h.0);
@@ -288,7 +309,7 @@ impl Settling {
         let mut gone: Vec<[Paths; 5]> = tables.iter().map(|_| Default::default()).collect();
         for step in 0..3 {
             for (_, table, index, path, size, blocks, lists) in &held {
-                if bytes <= self.metadata_cache_bytes {
+                if bytes <= allowed {
                     break;
                 }
                 let (goes, what) = match (step, *index) {
@@ -316,12 +337,13 @@ impl Settling {
         }
         #[cfg(test)]
         self.counted.pass();
-        for ((_, table), [runs, lists, whole, indexes, footers]) in tables.iter().zip(&gone) {
+        for (table, [runs, lists, whole, indexes, footers]) in tables.iter().map(|kept| &kept.table).zip(&gone) {
             parted.add(table.indexes.retain(|path| !indexes.contains(path)));
             parted.add(table.indexes.hold_less(|path| runs.contains(path), |path| lists.contains(path)));
             parted.add(table.footers.hold_packed(|path| whole.contains(path)));
             parted.add(table.footers.retain(|path| !footers.contains(path)));
         }
+        self.registry.measure(&tables);
         parted
     }
 

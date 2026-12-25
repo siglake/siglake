@@ -136,7 +136,7 @@ enum Kept {
     /// A Postgres database. The connection is made when first needed and
     /// again when it is lost.
     Postgres { url: String, client: RwLock<Option<Arc<Client>>> },
-    Memory { tables: Mutex<HashMap<TableName, String>>, keepers: Mutex<HashMap<TableName, (String, i64)>>, compactors: Mutex<HashMap<(String, String), i64>> },
+    Memory { tables: Mutex<HashMap<TableName, String>>, keepers: Mutex<HashMap<TableName, (String, i64)>>, compactors: Mutex<HashMap<(String, String), i64>>, away: std::sync::atomic::AtomicBool },
 }
 
 fn now_ms() -> i64 {
@@ -380,7 +380,24 @@ impl Catalog {
 
     /// A catalog that lives and dies with the program.
     pub fn memory() -> Arc<Catalog> {
-        Arc::new(Catalog { kept: Kept::Memory { tables: Mutex::new(HashMap::new()), keepers: Mutex::new(HashMap::new()), compactors: Mutex::new(HashMap::new()) }, silent: Default::default() })
+        Arc::new(Catalog { kept: Kept::Memory { tables: Mutex::new(HashMap::new()), keepers: Mutex::new(HashMap::new()), compactors: Mutex::new(HashMap::new()), away: Default::default() }, silent: Default::default() })
+    }
+
+    /// For tests: whether a catalog held in memory is away from now on, as
+    /// one in a database is that cannot be reached. It is asked where
+    /// tables are, and says nothing.
+    #[doc(hidden)]
+    pub fn go_away(&self, gone: bool) {
+        if let Kept::Memory { away, .. } = &self.kept {
+            away.store(gone, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn there(away: &std::sync::atomic::AtomicBool) -> Result<()> {
+        match away.load(std::sync::atomic::Ordering::SeqCst) {
+            true => Err(anyhow::Error::new(Away::said("connect to the catalog: refused"))),
+            false => Ok(()),
+        }
     }
 
     /// The same catalog over a connection of its own, as another program
@@ -496,7 +513,7 @@ impl Catalog {
     /// such table.
     pub async fn current(&self, table: &TableName) -> Result<Option<String>> {
         match &self.kept {
-            Kept::Memory { tables, .. } => Ok(tables.lock().expect("the catalog").get(table).cloned()),
+            Kept::Memory { tables, away, .. } => Self::there(away).map(|()| tables.lock().expect("the catalog").get(table).cloned()),
             Kept::Postgres { url, client } => {
                 let client = self.client(url, client).await?;
                 let row = client
@@ -581,7 +598,7 @@ impl Catalog {
     /// many a second as it has tables, twice over.
     pub async fn currents(&self, namespaces: &[String]) -> Result<Vec<(TableName, String)>> {
         match &self.kept {
-            Kept::Memory { tables, .. } => Ok(tables.lock().expect("the catalog").iter().filter(|(name, _)| namespaces.contains(&name.namespace)).map(|(name, at)| (name.clone(), at.clone())).collect()),
+            Kept::Memory { tables, away, .. } => Self::there(away).map(|()| tables.lock().expect("the catalog").iter().filter(|(name, _)| namespaces.contains(&name.namespace)).map(|(name, at)| (name.clone(), at.clone())).collect()),
             Kept::Postgres { url, client } => {
                 let client = self.client(url, client).await?;
                 let rows = client
@@ -822,11 +839,15 @@ impl Pointer {
 
     /// Say, the first time a program asks the catalog for a table, that it
     /// is kept there and under which name: the name is the one the table
-    /// is asked for by, whatever its store was first opened as.
+    /// is asked for by, whatever its store was first opened as. Of the
+    /// first ten thousand tables: which were said is remembered, and a
+    /// program that is asked for more goes on for as long as it runs.
     fn say(&self) {
+        const MOST: usize = 10_000;
         static SAID: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
         let mut said = SAID.lock().expect("the tables said");
-        if matches!(self.catalog.kept, Kept::Postgres { .. }) && said.get_or_insert_with(Default::default).insert(self.table.to_string()) {
+        let said = said.get_or_insert_with(Default::default);
+        if matches!(self.catalog.kept, Kept::Postgres { .. }) && said.len() < MOST && said.insert(self.table.to_string()) {
             eprintln!("the table {} is kept in the catalog at {}", self.table, self.catalog.place());
         }
     }
@@ -930,7 +951,7 @@ pub fn run_catalog(args: CatalogArgs) -> Result<()> {
                     Some(name) => TableName::parse(&name)?,
                     None => TableName::of_location(&store.url)?,
                 };
-                let Some(newest) = crate::iceberg::versions(&store).await?.last().copied() else { bail!("{} holds no table kept by its own directory", store.url) };
+                let Some(newest) = crate::iceberg::versions_to_the_newest(&store).await?.last().copied() else { bail!("{} holds no table kept by its own directory", store.url) };
                 if catalog.current(&table).await?.is_some() {
                     bail!("the catalog at {} has a table {table} already", catalog.place());
                 }

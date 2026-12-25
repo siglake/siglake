@@ -21,6 +21,8 @@ pub mod counts;
 #[path = "../../src/damaged.rs"]
 mod damaged;
 mod door;
+#[cfg(test)]
+mod faults;
 pub mod forms;
 mod given_up;
 mod giving;
@@ -29,6 +31,7 @@ pub mod home;
 pub mod index;
 pub mod kept;
 pub mod lanes;
+mod named;
 pub mod newest;
 pub mod pack;
 pub mod paced;
@@ -47,6 +50,8 @@ pub mod udf;
 pub mod values;
 pub mod whose;
 mod written;
+#[cfg(test)]
+mod zeros;
 
 /// The tests' own: as the program's, over the system's allocator.
 #[cfg(test)]
@@ -72,9 +77,12 @@ use crate::index::Indexes;
 use crate::kept::Registry;
 use crate::parquet_io::Footers;
 use crate::provider::attributes::{self, Look, RowsUnder};
-use crate::provider::{LogsTable, ScanOptions};
+use crate::provider::{LogsTable, Registered, ScanOptions};
 use crate::store::{Counted, Reads, Slices};
 use crate::values::Words;
+
+/// What [`Options::tables_kept`] is unless told.
+pub const TABLES_KEPT: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -232,6 +240,16 @@ pub struct Options {
     /// says: past it, those asked for longest ago are let go. 0: none, and
     /// only the table's version and its list of files outlive a question.
     pub metadata_cache_bytes: u64,
+    /// The tables found in a catalog that are kept: past them those asked
+    /// about longest ago are let go of when a question ends, with all that
+    /// is held of them, and found again when they are asked about again
+    /// ([`kept::Registry::let_go`]). 0: every one.
+    pub tables_kept: usize,
+    /// The bytes those may hold together of themselves, which is their
+    /// lists of files and their term packs' directories and not what
+    /// `metadata_cache_bytes` counts: past them the same is done, but for the
+    /// sixteen asked about last. 0: any number.
+    pub tables_kept_bytes: u64,
     /// Read with a data file's footer what the file says of the values in
     /// each page, its column index, and let a scan pass pages by with it.
     pub column_index: bool,
@@ -277,7 +295,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, batch_text_bytes: parquet_io::BATCH_TEXT, best_groups: 10_000, memory_watch: true, memory_ahead_ms: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default(), max_planning_seconds: chains::PLANNING_SECONDS, versions_for_parts_bytes: 256 << 20 }
+        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, batch_text_bytes: parquet_io::BATCH_TEXT, best_groups: 10_000, memory_watch: true, memory_ahead_ms: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, tables_kept: TABLES_KEPT, tables_kept_bytes: 0, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default(), max_planning_seconds: chains::PLANNING_SECONDS, versions_for_parts_bytes: 256 << 20 }
     }
 }
 
@@ -353,7 +371,33 @@ async fn plan_in(state: &mut datafusion::execution::session_state::SessionState,
     }
     let plan = state.optimize(plan)?;
     written::arranged(&plan, chains::Room::of(state))?;
-    state.query_planner().create_physical_plan(&plan, state).await
+    let made = state.query_planner().create_physical_plan(&plan, state).await;
+    made.map_err(|err| if wants_a_query_first(&err, &plan) { datafusion::error::DataFusionError::Plan(VALUE_OF_A_QUERY.to_string()) } else { err })
+}
+
+/// Told of a row of `values` with a query in the place of a value.
+const VALUE_OF_A_QUERY: &str = "a query in the place of one value is not taken where the value is wanted before the question is run, as in a row of `values`: write `select (select ...)`, with `union all` between the rows";
+
+/// Whether `err` is that `plan` has such a row. DataFusion works out the
+/// rows of `values` as it makes a plan, before any query is run, and says of
+/// a query's value that is wanted before it was run no more than that: so it
+/// would of a plan of our making that asked for one too early, and then it is
+/// no fault of the question's.
+fn wants_a_query_first(err: &datafusion::error::DataFusionError, plan: &datafusion::logical_expr::LogicalPlan) -> bool {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::error::DataFusionError as E;
+    use datafusion::logical_expr::{Expr, LogicalPlan};
+    if !matches!(err.find_root(), E::Internal(said) if said.starts_with("ScalarSubqueryExpr evaluated before the subquery was executed")) {
+        return false;
+    }
+    let mut found = false;
+    let _ = plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Values(rows) = node {
+            found |= rows.values.iter().flatten().any(|value| value.exists(|part| Ok(matches!(part, Expr::ScalarSubquery(_)))).unwrap_or(false));
+        }
+        Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    });
+    found
 }
 
 /// Why a reader does not start with a table named `<workspace>.<table>`.
@@ -759,12 +803,34 @@ impl Unanswered {
         if no_such_table(&err) {
             return Unanswered::Table(said);
         }
+        if let E::Internal(own) = err.find_root() {
+            if let Some((_, words)) = SAID_AS_ITS_OWN.iter().find(|(says, _)| says(own)) {
+                return Unanswered::Question(anyhow::Error::msg(if words.is_empty() { own.clone() } else { words.to_string() }));
+            }
+        }
         match askers {
             true => Unanswered::Question(said),
             false => Unanswered::Failed(said),
         }
     }
 }
+
+/// Whether what DataFusion says as of a fault of its own is of a question's
+/// fault, by its words, and what the asker is told: its words without what
+/// it adds of where to report it, or, where those are of its insides, others.
+/// Each was met by a question that is at fault however it is asked again,
+/// and is said in one place of DataFusion's, of nothing but what the
+/// question gave: the types of the sides of its `between`; its stride; the
+/// place it asks `nth_value` for; the map it asks the most or the least of.
+/// An error of its own that is not one of these stays a failure of the
+/// reader's.
+type Says = fn(&str) -> bool;
+const SAID_AS_ITS_OWN: [(Says, &str); 4] = [
+    (|said| said.starts_with("Failed to coerce types ") && said.ends_with(" in BETWEEN expression"), ""),
+    (|said| said.strip_prefix("array_slice got invalid stride: ").is_some_and(|stride| stride.parse::<i64>().is_ok()), ""),
+    (|said| said.ends_with("Nth value indices are 1 based. 0 is invalid index"), "nth_value counts from 1 at the first value, or from -1 at the last: there is none at 0"),
+    (|said| said.starts_with("Min/Max accumulator not implemented for type Map("), "min and max want values that have an order, and those of a map have none: ask for one of its entries (`max(m['key'])`)"),
+];
 
 /// Told of a question that failed because a step of it put more text into one
 /// column of a batch than its 2 GiB ([`too_much_text`]).
@@ -852,12 +918,21 @@ impl Unanswered {
 
 /// What is known of a question when its rows begin to be read.
 struct Begun {
+    /// The tables its plan scans, by the names the reader keeps them under
+    /// ([`Engine::scanned`]): what its figures say of tables is of these.
+    /// Held until it has ended: a table that a question holds is not let
+    /// go of ([`kept::Registry::let_go`]), and a plan that runs finds the
+    /// table's store for as long as the table is held
+    /// ([`provider::Registered`]). Let go of before the question is told to
+    /// have ended, which is when tables are let go of.
+    tables: Vec<(String, Arc<LogsTable>)>,
     /// Dropped with this, which is when the question has ended, however
     /// it ended: the reader then lets go of what it does not keep between
     /// questions ([`settle::Ended`]).
     #[allow(dead_code)]
     ended: settle::Ended,
-    /// The reader's sums before it.
+    /// The reader's sums before it, and what had been counted of each table
+    /// its plan scans when it was first found to ([`Begun::scans`]).
     before: Value,
     /// When it began: before anything was done for it, [`Engine::begin`]
     /// included.
@@ -872,9 +947,6 @@ struct Begun {
     planned: Duration,
     /// How often it was begun again for a table that had moved on.
     again: u64,
-    /// The tables its plan scans, by the names the reader keeps them under
-    /// ([`Engine::scanned`]): what its figures say of tables is of these.
-    scanned: Vec<String>,
     /// Whether its asker may be told what the whole reader did meanwhile:
     /// one whose token is for every workspace, or a reader without tokens.
     whole: bool,
@@ -894,6 +966,22 @@ struct Begun {
     /// It was asked of the peers in parts, a part was lost, and it was
     /// asked again of this reader alone.
     alone: bool,
+}
+
+impl Begun {
+    /// Its plan scans `tables`, and nothing of them has been read for it
+    /// but their versions, which no figure of a question counts: they are
+    /// held from here on, and its figures of them counted from here. Of a
+    /// question begun again they stay counted from the first time.
+    fn scans(&mut self, tables: &[(String, Arc<LogsTable>)]) {
+        for (name, table) in tables {
+            if self.before["tables"].get(name).is_none() {
+                table.indexes.work.take_longest();
+                self.before["tables"][name] = Engine::counted(table);
+            }
+        }
+        self.tables = tables.to_vec();
+    }
 }
 
 /// What an answer's `stats` say in place of the figures left out of them
@@ -1134,6 +1222,7 @@ async fn gathered(stream: datafusion::execution::SendableRecordBatchStream, with
             (stream, truncated) = (None, true);
         }
         have += batch.num_rows();
+        forms::as_text_may(&batch, true)?;
         // Rows whose texts alone are too many bytes are not begun with: the
         // writer makes a row whole before it gives any of it. A look at the
         // batch's own memory says of nearly every batch that it is none. But
@@ -1272,6 +1361,9 @@ pub struct Engine {
     /// gives them back without waiting any longer.
     #[cfg(test)]
     pub(crate) held_no_longer: Arc<tokio::sync::Notify>,
+    /// For a test of what a table's store is made with.
+    #[cfg(test)]
+    pub(crate) maker: Arc<Maker>,
 }
 
 /// What a reader makes a table with: its settings, what its tables share,
@@ -1280,6 +1372,8 @@ pub(crate) struct Maker {
     options: Options,
     reads: Arc<Reads>,
     slices: Option<Arc<Slices>>,
+    /// The dictionary blocks its tables keep, all of them together.
+    dictionaries: Arc<index::DictionaryBlocks>,
     store_options: StoreOptions,
     env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
     /// The room its tables' scans share for the row groups they read.
@@ -1289,6 +1383,9 @@ pub(crate) struct Maker {
     versions_for_parts: Arc<provider::KeptForParts>,
     /// How many tables it has made: each has a store address of its own.
     made: std::sync::atomic::AtomicUsize,
+    /// The store of the first table found in each bucket, whose client the
+    /// others there are read with ([`Maker::store_in`]).
+    buckets: std::sync::Mutex<std::collections::HashMap<String, Store>>,
 }
 
 impl Maker {
@@ -1298,16 +1395,40 @@ impl Maker {
         Store::open_with(&spec, &self.options.region, &self.store_options)?.with_context(|| format!("{location} is not a table location"))
     }
 
+    /// The store of the table at `location` that `catalog` keeps as `name`:
+    /// with the client of the other tables of its bucket that were found
+    /// so. With one of its own each table would hold a client's memory and
+    /// begin with connections of its own, the first question about it
+    /// waiting for them, and a reader finds many tables and lets go of many.
+    pub(crate) fn store_in(&self, location: &str, catalog: &Arc<siglake::catalog::Catalog>, name: &siglake::catalog::TableName) -> Result<Store> {
+        let store = match location.parse()? {
+            SinkSpec::S3 { bucket, prefix } => self.of_bucket(location, format!("s3://{bucket}"), prefix)?,
+            SinkSpec::Gcs { bucket, prefix } => self.of_bucket(location, format!("gs://{bucket}"), prefix)?,
+            SinkSpec::Null | SinkSpec::Local(_) => self.store(location)?,
+        };
+        Ok(store.in_catalog(catalog.clone(), name.clone()))
+    }
+
+    fn of_bucket(&self, location: &str, bucket: String, prefix: String) -> Result<Store> {
+        let mut buckets = self.buckets.lock().expect("the buckets' stores");
+        if let Some(first) = buckets.get(&bucket) {
+            return Ok(Store { url: format!("{bucket}/{prefix}"), prefix, ..first.clone() });
+        }
+        let store = self.store(location)?;
+        buckets.insert(bucket, store.clone());
+        Ok(store)
+    }
+
     /// The table of `shape` in `store`. Nothing of it is read yet.
     pub(crate) fn make(&self, store: Store, shape: siglake::batch::Shape) -> Result<Arc<LogsTable>> {
         let (options, reads, slices) = (&self.options, &self.reads, &self.slices);
         let i = self.made.fetch_add(1, Relaxed);
         let second_after = (options.second_request_ms > 0).then(|| std::time::Duration::from_millis(options.second_request_ms));
         let counted: Arc<dyn ObjectStore> = Arc::new(Counted::new(store.store.clone(), reads.clone()).with_second_after(second_after).with_second_share(options.second_request_share).with_second_sooner(options.second_request_percent).with_pace(Some(options.store_bytes_a_second), options.store_burst_bytes).with_at_once(options.gets_at_once));
-        let plain = store.clone();
+        let (plain, store_at) = (store.clone(), store.url.clone());
         let store = Store { store: counted.clone(), ..store };
         let url = ObjectStoreUrl::parse(format!("siglake://table{i}"))?;
-        self.env.register_object_store(url.as_ref(), counted);
+        let registered = Registered::of(self.env.object_store_registry.clone(), url.clone(), counted);
         let table = Arc::new(LogsTable::new(
             store,
             plain,
@@ -1329,7 +1450,8 @@ impl Maker {
                     Some(false) => index::Open::Whole,
                     None => index::Open::FirstPast(options.index_first_past_bytes),
                 })
-                .keeping_dictionary_blocks(if options.keep_data { options.dictionary_cache_bytes } else { 0 })
+                .at(&store_at)
+                .sharing_dictionary_blocks(self.dictionaries.clone())
                 .keeping_slices(slices.clone())
                 .counting(self.env.memory_pool.clone()),
             ),
@@ -1341,7 +1463,7 @@ impl Maker {
             }),
             Arc::new(pack::Packs::new().keeping_slices(slices.clone())),
             ScanOptions { room: self.room.clone(), predicate_cache: options.predicate_cache_bytes, term_packs: options.term_packs && options.own_terms, tallies: options.tallies, index_tails: options.index_tails, partitions: options.scan_partitions, batch_text: options.batch_text_bytes, best_groups: options.best_groups, lookups: options.lookups, file_list: options.file_list, severity: options.severity_index, row_group_times: options.row_group_times, page_times: options.page_times, read_times: options.read_times, read_times_from: options.read_times_from_bytes, first_list: options.first_list, footers_ahead: options.footers_ahead, minute_ranges: options.minute_ranges, versions_for_parts: self.versions_for_parts.clone() },
-        ));
+        ).registered(registered));
         Ok(table)
     }
 }
@@ -1357,9 +1479,11 @@ impl Drop for Engine {
 }
 
 impl Engine {
-    /// The tables it has now, each with its name.
+    /// The tables it has now, each with its name: held, as a question holds
+    /// those it reads. What goes through all of them holds none
+    /// ([`Registry::all`]).
     pub(crate) fn tables(&self) -> Vec<(String, Arc<LogsTable>)> {
-        self.registry.all()
+        self.registry.all().iter().map(|kept| (kept.name.clone(), kept.table.clone())).collect()
     }
 
     /// An engine over `tables`, each a name and a location (`s3://bucket/prefix`,
@@ -1414,12 +1538,14 @@ impl Engine {
             // which maps of attributes it reads by key alone
             // ([`short::ByKey`]), and one by which a sort that keeps a few
             // rows is handed them as they are found ([`soon::KeptSoon`]).
-            // Then the last a plan is made by: joins give their thread
-            // back, and what hands on rows it holds is counted ([`paced`]).
+            // Then joins give their thread back, and what hands on rows it
+            // holds is counted ([`paced`]); and the last a plan is made by
+            // has a scan name the file it could not read ([`named`]).
             let state = datafusion::execution::SessionStateBuilder::new()
                 .with_config(config)
                 .with_runtime_env(env.build_arc()?)
                 .with_physical_optimizer_rules(written::SaidShort::of(PhysicalOptimizer::new().rules))
+                .with_type_planner(Arc::new(udf::JsonIsText))
                 .with_default_features();
             // Not by a reader told to read no copies: no scan is then told
             // what it reads by key, and every map is read from the map.
@@ -1427,7 +1553,7 @@ impl Engine {
                 true => state.with_physical_optimizer_rule(Arc::new(short::ByKey)),
                 false => state,
             };
-            let state = state.with_physical_optimizer_rule(Arc::new(soon::KeptSoon)).with_physical_optimizer_rule(Arc::new(bound::SaidOfTheTimes)).with_physical_optimizer_rule(Arc::new(paced::PacedJoins)).build();
+            let state = state.with_physical_optimizer_rule(Arc::new(soon::KeptSoon)).with_physical_optimizer_rule(Arc::new(bound::SaidOfTheTimes)).with_physical_optimizer_rule(Arc::new(paced::PacedJoins)).with_physical_optimizer_rule(Arc::new(named::NamedFiles)).build();
             SessionContext::new_with_state(state)
         };
         for function in udf::all() {
@@ -1453,8 +1579,8 @@ impl Engine {
         let scan_room = (options.scans_memory_bytes > 0).then(|| parquet_io::ScanRoom::watching(options.scans_memory_bytes, options.memory_high_bytes, siglake::metrics::rss_bytes));
         let lanes = lanes::Lanes::new(options.lanes.clone())?;
         let versions_for_parts = Arc::new(provider::KeptForParts::of(options.versions_for_parts_bytes));
-        let maker = Arc::new(Maker { versions_for_parts: versions_for_parts.clone(), options: options.clone(), reads: reads.clone(), slices: slices.clone(), store_options, env: ctx.runtime_env(), room: scan_room.clone(), made: Default::default() });
-        let registry = Arc::new(Registry::default());
+        let maker = Arc::new(Maker { versions_for_parts: versions_for_parts.clone(), options: options.clone(), reads: reads.clone(), slices: slices.clone(), dictionaries: index::DictionaryBlocks::of(if options.keep_data { options.dictionary_cache_bytes } else { 0 }), store_options, env: ctx.runtime_env(), room: scan_room.clone(), made: Default::default(), buckets: Default::default() });
+        let registry = Arc::new(Registry::keeping(options.tables_kept, options.tables_kept_bytes));
         for (name, location) in tables {
             // A table the reader is started with is of the default
             // workspace and named by one word. A name with a dot in it
@@ -1505,8 +1631,11 @@ impl Engine {
             let (registry, slices) = (registry.clone(), slices.clone());
             given_up::Watch::new(if options.memory_watch { options.memory_full_bytes } else { 0 }, Duration::from_millis(options.memory_ahead_ms), siglake::metrics::rss_bytes, move |kept| {
                 if kept {
-                    for (_, table) in &registry.all() {
+                    for table in registry.all().iter().map(|kept| &kept.table) {
                         drop((table.packs.forget(), table.indexes.retain(|_| false), table.footers.retain(|_| false)));
+                    }
+                    for kept in &registry.all() {
+                        registry.touch(kept);
                     }
                     slices.iter().for_each(|slices| slices.let_go());
                 }
@@ -1514,7 +1643,7 @@ impl Engine {
             })
         };
         let settling = settle::Settling::of(registry.clone(), options.keep_data, options.metadata_cache_bytes, giving::Giving::new());
-        Ok(Engine { lanes, asks: Default::default(), versions_for_parts, scan_room, watch, best_groups: options.best_groups, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, settling, tables_read: Default::default(), io, held, gone: Arc::new(held::Gone::past(options.memory_full_bytes)), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] slow_to_begin: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default() })
+        Ok(Engine { lanes, asks: Default::default(), versions_for_parts, scan_room, watch, best_groups: options.best_groups, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, settling, tables_read: Default::default(), io, held, gone: Arc::new(held::Gone::past(options.memory_full_bytes)), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] slow_to_begin: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default(), #[cfg(test)] maker })
     }
 
     /// See that each table's store can be reached, [`LogsTable::reach`],
@@ -1546,7 +1675,8 @@ impl Engine {
                 tokio::time::sleep(every).await;
                 let all = tables.all();
                 let moved = Engine::moved(&all).await;
-                for ((name, table), moved) in all.iter().zip(moved) {
+                for (kept, moved) in all.iter().zip(moved) {
+                    let (name, table) = (&kept.name, &kept.table);
                     // What a table keeps of other versions, for parts of
                     // questions, is let go by its age here.
                     table.let_go_of_told();
@@ -1556,7 +1686,11 @@ impl Engine {
                         Err(err) => Err(err),
                     };
                     match looked {
-                        Ok(_) => {
+                        Ok(newer) => {
+                            // It may hold more files than when it was last measured.
+                            if newer.is_some() {
+                                tables.touch(kept);
+                            }
                             if unseen.remove(name.as_str()).is_some() {
                                 eprintln!("table {name}: looked for a newer version again");
                             }
@@ -1568,6 +1702,12 @@ impl Engine {
                             }
                         }
                     }
+                }
+                // One that was let go of is not remembered for not having
+                // been seen.
+                if !unseen.is_empty() {
+                    let names: std::collections::HashSet<&str> = all.iter().map(|kept| kept.name.as_str()).collect();
+                    unseen.retain(|name, _| names.contains(name.as_str()));
                 }
             }
         })
@@ -1581,11 +1721,11 @@ impl Engine {
     /// the one held has not moved, and is not looked at. Where the catalog
     /// could not be asked, each of its tables is told what it said, and
     /// none of them is asked after one by one.
-    pub(crate) async fn moved(tables: &[(String, Arc<LogsTable>)]) -> Vec<anyhow::Result<bool>> {
+    pub(crate) async fn moved(tables: &[Arc<kept::Kept>]) -> Vec<anyhow::Result<bool>> {
         use std::collections::{HashMap, HashSet};
         let mut catalogs: Vec<(Arc<siglake::catalog::Catalog>, HashSet<String>)> = Vec::new();
-        for (_, table) in tables {
-            let Some((_, pointer)) = table.followed() else { continue };
+        for kept in tables {
+            let Some((_, pointer)) = kept.table.followed() else { continue };
             let at = catalogs.iter().position(|(catalog, _)| Arc::ptr_eq(catalog, &pointer.catalog)).unwrap_or_else(|| {
                 catalogs.push((pointer.catalog.clone(), HashSet::new()));
                 catalogs.len() - 1
@@ -1604,8 +1744,8 @@ impl Engine {
         }
         tables
             .iter()
-            .map(|(_, table)| {
-                let Some((held, pointer)) = table.followed() else { return Ok(true) };
+            .map(|kept| {
+                let Some((held, pointer)) = kept.table.followed() else { return Ok(true) };
                 let Some(at) = catalogs.iter().position(|(catalog, _)| Arc::ptr_eq(catalog, &pointer.catalog)) else { return Ok(true) };
                 match &newest[at] {
                     // One the catalog no longer has says so itself.
@@ -1620,7 +1760,7 @@ impl Engine {
     /// counted when asked for, which copies the footers: not for every question.
     pub fn held(&self) -> Value {
         let mut tables = serde_json::Map::new();
-        for (name, table) in &self.tables() {
+        for (name, table) in self.registry.all().iter().map(|kept| (&kept.name, &kept.table)) {
             let (directories, directory_bytes) = table.indexes.held();
             let (in_runs, list_bytes) = table.indexes.held_parts();
             let [stored, groups, blocks, first_term_bytes, listed, listed_term_bytes] = table.indexes.shape();
@@ -1697,70 +1837,95 @@ impl Engine {
 
     /// What the process has done so far.
     pub fn totals(&self) -> Value {
-        let (gets, bytes) = self.reads.snapshot();
         let mut tables = serde_json::Map::new();
-        for (name, table) in &self.tables() {
+        for kept in &self.registry.all() {
+            let table = &kept.table;
             let (index_files, directory_bytes) = table.indexes.held();
-            let (work, index, packs) = (&table.work, &table.indexes.work, &table.packs.work);
-            tables.insert(
-                name.clone(),
-                json!({
-                    "snapshot": table.snapshot().map(|(version, rows, files)| json!({"metadata_version": version, "rows": rows, "files": files})),
-                    "scans": work.scans.load(Relaxed),
-                    "files_in_range": work.files_in_range.load(Relaxed),
-                    "files_asked": work.files_asked.load(Relaxed),
-                    "files_by_minute": work.files_by_minute.load(Relaxed),
-                    "files_to_read": work.files_to_read.load(Relaxed),
-                    "row_groups_to_read": work.row_groups_to_read.load(Relaxed),
-                    "rows_from_index": work.rows_from_index.load(Relaxed),
-                    "rows_to_read": work.rows_to_read.load(Relaxed),
-                    "bytes_to_read": work.bytes_to_read.load(Relaxed),
-                    "bytes_to_read_at_most": work.bytes_to_read_at_most.load(Relaxed),
-                    "row_groups_out_of_reach": work.row_groups_out_of_reach.load(Relaxed),
-                    "row_groups_read_for_times": work.row_groups_read_for_times.load(Relaxed),
-                    "rows_read_for_times": work.rows_read_for_times.load(Relaxed),
-                    "row_groups_out_of_range": work.row_groups_out_of_range.load(Relaxed),
-                    "row_groups_in_range": work.row_groups_in_range.load(Relaxed),
-                    "lookups_us": work.lookups_ns.load(Relaxed) / 1000,
-                    "footers_us": work.footers_ns.load(Relaxed) / 1000,
-                    "versions_followed": work.versions_followed.load(Relaxed),
-                    "versions_read_for_parts": work.versions_read_for_parts.load(Relaxed),
-                    "parts_refused_at_reads": work.parts_refused_at_reads.load(Relaxed),
-                    "parts_refused_at_versions_left": work.parts_refused_at_versions_left.load(Relaxed),
-                    "index_files_opened": index.opened.load(Relaxed),
-                    "index_files_opened_first": index.opened_first.load(Relaxed),
-                    "index_first_levels_read_in_two": index.first_more.load(Relaxed),
-                    "index_open_us": index.open_ns.load(Relaxed) / 1000,
-                    "index_lookups": index.lookups.load(Relaxed),
-                    "dictionary_blocks": index.dictionary_blocks.load(Relaxed),
-                    "dictionary_blocks_kept": index.dictionary_blocks_kept.load(Relaxed),
-                    "postings_blocks": index.postings_blocks.load(Relaxed),
-                    "postings_rows": index.rows.load(Relaxed),
-                    "index_directories_held": index_files,
-                    "index_directory_bytes": directory_bytes,
-                    "pack_answered": packs.answered.load(Relaxed),
-                    "pack_passed": packs.passed.load(Relaxed),
-                    "pack_directories_read": packs.directories.load(Relaxed),
-                    "pack_terms": packs.terms.load(Relaxed),
-                    "pack_directory_us": packs.directory_ns.load(Relaxed) / 1000,
-                    "pack_read_us": packs.read_ns.load(Relaxed) / 1000,
-                    "tally_answered": packs.tallied.load(Relaxed),
-                    "tally_passed": packs.tally_passed.load(Relaxed),
-                    "tallies_read": packs.tallies.load(Relaxed),
-                    "tally_us": packs.tally_ns.load(Relaxed) / 1000,
-                    "pack_terms_us": packs.terms_ns.load(Relaxed) / 1000,
-                    "footers_read": table.footers.read.load(Relaxed),
-                    "footers_held": table.footers.held(),
-                    "footer_bytes": table.footers.asked().iter().map(|held| (held.2 + held.3) as u64).sum::<u64>(),
-                    "footers_unpacked": table.footers.unpacked.load(Relaxed),
-                    "footer_pack_us": table.footers.pack_ns.load(Relaxed) / 1000,
-                    "footer_unpack_us": table.footers.unpack_ns.load(Relaxed) / 1000,
-                    "scan_reads": table.footers.scan_reads.load(Relaxed),
-                    "scan_read_us": table.footers.scan_read_ns.load(Relaxed) / 1000,
-                }),
-            );
+            let mut said = Engine::counted(table);
+            for (key, value) in [
+                ("snapshot", json!(table.snapshot().map(|(version, rows, files)| json!({"metadata_version": version, "rows": rows, "files": files})))),
+                ("index_directories_held", json!(index_files)),
+                ("index_directory_bytes", json!(directory_bytes)),
+                ("footers_held", json!(table.footers.held())),
+                ("footer_bytes", json!(table.footers.asked().iter().map(|held| (held.2 + held.3) as u64).sum::<u64>())),
+            ] {
+                said[key] = value;
+            }
+            tables.insert(kept.name.clone(), said);
         }
-        let mut totals = json!({"uptime_s": self.started.elapsed().as_secs_f64(), "gets": gets, "bytes": bytes, "get_wait_us": self.reads.wait_ns.load(Relaxed) / 1000, "tables": tables});
+        let mut totals = self.sums();
+        totals["tables"] = Value::Object(tables);
+        totals
+    }
+
+    /// What has been counted on `table` since the reader has it. A
+    /// question's figures are of these, of the tables it scans and of no
+    /// other: a reader may have thousands, and what a question costs is not
+    /// to go by how many.
+    fn counted(table: &LogsTable) -> Value {
+        let (work, index, packs) = (&table.work, &table.indexes.work, &table.packs.work);
+        json!({
+            "scans": work.scans.load(Relaxed),
+            "files_in_range": work.files_in_range.load(Relaxed),
+            "files_asked": work.files_asked.load(Relaxed),
+            "files_by_minute": work.files_by_minute.load(Relaxed),
+            "files_to_read": work.files_to_read.load(Relaxed),
+            "row_groups_to_read": work.row_groups_to_read.load(Relaxed),
+            "rows_from_index": work.rows_from_index.load(Relaxed),
+            "rows_to_read": work.rows_to_read.load(Relaxed),
+            "bytes_to_read": work.bytes_to_read.load(Relaxed),
+            "bytes_to_read_at_most": work.bytes_to_read_at_most.load(Relaxed),
+            "row_groups_out_of_reach": work.row_groups_out_of_reach.load(Relaxed),
+            "row_groups_read_for_times": work.row_groups_read_for_times.load(Relaxed),
+            "rows_read_for_times": work.rows_read_for_times.load(Relaxed),
+            "row_groups_out_of_range": work.row_groups_out_of_range.load(Relaxed),
+            "row_groups_in_range": work.row_groups_in_range.load(Relaxed),
+            "lookups_us": work.lookups_ns.load(Relaxed) / 1000,
+            "footers_us": work.footers_ns.load(Relaxed) / 1000,
+            "versions_followed": work.versions_followed.load(Relaxed),
+            "versions_read_for_parts": work.versions_read_for_parts.load(Relaxed),
+            "parts_refused_at_reads": work.parts_refused_at_reads.load(Relaxed),
+            "parts_refused_at_versions_left": work.parts_refused_at_versions_left.load(Relaxed),
+            "index_files_opened": index.opened.load(Relaxed),
+            "index_files_opened_first": index.opened_first.load(Relaxed),
+            "index_first_levels_read_in_two": index.first_more.load(Relaxed),
+            "index_open_us": index.open_ns.load(Relaxed) / 1000,
+            "index_lookups": index.lookups.load(Relaxed),
+            "dictionary_blocks": index.dictionary_blocks.load(Relaxed),
+            "dictionary_blocks_kept": index.dictionary_blocks_kept.load(Relaxed),
+            "postings_blocks": index.postings_blocks.load(Relaxed),
+            "postings_rows": index.rows.load(Relaxed),
+            "pack_answered": packs.answered.load(Relaxed),
+            "pack_passed": packs.passed.load(Relaxed),
+            "pack_directories_read": packs.directories.load(Relaxed),
+            "pack_terms": packs.terms.load(Relaxed),
+            "pack_directory_us": packs.directory_ns.load(Relaxed) / 1000,
+            "pack_read_us": packs.read_ns.load(Relaxed) / 1000,
+            "tally_answered": packs.tallied.load(Relaxed),
+            "tally_passed": packs.tally_passed.load(Relaxed),
+            "tallies_read": packs.tallies.load(Relaxed),
+            "tally_us": packs.tally_ns.load(Relaxed) / 1000,
+            "pack_terms_us": packs.terms_ns.load(Relaxed) / 1000,
+            "footers_read": table.footers.read.load(Relaxed),
+            "footers_unpacked": table.footers.unpacked.load(Relaxed),
+            "footer_pack_us": table.footers.pack_ns.load(Relaxed) / 1000,
+            "footer_unpack_us": table.footers.unpack_ns.load(Relaxed) / 1000,
+            "scan_reads": table.footers.scan_reads.load(Relaxed),
+            "scan_read_us": table.footers.scan_read_ns.load(Relaxed) / 1000,
+        })
+    }
+
+    /// What has been counted on each of `tables`, in the place
+    /// [`Engine::totals`] has it.
+    fn counted_of(tables: &[(String, Arc<LogsTable>)]) -> Value {
+        json!({"tables": tables.iter().map(|(name, table)| (name.clone(), Engine::counted(table))).collect::<serde_json::Map<String, Value>>()})
+    }
+
+    /// What the process has done so far whatever the table: the same work
+    /// however many tables it has.
+    fn sums(&self) -> Value {
+        let (gets, bytes) = self.reads.snapshot();
+        let mut totals = json!({"uptime_s": self.started.elapsed().as_secs_f64(), "gets": gets, "bytes": bytes, "get_wait_us": self.reads.wait_ns.load(Relaxed) / 1000, "tables": {}});
         totals["body_wait_us"] = json!(self.reads.body_ns.load(Relaxed) / 1000);
         totals["pace_wait_us"] = json!(self.reads.pace_ns.load(Relaxed) / 1000);
         totals["pace_late_us"] = json!(self.reads.pace_late_ns.load(Relaxed) / 1000);
@@ -1772,6 +1937,13 @@ impl Engine {
             totals[format!("gets_over_{limit}ms")] = json!(count.load(Relaxed));
             totals[format!("bodies_over_{limit}ms")] = json!(body.load(Relaxed));
         }
+        let (most, found, let_go) = self.registry.kept();
+        totals["tables_kept_most"] = json!(most);
+        totals["tables_kept"] = json!(found);
+        totals["tables_let_go"] = json!(let_go);
+        let (held, most) = self.registry.kept_bytes();
+        totals["tables_kept_bytes"] = json!(held);
+        totals["tables_kept_most_bytes"] = json!(most);
         totals["kept_reads"] = json!(self.reads.kept_reads.load(Relaxed));
         totals["kept_bytes"] = json!(self.reads.kept_bytes.load(Relaxed));
         if let Some(slices) = &self.slices {
@@ -2066,6 +2238,18 @@ impl Engine {
         }
     }
 
+    /// Of the tables found in the catalog: the most that are kept (0:
+    /// every one), how many there are now, and how many were let go of.
+    pub fn tables_kept(&self) -> (usize, usize, u64) {
+        self.registry.kept()
+    }
+
+    /// What those hold of themselves ([`Options::tables_kept_bytes`]), and
+    /// the most they may (0: any number).
+    pub fn tables_kept_bytes(&self) -> (u64, u64) {
+        self.registry.kept_bytes()
+    }
+
     /// The bytes the questions under way hold for what they work with,
     /// as [`Options::questions_memory_bytes`] counts them.
     pub fn questions_memory(&self) -> usize {
@@ -2186,10 +2370,10 @@ impl Engine {
             state.config_mut().options_mut().execution.target_partitions = settings.partitions;
         }
         // What the question has counted of its plan until here is the
-        // first plan's, and so is what the reader has counted of its
-        // tables: what is said of this question's plan is counted from
+        // first plan's, and so is what has been counted of the tables it
+        // scans: what is said of this question's plan is counted from
         // here, and so said once ([`Engine::stats`]).
-        question.planned_again_from(self.totals());
+        question.planned_again_from(Engine::counted_of(&self.scanned(&logical)));
         // Where rows' times were read to make the first plan ([`bound`]),
         // they are read again to make this one: the tables keep nothing of
         // a plan between two makings of it, as they keep nothing of what
@@ -2320,7 +2504,7 @@ impl Engine {
                 // What the first plan is counted to hold goes back before
                 // the second is made.
                 drop(made);
-                question.planned_again_from(self.totals());
+                question.planned_again_from(Engine::counted_of(&scanned));
                 let Some(again) = own(0, plain.clone()).await.map_err(Unanswered::of)? else { return Ok(None) };
                 made = again;
             }
@@ -2476,7 +2660,7 @@ impl Engine {
         }
         // As in [`Engine::planned_for`]: what is said of the part's plan is
         // counted from here, and so said once.
-        question.planned_again_from(self.totals());
+        question.planned_again_from(Engine::counted_of(&self.scanned(&asked)));
         let planned = self.made_for(question, lanes::QUESTION.scope(question.clone(), sent.planned(state, &asked))).await.map_err(Unanswered::of)?;
         Ok(handed(planned))
     }
@@ -2527,7 +2711,7 @@ impl Engine {
         let called = called_for_rows(&statement, state.config_options().sql_parser.enable_ident_normalization, &functions).unwrap_or_default();
         // As the tables are kept: a name alone for one the reader was told,
         // `namespace.table` for one found in a catalog.
-        let named: Vec<String> = named
+        let named = named
             .iter()
             .filter(|table| !called.contains(*table))
             .flat_map(|table| match table.schema() {
@@ -2536,13 +2720,10 @@ impl Engine {
                 Some(namespace) if namespace == siglake::server::DEFAULT_WORKSPACE => vec![format!("{namespace}.{}", table.table()), table.table().to_string()],
                 Some(namespace) => vec![format!("{namespace}.{}", table.table())],
                 None => vec![table.table().to_string()],
-            })
-            .collect();
-        for (name, table) in self.tables() {
-            if named.contains(&name) {
-                // Other questions wait for the one that reads it.
-                home::at_home(async move { table.load().await }).await??;
-            }
+            });
+        for table in named.flat_map(|name| self.registry.called(&name)) {
+            // Other questions wait for the one that reads it.
+            home::at_home(async move { table.load().await }).await??;
         }
         Ok(())
     }
@@ -2575,6 +2756,7 @@ impl Engine {
         let _ended = self.settling.begin();
         self.load_named(sql.text).await.map_err(Unanswered::failed)?;
         let frame = self.asked(sql, may).await.map_err(|err| self.unasked(sql.text, err))?;
+        let _held = self.scanned(frame.logical_plan());
         // What the scans were planned to read, before any row is: the files,
         // row groups and rows the tables' lists, indexes and footers left,
         // and the bytes the columns asked for take in them, as they are
@@ -2744,13 +2926,10 @@ impl Engine {
             std::thread::sleep(slow);
         }
         let ended = self.settling.begin();
-        for (_, table) in &self.tables() {
-            table.indexes.work.take_longest();
-        }
         self.reads.take_longest_gap();
         let whole = within.of_every_workspace();
-        let before = self.totals();
-        Begun { ended, before, started, beginning: started.elapsed(), loaded: Duration::ZERO, framed: Duration::ZERO, planned: Duration::ZERO, again: 0, scanned: Vec::new(), whole, share: Arc::default(), to_read: Vec::new(), question: None, divided: None, alone: false }
+        let before = self.sums();
+        Begun { tables: Vec::new(), ended, before, started, beginning: started.elapsed(), loaded: Duration::ZERO, framed: Duration::ZERO, planned: Duration::ZERO, again: 0, whole, share: Arc::default(), to_read: Vec::new(), question: None, divided: None, alone: false }
     }
 
     /// The reader's tables that `plan` scans, wherever in it and in a
@@ -2758,16 +2937,14 @@ impl Engine {
     /// under: the walk [`Engine::reads_within`] holds a token to.
     fn scanned(&self, plan: &datafusion::logical_expr::LogicalPlan) -> Vec<(String, Arc<LogsTable>)> {
         use datafusion::common::tree_node::TreeNodeRecursion;
-        let tables = self.tables();
         let mut scanned: Vec<(String, Arc<LogsTable>)> = Vec::new();
         let _ = plan.apply_with_subqueries(|node| {
             if let datafusion::logical_expr::LogicalPlan::TableScan(scan) = node {
                 if let Ok(provider) = datafusion::datasource::source_as_provider(&scan.source) {
-                    if let Some(table) = table_read(provider.as_ref()) {
-                        if let Some(kept) = tables.iter().find(|(_, kept)| std::ptr::eq(Arc::as_ptr(kept), table)) {
-                            if !scanned.iter().any(|(name, _)| *name == kept.0) {
-                                scanned.push(kept.clone());
-                            }
+                    if let Some(kept) = table_read(provider.as_ref()).and_then(|table| self.registry.of_these(table)) {
+                        self.registry.touch(&kept);
+                        if !scanned.iter().any(|(_, table)| Arc::ptr_eq(table, &kept.table)) {
+                            scanned.push((kept.name.clone(), kept.table.clone()));
                         }
                     }
                 }
@@ -2848,6 +3025,7 @@ impl Engine {
             let answer = async {
                 let frame = Engine::of_question(self.frame_of(put, may).await?, mine);
                 scanned = self.scanned(frame.logical_plan());
+                begun.scans(&scanned);
                 let framed = started.elapsed();
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
                 // What is asked of a table's attributes has no words in SQL that a peer
@@ -2889,7 +3067,6 @@ impl Engine {
                 let (columns, gathered, framed, planned) = answer?;
                 (begun.framed, begun.planned) = (framed, planned);
                 begun.to_read = scanned.iter().map(|(_, table)| share.planned(Some(table.planned_as()))).collect();
-                begun.scanned = scanned.into_iter().map(|(name, _)| name).collect();
                 break (columns, gathered);
             }
             begun.again += 1;
@@ -2971,7 +3148,7 @@ impl Engine {
                 share.plans_again();
                 let frame = Engine::of_question(self.asked(sql, within.workspaces.as_deref()).await.map_err(|err| self.unasked(sql.text, err))?, &mine);
                 let scanned = self.scanned(frame.logical_plan());
-                begun.scanned = scanned.iter().map(|(name, _)| name.clone()).collect();
+                begun.scans(&scanned);
                 begun.framed = started.elapsed();
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
                 let planned = async {
@@ -3077,10 +3254,14 @@ impl Engine {
 
     /// What answering a question took, from what was counted when it began.
     fn stats(&self, begun: &Begun) -> Value {
-        let Begun { before, started, beginning, loaded, framed, planned, again, scanned, whole, to_read, question, divided, alone, .. } = begun;
+        let Begun { tables, before, started, beginning, loaded, framed, planned, again, whole, to_read, question, divided, alone, .. } = begun;
         let (beginning, loaded, framed, planned, again) = (*beginning, *loaded, *framed, *planned, *again);
         let elapsed = started.elapsed();
-        let after = self.totals();
+        let after = {
+            let mut after = self.sums();
+            after["tables"] = Engine::counted_of(tables)["tables"].take();
+            after
+        };
 
         // What changed while the query ran. With one query at a time, that is
         // what the query did; with others beside it, theirs is in it as
@@ -3156,8 +3337,8 @@ impl Engine {
         // Whether the files of every table the question scanned came from
         // its file list: of a question that scanned none there is nothing
         // to say, and the key is left out.
-        if !scanned.is_empty() {
-            stats.insert("file_list".into(), json!(self.tables().iter().filter(|(name, _)| scanned.contains(name)).all(|(_, table)| table.listed() == Some(true))));
+        if !tables.is_empty() {
+            stats.insert("file_list".into(), json!(tables.iter().all(|(_, table)| table.listed() == Some(true))));
         }
         // What the whole reader asked of the store meanwhile, and its slowest
         // lookups: these count every asker's questions, of whatever
@@ -3192,9 +3373,10 @@ impl Engine {
                     stats.insert(key, value);
                 }
             }
-            // The slowest file's lookup, and the slowest of each of its parts.
+            // The slowest file's lookup, and the slowest of each of its
+            // parts, of the tables it scanned.
             let mut longest = [0u64; index::PARTS.len()];
-            for (_, table) in &self.tables() {
+            for (_, table) in tables {
                 for (longest, took) in longest.iter_mut().zip(table.indexes.work.take_longest()) {
                     *longest = (*longest).max(took);
                 }
@@ -3223,8 +3405,8 @@ impl Engine {
         // Of a question asked in parts they are the sums that `planned`
         // has: such a question scans one table, and each of its parts
         // that table.
-        let alone = *whole && self.tables().len() == 1;
-        for (name, own) in scanned.iter().zip(to_read.iter().chain(std::iter::repeat(&[0u64; 5]))) {
+        let alone = *whole && self.registry.len() == 1;
+        for ((name, _), own) in tables.iter().zip(to_read.iter().chain(std::iter::repeat(&[0u64; 5]))) {
             for key in ["files_in_range", "files_asked", "files_by_minute", "files_to_read", "row_groups_to_read", "rows_from_index", "rows_to_read", "bytes_to_read", "bytes_to_read_at_most", "row_groups_out_of_reach", "row_groups_read_for_times", "rows_read_for_times", "row_groups_out_of_range", "row_groups_in_range", "lookups_us", "footers_us", "index_files_opened", "index_open_us", "dictionary_blocks", "dictionary_blocks_kept", "postings_blocks", "postings_rows", "footers_read", "scan_reads", "scan_read_us", "pack_answered", "pack_passed", "pack_terms", "pack_directory_us", "pack_read_us", "pack_terms_us", "tally_answered", "tally_passed", "tallies_read", "tally_us"] {
                 let value = match ["files_to_read", "row_groups_to_read", "rows_to_read", "bytes_to_read", "bytes_to_read_at_most"].iter().position(|planned| *planned == key) {
                     Some(nth) => json!(own[nth] + theirs[nth]),

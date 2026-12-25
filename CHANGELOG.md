@@ -154,6 +154,30 @@
   The reader does not set it. The request has a question's place for as
   long as it takes, ten seconds at the most, and is counted as one.
 
+- **A most for the tables a reader keeps**, `--tables-kept`, 4,096 unless
+  told. Of the tables a reader found through the catalog, those asked about
+  longest ago are let go of past that number, each when no question holds
+  it; the tables it was started with are not counted and not let go of. Its
+  log says when that first happens. A question about one that was let go of
+  finds it in the catalog again, at the version it has by then, and pays
+  what the first question about any table pays: with the table in an object
+  store, 46 ms for a `count(*)` that takes 0.35 ms of a table that is held,
+  72 to 77 ms for one row, and on a local disk half a millisecond. While the
+  catalog cannot be asked it is read as it was when it was let go of, as a
+  table that was kept is. `siglake_query_tables_kept`, `_tables_kept_limit`
+  and `_tables_let_go` count them, as `/stats` does. 0: any number.
+- **And a most for what they take**, `--tables-kept-mib`, one part in 32 of
+  the memory the reader may use unless told, 256 MiB of 8 GiB: a table of
+  many files takes more than one of few. What is counted is what a table
+  holds of itself, its list of files and the directories and tallies of its
+  term packs with it, and not what `--metadata-cache-mb` counts already.
+  4,096 tables of 40 files count as 310 MiB and were measured to take 306.
+  Past it tables are let go of as past `--tables-kept`, but never the
+  sixteen asked about last. It is taken off what a reader with a catalog
+  gives its questions: 2,840 MiB of 8 GiB where it was 2,968.
+  `siglake_query_tables_kept_bytes` and `_tables_kept_bytes_limit` say both.
+  With both settings 0 every table is kept, as before.
+
 ### Changed
 
 - **A token of some workspaces is refused a plan that reads what the reader
@@ -266,6 +290,11 @@
   an equality too, and not above a window of an aggregate, an `unnest` of
   another column or a join by no equality.
 
+- **A page of a data file that carries a checksum is held to it**: a
+  question that reads one whose bytes are others fails, where it could be
+  answered from them. No writer of this program gives its files any yet, so
+  nothing is compared of them and no question takes longer.
+
 ### Fixed
 
 - An answer of rows without columns (`select from logs limit 3`) that was
@@ -275,6 +304,190 @@
 
 - `map_entries` of a table's column ended the question with a fault of the
   reader's own (500). It is answered.
+
+- **A reader that is asked about many workspaces stays as quick.** Every
+  question read the counters of every table its reader knew, as it began and
+  as it ended, and a reader knew every table it was ever asked about. A
+  question now counts what it does on the tables it reads and on no other,
+  and tables asked about long ago are let go of (`--tables-kept`, above).
+  One asker, each workspace's three tables asked about once, on 16 cores:
+
+  | workspaces asked about | `select 1` | one row of a small table | memory held |
+  |---|---|---|---|
+  | 1 | 0.14 ms | 0.34 ms | 82 MiB |
+  | 16,380, before | 851 ms | 987 ms | 4.0 GiB, 14.5 GiB at the most |
+  | 16,380 | 0.16 ms | 0.40 ms | 407 MiB |
+  | 16,380, all of them kept | 0.15 ms | 0.37 ms | 3.1 GiB |
+
+  A table held is some 81 KiB with three rows in it, so 4,096 of them are
+  some 325 MiB. The memory of the tables a question reads is still its own
+  matter: a list of a million files is held whole for as long as its table
+  is. 1.0.0, 1.0.1 and 1.0.2 have the fault.
+- **`--dictionary-cache-mb` is of all tables together, as it says.** Each
+  table a reader read kept that much for itself (256 MiB unless told), so a
+  reader of many could hold many times what it was told, and counted it once
+  in what it leaves for questions. So in every release that reads more than
+  one table. What is counted of a block is now what it takes in memory, with
+  what it is known by, and not its bytes alone: of the small blocks of small
+  files a reader held twice what it was told. And the blocks of a table that
+  is let go of go with it.
+- **The first question about a table found through the catalog waits for no
+  connection of its own.** The tables of a bucket share a client of the
+  store: a first `count(*)` took 46 to 47 ms where it took 54 to 55, and the
+  first row of a table 92 ms where it took 101.
+- **Upkeep deletes nothing by a list of files that has no sum, and nothing
+  that the store does not bear out.** Beside a version of a table lies the
+  list of its files, and beside each gathered manifest the list of what it
+  names. Up to 1.0.2 such a list was stored without a sum of what it says.
+  **One changed bit in one can name another file, and upkeep of 1.0.0, 1.0.1
+  and 1.0.2 then deletes the file that is no longer named, the only copy of
+  its rows; the next commit writes the mistake on into the table's next
+  list.** Not every bit does it, and an object store keeps sums of its own,
+  which a disk may not. What a reader made of such a list was seen too: a
+  file's smallest time was another, the file was passed over, and a count
+  over an hour came short with 200 and no word.
+  - The lists now end with a sum, four bytes, which every release of this
+    program compares. A list that fails its sum is as one that is not there,
+    and the manifests are read. It is said in the log and counted
+    (`siglake_query_file_lists_passed_over` of a reader,
+    `siglake_file_lists_passed_over` of a server or a compactor), and so is
+    a list that does not count the rows it says, where it failed the
+    question (500).
+  - A list without a sum is not taken at its word where files are deleted or
+    the next list is written: upkeep, a writer and a merge read the table's
+    manifests as well, once, and write the list again with a sum. A
+    manifest has no sum either, so where the two do not say the same the
+    files they differ in are looked at in the store, their sizes and their
+    own footers, and the one that is right is gone by. Where that does not
+    tell, the list is gone by as before, none is written with a sum, no
+    manifest is gathered with others, and nothing is deleted for want of a
+    name that the manifest says. A reader still goes by a list without a sum.
+  - Before upkeep deletes anything of a table it holds the versions it goes
+    by against a listing of the store: every data file, index and manifest
+    that one names is there, at its size, and named once. Where that is not
+    so, or a name leads outside the table's own place, the table is damaged:
+    upkeep deletes nothing of it and ends with the name, at every look until
+    it is seen to, and such a name is gathered into no new list. So a
+    changed bit of a manifest, of the list of them or of a version's
+    metadata, none of which has a sum, costs no data file either.
+  - Settled commits are listed again in fewer manifests by what their own
+    manifests say. One that says other files of itself than the table's list
+    does, or other sizes, rows or times of them, is damaged: up to 1.0.2 its
+    word went into the table's next list, and upkeep deleted the file that
+    was no longer named; or the count of rows did not come out, and no
+    commit of the table was gathered from then on. It is now left out and
+    the others are gathered. The log names it and what it says, and it is
+    counted with the lists passed over. Questions go by the list as before.
+    What to do is under "A damaged manifest" in docs/running.md.
+  - **What to do**: move what runs a table's upkeep to this release first,
+    the compactor or the server that keeps it. The lists are then written
+    again at its first look, ten minutes after its start unless told
+    otherwise. For a table that no program keeps, run `siglake file-list` or
+    `siglake upkeep` on it once. Until then nothing deletes by its lists but
+    an upkeep of an earlier release. Writers and readers may be moved in any
+    order ([Moving to 1.0.3](docs/running.md#moving-to-103)).
+- **A table whose newest metadata file is lost is not gone on from as if its
+  last commit had not been.** Of a table without a catalog, a server, a merge
+  and upkeep took the version before for the newest, though the table's hint
+  and its newest list named a later one: the next commit took the lost
+  version's name, its rows were out of the table with no word, and upkeep
+  deleted their files a day later. All of them now refuse the table and say
+  which file is missing. Rows that a running server has taken stay in its
+  log until the file is back. Where it is lost for good, `siglake file-list
+  --go-on-from <version>` goes on from the version it is told. A table in a
+  catalog never had the fault. So in every release.
+- **A merge no longer makes a file whose index says it holds no column.** What
+  an index holds is said at its file's end, in words no checksum is of. With
+  one bit of them changed in one of the files a merge takes, the merge ended
+  well, and the file it made was good for no question that goes by a column:
+  each was refused over the whole table from then on. Of the bits of those
+  words 886 in one small file did that, in 1.0.1 and 1.0.2 alike. The merge
+  is now refused before it writes anything, by the damaged index's name. A
+  server and a compactor go on with their other merges and try that one again
+  at longer and longer waits (`siglake_merge_failures`); the files stay as
+  they are, and a question the damaged one can answer is answered. Whatever
+  else a merge finds wrong with an index is said with its name too, where
+  only `siglake pack` did.
+- **A stored file is not believed about how much it holds.** Room was made
+  by the lengths and counts a file gives, before what follows was held to a
+  checksum, and by some that have none. Ten bytes in the place of a term
+  pack's tally asked for 3 GB, and one that said it had more sets than its
+  bytes can name for 512 GiB. The last bytes of a pack say where its
+  directory is: a changed bit there could have the whole pack read, or end
+  the question that asked for it in a panic (500; the reader went on, and
+  answered what needs no pack). A count is now held to the bytes that are
+  there, a length to what they can unpack to, and a place to where such a
+  thing lies, in a word index, the keys of a file, a term pack and its
+  tally, a list of files, and the header of a page of long texts. What does
+  not fit is refused as damaged, an index and a pack by the file's name.
+  Nothing that a release of this program wrote is. A tally whose sets would
+  take more than 128 MiB is made of fewer words, which takes a
+  `--tally-bytes` many times what a pack comes with. A question that a
+  damaged pack would answer is refused until the pack is made again
+  (`siglake pack`) or taken away (`siglake pack --remove`), as before.
+- **A question that fails by a damaged file says which.** A page that could
+  not be read was told as "Data corruption detected" or "Page CRC checksum
+  mismatch", and an index whose footer was not whole as "blob offset", with
+  no word of which of the table's files it was in. The answer (500) now
+  names it, and so does the reader's log, where nothing was said of a
+  question that failed: what failed one by no fault of its own is there in
+  the words its asker was told, once a minute at the most for the same
+  words.
+- **A zero in an attribute that is a double is found whichever sign it is
+  asked for with.** `0.0 = -0.0` is true, and an index lists the two apart:
+  where it answered (a resource's and a scope's attributes unless told
+  otherwise, every attribute of a data point, and a row's own with
+  `attributes` in `--index`), `['ratio'] = 0.0`, `= -0.0`, `= 0`, `in (0.0,
+  1.5)` and `between 0.0 and 0.0` found only the rows whose zero was written
+  with the sign asked for, with no word that others were left out. Both are
+  asked of the index now, which still answers by itself. Tables need not be
+  written again. 1.0.1 and 1.0.2 have the fault.
+- **A question at fault is told so where it was told that the reader had
+  failed** (400 in the place of 500): `between` whose sides cannot be
+  compared, a stride of `array_slice` past what it takes, `nth_value(x, 0)`,
+  `min` and `max` of a map, a query in the place of a value in a row of
+  `values`, an answer in JSON with a map whose keys are no text, which is
+  given as before as an Arrow stream, CSV or Parquet, and times of a zone
+  that does not exist, as `from_unixtime(n, 'Europe/Pariss')` makes them,
+  in JSON or CSV. The words name the fault and mostly what to write instead.
+- **Questions that are in order are answered** where they were told that the
+  reader had failed: `map_entries` of a table's column of attributes; `lpad`
+  and `rpad` by a length below nothing, which is no text at all;
+  `levenshtein` of two texts of which one is `LargeUtf8`; and
+  `cast(cast(n as JSON) as bigint)` where rows are grouped or counted.
+  `cast(x as JSON)` is text, and an Arrow stream no longer says that it is
+  JSON.
+- **`lpad` and `rpad` no longer end the reader by a length of a column that
+  is past all measure.** `select count(lpad(body, severity_number *
+  1000000000000000, body)) from logs` ended it, over three rows as over a
+  million, since the room of all rows was asked for before any was looked at.
+  A length past 2,147,483,647 is the question's fault (400), and rows that
+  come to more than 2 GiB together are refused for memory (507), both before
+  room is asked for. It is bytes that are counted, whatever characters the
+  text is padded with. Of a text or a filling that is null, nothing is made
+  and no length refused. So in every release. Rows that come to less, on many
+  threads at once, are as they were: see 1.0.2's list of what can end a
+  reader.
+
+### Not in it yet
+
+- **A checksum of what a data file holds.** Parquet has a place for one in
+  the header of each page, and this program's writers leave it empty. A
+  changed bit in the store is mostly refused, as text that does not unpack,
+  but it can be another text or number, answered with 200 and no word: with
+  one bit of a page changed at a time, one time in four that anything was
+  noticed or changed. The same bit in a file's footer, which says the
+  smallest and largest value of a group of rows, was seen to change an
+  answer once in 2,500. An object store keeps sums of its own and gives back
+  what was put there; a disk may not. So in every release.
+- **A lost newest version whose hint had fallen behind.** Two writers at once
+  can leave the hint a version or two short, and then only the name of the
+  lost version's list says that there was one. Upkeep looks at that too and
+  refuses the table; a server, and a reader without a catalog, go on from
+  the version before.
+- **A sum of what a manifest and a version's metadata say.** A changed bit of
+  one deletes nothing any more (above), but it can still leave rows out of an
+  answer, or have the next commit begin from what it says, with no word.
 
 ## 1.0.2, 25 December 2026
 

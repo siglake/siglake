@@ -337,6 +337,47 @@ fn taken(writer: &mut ArrowWriter<Vec<u8>>) -> Result<Bytes> {
     Ok(Bytes::from(std::mem::take(writer.inner_mut())))
 }
 
+/// Whether the rows of `batch` can be written as text, in JSON or not
+/// (`json`), or it is the question's fault that they cannot: its times are of
+/// a zone that nobody knows, which some functions take as they are given it;
+/// or, in JSON, one of its columns has a map whose keys are no text, which is
+/// for the question to make so, or for its asker to ask for in another form.
+pub(crate) fn as_text_may(batch: &RecordBatch, json: bool) -> std::result::Result<(), crate::Unanswered> {
+    /// The first type that `of` is or is made of for which `found` gives something.
+    fn first<T>(of: &DataType, found: &impl Fn(&DataType) -> Option<T>) -> Option<T> {
+        found(of).or_else(|| match of {
+            DataType::Map(item, _) | DataType::List(item) | DataType::LargeList(item) | DataType::ListView(item) | DataType::LargeListView(item) | DataType::FixedSizeList(item, _) => first(item.data_type(), found),
+            DataType::Struct(fields) => fields.iter().find_map(|field| first(field.data_type(), found)),
+            DataType::Dictionary(_, value) => first(value, found),
+            _ => None,
+        })
+    }
+    let unknown_zone = |of: &DataType| match of {
+        DataType::Timestamp(_, Some(zone)) if zone.parse::<arrow::array::timezone::Tz>().is_err() => Some(zone.to_string()),
+        _ => None,
+    };
+    let keyed_by = |of: &DataType| match of {
+        DataType::Map(entries, _) => match entries.data_type() {
+            DataType::Struct(entry) => entry.first().map(|key| key.data_type()).filter(|key| !matches!(key, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)).cloned(),
+            _ => None,
+        },
+        _ => None,
+    };
+    if batch.num_rows() == 0 {
+        return Ok(());
+    }
+    let schema = batch.schema();
+    if let Some((column, zone)) = schema.fields().iter().find_map(|field| Some((field.name(), first(field.data_type(), &unknown_zone)?))) {
+        return Err(crate::Unanswered::Question(anyhow::anyhow!("the times of the column {column:?} are of the zone {zone:?}, and there is none of that name: name one as 'Europe/Paris' or as '+02:00'")));
+    }
+    match schema.fields().iter().filter(|_| json).find_map(|field| Some((field.name(), first(field.data_type(), &keyed_by)?))) {
+        None => Ok(()),
+        Some((column, key)) => Err(crate::Unanswered::Question(anyhow::anyhow!(
+            "the column {column:?} has a map whose keys are {key}, and a name in JSON is text: make the map with keys that are (`map([cast(k as varchar)], [v])`), or ask for the answer as an Arrow stream (`Accept: application/vnd.apache.arrow.stream`)"
+        ))),
+    }
+}
+
 /// The schema an Arrow stream or a Parquet file is sent with. Text and
 /// bytes that DataFusion made as views (`Utf8View`, `BinaryView`), which
 /// `cast(x as varchar)` gives, are sent as `Utf8` and `Binary`: older

@@ -131,7 +131,7 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, Tr
 use datafusion::common::utils::memory::get_record_batch_memory_size;
 use datafusion::common::{DFSchema, JoinType};
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryConsumer;
@@ -816,7 +816,7 @@ impl Cut {
 /// at the least ([`Cut::begun_as_one_of`]).
 fn in_a_share_of_its_streams(node: &Arc<dyn ExecutionPlan>, of: usize) -> Option<Arc<dyn ExecutionPlan>> {
     let scan = node.downcast_ref::<DataSourceExec>().filter(|_| scan_of_ours(node))?;
-    let (config, _) = scan.downcast_to_file_source::<ParquetSource>()?;
+    let (config, _) = crate::named::parquet(scan)?;
     let planned = config.file_groups.len();
     let share = (planned / of.max(1)).max(1);
     if share >= planned {
@@ -1296,7 +1296,7 @@ fn reads(kind: Kind, schema: &SchemaRef, more: &str) -> String {
 /// A scan of a table's files as a table of ours plans it
 /// ([`crate::provider`]).
 fn scan_of_ours(node: &Arc<dyn ExecutionPlan>) -> bool {
-    let scan = node.downcast_ref::<DataSourceExec>().and_then(|scan| scan.downcast_to_file_source::<ParquetSource>());
+    let scan = node.downcast_ref::<DataSourceExec>().and_then(crate::named::parquet);
     scan.is_some_and(|(config, _)| config.object_store_url.as_str().starts_with("siglake://"))
 }
 
@@ -4697,7 +4697,7 @@ pub(crate) mod tests {
     fn scans_under(plan: &Arc<dyn ExecutionPlan>) -> (Vec<usize>, Vec<String>) {
         let (mut streams, mut row_groups) = (Vec::new(), Vec::new());
         plan.apply(|node| {
-            if let Some((config, _)) = node.downcast_ref::<DataSourceExec>().filter(|_| scan_of_ours(node)).and_then(|scan| scan.downcast_to_file_source::<ParquetSource>()) {
+            if let Some((config, _)) = node.downcast_ref::<DataSourceExec>().filter(|_| scan_of_ours(node)).and_then(crate::named::parquet) {
                 streams.push(config.file_groups.len());
                 row_groups.extend(config.file_groups.iter().flat_map(FileGroup::iter).map(|file| format!("{} {:?}", file.object_meta.location, file.extension::<ParquetAccessPlan>())));
             }
@@ -4865,7 +4865,7 @@ pub(crate) mod tests {
         let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, true)]));
         let by = LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(Column::new("n", 0)))]).expect("an order");
         let scan = |in_order: bool| -> Arc<dyn ExecutionPlan> {
-            let scan = FileScanConfigBuilder::new(ObjectStoreUrl::parse("siglake://made-up").unwrap(), Arc::new(ParquetSource::new(schema.clone())));
+            let scan = FileScanConfigBuilder::new(ObjectStoreUrl::parse("siglake://made-up").unwrap(), Arc::new(datafusion::datasource::physical_plan::ParquetSource::new(schema.clone())));
             let scan = if in_order { scan.with_output_ordering(vec![by.clone()]) } else { scan };
             DataSourceExec::from_data_source(scan.build())
         };

@@ -999,20 +999,33 @@ pub struct FileListArgs {
     pub shape: Shape,
     #[arg(long, default_value = "none")]
     pub partition: Partition,
+    /// For a table without a catalog whose newest metadata file is lost,
+    /// which every other command refuses: go on from this version, the
+    /// newest that is left. What was committed since is out of the table,
+    /// and upkeep deletes its files in time.
+    #[arg(long)]
+    pub go_on_from: Option<u64>,
 }
 
 /// Write the list of the files of the table's current version, which a
-/// commit writes after itself: for a table committed to before there was one.
+/// commit writes after itself: for a table committed to before there was
+/// one, or by a release up to 1.0.2, whose lists have no sum.
 pub fn run_file_list(args: FileListArgs) -> Result<()> {
     let Some(store) = Store::open(&args.table, &args.region)? else { bail!("give the table's location, not null") };
     // Whichever way this ends, the list's write under its fixed name is waited for first, where it was put off.
     let report = tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(crate::sink::settling(async {
         let started = Instant::now();
         let options = TableOptions { shape: args.shape, partition: args.partition, ..Default::default() };
+        let lost = match args.go_on_from {
+            Some(version) => Some(Table::go_on_from(&store, version).await?),
+            None => None,
+        };
         let Some(mut table) = Table::open(store.clone(), options).await? else { bail!("there is no table at {}", store.url) };
         let files: usize = table.list_files().await?.iter().map(|files| files.len()).sum();
         let bytes = table.put_file_list().await?;
+        crate::iceberg::raise_hint(&store, table.version()).await?;
         Ok(json!({
+            "lost_version": lost,
             "table": store.url,
             "version": table.version(),
             "manifests": table.manifests().len(),
@@ -1653,14 +1666,26 @@ enum IndexAt {
 }
 
 impl IndexAt {
-    /// Its directory, of a file of `rows` rows: what a merge has of a
-    /// source before it reads anything of it ([`past_positions`]).
-    fn directory(&self, rows: u64) -> Result<Directory> {
+    /// Its directory, of a file of `rows` rows, and the columns it says it
+    /// holds the values of: what a merge has of a source before it reads
+    /// anything of it ([`past_positions`], [`said_by_all`]).
+    fn said(&self, named: &str, rows: u64) -> Result<(Directory, Option<String>)> {
         match self {
-            IndexAt::Whole(file) => Ok(Head::of_file(file, rows)?.directory),
-            IndexAt::Store(remote) => Head::directory(&remote.meta, &remote.directory, &remote.trailer, rows),
+            IndexAt::Whole(file) => {
+                let head = Head::of_file(named, file, rows)?;
+                Ok((head.directory, fields_of(&head.meta)))
+            }
+            IndexAt::Store(remote) => {
+                let directory = Head::directory(&remote.meta, &remote.directory, &remote.trailer, rows).with_context(|| format!("read the index {named}"))?;
+                Ok((directory, fields_of(&remote.meta)))
+            }
         }
     }
+}
+
+/// What a merge calls the index of `file` where it says what is wrong.
+fn index_of(file: &LiveFile) -> Arc<str> {
+    file.index.as_ref().map_or_else(|| format!("of {}", file.path), |index| index.path.clone()).into()
 }
 
 /// The end of an index file in the store: what says where the rest is.
@@ -1717,7 +1742,8 @@ fn end_of_index(key: &StorePath, end: &Bytes, size: u64) -> Result<Result<(Remot
         return Ok(Err(size - trailer_at));
     }
     let trailer = Trailer::parse(&within(&(trailer_at..blob.end)))?;
-    let directory = blob.start.checked_add(trailer.dir_offset).and_then(|start| Some(start..start.checked_add(trailer.dir_len)?)).filter(|directory| directory.end <= trailer_at).context("index: the directory lies outside the index")?;
+    let directory = trailer.directory_within(blob.end - blob.start)?;
+    let directory = blob.start + directory.start..blob.start + directory.end;
     if directory.start < first {
         return Ok(Err(size - directory.start));
     }
@@ -2129,21 +2155,30 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
     }
     // Before a row is read or anything is sent: what the sources'
     // directories say one word's positions would come to in the index of
-    // the file, which holds so much of one word and no more. An index of
-    // every row, or none: where a source has none no directory is read,
+    // the file, which holds so much of one word and no more, and whether
+    // they all say they hold the same columns. An index of every row, or
+    // none: where a source has none no directory is read,
     // of whichever source, as no index is merged. Each source's index has
     // been opened by now, whole or by its end, and one that did not open
     // has failed the merge whatever the others have. On a thread of its
     // own, as whatever reads a directory through is.
     let stored = opened.iter().fold(0u64, |bytes, s| bytes.saturating_add(s.file.size));
     let (mut opened, within) = tokio::task::spawn_blocking(move || {
-        let within = match opened.iter().all(|s| s.index.is_some()) {
-            true => {
-                let directories = opened.iter().filter_map(|s| s.index.as_ref().map(|index| index.directory(s.file.rows))).collect::<Result<Vec<Directory>>>();
-                directories.and_then(|directories| refuse_past(directories.iter(), POSITIONS_MOST, count, stored))
+        let within = || -> Result<()> {
+            if !opened.iter().all(|s| s.index.is_some()) {
+                return Ok(());
             }
-            false => Ok(()),
+            let (mut directories, mut said) = (Vec::with_capacity(count), Vec::with_capacity(count));
+            for (s, index) in opened.iter().filter_map(|s| s.index.as_ref().map(|index| (s, index))) {
+                let named = index_of(&s.file);
+                let (directory, fields) = index.said(&named, s.file.rows)?;
+                directories.push(directory);
+                said.push((named, fields));
+            }
+            said_by_all(&said)?;
+            refuse_past(directories.iter(), POSITIONS_MOST, count, stored)
         };
+        let within = within();
         (opened, within)
     })
     .await
@@ -2156,7 +2191,7 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
 
     let (starts, from): (Vec<(usize, usize)>, Vec<PartFrom>) = parts_of(store, &opened, how.part_bytes)?.into_iter().map(|part| ((part.source, part.group), part.from)).unzip();
     // An index of every row, or none.
-    let indexes: Option<Vec<(IndexAt, u64)>> = opened.iter_mut().map(|s| s.index.take().map(|index| (index, s.file.rows))).collect();
+    let indexes: Option<Vec<(Arc<str>, IndexAt, u64)>> = opened.iter_mut().map(|s| s.index.take().map(|index| (index_of(&s.file), index, s.file.rows))).collect();
     let (footers, paths): (Vec<ParquetMetaData>, Vec<String>) = opened.into_iter().map(|s| (s.footer, s.file.path)).unzip();
 
     let t = Instant::now();
@@ -2179,7 +2214,7 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
         let t = Instant::now();
         let sent = match indexes {
             Some(mut indexes) => {
-                let heads = indexes.iter_mut().map(|(at, rows)| Head::of(at, *rows, &of_store, &runtime, step)).collect::<Result<Vec<_>>>()?;
+                let heads = indexes.iter_mut().map(|(named, at, rows)| Head::of(named, at, *rows, &of_store, &runtime, step)).collect::<Result<Vec<_>>>()?;
                 Some(send_merged_index(heads, shape, Box::new(Stopping { to: Ending(PartSink::new(index_upload_bytes, index_tx, of_index)), stopped: index_stopped }), scratch)?)
             }
             None => None,
@@ -2342,13 +2377,15 @@ fn build_as(sources: &[Source], shape: Shape, together: Together) -> Result<Buil
     // An index of every row, or none: where a source has none no index is
     // read, of whichever source. What each source's says of itself is
     // read first, and a merge whose index would hold more of one word's
-    // positions than an index holds is refused before its rows are put
+    // positions than an index holds, or whose sources' indexes do not say
+    // that they hold the same columns, is refused before its rows are put
     // together, as one of sources in the store is before it reads a row.
     let heads = match sources.iter().all(|s| s.index.is_some()) {
-        true => Some(sources.iter().filter_map(|s| s.index.as_deref().map(|index| Head::of_file(index, s.file.rows))).collect::<Result<Vec<_>>>()?),
+        true => Some(sources.iter().filter_map(|s| s.index.as_deref().map(|index| Head::of_file(&index_of(&s.file), index, s.file.rows))).collect::<Result<Vec<_>>>()?),
         false => None,
     };
     if let Some(heads) = &heads {
+        shared_fields(heads)?;
         let stored = sources.iter().fold(0u64, |bytes, s| bytes.saturating_add(s.file.size));
         refuse_past(heads.iter().map(|head| &head.directory), POSITIONS_MOST, sources.len(), stored)?;
     }
@@ -2553,7 +2590,7 @@ impl Named {
             });
         }
         let named = named.filter(|(column, attributes)| column.is_some() || !attributes.is_empty());
-        Ok(Named { shape, rows, fields: shared_fields(heads), any_script: all_any_script(heads), keys: named })
+        Ok(Named { shape, rows, fields: shared_fields(heads)?, any_script: all_any_script(heads), keys: named })
     }
 
     /// The keys of the file, its sources' walked together and put by on
@@ -2582,7 +2619,7 @@ impl Named {
                     }
                     (KeysAt::InStore(_), HeadFrom::Whole(_)) => bail!("keys in the store of an index that is at hand"),
                 };
-                Ok(Some(KeysOf { table: &**table, read, rows: head.rows }))
+                Ok(Some(KeysOf { named: &head.named, table: &**table, read, rows: head.rows }))
             })
             .collect::<Result<Vec<_>>>()?;
         crate::keys::merge_by_parts(sources, tape)
@@ -2648,19 +2685,35 @@ fn all_any_script(heads: &[Head<'_>]) -> bool {
     heads.iter().all(|head| matches!(head.meta["properties"]["tokenizer"].as_str(), Some(index::ANY_SCRIPT_TOKENIZER | index::ANY_SCRIPT_WORDS_TOKENIZER)))
 }
 
-/// The columns whose values are terms of every one of the indexes, as their
-/// files' properties name them, when all name the same ones.
-fn shared_fields(heads: &[Head<'_>]) -> Option<String> {
-    let mut shared: Option<String> = None;
-    for head in heads {
-        let fields = head.meta["properties"][index::FIELDS_PROPERTY].as_str().filter(|fields| !fields.is_empty())?;
-        match &shared {
-            None => shared = Some(fields.to_string()),
-            Some(seen) if seen == fields => {}
-            Some(_) => return None,
-        }
-    }
-    shared
+/// The columns whose values are terms of an index, as its file says at its
+/// end, in words no checksum is of.
+fn fields_of(meta: &serde_json::Value) -> Option<String> {
+    meta["properties"][index::FIELDS_PROPERTY].as_str().filter(|fields| !fields.is_empty()).map(str::to_string)
+}
+
+/// The columns whose values are terms of every one of the indexes.
+fn shared_fields(heads: &[Head<'_>]) -> Result<Option<String>> {
+    said_by_all(&heads.iter().map(|head| (head.named.clone(), fields_of(&head.meta))).collect::<Vec<_>>())
+}
+
+/// What all of `said`, each index with the columns it says it holds the
+/// values of, say. A table is made to hold the values of certain columns,
+/// and whoever writes to it is refused if its files would hold others, so
+/// where one says otherwise it is damaged. Merged all the same, the file
+/// would hold no column for whoever asks: a question that goes by one is
+/// refused then over the whole table, and for good. The words name the
+/// one that the fewest agree with.
+fn said_by_all(said: &[(Arc<str>, Option<String>)]) -> Result<Option<String>> {
+    let Some((first, fields)) = said.first() else { return Ok(None) };
+    let Some((other, others)) = said.iter().find(|(_, others)| others != fields) else { return Ok(fields.clone()) };
+    let alike = |one: &Option<String>| said.iter().filter(|(_, fields)| fields == one).count();
+    let (odd, holds, rest, hold) = if alike(others) <= alike(fields) { (other, others, first, fields) } else { (first, fields, other, others) };
+    let listed = |fields: &Option<String>| fields.clone().unwrap_or_default();
+    bail!(
+        "the index {odd} says that it holds the values of [{}], and {rest} those of [{}]: the indexes of a table all hold the same, so what one of them says is damaged. They are not merged: an index of both would hold no column's",
+        listed(holds),
+        listed(hold)
+    )
 }
 
 /// One Parquet file holding the row groups of every source, in order, their
@@ -3671,6 +3724,8 @@ impl<'a> Reads<'a> {
 
 /// What a merge has of a source's index before it walks it.
 struct Head<'a> {
+    /// Where it is, for whoever is told what is wrong with it.
+    named: Arc<str>,
     /// The rows of its data file.
     rows: u64,
     /// What its file's footer says of the index.
@@ -3698,28 +3753,32 @@ enum HeadFrom<'a> {
 }
 
 impl<'a> Head<'a> {
-    /// Of an index file that is at hand, whose data file holds `rows` rows.
-    fn of_file(file: &'a [u8], rows: u64) -> Result<Head<'a>> {
-        let (meta, blob) = index::puffin_blob(file)?;
-        ensure!(blob.len() >= TRAILER_LEN, "index: too short");
-        let trailer = Trailer::parse(blob)?;
-        let directory = blob.get(trailer.dir_offset as usize..(trailer.dir_offset + trailer.dir_len) as usize).context("index: the directory lies outside the index")?;
-        let directory = Self::directory(&meta, directory, &trailer, rows)?;
-        let keys = index::puffin_keys(file)?.map(|(table, buckets)| (Taken::Lent(table), KeysAt::Lent(buckets)));
-        Ok(Head { rows, meta, directory, keys, keys_of: index::puffin_keys_of(file)?, from: HeadFrom::Whole(blob) })
+    /// Of the index file `named`, which is at hand and whose data file holds
+    /// `rows` rows.
+    fn of_file(named: &str, file: &'a [u8], rows: u64) -> Result<Head<'a>> {
+        let read = || -> Result<Head<'a>> {
+            let (meta, blob) = index::puffin_blob(file)?;
+            ensure!(blob.len() >= TRAILER_LEN, "index: too short");
+            let trailer = Trailer::parse(blob)?;
+            let place = trailer.directory_within(blob.len() as u64)?;
+            let directory = Self::directory(&meta, &blob[place.start as usize..place.end as usize], &trailer, rows)?;
+            let keys = index::puffin_keys(file)?.map(|(table, buckets)| (Taken::Lent(table), KeysAt::Lent(buckets)));
+            Ok(Head { named: named.into(), rows, meta, directory, keys, keys_of: index::puffin_keys_of(file)?, from: HeadFrom::Whole(blob) })
+        };
+        read().with_context(|| format!("read the index {named}"))
     }
 
     /// Of an index as a merge was given it. The end of the file is let go
     /// as its directory is read: what it holds stands in that, and of its
     /// keys the table is taken out.
-    fn of(at: &'a mut IndexAt, rows: u64, store: &Store, runtime: &tokio::runtime::Handle, step: (u64, u64)) -> Result<Head<'a>> {
+    fn of(named: &Arc<str>, at: &'a mut IndexAt, rows: u64, store: &Store, runtime: &tokio::runtime::Handle, step: (u64, u64)) -> Result<Head<'a>> {
         match at {
-            IndexAt::Whole(file) => Self::of_file(file, rows),
+            IndexAt::Whole(file) => Self::of_file(named, file, rows),
             IndexAt::Store(remote) => {
                 let directory = Self::directory(&remote.meta, &std::mem::take(&mut remote.directory), &remote.trailer, rows)?;
                 let keys = remote.keys.take().map(|(table, buckets)| (Taken::Read(Bytes::copy_from_slice(&table)), KeysAt::InStore(buckets)));
                 let from = HeadFrom::Store(InStore { store: store.clone(), key: remote.key.clone(), blob_at: remote.blob_at, step, runtime: runtime.clone(), waited: Default::default() });
-                Ok(Head { rows, meta: remote.meta.clone(), directory, keys, keys_of: remote.keys_of.clone(), from })
+                Ok(Head { named: named.clone(), rows, meta: remote.meta.clone(), directory, keys, keys_of: remote.keys_of.clone(), from })
             }
         }
     }
@@ -3741,6 +3800,8 @@ fn stored<'a>(blob: &'a [u8], span: &crate::seg2::Span) -> Result<&'a [u8]> {
 
 /// One row group of one source index, walked term by term.
 struct Segment<'a> {
+    /// The index it is of ([`Head::named`]).
+    named: &'a str,
     from: Reads<'a>,
     version: u8,
     group: &'a Group,
@@ -3872,6 +3933,11 @@ impl<'a> Gathered<'a> {
 }
 
 impl<'a> Segment<'a> {
+    /// What was being done where reading it failed.
+    fn read(&self) -> String {
+        format!("read the index {}", self.named)
+    }
+
     /// Ask the store for what the term it is at has in the long sections,
     /// without waiting for it.
     fn want(&mut self, positions: bool) {
@@ -3995,7 +4061,7 @@ pub fn merge_indexes(sources: &[(&[u8], u64)]) -> Result<(Vec<u8>, u64)> {
 /// [`merge_indexes`], carrying over as stored the positions that take
 /// `carried_bytes` or more.
 fn merge_indexes_carrying(sources: &[(&[u8], u64)], carried_bytes: u64) -> Result<(Vec<u8>, u64)> {
-    let heads = sources.iter().map(|&(file, rows)| Head::of_file(file, rows)).collect::<Result<Vec<_>>>()?;
+    let heads = sources.iter().map(|&(file, rows)| Head::of_file("given", file, rows)).collect::<Result<Vec<_>>>()?;
     merge_heads(&heads, carried_bytes)
 }
 
@@ -4166,7 +4232,7 @@ fn segments_of<'a>(heads: &'a [Head<'a>]) -> Result<(Vec<Segment<'a>>, bool)> {
                     Reads::Store(of, Box::new(sections_of(group).map(|section| Forward::new(of.blob_at + section.start..of.blob_at + section.end, of.step))))
                 }
             };
-            segments.push(Segment { from, version: head.directory.version, group, base, next_block: 0, block: 0, terms: None, shared: None, shared_positions: None, entry: None });
+            segments.push(Segment { named: &head.named, from, version: head.directory.version, group, base, next_block: 0, block: 0, terms: None, shared: None, shared_positions: None, entry: None });
         }
         base += head.rows as u32;
     }
@@ -4176,7 +4242,7 @@ fn segments_of<'a>(heads: &'a [Head<'a>]) -> Result<(Vec<Segment<'a>>, bool)> {
         segment.from.begin();
     }
     for segment in &mut segments {
-        segment.advance()?;
+        segment.advance().with_context(|| segment.read())?;
     }
     Ok((segments, in_store))
 }
@@ -4533,11 +4599,14 @@ fn terms_by_walk<'a>(mut segments: Vec<Segment<'a>>, in_store: bool, positions: 
             if segment.term() != Some(term.as_slice()) {
                 continue;
             }
-            count += segment.append_rows(&mut postings, &mut last)?;
-            if positions {
-                segment.positions(&mut gathered)?;
-            }
-            segment.advance()?;
+            let mut take = || -> Result<()> {
+                count += segment.append_rows(&mut postings, &mut last)?;
+                if positions {
+                    segment.positions(&mut gathered)?;
+                }
+                segment.advance()
+            };
+            take().with_context(|| segment.read())?;
         }
         let held = if positions { Some(gathered.finish(&term, builder, carried_bytes)?) } else { None };
         builder.term(&term, count, &postings, held)?;
@@ -4689,7 +4758,7 @@ pub(crate) mod tests {
         let directory = Directory::parse(&blob[trailer.dir_offset as usize..(trailer.dir_offset + trailer.dir_len) as usize], &trailer).unwrap();
         let mut out: BTreeMap<String, Vec<u32>> = BTreeMap::new();
         for group in &directory.groups {
-            let mut segment = Segment { from: Reads::Whole(blob), version: directory.version, group, base: 0, next_block: 0, block: 0, terms: None, shared: None, shared_positions: None, entry: None };
+            let mut segment = Segment { named: "", from: Reads::Whole(blob), version: directory.version, group, base: 0, next_block: 0, block: 0, terms: None, shared: None, shared_positions: None, entry: None };
             segment.advance().unwrap();
             while let Some(term) = segment.term().map(|t| String::from_utf8(t.to_vec()).unwrap()) {
                 // The directory lists the terms stored on their own and
@@ -4718,7 +4787,7 @@ pub(crate) mod tests {
         assert!(directory.positions());
         let mut out: BTreeMap<String, Vec<(u32, Vec<u32>)>> = BTreeMap::new();
         for group in &directory.groups {
-            let mut segment = Segment { from: Reads::Whole(blob), version: directory.version, group, base: 0, next_block: 0, block: 0, terms: None, shared: None, shared_positions: None, entry: None };
+            let mut segment = Segment { named: "", from: Reads::Whole(blob), version: directory.version, group, base: 0, next_block: 0, block: 0, terms: None, shared: None, shared_positions: None, entry: None };
             segment.advance().unwrap();
             while let Some(term) = segment.term().map(|t| String::from_utf8(t.to_vec()).unwrap()) {
                 let mut rows = Vec::new();
@@ -5196,11 +5265,9 @@ pub(crate) mod tests {
         let more = attributed(20_000, 700);
         let twice = build(&[again, source(&more, set)], Shape::Otel).unwrap();
         check_attributes(&twice.index.as_ref().unwrap().0, &[&batches[..], std::slice::from_ref(&more)].concat(), Shape::Otel);
-        // With a file that holds no attributes, the merged file says it
-        // holds none: not every row would be found.
-        let without = build(&[source(&batches[0], set), source(&batches[1], "time-buckets,group-counts,seg3,positions,fields,minutes")], Shape::Otel).unwrap();
-        let file = &without.index.as_ref().unwrap().0;
-        assert!(index::puffin_keys(file).unwrap().is_none() && index::puffin_blob(file).unwrap().0["properties"].get(index::FIELDS_PROPERTY).is_none());
+        // A file that holds no attributes is of no table whose others do.
+        let mixed = [source(&batches[0], set), source(&batches[1], "time-buckets,group-counts,seg3,positions,fields,minutes")];
+        assert!(build(&mixed, Shape::Otel).err().expect("a refusal").to_string().contains("damaged"));
 
         // A file of several row groups: a key gives a row's place in the
         // file, whichever row group it is in.
@@ -5287,12 +5354,10 @@ pub(crate) mod tests {
             let without: BTreeMap<String, Vec<u32>> = found.into_iter().filter(|(term, _)| !term.starts_with('\0')).collect();
             assert!(without == terms_of(&file), "{set}");
         }
-        // Sources that do not all hold the values: the merged index does not
-        // say that it does.
+        // Sources that do not all hold the values, which no table has: they
+        // are not merged, and what is said names one of them.
         let mixed = [source(&batches[0], "time-buckets,group-counts,seg3,fields"), source(&batches[1], "time-buckets,group-counts,seg3")];
-        let (file, _) = build(&mixed, Shape::Otel).unwrap().index.unwrap();
-        let (meta, _) = index::puffin_blob(&file).unwrap();
-        assert!(meta["properties"].get(index::FIELDS_PROPERTY).is_none());
+        assert!(build(&mixed, Shape::Otel).err().expect("a refusal").to_string().contains("damaged"));
     }
 
     #[test]
@@ -7174,7 +7239,7 @@ pub(crate) mod tests {
             let out = Box::new(Holders(store.clone(), holders.clone()));
             let before = Arc::strong_count(&store.store);
             tokio::task::spawn_blocking(move || {
-                let heads: Vec<Head<'_>> = indexes.iter_mut().map(|at| Head::of(at, 3000, &of, &runtime, (1, 300)).unwrap()).collect();
+                let heads: Vec<Head<'_>> = indexes.iter_mut().map(|at| Head::of(&"".into(), at, 3000, &of, &runtime, (1, 300)).unwrap()).collect();
                 assert_eq!(heads.iter().map(|head| head.directory.groups.len()).sum::<usize>(), 2 * sources);
                 assert!(ends.iter().all(|end| end.is_unique()), "a file's end is held with the directory read from it");
                 assert_eq!(Arc::strong_count(&of.store), before + sources);
@@ -7186,6 +7251,154 @@ pub(crate) mod tests {
             assert_eq!(holders.load(Relaxed), before, "the sources were held while the directory was written");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `sources`, which are put in the store with the index of the second
+    /// changed there by `damage`, merged at hand, read by their ends and
+    /// read whole: what each ends with, and that nothing was stored.
+    async fn refusals(set: &str, what: &str, damage: impl Fn(&mut Vec<u8>)) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!("siglake-merge-refusals-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut sources: Vec<Source> = (0..3).map(|i| source(&attributed(i * 3000, 3000), set)).collect();
+        for (i, source) in sources.iter_mut().enumerate() {
+            let mut sidecar = source.index.clone().unwrap().to_vec();
+            if i == 1 {
+                damage(&mut sidecar);
+            }
+            let sidecar = Bytes::from(sidecar);
+            let (data, index) = (format!("data/s{i}.parquet"), format!("index/s{i}.puffin"));
+            store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
+            store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+            source.file.path = store.url_for(&data);
+            source.file.index = Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: 0 });
+            source.index = Some(sidecar);
+        }
+        let mut said = Vec::new();
+        for (kept, whole_index_bytes) in [(true, 0), (false, 0), (false, u64::MAX)] {
+            let how = Streaming { whole_index_bytes, ..Streaming::default() };
+            let merging = sources.iter().map(|s| MergeSource { file: s.file.clone(), kept: kept.then(|| (s.data.clone(), s.index.clone())) }).collect();
+            said.push(format!("{:#}", merge_files_as(&store, merging, Shape::Otel, true, 4, &how).await.err().unwrap_or_else(|| panic!("{what} damaged, and merged: at hand {kept}, whole {whole_index_bytes}"))));
+            let stored = |of: &str| std::fs::read_dir(dir.join(of)).unwrap().count();
+            assert_eq!((stored("data"), stored("index")), (3, 3), "{said:?}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        said
+    }
+
+    /// Where `what` last stands in an index file: in the words at its end,
+    /// which no checksum is of.
+    fn last_of(file: &[u8], what: &str) -> usize {
+        file.windows(what.len()).rposition(|at| at == what.as_bytes()).unwrap()
+    }
+
+    /// The files of a table all say that they hold the values of the same
+    /// columns, so an index that says another is damaged. Merged with the
+    /// others it made an index that said it held none, and a question that
+    /// goes by a column was refused over the whole table from then on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_merge_of_an_index_that_names_other_columns_is_refused_by_its_name() {
+        let set = "time-buckets,group-counts,seg3,positions,fields,minutes";
+        // Another column, and none, by one bit of either.
+        for (what, bit) in [("service_name,", 1), ("fields\":\"", 0)] {
+            for said in refusals(set, what, |file| {
+                let at = last_of(file, what) + bit;
+                file[at] ^= 1;
+            })
+            .await
+            {
+                assert!(said.contains("index/s1.puffin") && said.contains("damaged"), "{what}: {said}");
+            }
+        }
+    }
+
+    /// What is wrong with an index that is damaged elsewhere is said with
+    /// its name, wherever a merge comes upon it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_merge_that_meets_a_damaged_index_says_which() {
+        let set = "time-buckets,group-counts,seg3,positions,fields,minutes,attributes";
+        let within = |file: &[u8], part: &[u8]| part.as_ptr() as usize - file.as_ptr() as usize;
+        let trailer_at = |file: &[u8]| {
+            let (_, blob) = index::puffin_blob(file).unwrap();
+            within(file, blob) + blob.len() - TRAILER_LEN
+        };
+        let damages: [(&str, &dyn Fn(&mut Vec<u8>)); 6] = [
+            ("the trailer", &|file| {
+                let at = trailer_at(file);
+                file[at + 2] ^= 1;
+            }),
+            ("the directory", &|file| {
+                let at = trailer_at(file);
+                file[at - 20] ^= 1;
+            }),
+            ("the terms", &|file| {
+                let at = within(file, index::puffin_blob(file).unwrap().1) + 30;
+                file[at] ^= 1;
+            }),
+            // Read before the merge has met a term of any source.
+            ("the first terms", &|file| {
+                let block = Head::of_file("s", &Bytes::copy_from_slice(file), 3000).unwrap().directory.groups[0].blocks[0].dict.range();
+                let at = within(file, index::puffin_blob(file).unwrap().1) + (block.start + block.end) as usize / 2;
+                file[at] ^= 1;
+            }),
+            ("the table of keys", &|file| {
+                let table = index::puffin_keys(file).unwrap().unwrap().0;
+                let at = within(file, table) + table.len() / 2;
+                file[at] ^= 1;
+            }),
+            ("the buckets of keys", &|file| {
+                let buckets = index::puffin_keys(file).unwrap().unwrap().1;
+                assert!(buckets.len() > 1000);
+                let at = within(file, buckets) + buckets.len() / 2;
+                file[at] ^= 1;
+            }),
+        ];
+        for (what, damage) in damages {
+            for said in refusals(set, what, damage).await {
+                assert!(said.contains("index/s1.puffin"), "{what}: {said}");
+            }
+        }
+        // And anywhere in its terms and what they list, however far the merge has come by then.
+        for eighth in 1..8 {
+            let damage = |file: &mut Vec<u8>| {
+                let at = within(file, index::puffin_blob(file).unwrap().1) + (trailer_at(file) - within(file, index::puffin_blob(file).unwrap().1)) * eighth / 8;
+                file[at] ^= 1;
+            };
+            for said in refusals(set, "the terms", damage).await {
+                assert!(said.contains("index/s1.puffin"), "{eighth} eighths on: {said}");
+            }
+        }
+    }
+
+    /// The end of an index says where its directory is, with no checksum. It
+    /// ends where the trailer begins, and a place that does not is refused:
+    /// one that says too little had the whole index read as a directory, and
+    /// one past all measure ended the program where sums are checked.
+    #[test]
+    fn a_directory_that_does_not_end_at_the_trailer_is_not_read() {
+        let sidecar = source(&batch(0, 3000), "time-buckets,group-counts,seg3,positions,fields").index.unwrap();
+        let (_, blob) = index::puffin_blob(&sidecar).unwrap();
+        let (blob_at, trailer) = (blob.as_ptr() as usize - sidecar.as_ptr() as usize, Trailer::parse(blob).unwrap());
+        let trailer_at = blob_at + blob.len() - TRAILER_LEN;
+        let place = (0..TRAILER_LEN - 8).find(|&at| blob[blob.len() - TRAILER_LEN + at..][..8] == trailer.dir_offset.to_le_bytes()).expect("where the trailer has it");
+        let (key, size) = (StorePath::from("index/s.puffin"), sidecar.len() as u64);
+        let end_from = blob_at + trailer.dir_offset as usize;
+        let read = |offset: u64| {
+            let mut file = sidecar.to_vec();
+            file[trailer_at + place..][..8].copy_from_slice(&offset.to_le_bytes());
+            let file = Bytes::from(file);
+            let by_end = end_of_index(&key, &file.slice(end_from..), size).map(|read| read.map(|_| ()));
+            let whole = Head::of_file("s", &file, 3000).map(|_| ());
+            (by_end, whole)
+        };
+        let (by_end, whole) = read(trailer.dir_offset);
+        assert!(matches!(by_end, Ok(Ok(()))) && whole.is_ok(), "{by_end:?} {whole:?}");
+        for offset in [0, trailer.dir_offset - 1, trailer.dir_offset + 1, u64::MAX, u64::MAX - trailer.dir_len + 1] {
+            let (by_end, whole) = read(offset);
+            for said in [by_end.map(|_| ()), whole] {
+                assert!(said.as_ref().is_err_and(|said| format!("{said:#}").contains("puts its directory where it is not")), "{offset}: {said:?}");
+            }
+        }
     }
 
     /// A merge that reads its sources from the store a part at a time makes
@@ -9220,7 +9433,7 @@ pub(crate) mod tests {
                 let blob = index::seg4_index(&StringArray::from(bodies), 2000, index::SEG3_BLOCK_BYTES).unwrap();
                 sources.push((index::puffin_file(SEG4_BLOB_TYPE, 10, &blob, None, &[]).unwrap(), rows));
             }
-            let heads: Vec<Head<'_>> = sources.iter().map(|(file, rows)| Head::of_file(file, *rows).unwrap()).collect();
+            let heads: Vec<Head<'_>> = sources.iter().map(|(file, rows)| Head::of_file("s", file, *rows).unwrap()).collect();
             // The plain way: every length a row group lists, added up by
             // word, with how many row groups list the word; and the longest
             // of each row group together.
@@ -9272,7 +9485,7 @@ pub(crate) mod tests {
         // Of two words alike it names the first in byte order, in whatever
         // order it comes to them.
         let alike = [index_of_claims(100, &[("m", 1_000_000_000), ("n", 2_000_000_000)]), index_of_claims(100, &[("m", 2_000_000_000), ("n", 1_000_000_000)])];
-        let heads: Vec<Head<'_>> = alike.iter().map(|file| Head::of_file(file, 100).unwrap()).collect();
+        let heads: Vec<Head<'_>> = alike.iter().map(|file| Head::of_file("s", file, 100).unwrap()).collect();
         for _ in 0..40 {
             assert_eq!(past_positions(heads.iter().map(|head| &head.directory), 2_500_000_000), Some(("m".to_string(), 3_000_000_000 + 2 * large)));
         }
@@ -9392,7 +9605,7 @@ pub(crate) mod tests {
             .unwrap();
             assert_eq!(merged.file.rows, 6000);
             let index = fetch(&store, &merged.file.index.as_ref().expect("an index").path).await.unwrap();
-            assert_eq!(positions_listed(&Head::of_file(&index, 6000).unwrap().directory), [vec![(b"n".to_vec(), 2 * u64::from(CLAIMED))]]);
+            assert_eq!(positions_listed(&Head::of_file("s", &index, 6000).unwrap().directory), [vec![(b"n".to_vec(), 2 * u64::from(CLAIMED))]]);
         }
     }
 
@@ -9723,8 +9936,13 @@ pub(crate) mod tests {
         let report = merge_table(store.clone(), &args(given)).await.unwrap();
         assert_eq!((report["files_before"].as_u64(), report["files"].as_u64(), report["rows"].as_u64()), (Some(4), Some(2), Some(16_000)), "{report}");
         let mut seen = Table::open(store.clone(), TableOptions::default()).await.unwrap().expect("the table");
-        let merged: Vec<u64> = seen.list_files().await.unwrap().iter().flat_map(|files| files.iter().map(|f| f.rows)).collect();
+        let listed = seen.list_files().await.unwrap();
+        let merged: Vec<u64> = listed.iter().flat_map(|files| files.iter().map(|f| f.rows)).collect();
         assert_eq!(merged, [8000, 8000]);
+        // And what the table says of each is what the file says of itself.
+        for file in listed.iter().flat_map(|files| files.iter()) {
+            assert!(crate::iceberg::is_so(&store, file, None).await.unwrap(), "{file:?}");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -9861,7 +10079,7 @@ pub(crate) mod tests {
         ];
         let mut wholes: Vec<(Vec<u8>, u64)> = Vec::new();
         for (name, files) in &cases {
-            let heads: Vec<Head<'_>> = files.iter().map(|(file, rows)| Head::of_file(file, *rows).unwrap()).collect();
+            let heads: Vec<Head<'_>> = files.iter().map(|(file, rows)| Head::of_file("s", file, *rows).unwrap()).collect();
             let whole = by_heap_and_by_walk(&heads, CARRIED_POSITIONS_BYTES).unwrap_or_else(|err| panic!("{name}: {err}"));
             for carried_bytes in [0, u64::MAX] {
                 let made = by_heap_and_by_walk(&heads, carried_bytes).unwrap_or_else(|err| panic!("{name}: {err}"));
@@ -9878,7 +10096,7 @@ pub(crate) mod tests {
         // Sources with their positions and without make no index, by
         // either way.
         let mixed = [index_of_rows(rows_of_words(0, 50), 4, 100), index_of_rows(rows_of_words(1, 50), 3, 100)];
-        let heads: Vec<Head<'_>> = mixed.iter().map(|(file, rows)| Head::of_file(file, *rows).unwrap()).collect();
+        let heads: Vec<Head<'_>> = mixed.iter().map(|(file, rows)| Head::of_file("s", file, *rows).unwrap()).collect();
         assert_eq!(by_heap_and_by_walk(&heads, CARRIED_POSITIONS_BYTES), Err("indexes with and without positions cannot be merged".to_string()));
 
         // From the store, in steps of a few bytes and of some thousands.
@@ -9913,7 +10131,7 @@ pub(crate) mod tests {
                         // A merge lets the end of a file go as it reads the directory in it, so each has its own.
                         let mut ends: Vec<(IndexAt, u64)> = listed.iter().map(|(file, rows)| (runtime.block_on(open_index(&of_store, file, 0)).unwrap(), *rows)).collect();
                         ASKED_HERE.set(Some(Vec::new()));
-                        let heads = ends.iter_mut().map(|(end, rows)| Head::of(end, *rows, &of_store, &runtime, step)).collect::<Result<Vec<_>>>().unwrap();
+                        let heads = ends.iter_mut().map(|(end, rows)| Head::of(&"".into(), end, *rows, &of_store, &runtime, step)).collect::<Result<Vec<_>>>().unwrap();
                         let positions = with_positions(&heads).unwrap();
                         let mut builder = Seg3Builder::new(total_rows(&heads).unwrap(), positions).unwrap();
                         let (segments, in_store) = segments_of(&heads).unwrap();
@@ -9929,7 +10147,7 @@ pub(crate) mod tests {
                     assert!(!heap_asked.is_empty() && heap_asked == walk_asked, "{name} in steps of {step:?}: the heap asked the store {} times and the walk {}, and not the same of it in the same order", heap_asked.len(), walk_asked.len());
                 }
             }
-            let heads = vec![Head::of(&mut old_end, old_rows, &of_store, &runtime, (1, 300)).unwrap()];
+            let heads = vec![Head::of(&"".into(), &mut old_end, old_rows, &of_store, &runtime, (1, 300)).unwrap()];
             let refused = by_heap_and_by_walk(&heads, CARRIED_POSITIONS_BYTES).unwrap_err();
             assert!(refused.starts_with("an index of version ") && refused.ends_with(" is merged whole"), "{refused}");
         })
@@ -9963,7 +10181,7 @@ pub(crate) mod tests {
         let trailer = Trailer::parse(blob).unwrap();
         let directory = Directory::parse(&blob[trailer.dir_offset as usize..(trailer.dir_offset + trailer.dir_len) as usize], &trailer).unwrap();
         assert_eq!(directory.groups.len(), 1);
-        let mut segment = Segment { from: Reads::Whole(blob), version: directory.version, group: &directory.groups[0], base: 0, next_block: 0, block: 0, terms: None, shared: None, shared_positions: None, entry: None };
+        let mut segment = Segment { named: "", from: Reads::Whole(blob), version: directory.version, group: &directory.groups[0], base: 0, next_block: 0, block: 0, terms: None, shared: None, shared_positions: None, entry: None };
         segment.advance().unwrap();
         let mut held = Vec::new();
         while let Some(term) = segment.term().map(<[u8]>::to_vec) {
@@ -10003,7 +10221,7 @@ pub(crate) mod tests {
     /// Returns the road the heap took ([`road_of`]).
     fn merged_of_terms(name: &str, sources: &[(u32, Vec<&[u8]>)]) -> (Vec<(Vec<u8>, bool, Vec<usize>)>, bool) {
         let files: Vec<(Vec<u8>, u64)> = sources.iter().map(|(rows, terms)| index_of_terms(*rows, terms)).collect();
-        let heads: Vec<Head<'_>> = files.iter().map(|(file, rows)| Head::of_file(file, *rows).unwrap()).collect();
+        let heads: Vec<Head<'_>> = files.iter().map(|(file, rows)| Head::of_file("s", file, *rows).unwrap()).collect();
         let whole = by_heap_and_by_walk(&heads, CARRIED_POSITIONS_BYTES).unwrap_or_else(|err| panic!("{name}: {err}"));
         assert!(merge_heads(&heads, CARRIED_POSITIONS_BYTES).unwrap() == whole, "{name}");
         let mut held: BTreeMap<Vec<u8>, Vec<u32>> = BTreeMap::new();
@@ -10085,7 +10303,7 @@ pub(crate) mod tests {
         alone.push((1, vec![]));
         alone.push((1, vec![terms[4].as_slice()]));
         let files: Vec<(Vec<u8>, u64)> = alone.iter().map(|(rows, terms)| index_of_terms(*rows, terms)).collect();
-        let heads: Vec<Head<'_>> = files.iter().map(|(file, rows)| Head::of_file(file, *rows).unwrap()).collect();
+        let heads: Vec<Head<'_>> = files.iter().map(|(file, rows)| Head::of_file("s", file, *rows).unwrap()).collect();
         let (segments, _) = segments_of(&heads).unwrap();
         let by_term = ByTerm::of(&segments);
         let at: Vec<Option<&[u8]>> = segments.iter().map(|segment| segment.term()).collect();
@@ -10174,7 +10392,7 @@ pub(crate) mod tests {
             ("eight row groups of two sources", vec![index_of_rows(rows_of_words(0, 400), 4, 100), index_of_rows(rows_of_words(1, 400), 4, 100)], 8),
         ];
         for (name, files, row_groups) in &cases {
-            let heads: Vec<Head<'_>> = files.iter().map(|(file, rows)| Head::of_file(file, *rows).unwrap()).collect();
+            let heads: Vec<Head<'_>> = files.iter().map(|(file, rows)| Head::of_file("s", file, *rows).unwrap()).collect();
             assert_eq!((segments_of(&heads).unwrap().0.len(), walked(*row_groups)), (*row_groups, *row_groups == 7), "{name}");
             let whole = by_heap_and_by_walk(&heads, CARRIED_POSITIONS_BYTES).unwrap_or_else(|err| panic!("{name}: {err}"));
             assert!(merge_heads(&heads, CARRIED_POSITIONS_BYTES).unwrap() == whole && whole.1 > 400, "{name}: {} terms", whole.1);
@@ -10197,7 +10415,7 @@ pub(crate) mod tests {
         const ROWS: u32 = 4;
         let own: Vec<String> = (0..9).map(|source| format!("b{source}")).collect();
         let refused = |name: &str, files: &[Vec<u8>], word: &str, by_look: bool| -> String {
-            let heads: Vec<Head<'_>> = files.iter().map(|file| Head::of_file(file, u64::from(ROWS)).unwrap()).collect();
+            let heads: Vec<Head<'_>> = files.iter().map(|file| Head::of_file("s", file, u64::from(ROWS)).unwrap()).collect();
             // The road to the word, which nothing is gathered on.
             let (road, _) = road_of(&heads);
             assert_eq!(road.iter().find(|(term, ..)| term.as_slice() == word.as_bytes()).map(|(_, walked, _)| *walked), Some(by_look), "{name}");

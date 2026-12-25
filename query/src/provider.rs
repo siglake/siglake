@@ -190,6 +190,8 @@ struct Loaded {
     /// ([`crate::shared::Ranked`]): made when the first part is planned at
     /// the version, and never for a reader that plans no part.
     ranked: OnceLock<Arc<crate::shared::Ranked>>,
+    /// Where the version's metadata is, of a table kept in a catalog.
+    metadata: Option<Box<str>>,
 }
 
 impl Loaded {
@@ -219,7 +221,7 @@ impl Loaded {
             .iter()
             .map(|pack| Ok(PackAt { key: key(&pack.path)?, size: pack.size, tail: pack.tail, tally: pack.tally.map(|(offset, length)| offset..offset + length), least: pack.least }))
             .collect::<anyhow::Result<Vec<PackAt>>>()?;
-        Ok(Arc::new(Loaded { version: snapshot.version, rows: snapshot.rows, files, listed: snapshot.listed, indexed, packs, gathered: snapshot.gathered, ranked: OnceLock::new() }))
+        Ok(Arc::new(Loaded { version: snapshot.version, rows: snapshot.rows, files, listed: snapshot.listed, indexed, packs, gathered: snapshot.gathered, ranked: OnceLock::new(), metadata: snapshot.metadata.map(String::into_boxed_str) }))
     }
 
     /// The bytes it is reckoned to hold, with the ranking of its files made:
@@ -580,6 +582,12 @@ fn forget_gathered<'a>(gone: &[String], wanted: impl Iterator<Item = &'a Arc<Loa
     siglake::iceberg::forget_gathered_at(gone.iter().map(String::as_str), |path| wanted.contains(path));
 }
 
+/// What a table takes in a reader's memory with nothing read of its files:
+/// its columns, its client of the store, its counters and its caches.
+/// Measured, of 4,096 tables of one small file, at 49 KiB each, and
+/// counted at a fifth more.
+const TABLE_BYTES: usize = 60 << 10;
+
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
     /// Streams a scan reads its row groups in.
@@ -795,6 +803,31 @@ pub struct LogsTable {
     pub packs: Arc<Packs>,
     options: ScanOptions,
     pub work: ScanWork,
+    /// Its store's place among DataFusion's, given back with the table.
+    #[allow(dead_code)]
+    registered: Option<Registered>,
+}
+
+/// A table's store among those DataFusion finds by their addresses, from
+/// when this is made until it is dropped: a plan finds the store there each
+/// time a stream of a scan begins, so whoever runs one holds the table.
+#[derive(Debug)]
+pub(crate) struct Registered {
+    stores: Arc<dyn datafusion::execution::object_store::ObjectStoreRegistry>,
+    url: ObjectStoreUrl,
+}
+
+impl Registered {
+    pub(crate) fn of(stores: Arc<dyn datafusion::execution::object_store::ObjectStoreRegistry>, url: ObjectStoreUrl, store: Arc<dyn object_store::ObjectStore>) -> Registered {
+        stores.register_store(url.as_ref(), store);
+        Registered { stores, url }
+    }
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        let _ = self.stores.deregister_store(self.url.as_ref());
+    }
 }
 
 impl LogsTable {
@@ -803,7 +836,18 @@ impl LogsTable {
     /// the table is followed through, see [`LogsTable::follow`]. `shape`
     /// says what the table holds: log records, or spans.
     pub fn new(store: Store, plain: Store, url: ObjectStoreUrl, shape: Shape, indexes: Arc<Indexes>, footers: Arc<Footers>, packs: Arc<Packs>, options: ScanOptions) -> Self {
-        LogsTable { store, plain, url, shape, schema: read_schema(shape), loaded: RwLock::new(None), reading: tokio::sync::Mutex::new(()), told: Arc::new(Mutex::new(Told { room: options.versions_for_parts.clone(), ..Told::default() })), parts: AtomicBool::new(false), unsettled: Mutex::new(None), indexes, footers, packs, options, work: ScanWork::default() }
+        LogsTable { store, plain, url, shape, schema: read_schema(shape), loaded: RwLock::new(None), reading: tokio::sync::Mutex::new(()), told: Arc::new(Mutex::new(Told { room: options.versions_for_parts.clone(), ..Told::default() })), parts: AtomicBool::new(false), unsettled: Mutex::new(None), indexes, footers, packs, options, work: ScanWork::default(), registered: None }
+    }
+
+    /// The address DataFusion finds the table's store by.
+    #[cfg(test)]
+    pub(crate) fn url(&self) -> &ObjectStoreUrl {
+        &self.url
+    }
+
+    /// The same, with its store's place among DataFusion's to give back.
+    pub(crate) fn registered(self, registered: Registered) -> Self {
+        LogsTable { registered: Some(registered), ..self }
     }
 
     /// What the table's term packs hold of each index file for `question`
@@ -870,6 +914,42 @@ impl LogsTable {
         Some((self.current()?.version, self.plain.pointer.as_ref()?))
     }
 
+    pub(crate) fn shape(&self) -> Shape {
+        self.shape
+    }
+
+    /// Where the metadata of the version questions are answered from is, of
+    /// a table kept in a catalog, once it has been read: all that is needed
+    /// to read that version again without the catalog
+    /// ([`LogsTable::load_seen`]).
+    pub(crate) fn seen(&self) -> Option<(Box<str>, Shape)> {
+        Some((self.current()?.metadata.clone()?, self.shape))
+    }
+
+    /// Read the version whose metadata is at `metadata`, unless the table
+    /// has been read: for a table whose catalog cannot be asked which its
+    /// newest is. The look for a later one goes on asking.
+    pub(crate) async fn load_seen(&self, metadata: &str) -> anyhow::Result<()> {
+        #[cfg(test)]
+        assert!(!crate::home::is_away(), "a table that others may wait for is read at home");
+        let _one = self.reading.lock().await;
+        if self.current().is_some() {
+            return Ok(());
+        }
+        let name = &self.plain.pointer.as_ref().context("the table is kept in no catalog")?.table;
+        // A catalog of this one table, which says what the table's own said last.
+        let of_one = siglake::catalog::Catalog::memory();
+        of_one.swap(name, None, metadata).await?;
+        let (loaded, _) = self.read(&self.store.clone().in_catalog(of_one, name.clone()), false).await?;
+        // Held as [`LogsTable::loaded`] holds the version it read: its
+        // indexes' directories told, and kept for no part beside itself.
+        self.indexes.tell_tails(loaded.tails());
+        let mut told = self.told.lock().expect(TOLD);
+        told.held = Some(loaded.version);
+        *self.loaded.write().expect("the table's version") = Some(loaded);
+        Ok(())
+    }
+
     /// Look whether the table has a version after the one questions are
     /// answered from, and if it has, read the newest and answer from that
     /// from now on. A question under way keeps the version it began with.
@@ -893,6 +973,33 @@ impl LogsTable {
         let _one = self.reading.lock().await;
         let (loaded, _) = self.read(&self.plain, false).await?;
         Ok(self.hold(loaded).map(|version| (held.version, version)))
+    }
+
+    /// What is held of the table's files that the reader keeps within
+    /// [`crate::Options::metadata_cache_bytes`]: index directories and
+    /// footers.
+    pub(crate) fn metadata_bytes(&self) -> u64 {
+        (self.indexes.held().1 + self.footers.held_bytes()) as u64
+    }
+
+    /// What is held of the table beside that for as long as it is kept:
+    /// what every table takes ([`TABLE_BYTES`]), its list of files, and what
+    /// is kept of its term packs.
+    pub(crate) fn own_bytes(&self) -> u64 {
+        // A text on its own is held in no fewer than its bytes rounded up.
+        let text = |path: &Path| path.as_ref().len() + 16;
+        let listed = |loaded: Arc<Loaded>| {
+            loaded.files.capacity() * std::mem::size_of::<File>() + loaded.files.iter().map(|file| text(&file.key) + file.index.as_ref().map_or(0, |(key, _)| text(key))).sum::<usize>()
+        };
+        (TABLE_BYTES + self.current().map_or(0, listed) + self.packs.held().1) as u64
+    }
+
+    /// Whether nothing under way holds anything of the table, a question or
+    /// what one left to be done after it: then what is held of it stays as
+    /// it is until a question names it again or a later version is found.
+    /// `kept_by`: how many hold the table while nothing is under way.
+    pub(crate) fn still(self: &Arc<Self>, kept_by: usize) -> bool {
+        [Arc::strong_count(self), Arc::strong_count(&self.indexes), Arc::strong_count(&self.footers), Arc::strong_count(&self.packs)] == [kept_by, 1, 1, 1] && self.footers.still()
     }
 
     /// Answer from `loaded` from now on, if it is a later version than the
@@ -1603,7 +1710,7 @@ impl LogsTable {
             let mut scans: Vec<(u64, Arc<dyn ExecutionPlan>, datafusion::execution::memory_pool::MemoryReservation)> = Vec::new();
             for unit in units.iter().skip(stream).step_by(streams) {
                 let scan = self.parquet_of(vec![unit.clone()], Some(vec![time]), None, None, None, None, None)?;
-                scans.push((unit.rows, scan, counted.split(held_reading(unit.rows, newest.rows))));
+                scans.push((unit.rows, crate::named::naming(scan)?, counted.split(held_reading(unit.rows, newest.rows))));
             }
             let context = task.clone();
             reading.spawn(crate::whose::done_for_this(async move {
@@ -2508,7 +2615,7 @@ impl LogsTable {
             }
             let plan = self.read_checked(state, files, wanted.clone(), time_filters, &[]).await?;
             // What the reading holds is counted to the question the plan is made for.
-            let (plan, task) = few_at_once(plan, crate::held::task_of(state), self.options.best_groups)?;
+            let (plan, task) = few_at_once(crate::named::naming(plan)?, crate::held::task_of(state), self.options.best_groups)?;
             // The plan's streams are counted as their rows arrive, by twice
             // as many tasks as the session has processors for, each with
             // the streams dealt to it: no rows are held, and the counting
@@ -3921,8 +4028,10 @@ fn attribute_node(entry: &Expr, value: &Expr, indexed: Indexed) -> Option<Node> 
                 None => literal_string(value)?.to_string(),
                 Some(ending) if ending == ints => int_text(literal_int(value)?),
                 // What is no number is told from itself by more than its
-                // text, so the rows are read for it.
+                // text, so the rows are read for it. A zero is one number
+                // with two texts, and is asked for under both.
                 Some(ending) if ending == doubles => match value {
+                    ScalarValue::Float64(Some(number)) if *number == 0.0 => return Some(Node::Or([0.0, -0.0].map(|zero| attribute(map, key, double_text(zero))).into())),
                     ScalarValue::Float64(Some(number)) if !number.is_nan() => double_text(*number),
                     _ => return None,
                 },
@@ -6526,7 +6635,7 @@ mod tests {
     fn the_versions_kept_for_parts_of_questions_are_few_and_let_go_by_their_age() {
         // As the words on what is kept say: four versions, and a minute.
         assert_eq!((TOLD_MOST, TOLD_FOR), (4, Duration::from_secs(60)));
-        let version = |version: u64| Arc::new(Loaded { version, rows: 0, files: Vec::new(), listed: true, indexed: Indexed::WORDS, packs: Vec::new(), gathered: Vec::new(), ranked: OnceLock::new() });
+        let version = |version: u64| Arc::new(Loaded { version, rows: 0, files: Vec::new(), listed: true, indexed: Indexed::WORDS, packs: Vec::new(), gathered: Vec::new(), ranked: OnceLock::new(), metadata: None });
         let kept = |told: &Told| {
             let mut versions: Vec<u64> = told.versions.iter().map(|(_, kept, _)| kept.version).collect();
             versions.sort_unstable();
@@ -6590,7 +6699,7 @@ mod tests {
         // What was kept for a version that is let go is to be forgotten: by
         // its age, or to make room. Not so of one that is kept again, or
         // that the reader comes to answer from.
-        let naming = |version: u64, gathered: &[&str]| Arc::new(Loaded { version, rows: 0, files: Vec::new(), listed: true, indexed: Indexed::WORDS, packs: Vec::new(), gathered: gathered.iter().map(|name| name.to_string()).collect(), ranked: OnceLock::new() });
+        let naming = |version: u64, gathered: &[&str]| Arc::new(Loaded { version, rows: 0, files: Vec::new(), listed: true, indexed: Indexed::WORDS, packs: Vec::new(), gathered: gathered.iter().map(|name| name.to_string()).collect(), ranked: OnceLock::new(), metadata: None });
         let mut told = Told::default();
         told.keep(naming(41, &["a"]), at(600)).unwrap();
         told.keep(naming(42, &["a", "b"]), at(601)).unwrap();
@@ -6665,7 +6774,7 @@ mod tests {
     fn the_versions_kept_for_parts_hold_no_more_than_the_reader_gives_them() {
         let version = |version: u64, files: usize| {
             let files = (0..files).map(|at| File { key: Path::from(format!("data/{at:040}.parquet")), size: 1, rows: 1, min_ts_ns: 0, max_ts_ns: 1, index: None, tail: 0 }).collect();
-            Arc::new(Loaded { version, rows: 0, files, listed: true, indexed: Indexed::WORDS, packs: Vec::new(), gathered: vec![format!("of {version}")], ranked: OnceLock::new() })
+            Arc::new(Loaded { version, rows: 0, files, listed: true, indexed: Indexed::WORDS, packs: Vec::new(), gathered: vec![format!("of {version}")], ranked: OnceLock::new(), metadata: None })
         };
         let one = version(1, 1_000).holds();
         assert!(one > 100_000 && version(1, 2_000).holds() > one * 3 / 2);
@@ -6724,7 +6833,7 @@ mod tests {
         let files: Vec<File> = (0..FILES)
             .map(|at| File { key: Path::from(name("data", "parquet", at)), size: 64 << 20, rows: 1_000_000, min_ts_ns: at as i64, max_ts_ns: at as i64 + 1, index: Some((Path::from(name("index", "puffin", at)), 8 << 20)), tail: 400_000 })
             .collect();
-        let loaded = Arc::new(Loaded { version: 7, rows: FILES as u64 * 1_000_000, files, listed: true, indexed: Indexed::WORDS, packs: Vec::new(), gathered: Vec::new(), ranked: OnceLock::new() });
+        let loaded = Arc::new(Loaded { version: 7, rows: FILES as u64 * 1_000_000, files, listed: true, indexed: Indexed::WORDS, packs: Vec::new(), gathered: Vec::new(), ranked: OnceLock::new(), metadata: None });
         let listed = resident();
         let ranked = loaded.ranked();
         let with_ranking = resident();
@@ -7006,7 +7115,7 @@ mod tests {
 
         /// The scans of data files under `plan`, the first of them first.
         fn scans(plan: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
-            let files = plan.downcast_ref::<DataSourceExec>().is_some_and(|scan| scan.downcast_to_file_source::<ParquetSource>().is_some());
+            let files = plan.downcast_ref::<DataSourceExec>().is_some_and(|scan| crate::named::parquet(scan).is_some());
             match files {
                 true => vec![plan.clone()],
                 false => plan.children().into_iter().flat_map(scans).collect(),
@@ -7017,7 +7126,7 @@ mod tests {
         fn reads(plan: &Arc<dyn ExecutionPlan>) -> Vec<&'static str> {
             let mut read = Vec::new();
             for scan in scans(plan) {
-                let (config, _) = scan.downcast_ref::<DataSourceExec>().unwrap().downcast_to_file_source::<ParquetSource>().unwrap();
+                let (config, _) = crate::named::parquet(scan.downcast_ref::<DataSourceExec>().unwrap()).unwrap();
                 for file in config.file_groups.iter().flat_map(FileGroup::iter) {
                     let table = ["few0", "many0"].into_iter().find(|name| file.object_meta.location.as_ref().contains(*name)).expect("a file of one of the two");
                     if !read.contains(&table) {

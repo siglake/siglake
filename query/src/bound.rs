@@ -1420,7 +1420,8 @@ mod tests {
     /// found by their times from what is beside its row groups. Then the
     /// line is put over the scans ([`SaidOfTheTimes`]). Then what holds
     /// rows is paced ([`crate::paced`]), which wraps joins, sorts and
-    /// aggregates and passes the line by. What reads a plan once it is
+    /// aggregates and passes the line by, and each scan is made to name a
+    /// file it cannot read ([`crate::named`]). What reads a plan once it is
     /// made knows the line: whether the question keeps a few
     /// ([`crate::lanes`]) and where it is cut for its parts
     /// ([`crate::shared`]).
@@ -1430,9 +1431,9 @@ mod tests {
         let engine = Engine::with_catalog(&[("logs".to_string(), at)], &always(), None).unwrap();
         let state = engine.ctx.state();
         let names: Vec<&str> = state.physical_optimizers().iter().map(|rule| rule.name()).collect();
-        let ours = [crate::soon::KeptSoon.name(), SaidOfTheTimes.name(), crate::paced::PacedJoins.name()];
+        let ours = [crate::soon::KeptSoon.name(), SaidOfTheTimes.name(), crate::paced::PacedJoins.name(), crate::named::NamedFiles.name()];
         assert!(names.ends_with(&ours), "{names:?}");
-        assert_eq!(ours.map(|name| names.iter().filter(|rule| **rule == name).count()), [1, 1, 1], "{names:?}");
+        assert_eq!(ours.map(|name| names.iter().filter(|rule| **rule == name).count()), [1, 1, 1, 1], "{names:?}");
     }
 
     /// A question let go of while the times are read for it reads no more.
@@ -1807,7 +1808,7 @@ mod tests {
         assert_eq!(lines(&text), [line.as_str()], "{text}");
         let mut beside: Vec<(i64, i64)> = Vec::new();
         plan.apply(|node| {
-            if let Some((config, _)) = node.downcast_ref::<DataSourceExec>().and_then(|scan| scan.downcast_to_file_source::<ParquetSource>()) {
+            if let Some((config, _)) = node.downcast_ref::<DataSourceExec>().and_then(crate::named::parquet) {
                 let times = |file: &datafusion::datasource::listing::PartitionedFile| file.extension::<crate::provider::Times>().map(|times| (times.first, times.last));
                 beside.extend(config.file_groups.iter().flat_map(FileGroup::iter).map(|file| times(file).expect("a row group's times beside it")));
             }

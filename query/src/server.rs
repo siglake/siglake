@@ -222,6 +222,8 @@ pub struct Served {
     parts_refused: AtomicU64,
     /// What requests for parts hold that are coming, and are not opened.
     unopened: Unopened,
+    /// What questions failed by, as the log has said it of late.
+    failures: Failures,
 }
 
 /// The requests at the readers' own path that are coming or have come, and
@@ -273,6 +275,32 @@ struct RoomOfOne(Arc<Served>, u64);
 impl Drop for RoomOfOne {
     fn drop(&mut self) {
         self.0.unopened.bytes.fetch_sub(self.1, Relaxed);
+    }
+}
+
+/// What questions failed by that is no fault of theirs, as the log has it:
+/// a file that is damaged is named there as it is to the asker. A question
+/// that is asked again and again fails by the same each time, which is said
+/// once in [`Failures::FOR`], and of more kinds than [`Failures::MOST`] in
+/// that time no more is said.
+#[derive(Default)]
+struct Failures {
+    said: Mutex<Vec<(Instant, String)>>,
+}
+
+impl Failures {
+    const FOR: Duration = Duration::from_secs(60);
+    const MOST: usize = 50;
+
+    /// Whether the log is to say `why`, which is known at `now`.
+    fn said(&self, why: &str, now: Instant) -> bool {
+        let mut said = self.said.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        said.retain(|(at, _)| now.saturating_duration_since(*at) < Self::FOR);
+        let news = said.len() < Self::MOST && said.iter().all(|(_, words)| words != why);
+        if news {
+            said.push((now, why.to_string()));
+        }
+        news
     }
 }
 
@@ -376,8 +404,16 @@ impl Served {
         Some(Question { served: self.clone(), part, began: Instant::now(), failed: true, refused: false, let_go: None, places: None, standing: Arc::default() })
     }
 
-    /// Count why a question had no answer, where that is counted apart.
+    /// Count why a question had no answer, where that is counted apart,
+    /// and have the log say what failed it by no fault of its own. Of a
+    /// task that ended without its result the log has the panic's words.
     fn count(&self, why: &Unanswered) {
+        if let Unanswered::Failed(why) = why {
+            let why = format!("{why:#}");
+            if why != crate::TASK_ENDED && self.failures.said(&why, Instant::now()) {
+                eprintln!("a question failed, by no fault of its own: {why}");
+            }
+        }
         match why {
             Unanswered::Time(_) => self.out_of_time.fetch_add(1, Relaxed),
             Unanswered::Memory(_) | Unanswered::Size(_) => self.out_of_memory.fetch_add(1, Relaxed),
@@ -650,6 +686,7 @@ fn prometheus(engine: &Engine, served: &Served, tables: bool, answers: bool) -> 
             let _ = writeln!(text, "siglake_query_parts_not_given{{why=\"{why}\"}} {parts}");
         }
     }
+    let _ = writeln!(text, "siglake_query_file_lists_passed_over {}", siglake::iceberg::lists_passed_over());
     let held = engine.questions_memory();
     let _ = writeln!(text, "siglake_query_questions_memory_bytes {held}");
     let _ = writeln!(text, "siglake_query_questions_memory_limit_bytes {}", engine.questions_memory_limit());
@@ -700,12 +737,19 @@ fn prometheus(engine: &Engine, served: &Served, tables: bool, answers: bool) -> 
         }
     }
     let _ = writeln!(text, "siglake_query_tables_read {}", u8::from(engine.tables_read()));
+    let (most, found, let_go) = engine.tables_kept();
+    let _ = writeln!(text, "siglake_query_tables_kept {found}");
+    let _ = writeln!(text, "siglake_query_tables_kept_limit {most}");
+    let _ = writeln!(text, "siglake_query_tables_let_go {let_go}");
+    let (held, most) = engine.tables_kept_bytes();
+    let _ = writeln!(text, "siglake_query_tables_kept_bytes {held}");
+    let _ = writeln!(text, "siglake_query_tables_kept_bytes_limit {most}");
     if !tables {
         let _ = writeln!(text, "# {} are left out: they name tables, and this reader says them to a token for every workspace", NAMES_TABLES.join(", "));
         return text;
     }
     workspaces(served, &mut text);
-    for (name, table) in &engine.tables() {
+    for (name, table) in engine.registry.all().iter().map(|kept| (&kept.name, &kept.table)) {
         let Some((version, rows, files)) = table.snapshot() else { continue };
         let name = label(name);
         let _ = writeln!(text, "siglake_query_table_version{{table=\"{name}\"}} {version}");
@@ -1811,10 +1855,13 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
         let begun = Written::begin(form, &rows.columns, &rows.schema);
         #[cfg(test)]
         let begun = if writing_fails_at == Some(0) { Err(anyhow::anyhow!("a test's failure of the writing")) } else { begun };
-        let (mut written, first) = match begun {
+        let may = match &next {
+            Some(Ok(batch)) if matches!(form, Form::Lines | Form::Csv) => crate::forms::as_text_may(batch, form == Form::Lines),
+            _ => Ok(()),
+        };
+        let (mut written, first) = match may.and_then(|()| begun.map_err(Unanswered::Failed)) {
             Ok(begun) => begun,
-            Err(err) => {
-                let why = Unanswered::Failed(err);
+            Err(why) => {
                 knowing.tell(&counted, &why);
                 rows.given_up().await;
                 drop((question, rows));
@@ -3735,6 +3782,27 @@ mod tests {
         assert_eq!((status, serde_json::from_str::<Value>(&reply).unwrap()["kind"].as_str()), (StatusCode::NOT_FOUND, Some("request")));
     }
 
+    /// What fails a question by no fault of its own is said in the log, as
+    /// it is to the asker: the same once in a while, and no flood of others.
+    #[test]
+    fn the_log_says_what_failed_a_question_and_the_same_once_a_minute() {
+        let served = Served::default();
+        let said = |served: &Served| served.failures.said.lock().unwrap().iter().map(|(_, why)| why.clone()).collect::<Vec<_>>();
+        let failed = |why: &str| Unanswered::Failed(anyhow::anyhow!("{why}"));
+        for _ in 0..3 {
+            served.count(&failed("data/a.parquet cannot be read"));
+            served.count(&failed("data/b.parquet cannot be read"));
+        }
+        served.count(&Unanswered::Question(anyhow::anyhow!("no such column")));
+        served.count(&failed(crate::TASK_ENDED));
+        assert_eq!(said(&served), ["data/a.parquet cannot be read", "data/b.parquet cannot be read"]);
+        let (failures, now) = (Failures::default(), Instant::now());
+        assert!(failures.said("a", now) && !failures.said("a", now + Duration::from_secs(59)));
+        assert!(failures.said("a", now + Duration::from_secs(60)));
+        assert_eq!((0..200).filter(|n| failures.said(&format!("b{n}"), now + Duration::from_secs(61))).count(), Failures::MOST - 1);
+        assert!(failures.said("c", now + Duration::from_secs(121)));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_answer_asked_a_line_at_a_time_is_sent_as_its_rows_are_read() {
         // The server's most rows is for answers it holds whole: not for
@@ -5388,6 +5456,39 @@ mod tests {
                 }
             }
             assert_eq!(counted(&endpoint), [before[0] + 1, before[1], before[2]], "{accept}");
+        }
+    }
+
+    /// A name in JSON is text: a map that is keyed by something else is given
+    /// in the forms that have it, and refused as the question's in the two of
+    /// JSON, before anything of a reply is sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_map_that_json_has_no_names_for_is_given_in_the_other_forms() {
+        let endpoint = endpoint(Limits::default());
+        let body = json!({"query": "select value, map([value], ['a']) as m from generate_series(1, 3)"}).to_string();
+        for accept in ["application/json", "application/x-ndjson"] {
+            let (status, is, _, reply) = formed(&endpoint, accept, false, &body).await;
+            let said: Value = serde_json::from_slice(&reply.unwrap().0).unwrap();
+            assert_eq!((status, is.as_str(), &said["kind"]), (StatusCode::BAD_REQUEST, "application/json", &json!("question")), "{accept}: {said}");
+            assert!(said["error"].as_str().unwrap().contains("whose keys are Int64"), "{accept}: {said}");
+        }
+        for accept in [CSV, ARROW, PARQUET] {
+            let (status, _, _, reply) = formed(&endpoint, accept, false, &body).await;
+            assert!(status == StatusCode::OK && reply.is_ok(), "{accept}");
+        }
+    }
+
+    /// Times of a zone that nobody knows cannot be written as text, and are the
+    /// question's to put right in each form that would.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn times_of_a_zone_that_is_none_are_the_questions_fault_in_every_form_of_text() {
+        let endpoint = endpoint(Limits::default());
+        let body = json!({"query": "select from_unixtime(value, 'Europe/Pariss') as t from generate_series(1, 3)"}).to_string();
+        for accept in ["application/json", "application/x-ndjson", CSV] {
+            let (status, _, _, reply) = formed(&endpoint, accept, false, &body).await;
+            let said: Value = serde_json::from_slice(&reply.unwrap().0).unwrap();
+            assert_eq!((status, &said["kind"]), (StatusCode::BAD_REQUEST, &json!("question")), "{accept}: {said}");
+            assert!(said["error"].as_str().unwrap().contains("Europe/Pariss"), "{accept}: {said}");
         }
     }
 

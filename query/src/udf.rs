@@ -6,10 +6,11 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, ListArray, StructArray};
-use arrow::datatypes::DataType;
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, MapArray, StructArray};
+use arrow::datatypes::{DataType, Field, FieldRef, Fields, Int64Type};
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::type_coercion::binary::string_coercion;
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 
 use crate::text::{Text, ATTRIBUTE, FUNCTIONS};
@@ -26,52 +27,209 @@ impl TextFunction {
     }
 }
 
-/// Every text search function, and the one that reads an attribute
-/// whichever type it was sent as.
+/// Every text search function, the one that reads an attribute whichever
+/// type it was sent as, and those of DataFusion's that are given what they
+/// are asked for in a form they take ([`Given`]).
 pub fn all() -> Vec<ScalarUDF> {
-    FUNCTIONS.iter().map(|name| ScalarUDF::new_from_impl(TextFunction::new(name))).chain([attribute(), map_entries()]).collect()
+    FUNCTIONS.iter().map(|name| ScalarUDF::new_from_impl(TextFunction::new(name))).chain([attribute()]).chain(given()).collect()
 }
 
-/// `map_entries(map)`: the map's entries, a list of `{key, value}`.
-/// DataFusion's (56.0.0) puts the list together of the map's own entries
-/// and of fields it names itself, and a table's are not those: they carry
-/// the numbers of their columns. It then ended the question with a fault.
-/// Here the entries are given the fields that the answer is said to have.
-fn map_entries() -> ScalarUDF {
-    ScalarUDF::new_from_impl(MapEntries { inner: datafusion::functions_nested::map_entries::map_entries_udf() })
-}
-
+/// A function of DataFusion's that ends in a panic for some of what it may
+/// be given, in the place of the one it is: the same function, given that
+/// in a form it takes.
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct MapEntries {
-    inner: Arc<ScalarUDF>,
+struct Given {
+    function: Arc<ScalarUDF>,
+    what: What,
 }
 
-impl ScalarUDFImpl for MapEntries {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum What {
+    /// `lpad` and `rpad`, by lengths there is room for ([`padded_to`]).
+    Pad,
+    /// A map whose entries say no more than that they are a key and a
+    /// value: a table's say which fields of the table they are, and what
+    /// `map_entries` made of them was of another type than it had said.
+    PlainMap,
+    /// `levenshtein` of two texts of one type: it goes by the first one's,
+    /// and gave another number type than it had said, or none, where the
+    /// second was of a longer kind.
+    Alike,
+}
+
+fn given() -> Vec<ScalarUDF> {
+    use datafusion::functions::string::levenshtein;
+    use datafusion::functions::unicode::{lpad, rpad};
+    use datafusion::functions_nested::map_entries::map_entries_udf;
+    [(lpad(), What::Pad), (rpad(), What::Pad), (map_entries_udf(), What::PlainMap), (levenshtein(), What::Alike)].into_iter().map(|(function, what)| ScalarUDF::new_from_impl(Given { function, what })).collect()
+}
+
+/// The length `args` pads its texts to, where it is not to be the one given:
+/// the function asks for the room of all rows together before it looks at
+/// one, and for a length below nothing, which means no text at all, it took
+/// the room of the greatest number there is. Here such a length is 0; one
+/// that makes nothing, its text or its filling being null, is 0 too,
+/// whatever it was; and one that only cuts, its filling being empty, is no
+/// more than its text. What is left is made, so more bytes of it than a
+/// column holds are refused before any is: the length counts characters, and
+/// one of a filling may be four bytes.
+fn padded_to(name: &str, args: &[ColumnarValue], rows: usize) -> Result<Option<ColumnarValue>> {
+    let (Some(text), Some(length), filling) = (args.first(), args.get(1), args.get(2)) else { return Ok(None) };
+    let constant = |value: &ColumnarValue| matches!(value, ColumnarValue::Scalar(_));
+    // A length the function has a way of its own for, of rows that come to
+    // less than a column holds whatever they are padded with.
+    let most = |length: i64| length.max(0).saturating_mul(4).saturating_mul(rows as i64);
+    if filling.is_none_or(constant) && matches!(length, ColumnarValue::Scalar(ScalarValue::Int64(length)) if length.is_none_or(|length| length <= 16_384 && most(length) <= i32::MAX as i64)) {
+        return Ok(match length {
+            ColumnarValue::Scalar(ScalarValue::Int64(Some(..0))) => Some(ColumnarValue::Scalar(ScalarValue::Int64(Some(0)))),
+            _ => None,
+        });
+    }
+    // One text for all rows is made once.
+    let once = args.iter().all(constant);
+    let rows = if once { 1 } else { rows };
+    let text = text.to_array(rows)?;
+    let (texts, length) = (Texts::of(&text)?, length.to_array(rows)?);
+    let filling = filling.map(|filling| Texts::of(&filling.to_array(rows)?)).transpose()?;
+    let too_large = |length: i64| DataFusionError::Execution(format!("{name} requested length {length} too large, maximum allowed length is {}", i32::MAX));
+    let (mut made, mut lengths) = (0i64, Vec::with_capacity(rows));
+    for (row, length) in length.as_primitive::<Int64Type>().iter().enumerate() {
+        let filling = filling.as_ref().map_or(Some(" "), |filling| filling.get(row));
+        lengths.push(match (length, texts.get(row), filling) {
+            (None, ..) => None,
+            (_, None, _) | (_, _, None) => Some(0),
+            (Some(length), ..) if length > i32::MAX as i64 => return Err(too_large(length)),
+            (Some(length), Some(text), Some(filling)) => {
+                let length = length.max(0) as usize;
+                let (bytes, characters) = padded(text, length, filling);
+                made += bytes as i64;
+                Some(if filling.is_empty() { length.min(characters) } else { length } as i64)
+            }
+        });
+    }
+    if made > i32::MAX as i64 && !matches!(text.data_type(), DataType::LargeUtf8) {
+        return Err(DataFusionError::Execution(format!("{name}: {rows} rows of {made} bytes together: byte array offset overflow")));
+    }
+    Ok(Some(match once {
+        true => ColumnarValue::Scalar(ScalarValue::Int64(lengths[0])),
+        false => ColumnarValue::Array(Arc::new(arrow::array::Int64Array::from(lengths))),
+    }))
+}
+
+/// The bytes of `text` cut or padded to `length` characters with `filling`,
+/// and the characters `text` has.
+fn padded(text: &str, length: usize, filling: &str) -> (usize, usize) {
+    // Of a text's characters, the bytes of the first so many.
+    let first = |text: &str, characters: usize| match text.is_ascii() {
+        true => characters.min(text.len()),
+        false => text.char_indices().nth(characters).map_or(text.len(), |(at, _)| at),
+    };
+    let counted = |text: &str| if text.is_ascii() { text.len() } else { text.chars().count() };
+    let (has, fills) = (counted(text), counted(filling));
+    if length <= has || fills == 0 {
+        return (first(text, length), has);
+    }
+    let more = length - has;
+    (text.len() + more / fills * filling.len() + first(filling, more % fills), has)
+}
+
+/// A column of text of any of the three kinds.
+enum Texts {
+    Utf8(arrow::array::StringArray),
+    Large(arrow::array::LargeStringArray),
+    View(arrow::array::StringViewArray),
+}
+
+impl Texts {
+    fn of(texts: &ArrayRef) -> Result<Texts> {
+        Ok(match texts.data_type() {
+            DataType::LargeUtf8 => Texts::Large(texts.as_string::<i64>().clone()),
+            DataType::Utf8View => Texts::View(texts.as_string_view().clone()),
+            DataType::Utf8 => Texts::Utf8(texts.as_string::<i32>().clone()),
+            _ => Texts::Utf8(arrow::compute::cast(texts, &DataType::Utf8)?.as_string::<i32>().clone()),
+        })
+    }
+
+    fn get(&self, row: usize) -> Option<&str> {
+        match self {
+            Texts::Utf8(texts) => texts.is_valid(row).then(|| texts.value(row)),
+            Texts::Large(texts) => texts.is_valid(row).then(|| texts.value(row)),
+            Texts::View(texts) => texts.is_valid(row).then(|| texts.value(row)),
+        }
+    }
+}
+
+/// `map`, its entries' fields without what a table says of them.
+fn plain_map(map: &MapArray) -> Result<MapArray> {
+    let DataType::Map(_, ordered) = map.data_type() else { unreachable!("a map is one") };
+    let fields = Fields::from(vec![Field::new("key", map.key_type().clone(), false), Field::new("value", map.value_type().clone(), true)]);
+    let entries = StructArray::try_new(fields.clone(), vec![map.keys().clone(), map.values().clone()], map.entries().nulls().cloned())?;
+    Ok(MapArray::try_new(Arc::new(Field::new("entries", DataType::Struct(fields), false)), map.offsets().clone(), entries, map.nulls().cloned(), *ordered)?)
+}
+
+impl ScalarUDFImpl for Given {
     fn name(&self) -> &str {
-        "map_entries"
+        self.function.name()
     }
 
     fn signature(&self) -> &Signature {
-        self.inner.signature()
+        self.function.signature()
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        self.inner.return_type(arg_types)
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let [maps] = args.args.as_slice() else { return Err(DataFusionError::Plan("map_entries is of one map".to_string())) };
-        let maps = maps.to_array(args.number_rows)?;
-        let Some(maps) = maps.as_map_opt() else { return Err(DataFusionError::Plan("map_entries is of a map".to_string())) };
-        let said = self.inner.return_type(&[maps.data_type().clone()])?;
-        let DataType::List(entry) = &said else { return Err(DataFusionError::Internal(format!("the entries of a map are said to be {said}"))) };
-        let DataType::Struct(fields) = entry.data_type() else { return Err(DataFusionError::Internal(format!("an entry of a map is said to be {}", entry.data_type()))) };
-        let entries = StructArray::try_new(fields.clone(), maps.entries().columns().to_vec(), None)?;
-        Ok(ColumnarValue::Array(Arc::new(ListArray::try_new(entry.clone(), maps.offsets().clone(), Arc::new(entries), maps.nulls().cloned())?)))
+        self.function.return_type(arg_types)
     }
 
     fn documentation(&self) -> Option<&datafusion::logical_expr::Documentation> {
-        self.inner.documentation()
+        self.function.documentation()
+    }
+
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        match self.what {
+            What::Pad => {
+                if let Some(length) = padded_to(self.name(), &args.args, args.number_rows)? {
+                    args.args[1] = length;
+                }
+            }
+            What::PlainMap => {
+                for map in &mut args.args {
+                    match map {
+                        ColumnarValue::Scalar(ScalarValue::Map(one)) => *one = Arc::new(plain_map(one)?),
+                        ColumnarValue::Array(all) => {
+                            if let Some(maps) = all.as_map_opt() {
+                                *all = Arc::new(plain_map(maps)?);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            What::Alike => {
+                if let [a, b] = &mut args.args[..] {
+                    if let Some(one) = string_coercion(&a.data_type(), &b.data_type()) {
+                        for text in [a, b] {
+                            if text.data_type() != one {
+                                *text = text.cast_to(&one, None)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.function.invoke_with_args(args)
+    }
+}
+
+/// `cast(x as JSON)`, as text. DataFusion's own type for it is text that
+/// may be null whatever `x` may be, and its two ways of planning a question
+/// did not agree on that: `select distinct cast(cast(n as JSON) as bigint)`
+/// of a column that is never null could not be planned.
+#[derive(Debug)]
+pub struct JsonIsText;
+
+impl datafusion::logical_expr::planner::TypePlanner for JsonIsText {
+    fn plan_type_field(&self, sql_type: &datafusion::sql::sqlparser::ast::DataType) -> Result<Option<FieldRef>> {
+        Ok(matches!(sql_type, datafusion::sql::sqlparser::ast::DataType::JSON).then(|| Arc::new(Field::new("", DataType::Utf8, true))))
     }
 }
 
@@ -387,5 +545,49 @@ mod tests {
         let sql = "select ln(1.0) as math, encode('a', 'hex') as encoding, md5('') is null as crypto, date_part('year', timestamp '2026-12-24T00:00:00Z') as datetime, \
                    regexp_like('ab', '^a') as regex, btrim(' a ') as string, character_length('é') as unicode, array_length([1, 2]) as nested";
         assert_eq!(row(sql).await.unwrap(), serde_json::json!({"math": 0.0, "encoding": "61", "crypto": false, "datetime": 2026, "regex": true, "string": "a", "unicode": 1, "nested": 2}));
+    }
+
+    /// What a text cut or padded comes to is counted as it is made, to the
+    /// byte, whichever characters it and its filling are of; and the room
+    /// asked for is by no more characters than are made.
+    #[test]
+    fn what_a_padded_text_comes_to_is_counted_before_it_is_made() {
+        use super::*;
+        use arrow::array::{Int64Array, StringArray};
+        let texts = [Some("abc"), Some(""), Some("é"), Some("日本語のabc"), Some("😀😀"), None];
+        let mut rows: Vec<(Option<&str>, Option<i64>, Option<&str>)> = Vec::new();
+        for text in texts {
+            for filling in texts {
+                rows.extend([None, Some(-3), Some(0), Some(1), Some(2), Some(5), Some(11), Some(40)].map(|length| (text, length, filling)));
+            }
+        }
+        let column = |of: Vec<Option<&str>>| ColumnarValue::Array(Arc::new(StringArray::from(of)) as ArrayRef);
+        let (text, filling) = (column(rows.iter().map(|row| row.0).collect()), column(rows.iter().map(|row| row.2).collect()));
+        let length = ColumnarValue::Array(Arc::new(Int64Array::from_iter(rows.iter().map(|row| row.1))) as ArrayRef);
+        for function in given().into_iter().filter(|function| function.name().ends_with("pad")) {
+            let field = |of: DataType| Arc::new(Field::new("x", of, true));
+            let args = ScalarFunctionArgs {
+                args: vec![text.clone(), length.clone(), filling.clone()],
+                arg_fields: vec![field(DataType::Utf8), field(DataType::Int64), field(DataType::Utf8)],
+                number_rows: rows.len(),
+                return_field: field(DataType::Utf8),
+                config_options: Arc::default(),
+            };
+            let asked = padded_to(function.name(), &args.args, rows.len()).unwrap().unwrap().to_array(rows.len()).unwrap();
+            let made = function.invoke_with_args(args).unwrap().to_array(rows.len()).unwrap();
+            let (asked, made) = (asked.as_primitive::<Int64Type>(), made.as_string::<i32>());
+            for (row, (text, length, filling)) in rows.iter().enumerate() {
+                let what = format!("{} of {text:?} to {length:?} with {filling:?}", function.name());
+                assert_eq!(made.is_valid(row), text.is_some() && length.is_some() && filling.is_some(), "{what}");
+                if let (Some(text), Some(length), Some(filling)) = (text, length, filling) {
+                    assert_eq!(padded(text, (*length).max(0) as usize, filling).0, made.value(row).len(), "{what}");
+                    assert!(asked.value(row) as usize >= made.value(row).chars().count() && asked.value(row) <= (*length).max(0), "{what}");
+                }
+            }
+        }
+        // One length and one filling for all rows are taken as they are only where no filling could be too much.
+        let of = |rows: usize| padded_to("lpad", &[column(vec![Some("a"); rows]), ColumnarValue::Scalar(ScalarValue::Int64(Some(16_384))), ColumnarValue::Scalar(ScalarValue::from("😀"))], rows);
+        assert!(of(8_192).unwrap().is_none());
+        assert!(of(40_000).unwrap_err().to_string().contains("offset overflow"));
     }
 }

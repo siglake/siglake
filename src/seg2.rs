@@ -40,9 +40,41 @@ thread_local! {
     static UNZSTD: std::cell::RefCell<zstd::bulk::Decompressor<'static>> = std::cell::RefCell::new(zstd::bulk::Decompressor::new().expect("zstd context"));
 }
 
+/// Room up to this is made for what a file says it unpacks to with nothing
+/// asked: a megabyte asked for in vain is little, and nearly every section is
+/// far below it.
+const ROOM_UNASKED: usize = 1 << 20;
+
 /// `stored` decompressed, which is to be `raw_len` bytes.
+///
+/// How long it is to be is mostly said by a file, and by a part of it that
+/// has no checksum of its own. So past [`ROOM_UNASKED`] that much room is
+/// made only where the frame itself says the same length and has blocks
+/// enough to come to it. Otherwise the room grows with what is unpacked, and
+/// what comes to more than was said is refused.
 pub fn unzstd(stored: &[u8], raw_len: usize) -> std::io::Result<Vec<u8>> {
+    if raw_len > ROOM_UNASKED && !(raw_len <= unpacks_to_most(stored.len()) && matches!(zstd::zstd_safe::get_frame_content_size(stored), Ok(Some(said)) if said == raw_len as u64)) {
+        return unzstd_within(stored, raw_len);
+    }
     UNZSTD.with(|context| context.borrow_mut().decompress(stored, raw_len))
+}
+
+/// `stored` decompressed, however long that is up to `most` bytes, and
+/// refused where it is longer: the room for it grows as it comes.
+pub fn unzstd_within(stored: &[u8], most: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    zstd::stream::read::Decoder::with_buffer(stored)?.take((most as u64).saturating_add(1)).read_to_end(&mut out)?;
+    if out.len() > most {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("it unpacks to more than {most} bytes")));
+    }
+    Ok(out)
+}
+
+/// The most bytes that so many `stored` ones can unpack to as zstd: a block
+/// takes four at the least and comes to 128 KiB at the most.
+fn unpacks_to_most(stored: usize) -> usize {
+    (stored / 4 + 1).saturating_mul(128 << 10)
 }
 
 /// Bytes of the trailer at the end of the index.
@@ -73,7 +105,19 @@ impl Trailer {
 
     /// The directory's bytes within the index.
     pub fn directory(&self) -> Range<u64> {
-        self.dir_offset..self.dir_offset + self.dir_len
+        self.dir_offset..self.dir_offset.saturating_add(self.dir_len)
+    }
+
+    /// The directory's bytes within an index of `len` bytes. They end where
+    /// this trailer begins, so a place that does not is not read: one that
+    /// says nothing would have the whole index read as its directory. Of
+    /// version 2, which others wrote as well, it is asked that they lie
+    /// before the trailer.
+    pub fn directory_within(&self, len: u64) -> Result<Range<u64>> {
+        let end = len.checked_sub(TRAILER_LEN as u64).context("an index shorter than its trailer")?;
+        let within = self.dir_offset.checked_add(self.dir_len).is_some_and(|at| at == end || (self.version == 2 && at < end));
+        ensure!(within, "the trailer of an index puts its directory where it is not");
+        Ok(self.directory())
     }
 }
 
@@ -291,6 +335,14 @@ impl<'a> Cursor<'a> {
         u32::try_from(self.uvarint()?).context("index: number out of range")
     }
 
+    /// How many things follow, each of a byte at the least: more than there
+    /// are bytes left is refused, before room is made for them.
+    fn many(&mut self) -> Result<usize> {
+        let n = self.uvarint()?;
+        ensure!(n <= (self.bytes.len() - self.pos) as u64, "index: a count of {n} in {} bytes", self.bytes.len() - self.pos);
+        Ok(n as usize)
+    }
+
     fn take(&mut self, len: usize) -> Result<&'a [u8]> {
         let end = self.pos.checked_add(len).filter(|&end| end <= self.bytes.len()).context("index: truncated bytes")?;
         let out = &self.bytes[self.pos..end];
@@ -309,14 +361,14 @@ impl Directory {
         ensure!(bytes.len() as u64 == trailer.dir_len && crc32fast::hash(bytes) == trailer.dir_crc, "the index directory does not match its checksum");
         let mut c = Cursor { bytes, pos: 0 };
         let n_rows = c.u32()?;
-        let n_groups = c.uvarint()? as usize;
+        let n_groups = c.many()?;
         let mut groups = Vec::with_capacity(n_groups.min(1 << 16));
         // Where each group's long postings and long positions are.
         let mut long: Vec<(Range<u64>, Range<u64>)> = Vec::with_capacity(n_groups.min(1 << 16));
         for _ in 0..n_groups {
             let (first_row, rows) = (c.u32()?, c.u32()?);
             let sections = Sections::read(&mut c, trailer)?;
-            let n_blocks = c.uvarint()? as usize;
+            let n_blocks = c.many()?;
             let mut blocks = Vec::with_capacity(n_blocks.min(1 << 20));
             for _ in 0..n_blocks {
                 let (first_term, block) = read_block(&mut c, trailer.version, &sections)?;
@@ -354,7 +406,7 @@ impl Directory {
                 let v4 = trailer.version >= 4;
                 let mut s = Cursor { bytes: section, pos: 0 };
                 for (group, (postings, positions)) in groups.iter_mut().zip(&long) {
-                    let count = s.uvarint()? as usize;
+                    let count = s.many()?;
                     let bitmap_len = group.n_rows.div_ceil(8);
                     // What is stored on its own lies in the order of the terms.
                     let mut at = (postings.start, positions.start);
@@ -651,13 +703,13 @@ impl Held {
         ensure!(bytes.len() as u64 == trailer.dir_len && crc32fast::hash(bytes) == trailer.dir_crc, "the index directory does not match its checksum");
         let mut c = Cursor { bytes, pos: 0 };
         let n_rows = c.u32()?;
-        let n_groups = c.uvarint()? as usize;
+        let n_groups = c.many()?;
         let mut groups: Vec<HeldGroup> = Vec::with_capacity(n_groups.min(1 << 16));
         let mut all_chars: Vec<Option<Vec<u64>>> = Vec::new();
         for _ in 0..n_groups {
             let (first_row, rows) = (c.u32()?, c.u32()?);
             let sections = Sections::read(&mut c, trailer)?;
-            let n_blocks = c.uvarint()? as usize;
+            let n_blocks = c.many()?;
             let from = c.pos;
             let mut starts = Vec::with_capacity(n_blocks.min(1 << 20));
             for _ in 0..n_blocks {
@@ -696,7 +748,7 @@ impl Held {
                 ensure!(s.pos == section.len(), "the index directory's last terms do not match its row groups");
             } else if tag == SECTION_OWN {
                 for group in groups.iter_mut() {
-                    let count = s.uvarint()? as usize;
+                    let count = s.many()?;
                     let (from, end) = (s.pos, group.own_ends());
                     let mut at = group.own_starts();
                     let mut marks = Vec::with_capacity(count.min(1 << 20) / LIST_STEP + 1);
@@ -740,7 +792,7 @@ impl Held {
             return Ok(None);
         }
         let n_rows = c.u32()?;
-        let n_groups = c.uvarint()? as usize;
+        let n_groups = c.many()?;
         let mut groups: Vec<HeldGroup> = Vec::with_capacity(n_groups.min(1 << 16));
         for _ in 0..n_groups {
             let (first_row, rows) = (c.u32()?, c.u32()?);
@@ -751,7 +803,7 @@ impl Held {
             let last_len = c.uvarint()? as usize;
             let last: Box<[u8]> = c.take(last_len)?.into();
             let n_runs = n_blocks.div_ceil(RUN_BLOCKS);
-            let mut marks: Vec<RunMark> = Vec::with_capacity(n_runs.min(1 << 20));
+            let mut marks: Vec<RunMark> = Vec::with_capacity(n_runs.min(body.len() - c.pos));
             let mut firsts: Vec<u8> = Vec::new();
             for _ in 0..n_runs {
                 let term_len = c.uvarint()? as usize;
@@ -2106,6 +2158,33 @@ mod tests {
         (0..12_000u32)
             .map(|i| format!("request {i:05} from host-{:03} took {}ms: Status_{} worker{} token{:06x}", i % 97, i * 7 % 1000, i % 5, i % 13, i.wrapping_mul(2_654_435_761)))
             .collect()
+    }
+
+    /// How long a section is once it is unpacked stands in places no sum
+    /// covers. Room is made by it where the section can come to that.
+    #[test]
+    fn a_length_no_section_can_come_to_makes_no_room() {
+        use crate::wal::tests::largest;
+        let little = zstd::bulk::compress(b"a", 3).unwrap();
+        assert_eq!(little.len(), 10);
+        // The frame says one byte, and says the same as it was told.
+        let lying = [&[0x28, 0xb5, 0x2f, 0xfd, 0xa0][..], &3_000_000_000u32.to_le_bytes(), &[9, 0, 0, b'a']].concat();
+        for (stored, said) in [(&little, 3_060_000_000usize), (&lying, 3_000_000_000), (&little, usize::MAX)] {
+            let (read, asked) = largest(|| unzstd(stored, said));
+            assert!(read.map_or(true, |read| read == b"a") && asked <= 1 << 20, "{said}: {asked} bytes asked for");
+        }
+        // What does come to it is read, whether its frame says so or not,
+        // and what comes to more than was said is refused.
+        let text: Vec<u8> = rows().concat().into_bytes().repeat(5);
+        assert!(text.len() > 2 * ROOM_UNASKED);
+        let (told, untold) = (zstd::bulk::compress(&text, 3).unwrap(), zstd::stream::encode_all(&text[..], 3).unwrap());
+        assert!(matches!(zstd::zstd_safe::get_frame_content_size(&untold), Ok(None)));
+        for stored in [&told, &untold] {
+            assert!(unzstd(stored, text.len()).unwrap() == text && unzstd_within(stored, text.len()).unwrap() == text);
+            assert!(unzstd(stored, text.len() - 1).is_err() && unzstd_within(stored, text.len() - 1).is_err());
+            assert!(unzstd(&stored[..stored.len() - 1], text.len()).is_err());
+        }
+        assert!(unzstd(&told[..], 1 << 20).is_err());
     }
 
     fn directory(index: &[u8]) -> Directory {

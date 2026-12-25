@@ -345,14 +345,44 @@ pub struct ManifestRef {
 impl ManifestRef {
     /// Refuse the bytes read of this manifest when they are not as many as
     /// its list says. A manifest the store gives short, ending where its
-    /// header ends, is a whole container of no files. Not held to it yet: a
-    /// gathered manifest whose list of files beside it is gone or cannot be
-    /// read, which [`gathered_files`] reads with no look at its length.
+    /// header ends, is a whole container of no files.
     fn whole(&self, bytes: &[u8]) -> Result<()> {
-        if bytes.len() as i64 != self.length {
-            bail!("the manifest {} is {} bytes and its manifest list says {}", self.path, bytes.len(), self.length);
-        }
-        Ok(())
+        whole(&self.path, bytes, self.length)
+    }
+
+    /// Refuse `files` as those the manifest lists when they are not as many,
+    /// or not of as many rows, as its list says.
+    fn counts<'a>(&self, files: impl IntoIterator<Item = &'a LiveFile>) -> Result<()> {
+        let (count, rows) = (i64::from(self.added_files) + i64::from(self.existing_files), self.added_rows + self.existing_rows);
+        counts(&self.path, files, count as u64, rows as u64)
+    }
+}
+
+/// What the store has under a manifest's name is not what the version that
+/// names it says of it.
+#[derive(Debug)]
+struct NotAsSaid(String);
+
+impl std::fmt::Display for NotAsSaid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotAsSaid {}
+
+fn whole(manifest: &str, bytes: &[u8], length: i64) -> Result<()> {
+    match bytes.len() as i64 == length {
+        true => Ok(()),
+        false => Err(NotAsSaid(format!("the manifest {manifest} is {} bytes and its manifest list says {length}", bytes.len())).into()),
+    }
+}
+
+fn counts<'a>(manifest: &str, files: impl IntoIterator<Item = &'a LiveFile>, count: u64, rows: u64) -> Result<()> {
+    let (listed, of) = files.into_iter().fold((0u64, 0u64), |(files, rows), file| (files + 1, rows.wrapping_add(file.rows)));
+    match (listed, of) == (count, rows) {
+        true => Ok(()),
+        false => Err(NotAsSaid(format!("the manifest {manifest} lists {listed} files of {of} rows, and the version that names it says {count} of {rows}")).into()),
     }
 }
 
@@ -758,6 +788,26 @@ fn manifest_entries<'a>(file: &Container<'a>, shape: Shape) -> Result<(u8, Vec<E
     Ok((indexed, out))
 }
 
+/// [`manifest_entries`] of a manifest of the table in `store`, if its files
+/// are those the table's own list `says`. No sum tells a changed bit of a
+/// manifest: another name of the table's own, another size or time.
+fn entries_as_said<'a>(data: &'a [u8], says: &[LiveFile], shape: Shape, store: &Store) -> Result<(u8, Vec<Entry<'a>>)> {
+    let (indexed, entries) = manifest_entries(&read_container(data)?, shape)?;
+    if entries.len() != says.len() {
+        bail!("it lists {} files, and the table's list says {}", entries.len(), says.len());
+    }
+    for (Entry { file, .. }, says) in entries.iter().zip(says) {
+        // The list beside what a gathering writes has a sum, and is believed whatever it names.
+        for url in std::iter::once(&file.path).chain(file.index.as_ref().map(|index| &index.path)) {
+            inside(store, url)?;
+        }
+        if file != says {
+            bail!("it lists {file:?}, and the table's list says {says:?}");
+        }
+    }
+    Ok((indexed, entries))
+}
+
 /// What a reader needs of the table's current snapshot.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
@@ -779,6 +829,9 @@ pub struct Snapshot {
     /// has read them ([`forget_gathered_at`]). None for a version read from
     /// its manifests.
     pub gathered: Vec<String>,
+    /// Where the version's metadata is, in full, of a table kept in a
+    /// catalog: what the catalog named.
+    pub metadata: Option<String>,
 }
 
 /// The layout of a file list this code writes: one that may name the files
@@ -858,13 +911,209 @@ struct FilePart {
     files: Vec<ListedFile>,
 }
 
+/// How a list of files is stored, a version's and a gathered manifest's: a
+/// frame of zstd that ends with a sum of what it holds. Whatever reads such
+/// a frame compares the two, every release of this program among it, so a
+/// list with a bit of it changed is no list to anyone. Up to 1.0.2 there was
+/// no sum, and a changed bit could make a file's smallest time another, and
+/// the questions that wanted the file passed it over; or its name, and
+/// upkeep deleted the file as one no version names. Who may go by such a
+/// list is [`Lists`].
+fn list_frame(json: &[u8]) -> Result<Vec<u8>> {
+    let mut frame = zstd::bulk::Compressor::new(3)?;
+    frame.set_parameter(zstd::zstd_safe::CParameter::ChecksumFlag(true))?;
+    Ok(frame.compress(json)?)
+}
+
+/// The same without a sum: a list nobody but a reader is to go by, see
+/// [`settled`].
+fn unsummed_frame(json: &[u8]) -> Result<Vec<u8>> {
+    Ok(zstd::bulk::compress(json, 3)?)
+}
+
+/// Whether a list of files ends with a sum, by the bit of the frame's
+/// header that says so. A list that has the bit by damage has no sum behind
+/// it, and cannot be read.
+fn has_sum(frame: &[u8]) -> bool {
+    frame.get(4).is_some_and(|header| header & 4 != 0)
+}
+
+/// Which lists of files are gone by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Lists {
+    /// Any that can be read: a reader, which writes nothing and deletes
+    /// nothing. The list is what spares it the table's manifests.
+    Any,
+    /// Those with a sum: upkeep, whose word a delete is, and a writer, whose
+    /// next list has a sum and would vouch for what it took from one that
+    /// has none. Where there is no such list the manifests are read, and
+    /// held against one without a sum ([`settled`]).
+    Summed,
+}
+
+/// The text of a stored list of files. A list says the name of each of its
+/// files, which is some ten times as long as what is stored of it: one that
+/// comes to a thousand times what is stored, and to more than 16 MiB, is no
+/// list, and is not unpacked past that.
+fn list_text(frame: &[u8]) -> Result<Vec<u8>> {
+    Ok(crate::seg2::unzstd_within(frame, frame.len().saturating_mul(1000).max(16 << 20))?)
+}
+
+/// The lists of files that were there and could not be read, or did not
+/// count the rows they say, since this process began: each was passed over
+/// for what says the same, the manifests in the end. And the times a
+/// manifest was left out of a gathering ([`Table::regather`]).
+static LISTS_PASSED_OVER: Told = Told(AtomicU64::new(0), AtomicU64::new(0));
+
+/// How many lists of files this process has passed over.
+pub fn lists_passed_over() -> u64 {
+    LISTS_PASSED_OVER.0.load(Relaxed)
+}
+
+/// What `decode` makes of a list that was read, named `what` in the table at
+/// `store`: `None`, counted and said, where that is nothing.
+fn sound<T>(store: &Store, what: std::fmt::Arguments<'_>, decoded: Result<T>) -> Option<T> {
+    decoded.map_err(|err| LISTS_PASSED_OVER.more(format_args!("{what} of {} cannot be read, and what else says the same is read instead: {err:#}", store.url))).ok()
+}
+
+/// A list without a sum says other files than the manifest it is of, and is
+/// what is damaged: counted and said.
+fn passed_over(store: &Store, manifest: &str) {
+    LISTS_PASSED_OVER.more(format_args!("a list of the files of {manifest} that an earlier release wrote, without a sum, does not say what the manifest says, in {}: the list is damaged, and is passed over", store.url));
+}
+
+/// How far the files of a manifest are to be gone by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Word {
+    /// Fit to be written on in a list with a sum.
+    Good,
+    /// A list without a sum says so, the manifest does not or cannot be
+    /// read, and the store does not tell which is right. A reader goes by
+    /// the list, as up to 1.0.2; nothing written from it has a sum. `alike`:
+    /// both name the same objects, so what they do not name is no matter.
+    Doubted { alike: bool },
+}
+
+/// The files of a manifest, where a list without a sum may say (`said`) what
+/// the manifest does (`read`). Either may be damaged, and neither has a sum
+/// that would tell, nor is one to be sealed on its own word. Where they
+/// differ the store is asked which one it bears out ([`borne_out`]).
+async fn settled(store: &Store, manifest: &str, said: Option<Vec<LiveFile>>, read: Result<Vec<LiveFile>>) -> Result<(Vec<LiveFile>, Word)> {
+    let Some(said) = said.filter(|said| read.as_ref().ok() != Some(said)) else { return Ok((read?, Word::Good)) };
+    let list = borne_out(store, &said, read.as_ref().ok().map(Vec::as_slice)).await?;
+    let own = match &read {
+        Ok(files) => borne_out(store, files, Some(&said)).await?,
+        Err(_) => false,
+    };
+    let why = match &read {
+        Ok(_) => "does not say what a list of its files says that an earlier release wrote".to_string(),
+        Err(err) => format!("cannot be read ({err:#}), and a list of its files that an earlier release wrote can"),
+    };
+    match read {
+        Ok(files) if own && !list => {
+            passed_over(store, manifest);
+            Ok((files, Word::Good))
+        }
+        _ if list && !own => {
+            eprintln!("the manifest {manifest} of {} is damaged: it {why}. The files in the store are as the list says, which is gone by", store.url);
+            Ok((said, Word::Good))
+        }
+        read => {
+            fn names(files: &[LiveFile]) -> Vec<(&str, u64, Option<(&str, u64)>)> {
+                files.iter().map(|file| (file.path.as_str(), file.size, file.index.as_ref().map(|index| (index.path.as_str(), index.size)))).collect()
+            }
+            eprintln!("the manifest {manifest} of {} {why}: one of the two is damaged, and the files in the store do not tell which. The list is gone by as before, and none is written with a sum", store.url);
+            let alike = read.is_ok_and(|files| names(&files) == names(&said));
+            Ok((said, Word::Doubted { alike }))
+        }
+    }
+}
+
+/// Whether the store bears out what `files` says and `others` does not:
+/// what says of the same files otherwise, or cannot be read.
+async fn borne_out(store: &Store, files: &[LiveFile], others: Option<&[LiveFile]>) -> Result<bool> {
+    let mut named = HashSet::new();
+    if !files.iter().flat_map(|file| std::iter::once(&file.path).chain(file.index.as_ref().map(|index| &index.path))).all(|url| named.insert(url)) {
+        return Ok(false);
+    }
+    let mut asked: Vec<BoxFuture<'static, Result<bool>>> = Vec::new();
+    for (n, file) in files.iter().enumerate() {
+        let other = others.and_then(|others| others.get(n));
+        if other != Some(file) {
+            let (store, file, other) = (store.clone(), file.clone(), other.cloned());
+            asked.push(async move { is_so(&store, &file, other.as_ref()).await }.boxed());
+        }
+    }
+    let mut asked = stream::iter(asked).buffer_unordered(16);
+    while let Some(so) = asked.try_next().await? {
+        if !so {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `file` is as it is said to be, where `other` says otherwise: it
+/// and its index are in the store, of the sizes said, and its rows, their
+/// first and last times and that they are in order are what its own footer
+/// says. What is not said of it, an index or a day, is not so where `other`
+/// says it and it is.
+pub(crate) async fn is_so(store: &Store, file: &LiveFile, other: Option<&LiveFile>) -> Result<bool> {
+    let is_there = async |url: &str, size: u64| -> Result<bool> {
+        let Ok(relative) = inside(store, url) else { return Ok(false) };
+        match store.store.head(&store.key(&relative)).await {
+            Ok(object) => Ok(object.size == size),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(err) => Err(err).with_context(|| format!("look for {url}")),
+        }
+    };
+    let index = match (&file.index, other.and_then(|other| other.index.as_ref())) {
+        (Some(index), _) => is_there(&index.path, index.size).await?,
+        (None, Some(theirs)) => !is_there(&theirs.path, theirs.size).await?,
+        (None, None) => true,
+    };
+    if !index || !is_there(&file.path, file.size).await? {
+        return Ok(false);
+    }
+    let footer = match crate::merge::fetch_footer(store, &file.path, file.size, 64 << 10).await {
+        Ok(footer) => footer,
+        // It was there a moment ago: the store did not answer, or what it has is no data file.
+        Err(err) if err.chain().any(|cause| cause.is::<object_store::Error>()) => return Err(err),
+        Err(_) => return Ok(false),
+    };
+    let column = |name: &str| footer.file_metadata().schema_descr().columns().iter().position(|column| column.path().string() == name);
+    let Some(ns) = column(crate::batch::col::TIMESTAMP_NS) else { return Ok(false) };
+    let mut times: Option<(i64, i64)> = None;
+    for group in footer.row_groups() {
+        let Some(parquet::file::statistics::Statistics::Int64(said)) = group.column(ns).statistics() else { return Ok(false) };
+        let (Some(&min), Some(&max)) = (said.min_opt(), said.max_opt()) else { return Ok(false) };
+        times = Some(times.map_or((min, max), |(first, last)| (first.min(min), last.max(max))));
+    }
+    let in_order = footer.row_groups().iter().all(|group| {
+        let first = group.sorting_columns().and_then(|columns| columns.first());
+        first.is_some_and(|first| !first.descending && [Some(ns), column(crate::batch::col::TIMESTAMP)].contains(&Some(first.column_idx as usize)))
+    });
+    let of_day = |day: i32| [file.min_ts_ns, file.max_ts_ns].iter().all(|at| at.div_euclid(crate::batch::DAY_NS) == i64::from(day));
+    let day = match (file.day, other.and_then(|other| other.day)) {
+        (Some(day), _) => of_day(day),
+        (None, Some(theirs)) => !of_day(theirs),
+        (None, None) => true,
+    };
+    let rows = footer.file_metadata().num_rows() == file.rows as i64;
+    Ok(rows && times == Some((file.min_ts_ns, file.max_ts_ns)) && (in_order || !file.sorted) && day)
+}
+
 impl FilePart {
+    fn of(store: &Store, files: &[LiveFile]) -> FilePart {
+        FilePart { format: FILE_LIST_FORMAT, files: files.iter().map(|file| ListedFile::of(store, file)).collect() }
+    }
+
     fn encode(&self) -> Result<Vec<u8>> {
-        Ok(zstd::bulk::compress(&serde_json::to_vec(self)?, 3)?)
+        list_frame(&serde_json::to_vec(self)?)
     }
 
     fn decode(bytes: &[u8]) -> Result<FilePart> {
-        let json = zstd::stream::decode_all(bytes).context("decompress the list of a gathered manifest's files")?;
+        let json = list_text(bytes).context("decompress the list of a gathered manifest's files")?;
         serde_json::from_slice(&json).context("parse the list of a gathered manifest's files")
     }
 }
@@ -887,7 +1136,54 @@ pub fn part_name(manifest: &str) -> Option<String> {
     manifest.strip_suffix(".avro").filter(|_| is_gathered(manifest)).map(|name| format!("{name}.files.json.zst"))
 }
 
-type GatheredFiles = std::sync::Mutex<HashMap<String, Arc<Vec<LiveFile>>>>;
+/// A gathered manifest as a version names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatheredRef {
+    /// Relative to the table's location.
+    pub path: String,
+    /// The files it lists and their rows, as the version says.
+    pub files: u64,
+    pub rows: u64,
+    /// Its bytes, where the version's manifest list was read: a file list
+    /// does not say.
+    pub length: Option<i64>,
+}
+
+impl GatheredRef {
+    fn of(store: &Store, manifest: &ManifestRef) -> Result<GatheredRef> {
+        Ok(GatheredRef {
+            path: inside(store, &manifest.path)?,
+            files: (i64::from(manifest.added_files) + i64::from(manifest.existing_files)) as u64,
+            rows: (manifest.added_rows + manifest.existing_rows) as u64,
+            length: Some(manifest.length),
+        })
+    }
+}
+
+/// The files of a gathered manifest, as this process has read them.
+#[derive(Clone)]
+struct Gathered {
+    files: Arc<Vec<LiveFile>>,
+    beside: Beside,
+}
+
+/// What the store has beside a gathered manifest, see [`FilePart`].
+#[derive(Clone, Copy, PartialEq)]
+enum Beside {
+    /// A list with a sum, which the files are from.
+    Summed,
+    /// A list without one, which the files are from: a reader's.
+    Unsummed,
+    /// None that is gone by on its own word. The files are the manifest's,
+    /// or as the store bears them out, and whoever writes the table writes
+    /// the list again, see [`Table::seal_gathered`].
+    Wanting,
+    /// A list without one, which the files are from, and which the manifest
+    /// does not bear out: it stays as it is, see [`Word::Doubted`].
+    Doubted { alike: bool },
+}
+
+type GatheredFiles = std::sync::Mutex<HashMap<String, Gathered>>;
 
 /// The files of the gathered manifests this process has read, by each
 /// manifest's location. A manifest never changes.
@@ -896,28 +1192,46 @@ fn gathered_cache() -> &'static GatheredFiles {
     READ.get_or_init(Default::default)
 }
 
-/// The files of the gathered manifest at `path`, its location in full:
-/// from what this process has read, else from the list beside it, else
-/// from the manifest itself. `None` when the store has neither.
-async fn gathered_files(store: &Store, path: &str, shape: Shape) -> Result<Option<Arc<Vec<LiveFile>>>> {
-    if let Some(files) = gathered_cache().lock().expect("gathered files").get(path) {
-        return Ok(Some(files.clone()));
+/// The files of a gathered manifest: from what this process has read, else
+/// from the list beside it, if that is one of `lists`, else from the
+/// manifest itself. `None` when the store has neither, and an error
+/// ([`NotAsSaid`]) when what it has is not of as many files and rows as
+/// `manifest` says.
+async fn gathered_files(store: &Store, manifest: &GatheredRef, shape: Shape, lists: Lists) -> Result<Option<Gathered>> {
+    let url = store.url_for(&manifest.path);
+    let as_said = |files: &[LiveFile]| counts(&manifest.path, files, manifest.files, manifest.rows);
+    if let Some(read) = gathered_cache().lock().expect("gathered files").get(&url).filter(|read| lists == Lists::Any || read.beside != Beside::Unsummed) {
+        return as_said(&read.files).map(|()| Some(read.clone()));
     }
-    let relative = inside(store, path)?;
-    let part = match part_name(&relative) {
-        Some(part) => get(store, &store.key(&part)).await?.and_then(|bytes| FilePart::decode(&bytes).ok()).filter(|part| readable(part.format)),
+    // What the list beside it says, and whether it has a sum.
+    let part = match part_name(&manifest.path) {
+        Some(part) => get(store, &store.key(&part)).await?.and_then(|bytes| {
+            let listed = sound(store, format_args!("the list {part}"), FilePart::decode(&bytes)).filter(|part| readable(part.format))?;
+            Some((has_sum(&bytes), listed.files.into_iter().map(|file| file.live(store)).collect::<Vec<_>>()))
+        }),
         None => None,
     };
-    let files: Vec<LiveFile> = match part {
-        Some(part) => part.files.into_iter().map(|file| file.live(store)).collect(),
-        None => match get(store, &store.key(&relative)).await? {
-            Some(bytes) => decode_manifest(&bytes, shape)?,
-            None => return Ok(None),
-        },
+    let read = match part {
+        Some((true, files)) => Gathered { files: Arc::new(files), beside: Beside::Summed },
+        Some((false, files)) if lists == Lists::Any => Gathered { files: Arc::new(files), beside: Beside::Unsummed },
+        part => {
+            let said = part.map(|(_, said)| said).filter(|said| as_said(said).is_ok() || { passed_over(store, &manifest.path); false });
+            let read = match get(store, &store.key(&manifest.path)).await? {
+                Some(bytes) => manifest.length.map_or(Ok(()), |length| whole(&manifest.path, &bytes, length)).and_then(|()| decode_manifest(&bytes, shape)).and_then(|files| as_said(&files).map(|()| files)),
+                None if said.is_none() => return Ok(None),
+                None => Err(anyhow!("the store does not have it")),
+            };
+            let (files, word) = settled(store, &manifest.path, said, read).await?;
+            let beside = match word {
+                Word::Good => Beside::Wanting,
+                Word::Doubted { alike } => Beside::Doubted { alike },
+            };
+            Gathered { files: Arc::new(files), beside }
+        }
     };
-    let files = Arc::new(files);
-    gathered_cache().lock().expect("gathered files").insert(path.to_string(), files.clone());
-    Ok(Some(files))
+    as_said(&read.files)?;
+    gathered_cache().lock().expect("gathered files").insert(url, read.clone());
+    Ok(Some(read))
 }
 
 /// Let go of what this process has read of the table's gathered manifests
@@ -947,7 +1261,7 @@ pub fn gathered_kept(store: &Store) -> (usize, usize) {
     let under = format!("{}/metadata/", store.url.trim_end_matches('/'));
     let read = gathered_cache().lock().expect("gathered files");
     let of_table = || read.iter().filter(|(path, _)| path.starts_with(&under));
-    (of_table().count(), of_table().map(|(_, files)| files.len()).sum())
+    (of_table().count(), of_table().map(|(_, read)| read.files.len()).sum())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1038,11 +1352,11 @@ impl ListedFile {
 
 impl FileList {
     fn encode(&self) -> Result<Vec<u8>> {
-        Ok(zstd::bulk::compress(&serde_json::to_vec(self)?, 3)?)
+        list_frame(&serde_json::to_vec(self)?)
     }
 
     fn decode(bytes: &[u8]) -> Result<FileList> {
-        let json = zstd::stream::decode_all(bytes).context("decompress the file list")?;
+        let json = list_text(bytes).context("decompress the file list")?;
         serde_json::from_slice(&json).context("parse the file list")
     }
 
@@ -1056,22 +1370,32 @@ impl FileList {
     /// list does not name is let go: the list is the table's newest, and
     /// nothing later names them. Not so for the list of an earlier version
     /// read beside the newest ([`read_snapshot_at`]), which would let go of
-    /// what the newest names and the earlier did not yet.
-    async fn groups(&mut self, store: &Store, shape: Shape, newest: bool) -> Result<Option<Vec<(String, Arc<Vec<LiveFile>>)>>> {
+    /// what the newest names and the earlier did not yet. `lists` says
+    /// which lists of gathered manifests are gone by ([`Lists`]).
+    async fn groups(&mut self, store: &Store, shape: Shape, newest: bool, lists: Lists) -> Result<Option<Vec<(String, Arc<Vec<LiveFile>>)>>> {
         let manifests = std::mem::take(&mut self.manifests);
         let mut fetches: Vec<BoxFuture<'static, Result<Option<Arc<Vec<LiveFile>>>>>> = Vec::new();
-        for manifest in manifests.iter().filter(|manifest| manifest.apart.is_some()) {
-            let (store, path) = (store.clone(), lengthen(store, &manifest.path));
-            fetches.push(async move { gathered_files(&store, &path, shape).await }.boxed());
+        for manifest in &manifests {
+            let Some((files, rows)) = manifest.apart else { continue };
+            let (store, gathered) = (store.clone(), GatheredRef { path: inside(store, &manifest.path)?, files, rows, length: None });
+            fetches.push(
+                async move {
+                    match gathered_files(&store, &gathered, shape, lists).await {
+                        Err(err) if err.is::<NotAsSaid>() => Ok(None),
+                        read => Ok(read?.map(|read| read.files)),
+                    }
+                }
+                .boxed(),
+            );
         }
         let mut apart = stream::iter(fetches).buffered(64).try_collect::<Vec<_>>().await?.into_iter();
         let mut groups = Vec::with_capacity(manifests.len());
         for manifest in manifests {
             let path = lengthen(store, &manifest.path);
             let files = match manifest.apart {
-                Some((count, rows)) => match apart.next().flatten() {
-                    Some(files) if files.len() as u64 == count && files.iter().map(|f| f.rows).sum::<u64>() == rows => files,
-                    _ => return Ok(None),
+                Some(_) => match apart.next().flatten() {
+                    Some(files) => files,
+                    None => return Ok(None),
                 },
                 None => Arc::new(manifest.files.into_iter().map(|f| f.live(store)).collect()),
             };
@@ -1084,9 +1408,9 @@ impl FileList {
     }
 
     /// The snapshot the list describes, if it is of a table of `shape` and
-    /// lists as many rows as it says the table holds. `None` when the list
-    /// names the files of a gathered manifest and they cannot be read: the
-    /// manifests say the same.
+    /// lists as many rows as it says the table holds. `None` when it does
+    /// not, and when it names the files of a gathered manifest and they
+    /// cannot be read: the manifests say the same.
     async fn checked(self, store: &Store, shape: Shape) -> Result<Option<Snapshot>> {
         self.checked_as(store, shape, true).await
     }
@@ -1098,17 +1422,18 @@ impl FileList {
             bail!("the table at {} does not have the columns of the {shape} shape", store.url);
         }
         let gathered: Vec<String> = self.manifests.iter().filter(|manifest| manifest.apart.is_some()).map(|manifest| lengthen(store, &manifest.path)).collect();
-        let Some(groups) = self.groups(store, shape, newest).await? else {
+        let Some(groups) = self.groups(store, shape, newest, Lists::Any).await? else {
             eprintln!("the file list of version {} of {} names files listed apart that cannot be read, reading the manifests instead", self.version, store.url);
             return Ok(None);
         };
         let files: Vec<LiveFile> = groups.iter().flat_map(|(_, files)| files.iter().cloned()).collect();
         let listed: u64 = files.iter().map(|f| f.rows).sum();
         if listed != self.rows {
-            bail!("the file list of {} lists {listed} rows and says the table holds {}", store.url, self.rows);
+            LISTS_PASSED_OVER.more(format_args!("the file list of version {} of {} lists {listed} rows and says the table holds {}, reading the manifests instead", self.version, store.url, self.rows));
+            return Ok(None);
         }
         let packs = self.packs.into_iter().map(|pack| PackRef { path: lengthen(store, &pack.path), ..pack }).collect();
-        Ok(Some(Snapshot { version: self.version, snapshot_id: self.snapshot_id, rows: self.rows, files, positions: self.positions, fields: self.fields, listed: true, packs, gathered }))
+        Ok(Some(Snapshot { version: self.version, snapshot_id: self.snapshot_id, rows: self.rows, files, positions: self.positions, fields: self.fields, listed: true, packs, gathered, metadata: None }))
     }
 }
 
@@ -1170,15 +1495,15 @@ pub async fn read_snapshot_first(store: &Store, shape: Shape) -> Result<Option<(
     // the line below, said of a list that cannot be read, which this is
     // not.
     if let Some(bytes) = current?.filter(|bytes| !no_list(bytes)) {
-        match FileList::decode(&bytes) {
-            Ok(list) if readable(list.format) && hinted.is_none_or(|hinted| hinted <= list.version) => {
+        let list = sound(store, format_args!("the file list {CURRENT_LIST}"), FileList::decode(&bytes));
+        match list {
+            Some(list) if readable(list.format) && hinted.is_none_or(|hinted| hinted <= list.version) => {
                 if let Some(snapshot) = list.checked(store, shape).await? {
                     return Ok(Some((snapshot, false)));
                 }
             }
-            // Behind the hint, or written some other way: the versioned list says.
-            Ok(_) => {}
-            Err(err) => eprintln!("the file list under {CURRENT_LIST} cannot be read, reading the table from its hint instead: {err:#}"),
+            // Behind the hint, or written some other way, or none: the versioned list says.
+            _ => {}
         }
     }
     Ok(read_snapshot_hinted(store, shape, hinted).await?.map(|snapshot| (snapshot, true)))
@@ -1200,15 +1525,15 @@ async fn read_snapshot_hinted(store: &Store, shape: Shape, hinted: Option<u64>) 
         }
     };
     if let Some(bytes) = list {
-        match FileList::decode(&bytes) {
-            Ok(list) if readable(list.format) && list.version == version => {
+        let list = sound(store, format_args!("the file list of version {version}"), FileList::decode(&bytes));
+        match list {
+            Some(list) if readable(list.format) && list.version == version => {
                 if let Some(snapshot) = list.checked(store, shape).await? {
                     return Ok(Some(snapshot));
                 }
             }
-            // Written some other way: the manifests say the same.
-            Ok(_) => {}
-            Err(err) => eprintln!("the file list of version {version} cannot be read, reading the manifests instead: {err:#}"),
+            // Written some other way, or none: the manifests say the same.
+            _ => {}
         }
     }
     let newest = match metadata {
@@ -1344,6 +1669,11 @@ pub async fn read_snapshot_at(store: &Store, shape: Shape, version: u64, lists: 
 /// a commit has landed since it was written. Then the version's own list,
 /// and where there is none, or `lists` is false, its manifests.
 async fn read_snapshot_cataloged(store: &Store, pointer: &crate::catalog::Pointer, shape: Shape, lists: bool) -> Result<Option<Snapshot>> {
+    let Some((snapshot, at)) = read_snapshot_named(store, pointer, shape, lists).await? else { return Ok(None) };
+    Ok(Some(Snapshot { metadata: Some(at.location), ..snapshot }))
+}
+
+async fn read_snapshot_named(store: &Store, pointer: &crate::catalog::Pointer, shape: Shape, lists: bool) -> Result<Option<(Snapshot, crate::catalog::At)>> {
     let current_key = current_list_key(store);
     let (at, first) = match lists {
         true => tokio::join!(pointer.current(), get(store, &current_key)),
@@ -1352,7 +1682,7 @@ async fn read_snapshot_cataloged(store: &Store, pointer: &crate::catalog::Pointe
     let Some(at) = at? else { return Ok(None) };
     if lists {
         // No bytes say that the version has no list, and decode as none: the check says so, and the decoding is what holds.
-        let this_version = |bytes: &Bytes| Some(bytes).filter(|bytes| !no_list(bytes)).and_then(|bytes| FileList::decode(bytes).ok()).filter(|list| readable(list.format) && list.version == at.version);
+        let this_version = |bytes: &Bytes| Some(bytes).filter(|bytes| !no_list(bytes)).and_then(|bytes| sound(store, format_args!("a file list of version {}", at.version), FileList::decode(bytes))).filter(|list| readable(list.format) && list.version == at.version);
         // A failure to read the list under the fixed name is not the table's.
         let list = match first.ok().flatten().as_ref().and_then(this_version) {
             Some(list) => Some(list),
@@ -1360,14 +1690,14 @@ async fn read_snapshot_cataloged(store: &Store, pointer: &crate::catalog::Pointe
         };
         if let Some(list) = list {
             if let Some(snapshot) = list.checked(store, shape).await? {
-                return Ok(Some(snapshot));
+                return Ok(Some((snapshot, at)));
             }
         }
     }
     let relative = inside(store, &at.location)?;
     let bytes = get(store, &store.key(&relative)).await?.with_context(|| format!("the catalog names {} for {}, which is not in the store", at.location, pointer.table))?;
     pointer.note(at.version, &relative);
-    manifests_snapshot(store, shape, Some((at.version, bytes))).await
+    Ok(manifests_snapshot(store, shape, Some((at.version, bytes))).await?.map(|snapshot| (snapshot, at)))
 }
 
 /// The ids and names of a schema's columns.
@@ -1461,8 +1791,8 @@ async fn manifests_snapshot(store: &Store, shape: Shape, newest: Option<(u64, By
     let (positions, fields) = (index_positions(&doc), index_fields(&doc));
     let packs: Vec<PackRef> = term_packs(&doc).into_iter().map(|pack| PackRef { path: lengthen(store, &pack.path), ..pack }).collect();
     let state = TableState { version, doc, manifests: Vec::new(), aggregates: None, location: None };
-    let Some(snapshot) = state.current_snapshot() else {
-        return Ok(Some(Snapshot { version, snapshot_id: -1, rows: 0, files: Vec::new(), positions, fields, listed: false, packs, gathered: Vec::new() }));
+    let Some(snapshot) = state.its_snapshot(&store.url)? else {
+        return Ok(Some(Snapshot { version, snapshot_id: -1, rows: 0, files: Vec::new(), positions, fields, listed: false, packs, gathered: Vec::new(), metadata: None }));
     };
     let snapshot_id = snapshot.get("snapshot-id").and_then(Value::as_i64).unwrap_or(-1);
     let relative = |url: &str| -> Result<String> {
@@ -1483,7 +1813,7 @@ async fn manifests_snapshot(store: &Store, shape: Shape, newest: Option<(u64, By
     if rows != state.total("total-records") {
         bail!("the manifests of {} list {rows} rows and its snapshot says {}", store.url, state.total("total-records"));
     }
-    Ok(Some(Snapshot { version, snapshot_id, rows, files, positions, fields, listed: false, packs, gathered: Vec::new() }))
+    Ok(Some(Snapshot { version, snapshot_id, rows, files, positions, fields, listed: false, packs, gathered: Vec::new(), metadata: None }))
 }
 
 fn new_snapshot_id() -> i64 {
@@ -1540,6 +1870,22 @@ impl TableState {
     fn current_snapshot(&self) -> Option<&Value> {
         let id = self.doc.get("current-snapshot-id").and_then(Value::as_i64).filter(|&id| id >= 0)?;
         self.doc.get("snapshots")?.as_array()?.iter().find(|s| s.get("snapshot-id").and_then(Value::as_i64) == Some(id))
+    }
+
+    /// The current snapshot, or `None` of a table that has none yet. A
+    /// version that names snapshots and not the one it says is its current,
+    /// or that says it has one and names none, is refused: a changed bit in
+    /// its document makes one, and taken for an empty table it has upkeep
+    /// delete every file the table holds, and a writer begin it anew.
+    fn its_snapshot(&self, url: &str) -> Result<Option<&Value>> {
+        let current = self.current_snapshot();
+        let says = self.doc.get("current-snapshot-id").and_then(Value::as_i64).filter(|&id| id >= 0);
+        let names = self.doc.get("snapshots").and_then(Value::as_array).map_or(0, Vec::len);
+        match (current, says) {
+            (None, Some(id)) => bail!("version {} of {url} says its snapshot is {id}, and names {names} and not that one", self.version),
+            (None, None) if names > 0 => bail!("version {} of {url} names {names} snapshots, and does not say which is its current", self.version),
+            _ => Ok(current),
+        }
     }
 
     fn total(&self, key: &str) -> u64 {
@@ -1798,6 +2144,16 @@ pub struct Table {
     /// The files of the manifests this handle has written or read, by the
     /// manifest's location. A manifest never changes.
     listed: HashMap<String, Arc<Vec<LiveFile>>>,
+    /// What a list without a sum says of the manifests this handle has not
+    /// read yet, by each manifest's location: held against the manifest
+    /// when that is read, and gone by for nothing else.
+    unsummed: HashMap<String, Vec<LiveFile>>,
+    /// The manifests whose files are not sure ([`Word::Doubted`]): a list
+    /// that says them again has no sum.
+    doubted: HashSet<String>,
+    /// The version whose lists of files this handle has written, or found
+    /// to have a sum, see [`Table::seal`].
+    sealed: Option<u64>,
     /// The most files a file list is written for, see [`FILE_LIST_MAX_FILES`].
     list_max: usize,
     /// How long a snapshot stays in the metadata after another has taken
@@ -1979,6 +2335,39 @@ impl Table {
         Ok(Self::load_latest(store, None).await?.map(|state| Retention::of(&state.doc)))
     }
 
+    /// Have a table whose newest metadata is lost
+    /// ([`versions_to_the_newest`]) go on from `version`, the newest that is
+    /// left: the hint of the version that is lost, and the lists of its
+    /// files, are taken away. Says which version is lost. Nobody but an
+    /// operator asks for this: what was committed since `version` is out of
+    /// the table from here on, and upkeep deletes its files in time.
+    pub async fn go_on_from(store: &Store, version: u64) -> Result<u64> {
+        if store.pointer.is_some() {
+            bail!("the table at {} is kept in a catalog, which says what its newest version is", store.url);
+        }
+        let hinted = read_hint(store).await?;
+        let listed = Listed::of(store).await?;
+        let Some(newest) = listed.versions.last() else { bail!("no version of the table at {} is in the store", store.url) };
+        let Some(lost) = listed.lost(hinted) else { bail!("the table at {} has its newest version, {newest}: none after it is lost", store.url) };
+        if *newest != version {
+            bail!("the newest version of the table at {} that is left is {newest}, and not {version}", store.url);
+        }
+        // Read before anything is taken away.
+        if version_refs(store, Shape::Otel, version, false).await?.is_none() {
+            bail!("version {version} of the table at {} left the store while it was read", store.url);
+        }
+        let lists = listed.lists.iter().filter(|of| **of > version).map(|of| file_list_key(store, *of));
+        // The hint last: until it is gone the table is refused as before.
+        for name in lists.chain([current_list_key(store), hint_key(store)]) {
+            store.look_again(&name).await;
+            match store.store.delete(&name).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(err) => return Err(anyhow!(err).context(format!("delete {name}"))),
+            }
+        }
+        Ok(lost)
+    }
+
     /// Open the table at the store's location. `None` when there is none.
     pub async fn open(store: Store, options: TableOptions) -> Result<Option<Table>> {
         if Self::load_latest(&store, None).await?.is_none() {
@@ -2046,7 +2435,7 @@ impl Table {
                 if stored != partition_fields {
                     bail!("the table at {} is not divided the way --partition {partition} divides it", store.url);
                 }
-                let mut table = Table { store, state, options, listed: HashMap::new(), list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None };
+                let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None };
                 table.take_file_list().await;
                 return Ok(table);
             }
@@ -2084,7 +2473,7 @@ impl Table {
             match made.landed {
                 true => {
                     let state = TableState { version: 1, doc, manifests: Vec::new(), aggregates: None, location: made.location };
-                    let mut table = Table { store, state, options, listed: HashMap::new(), list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None };
+                    let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None };
                     table.publish().await;
                     return Ok(table);
                 }
@@ -2609,14 +2998,8 @@ impl Table {
                         return Self::load_from(store, hinted, bytes, None).await.map(Some);
                     }
                 }
-                let prefix = store.key("metadata");
-                let listed: Vec<_> = store.store.list(Some(&prefix)).try_collect().await.context("list table metadata")?;
-                let newest = listed
-                    .iter()
-                    .filter_map(|o| o.location.filename()?.strip_prefix('v')?.strip_suffix(".metadata.json")?.parse::<u64>().ok())
-                    .max();
-                match newest {
-                    Some(v) => v,
+                match versions_to_the_newest(store).await?.last() {
+                    Some(newest) => *newest,
                     None => return Ok(None),
                 }
             }
@@ -2656,7 +3039,7 @@ impl Table {
     /// made between two of them.
     async fn load_listed(store: &Store) -> Result<Option<TableState>> {
         LISTED.0.fetch_add(1, Relaxed);
-        let Some(newest) = versions(store).await?.last().copied() else { return Ok(None) };
+        let Some(newest) = versions_to_the_newest(store).await?.last().copied() else { return Ok(None) };
         match get(store, &Self::metadata_key(store, newest)).await? {
             Some(bytes) => Self::load_from(store, newest, bytes, None).await.map(Some),
             None => bail!("version {newest} of the table at {} left the store while it was read", store.url),
@@ -2705,7 +3088,7 @@ impl Table {
                 .map(|r| r.trim_start_matches('/').to_string())
                 .with_context(|| format!("{url} is outside the table location"))
         };
-        let list = state.current_snapshot().and_then(|s| s.get("manifest-list")?.as_str().map(str::to_owned));
+        let list = state.its_snapshot(&store.url)?.and_then(|s| s.get("manifest-list")?.as_str().map(str::to_owned));
         let aggregates = state.current_snapshot().and_then(|s| s.get("summary")?.get(SUMMARY_KEY)?.as_str().map(str::to_owned));
         let manifests = async {
             match &list {
@@ -2751,26 +3134,35 @@ impl Table {
             let (store, shape) = (self.store.clone(), self.options.shape);
             // Futures that own what they use, behind one type: the committer's
             // task must be `Send` whatever lifetimes these would carry.
-            let mut fetches: Vec<BoxFuture<'static, Result<Arc<Vec<LiveFile>>>>> = Vec::with_capacity(missing.len());
+            let mut fetches: Vec<BoxFuture<'static, Result<(Arc<Vec<LiveFile>>, Word)>>> = Vec::with_capacity(missing.len());
             for manifest in &missing {
                 let (store, manifest) = (store.clone(), manifest.clone());
+                let said = self.unsummed.get(&manifest.path).cloned().filter(|said| manifest.counts(said).is_ok() || { passed_over(&store, &manifest.path); false });
                 fetches.push(
                     async move {
                         // A gathered manifest from the list beside it, a
                         // fraction of its size, and once for this process
                         // however many handles ask.
-                        match is_gathered(&manifest.path) {
-                            true => gathered_files(&store, &manifest.path, shape).await?.with_context(|| format!("manifest {} is missing", manifest.path)),
-                            false => manifest_files(&store, &manifest, shape).await.map(Arc::new),
+                        // What is in doubt of one is said by that list.
+                        if is_gathered(&manifest.path) {
+                            let read = gathered_files(&store, &GatheredRef::of(&store, &manifest)?, shape, Lists::Summed).await?;
+                            return Ok((read.with_context(|| format!("manifest {} is missing", manifest.path))?.files, Word::Good));
                         }
+                        let read = manifest_read(&store, &manifest, shape).await?;
+                        let (files, word) = settled(&store, &manifest.path, said, read).await?;
+                        Ok((Arc::new(files), word))
                     }
                     .boxed(),
                 );
             }
-            let fetched: Vec<Arc<Vec<LiveFile>>> = stream::iter(fetches).buffered(256).try_collect().await?;
-            for (manifest, files) in missing.into_iter().zip(fetched) {
+            let fetched: Vec<(Arc<Vec<LiveFile>>, Word)> = stream::iter(fetches).buffered(256).try_collect().await?;
+            for (manifest, (files, word)) in missing.into_iter().zip(fetched) {
+                if word != Word::Good {
+                    self.doubted.insert(manifest.path.clone());
+                }
                 self.listed.insert(manifest.path, files);
             }
+            self.unsummed = HashMap::new();
         }
         if self.listed.len() > self.state.manifests.len() {
             let current: HashSet<&str> = self.state.manifests.iter().map(|m| m.path.as_str()).collect();
@@ -2787,10 +3179,18 @@ impl Table {
         self.list_max = files;
     }
 
+    /// Whether the current version's own list says files that are in doubt.
+    fn in_doubt(&self) -> bool {
+        self.state.manifests.iter().any(|manifest| self.doubted.contains(&manifest.path))
+    }
+
     /// Write the list of the current version's files, see [`FileList`].
     /// Returns its size: zero when the table has too many files for one.
     pub async fn put_file_list(&mut self) -> Result<u64> {
         let groups = self.list_files().await?;
+        if let Err(err) = self.seal_gathered().await {
+            eprintln!("the lists beside the gathered manifests of {} were not looked at: {err:#}", self.store.url);
+        }
         // What the list holds itself: the files of a gathered manifest are
         // listed beside the manifest, and the list says how many.
         let held: usize = self.state.manifests.iter().zip(&groups).filter(|(m, _)| !is_gathered(&m.path)).map(|(_, files)| files.len()).sum();
@@ -2804,6 +3204,7 @@ impl Table {
             if let (Err(err), true) = (said, self.store.again.is_some()) {
                 eprintln!("the name of the file list was not made to say that version {} has none: {err:#}", self.state.version);
             }
+            self.sealed = Some(self.state.version);
             return Ok(0);
         }
         let store = &self.store;
@@ -2828,7 +3229,10 @@ impl Table {
             packs: term_packs(&self.state.doc),
             manifests,
         };
-        let body = Bytes::from(list.encode()?);
+        let body = Bytes::from(match self.in_doubt() {
+            true => unsummed_frame(&serde_json::to_vec(&list)?)?,
+            false => list.encode()?,
+        });
         let size = body.len() as u64;
         // Under its version's name, and under the name a first read asks for.
         let (versioned, current) = (file_list_key(store, self.state.version), current_list_key(store));
@@ -2838,24 +3242,81 @@ impl Table {
         if let Err(err) = current {
             eprintln!("the file list of version {} was not written under its fixed name: {err:#}", self.state.version);
         }
+        self.sealed = Some(self.state.version);
         Ok(size)
     }
 
+    /// Write again the list beside each gathered manifest of the current
+    /// version that has none, or one that has no sum or cannot be read
+    /// ([`FilePart`]). Says how many it wrote. One that the store does not
+    /// take is said, and tried again by whoever asks next.
+    async fn seal_gathered(&self) -> Result<u64> {
+        let (store, shape) = (&self.store, self.options.shape);
+        let mut puts: Vec<BoxFuture<'static, bool>> = Vec::new();
+        for manifest in self.state.manifests.iter().filter(|manifest| is_gathered(&manifest.path)) {
+            let gathered = GatheredRef::of(store, manifest)?;
+            let read = gathered_files(store, &gathered, shape, Lists::Summed).await?.with_context(|| format!("manifest {} is missing", manifest.path))?;
+            if read.beside != Beside::Wanting {
+                continue;
+            }
+            let (body, name) = (FilePart::of(store, &read.files).encode()?, part_name(&gathered.path).expect("the name of a gathered manifest"));
+            let (store, url) = (store.clone(), manifest.path.clone());
+            puts.push(
+                async move {
+                    let put = store.store.put(&store.key(&name), PutPayload::from(body)).await;
+                    match &put {
+                        Ok(_) => {
+                            if let Some(read) = gathered_cache().lock().expect("gathered files").get_mut(&url) {
+                                read.beside = Beside::Summed;
+                            }
+                        }
+                        Err(err) => eprintln!("the list {name} of {} was not written again: {err:#}", store.url),
+                    }
+                    put.is_ok()
+                }
+                .boxed(),
+            );
+        }
+        let written = stream::iter(puts).buffer_unordered(16).collect::<Vec<bool>>().await;
+        Ok(written.into_iter().filter(|written| *written).count() as u64)
+    }
+
+    /// See that the lists of the table's newest version have a sum, those
+    /// beside its gathered manifests too, where a release up to 1.0.2 wrote
+    /// them: [`Table::republish`] on the newest version, once for each
+    /// version this handle has not written the lists of itself. For the
+    /// looks of whoever keeps the table.
+    pub async fn seal(&mut self) -> Result<bool> {
+        if self.sealed == Some(self.state.version) {
+            return Ok(false);
+        }
+        self.refresh().await?;
+        let wrote = self.republish().await?;
+        if !wrote {
+            self.sealed = Some(self.state.version);
+        }
+        Ok(wrote)
+    }
+
     /// Start from the file list of the version this handle has loaded, when
-    /// there is one and it agrees with the manifest list on every manifest's
-    /// files and rows. Otherwise the manifests are read when they are needed.
+    /// there is one, it has a sum and it agrees with the manifest list on
+    /// every manifest's files and rows. Otherwise the manifests are read
+    /// when they are needed.
     async fn take_file_list(&mut self) {
         let Ok(Some(bytes)) = get(&self.store, &file_list_key(&self.store, self.state.version)).await else { return };
-        let Ok(mut list) = FileList::decode(&bytes) else { return };
+        let Some(mut list) = sound(&self.store, format_args!("the file list of version {}", self.state.version), FileList::decode(&bytes)) else { return };
         if !readable(list.format) || list.version != self.state.version || list.manifests.len() != self.state.manifests.len() {
             return;
         }
-        let Ok(Some(groups)) = list.groups(&self.store, self.options.shape, true).await else { return };
+        if !has_sum(&bytes) {
+            let said = |manifest: ListedManifest| (lengthen(&self.store, &manifest.path), manifest.files.into_iter().map(|file| file.live(&self.store)).collect());
+            self.unsummed = list.manifests.into_iter().filter(|manifest| manifest.apart.is_none()).map(said).collect();
+            return;
+        }
+        let Ok(Some(groups)) = list.groups(&self.store, self.options.shape, true, Lists::Summed).await else { return };
         let mut listed = HashMap::with_capacity(groups.len());
         for (manifest, (path, files)) in self.state.manifests.iter().zip(groups) {
-            let rows: u64 = files.iter().map(|f| f.rows).sum();
-            let agrees = path == manifest.path && files.len() as i64 == i64::from(manifest.added_files) + i64::from(manifest.existing_files) && rows as i64 == manifest.added_rows + manifest.existing_rows;
-            if !agrees {
+            if path != manifest.path || manifest.counts(files.iter()).is_err() {
                 return;
             }
             listed.insert(manifest.path.clone(), files);
@@ -2864,10 +3325,16 @@ impl Table {
     }
 
     /// Write the hint and the file list again if the list under its fixed
-    /// name is not this version's: a writer that stopped between a commit
-    /// and its file list left an earlier one there, and a table written
-    /// before there was such a list has none. Says whether it wrote.
+    /// name is not this version's, or has no sum: a writer that stopped
+    /// between a commit and its file list left an earlier one there, and a
+    /// table written before there was such a list has none. The lists
+    /// beside the version's gathered manifests first
+    /// ([`Table::seal_gathered`]). Says whether it wrote.
     pub async fn republish(&mut self) -> Result<bool> {
+        let beside = self.seal_gathered().await? > 0;
+        // One of files in doubt ([`Word::Doubted`]) has none, and is not written again for want of it.
+        let in_doubt = self.in_doubt();
+        let this_version = |bytes: &[u8]| (has_sum(bytes) || in_doubt) && FileList::decode(bytes).is_ok_and(|list| readable(list.format) && list.version == self.state.version);
         let key = current_list_key(&self.store);
         if self.store.again.is_none() {
             // In S3 and in a directory, as it has been done since 1.0.0:
@@ -2877,8 +3344,8 @@ impl Table {
             // its hint written again each time, which another writer's
             // may have come after.
             let current = get(&self.store, &key).await?;
-            if current.and_then(|bytes| FileList::decode(&bytes).ok()).is_some_and(|list| readable(list.format) && list.version == self.state.version) {
-                return Ok(false);
+            if current.is_some_and(|bytes| this_version(&bytes)) {
+                return Ok(beside);
             }
             self.publish().await;
             return Ok(true);
@@ -2887,11 +3354,11 @@ impl Table {
         // go: the name is judged when it has gone, which whoever closes
         // the table waits for, and is not written a second time meanwhile.
         if self.store.rewrite_on_its_way(&key).is_some_and(|version| version >= self.state.version) {
-            return Ok(false);
+            return Ok(beside);
         }
         let current = get(&self.store, &key).await?;
         let as_it_should_be = match &current {
-            Some(bytes) if !no_list(bytes) => FileList::decode(bytes).ok().is_some_and(|list| readable(list.format) && list.version == self.state.version),
+            Some(bytes) if !no_list(bytes) => this_version(bytes),
             // It says there is none: so it should, if this version has
             // none. Where the files cannot be counted the name is written
             // again, which counts them itself and says what fails.
@@ -2899,7 +3366,7 @@ impl Table {
             None => false,
         };
         if as_it_should_be {
-            return Ok(false);
+            return Ok(beside);
         }
         // What is there is not what this handle last wrote there, or it
         // would be this version's: the handle asks what is there before it
@@ -3053,9 +3520,24 @@ impl Table {
     ///
     /// The files of each manifest written are listed once more in an
     /// object beside it, see [`FilePart`], before the snapshot is
-    /// committed. Fails if another writer has taken any of the sources out
-    /// of the table meanwhile.
+    /// committed. A source that does not list what the table's own list says
+    /// it does is damaged: it is left as it is, said and counted, and the
+    /// others are gathered, `None` if there are none. A manifest never
+    /// changes and no two have one name, so what this handle holds of one is
+    /// what it says whatever version either was read at. Fails if the files
+    /// of a source are in doubt ([`Word::Doubted`]), and if another writer
+    /// has taken any of the sources out of the table meanwhile.
     pub async fn regather(&mut self, sources: &[ManifestRef], per: usize, gone: &(dyn Fn(&LiveFile) -> bool + Send + Sync)) -> Result<Option<CommitOutcome>> {
+        for source in sources {
+            let doubted = match is_gathered(&source.path) {
+                true => gathered_files(&self.store, &GatheredRef::of(&self.store, source)?, self.options.shape, Lists::Summed).await?.is_some_and(|read| matches!(read.beside, Beside::Doubted { .. })),
+                false => self.doubted.contains(&source.path),
+            };
+            if doubted {
+                bail!("the manifest {} is not gathered: a list of its files that an earlier release wrote says otherwise, and the files in the store do not tell which is right", source.path);
+            }
+        }
+        self.list_files().await?;
         let (snapshot_id, tag) = (new_snapshot_id(), uuid::Uuid::now_v7().simple().to_string());
         let (shape, partition) = (self.options.shape, self.options.partition);
         let mut fetches: Vec<BoxFuture<'static, Result<Bytes>>> = Vec::with_capacity(sources.len());
@@ -3071,9 +3553,18 @@ impl Table {
         }
         let fetched: Vec<Bytes> = stream::iter(fetches).buffered(64).try_collect().await?;
         let mut entries: Vec<(Kept<'_>, LiveFile)> = Vec::new();
+        let mut sound: Vec<&ManifestRef> = Vec::with_capacity(sources.len());
         for (source, bytes) in sources.iter().zip(&fetched) {
-            source.whole(bytes)?;
-            let (indexed, listed) = manifest_entries(&read_container(bytes)?, shape)?;
+            let Some(says) = self.listed.get(&source.path) else { return Err(anyhow::Error::new(Taken(vec![source.path.clone()]))) };
+            let (indexed, listed) = match entries_as_said(bytes, says, shape, &self.store) {
+                Ok(read) => read,
+                Err(err) => {
+                    LISTS_PASSED_OVER.0.fetch_add(1, Relaxed);
+                    eprintln!("the manifest {} is damaged, and is left out when others are gathered: {err:#}. The table's list of its files is gone by in its place. To put it right, put it back from a copy", source.path);
+                    continue;
+                }
+            };
+            sound.push(source);
             for entry in listed {
                 // An entry that added its file left its numbers to the list.
                 let kept = Kept {
@@ -3087,7 +3578,9 @@ impl Table {
                 entries.push((kept, entry.file));
             }
         }
-        if entries.is_empty() {
+        // Nor is anything done where what is left is gathered already.
+        let idle = sound.iter().all(|source| is_gathered(&source.path)) && !entries.iter().any(|(entry, _)| entry.gone);
+        if entries.is_empty() || idle {
             return Ok(None);
         }
         entries.sort_by(|(_, a), (_, b)| (a.day, a.min_ts_ns, &a.path).cmp(&(b.day, b.min_ts_ns, &b.path)));
@@ -3129,7 +3622,7 @@ impl Table {
             };
             let files: Vec<LiveFile> = group.into_iter().map(|(_, file)| file).collect();
             let path = gathered_name(&tag, n);
-            let part = FilePart { format: FILE_LIST_FORMAT, files: files.iter().map(|f| ListedFile::of(&self.store, f)).collect() }.encode()?;
+            let part = FilePart::of(&self.store, &files).encode()?;
             let (store, manifest_key, part_key) = (self.store.clone(), self.store.key(&path), self.store.key(&part_name(&path).expect("the name of a gathered manifest")));
             stores.push(
                 async move {
@@ -3140,9 +3633,8 @@ impl Table {
             put.push((ManifestRef { path: self.store.url_for(&path), ..entry }, false, Some(Arc::new(files))));
         }
         stream::iter(stores).buffer_unordered(16).collect::<Vec<()>>().await;
-        let gone: Vec<&ManifestRef> = sources.iter().collect();
         let change = Exchange { operation: if removed.0 > 0 { "delete" } else { "replace" }, snapshot_id, tag, put, added: (0, 0, 0), removed, same_rows: removed.0 == 0 };
-        self.exchange(&gone, change).await.map(Some)
+        self.exchange(&sound, change).await.map(Some)
     }
 
     /// Commit a snapshot that has the manifests of `change` where those of
@@ -3279,7 +3771,8 @@ impl Table {
                     let Some(live) = live else { continue };
                     self.listed.insert(entry.path.clone(), live.clone());
                     if is_gathered(&entry.path) {
-                        gathered_cache().lock().expect("gathered files").insert(entry.path.clone(), live.clone());
+                        // The list beside it is in the store, written before the snapshot.
+                        gathered_cache().lock().expect("gathered files").insert(entry.path.clone(), Gathered { files: live.clone(), beside: Beside::Summed });
                     }
                 }
                 let (file_list_ns, file_list_bytes) = self.publish().await;
@@ -3634,11 +4127,16 @@ impl Table {
 
 /// The data files `manifest` lists.
 async fn manifest_files(store: &Store, manifest: &ManifestRef, shape: Shape) -> Result<Vec<LiveFile>> {
+    manifest_read(store, manifest, shape).await?
+}
+
+/// The same, with what is wrong with the manifest apart from a store that
+/// does not answer.
+async fn manifest_read(store: &Store, manifest: &ManifestRef, shape: Shape) -> Result<Result<Vec<LiveFile>>> {
     let path = &manifest.path;
     let relative = path.strip_prefix(store.url.trim_end_matches('/')).map(|r| r.trim_start_matches('/')).with_context(|| format!("{path} is outside the table location"))?;
-    let bytes = get(store, &store.key(relative)).await?.with_context(|| format!("manifest {path} is missing"))?;
-    manifest.whole(&bytes)?;
-    decode_manifest(&bytes, shape)
+    let Some(bytes) = get(store, &store.key(relative)).await? else { return Ok(Err(anyhow!("manifest {path} is missing"))) };
+    Ok(manifest.whole(&bytes).and_then(|()| decode_manifest(&bytes, shape)).and_then(|files| manifest.counts(&files).map(|()| files)))
 }
 
 /// A commit, or a reload after one, that failed and is tried again until
@@ -3714,11 +4212,79 @@ pub async fn versions(store: &Store) -> Result<Vec<u64>> {
     if let Some(pointer) = &store.pointer {
         return lineage(store, pointer).await;
     }
-    let prefix = store.key("metadata");
-    let listed: Vec<_> = store.store.list(Some(&prefix)).try_collect().await.context("list table metadata")?;
-    let mut versions: Vec<u64> = listed.iter().filter_map(|o| o.location.filename()?.strip_prefix('v')?.strip_suffix(".metadata.json")?.parse::<u64>().ok()).collect();
-    versions.sort_unstable();
-    Ok(versions)
+    Ok(Listed::of(store).await?.versions)
+}
+
+/// What a listing of the metadata of a table kept by its own directory
+/// says of its versions.
+#[derive(Default)]
+struct Listed {
+    /// Those whose metadata is there, oldest first.
+    versions: Vec<u64>,
+    /// Those whose list of files is there.
+    lists: Vec<u64>,
+    /// Whether anything is there but the two names that every commit
+    /// writes again, which can outlast a table that was deleted.
+    more: bool,
+    /// Whether metadata is there under a name a catalog's table has.
+    cataloged: bool,
+}
+
+impl Listed {
+    async fn of(store: &Store) -> Result<Listed> {
+        let (hint, current) = (hint_key(store), current_list_key(store));
+        let (mut all, mut listed) = (Listed::default(), store.store.list(Some(&store.key("metadata"))));
+        while let Some(object) = listed.try_next().await.context("list table metadata")? {
+            let Some(name) = object.location.filename() else { continue };
+            let of = |suffix: &str| name.strip_prefix('v')?.strip_suffix(suffix)?.parse::<u64>().ok();
+            all.versions.extend(of(".metadata.json"));
+            all.lists.extend(of(".files.json.zst"));
+            all.more |= object.location != hint && object.location != current;
+            all.cataloged |= !name.starts_with('v') && crate::catalog::version_of(name).is_some();
+        }
+        all.versions.sort_unstable();
+        Ok(all)
+    }
+
+    /// The version this table was at, where that is a later one than any
+    /// here: by its hint, or by the list of that version's files. A
+    /// catalog's table has such lists too, and its versions elsewhere.
+    fn lost(&self, hinted: Option<u64>) -> Option<u64> {
+        let list = self.lists.iter().max().copied().filter(|_| !self.cataloged);
+        hinted.max(list).filter(|was| self.more && Some(was) > self.versions.last())
+    }
+}
+
+/// The same for whoever goes on from the newest, to commit or to delete:
+/// refused where a table kept by its own directory was at a later version
+/// than any in the store. Its hint says so, or the list of that version's
+/// files. Both are written when the version's metadata is in the store, and
+/// upkeep never takes the newest version away, so the metadata of that
+/// version was there and is lost. Gone on from the version before, or begun
+/// anew where a table at rest had but that one, the rows committed since
+/// would be out of the table without a word, and their files deleted as
+/// files no version names.
+///
+/// The hint is read before the listing: what it named then may have been
+/// retired since, and then a later version is there. A listing is pages
+/// read one after another, so one that shows none is made a second time.
+pub async fn versions_to_the_newest(store: &Store) -> Result<Vec<u64>> {
+    if store.pointer.is_some() {
+        return versions(store).await;
+    }
+    for last in [false, true] {
+        let hinted = read_hint(store).await?;
+        let listed = Listed::of(store).await?;
+        let Some(lost) = listed.lost(hinted) else { return Ok(listed.versions) };
+        if last {
+            let (there, act) = match listed.versions.last() {
+                Some(newest) => (format!("the newest there is version {newest}"), format!("have the table go on from version {newest}, without what was committed since, by `siglake file-list --go-on-from {newest}`")),
+                None => ("no version is there".to_string(), "take away what is left of the table, for another to be made in its place".to_string()),
+            };
+            bail!("metadata/v{lost}.metadata.json of the table at {} is not in the store, and the table was at version {lost}: {there}. Nothing is committed to the table, and nothing of it is deleted. Put the file back; or {act}", store.url);
+        }
+    }
+    unreachable!("the second listing is the last")
 }
 
 /// How many of `versions`, the names in the store of a table kept by its own
@@ -3744,6 +4310,9 @@ pub enum RefKind {
     /// A manifest, a manifest list, an aggregates object, or the gathered
     /// index files of a commit.
     Metadata,
+    /// The list of a gathered manifest's files beside it, which the table is
+    /// whole without.
+    List,
 }
 
 /// One metadata version of the table and what its current snapshot needs in
@@ -3770,29 +4339,73 @@ pub struct VersionRefs {
     /// Some of what the version names is not in the store, so `objects`
     /// is short of it.
     pub partial: bool,
-    /// The gathered manifests the snapshot has, by their paths relative to
-    /// the location. Each is among `objects`, and so is the list of its
-    /// files beside it; the files themselves are not, see
-    /// [`gathered_refs`]. A gathered manifest never changes, so two
+    /// The gathered manifests the snapshot has. Each is among `objects`,
+    /// and so is the list of its files beside it; the files themselves are
+    /// not, see [`gathered_refs`]. A gathered manifest never changes, so two
     /// versions that both have one both name every file of it.
-    pub gathered: Vec<String>,
+    pub gathered: Vec<GatheredRef>,
+    /// What it names that no sound version does, as it is to be said: an
+    /// object outside the table's location, which no reader would read, or
+    /// a data file or an index twice.
+    pub wrong: Option<String>,
+    /// Its list of files has no sum, and its manifests were read.
+    pub unsummed: bool,
 }
 
-/// The data files the gathered manifest at `path`, relative to the table's
-/// location, lists and their indexes, as [`VersionRefs::objects`] has the
-/// other files of a version. `None` when the manifest is not in the store.
-pub async fn gathered_refs(store: &Store, shape: Shape, path: &str) -> Result<Option<Vec<(String, RefKind, u64)>>> {
-    let Some(files) = gathered_files(store, &store.url_for(path), shape).await? else { return Ok(None) };
-    let inside = |url: &str| -> Option<String> { Some(shorten(store, url)).filter(|path| !path.contains("://")) };
+impl VersionRefs {
+    pub fn gathers(&self, path: &str) -> bool {
+        self.gathered.iter().any(|manifest| manifest.path == path)
+    }
+
+    /// One data file and its index, by their locations.
+    fn name(&mut self, store: &Store, file: &str, size: u64, index: Option<(&str, u64)>) {
+        for (url, kind, size) in [Some((file, RefKind::Data, size)), index.map(|(index, size)| (index, RefKind::Index, size))].into_iter().flatten() {
+            let Some(path) = self.within(store, url) else { continue };
+            if self.objects.insert(path.clone(), (kind, size)).is_some() {
+                self.wrong.get_or_insert(format!("{path} twice"));
+            }
+        }
+    }
+
+    /// A location under the table's own, relative to it. One outside is
+    /// kept as what is wrong with the version.
+    fn within(&mut self, store: &Store, url: &str) -> Option<String> {
+        let path = shorten(store, url);
+        if path.contains("://") {
+            self.wrong.get_or_insert(format!("{path}, which is outside the table"));
+            return None;
+        }
+        Some(path)
+    }
+
+    fn name_gathered(&mut self, manifest: GatheredRef) {
+        if let Some(part) = part_name(&manifest.path) {
+            self.objects.insert(part, (RefKind::List, 0));
+        }
+        self.gathered.push(manifest);
+    }
+}
+
+/// The files of the manifests that a look over versions has read, by their
+/// paths. Versions that follow one another have nearly all their manifests
+/// in common, so where a table's lists of files are not gone by each
+/// manifest is still read once.
+#[derive(Clone, Default)]
+pub struct ManifestsRead(HashMap<String, Arc<Vec<LiveFile>>>);
+
+/// The data files a gathered manifest lists and their indexes, as
+/// [`VersionRefs::objects`] has the other files of a version. `None` when
+/// the manifest is not in the store.
+pub async fn gathered_refs(store: &Store, shape: Shape, manifest: &GatheredRef) -> Result<Option<Vec<(String, RefKind, u64)>>> {
+    let Some(Gathered { files, beside }) = gathered_files(store, manifest, shape, Lists::Summed).await? else { return Ok(None) };
+    if beside == (Beside::Doubted { alike: false }) {
+        bail!("the manifest {} and the list of its files beside it do not name the same, and the files in the store do not tell which is right: the table is damaged, and nothing of it is deleted", manifest.path);
+    }
     let mut named = Vec::with_capacity(files.len() * 2);
     for file in files.iter() {
-        if let Some(path) = inside(&file.path) {
-            named.push((path, RefKind::Data, file.size));
-        }
+        named.push((inside(store, &file.path)?, RefKind::Data, file.size));
         if let Some(index) = &file.index {
-            if let Some(path) = inside(&index.path) {
-                named.push((path, RefKind::Index, index.size));
-            }
+            named.push((inside(store, &index.path)?, RefKind::Index, index.size));
         }
     }
     Ok(Some(named))
@@ -3802,6 +4415,12 @@ pub async fn gathered_refs(store: &Store, shape: Shape, path: &str) -> Result<Op
 /// version. With `objects` false only the metadata is read, and `objects`
 /// is left empty.
 pub async fn version_refs(store: &Store, shape: Shape, version: u64, objects: bool) -> Result<Option<VersionRefs>> {
+    version_refs_after(store, shape, version, objects, &mut ManifestsRead::default()).await
+}
+
+/// The same for one of several versions that follow one another, with the
+/// manifests read of the one before in `read`.
+pub async fn version_refs_after(store: &Store, shape: Shape, version: u64, objects: bool, read: &mut ManifestsRead) -> Result<Option<VersionRefs>> {
     let key = match &store.pointer {
         // Under a catalog a version's file is known once [`versions`] has
         // walked back to it.
@@ -3820,64 +4439,56 @@ pub async fn version_refs(store: &Store, shape: Shape, version: u64, objects: bo
         .and_then(Value::as_array)
         .map(|all| all.iter().map(|s| (s["snapshot-id"].as_i64().unwrap_or(-1), s["timestamp-ms"].as_i64().unwrap_or(0))).collect())
         .unwrap_or_default();
-    let mut refs = VersionRefs { version, written_ms: state.i64_field("last-updated-ms"), made_from_ms: made_from_ms(&state.doc), snapshot_id: -1, snapshots, objects: HashMap::new(), partial: false, gathered: Vec::new() };
-    let Some(snapshot) = state.current_snapshot() else { return Ok(Some(refs)) };
+    let mut refs = VersionRefs { version, written_ms: state.i64_field("last-updated-ms"), made_from_ms: made_from_ms(&state.doc), snapshot_id: -1, snapshots, objects: HashMap::new(), partial: false, gathered: Vec::new(), wrong: None, unsummed: false };
+    let Some(snapshot) = state.its_snapshot(&store.url)? else { return Ok(Some(refs)) };
     refs.snapshot_id = snapshot.get("snapshot-id").and_then(Value::as_i64).unwrap_or(-1);
     if !objects {
         return Ok(Some(refs));
     }
-    // A location under the table's own, relative to it. What lies outside
-    // is not the table's to keep or to delete.
-    let inside = |url: &str| -> Option<String> { Some(shorten(store, url)).filter(|path| !path.contains("://")) };
     let list = snapshot.get("manifest-list").and_then(Value::as_str).context("snapshot without a manifest list")?;
-    let list_path = inside(list).with_context(|| format!("{list} is outside the table location"))?;
+    let list_path = inside(store, list)?;
     refs.objects.insert(list_path.clone(), (RefKind::Metadata, 0));
-    if let Some(path) = snapshot.get("summary").and_then(|summary| summary.get(SUMMARY_KEY)).and_then(Value::as_str).and_then(inside) {
+    if let Some(path) = snapshot.get("summary").and_then(|summary| summary.get(SUMMARY_KEY)).and_then(Value::as_str).and_then(|url| refs.within(store, url)) {
         refs.objects.insert(path, (RefKind::Metadata, 0));
     }
     // The index files gathered commit by commit are named by the table for
     // as long as it lives, not by one snapshot.
     for entry in state.doc.get("statistics").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
-        if let Some(path) = entry.get("statistics-path").and_then(Value::as_str).and_then(inside) {
+        if let Some(path) = entry.get("statistics-path").and_then(Value::as_str).and_then(|url| refs.within(store, url)) {
             refs.objects.insert(path, (RefKind::Metadata, entry.get("file-size-in-bytes").and_then(Value::as_u64).unwrap_or(0)));
         }
     }
 
     // The term packs the version names.
     for pack in term_packs(&state.doc) {
-        if !pack.path.contains("://") {
-            refs.objects.insert(pack.path, (RefKind::Index, pack.size));
+        if let Some(path) = refs.within(store, &pack.path) {
+            refs.objects.insert(path, (RefKind::Index, pack.size));
         }
     }
 
     // The version's file list says it all in one object, when it is there,
-    // is this version's and lists the rows its snapshot says the table
-    // holds. A list written from a manifest list the store gave short names
-    // no file, and upkeep would take a file it does not name out of the
-    // store: the manifests are read in its place, as where there is none.
+    // has a sum, is this version's and lists the rows its snapshot says the
+    // table holds. One without a sum may name another file than was
+    // written, and a list written from a manifest list the store gave short
+    // names no file, and upkeep would take a file it does not name out of
+    // the store: the manifests are read in its place, as where there is none.
     // Beside a file list that is believed the manifest list is not read:
     // one that is short is refused below, where the manifests are read.
     if let Some(bytes) = get(store, &file_list_key(store, version)).await? {
-        if let Ok(list) = FileList::decode(&bytes) {
+        refs.unsummed = !has_sum(&bytes);
+        if let Some(list) = sound(store, format_args!("the file list of version {version}"), FileList::decode(&bytes)).filter(|_| has_sum(&bytes)) {
             let listed = list.manifests.iter().map(|m| m.apart.map_or_else(|| m.files.iter().map(|f| f.rows).sum::<u64>(), |(_, rows)| rows)).sum::<u64>();
             if readable(list.format) && list.version == version && list.snapshot_id == refs.snapshot_id && listed == list.rows && listed == state.total("total-records") {
                 for manifest in list.manifests {
-                    if let Some(path) = inside(&manifest.path) {
-                        if let Some(part) = part_name(&path) {
-                            refs.objects.insert(part, (RefKind::Metadata, 0));
-                            refs.gathered.push(path.clone());
+                    if let Some(path) = refs.within(store, &manifest.path) {
+                        if let Some((files, rows)) = manifest.apart.filter(|_| is_gathered(&path)) {
+                            refs.name_gathered(GatheredRef { path: path.clone(), files, rows, length: None });
                         }
                         refs.objects.insert(path, (RefKind::Metadata, 0));
                     }
-                    for file in manifest.files {
-                        if let Some(path) = inside(&file.path) {
-                            refs.objects.insert(path, (RefKind::Data, file.size));
-                        }
-                        if let Some(ListedIndex::Sized(index, size) | ListedIndex::Tailed(index, size, _)) = file.index {
-                            if let Some(path) = inside(&index) {
-                                refs.objects.insert(path, (RefKind::Index, size));
-                            }
-                        }
+                    for file in &manifest.files {
+                        let index = file.index.as_ref().map(|(ListedIndex::Sized(index, size) | ListedIndex::Tailed(index, size, _))| (index.as_str(), *size));
+                        refs.name(store, &file.path, file.size, index);
                     }
                 }
                 return Ok(Some(refs));
@@ -3892,41 +4503,37 @@ pub async fn version_refs(store: &Store, shape: Shape, version: u64, objects: bo
     };
     let manifests = decode_manifest_list(&bytes)?;
     state.lists_its_rows(&manifests, &store.url)?;
-    let mut fetches: Vec<BoxFuture<'static, Result<Option<Vec<LiveFile>>>>> = Vec::with_capacity(manifests.len());
+    let of_version: HashSet<&str> = manifests.iter().map(|manifest| manifest.path.as_str()).collect();
+    read.0.retain(|path, _| of_version.contains(path.as_str()));
+    let mut fetches: Vec<BoxFuture<'static, Result<Option<(String, Arc<Vec<LiveFile>>)>>>> = Vec::new();
     for manifest in &manifests {
-        let Some(path) = inside(&manifest.path) else { continue };
+        let Some(path) = refs.within(store, &manifest.path) else { continue };
         refs.objects.insert(path.clone(), (RefKind::Metadata, manifest.length.max(0) as u64));
-        if let Some(part) = part_name(&path) {
-            refs.objects.insert(part, (RefKind::Metadata, 0));
-            refs.gathered.push(path);
+        if is_gathered(&path) {
+            refs.name_gathered(GatheredRef::of(store, manifest)?);
+            continue;
+        }
+        if read.0.contains_key(&manifest.path) {
             continue;
         }
         let (store, manifest) = (store.clone(), manifest.clone());
         fetches.push(
             async move {
-                match get(&store, &store.key(&path)).await? {
-                    Some(bytes) => manifest.whole(&bytes).and_then(|()| decode_manifest(&bytes, shape)).map(Some),
-                    None => Ok(None),
-                }
+                let Some(bytes) = get(&store, &store.key(&path)).await? else { return Ok(None) };
+                manifest.whole(&bytes)?;
+                let files = decode_manifest(&bytes, shape)?;
+                manifest.counts(&files)?;
+                Ok(Some((manifest.path, Arc::new(files))))
             }
             .boxed(),
         );
     }
-    let fetched: Vec<Option<Vec<LiveFile>>> = stream::iter(fetches).buffered(64).try_collect().await?;
-    for files in fetched {
-        let Some(files) = files else {
-            refs.partial = true;
-            continue;
-        };
-        for file in files {
-            if let Some(path) = inside(&file.path) {
-                refs.objects.insert(path, (RefKind::Data, file.size));
-            }
-            if let Some(index) = file.index {
-                if let Some(path) = inside(&index.path) {
-                    refs.objects.insert(path, (RefKind::Index, index.size));
-                }
-            }
+    let fetched: Vec<Option<(String, Arc<Vec<LiveFile>>)>> = stream::iter(fetches).buffered(64).try_collect().await?;
+    refs.partial = fetched.iter().any(Option::is_none);
+    read.0.extend(fetched.into_iter().flatten());
+    for files in manifests.iter().filter_map(|manifest| read.0.get(&manifest.path)) {
+        for file in files.iter() {
+            refs.name(store, &file.path, file.size, file.index.as_ref().map(|index| (index.path.as_str(), index.size)));
         }
     }
     Ok(Some(refs))
@@ -4563,6 +5170,11 @@ mod tests {
         assert_eq!((Retention::Unsaid.seconds(), Retention::Forever.seconds(), Retention::For(Duration::from_secs(60)).seconds()), (None, Some(0), Some(60)));
     }
 
+    /// That file as a list gives it.
+    fn live(f: &DataFile) -> LiveFile {
+        LiveFile { path: f.path.clone(), rows: f.rows, size: f.size, min_ts_ns: f.min_ts_ns, max_ts_ns: f.max_ts_ns, sorted: f.sorted, day: f.day, index: f.index.clone() }
+    }
+
     fn file(n: u64) -> DataFile {
         DataFile {
             path: format!("file:///tmp/t/data/f{n}.parquet"),
@@ -4834,7 +5446,6 @@ mod tests {
         let stats = ColumnStats { sizes: vec![(1, 40), (10, 4000)], values: vec![(1, 10), (10, 10)], nulls: vec![(10, 0)], lower: vec![(9, b"api".to_vec())], upper: vec![(9, b"web".to_vec())] };
         let mut indexed = DataFile { stats: Some(stats), ..file(1) };
         indexed.index = Some(IndexFile { path: "file:///tmp/t/index/f1.puffin".into(), size: 77, tail: 0 });
-        let live = |f: &DataFile| LiveFile { path: f.path.clone(), rows: f.rows, size: f.size, min_ts_ns: f.min_ts_ns, max_ts_ns: f.max_ts_ns, sorted: f.sorted, day: f.day, index: f.index.clone() };
         for partition in [Partition::None, Partition::Day] {
             let day = (partition == Partition::Day).then_some(20_354);
             for files in [vec![file(3), file(2)], vec![indexed.clone(), DataFile { sorted: false, ..file(2) }]] {
@@ -5239,12 +5850,17 @@ mod tests {
         // its commit and its hint: the versions after it are walked.
         std::fs::write(&hint, "2").unwrap();
         assert_eq!(opened(store.clone()).await, 4);
-        // One that names a version the store does not have, and none at
+        // One whose version is gone, with later ones there, and none at
         // all: the table's metadata is listed, as it was before.
-        std::fs::write(&hint, "99").unwrap();
+        std::fs::write(&hint, "1").unwrap();
+        std::fs::remove_file(dir.join("metadata/v1.metadata.json")).unwrap();
         assert_eq!(opened(store.clone()).await, 4);
         std::fs::remove_file(&hint).unwrap();
         assert_eq!(opened(store.clone()).await, 4);
+        // One above them all says that the newest is lost.
+        std::fs::write(&hint, "5").unwrap();
+        let lost = format!("{:#}", Table::open(store.clone(), TableOptions::default()).await.err().unwrap());
+        assert!(lost.contains("metadata/v5.metadata.json"), "{lost}");
         // And where there is no table there is none, hint or no hint.
         let nowhere = std::env::temp_dir().join(format!("siglake-iceberg-hint-test-{}", uuid::Uuid::now_v7().simple()));
         std::fs::create_dir_all(nowhere.join("metadata")).unwrap();
@@ -5305,6 +5921,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("siglake-iceberg-gather-test-{}", uuid::Uuid::now_v7().simple()));
         let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
         let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let file = |n: u64| DataFile { path: store.url_for(&format!("data/f{n}.parquet")), ..file(n) };
         // Three commits: two plain files; one with its index and what its
         // footer says of a column; and one more plain file.
         let mut indexed = file(4);
@@ -5380,7 +5997,7 @@ mod tests {
         // list beside it.
         let refs = version_refs(&store, Shape::Otel, 5, true).await.unwrap().unwrap();
         let relative = inside(&store, &gathered.path).unwrap();
-        assert_eq!(refs.gathered, [relative.clone()]);
+        assert_eq!(refs.gathered.iter().map(|manifest| &manifest.path).collect::<Vec<_>>(), [&relative]);
         assert!(refs.objects.contains_key(&relative) && refs.objects.contains_key(&part));
 
         // A file is taken out from among the others: the manifest is
@@ -5420,6 +6037,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("siglake-iceberg-beside-test-{}", uuid::Uuid::now_v7().simple()));
         let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
         let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        // Files inside the table: a gathering refuses a manifest that names one outside it.
+        let file = |n: u64| DataFile { path: store.url_for(&format!("data/f{n}.parquet")), ..file(n) };
         // Versions 2 and 3 add files in manifests of their own; version 4
         // gathers both manifests into one, whose files are listed beside it
         // and kept by whoever has read them.
@@ -5452,6 +6071,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("siglake-iceberg-leaving-test-{}", uuid::Uuid::now_v7().simple()));
         let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
         let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        // Files inside the table: a gathering refuses a manifest that names one outside it.
+        let file = |n: u64| DataFile { path: store.url_for(&format!("data/f{n}.parquet")), ..file(n) };
         let sorted = |files: &[LiveFile]| -> Vec<LiveFile> {
             let mut files = files.to_vec();
             files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -5685,6 +6306,1178 @@ mod tests {
         assert_eq!(std::fs::read(&list).unwrap(), stored);
         assert_eq!(both(true).await.files.len(), 2);
         assert!(read_snapshot(&store, Shape::Events).await.is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A table of four files of an hour each under `store`, three of them in
+    /// a gathered manifest, and the version its lists are of.
+    async fn gathered_table(store: &Store) -> (Table, u64) {
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        for n in 1..=4u64 {
+            let mut one = file(n);
+            one.path = store.url_for(&format!("data/f{n}.parquet"));
+            (one.min_ts_ns, one.max_ts_ns) = (1_760_000_400_000_000_000 + n as i64 * 3_600_000_000_000, 1_760_000_400_000_000_000 + (n as i64 + 1) * 3_600_000_000_000);
+            one.index = Some(IndexFile { path: store.url_for(&format!("index/f{n}.puffin")), size: 1_000 + n, tail: 0 });
+            table.append(&[one], None).await.unwrap();
+        }
+        let sources = table.manifests()[..3].to_vec();
+        table.regather(&sources, 10, &|_| false).await.unwrap().unwrap();
+        let version = table.version();
+        (table, version)
+    }
+
+    /// `bytes` with one bit of them changed.
+    fn changed(bytes: &[u8], bit: usize) -> Vec<u8> {
+        let mut bytes = bytes.to_vec();
+        bytes[bit / 8] ^= 1 << (bit % 8);
+        bytes
+    }
+
+    /// Whichever bit of a list of files is changed, a version's list or a
+    /// gathered manifest's, it says so: it is no list, or it is the same one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_changed_bit_of_a_list_of_files_makes_no_other_list() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-list-bit-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let (table, version) = gathered_table(&store).await;
+        let list = std::fs::read(dir.join(format!("metadata/v{version}.files.json.zst"))).unwrap();
+        let part = std::fs::read(dir.join(part_name(&inside(&store, &table.manifests()[0].path).unwrap()).unwrap())).unwrap();
+        let says_list = |bytes: &[u8]| FileList::decode(bytes).ok().map(|list| serde_json::to_string(&list).unwrap());
+        let says_part = |bytes: &[u8]| FilePart::decode(bytes).ok().map(|part| serde_json::to_string(&part).unwrap());
+        for (what, bytes, says) in [("list", &list, &says_list as &dyn Fn(&[u8]) -> Option<String>), ("part", &part, &says_part)] {
+            let sound = says(bytes).unwrap();
+            let others: Vec<usize> = (0..bytes.len() * 8).filter(|&bit| says(&changed(bytes, bit)).is_some_and(|said| said != sound)).collect();
+            assert!(others.is_empty(), "{what}: {} of {} bits changed make another list, the first of them in byte {}", others.len(), bytes.len() * 8, others[0] / 8);
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A list of files with a bit of it changed is as one that is not there:
+    /// a reader, upkeep and a writer that opens the table go by the
+    /// manifests, however the table is kept.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_list_of_files_with_a_changed_bit_is_read_as_none() {
+        for catalog in [None, Some(crate::catalog::Catalog::memory())] {
+            let dir = std::env::temp_dir().join(format!("siglake-iceberg-list-changed-test-{}", uuid::Uuid::now_v7().simple()));
+            let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+            let store = match &catalog {
+                Some(catalog) => store.in_catalog(catalog.clone(), crate::catalog::TableName::parse("one.logs").unwrap()),
+                None => store,
+            };
+            let (mut table, version) = gathered_table(&store).await;
+            let (versioned, current) = (dir.join(format!("metadata/v{version}.files.json.zst")), dir.join(CURRENT_LIST));
+            let part = dir.join(part_name(&inside(&store, &table.manifests()[0].path).unwrap()).unwrap());
+            let truth = read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap();
+            let named = version_refs(&store, Shape::Otel, version, true).await.unwrap().unwrap();
+            assert_eq!((truth.files.len(), truth.rows, truth.listed), (4, 100, false));
+            for list in [vec![&versioned, &current], vec![&part]] {
+                let sound = std::fs::read(list[0]).unwrap();
+                // The frame's header and its last bytes bit by bit, and of what is between them every eleventh.
+                let bits = sound.len() * 8;
+                for bit in (0..bits).filter(|bit| *bit < 12 * 8 || *bit >= bits - 8 * 8 || bit % 11 == 0) {
+                    let bytes = changed(&sound, bit);
+                    list.iter().for_each(|path| std::fs::write(path, &bytes).unwrap());
+                    let (what, before) = (format!("bit {bit} of {bits} of {}", list[0].display()), lists_passed_over());
+                    gathered_cache().lock().unwrap().clear();
+                    let read = read_snapshot(&store, Shape::Otel).await.unwrap_or_else(|err| panic!("{what}: {err:#}")).unwrap();
+                    assert_eq!((read.version, read.rows, &read.files), (version, 100, &truth.files), "{what}");
+                    gathered_cache().lock().unwrap().clear();
+                    let (first, _) = read_snapshot_first(&store, Shape::Otel).await.unwrap_or_else(|err| panic!("{what}: {err:#}")).unwrap();
+                    assert_eq!((first.version, first.rows, &first.files), (version, 100, &truth.files), "{what}");
+                    gathered_cache().lock().unwrap().clear();
+                    let refs = version_refs(&store, Shape::Otel, version, true).await.unwrap().unwrap();
+                    assert_eq!((refs.partial, refs.objects.keys().collect::<HashSet<_>>()), (false, named.objects.keys().collect()), "{what}");
+                    gathered_cache().lock().unwrap().clear();
+                    let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+                    assert_eq!(opened.list_files().await.unwrap().iter().flat_map(|files| files.iter().cloned()).collect::<Vec<_>>(), truth.files, "{what}");
+                    // Counted, unless it still says the same: a few bits of a frame's header say nothing of what is in it.
+                    assert!(lists_passed_over() > before || FileList::decode(&bytes).is_ok() || FilePart::decode(&bytes).is_ok(), "{what}");
+                }
+                list.iter().for_each(|path| std::fs::write(path, &sound).unwrap());
+            }
+            // Upkeep writes a list that cannot be read again, and it is the one that was there.
+            let sound = std::fs::read(&current).unwrap();
+            for bit in [35, sound.len() * 4, sound.len() * 8 - 1] {
+                std::fs::write(&current, changed(&sound, bit)).unwrap();
+                assert!(table.republish().await.unwrap(), "bit {bit}");
+                assert_eq!(std::fs::read(&current).unwrap(), sound, "bit {bit}");
+                assert!(!table.republish().await.unwrap());
+            }
+            gathered_cache().lock().unwrap().clear();
+            assert!(read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().listed);
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    /// What comes to a thousand times what is stored of it is no list of
+    /// files, and is not unpacked to be told so.
+    #[test]
+    fn a_list_of_files_is_not_unpacked_past_what_a_list_can_come_to() {
+        let mut json = br#"{"format":1,"files":[]}"#.to_vec();
+        json.resize(256 << 20, b' ');
+        let frame = list_frame(&json).unwrap();
+        assert!(frame.len() < 100_000);
+        for decode in [|frame: &[u8]| FilePart::decode(frame).err().map(|err| format!("{err:#}")), |frame: &[u8]| FileList::decode(frame).err().map(|err| format!("{err:#}"))] {
+            let (refused, asked) = crate::wal::tests::largest(|| decode(&frame).unwrap());
+            assert!(refused.contains("it unpacks to more than ") && asked <= 2 * (frame.len() * 1000).max(16 << 20), "{refused}, {asked} bytes asked for");
+        }
+        // A sound one of a file that says little.
+        assert!(FilePart::decode(&list_frame(&json[..100]).unwrap()).is_ok());
+    }
+
+    /// A list of an earlier release has no sum, and is read as it was. The
+    /// next commit's has one. Of a list that can be read and does not count
+    /// its rows the manifests are read, and what is passed over is counted.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_list_of_files_without_a_sum_is_read_and_one_that_counts_wrong_is_not() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-list-sum-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let (mut table, version) = gathered_table(&store).await;
+        let names = [dir.join(format!("metadata/v{version}.files.json.zst")), dir.join(CURRENT_LIST), dir.join(part_name(&inside(&store, &table.manifests()[0].path).unwrap()).unwrap())];
+        // The bit of a frame's header that says that a sum ends it.
+        let has_sum = |path: &std::path::PathBuf| std::fs::read(path).unwrap()[4] & 4 != 0;
+        assert!(names.iter().all(has_sum));
+        let truth = read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap();
+        let plain = |bytes: &[u8]| zstd::bulk::compress(&zstd::stream::decode_all(bytes).unwrap(), 3).unwrap();
+        for name in &names {
+            let bytes = std::fs::read(name).unwrap();
+            std::fs::write(name, plain(&bytes)).unwrap();
+        }
+        assert!(!names.iter().any(has_sum));
+        gathered_cache().lock().unwrap().clear();
+        for read in [read_snapshot(&store, Shape::Otel).await.unwrap().unwrap(), read_snapshot_first(&store, Shape::Otel).await.unwrap().unwrap().0] {
+            assert_eq!((read.listed, &read.files), (true, &truth.files));
+        }
+        let mut fifth = file(5);
+        fifth.path = store.url_for("data/f5.parquet");
+        table.append(&[fifth], None).await.unwrap();
+        assert!(has_sum(&dir.join(format!("metadata/v{}.files.json.zst", version + 1))) && has_sum(&names[1]));
+
+        let mut list = FileList::decode(&std::fs::read(&names[1]).unwrap()).unwrap();
+        list.rows += 1;
+        for name in [dir.join(format!("metadata/v{}.files.json.zst", version + 1)), names[1].clone()] {
+            std::fs::write(name, list.encode().unwrap()).unwrap();
+        }
+        let before = lists_passed_over();
+        for read in [read_snapshot(&store, Shape::Otel).await.unwrap().unwrap(), read_snapshot_first(&store, Shape::Otel).await.unwrap().unwrap().0] {
+            assert_eq!((read.listed, read.files.len(), read.rows), (false, 5, 150));
+        }
+        assert!(lists_passed_over() >= before + 2);
+        // Said by the server and the compactor among their figures.
+        let figures = crate::metrics::Metrics::default().snapshot();
+        assert!(figures.file_lists_passed_over >= before + 2 && crate::metrics::prometheus(&figures).contains("siglake_file_lists_passed_over "));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A list of files as releases up to 1.0.2 stored it: the same text, and
+    /// no sum at its end.
+    fn without_a_sum(list: &[u8]) -> Vec<u8> {
+        zstd::bulk::compress(&zstd::stream::decode_all(list).unwrap(), 3).unwrap()
+    }
+
+    /// The names under a table's directory, in order.
+    fn stored(dir: &std::path::Path) -> Vec<String> {
+        let under = |sub: &str| std::fs::read_dir(dir.join(sub)).unwrap().map(|entry| format!("{sub}/{}", entry.unwrap().file_name().to_string_lossy())).collect::<Vec<_>>();
+        let mut names: Vec<String> = ["data", "index", "metadata"].into_iter().flat_map(under).collect();
+        names.sort();
+        names
+    }
+
+    /// The `n`th file of [`table_at_rest`]: named by a count as a server's
+    /// are, of a size no other has, ten rows of an hour of its own, and
+    /// twenty in the ninth.
+    fn counted(store: &Store, n: u64) -> DataFile {
+        let hour = first_of(n);
+        DataFile {
+            path: store.url_for(&format!("data/01a2a7f6332ebe7feb37-00-{n:06}.parquet")),
+            rows: if n == 9 { 20 } else { 10 },
+            size: contents(n).len() as u64,
+            min_ts_ns: hour,
+            max_ts_ns: hour + 3_000_000_000_000,
+            index: Some(IndexFile { path: store.url_for(&format!("index/01a2a7f6332ebe7feb37-00-{n:06}.puffin")), size: 100 + n, tail: 0 }),
+            ..file(n)
+        }
+    }
+
+    fn first_of(n: u64) -> i64 {
+        1_760_000_400_000_000_000 + n as i64 * 3_600_000_000_000
+    }
+
+    /// What is in it: the times of its rows, in order, and a text as long
+    /// as no other file's.
+    fn contents(n: u64) -> Vec<u8> {
+        contents_in(n, Some((0, false)))
+    }
+
+    /// The same, and by which of its columns its footer says that they are
+    /// in order, and whether from the last to the first.
+    fn contents_in(n: u64, order: Option<(i32, bool)>) -> Vec<u8> {
+        use arrow::array::{Int64Array, RecordBatch, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        let rows = if n == 9 { 20 } else { 10 };
+        let schema = Arc::new(Schema::new(vec![Field::new("timestamp_ns", DataType::Int64, false), Field::new("body", DataType::Utf8, false), Field::new("timestamp", DataType::Int64, false)]));
+        let times: Int64Array = (0..rows).map(|row| Some(first_of(n) + row * 3_000_000_000_000 / (rows - 1))).collect();
+        let texts: StringArray = (0..rows).map(|row| Some("x".repeat(if row == 0 { n as usize } else { 0 }))).collect();
+        let micros: Int64Array = times.iter().map(|at| at.map(|at| at / 1000)).collect();
+        let sorting = order.map(|(column_idx, descending)| vec![parquet::file::metadata::SortingColumn { column_idx, descending, nulls_first: false }]);
+        let how = parquet::file::properties::WriterProperties::builder().set_sorting_columns(sorting).set_dictionary_enabled(false).build();
+        let mut file = parquet::arrow::ArrowWriter::try_new(Vec::new(), schema.clone(), Some(how)).unwrap();
+        file.write(&RecordBatch::try_new(schema, vec![Arc::new(times), Arc::new(texts), Arc::new(micros)]).unwrap()).unwrap();
+        file.into_inner().unwrap()
+    }
+
+    /// Store that file and its index.
+    fn stored_file(dir: &std::path::Path, store: &Store, n: u64) {
+        let one = counted(store, n);
+        let index = one.index.unwrap();
+        std::fs::write(dir.join(inside(store, &one.path).unwrap()), contents(n)).unwrap();
+        std::fs::write(dir.join(inside(store, &index.path).unwrap()), vec![b'x'; index.size as usize]).unwrap();
+    }
+
+    /// A table at rest as an earlier release leaves one, at version 11: eight
+    /// commits of a file each; the first two files merged into a ninth; the
+    /// manifests of the next three gathered; and no list of its files with a
+    /// sum. The files were stored before any version was, and a stray one
+    /// with them.
+    async fn table_at_rest(dir: &std::path::Path, store: &Store) -> Table {
+        for sub in ["data", "index"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        (1..=9).for_each(|n| stored_file(dir, store, n));
+        std::fs::write(dir.join("data/stray.parquet"), b"stray").unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        for n in 1..=8 {
+            table.append(&[counted(store, n)], None).await.unwrap();
+        }
+        let groups = table.list_files().await.unwrap();
+        let replaced: Vec<(ManifestRef, Vec<LiveFile>)> = table.manifests()[..2].iter().cloned().zip(groups.iter().map(|files| files.as_ref().clone())).collect();
+        table.replace(&replaced, &[counted(store, 9)]).await.unwrap();
+        let sources = table.manifests()[1..4].to_vec();
+        table.regather(&sources, 10, &|_| false).await.unwrap().unwrap();
+        assert_eq!((table.version(), table.manifests().len()), (11, 5));
+        for name in stored(dir).iter().filter(|name| name.ends_with(".files.json.zst")) {
+            std::fs::write(dir.join(name), without_a_sum(&std::fs::read(dir.join(name)).unwrap())).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        table
+    }
+
+    /// The list beside the table's gathered manifest, under its directory.
+    fn its_part(store: &Store, table: &Table) -> String {
+        let gathered = table.manifests().iter().find(|manifest| is_gathered(&manifest.path)).unwrap();
+        part_name(&inside(store, &gathered.path).unwrap()).unwrap()
+    }
+
+    /// One look of upkeep that keeps nothing longer than it must: how it
+    /// ended, and the versions it retired, the data files and indexes it
+    /// took with them, and the files it found no version names: in a dry
+    /// run those it only says it would have taken are among the last.
+    async fn one_look(store: &Store, dry_run: bool) -> (Result<()>, [u64; 4]) {
+        a_look(store, Duration::ZERO, dry_run).await
+    }
+
+    async fn a_look(store: &Store, keep: Duration, dry_run: bool) -> (Result<()>, [u64; 4]) {
+        gathered_cache().lock().unwrap().clear();
+        let cfg = crate::upkeep::UpkeepConfig { keep, interval: Duration::ZERO, orphans_after: Some(Duration::ZERO), retention: None };
+        let mut report = crate::upkeep::Report::default();
+        let ended = crate::upkeep::run(store, Shape::Otel, &cfg, dry_run, &mut report).await;
+        (ended, [report.versions_retired, report.data_files, report.index_files, report.orphans])
+    }
+
+    /// Whichever bit of a list without a sum is changed, the newest
+    /// version's, an earlier one's or a gathered manifest's, upkeep would
+    /// delete what it would with the list as it was written.
+    ///
+    /// Up to 1.0.2, and before this test, it went by such a list: one bit
+    /// had it delete eleven of a table's twelve files.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_changed_bit_in_a_list_without_a_sum_has_upkeep_delete_nothing_more() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-unsummed-upkeep-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let table = table_at_rest(&dir, &store).await;
+        let truth = [10, 2, 2, 5];
+        assert_eq!(one_look(&store, true).await.1, truth);
+        for name in ["metadata/v11.files.json.zst".to_string(), "metadata/v10.files.json.zst".to_string(), its_part(&store, &table)] {
+            let sound = std::fs::read(dir.join(&name)).unwrap();
+            let says = |bytes: &[u8]| match name.ends_with("-g0.files.json.zst") {
+                true => FilePart::decode(bytes).ok().map(|part| serde_json::to_string(&part).unwrap()),
+                false => FileList::decode(bytes).ok().map(|list| serde_json::to_string(&list).unwrap()),
+            };
+            let (said, mut others) = (says(&sound), 0);
+            for bit in 0..sound.len() * 8 {
+                let bytes = changed(&sound, bit);
+                let another = says(&bytes).is_some_and(|says| Some(says) != said);
+                others += u32::from(another);
+                if another || bit % 97 == 0 {
+                    std::fs::write(dir.join(&name), &bytes).unwrap();
+                    let (ended, found) = one_look(&store, true).await;
+                    assert!(ended.is_ok() && found == truth, "bit {bit} of {name}: {ended:?}, {found:?} and not {truth:?}");
+                }
+            }
+            assert!(others > 100, "{others} bits of {name} make another list");
+            std::fs::write(dir.join(&name), &sound).unwrap();
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A writer that opens a table on lists without a sum goes by the
+    /// manifests: what a changed bit made of a file's times is not in the
+    /// list its commit writes, and drops no file as past the table's
+    /// retention. With that commit every list the newest version needs has
+    /// a sum, the one beside a gathered manifest too.
+    #[tokio::test(flavor = "current_thread")]
+    async fn nothing_is_carried_over_from_a_list_without_a_sum() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-unsummed-writer-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let table = table_at_rest(&dir, &store).await;
+        let part = its_part(&store, &table);
+        let truth = read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap().files;
+        assert_eq!(truth.len(), 7);
+        // In each list the first row of a file an hour late, and the last of another two years early.
+        let moved = |text: String| {
+            let late = [4, 6].into_iter().fold(text, |text, n| text.replace(&counted(&store, n).min_ts_ns.to_string(), &(counted(&store, n).min_ts_ns + 3_600_000_000_000).to_string()));
+            [5, 7].into_iter().fold(late, |text, n| text.replace(&counted(&store, n).max_ts_ns.to_string(), "1700000000000000000"))
+        };
+        for name in ["metadata/v11.files.json.zst", CURRENT_LIST, &part] {
+            let text = String::from_utf8(zstd::stream::decode_all(&std::fs::read(dir.join(name)).unwrap()[..]).unwrap()).unwrap();
+            assert_ne!(moved(text.clone()), text, "{name}");
+            std::fs::write(dir.join(name), zstd::bulk::compress(moved(text).as_bytes(), 3).unwrap()).unwrap();
+        }
+        gathered_cache().lock().unwrap().clear();
+        let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        let since = Duration::from_millis(now_ms() as u64 - 1_750_000_000_000);
+        assert_eq!(crate::upkeep::drop_old(&mut opened, since, &HashSet::new(), true).await.unwrap(), crate::upkeep::Dropped::default());
+        stored_file(&dir, &store, 10);
+        opened.append(&[counted(&store, 10)], None).await.unwrap();
+        gathered_cache().lock().unwrap().clear();
+        let read = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((read.version, read.listed, &read.files[..7]), (12, true, &truth[..]));
+        for name in ["metadata/v12.files.json.zst", CURRENT_LIST, &part] {
+            assert!(std::fs::read(dir.join(name)).unwrap()[4] & 4 != 0, "{name} has no sum");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Everything under a table's directory, to be put back as it was.
+    fn as_stored(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+        stored(dir).into_iter().map(|name| (name.clone(), std::fs::read(dir.join(name)).unwrap())).collect()
+    }
+
+    fn put_back(dir: &std::path::Path, was: &[(String, Vec<u8>)]) {
+        for name in stored(dir).iter().filter(|name| was.iter().all(|(was, _)| was != *name)) {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        for (name, bytes) in was.iter().filter(|(name, bytes)| std::fs::read(dir.join(name)).ok().as_ref() != Some(bytes)) {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        gathered_cache().lock().unwrap().clear();
+    }
+
+    /// Whichever bit of a manifest is changed, a commit's or a gathered one,
+    /// where the list an earlier release left beside it is right: what is
+    /// written next lists the files as they are. It was written from the
+    /// manifest, with a sum, and readers who had gone by the right list
+    /// were refused by the new one, or told another count.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_damaged_manifest_takes_the_place_of_no_list_that_is_right() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-right-list-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let table = table_at_rest(&dir, &store).await;
+        let truth = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().files;
+        assert_eq!(truth, read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap().files);
+        stored_file(&dir, &store, 10);
+        let was = as_stored(&dir);
+        for gathered in [false, true] {
+            let manifest = table.manifests().iter().rev().find(|manifest| is_gathered(&manifest.path) == gathered).unwrap();
+            let name = inside(&store, &manifest.path).unwrap();
+            let sound = std::fs::read(dir.join(&name)).unwrap();
+            let live = decode_manifest(&sound, Shape::Otel).unwrap();
+            // A bit here and there, and each of the first file's name and what follows it.
+            let named = inside(&store, &live[0].path).unwrap();
+            let at = (0..sound.len()).find(|&at| sound[at..].starts_with(named.as_bytes())).unwrap();
+            let bits = (0..sound.len() * 8).filter(|bit| bit % 211 == 0 || (at..at + named.len() + 12).contains(&(bit / 8)) && bit % 3 == 0);
+            let mut others = 0;
+            for bit in bits {
+                let bytes = changed(&sound, bit);
+                others += u32::from(decode_manifest(&bytes, Shape::Otel).is_ok_and(|files| files != live));
+                for commits in [false, true] {
+                    std::fs::write(dir.join(&name), &bytes).unwrap();
+                    let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+                    match commits {
+                        true => drop(opened.append(&[counted(&store, 10)], None).await.unwrap()),
+                        false => drop(opened.republish().await),
+                    }
+                    gathered_cache().lock().unwrap().clear();
+                    let read = read_snapshot(&store, Shape::Otel).await.unwrap_or_else(|err| panic!("bit {bit} of {name}, commits {commits}: {err:#}")).unwrap();
+                    assert!(read.listed && read.files[..7] == truth[..], "bit {bit} of {name}, commits {commits}: {:?}", read.files.iter().zip(&truth).find(|(read, truth)| read != truth));
+                    put_back(&dir, &was);
+                }
+            }
+            assert!(others > 50, "{others} bits of {name} make other files");
+        }
+        // Nor where the store did not answer when the manifest was first asked for: a name that leads to itself.
+        let name = inside(&store, &table.manifests().iter().find(|manifest| !is_gathered(&manifest.path)).unwrap().path).unwrap();
+        let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        std::fs::remove_file(dir.join(&name)).unwrap();
+        std::os::unix::fs::symlink(dir.join(&name), dir.join(&name)).unwrap();
+        opened.list_files().await.unwrap_err();
+        std::fs::remove_file(dir.join(&name)).unwrap();
+        std::fs::write(dir.join(&name), b"damaged").unwrap();
+        let files: Vec<LiveFile> = opened.list_files().await.unwrap().iter().flat_map(|files| files.iter().cloned()).collect();
+        assert_eq!(files, truth);
+        // The store bears the list out, so it may be written on with a sum.
+        assert!(opened.doubted.is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// What may be said of a file that another list says otherwise, one
+    /// thing at a time: only what the store and the file's footer bear out
+    /// is so, and of what is left unsaid, that there is nothing to say.
+    #[tokio::test(flavor = "current_thread")]
+    async fn what_is_said_of_a_file_is_held_to_the_file() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-is-so-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        table_at_rest(&dir, &store).await;
+        let file = |n: u64| live(&counted(&store, n));
+        let (it, other) = (file(4), file(5));
+        let day = it.min_ts_ns.div_euclid(crate::batch::DAY_NS) as i32;
+        let index = it.index.clone().unwrap();
+        let of = |change: &dyn Fn(&mut LiveFile)| {
+            let mut file = it.clone();
+            change(&mut file);
+            file
+        };
+        let with_day = of(&|f| f.day = Some(day));
+        let so = [it.clone(), with_day.clone(), of(&|f| f.sorted = false), of(&|f| f.index = None)];
+        for file in &so {
+            assert!(is_so(&store, file, None).await.unwrap(), "{file:?}");
+        }
+        let not_so = [
+            of(&|f| f.path = store.url_for("data/none.parquet")),
+            of(&|f| f.path = "file:///elsewhere/f.parquet".to_string()),
+            of(&|f| f.path = other.path.clone()),
+            of(&|f| (f.path, f.size) = (index.path.clone(), index.size)),
+            of(&|f| f.size += 1),
+            of(&|f| f.rows += 1),
+            of(&|f| f.min_ts_ns -= 1),
+            of(&|f| f.max_ts_ns += 1),
+            of(&|f| f.day = Some(day + 1)),
+            of(&|f| f.index = other.index.clone().map(|other| IndexFile { size: index.size, ..other })),
+            of(&|f| f.index = Some(IndexFile { size: index.size + 1, ..index.clone() })),
+            of(&|f| f.index = Some(IndexFile { path: store.url_for("index/none.puffin"), ..index.clone() })),
+        ];
+        for file in &not_so {
+            assert!(!is_so(&store, file, None).await.unwrap(), "{file:?}");
+        }
+        // That it is in order of time, of files whose footers say none, another, or that of either column of times.
+        for (order, so) in [(None, false), (Some((1, false)), false), (Some((0, true)), false), (Some((0, false)), true), (Some((2, false)), true)] {
+            let bytes = contents_in(4, order);
+            std::fs::write(dir.join("data/other.parquet"), &bytes).unwrap();
+            let file = of(&|f| (f.path, f.size) = (store.url_for("data/other.parquet"), bytes.len() as u64));
+            assert_eq!(is_so(&store, &file, None).await.unwrap(), so, "{order:?}");
+            assert!(is_so(&store, &LiveFile { sorted: false, ..file }, None).await.unwrap(), "{order:?}");
+        }
+        // What the other says and this does not: it is there, or it is not.
+        let bare = of(&|f| f.index = None);
+        let theirs = of(&|f| f.index = Some(IndexFile { path: store.url_for("index/none.puffin"), ..index.clone() }));
+        assert!(!is_so(&store, &bare, Some(&it)).await.unwrap() && is_so(&store, &bare, Some(&theirs)).await.unwrap());
+        assert!(!is_so(&store, &it, Some(&with_day)).await.unwrap() && is_so(&store, &it, Some(&of(&|f| f.day = Some(day + 1)))).await.unwrap());
+        // One named twice, as itself and by an index.
+        assert!(borne_out(&store, &[it.clone(), other.clone()], None).await.unwrap() && borne_out(&store, &[of(&|f| f.rows += 1)], Some(&[of(&|f| f.rows += 1)])).await.unwrap());
+        assert!(!borne_out(&store, &[it.clone(), it.clone()], Some(&[it.clone(), other.clone()])).await.unwrap());
+        assert!(!borne_out(&store, &[it.clone(), LiveFile { index: Some(index), ..other.clone() }], Some(&[it.clone(), it.clone()])).await.unwrap());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Where the store does not tell which of the two is right, neither is
+    /// written on with a sum: the list is gone by as it was before lists had
+    /// one, and upkeep deletes nothing by names that may not be the table's.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_list_and_a_manifest_the_store_does_not_decide_between_are_not_sealed() {
+        for (gathered, how) in [(false, "order"), (true, "order"), (false, "gone"), (true, "gone"), (true, "copy")] {
+            let what = format!("gathered {gathered}, {how}");
+            let dir = std::env::temp_dir().join(format!("siglake-iceberg-undecided-test-{}", uuid::Uuid::now_v7().simple()));
+            let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+            let table = table_at_rest(&dir, &store).await;
+            // The first file of the gathered manifest, or of one that was not gathered.
+            let manifest = table.manifests().iter().find(|manifest| is_gathered(&manifest.path) == gathered).unwrap();
+            let path = table.manifest_files(manifest).await.unwrap()[0].path.clone();
+            let named = &path[path.len() - "00-000001.parquet".len()..];
+            let another = named.replace("00-0", "00-1");
+            let says = |file: &str| match (how, file.find(named)) {
+                // That its rows are in no order: its own footer says they are, and not that the table must say so.
+                ("order", Some(at)) => format!("{}{}", &file[..at], file[at..].replacen("\"sorted\":true", "\"sorted\":false", 1)),
+                ("order", None) => file.to_string(),
+                // Another name than the manifest's: the store has neither, or the same file under both.
+                _ => file.replace(named, &another),
+            };
+            let part = its_part(&store, &table);
+            for name in ["metadata/v11.files.json.zst", CURRENT_LIST, &part] {
+                let text = String::from_utf8(zstd::stream::decode_all(&std::fs::read(dir.join(name)).unwrap()[..]).unwrap()).unwrap();
+                std::fs::write(dir.join(name), zstd::bulk::compress(says(&text).as_bytes(), 3).unwrap()).unwrap();
+            }
+            let file = |name: &str| dir.join(format!("data/01a2a7f6332ebe7feb37-{name}"));
+            match how {
+                "gone" => std::fs::remove_file(file(named)).unwrap(),
+                "copy" => drop(std::fs::copy(file(named), file(&another)).unwrap()),
+                _ => {}
+            }
+            gathered_cache().lock().unwrap().clear();
+            let before = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().files;
+            assert_ne!(before, read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap().files, "{what}");
+            gathered_cache().lock().unwrap().clear();
+            stored_file(&dir, &store, 10);
+            let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+            opened.append(&[counted(&store, 10)], None).await.unwrap();
+            gathered_cache().lock().unwrap().clear();
+            let after = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+            assert_eq!((after.version, after.listed, &after.files[..7]), (12, true, &before[..]), "{what}");
+            let has_sum = |name: &str| std::fs::read(dir.join(name)).unwrap()[4] & 4 != 0;
+            let names = if gathered { vec![part.as_str()] } else { vec!["metadata/v12.files.json.zst", CURRENT_LIST] };
+            assert!(names.iter().all(|name| !has_sum(name)), "{what}");
+            // Nor is it written again for that at each look, nor gathered, by a list that would have one.
+            assert!(!opened.republish().await.unwrap(), "{what}");
+            let manifest = opened.manifests().iter().find(|now| now.path == manifest.path).unwrap().clone();
+            let refused = opened.regather(&[manifest.clone()], 10, &|_| false).await.unwrap_err().to_string();
+            assert!(refused.contains("is not gathered"), "{what}: {refused}");
+            let live = stored(&dir);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let (ended, _) = one_look(&store, false).await;
+            assert_eq!(ended.is_err(), how != "order", "{what}: {ended:?}");
+            if ended.is_err() {
+                assert_eq!(stored(&dir), live, "{what}");
+            }
+            // Once its files are merged into others nothing is in doubt, and the next list has a sum.
+            if !gathered {
+                let files = opened.manifest_files(&manifest).await.unwrap();
+                let merged = DataFile { rows: files.iter().map(|file| file.rows).sum(), ..counted(&store, 11) };
+                opened.replace(&[(manifest, files)], &[merged]).await.unwrap();
+                assert!(has_sum("metadata/v13.files.json.zst") && has_sum(CURRENT_LIST), "{what}");
+            }
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    /// A list without a sum that is a file short is what is damaged, though
+    /// all that it says is so.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_list_that_is_a_file_short_is_passed_over() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-short-list-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let table = table_at_rest(&dir, &store).await;
+        let truth = read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap().files;
+        let part = its_part(&store, &table);
+        for name in ["metadata/v11.files.json.zst", CURRENT_LIST, &part] {
+            let mut list: Value = serde_json::from_slice(&zstd::stream::decode_all(&std::fs::read(dir.join(name)).unwrap()[..]).unwrap()).unwrap();
+            let files = match name == part {
+                true => &mut list["files"],
+                false => list["manifests"].as_array_mut().unwrap().iter_mut().map(|manifest| &mut manifest["files"]).rfind(|files| !files.as_array().unwrap().is_empty()).unwrap(),
+            };
+            files.as_array_mut().unwrap().pop().unwrap();
+            std::fs::write(dir.join(name), zstd::bulk::compress(list.to_string().as_bytes(), 3).unwrap()).unwrap();
+        }
+        gathered_cache().lock().unwrap().clear();
+        let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        assert!(opened.republish().await.unwrap());
+        for name in ["metadata/v11.files.json.zst", CURRENT_LIST, &part] {
+            assert!(std::fs::read(dir.join(name)).unwrap()[4] & 4 != 0, "{name}");
+        }
+        gathered_cache().lock().unwrap().clear();
+        let read = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert!(read.listed && read.files == truth, "{:?}", read.files);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The lists of a table nobody commits to have a sum after upkeep has
+    /// seen to them, and one of them that was damaged since is as it was.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_table_at_rest_has_its_lists_written_again_with_a_sum() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-unsummed-rest-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let part = its_part(&store, &table_at_rest(&dir, &store).await);
+        let names = ["metadata/v11.files.json.zst", CURRENT_LIST, &part];
+        let open = || async {
+            gathered_cache().lock().unwrap().clear();
+            Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap()
+        };
+        let mut table = open().await;
+        assert!(table.republish().await.unwrap());
+        let written = names.map(|name| std::fs::read(dir.join(name)).unwrap());
+        for (name, bytes) in names.iter().zip(&written) {
+            assert!(bytes[4] & 4 != 0, "{name} has no sum");
+        }
+        assert!(!table.republish().await.unwrap());
+        for (name, bytes) in names.iter().zip(&written).skip(1) {
+            std::fs::write(dir.join(name), changed(bytes, bytes.len() * 4)).unwrap();
+            assert!(open().await.republish().await.unwrap(), "{name}");
+            assert!(std::fs::read(dir.join(name)).unwrap() == *bytes, "{name}");
+        }
+        assert!(!open().await.republish().await.unwrap());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Upkeep deletes nothing by the word of a version that names a file the
+    /// store has not, one of another size than the version says, or one
+    /// file twice, and says which file. Here one character of a commit's
+    /// manifest is another, in the name of the table's sixth file or of its
+    /// index: a name nothing has; the name of a file that is live; the name
+    /// of one that was merged and is still there. The same where the
+    /// manifest was gathered since, into a list that has a sum.
+    #[tokio::test(flavor = "current_thread")]
+    async fn upkeep_deletes_nothing_by_a_version_that_does_not_name_its_files() {
+        for (gathered, dir_of, becomes) in [("", "data", "100006"), ("", "data", "000007"), ("", "data", "000002"), ("", "index", "100006"), ("", "index", "000002"), ("gathered", "data", "100006"), ("gathered", "data", "000002"), ("gathered", "index", "000007")] {
+            let what = format!("the sixth {dir_of} file named {becomes} {gathered}");
+            let dir = std::env::temp_dir().join(format!("siglake-iceberg-misnamed-test-{}", uuid::Uuid::now_v7().simple()));
+            let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+            let mut table = table_at_rest(&dir, &store).await;
+            let sixth = table.manifests()[2].clone();
+            let manifest = dir.join(inside(&store, &sixth.path).unwrap());
+            let mut bytes = std::fs::read(&manifest).unwrap();
+            let named = format!("{dir_of}/01a2a7f6332ebe7feb37-00-000006.");
+            let at: Vec<usize> = (0..bytes.len() - named.len()).filter(|&at| bytes[at..].starts_with(named.as_bytes())).collect();
+            assert!(!at.is_empty(), "{what}");
+            for at in at {
+                bytes[at + named.len() - 7..at + named.len() - 1].copy_from_slice(becomes.as_bytes());
+            }
+            std::fs::write(&manifest, &bytes).unwrap();
+            if !gathered.is_empty() {
+                // By a handle that has nothing but the manifest to go by, as every release up to 1.0.2 gathered.
+                table.listed.insert(sixth.path.clone(), Arc::new(decode_manifest(&bytes, Shape::Otel).unwrap()));
+                table.regather(&[sixth], 10, &|_| false).await.unwrap().unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // Snapshots leave the metadata first, as they do before a look.
+            table.expire(now_ms()).await.unwrap().unwrap();
+            // No list of a version's files: the manifests are all there is.
+            for name in stored(&dir).iter().filter(|name| name.ends_with(".files.json.zst") && !name.contains("-g0.")) {
+                std::fs::remove_file(dir.join(name)).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let live: Vec<String> = stored(&dir).into_iter().filter(|name| !name.starts_with("metadata/")).collect();
+            for _ in 0..2 {
+                let (ended, _) = one_look(&store, false).await;
+                let left = stored(&dir);
+                let lost: Vec<&String> = live.iter().filter(|name| !left.contains(name) && !["1.", "2."].iter().any(|n| name.contains(&format!("00000{n}"))) && !name.contains("stray")).collect();
+                assert!(lost.is_empty(), "{what}: {lost:?} deleted");
+                let said = format!("{:#}", ended.expect_err(&what));
+                assert!(said.contains(&format!("{dir_of}/01a2a7f6332ebe7feb37-00-{becomes}.")), "{what}: {said}");
+            }
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    /// A gathered manifest that names one file twice, or one that another
+    /// manifest names, names some other no longer, and nothing is deleted by
+    /// it: where the files are of one size nothing else would tell.
+    #[tokio::test(flavor = "current_thread")]
+    async fn nothing_is_deleted_by_a_gathered_manifest_that_names_a_file_twice() {
+        for twice in ["f2", "f3"] {
+            let dir = std::env::temp_dir().join(format!("siglake-iceberg-twice-test-{}", uuid::Uuid::now_v7().simple()));
+            let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+            let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+            for sub in ["data", "index"] {
+                std::fs::create_dir_all(dir.join(sub)).unwrap();
+            }
+            for n in 1..=3 {
+                std::fs::write(dir.join(format!("data/f{n}.parquet")), [b'x'; 100]).unwrap();
+                table.append(&[DataFile { path: store.url_for(&format!("data/f{n}.parquet")), size: 100, ..file(n) }], None).await.unwrap();
+            }
+            let sources = table.manifests()[..2].to_vec();
+            table.regather(&sources, 10, &|_| false).await.unwrap().unwrap();
+            // The manifest is all there is to go by.
+            for name in stored(&dir).iter().filter(|name| name.ends_with(".files.json.zst")) {
+                std::fs::remove_file(dir.join(name)).unwrap();
+            }
+            let gathered = table.manifests().iter().find(|manifest| is_gathered(&manifest.path)).unwrap();
+            let manifest = dir.join(inside(&store, &gathered.path).unwrap());
+            let mut bytes = std::fs::read(&manifest).unwrap();
+            let at = (0..bytes.len()).find(|&at| bytes[at..].starts_with(b"data/f1.parquet")).unwrap();
+            bytes[at..at + 7].copy_from_slice(format!("data/{twice}").as_bytes());
+            std::fs::write(&manifest, bytes).unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let before = stored(&dir);
+            let (ended, _) = one_look(&store, false).await;
+            assert_eq!(stored(&dir), before, "{ended:?}");
+            let said = format!("{:#}", ended.unwrap_err());
+            assert!(said.contains(&format!("names data/{twice}.parquet twice")), "{said}");
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    /// The list beside one gathered manifest under the name of another's is
+    /// whole and has a sum, and is still not gone by: it is not of as many
+    /// files as the version says. Neither a writer nor upkeep takes it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_list_of_another_gathered_manifest_is_not_taken_for_ones_own() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-anothers-list-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let mut table = table_at_rest(&dir, &store).await;
+        let three = its_part(&store, &table);
+        let stood = table.manifests().to_vec();
+        table.regather(&stood[2..4], 10, &|_| false).await.unwrap().unwrap();
+        let gathered = table.manifests().iter().find(|of| stood.iter().all(|stood| stood.path != of.path)).unwrap();
+        let two = part_name(&inside(&store, &gathered.path).unwrap()).unwrap();
+        std::fs::copy(dir.join(&two), dir.join(&three)).unwrap();
+        for name in stored(&dir).iter().filter(|name| name.ends_with(".files.json.zst") && !name.contains("-g0.")) {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let before = stored(&dir);
+        let (ended, _) = one_look(&store, false).await;
+        assert_eq!(stored(&dir), before, "{ended:?}");
+        gathered_cache().lock().unwrap().clear();
+        let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        for said in [ended.unwrap_err(), opened.list_files().await.unwrap_err()] {
+            assert!(format!("{said:#}").contains("lists 2 files of 20 rows, and the version that names it says 3 of 30"), "{said:#}");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A commit's manifest that no longer lists what the table's own list
+    /// says it does is left out when others are gathered: another name of
+    /// the table's own, of the file or its index, another size of either,
+    /// other times, other rows, and one that cannot be read. Nothing of it
+    /// is in what is written, the table is the same table to whoever reads
+    /// it and to upkeep, and once the manifest is put back it is gathered.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_manifest_that_lists_other_files_than_the_tables_list_is_not_gathered() {
+        type Change = fn(&Store, &mut DataFile);
+        let changes: [(&str, Change); 8] = [
+            ("name", |store, file| file.path = counted(store, 7).path),
+            ("name of nothing", |store, file| file.path = store.url_for("data/01a2a7f6332ebe7feb37-00-100006.parquet")),
+            ("index", |store, file| file.index = counted(store, 2).index.map(|index| IndexFile { size: 106, ..index })),
+            ("index's size", |_, file| file.index.as_mut().unwrap().size += 1),
+            ("size", |_, file| file.size -= 1),
+            ("first time", |_, file| file.min_ts_ns += 1 << 40),
+            ("last time", |_, file| file.max_ts_ns -= 1),
+            ("rows", |_, file| file.rows += 1),
+        ];
+        for (what, change) in changes.iter().map(|(what, change)| (*what, Some(change))).chain([("nothing", None)]) {
+            let dir = std::env::temp_dir().join(format!("siglake-iceberg-left-out-test-{}", uuid::Uuid::now_v7().simple()));
+            let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+            table_at_rest(&dir, &store).await;
+            // Its lists have a sum, and the versions whose lists had none are retired.
+            Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap().expire(now_ms()).await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            one_look(&store, false).await.0.unwrap();
+            let before = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+            let live: Vec<String> = stored(&dir).into_iter().filter(|name| !name.starts_with("metadata/")).collect();
+            assert_eq!(live.len(), 14);
+            let mut table = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+            let sources = table.manifests()[2..5].to_vec();
+            let manifest = dir.join(inside(&store, &sources[0].path).unwrap());
+            let whole = std::fs::read(&manifest).unwrap();
+            let mut damaged = whole.clone();
+            match change {
+                Some(change) => {
+                    let mut sixth = counted(&store, 6);
+                    change(&store, &mut sixth);
+                    damaged = encode_manifest(sources[0].added_snapshot_id, &[sixth], Shape::Otel, Partition::None);
+                    assert!(damaged.len() == whole.len() && damaged != whole, "{what}");
+                }
+                None => damaged[0] ^= 1,
+            }
+            std::fs::write(&manifest, &damaged).unwrap();
+
+            // The two others are gathered, whichever handle does it.
+            let passed_over = lists_passed_over();
+            table.regather(&sources, 10, &|_| false).await.unwrap().unwrap();
+            assert!(lists_passed_over() > passed_over, "{what}");
+            assert_eq!((table.version(), table.manifests().len()), (13, 4), "{what}");
+            assert!(table.manifests().iter().any(|stays| stays.path == sources[0].path), "{what}");
+            let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+            for table in [&mut table, &mut opened] {
+                assert!(table.regather(&sources[..1], 10, &|_| false).await.unwrap().is_none(), "{what}");
+            }
+            // The table is what it was, and upkeep goes on.
+            let sorted = |mut files: Vec<LiveFile>| {
+                files.sort_by(|a, b| a.path.cmp(&b.path));
+                files
+            };
+            let the_same = async || {
+                gathered_cache().lock().unwrap().clear();
+                let read = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+                assert_eq!((read.version, read.rows, sorted(read.files)), (13, before.rows, sorted(before.files.clone())), "{what}");
+            };
+            the_same().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            table.expire(now_ms()).await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let (ended, [retired, ..]) = one_look(&store, false).await;
+            assert_eq!((ended.map_err(|err| format!("{err:#}")), retired), (Ok(()), 2), "{what}");
+            assert_eq!(stored(&dir).into_iter().filter(|name| !name.starts_with("metadata/")).collect::<Vec<_>>(), live, "{what}");
+
+            // Put back, it is gathered as any other.
+            std::fs::write(&manifest, &whole).unwrap();
+            let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+            opened.regather(&sources[..1], 10, &|_| false).await.unwrap().unwrap();
+            assert!(opened.manifests().iter().all(|stays| stays.path != sources[0].path), "{what}");
+            let slow = read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap();
+            assert_eq!((slow.rows, sorted(slow.files)), (before.rows, sorted(before.files.clone())), "{what}");
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    /// Whichever one bit of a manifest is changed, it is refused or lists
+    /// the very files it listed.
+    #[test]
+    fn a_manifest_with_any_bit_changed_is_refused_or_lists_the_same_files() {
+        let dir = std::env::temp_dir().join("siglake-iceberg-bits-of-a-manifest");
+        let store = Store::open(&SinkSpec::Local(dir), "us-west-2").unwrap().unwrap();
+        let files = [counted(&store, 6), counted(&store, 7)];
+        let bytes = encode_manifest(9, &files, Shape::Otel, Partition::None);
+        let says = decode_manifest(&bytes, Shape::Otel).unwrap();
+        let (mut refused, mut otherwise) = (0, 0);
+        for bit in 0..bytes.len() * 8 {
+            let bytes = changed(&bytes, bit);
+            match entries_as_said(&bytes, &says, Shape::Otel, &store) {
+                Ok((_, entries)) => assert!(entries.iter().map(|entry| &entry.file).eq(&says), "bit {bit}"),
+                Err(_) => refused += 1,
+            }
+            // Two files, and not these.
+            otherwise += usize::from(decode_manifest(&bytes, Shape::Otel).is_ok_and(|files| files != says && files.len() == 2));
+        }
+        assert!(refused > otherwise && otherwise > 500, "{refused} refused, {otherwise} by the list alone");
+    }
+
+    /// A manifest another keeper has gathered meanwhile is not called
+    /// damaged by a handle that has not seen it: it is said to be gone from
+    /// the table, and the next gathering is of what the table has then.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_manifest_another_keeper_has_gathered_is_gone_and_not_damaged() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-two-gather-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        table_at_rest(&dir, &store).await;
+        let open = async || Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        assert!(open().await.seal().await.unwrap());
+        let (mut one, mut other) = (open().await, open().await);
+        let sources = one.manifests()[2..5].to_vec();
+        other.append(&[counted(&store, 10)], None).await.unwrap();
+        one.regather(&sources[..2], 10, &|_| false).await.unwrap().unwrap();
+        for _ in 0..2 {
+            // Before it has seen the other's version, and after.
+            let err = other.regather(&sources, 10, &|_| false).await.unwrap_err();
+            assert_eq!(err.downcast_ref::<Taken>().map(|taken| taken.0[0].clone()), Some(sources[0].path.clone()), "{err:#}");
+        }
+        other.regather(&sources[2..], 10, &|_| false).await.unwrap().unwrap();
+        assert_eq!((other.manifests().iter().filter(|m| is_gathered(&m.path)).count(), other.total_rows()), (3, 90));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The same where the changed character is one of the table's own
+    /// location, so that a name leads out of the table: of a file or its
+    /// index in a manifest, gathered since or not, and of the manifest list
+    /// in a version's metadata. Such a file was passed over as none of the
+    /// table's, and the table's own of that name deleted.
+    #[tokio::test(flavor = "current_thread")]
+    async fn upkeep_deletes_nothing_by_a_version_that_names_what_lies_outside_the_table() {
+        for (gathered, of) in [("", "data"), ("", "index"), ("gathered", "data"), ("gathered", "index"), ("", "snap")] {
+            let what = format!("the {of} {gathered}");
+            let dir = std::env::temp_dir().join(format!("siglake-iceberg-outside-test-{}", uuid::Uuid::now_v7().simple()));
+            let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+            let mut table = table_at_rest(&dir, &store).await;
+            let sixth = table.manifests()[2].clone();
+            // The last character of the table's directory where the name is.
+            let lead_out = |object: std::path::PathBuf, name: &str| {
+                let mut bytes = std::fs::read(&object).unwrap();
+                let named = format!("{}/{name}", dir.display());
+                let at: Vec<usize> = (0..bytes.len() - named.len()).filter(|&at| bytes[at..].starts_with(named.as_bytes())).collect();
+                assert!(!at.is_empty(), "{what}");
+                for at in at {
+                    bytes[at + dir.display().to_string().len() - 1] ^= 1;
+                }
+                std::fs::write(&object, &bytes).unwrap();
+            };
+            let mut manifest = inside(&store, &sixth.path).unwrap();
+            if !gathered.is_empty() {
+                let stood = table.manifests().to_vec();
+                table.regather(&[sixth.clone()], 10, &|_| false).await.unwrap().unwrap();
+                manifest = inside(&store, &table.manifests().iter().find(|of| stood.iter().all(|stood| stood.path != of.path)).unwrap().path).unwrap();
+                std::fs::remove_file(dir.join(part_name(&manifest).unwrap())).unwrap();
+            }
+            if of != "snap" {
+                lead_out(dir.join(manifest), &format!("{of}/01a2a7f6332ebe7feb37-00-000006."));
+            }
+            if of == "data" && gathered.is_empty() {
+                // Nor is what such a manifest lists put into a new one, which has a list with a checksum.
+                let (before, bytes) = (stored(&dir), std::fs::read(dir.join(inside(&store, &sixth.path).unwrap())).unwrap());
+                let said = format!("{:#}", entries_as_said(&bytes, &table.listed[&sixth.path], Shape::Otel, &store).err().expect("gone by"));
+                assert!(said.contains("000006.parquet") && said.contains("is outside the table"), "{said}");
+                assert!(table.regather(&[sixth], 10, &|_| false).await.unwrap().is_none());
+                assert_eq!(stored(&dir), before);
+            }
+            table.expire(now_ms()).await.unwrap().unwrap();
+            if of == "snap" {
+                lead_out(dir.join(format!("metadata/v{}.metadata.json", table.version())), "metadata/snap-");
+            }
+            for name in stored(&dir).iter().filter(|name| name.ends_with(".files.json.zst") && !name.contains("-g0.")) {
+                std::fs::remove_file(dir.join(name)).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let before = stored(&dir);
+            for _ in 0..2 {
+                let (ended, _) = one_look(&store, false).await;
+                assert_eq!(stored(&dir), before, "{what}: {ended:?}");
+                let said = format!("{:#}", ended.expect_err(&what));
+                assert!(said.contains("outside the table"), "{what}: {said}");
+            }
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    /// The same of a version that is neither the newest nor to be retired
+    /// yet: what the version before it has and it does not name is not
+    /// deleted, and the look says what it names that is not there. Of a
+    /// version that is itself retired, nothing goes that the newest names,
+    /// nor a file of another size than the version says. And while the
+    /// oldest version is one that names what is not there, no file is looked
+    /// for that no version names: it may be the one it was written to name.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_damaged_version_before_the_newest_has_upkeep_delete_no_file_of_another() {
+        for (damaged, becomes) in [(7, "100005"), (7, "000002"), (2, "000007"), (2, "000005"), (7, "oldest")] {
+            let what = format!("a file of version {damaged} named {becomes}");
+            let (oldest, becomes) = if becomes == "oldest" { (7, "100005") } else if damaged == 2 { (2, becomes) } else { (1, becomes) };
+            let dir = std::env::temp_dir().join(format!("siglake-iceberg-between-test-{}", uuid::Uuid::now_v7().simple()));
+            let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+            for sub in ["data", "index"] {
+                std::fs::create_dir_all(dir.join(sub)).unwrap();
+            }
+            (1..=7).for_each(|n| stored_file(&dir, &store, n));
+            let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+            for n in 1..=5 {
+                table.append(&[counted(&store, n)], None).await.unwrap();
+            }
+            // The first file leaves at version 7, the fifth at version 8: into the sixth and the seventh.
+            for (n, by) in [(1, 6), (5, 7)] {
+                let groups = table.list_files().await.unwrap();
+                let at = groups.iter().position(|files| files[0].path == counted(&store, n).path).unwrap();
+                let replaced = vec![(table.manifests()[at].clone(), groups[at].as_ref().clone())];
+                table.replace(&replaced, &[counted(&store, by)]).await.unwrap();
+            }
+            assert_eq!(table.version(), 8);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            table.expire(now_ms()).await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            for before in 1..oldest {
+                std::fs::remove_file(dir.join(format!("metadata/v{before}.metadata.json"))).unwrap();
+            }
+            let list = |version: u64| dir.join(format!("metadata/v{version}.files.json.zst"));
+            let file = if damaged == 2 { "000001" } else { "000005" };
+            let text = String::from_utf8(zstd::stream::decode_all(&std::fs::read(list(damaged)).unwrap()[..]).unwrap()).unwrap();
+            assert!(text.contains(&format!("-00-{file}.")), "{text}");
+            std::fs::write(list(damaged), list_frame(text.replace(&format!("-00-{file}."), &format!("-00-{becomes}.")).as_bytes()).unwrap()).unwrap();
+            let keep = Duration::from_secs(if oldest == 7 { 3600 } else { 0 });
+            let (ended, found) = a_look(&store, keep, false).await;
+            let left = stored(&dir);
+            let there = |n: u64| ["data", "index"].iter().all(|sub| left.iter().any(|name| name.starts_with(sub) && name.contains(&format!("-00-00000{n}."))));
+            assert!([2, 3, 4, 6, 7].into_iter().all(there), "{what}: {left:?}");
+            if damaged == 7 {
+                let said = format!("{:#}", ended.expect_err(&what));
+                assert!(said.contains("version 7") && said.contains(&format!("-00-{becomes}.")), "{what}: {said}");
+                assert!(there(5), "{what}: {left:?}");
+            } else {
+                // The first file goes with version 6 and the fifth with version 7, once each.
+                assert!(ended.is_ok() && found[..3] == [7, 2, 2] && !there(1) && !there(5), "{what}: {ended:?}, {found:?}, {left:?}");
+            }
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    /// A version whose metadata names snapshots, and not the one it says is
+    /// its current, is no empty table: nothing is deleted by it, and no
+    /// writer goes on from it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_version_without_the_snapshot_it_says_it_has_is_refused() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-snapshot-gone-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let table = table_at_rest(&dir, &store).await;
+        let current = table.state.current_snapshot().unwrap()["snapshot-id"].as_i64().unwrap();
+        let newest = dir.join("metadata/v11.metadata.json");
+        let sound = std::fs::read_to_string(&newest).unwrap();
+        for (from, to) in [(format!("\"current-snapshot-id\":{current}"), format!("\"current-snapshot-id\":{}", current ^ 1)), ("\"current-snapshot-id\"".to_string(), "\"current-snapshot-if\"".to_string())] {
+            assert_eq!(sound.matches(&from).count(), 1);
+            std::fs::write(&newest, sound.replace(&from, &to)).unwrap();
+            let before = stored(&dir);
+            let (ended, _) = one_look(&store, false).await;
+            assert_eq!(stored(&dir), before, "{to}");
+            assert!(format!("{:#}", ended.unwrap_err()).contains("version 11"), "{to}");
+            assert!(Table::open(store.clone(), TableOptions::default()).await.is_err(), "{to}");
+            assert!(read_snapshot_from_manifests(&store, Shape::Otel).await.is_err(), "{to}");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A table without a catalog whose newest metadata file is gone, its
+    /// hint still naming that version, or a list of that version's files
+    /// still there: no writer, and no merge, goes on from the version
+    /// before, and upkeep deletes nothing, in words that name the file.
+    /// What the lost version added would be nobody's a day later. A reader
+    /// answers by the lists of the lost version, and where they are gone
+    /// too it is told the same.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_table_whose_newest_metadata_is_gone_is_not_gone_on_from() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-newest-gone-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let table = table_at_rest(&dir, &store).await;
+        std::fs::remove_file(dir.join("metadata/v11.metadata.json")).unwrap();
+        let before = stored(&dir);
+        let lost = |said: anyhow::Error| {
+            let said = format!("{said:#}");
+            assert!(said.contains("metadata/v11.metadata.json"), "{said}");
+        };
+        let nobody = || async {
+            lost(Table::open(store.clone(), TableOptions::default()).await.err().expect("opened"));
+            lost(Table::open_or_create(store.clone(), TableOptions::default()).await.err().expect("opened"));
+            lost(Table::made_as(&store).await.unwrap_err());
+            lost(read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap_err());
+        };
+        nobody().await;
+        lost(one_look(&store, false).await.0.unwrap_err());
+        assert_eq!(stored(&dir), before);
+        gathered_cache().lock().unwrap().clear();
+        let read = read_snapshot_first(&store, Shape::Otel).await.unwrap().unwrap().0;
+        assert_eq!((read.version, read.rows), (11, table.total_rows()));
+        // The hint fell behind: upkeep has the version's list to tell by.
+        std::fs::write(dir.join("metadata/version-hint.text"), "10").unwrap();
+        lost(one_look(&store, false).await.0.unwrap_err());
+        assert_eq!(stored(&dir), before);
+        std::fs::write(dir.join("metadata/version-hint.text"), "11").unwrap();
+        for name in ["metadata/v11.files.json.zst", CURRENT_LIST] {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        let before = stored(&dir);
+        nobody().await;
+        lost(read_snapshot(&store, Shape::Otel).await.unwrap_err());
+        lost(read_snapshot_first(&store, Shape::Otel).await.map(|_| ()).unwrap_err());
+        lost(one_look(&store, false).await.0.unwrap_err());
+        // And no table is made anew over one that had that version alone.
+        for name in stored(&dir).iter().filter(|name| name.ends_with(".metadata.json")) {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        nobody().await;
+        assert_eq!(stored(&dir), before.into_iter().filter(|name| !name.ends_with(".metadata.json")).collect::<Vec<_>>());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// What an operator does about it: the version to go on from is named,
+    /// and must be the newest that is left. From there the table is as any.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_table_goes_on_from_an_older_version_when_told_which() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-go-on-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let mut table = table_at_rest(&dir, &store).await;
+        let before = stored(&dir);
+        let told = |version: u64| {
+            let store = store.clone();
+            async move { format!("{:#}", Table::go_on_from(&store, version).await.unwrap_err()) }
+        };
+        assert!(told(11).await.contains("none after it is lost"));
+        stored_file(&dir, &store, 10);
+        table.append(&[counted(&store, 10)], None).await.unwrap();
+        let stays: Vec<String> = stored(&dir).into_iter().filter(|name| name != "metadata/v12.metadata.json").collect();
+        std::fs::remove_file(dir.join("metadata/v12.metadata.json")).unwrap();
+        for not in [10, 12] {
+            assert!(told(not).await.contains("is 11, and not"));
+        }
+        assert_eq!(stored(&dir), stays);
+        assert_eq!(Table::go_on_from(&store, 11).await.unwrap(), 12);
+        gathered_cache().lock().unwrap().clear();
+        // Before anyone writes the newest list again a reader finds none, and goes by the version's own.
+        assert!(!dir.join(CURRENT_LIST).exists());
+        let read = read_snapshot_first(&store, Shape::Otel).await.unwrap().unwrap().0;
+        assert_eq!((read.version, read.rows), (11, 80));
+        let mut table = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        assert_eq!((table.version(), table.total_rows()), (11, 80));
+        assert!(table.republish().await.unwrap());
+        let now = read_snapshot_first(&store, Shape::Otel).await.unwrap().unwrap().0;
+        assert_eq!((now.version, now.rows, now.listed), (11, 80, true));
+        // What is there beside what was before the commit is what the commit stored; its lists are gone.
+        assert!(before.iter().all(|name| stored(&dir).contains(name)));
+        assert!(!stored(&dir).contains(&"metadata/v12.files.json.zst".to_string()));
+        stored_file(&dir, &store, 11);
+        table.append(&[counted(&store, 11)], None).await.unwrap();
+        let now = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((now.version, now.rows, now.files.len()), (12, 90, 8));
+        assert!(now.files.iter().all(|file| file.path != counted(&store, 10).path));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// No honest state of a table has its hint above its newest version:
+    /// three writers commit as fast as they can beside an upkeep that keeps
+    /// no version, so that names are freed under them, and whoever opens
+    /// the table meanwhile, by its hint or with the hint far behind, finds
+    /// it whole every time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_table_under_commits_and_upkeep_is_never_taken_for_one_that_lost_its_newest() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-hint-order-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        for sub in ["data", "index"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let writers: Vec<_> = (0..3u64)
+            .map(|writer| {
+                let (dir, store) = (dir.clone(), store.clone());
+                tokio::spawn(async move {
+                    let mut table = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+                    for n in 0..40 {
+                        let n = 100 * (writer + 1) + n;
+                        stored_file(&dir, &store, n);
+                        table.append(&[counted(&store, n)], None).await.unwrap();
+                    }
+                })
+            })
+            .collect();
+        let mut looks = 0;
+        while writers.iter().any(|writer| !writer.is_finished()) {
+            let mut report = crate::upkeep::Report::default();
+            crate::upkeep::retire(&store, Shape::Otel, Duration::ZERO, false, &mut report).await.unwrap();
+            assert!(Table::load_latest(&store, None).await.unwrap().is_some());
+            read_snapshot_from_manifests(&store, Shape::Otel).await.ok();
+            looks += 1;
+        }
+        for writer in writers {
+            writer.await.unwrap();
+        }
+        assert!(looks > 3, "{looks}");
+        assert_eq!(Table::open(store, TableOptions::default()).await.unwrap().unwrap().total_rows(), 1200);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A gathered manifest the store gives short, ending where its header
+    /// ends, whose list of files beside it fails its sum: it lists no file,
+    /// and is refused by its name. Upkeep that took it for a manifest of no
+    /// files would delete those it lists.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_gathered_manifest_the_store_gives_short_is_refused() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-gathered-short-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let mut table = table_at_rest(&dir, &store).await;
+        stored_file(&dir, &store, 10);
+        table.append(&[counted(&store, 10)], None).await.unwrap();
+        let part = its_part(&store, &table);
+        let manifest = part.replace(".files.json.zst", ".avro");
+        let (bytes, list) = (std::fs::read(dir.join(&manifest)).unwrap(), std::fs::read(dir.join(&part)).unwrap());
+        let header = bytes.windows(16).position(|at| at == &bytes[bytes.len() - 16..]).unwrap() + 16;
+        std::fs::write(dir.join(&manifest), &bytes[..header]).unwrap();
+        std::fs::write(dir.join(&part), changed(&list, list.len() * 4)).unwrap();
+        // By a list of the version that has a sum, and by its manifests.
+        for lists in [true, false] {
+            if !lists {
+                std::fs::remove_file(dir.join("metadata/v12.files.json.zst")).unwrap();
+            }
+            let before = stored(&dir);
+            let (ended, _) = one_look(&store, false).await;
+            let left = stored(&dir);
+            assert!(before.iter().filter(|name| name.contains("-00-") && !name.contains("00001.") && !name.contains("00002.")).all(|name| left.contains(name)), "{lists}: {left:?}");
+            let said = format!("{:#}", ended.unwrap_err());
+            assert!(said.contains(&manifest), "{lists}: {said}");
+            gathered_cache().lock().unwrap().clear();
+            let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+            let said = format!("{:#}", opened.list_files().await.unwrap_err());
+            assert!(said.contains(&manifest), "{lists}: {said}");
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -6306,6 +8099,10 @@ mod tests {
         assert_eq!(versions(&store).await.unwrap(), [1, 2, 3, 4]);
         assert_eq!(version_refs(&store, Shape::Otel, 3, true).await.unwrap().unwrap().version, 3);
         assert_eq!(version_objects(&store, 3).0, format!("metadata/{}", names[2]));
+        // Asked without the catalog, its directory is said to be a catalog's table's: no version of it is lost.
+        let alone = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let said = format!("{:#}", Table::open_or_create(alone, TableOptions::default()).await.err().expect("opened"));
+        assert!(said.contains("holds a table whose metadata is kept in a catalog"), "{said}");
         assert!(catalog.forget(&name).await.unwrap());
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -7320,7 +9117,9 @@ mod tests {
     /// tells nothing, and nothing is taken away on it. And a version that
     /// is gone was retired only where a name above it is there, upkeep
     /// never retiring the newest: with none above in three listings,
-    /// another hand took it, and the commit is made on what is left.
+    /// another hand took it. Where it took the version before as well,
+    /// which held the rows of an earlier commit, the commit waits until
+    /// that one is back, and is not made on what is left.
     #[tokio::test(flavor = "current_thread")]
     async fn a_look_after_a_put_reads_the_next_name_and_asks_for_one_above() {
         let (store, asked) = Asked::over();
@@ -7357,8 +9156,8 @@ mod tests {
 
         // Gone, and no name above it: the version put and the one before
         // it were taken out of the store by another hand. The versions are
-        // listed three times, and the commit is made on the newest of
-        // what is left.
+        // listed three times, and the hint names the one before, which held
+        // the second file.
         let (store, asked) = Asked::over();
         let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
         for n in 1..=2 {
@@ -7366,11 +9165,18 @@ mod tests {
         }
         asked.said();
         *asked.then.lock().unwrap() = Some(Box::new(|_| vec![(4, None), (3, None)]));
-        let outcome = table.append(&[file(3)], Some(&delta(3, "api"))).await.unwrap();
-        assert_eq!((outcome.version, outcome.conflicts), (3, 1));
-        assert_eq!(asked.said(), ["put 4", "get 3", "list", "list", "list", "delete 4", "get 4", "get 3", "list", "get 2", "get 3", "put 3", "get 2"]);
+        let third = asked.bytes(3).await;
+        let (files, delta) = ([file(3)], delta(3, "api"));
+        let mut commit = Box::pin(table.append(&files, Some(&delta)));
+        assert!(tokio::time::timeout(Duration::from_millis(1200), &mut commit).await.is_err());
+        let said = asked.said();
+        assert_eq!(said[..12], ["put 4", "get 3", "list", "list", "list", "delete 4", "get 4", "get 3", "list", "list", "get 4", "get 3"]);
+        assert!(!said[1..].iter().any(|said| said.starts_with("put")), "{said:?}");
+        asked.arrive(3, third).await;
+        let outcome = commit.await.unwrap();
+        assert_eq!((outcome.version, outcome.conflicts), (4, 1));
         let read = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
-        assert_eq!((read.version(), read.total_rows()), (3, 40));
+        assert_eq!((read.version(), read.total_rows()), (4, 60));
     }
 
     /// A put whose answer is lost is found at its name when the try is made
