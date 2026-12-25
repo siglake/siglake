@@ -1940,7 +1940,7 @@ no asking. Above it, what is first done with the table's rows decides:
 | the latest or the earliest few rows by the table's time; a few rows whichever come first (`limit` with no order) | The asked reader's own. It reads only the files that can hold them, or stops when it has them, where every part would find as many of its own. |
 | rows with no count to stop at, sorted or not; a window; an aggregate that takes its rows in an order (`array_agg(body order by timestamp)`) | The asked reader's own: every row would cross to it. |
 | two tables, or one table read twice | The asked reader's own. Rows given in the question itself (`values`) are no table: a table set against those is asked in parts as above. |
-| one that is long to plan: more than a tenth of a second, as a reader reckons it (`--max-planning-seconds`), as a key put together of 40 columns or 500 `not like`s are | The asked reader's own: each reader would make a plan of the whole question for its part, and hold what that takes, which nothing counts. At this no reader was seen to hold more than 0.9 GiB for such a question, where one of a second had readers of 8 GiB hold up to all of it. No setting moves it. |
+| one that is long to plan: more than a tenth of a second, as a reader reckons it (`--max-planning-seconds`), as a key put together of 40 columns is | The asked reader's own: each reader would make a plan of the whole question for its part, and hold what that takes, which nothing counts. At this no reader was seen to hold more than 0.9 GiB for such a question, where one of a second had readers of 8 GiB hold up to all of it; that was measured of chains of `with`s before long chains of `and` and `or` came to be planned in halves, and not since. Since then 1,500 `not like`s are asked in parts, and 1,990 are not. No setting moves it. |
 | `explain` and `explain analyze` | The asked reader's own: they tell of its plan, as it would be without peers. |
 | one row of a whole table that its list of files answers: `select count(*) from acme.logs` | The asked reader's own, with no row read. |
 
@@ -5475,6 +5475,21 @@ it. So, of a table that was written before:
   …`, which also takes old versions away. Either is enough, once.
 - `siglake upkeep --dry-run` prints how many versions have a list without a
   sum (`lists_without_a_sum`).
+
+And of readers:
+
+- **A reader plans for three seconds unless it is told**
+  (`--max-planning-seconds`, 10 in 1.0.2): questions near one of the bounds
+  that go by it are refused (400) where 1.0.2 answered them, in words that
+  name the setting ([what each setting lets
+  through](sql-endpoint.md#what-a-question-may-take)). Raise it where your own
+  questions are refused and you know who asks.
+- **A filter on a column that many `with`s made is worked out for every row
+  first** where what the files are asked by would come to more than 1,000
+  parts (`--max-filter-parts`). It may then fail where 1.0.2 answered, if a
+  value of the column cannot be made in a row the filter would have passed
+  by; `try_cast` makes a null of such a value, and `--max-filter-parts 0`
+  plans such a question as 1.0.2 did.
 
 ## Moving from 1.0.0
 

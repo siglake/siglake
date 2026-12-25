@@ -408,7 +408,7 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 | `with`s, and those that stand in one another | nothing | 5,000, and 16 | 400, kind `question` |
 | aggregates with no `group by` and windows with no `partition by`, over one another | nothing | 120 | 400, kind `question` |
 | levels of a type that is given as text (`arrow_cast`) | nothing | 1,000 | 400, kind `question` |
-| time, to the last row | `--max-seconds`, `timeout_ms` | 300 s | 504, kind `time`; the reading for it ends, the making of its plan does not |
+| time, to the last row | `--max-seconds`, `timeout_ms` | 300 s | 504, kind `time`; the reading for it ends, and the making of its plan between two of its steps |
 | rows of an answer sent whole | `--max-rows`, `max_rows` | 100,000 | the answer is cut and says `truncated` |
 | bytes of the rows of an answer sent whole | `--max-answer-bytes` | 512 MiB | 507, kind `memory` |
 | questions answered at once | `--max-questions` | four for each thread the reader answers with | 503, kind `busy`, `Retry-After: 1` |
@@ -1008,9 +1008,8 @@ Parquet file, and curl and `http.client` both said the reply ended short.
     trace_id)` and `count(distinct span_id)` by `severity_text` over 125
     million rows end one of 8 GiB, and no `--memory-full-mib` that was tried
     (5632 to 7168) kept it from that;
-  - what is made while a question is planned, which can be marked as given up
-    and is not stopped by it: calls of a function in one another through many
-    `with`s;
+  - what is made in one step while a question is planned: the making of a
+    plan is given up between two of its steps, and a step goes on to its end;
   - many questions at once that take much as they begin: 48 that each count
     the different ones of 600 values of 3 MB end one of 8 GiB;
   - several questions at once for whole rows of a table that an earlier
@@ -1166,12 +1165,11 @@ select sum(span_attributes_int['db.response.returned_rows']) from acme.traces
 select count(*) from acme.traces where resource_attributes_bool['k8s.node.spot'] = true
 ```
 
-A zero of a `_double` map is found by its sign where the index answers
-the condition, which is a fault of 1.0.2 as of 1.0.1: `= 0.0` gives the
-rows that hold `0.0` and not those that hold `-0.0`, though the two are
-equal in SQL and though the same condition gives both where the rows are
-read for it. `in (0.0, -0.0)` gives both. The changelog's entry for 1.0.2
-says, under "Not in it yet", where the index answers and what was run.
+A zero of a `_double` map is found whichever sign it is asked for with:
+`= 0.0` gives the rows that hold `0.0` and those that hold `-0.0`, which
+are equal in SQL, where the index answers the condition as where the rows
+are read for it. In 1.0.1 and 1.0.2 the index gave only the rows whose
+zero had the sign asked for, and `in (0.0, -0.0)` gives both there.
 
 A row that was sent no value of a type has no map of that type: its
 `span_attributes_bool` is null, and so is every key asked of it. That is

@@ -151,7 +151,9 @@ pub const FLOOR: u64 = 1 << 30;
 /// Of 256 questions as people ask them of logs none is over it: 191 of them
 /// are asked in parts at 0.1 as at 1. Of 98 that were made to be large (a key
 /// of 40 columns put together, 500 `not like`s) 20 are asked in parts and
-/// not 32.
+/// not 32. All of this was measured before long chains of `and` and `or`
+/// came to be planned in halves (`chains::read`), and not since: 500 and
+/// 1,500 `not like`s are asked in parts now, and 1,990 are not.
 pub(crate) const PLANNED_BY_EACH: f64 = 0.1;
 
 /// How long a connection to a peer is waited for. Peers are a deployment's

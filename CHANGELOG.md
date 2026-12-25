@@ -38,6 +38,19 @@
   then asked. The words are those of any such value (400); `try_cast` makes a
   null of it, and `--max-filter-parts 0` plans such a question as 1.0.2 did.
   Of 307,430 made-up questions of one to eight `with`s four failed so.
+- **Move what runs a table's upkeep first**, the compactor or the server
+  that keeps the table, then the writers; readers at any time. Until it is
+  moved, its looks delete by lists of files without a sum, which one changed
+  bit can make name another file; moved, it writes them again with a sum at
+  its first look ("Upkeep deletes nothing by a list of files that has no
+  sum", below, and [Moving to 1.0.3](docs/running.md#moving-to-103)).
+- **A reader keeps 4,096 of the tables it finds through the catalog**, unless
+  told (`--tables-kept`), and no more of them than one part in 32 of its
+  memory holds (`--tables-kept-mib`): past that those asked about longest ago
+  are let go of, where 1.0.2 kept every one, and the next question about one
+  pays what a first question pays. What a reader with a catalog gives its
+  questions is less by as much: 2,840 MiB of 8 GiB where it was 2,968. With
+  both settings 0 every table is kept, as before.
 
 ### New
 
@@ -392,9 +405,6 @@
   asked for as an Arrow stream failed at its first rows, so that what was
   sent ended short. It is whole. As a Parquet file it is refused as before,
   in words that say why.
-
-- `map_entries` of a table's column ended the question with a fault of the
-  reader's own (500). It is answered.
 
 - **A reader that is asked about many workspaces stays as quick.** Every
   question read the counters of every table its reader knew, as it began and
