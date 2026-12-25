@@ -62,7 +62,23 @@ prototype's repository, before the code moved here.
   ended after 64.5 s, and with them on the disk of its log went on for three
   minutes, twice. What a merge puts by there is counted as memory all the
   same, as where it is held in memory. Folds put by there too: up to 8 GiB,
-  or half of the disk where that is less (`--merge-fold-room-mib`).
+  or half of the disk where that is less (`--merge-fold-room-mib`). On the
+  log's disk what they put by leaves the log the room it may still come to
+  (`--max-uncommitted-mb` less what it has, and a sixteenth of the disk for
+  its segments not yet counted), since a log that cannot be written ends the
+  server: a merge whose sources' indexes come to more than is left holds what
+  it would have put by in memory, counted (`siglake_merges_put_by_in_memory`),
+  and a fold has three quarters of what is left at the most, or waits
+  (`siglake_folds_left`). On a log's disk of 16 GiB (15,120 MiB free to the
+  server), five tables sent rows of 2,400 bytes as fast as they were taken,
+  eight workers in 16 GiB, their late rows folded (`--merge-fold-day-rows
+  500000`), and one table's commits refused from 180 s for 300 s: the log came
+  to its bound (7,718 MiB behind rows not yet committed), the disk to 12,353
+  MiB used at the most, 26 merges held in memory what they would have put by,
+  the server held 13,005 MiB at the most, and every row was there once. The
+  manifests in `deploy/k8s` give the server and the compactor
+  `--scratch-dir=/scratch`, an `emptyDir` on the node's own disk: what is put
+  by is then neither on the log's volume, nor in memory.
 - **A Postgres database for the catalog** (`SIGLAKE_CATALOG`), when there is
   more than one table. It holds a row a table (the two tables Iceberg's JDBC
   catalog keeps, and one of siglake's own that says which program keeps each

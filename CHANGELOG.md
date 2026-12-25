@@ -162,8 +162,18 @@
   traces and metrics of mixed kinds, at 2,308 MiB both times. What a merge
   puts by there is counted as memory all the same, as where it is held in
   memory. Folds put by there too: up to 8 GiB, or half of that disk where
-  that is less (`--merge-fold-room-mib`). The compactor, and a server without
-  a log, put them where they did; `--scratch-dir none` holds them in memory.
+  that is less (`--merge-fold-room-mib`). What merges and folds put by on the
+  log's disk leaves the log the room it may still come to, and a sixteenth of
+  the disk: a log that cannot be written ends the server. A merge that would
+  need more there holds it in memory, counted in the new
+  `siglake_merges_put_by_in_memory`, and a fold takes three quarters of what
+  is left at the most, or waits. On a log's disk of 16 GiB, five tables sent
+  rows of 2,400 bytes as fast as they were taken, their late rows folded, and
+  one table's commits refused for 300 s: the log came to its bound, the disk
+  to 12,353 MiB used at the most of the 15,120 it had, 26 merges held in
+  memory what they would have put by, and every row was there once. The
+  compactor, and a server without a log, put them where they did;
+  `--scratch-dir none` holds them in memory.
 - **A server that is told to stop says what it waits for, and begins no
   merge.** A stop waits for the merge a table has under way, which takes
   seconds and for rows whose words are mostly their own minutes, and in
