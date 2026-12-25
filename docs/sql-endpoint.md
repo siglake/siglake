@@ -501,7 +501,7 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   meter.** Some questions take twice what is reckoned: 16,000 columns made
   distinct took 6.3 s where 3 are allowed, 16,000 of which the first few rows
   are asked 3.7, 8,000 aggregates with a `filter` each 3.4, and a text put
-  together of 992 attributes, with nothing beside it, 5.3. And of the files of
+  together of 992 attributes, with nothing beside it, 3.9. And of the files of
   a table nothing is reckoned, of which more take longer and hold more (below).
 
   **Leave it at 3 where you do not know all who ask.** It was 10 before 1.0.3,

@@ -64,16 +64,17 @@
   over few of a table's files is planned in the time of those few, as before.
 - **Steps that double are planned quickly.** Six and eight steps of `case when
   a > 1 then a + 1 else a end` over a table of two files, asked for the least,
-  took 27 and 350 ms to plan in 1.0.2 and 21 and 272 in 1.0.1. They take 2.2
-  and 2.6 ms.
+  took 26 and 348 ms to plan in 1.0.2 and 21 and 277 in 1.0.1. They take 1.6
+  and 2.0 ms.
 - **A long `or`, or `and`, is planned in halves.** Twice as many terms took
   four times as long: 1,000 of `coalesce(log_attributes['k'], '') = 'x'` took
-  2.6 s to plan, as 1,000 of `coalesce(log_attributes['k'],
-  resource_attributes['k']) = 'x'` took 3.8, and 1,996 of either were refused.
-  They take 0.6 and 0.9 s, and 1,996 of `coalesce(severity_text, '') = 'x'`
-  0.15 where they took 4.6. Some 2,000 terms are the most of any, for how deep
-  they stand and no longer for what they take. A list, `a in ('x', 'y')`,
-  takes 0.1 s or less and is still the better way to ask.
+  2.2 s to plan and 1,000 of `coalesce(log_attributes['k'],
+  resource_attributes['k']) = 'x'` 3.5, and 1,996 of either were refused. 1,000
+  take 0.2 and 0.3 s now and 1,996 take 0.6 and 0.8 s, and 1,996 of
+  `coalesce(severity_text, '') = 'x'` 0.1 where they took 4.5. Some 2,000 terms
+  are the most of any, for how deep they stand and no longer for what they
+  take. A list, `a in ('x', 'y')`, takes less than 0.1 s and is still the
+  better way to ask.
 - **The making of a plan is given up when nobody waits for it**: when the
   question's time is over, its asker has gone or it is given up for memory. It
   went on to its end before, on a thread that answers questions, and as many
@@ -128,8 +129,8 @@
   at 3.
 - What is long to plan and not counted so: a `distinct` of 16,000 columns takes
   6 s, and 8,000 aggregates with a filter each 3.4 s. A long expression that is
-  all a `select` asks for may take twice what the setting says: a text put
-  together of 992 attributes takes 5.3 s at 3.
+  all a `select` asks for may take a third more than the setting says: a text
+  put together of 992 attributes takes 3.9 s at 3.
 
 ## 1.0.2, not yet released
 
