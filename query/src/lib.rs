@@ -2802,15 +2802,36 @@ mod tests {
         assert_eq!(calls(), before, "{why}");
     }
 
-    /// One refused after the last rule of its planning is not run.
+    /// One refused after the last rule of its planning is not run: a function
+    /// that counts the batches it is called for is called for none. Were it
+    /// run, it would be refused when its rows were all made.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_question_refused_after_its_plan_is_made_is_not_run() {
+        let called = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = {
+            let called = called.clone();
+            move |values: &[datafusion::logical_expr::ColumnarValue]| -> datafusion::error::Result<datafusion::logical_expr::ColumnarValue> {
+                called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(values[0].clone())
+            }
+        };
+        let int = arrow::datatypes::DataType::Int64;
+        let counted = datafusion::logical_expr::create_udf("counted", vec![int.clone()], int, datafusion::logical_expr::Volatility::Volatile, Arc::new(counted));
+        let sql = "select counted(value) as v from range(0, 3)";
+        let calls = || called.load(std::sync::atomic::Ordering::SeqCst);
         let engine = Engine::with_catalog(&[], &Options { memory_watch: false, ..Options::default() }, None).unwrap();
+        engine.ctx.register_udf(counted.clone());
+        engine.run(sql).await.unwrap();
+        assert!(calls() > 0);
+        let before = calls();
+        let engine = Engine::with_catalog(&[], &Options { memory_watch: false, ..Options::default() }, None).unwrap();
+        engine.ctx.register_udf(counted);
         engine.ctx.add_optimizer_rule(Arc::new(Last(Arc::default(), true)));
-        match engine.run_within("select value from range(0, 3)", Within::default()).await {
+        match engine.run_within(sql, Within::default()).await {
             Err(Unanswered::Memory(why)) => assert!(why.to_string().contains("refused by the last rule"), "{why}"),
             other => panic!("{:?}", other.map(|answer| answer.stats)),
         }
+        assert_eq!(calls(), before);
     }
 
     /// A question that is refused is watched until its asker is told and what
