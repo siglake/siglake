@@ -38,6 +38,7 @@
 //! keeps all its rows, which no count is told of, and makes an array of each
 //! partition: of 31 million partitions of one row those are 9 GB ([`Window`]).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -47,7 +48,7 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, Tr
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::expressions::{Column, Literal};
+use datafusion::physical_expr::expressions::{CaseExpr, Column, Literal};
 use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::logical_expr::WindowFrameBound;
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
@@ -79,7 +80,7 @@ impl Makes {
     /// there is no room for it.
     fn asks_too_much(&self, rows: &RecordBatch, left: &Left) -> Option<Refused> {
         let Makes::OfEach(row) = self else { return None };
-        row.calls.iter().filter_map(|(call, _)| crate::reckoned::makes_more(&call.call)).find_map(|call| crate::reckoned::asks_too_much(call, rows, left))
+        row.calls.iter().find_map(|(call, _)| crate::reckoned::asks_too_much(crate::reckoned::makes_more(&call.call)?, &call.taken(rows), left))
     }
 
     /// Of `rows`, which come after those that `so_far` was told of; and what it
@@ -227,6 +228,9 @@ struct Row {
 #[derive(Debug)]
 struct Call {
     call: Arc<dyn PhysicalExpr>,
+    /// The branches of a `case` it stands in, the outermost first: it is made of
+    /// the rows that take them alone.
+    branches: Vec<Branch>,
     /// What it makes of a row at the most, as far as its constants tell.
     most: Row,
     /// What it is given is worked out to see how much it makes. Where another
@@ -235,6 +239,10 @@ struct Call {
     /// rows tell of all of them.
     alone: bool,
 }
+
+/// A branch of a `case`: the case, and which of its branches, `None` for its
+/// `else`.
+type Branch = (Arc<dyn PhysicalExpr>, Option<usize>);
 
 /// How a batch is looked at for what the calls make of it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -338,6 +346,11 @@ pub(crate) fn long(one: &ScalarValue) -> f64 {
 /// what is made on the way to it, itself with it unless it is a column as it
 /// came or what a call makes: that is for whoever it is given to.
 fn made_of(expr: &Arc<dyn PhysicalExpr>, schema: &Schema, all: &mut Row) -> Result<Row> {
+    made_in(expr, schema, all, &[])
+}
+
+/// The same of `expr`, which stands in `branches`.
+fn made_in(expr: &Arc<dyn PhysicalExpr>, schema: &Schema, all: &mut Row, branches: &[Branch]) -> Result<Row> {
     if let Some(column) = expr.downcast_ref::<Column>() {
         let fixed = schema.fields().get(column.index()).and_then(|field| width(field.data_type()));
         return Ok(match fixed {
@@ -348,7 +361,23 @@ fn made_of(expr: &Arc<dyn PhysicalExpr>, schema: &Schema, all: &mut Row) -> Resu
     if let Some(one) = expr.downcast_ref::<Literal>() {
         return Ok(Row { bytes: long(one.value()), ..Row::default() });
     }
-    let given = expr.children().into_iter().map(|child| made_of(child, schema, all)).collect::<Result<Vec<_>>>()?;
+    // What a branch of a `case` makes is made of the rows that take it; its
+    // conditions, of all that come to them.
+    let given = match expr.downcast_ref::<CaseExpr>() {
+        Some(case) => {
+            let within = |branch| [branches, &[(expr.clone(), branch)]].concat();
+            let mut given = case.expr().map(|base| made_in(base, schema, all, branches)).into_iter().collect::<Result<Vec<_>>>()?;
+            for (at, (when, then)) in case.when_then_expr().iter().enumerate() {
+                given.push(made_in(when, schema, all, branches)?);
+                given.push(made_in(then, schema, all, &within(Some(at)))?);
+            }
+            if let Some(other) = case.else_expr() {
+                given.push(made_in(other, schema, all, &within(None))?);
+            }
+            given
+        }
+        None => expr.children().into_iter().map(|child| made_in(child, schema, all, branches)).collect::<Result<Vec<_>>>()?,
+    };
     let mut its = Row::default();
     match width(&expr.data_type(schema)?) {
         // It is kept no longer than the next is made of it. But what a call
@@ -358,7 +387,7 @@ fn made_of(expr: &Arc<dyn PhysicalExpr>, schema: &Schema, all: &mut Row) -> Resu
             given.into_iter().for_each(|given| all.add(&Row { calls: given.calls, ..Row::default() }, 1.0));
         }
         None if crate::reckoned::makes_more(expr).is_some() => {
-            its.calls.push((Arc::new(Call::given(expr, &given)), 1.0));
+            its.calls.push((Arc::new(Call::given(expr, &given, branches)), 1.0));
         }
         None => {
             let name = expr.downcast_ref::<ScalarFunctionExpr>().map_or("", |call| call.name());
@@ -380,8 +409,8 @@ const TELL: (usize, usize) = (32, 2);
 
 impl Call {
     /// `expr`, which is one, where `given` is what is made of a row to be given
-    /// to it.
-    fn given(expr: &Arc<dyn PhysicalExpr>, given: &[Row]) -> Call {
+    /// to it, and which stands in `branches`.
+    fn given(expr: &Arc<dyn PhysicalExpr>, given: &[Row], branches: &[Branch]) -> Call {
         let one = |at: usize| Some(expr.children().get(at)?.downcast_ref::<Literal>()?.value().clone());
         let number = |at: usize| match one(at)? {
             ScalarValue::Int64(Some(number)) => Some(number.max(0) as f64),
@@ -406,18 +435,68 @@ impl Call {
             _ => None,
         };
         // Of one that is told how much by a column nothing tells but a look.
-        Call { call: expr.clone(), alone, most: most.unwrap_or(Row { bytes: f64::INFINITY, ..Row::default() }) }
+        Call { call: expr.clone(), branches: branches.to_vec(), alone, most: most.unwrap_or(Row { bytes: f64::INFINITY, ..Row::default() }) }
+    }
+
+    /// The rows of `batch` that come to it: as the `case` it stands in finds
+    /// them. All of them where a condition cannot be worked out.
+    fn taken<'a>(&self, batch: &'a RecordBatch) -> Cow<'a, RecordBatch> {
+        let mut rows = Cow::Borrowed(batch);
+        for (case, branch) in &self.branches {
+            match taken_by(case, *branch, &rows) {
+                Some(taken) => rows = Cow::Owned(taken),
+                None => return Cow::Borrowed(batch),
+            }
+        }
+        rows
     }
 
     fn of(&self, batch: &RecordBatch, look: Look) -> f64 {
         let Some(call) = crate::reckoned::makes_more(&self.call).filter(|_| look != Look::No) else { return self.most.of(batch, look) as f64 };
-        let (rows, (few, places)) = (batch.num_rows(), TELL);
+        let batch = self.taken(batch);
+        let (batch, rows, (few, places)) = (batch.as_ref(), batch.num_rows(), TELL);
+        if rows == 0 {
+            return 0.0;
+        }
         if self.alone || look == Look::All || rows <= few * places {
             return crate::reckoned::makes(call, batch) as f64;
         }
         let made: u64 = (0..places).map(|at| crate::reckoned::makes(call, &batch.slice((rows - few) * at / (places - 1), few))).sum();
         made as f64 * rows as f64 / (few * places) as f64
     }
+}
+
+/// The rows of `rows` that take `branch` of `case`, `None` for its `else`: each
+/// condition is of those that no condition before it took, as the case has it.
+/// None where a condition cannot be worked out.
+fn taken_by(case: &Arc<dyn PhysicalExpr>, branch: Option<usize>, rows: &RecordBatch) -> Option<RecordBatch> {
+    let case = case.downcast_ref::<CaseExpr>()?;
+    let of = |expr: &Arc<dyn PhysicalExpr>, rows: &RecordBatch| expr.evaluate(rows).and_then(|value| value.into_array(rows.num_rows())).ok();
+    let (mut left, mut base) = (rows.clone(), match case.expr() {
+        Some(base) => Some(of(base, rows)?),
+        None => None,
+    });
+    for (at, (when, _)) in case.when_then_expr().iter().enumerate() {
+        if left.num_rows() == 0 {
+            break;
+        }
+        let found = of(when, &left)?;
+        let found = match &base {
+            Some(base) => arrow::compute::kernels::cmp::eq(base, &found).ok()?,
+            None => found.as_boolean_opt()?.clone(),
+        };
+        // Where it is not known, it is not taken.
+        let found = if found.null_count() > 0 { arrow::compute::prep_null_mask_filter(&found) } else { found };
+        if branch == Some(at) {
+            return arrow::compute::filter_record_batch(&left, &found).ok();
+        }
+        let others = arrow::compute::not(&found).ok()?;
+        left = arrow::compute::filter_record_batch(&left, &others).ok()?;
+        if let Some(of) = &base {
+            base = Some(arrow::compute::filter(of, &others).ok()?);
+        }
+    }
+    Some(if branch.is_none() { left } else { left.slice(0, 0) })
 }
 
 /// The bytes at the most of a text that is cut to so many letters.
@@ -860,6 +939,44 @@ mod tests {
                 other => panic!("{:?}", other.map(|rows| rows.len())),
             }
             assert_eq!(small.promised(), 0);
+        }
+    }
+
+    /// A call in a branch of a `case` makes nothing of the rows that do not take
+    /// that branch, and is reckoned for those that do: in 1.0.3 as it was first
+    /// made, for every row, and one that no row takes was refused or given its
+    /// rows one at a time.
+    #[tokio::test]
+    async fn a_call_in_a_branch_of_a_case_is_reckoned_for_the_rows_that_take_it() {
+        let left = left(1000, 1);
+        // The rows given at a time, of a step that makes a text of a megabyte of
+        // so many of 5,000 rows, by the branches it stands in.
+        for (sql, most, least) in [
+            ("case when value > 100000 then repeat('x', 1000000 + value) else 'y' end", 5000, 5000),
+            ("case when value < 0 then 'y' when value < 100000 then 'z' else lpad('x', 1000000 + value) end", 5000, 5000),
+            ("case value % 3 when 7 then repeat('x', 1000000 + value) else 'y' end", 5000, 5000),
+            ("case when value >= 0 then case when value < 0 then repeat('x', 1000000 + value) end end", 5000, 5000),
+            // Five rows of the 5,000 take it, each given with those beside it.
+            ("case when value % 1000 = 0 then repeat('x', 1000000 + value % 7) else 'y' end", 1250, 300),
+            ("case when value % 1000 <> 0 then 'y' else repeat('x', 1000000 + value % 7) end", 1250, 300),
+            ("case value % 1000 when 0 then repeat('x', 1000000 + value % 7) else 'y' end", 1250, 300),
+            ("case when value % 2 = 0 then case when value % 1000 = 0 then repeat('x', 1000000 + value % 7) end end", 1250, 300),
+            // A condition that is worked out of rows that the one before it did not take.
+            ("case when value % 1000 = 0 then 'y' when 1 / (value % 1000) = 1 then repeat('x', 1000000 + value % 7) else 'z' end", 1250, 300),
+        ] {
+            let sql = format!("select {sql} as s from range(0, 5000)");
+            let (got, plan) = rows(&sql, &left, 1).await;
+            let got = got.unwrap();
+            assert!(plan.contains("FewRows"), "{plan}");
+            let given = got.iter().map(|rows| rows.num_rows()).max().unwrap();
+            assert!(given <= most && given >= least, "{sql}: {given}");
+            assert_eq!(whole(&got), whole(&plain(&sql).await), "{sql}");
+            assert_eq!((left.promised(), left.refused()), (0, 0));
+        }
+        // One value of more than any may be, where no row comes to it.
+        for sql in ["select case when value < 0 then repeat('x', 3000000000) else 'none' end as s from range(0, 3)", "select case when count(*) < 0 then length(repeat('x', 3000000000)) else count(*) end as n from range(0, 3)"] {
+            let got = rows(sql, &left, 1).await.0.unwrap_or_else(|why| panic!("{sql}: {why}"));
+            assert_eq!(whole(&got), whole(&plain(sql).await), "{sql}");
         }
     }
 
