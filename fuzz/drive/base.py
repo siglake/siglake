@@ -122,10 +122,14 @@ def hold(name, under=None):
     path = place(name, under)
     root()
     if path not in HELD:
-        lock = open(f"{under or ROOT}/.held-{name}", "w")
+        try:  # neither emptied nor followed where it is a link: a person's file of that name stays as it is
+            lock = os.open(f"{under or ROOT}/.held-{name}", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+        except OSError as e:
+            raise Refused(f"{under or ROOT}/.held-{name} cannot be the lock of a run ({e.strerror}): nothing made, nothing removed") from None
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
+            os.close(lock)
             raise Refused(f"another run is using {path}: nothing made, nothing removed") from None
         HELD[path] = lock
     return path
@@ -431,6 +435,27 @@ def guard():
     if OWN["guard"] is None:
         OWN["guard"] = subprocess.Popen([sys.executable, os.path.abspath(__file__), mine()], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                                         env={**os.environ, "SIGLAKE_FUZZ_RUN": RUN})  # of this run, though a test that begins runs of their own has it out of its environment
+
+
+def at_the_end(told):
+    """Something the guard is to do once this process and its workers are gone, however they end (`_after`)."""
+    guard()
+    OWN["guard"].stdin.write((json.dumps(told) + "\n").encode())
+    OWN["guard"].stdin.flush()
+
+
+def _after(told):
+    """What a guard does that its driver told it: drop the databases of `catalog.py` that this run made and had not dropped, by the names the
+    suite gives them alone, on 127.0.0.1 alone, as the list the driver's workers wrote has them."""
+    server, path = told.get("server"), told.get("databases")
+    if not isinstance(server, str) or not re.fullmatch(r"postgres://\w+@127\.0\.0\.1:\d+/postgres", server) or not _plain(path):
+        return
+    with open(path) as f:
+        names = f.read().split()
+    own = "siglake_fuzz_" + RUN.replace("-", "_") + r"_\d+_\d+"
+    for name in dict.fromkeys(names):
+        if re.fullmatch(own, name) and "-" + name not in names:
+            subprocess.run(["psql", "-X", "-At", server, "-c", f"drop database {name} with (force)"], stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
 
 
 def adopt():
@@ -799,8 +824,13 @@ def allowed(path):
 if __name__ == "__main__":  # `guard`
     for which in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(which, signal.SIG_IGN)
-    sys.stdin.buffer.read()
+    told = sys.stdin.buffer.read()
     for _ in range(2):  # one that was just started may not have a group yet
         swept(sys.argv[1])
         time.sleep(1)
+    for line in told.splitlines():
+        try:
+            _after(json.loads(line))
+        except (ValueError, OSError, subprocess.SubprocessError):
+            pass
     os._exit(0)

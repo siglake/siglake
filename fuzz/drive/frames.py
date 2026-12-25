@@ -12,7 +12,6 @@ import itertools
 import json
 import os
 import subprocess
-import tempfile
 import threading
 import time
 import types
@@ -29,12 +28,19 @@ def by_pipe(raw, *words):
     return subprocess.run(["zstd", "-q", "-c", *words], input=raw, stdout=subprocess.PIPE, check=True).stdout
 
 
+FILES = {"at": None, "made": 0}  # the run's directory the files to compress are written in, each removed by `base.gone` once it is read
+
+
 def by_file(raw, *words):
     """Compressed from a file: the frame's head says how long it is."""
-    with tempfile.NamedTemporaryFile(dir=base.ROOT) as f:
-        f.write(raw)
-        f.flush()
-        return subprocess.run(["zstd", "-q", "-c", *words, f.name], stdout=subprocess.PIPE, check=True).stdout
+    FILES["made"] += 1
+    path = f"{FILES['at']}/{os.getpid()}-{FILES['made']}"
+    try:
+        with open(path, "xb") as f:
+            f.write(raw)
+        return subprocess.run(["zstd", "-q", "-c", *words, path], stdout=subprocess.PIPE, check=True).stdout
+    finally:
+        base.gone(path)
 
 
 def cut(raw, size):
@@ -116,7 +122,7 @@ def main():
     r.load()
     builds, out = [x.split("=", 1) for x in args.builds[:-1]], args.builds[-1]
     os.makedirs(out, exist_ok=True)
-    base.root()
+    FILES["at"] = base.make("frames-files")
     found, count = base.Found(out, "frames"), 0
     for mib, (way, (_, encoding, args.may_refuse)) in itertools.product([int(x) for x in args.mib.split(",")], WAYS.items()):
         if args.only and args.only not in way:

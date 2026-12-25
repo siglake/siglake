@@ -147,7 +147,16 @@ class Removing(unittest.TestCase):
                     self.assertIsNone(re.match(r"\s*assert\b", line), f"{path}:{n}")
                     if path.endswith("/base.py"):
                         continue
-                    self.assertIsNone(re.search(r"\brmtree|\bos\.(remove|unlink|rmdir|removedirs|truncate)\b|shutil\.move|\.unlink\(|\brm\b.*-[rf]", line), f"{path}:{n}")
+                    self.assertIsNone(re.search(r"\brmtree|\bos\.(remove|unlink|rmdir|removedirs|truncate)\b|shutil\.move|\.unlink\(|\brm\b.*-[rf]|\btempfile\b", line), f"{path}:{n}")
+
+    def test_a_lock_that_is_a_link(self):
+        given = base.given(f"{self.at}/disk")
+        kept = victim(f"{self.at}/notes")
+        os.symlink(kept, f"{given}/.held-run")
+        self.refused(base.make, "run", given)
+        with open(kept) as f:
+            self.assertEqual(f.read(), "somebody's\n")
+        self.assertFalse(os.path.exists(f"{given}/run"))
 
 
 class Databases(unittest.TestCase):
@@ -171,6 +180,44 @@ class Databases(unittest.TestCase):
             catalog.ask = was
         self.assertEqual(asked, [f"create database {made[0]}", f"create database {made[1]}", f"drop database {made[0]} with (force)", f"drop database {made[1]} with (force)"])
         self.assertTrue(all(re.fullmatch(r"siglake_fuzz_[0-9_]+", name) and len(name) < 64 for name in made))
+
+    def test_after_a_kill(self):
+        """The guard drops what a driver that was KILLed had made and not dropped, of its own run, and nothing else."""
+        bin, said, listed = f"{TOP}/kill/bin", f"{TOP}/kill/psql.log", f"{TOP}/kill/databases"
+        stand_in(f"{bin}/psql", f'echo "$*" >> "{said}"')
+        open(listed, "w").close()
+        p = subprocess.Popen([*PYTHON, "-c", KILLED, listed], cwd=HERE, env={**os.environ, "PATH": f"{bin}:{os.environ['PATH']}"}, stdout=subprocess.PIPE, text=True)
+        try:
+            made = p.stdout.readline().split()
+            p.kill()  # by its own number
+        finally:
+            p.wait()
+            p.stdout.close()
+        self.assertEqual(len(made), 3)
+        end, dropped = time.time() + 30, []
+        while time.time() < end and len(dropped) < 3:
+            with open(said) as f:
+                dropped = [line.split(" -c drop database ")[1].split()[0] for line in f if " -c drop database " in line]
+            time.sleep(0.2)
+        time.sleep(1)
+        with open(said) as f:
+            dropped = [line.split(" -c drop database ")[1].split()[0] for line in f if " -c drop database " in line]
+        self.assertEqual(dropped, [made[1], made[0], made[2]])
+
+
+KILLED = """
+import sys, time
+import base, catalog
+catalog.LIST.append(sys.argv[1])
+server = "postgres://someone@127.0.0.1:1/postgres"
+base.at_the_end({"databases": sys.argv[1], "server": server})
+made = [catalog.database(server) for _ in range(3)]
+catalog.drop(made[1])
+with open(sys.argv[1], "a") as f:
+    f.write("postgres\\nsiglake_fuzz_1_2_3_4\\ncatalog_0\\n")  # another run's, and nobody's that the suite made
+print(" ".join(made), flush=True)
+time.sleep(120)
+"""
 
 
 class Runs(unittest.TestCase):

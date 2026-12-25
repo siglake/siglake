@@ -594,6 +594,7 @@ def main():
     open(LIST[0], "w").close()
     base.LAST.append(lambda: drop_all(f"{args.user}@127.0.0.1:{args.pg}/postgres"))
     atexit.register(base.LAST[-1])
+    base.at_the_end({"databases": LIST[0], "server": f"{args.user}@127.0.0.1:{args.pg}/postgres"})  # after a KILL, which nothing here hears
     found, end = base.Found(args.out, "catalog"), time.time() + args.minutes * 60
     if args.again:
         with open(args.again) as f:
