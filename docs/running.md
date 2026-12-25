@@ -2251,37 +2251,67 @@ is 1 while it is short, and what the batches did for it is in the metrics beside
 it. A program told `MIMALLOC_PURGE_DELAY=0` in its environment gives back at once
 always.
 
-Loads that 1.0.2 was ended by, five minutes each, sent as fast as the server
-took them by eight and twelve connections of the same machine of 16 processors,
-stored on its disk. Rows a second, and the most the process held; what its
-merges had put by in a `/tmp` in memory stands beside it at the most:
+Loads that 1.0.2 was ended by, two minutes each, sent as fast as the server
+took them by twelve and eight connections of the same machine of 16 processors,
+stored on its disk, told nothing but its memory and `--workers` (16 is that
+machine's default). Rows a second for each table, and the most the process held:
 
 | limit, workers | sent | 1.0.2 | this release | most held |
 |---|---|---|---|---|
-| 3 GiB, 1 | logs, traces and metrics | ended after 3 s | 163,640, 266,439 and 272,247 | 2,334 MiB, 2,595 with the files |
-| 3 GiB, 1 | one busy table of logs, twenty quiet ones | ended after 50 s | 189,730 | 2,430 MiB, 2,784 with the files |
-| 3 GiB, 1 | three tables of logs whose rows are 900 letters at random, three minutes | ended after 2 s | 116,955, 116,955 and 118,838 | 2,846 MiB |
-| 3 GiB, 16 | logs, traces and metrics | ended after 1 s | 170,759, 250,007 and 258,823 | 2,284 MiB, 2,706 with the files |
-| 3 GiB, 16 | one busy table of logs, twenty quiet ones | ended after 1 s | 254,118 | 2,651 MiB, 2,918 with the files |
-| 8 GiB, 16 | logs, traces and metrics, two minutes | ended after 27 s | 638,668, 580,908 and 614,771 | 6,238 MiB, 6,463 with the files |
-| 6 GiB, 1 | one busy table of logs, twenty quiet ones, four minutes | 210,570; 3,651 MiB | 218,383 | 3,568 MiB |
+| 3 GiB, 1 | logs, traces and metrics | ended after 2 s | 151,856, 269,958 and 276,869 | 2,339 MiB |
+| 3 GiB, 2 | logs, traces and metrics | ended after 1 s | 153,893, 264,211 and 273,486; again 152,656, 269,994 and 274,432 | 2,320 and 2,323 MiB |
+| 3 GiB, 4 | logs, traces and metrics | ended after 2 s | 197,103, 294,509 and 325,281; again 182,809, 263,265 and 357,362 | 2,282 and 2,388 MiB |
+| 3 GiB, 16 | logs, traces and metrics | ended after 1 s | 217,436, 305,421 and 307,058 | 2,333 MiB |
+| 3 GiB, 1 | one busy table of logs, twenty quiet ones | ended after 49 s | 185,391 | 2,408 MiB |
+| 3 GiB, 2 | one busy table of logs, twenty quiet ones | ended after 48 s | 188,010; again 190,884 | 2,512 and 2,395 MiB |
+| 3 GiB, 4 | one busy table of logs, twenty quiet ones | ended after 53 s | 235,113; again 231,621 | 2,618 and 2,477 MiB |
+| 3 GiB, 16 | one busy table of logs, twenty quiet ones | ended after 1 s | 282,361 | 2,544 MiB |
+| 8 GiB, 16 | logs, traces and metrics | ended after 24 s | 666,166, 594,439 and 632,048 | 6,140 MiB |
+| 6 GiB, 1 | one busy table of logs, twenty quiet ones, three minutes | 204,945; 3,466 MiB | 209,252 | 3,562 MiB |
 
-In the last nothing came to the bound. The quiet tables' rows were visible in
-about 10 s in each, as they are by themselves, and every row was there once at
-the end. A server with less than 3 GiB for a worker goes on, and what it gives
-up for that is pace, and files of fewer rows for its merges to put together.
+The quiet tables' rows were visible within 10 s in each, as they are by
+themselves. Where the rows were counted at the end (one and sixteen workers in
+3 GiB, and the last two), every one was there once. A server with less than
+3 GiB for a worker goes on, and what it gives up for that is pace, and files of
+fewer rows for its merges to put together.
 
-**What it does not hold.** Rows that compress to nothing take more to write
-than they are counted as. Sent the letters above twice, a server of two workers
-in 3 GiB was ended once, after 10 s, one of four twice, after 7 s and 92 s, and
-one of sixteen twice, after 56 s. With `--ingest-memory-mb 1536`, half of the
-memory, two and four workers went on for the three minutes, at 105,000 and
-94,000 rows a second for each table, and with 1024 sixteen did, at 59,000. So
-tell a server of several workers in little memory half of it, or a third, where
-it is sent such rows, or, with 3 GiB, give it one worker (`--workers`). It is
-not so by default for what it takes from ordinary rows: with 1024 the server of
-sixteen workers above took 492,000 a second of logs, traces and metrics for
-680,000, and 174,000 of the busy table for 254,000. One request that is much
+**What it does not hold.** Rows that do not compress take more to write than
+they are counted as, and so do very many tables each with a batch of its own.
+Each load sent as fast as the server took it for three minutes, in 3 GiB, told
+nothing but `--workers` and what the last column says; rows a second for each
+table, and the most the process held:
+
+| sent | workers | the default | `--ingest-memory-mb 1536` |
+|---|---|---|---|
+| three tables of logs whose rows are 900 letters at random, 8,000 a request | 1 | ended after 1 s; told `--ingest-threads 2` too, three times of three, after 55 to 130 s | 64,902 and 65,702; 2,919 and 2,837 MiB |
+| the same | 2 | ended twice, within 1 s | 65,137 to 66,737; 2,840 MiB |
+| the same | 4 | ended twice, within 1 s | 67,537 to 68,667; 2,886 MiB |
+| the same | 16 | ended within 1 s | with 1024: 55,912 to 58,313; 2,826 MiB |
+| two tables of logs and one of spans whose texts are 2,000 bytes of base64, 1,000 a request | 2 | went on once, 19,507 to 39,274 and 3,011 MiB, and was ended once, after 2 s | 17,011 to 18,123; 2,719 MiB |
+| 200 tables sent 3,000 rows a second each, a request a second | 2 | ended twice, after 5 s; in 4 and in 6 GiB after 6 and 8 s, as 1.0.2 is | ended after 5 s |
+
+So tell a server half of its memory (`--ingest-memory-mb`), or a third with
+sixteen workers, where it is sent such rows. Spread very many tables over
+servers (`--max-tables`): 60 such tables went on with two workers in 3 GiB
+(2,486 MiB at the most), and 100 ended it after 8 s. It is not so by default
+for what it takes from ordinary rows; with 1536, in 3 GiB, rows a second for
+each table:
+
+| sent | workers | the default | 1536 |
+|---|---|---|---|
+| logs, traces and metrics, two minutes | 2 | 153,893, 264,211 and 273,486 | 115,919, 153,274 and 152,874 |
+| the same | 4 | 197,103, 294,509 and 325,281 | 115,701, 148,618 and 150,801 |
+| one busy table of logs, twenty quiet ones, two minutes | 2 | 188,010 and 190,884 | 172,079 and 171,097 |
+| the same | 4 | 235,113 and 231,621 | 176,007 and 172,734 |
+| long stack traces, two tables of logs and one of spans, 500 a request | 4 | 38,574, 29,877 and 45,290 | 19,070, 18,849 and 27,440 |
+| logs, spans and points of mixed kinds, 1,000 a request | 4 | 78,066, 95,695 and 107,118 | 41,565, 56,951 and 54,018 |
+| twelve tables of logs, 20,000 rows a request | 4 | 72,669 and 73,154, the mean of a table | 34,728 |
+
+The default costs where there is memory to spare too: in 16 GiB a server of
+eight workers, sent one table as fast as it took it, a minute each, took
+1,203,020, 1,239,909, 1,235,028 and 1,243,190 rows a second, where 1.0.2 took
+1,349,857 and 1,367,381 (9 in 100 less), and told `--ingest-memory-mb 0`,
+1,374,903 and 1,366,021. One request that is much
 more in its columns than it was sent as ("A request that is more than one
 file"), a batch of one row of a hundred megabytes, or a merge of files with
 very long strings may need more than the quarter that is left by themselves.
