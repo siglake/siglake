@@ -160,6 +160,11 @@
     for up to 0.4 s, and no other is given up for it meanwhile.
   - A long text that is made of each row in a `where` is made of a whole batch,
     and is refused for memory (507) where fewer rows would have fitted.
+- **A question that waits a second time waits for itself.** With
+  `--memory-waiting`, which is off unless given, one that was begun again and is
+  refused once more stands in line with the room it was promised before still
+  counted as taken: it may wait `--memory-wait-ms` to its end and be refused
+  though nobody holds anything by then.
 
 ## 1.0.2, not yet released
 

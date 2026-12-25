@@ -3185,7 +3185,11 @@ Give both or neither:
   (`waited_for_memory_ms`). A question is refused at once, as without it, where
   nobody else holds much, for its answer's size, and where its rows are sent as
   they are read (`application/x-ndjson` and its kind): what was sent cannot be
-  taken back.
+  taken back. **A fault that is known and not mended:** a question that was
+  begun again and is refused a second time waits for the room it was given the
+  first time as well as for its own, and so may wait `--memory-wait-ms` to its
+  end, and be refused, though nobody holds anything by then. The figures below
+  were measured with it.
 
 Six loads were run with both and with neither, on readers of two sizes, three
 rounds of a minute each beside 15 askers of short questions: 24 askers of a
