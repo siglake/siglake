@@ -1143,16 +1143,20 @@ mod tests {
         ] {
             let made = unlooked(name, &args, 4);
             assert_eq!(made.map(|made| made.bytes), bytes, "{name} {args:?}");
-            // And it is no less than what is made.
+            // And it is what is reckoned: a look at each row would find less of
+            // some, and more of others.
+            let reckoned = grown(name, &args, 4, 0);
+            if let Some(made) = made {
+                assert_eq!((reckoned.bytes, reckoned.longest), (made.bytes, made.longest), "{name} {args:?}");
+            }
+            // It is no less than what is made.
             let of = ctx.udf(name).unwrap();
             let fields: Vec<FieldRef> = args.iter().map(|arg| Arc::new(Field::new("a", arg.data_type(), true))).collect();
             let scalars: Vec<Option<&ScalarValue>> = args.iter().map(|arg| if let ColumnarValue::Scalar(one) = arg { Some(one) } else { None }).collect();
             let return_field = of.inner().return_field_from_args(ReturnFieldArgs { arg_fields: &fields, scalar_arguments: &scalars }).unwrap();
             let its = of.invoke_with_args(ScalarFunctionArgs { args: args.clone(), arg_fields: fields, number_rows: 4, return_field, config_options: Arc::default() }).unwrap().to_array(4).unwrap();
             let longest = (0..4).map(|row| crate::made::bytes_of(&its.slice(row, 1)) as u64).max().unwrap();
-            if let Some(made) = made {
-                assert!(made.bytes >= crate::made::bytes_of(&its) as u64 && made.longest >= longest, "{name} {args:?}: {made:?}");
-            }
+            assert!(reckoned.bytes >= crate::made::bytes_of(&its) as u64 && reckoned.longest >= longest, "{name} {args:?}: {reckoned:?}");
         }
     }
 
