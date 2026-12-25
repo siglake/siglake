@@ -3848,6 +3848,18 @@ request the client has given up on.
   with it, for 6,306 and 6,752 by default. Every row was there once in each.
   Where several tables of one server may be refused together, give it that
   room and the memory for it.
+  **A refused table whose rows do not compress** fills its three quarters of
+  the room with few rows, and what it holds beside them fills the server's
+  memory. With eight workers in 8 GiB, two tables were sent 20,000 records a
+  second each beside a third sent rows of 900 letters at random as fast as
+  the server took them, whose files were refused for 60 s. The refused one's
+  files took 735 to 759 MiB of the 1,024 of the room, and the process 7.7 GiB
+  of its 8. The other two went on at their pace three times of four, never
+  more than 5 s without new rows, and once of four were answered 665 records
+  a second, with no new row for 50 s, until the store took the files again.
+  `--max-uploads-mb 256` did not hold it (once: 1,664 a second, 50 s);
+  `--ingest-memory-mb 4096`, half of the memory, did, twice of two: 20,005 a
+  second, 5 s, the process at 7.2 GiB. Every row was there once in each.
 
 `SIGLAKE_STORE_FAULTS` puts such failures into a program's store, to see
 this: `put=0.02,put-after=0.02,get=0.02,get-body=0.01,list=0.05,delete=0.1,stall=0.01,stall-ms=2000`

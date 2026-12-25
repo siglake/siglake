@@ -29,7 +29,11 @@
   were answered 36,324 and 36,368 a second, never more than 5 s without new
   rows; with five of seven, 37,949 and 38,082. A larger
   room holds it, for memory: with `--max-uploads-mb 3072`, 39,787 and 39,877
-  a second, and the server held 7,599 MiB at the most for 6,752.
+  a second, and the server held 7,599 MiB at the most for 6,752. And one
+  refused table sent rows that do not compress may still stall the others:
+  with eight workers in 8 GiB, once in four runs, the other two had no new
+  row for 50 s; told `--ingest-memory-mb 4096`, half of the memory, they went
+  on at their pace twice of two.
 - **What an ingest server holds is counted in one place, and its batches end
   sooner where that is as much as it may hold.** In every release until now the
   requests that wait, each table's batches, the files on their way to the store
