@@ -143,6 +143,17 @@ struct Common {
     /// than 0 questions are given up that would have fitted.
     #[arg(long, default_value_t = 0)]
     memory_ahead_ms: u64,
+    /// How many questions that were refused for memory may wait for what others
+    /// hold, each to be begun again in its turn where there is room for it. One
+    /// that waits is not counted among those answered at once. 0: one that is
+    /// refused is told so at once (507). Two for each thread, with
+    /// `--memory-high-mib` at the value of `--memory-full-mib`, is what was tried.
+    #[arg(long, default_value_t = 0)]
+    memory_waiting: usize,
+    /// The most milliseconds such a question waits, from when it was first
+    /// refused: past that it is told that it was.
+    #[arg(long, default_value_t = siglake_query::turns::LONGEST.as_millis() as u64)]
+    memory_wait_ms: u64,
     /// The most MiB that a function may be asked to make one value of, as
     /// repeat('x', 2000000000) and range(0, 2000000000) are: one that is asked
     /// for more is refused (400), and one that is asked for what the reader has
@@ -636,6 +647,8 @@ fn engine(common: &Common) -> Result<(Engine, usize)> {
         ),
         memory_high_bytes: siglake_query::held::high_for(common.memory_high_mib, siglake::metrics::memory_bytes()),
         memory_full_bytes: siglake_query::held::full_for(common.memory_full_mib, siglake::metrics::memory_bytes()),
+        memory_waiting: common.memory_waiting,
+        memory_wait_ms: common.memory_wait_ms,
         longest_value_bytes: siglake_query::asked::longest_for(common.longest_value_mib, siglake::metrics::memory_bytes()),
         batch_text_bytes: common.batch_text_mib.max(1).saturating_mul(1 << 20),
         best_groups: common.best_groups,

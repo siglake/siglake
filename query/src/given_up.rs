@@ -148,6 +148,12 @@ impl Question {
         self.number.bytes().max(self.own().map_or(0, |own| own.held() as u64))
     }
 
+    /// The most it is known to have held: as its steps counted it, or as it was
+    /// when it was given up, or is.
+    pub(crate) fn had(&self) -> u64 {
+        self.holds().max(self.why.get().map_or(0, |(held, _)| *held)).max(self.own().map_or(0, |own| own.most() as u64))
+    }
+
     /// Whether it was given up.
     pub(crate) fn is_over(&self) -> bool {
         self.over.load(SeqCst)
@@ -307,6 +313,11 @@ impl Watch {
         let mut questions = self.questions.lock().expect("the questions watched");
         questions.retain(|question| question.strong_count() > 0);
         questions.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// What the questions under way hold together, `question` not among them.
+    pub(crate) fn others(&self, question: Option<&Question>) -> u64 {
+        self.under_way().iter().filter(|other| question.is_none_or(|question| !std::ptr::eq(Arc::as_ptr(other), question))).map(|other| other.holds()).sum()
     }
 
     /// Look at what the process holds, and give up a question if it must be.

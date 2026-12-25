@@ -38,6 +38,7 @@ pub mod server;
 mod reckoned;
 mod settle;
 pub mod shared;
+pub mod turns;
 pub mod short;
 pub mod soon;
 pub mod store;
@@ -129,6 +130,10 @@ pub struct Options {
     /// `repeat` and `range` may ([`asked::longest_for`]). 0: as many as there is
     /// memory for.
     pub longest_value_bytes: u64,
+    /// How many questions may wait for memory that others hold, and how long
+    /// each may ([`turns`]). 0 of either: one that is refused is told so.
+    pub memory_waiting: usize,
+    pub memory_wait_ms: u64,
     /// The bytes of text a batch of long rows is to hold: as many rows are
     /// put together as hold so many, where a question reads many long ones.
     pub batch_text_bytes: u64,
@@ -273,7 +278,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, longest_value_bytes: 0, batch_text_bytes: parquet_io::BATCH_TEXT, best_groups: 10_000, memory_watch: true, memory_ahead_ms: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default(), max_planning_seconds: chains::PLANNING_SECONDS }
+        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, longest_value_bytes: 0, memory_waiting: 0, memory_wait_ms: turns::LONGEST.as_millis() as u64, batch_text_bytes: parquet_io::BATCH_TEXT, best_groups: 10_000, memory_watch: true, memory_ahead_ms: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default(), max_planning_seconds: chains::PLANNING_SECONDS }
     }
 }
 
@@ -1120,6 +1125,8 @@ pub struct Engine {
     /// What gives questions up as the process comes near the most memory it
     /// may hold, whatever was counted ([`given_up`]).
     watch: Arc<given_up::Watch>,
+    /// Those that wait for memory that others hold ([`turns`]).
+    turns: turns::Turns,
     /// What a step asks before it makes much ([`asked`]).
     left: Arc<asked::Left>,
     /// The room the scans have for the row groups they are reading, where
@@ -1395,7 +1402,12 @@ impl Engine {
             })
         };
         let settling = settle::Settling::of(registry.clone(), options.keep_data, options.metadata_cache_bytes, giving::Giving::new());
-        Ok(Engine { lanes, scan_room, watch, best_groups: options.best_groups, left, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, settling, tables_read: Default::default(), io, held, gone: Arc::new(held::Gone::past(options.memory_full_bytes)), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] slow_to_begin: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default() })
+        let turns = {
+            let counted = held.clone();
+            let has = turns::Has { most: turns::Holds { counted: held.limit() as u64, taken: options.memory_full_bytes }, held: Box::new(move || turns::Holds { counted: datafusion::execution::memory_pool::MemoryPool::reserved(counted.as_ref()) as u64, taken: siglake::metrics::rss_bytes() }) };
+            turns::Turns::of(options.memory_waiting, Duration::from_millis(options.memory_wait_ms), has)
+        };
+        Ok(Engine { lanes, scan_room, turns, watch, best_groups: options.best_groups, left, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, settling, tables_read: Default::default(), io, held, gone: Arc::new(held::Gone::past(options.memory_full_bytes)), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] slow_to_begin: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default() })
     }
 
     /// See that each table's store can be reached, [`LogsTable::reach`],
@@ -1911,6 +1923,12 @@ impl Engine {
         self.watch.counted()
     }
 
+    /// How many questions wait for memory that others hold, how many have
+    /// waited, and how often one was begun again ([`turns`]).
+    pub fn waits_for_memory(&self) -> (usize, u64, u64) {
+        self.turns.counted()
+    }
+
     /// How many times a step was refused what it was about to make
     /// ([`asked`]).
     pub fn steps_refused(&self) -> u64 {
@@ -2193,16 +2211,42 @@ impl Engine {
     pub(crate) async fn run_known(&self, sql: &str, within: Within, told: &(dyn Fn(&Unanswered) + Send + Sync)) -> Result<Answer, Unanswered> {
         #[cfg(test)]
         self.fault();
-        let until = within.time.and_then(|limit| tokio::time::Instant::now().checked_add(limit));
+        let asked = tokio::time::Instant::now();
+        let until = within.time.and_then(|limit| asked.checked_add(limit));
         let mut mine = self.mine();
-        let question = self.watch.begin();
-        question.counts(&mine.own());
-        let answer = question.or_over(self.answer(sql, &within, &mut mine));
-        let answer = match within.time {
-            // Letting the question go ends the reading for it; what it has
-            // asked of a file's index by then is answered and kept or let go.
-            Some(limit) => tokio::time::timeout(limit, answer).await.unwrap_or(Err(Unanswered::Time(limit))),
-            None => answer.await,
+        // When it was refused first, and how often it was begun again since.
+        let (mut first, mut again, mut wanted) = (None, 0, turns::Holds::default());
+        let answer = loop {
+            let (question, began) = (self.watch.begin(), asked.elapsed());
+            question.counts(&mine.own());
+            let answer = question.or_over(self.answer(sql, &within, &mut mine));
+            let mut answer = match (until, within.time) {
+                // Letting the question go ends the reading for it; what it has
+                // asked of a file's index by then is answered and kept or let go.
+                (Some(until), Some(limit)) => tokio::time::timeout_at(until, answer).await.unwrap_or(Err(Unanswered::Time(limit))),
+                _ => answer.await,
+            };
+            if let (Ok(answer), 1..) = (&mut answer, again) {
+                answer.stats["waited_for_memory_ms"] = json!(began.as_secs_f64() * 1e3);
+            }
+            let Err(Unanswered::Memory(why)) = answer else { break answer };
+            // Refused, while others hold much: they are waited for, and it is
+            // begun again ([`turns`]).
+            let had = turns::Holds { counted: mine.own().most() as u64, taken: question.had() }.at_least(wanted);
+            let others = turns::Holds { counted: (self.questions_memory() as u64).saturating_sub(mine.own().held() as u64), taken: self.watch.others(Some(&question)) };
+            let said = why.to_string();
+            let for_others = (mine.own().was_refused() || held::is_of_all(&said)) && !said.starts_with(TOO_MUCH_TEXT);
+            if !for_others || first.is_none() && !self.turns.is_much(others) {
+                break Err(Unanswered::Memory(why));
+            }
+            let first = *first.get_or_insert_with(tokio::time::Instant::now);
+            mine.back(until).await;
+            drop(question);
+            let next = self.mine();
+            if !self.turns.wait_for(had, first, until, &next.own(), &|| self.watch.others(None)).await {
+                break Err(Unanswered::Memory(turns::waited(why, first.elapsed(), again)));
+            }
+            (mine, again, wanted) = (next, again + 1, had.and_more());
         };
         // A question refused or failed, for whatever reason but its time:
         // the reading for it is let go of, and what it held is given back
@@ -2632,6 +2676,72 @@ mod tests {
             let said = Unanswered::of(why);
             assert!(matches!(said, Unanswered::Question(_)), "{own}: {said:?}");
         }
+    }
+
+    /// A question refused for what others hold gives back what it has, waits,
+    /// and is begun again when they have let go of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_question_refused_for_what_others_hold_waits_and_is_answered_once_they_let_go_of_it() {
+        use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+        const SQL: &str = "select count(*) as n from (select value % 400000 as k, count(*) as c from range(0, 800000) group by 1)";
+        const HELD: usize = 60 << 20;
+        let of = |memory_waiting, memory_wait_ms| {
+            let options = Options { questions_memory_bytes: 64 << 20, memory_waiting, memory_wait_ms, target_partitions: 2, ..Options::default() };
+            Arc::new(Engine::with_catalog(&[], &options, None).unwrap())
+        };
+        let another = |engine: &Engine| -> (held::Mine, MemoryReservation) {
+            let mine = engine.mine();
+            let holds = MemoryConsumer::new("another question").register(&mine.env().memory_pool);
+            holds.grow(HELD);
+            (mine, holds)
+        };
+        let refused = |answer: Result<Answer, Unanswered>| match answer {
+            Err(Unanswered::Memory(why)) => why.to_string(),
+            other => panic!("{:?}", other.map(|answer| answer.stats)),
+        };
+        // Told that none may wait, it is refused as it was.
+        let engine = of(0, 60_000);
+        let held = another(&engine);
+        let said = refused(engine.run_within(SQL, Within::default()).await);
+        assert!(!said.contains("had waited") && engine.waits_for_memory() == (0, 0, 0), "{said}");
+        drop(held);
+        // One that waited as long as it may is told so.
+        let engine = of(1, 200);
+        let held = another(&engine);
+        let said = refused(engine.run_within(SQL, Within::default()).await);
+        assert!(said.contains("after the question had waited 2") && engine.waits_for_memory() == (0, 1, 0), "{said}");
+        drop(held);
+        // So is each, whatever step of it was refused and in what words.
+        let engine = of(1, 1);
+        let held = another(&engine);
+        for _ in 0..20 {
+            let said = refused(engine.run_within(SQL, Within::default()).await);
+            assert!(said.contains("after the question had waited"), "{said}");
+        }
+        drop(held);
+        // It holds nothing as it waits, and is answered when there is room.
+        let engine = of(1, 60_000);
+        let held = another(&engine);
+        let asked = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.run_within(SQL, Within::default()).await }
+        });
+        while engine.waits_for_memory().0 == 0 {
+            if asked.is_finished() {
+                panic!("it did not wait: {:?}, {:?}", asked.await.unwrap().map(|answer| answer.stats), engine.waits_for_memory());
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(engine.questions_memory(), HELD);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!asked.is_finished());
+        drop(held);
+        let answer = asked.await.unwrap().unwrap_or_else(|why| panic!("{why:?}"));
+        assert!(answer.stats["waited_for_memory_ms"].as_f64().is_some_and(|ms| ms >= 50.0), "{}", answer.stats);
+        assert_eq!(engine.waits_for_memory(), (0, 1, 1));
+        // One that did not wait says nothing of it.
+        let answer = engine.run_within(SQL, Within::default()).await.unwrap_or_else(|why| panic!("{why:?}"));
+        assert!(answer.stats["waited_for_memory_ms"].is_null());
     }
 
     /// Whatever holds a text, and however often: an answer is of no fewer

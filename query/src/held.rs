@@ -158,6 +158,12 @@ pub(crate) fn of_its_own(said: &str) -> &str {
     said.split_once(OF_ALL).map_or(said, |(own, _)| own)
 }
 
+/// Whether a refusal of memory is for what every question holds, and not for
+/// the asker's own alone, as one of too large an answer is.
+pub(crate) fn is_of_all(said: &str) -> bool {
+    said.contains(OF_ALL) || said.contains(NO_MORE)
+}
+
 /// What a question is told of a refusal of memory that was not worded
 /// here, when the words it came with list who holds the most.
 pub(crate) const NO_MORE: &str = "the questions under way hold as much memory together as they may: this one asked for more";
@@ -400,6 +406,10 @@ impl LetGo {
 pub(crate) struct Own {
     all: Arc<dyn MemoryPool>,
     held: AtomicUsize,
+    /// The most it has held at once.
+    most: AtomicUsize,
+    /// Whether one of its steps was refused room.
+    refused: std::sync::atomic::AtomicBool,
     /// The steps registered with this count, those that hold nothing as
     /// well: each may yet take, with or without asking.
     registered: AtomicUsize,
@@ -450,8 +460,20 @@ impl Own {
         std::mem::take(&mut *self.told.lock().expect("what the log was told"))
     }
 
+    /// Whether a step of it was refused room, however that step then said so:
+    /// some say that they may write to no disk.
+    pub(crate) fn was_refused(&self) -> bool {
+        self.refused.load(Relaxed)
+    }
+
+    /// The most the question has held, what its steps were refused among it.
+    pub(crate) fn most(&self) -> usize {
+        self.most.load(Relaxed)
+    }
+
     fn more(&self, bytes: usize) {
-        self.held.fetch_add(bytes, SeqCst);
+        let before = self.held.fetch_add(bytes, SeqCst);
+        self.most.fetch_max(before + bytes, Relaxed);
     }
 
     /// Whoever takes the count to nothing wakes the wait: also where what
@@ -601,6 +623,7 @@ impl MemoryPool for Own {
         self.asking.looked.pass();
         let given = self.all.try_grow(reservation, additional);
         if given.is_err() {
+            self.refused.store(true, Relaxed);
             self.less(additional);
         }
         given
@@ -867,6 +890,8 @@ impl Mine {
         let own = Arc::new(Own {
             all,
             held: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+            refused: std::sync::atomic::AtomicBool::new(false),
             registered: AtomicUsize::new(0),
             nothing: tokio::sync::Notify::new(),
             gone,

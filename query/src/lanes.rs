@@ -257,10 +257,10 @@ tokio::task_local! {
 
 /// A question out of the count of those under way for as long as this is
 /// held ([`ASIDE`]).
-struct Aside(Option<Arc<dyn Fn(bool) + Send + Sync>>);
+pub(crate) struct Aside(Option<Arc<dyn Fn(bool) + Send + Sync>>);
 
 impl Aside {
-    fn stood() -> Aside {
+    pub(crate) fn stood() -> Aside {
         let told = ASIDE.try_with(Arc::clone).ok();
         if let Some(told) = &told {
             told(true);
