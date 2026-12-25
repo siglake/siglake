@@ -2816,7 +2816,23 @@ questions a second, on 16 processors:
 | the latest 20 rows of one pod | 0.003 s; 3,224 | 0.003 s; 2,033 | 0.003 s; 1,766 | 0.004 s; 766 |
 
 What goes through many rows costs less, and one pod's rows cost a busy reader
-more: it looks in each of the row groups, where there were four. A larger
+more: it looks in each of the row groups, where there were four. With many
+more such rows it is the bound of 1,024 small row groups a file that holds
+them: 30 million rows of 50,000 pods with 16,000 bytes each, taken by one
+server and merged by `siglake merge --target-rows 40000000` until it took
+nothing more, twice (questions a second by sixteen at once):
+
+| | 1.0.2's merge | this release's |
+|---|---|---|
+| files; small row groups | one of 112 row groups, none small | three: 702 and 983 (both named `-full`) and 134; then 832 and 945 (`-full`) and 125 |
+| bytes of file a row | 126.7; 128.5 | 30.5; 31.1 |
+| the merge, and its processor | 106 s, 185 s; 104 s, 192 s | 96 s, 168 s; 91 s, 171 s |
+| a pod's rows, counted | 2,183; 1,933 | 750; 668 |
+| the latest 20 rows of a pod | 1,872; 1,641 | 2,523; 2,110 |
+| every column of the latest 100 rows | 3; 1 | 495; 470 |
+| the most the reader held | 13.3 GiB; 3.9 | 1.1 GiB; 1.1 |
+
+The answers were the same. A larger
 `--dictionary-page-mib` makes fewer of them. Where every row carries a long
 value of tens of thousands of kinds, a million rows are some 190 row groups.
 Asked by 16 and by 64 at once of a reader of 8 GiB, before any merge, the 50,000

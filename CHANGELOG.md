@@ -69,8 +69,18 @@
   as a batch's are ("A request that is more than one file" in docs/running.md).
   What reads many rows of such a file takes 0.4 to 0.7 of the time, or as much;
   a busy reader asked for one pod's latest rows answers 2,033 questions a
-  second for 3,224, since there are more row groups to look in. A file merged
-  by an earlier release stays as it is.
+  second for 3,224, since there are more row groups to look in. A merge makes
+  no file of more than 1,024 small row groups, and names one of 512 or more
+  full so that no merge takes it again, counting each row group that it may
+  end early as the row groups it is made of. 30 million rows of 50,000 pods
+  with 16,000 bytes each, merged until nothing more was taken (`siglake
+  merge --target-rows 40000000`), were three files of 702, 983 and 134 small
+  row groups, and of 832, 945 and 125 again, the first two of each named
+  full; 1.0.2 made one file of 112 row groups, 126.7 and 128.5 bytes a row
+  for 30.5 and 31.1. A reader asked by sixteen at once counts one pod's rows
+  in such files 750 and 668 times a second, for 2,183 and 1,933 of 1.0.2's
+  file, and answers every column of the latest 100 rows 495 and 470 times a
+  second for 3 and 1. A file merged by an earlier release stays as it is.
 - **A name that a request says once is held once until it is in the file.** In
   the tables of logs, traces and metrics a batch kept a resource's and a
   scope's attributes once, and copied into every row the service's name, the

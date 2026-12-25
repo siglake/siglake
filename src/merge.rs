@@ -3244,6 +3244,9 @@ struct Layout {
     /// The merged file's row groups of few rows and few stored bytes
     /// ([`Together::most`]).
     small: usize,
+    /// Whether the row group that each source's row group ends is one of
+    /// those.
+    small_at: Vec<bool>,
 }
 
 impl Layout {
@@ -3264,7 +3267,7 @@ impl Layout {
         for i in (0..rows.len().saturating_sub(1)).rev() {
             left[i] = if again[i + 1] { (rows[i + 1] + left[i + 1].0, stored[i + 1] + left[i + 1].1) } else { (0, 0) };
         }
-        let mut layout = Layout { ends: vec![true; rows.len()], again, small: 0 };
+        let mut layout = Layout { ends: vec![true; rows.len()], again, small: 0, small_at: vec![false; rows.len()] };
         // The rows of the row group being put together, the stored bytes its
         // sources' had, and those of them that the rows read at one time may
         // lie in, once the next one's are beside them.
@@ -3289,12 +3292,35 @@ impl Layout {
                 layout.ends[i] = left_rows == 0 || wide || (full && !left_is_small);
             }
             if layout.ends[i] {
-                layout.small += usize::from(held < FEW_ROWS && held_bytes < SMALL_GROUP_BYTES);
+                layout.small_at[i] = held < FEW_ROWS && held_bytes < SMALL_GROUP_BYTES;
+                layout.small += usize::from(layout.small_at[i]);
                 (held, held_bytes) = (0, 0);
                 near.clear();
             }
         }
         layout
+    }
+
+    /// The small row groups a merge of `footers` may write at the most: the
+    /// layout's, where a row group put together of several that [`Once`] may
+    /// end before any of them counts as as many as it is made of. That is
+    /// what the bound of [`Together::most`] counts, before anything is
+    /// written: counted as the layout has them, files of more than the bound
+    /// were made, and none of them was named full.
+    fn small_at_most(footers: &[&ParquetMetaData], together: Together) -> usize {
+        let layout = Layout::of(footers, together);
+        if !layout.again.contains(&true) {
+            return layout.small;
+        }
+        let once = Once::of(footers, &layout, crate::parquet_out::ParquetOptions::default().dictionary_page_bytes);
+        let (mut small, mut begins) = (layout.small, 0);
+        for end in (0..layout.ends.len()).filter(|&i| layout.ends[i]) {
+            if once.looked[begins..=end].contains(&true) {
+                small += end - begins + 1 - usize::from(layout.small_at[end]);
+            }
+            begins = end + 1;
+        }
+        small
     }
 }
 
@@ -3330,7 +3356,7 @@ impl std::error::Error for Crowded {}
 /// by no merge again, or that source has: and then the source is none that a
 /// merge made, which would have been full, and what is made of it is one.
 fn is_full_of(footers: &[&ParquetMetaData], together: Together) -> Result<bool> {
-    let small = Layout::of(footers, together).small;
+    let small = Layout::small_at_most(footers, together);
     if small <= together.most || footers.len() == 1 {
         return Ok(small >= together.most / 2);
     }
@@ -3340,7 +3366,7 @@ fn is_full_of(footers: &[&ParquetMetaData], together: Together) -> Result<bool> 
     for (at, footer) in footers.iter().enumerate() {
         let more = own(footer);
         if at > begins && most + more > together.most {
-            most = Layout::of(&footers[begins..at], together).small;
+            most = Layout::small_at_most(&footers[begins..at], together);
             if most + more > together.most {
                 files.push(at - begins);
                 (begins, most) = (at, 0);
@@ -6706,6 +6732,28 @@ pub(crate) mod tests {
             // What has room for all of it is not looked at.
             assert_eq!(Once::of(&footers, &layout, 1 << 20).looked, [false; 2]);
         }
+    }
+
+    /// A merge counts the small row groups it may write: one put together of
+    /// several that keep long strings once may end before each of them
+    /// ([`Once`]), and the bound of a file and the name of a full one count
+    /// it as as many.
+    #[test]
+    fn a_merge_counts_the_row_groups_that_it_may_write() {
+        // Two strings of 4.2 MB a source, none of another's: together more
+        // than one row group keeps.
+        let sources: Vec<Source> = (0..4u8).map(|n| source(&crate::room::tests::said_by_resources(Shape::Otel, &[b'a' + 2 * n, b'b' + 2 * n], 4_200_000, 5), "")).collect();
+        let footers: Vec<ParquetMetaData> = sources.iter().map(|source| footer_of(&source.data, "").unwrap()).collect();
+        let footers: Vec<&ParquetMetaData> = footers.iter().collect();
+        let now = Together { most: 4, ..Together::default() };
+        assert_eq!((Layout::of(&footers, now).small, Layout::small_at_most(&footers, now)), (1, 4));
+        // As many are written, and the file is one that is full.
+        let built = build_as(&sources, Shape::Otel, now).unwrap();
+        assert_eq!(built.metadata.row_groups().iter().map(|g| g.num_rows()).collect::<Vec<_>>(), [10; 4]);
+        assert!(built.full);
+        // Past the bound the sources go to two files.
+        let fewer = Together { most: 3, ..now };
+        assert_eq!(is_full_of(&footers, fewer).map_err(|err| err.downcast::<Crowded>().unwrap().0), Err(vec![3, 1]));
     }
 
     /// A file is made with 1,024 row groups that are few rows and few stored
