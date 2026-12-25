@@ -64,7 +64,11 @@
   costs where there is memory to spare: eight workers in 16 GiB took one
   table at 1,166,051 to 1,183,095 rows a second, where 1.0.2 took 1,346,816
   to 1,367,381 (13 in 100 less); told `--ingest-memory-mb 0`, 1,347,296.
-  New in `/metrics`:
+  And 0 gives up the bound for all: each part of ingest is held only to its
+  own, as in 1.0.2, and in 3 GiB two workers told 0 were ended after 3.3 s
+  by logs, traces and metrics sent together, and after 95.5 s by one busy
+  table beside twenty quiet ones (1.0.2 after 1.0 and 47.5 s). New in
+  `/metrics`:
   `siglake_memory_short`, `siglake_batches_held_bytes`,
   `siglake_batches_cut_by_memory`, `siglake_batches_waiting`,
   `siglake_batches_waited_ns`, `siglake_merge_need_bytes` and

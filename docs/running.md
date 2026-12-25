@@ -2306,9 +2306,13 @@ The default costs where there is memory to spare too: in 16 GiB a server of
 eight workers, sent one table as fast as it took it, a minute each, took
 1,166,051, 1,176,934, 1,178,134 and 1,183,095 rows a second, where 1.0.2 took
 1,346,816, 1,349,857, 1,356,659 and 1,367,381 (13 in 100 less), and told
-`--ingest-memory-mb 0`, 1,347,296. One request that is much
-more in its columns than it was sent as ("A request that is more than one
-file"), a batch of one row of a hundred megabytes, or a merge of files with
+`--ingest-memory-mb 0`, 1,347,296. But 0 gives up the bound for all, and
+each part of ingest is held only to its own, as in 1.0.2: two workers in
+3 GiB, told 0, were ended after 3.3 s by logs, traces and metrics sent
+together, and after 95.5 s by one busy table beside twenty quiet ones (1.0.2
+after 1.0 and 47.5 s), where at the default they went on. One request that
+is much more in its columns than it was sent as ("A request that is more
+than one file"), a batch of one row of a hundred megabytes, or a merge of files with
 very long strings may need more than the quarter that is left by themselves.
 And it is of the process's own memory: a sidecar in the same container, or a
 log on a file system in memory, is to be left room for by a smaller
