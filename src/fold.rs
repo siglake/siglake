@@ -155,13 +155,15 @@ impl Room {
         Room::of(ROOM.min(disk.map_or(u64::MAX, |bytes| bytes / 2)).min(if in_memory { memory / 8 } else { u64::MAX }))
     }
 
-    /// What is free now where rows are put by, as far as can be told.
+    /// What is free now where rows are put by, as far as can be told: on
+    /// the disk of the server's log, what that leaves the log
+    /// ([`crate::merge::room_to_put_by`]).
     fn free(&self) -> u64 {
         #[cfg(test)]
         if self.free.load(Relaxed) < u64::MAX {
             return self.free.load(Relaxed);
         }
-        scratch().and_then(crate::wal::disk).map_or(u64::MAX, |(_, free)| free)
+        scratch().and_then(crate::merge::room_to_put_by).unwrap_or(u64::MAX)
     }
 
     /// What the rows of one fold may be in full.
@@ -669,6 +671,8 @@ pub(crate) async fn fold_files(store: &Store, sources: Vec<MergeSource>, shape: 
     if put_by < wanted.min(PART / 4) {
         return Err(Crowded { wanted: wanted.min(PART / 4), free }.into());
     }
+    // Given until the fold ends, where it is beside the server's log.
+    let _given = scratch().map(|dir| crate::merge::PutBy::given(dir, put_by));
     let read_bytes = Sizes::default().read_bytes.min(put_by as usize / 8);
     let file_bytes = Sizes::file_bytes_for(crate::metrics::memory_bytes());
     match fold_as(store, &sources, &footers, shape, column_stats, how, Sizes { put_by, read_bytes, file_bytes, ..Sizes::default() }).await {

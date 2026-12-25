@@ -3498,6 +3498,10 @@ pub fn run_serve(mut args: ServeArgs) -> Result<()> {
         args.engine.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB)
     );
     let metrics = Arc::new(Metrics::default());
+    // What merges and folds put by on the log's disk leaves the log its room.
+    if let Some(dir) = args.wal() {
+        crate::merge::set_beside_log(dir, (args.engine.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB) as u64) << 20, metrics.clone());
+    }
     let (engine, tables, shards) = begin(&args, &metrics)?;
     let threads = shards.len();
     let mut conn_txs = Vec::with_capacity(threads);

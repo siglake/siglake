@@ -1381,6 +1381,122 @@ pub(crate) fn scratch() -> Option<&'static std::path::Path> {
     SCRATCH.get_or_init(|| usable(std::env::temp_dir().join("siglake-scratch"))).as_deref()
 }
 
+/// A server's log on the disk that merges and folds put by on, where they
+/// share one ([`set_beside_log`]).
+struct BesideLog {
+    /// The file system of the log's directory.
+    device: u64,
+    /// The most bytes its rows not yet committed may have behind them
+    /// (`--max-uncommitted-mb`), and the count of what they have now.
+    most: u64,
+    metrics: std::sync::Arc<crate::metrics::Metrics>,
+}
+
+static BESIDE_LOG: std::sync::Mutex<Option<BesideLog>> = std::sync::Mutex::new(None);
+
+/// For the tests: directories taken to be beside a log, each with what
+/// [`BESIDE_LOG`] says of it, so that no other test's are.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+static BESIDE_LOG_FOR: std::sync::Mutex<Vec<(std::path::PathBuf, u64, std::sync::Arc<crate::metrics::Metrics>)>> = std::sync::Mutex::new(Vec::new());
+
+/// What the merges and folds under way have been given of the room to put
+/// by beside a log ([`PutBy`]).
+static PUT_BY_GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Say that this process's log is in `log`, and that the rows it has not
+/// yet committed may have `most` bytes of it behind them. What merges and
+/// folds put by on the same file system then leaves the log its room
+/// ([`room_to_put_by`]): a log that cannot be written to ends the server.
+pub fn set_beside_log(log: &std::path::Path, most: u64, metrics: std::sync::Arc<crate::metrics::Metrics>) {
+    if let Some(device) = device_of(log) {
+        *BESIDE_LOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(BesideLog { device, most, metrics });
+    }
+}
+
+/// The file system `dir` is on: that of the nearest directory above it that
+/// is there.
+fn device_of(dir: &std::path::Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    dir.ancestors().find_map(|dir| std::fs::metadata(dir).ok()).map(|meta| meta.dev())
+}
+
+/// Where `dir` is on the file system of the server's log: the most the log
+/// may have behind rows not yet committed, and the server's counts.
+fn beside_log(dir: &std::path::Path) -> Option<(u64, std::sync::Arc<crate::metrics::Metrics>)> {
+    #[cfg(test)]
+    if let Some((_, most, metrics)) = BESIDE_LOG_FOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(beside, _, _)| dir.starts_with(beside)) {
+        return Some((*most, metrics.clone()));
+    }
+    let beside = BESIDE_LOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let log = beside.as_ref()?;
+    (device_of(dir) == Some(log.device)).then(|| (log.most, log.metrics.clone()))
+}
+
+/// The room the log leaves what is put by on a disk of `disk` bytes, `free`
+/// of them free, where the log may have `most` bytes behind rows not yet
+/// committed and has `now`, and merges and folds under way were given
+/// `given` of it: what is free, less what the log may still come to (its
+/// most less what it has, and a sixteenth of the disk for the segments not
+/// yet in a batch, which no count has), less what was given.
+fn room_beside(disk: u64, free: u64, most: u64, now: u64, given: u64) -> u64 {
+    free.saturating_sub(most.saturating_sub(now) + disk / 16).saturating_sub(given)
+}
+
+/// What may be put by in `dir` now: where it is on the file system of the
+/// server's log, what [`room_beside`] leaves; elsewhere, what is free there.
+/// None where that cannot be told.
+pub(crate) fn room_to_put_by(dir: &std::path::Path) -> Option<u64> {
+    let (disk, free) = crate::wal::disk(dir)?;
+    match beside_log(dir) {
+        Some((most, metrics)) => Some(room_beside(disk, free, most, metrics.uncommitted_log_bytes.load(std::sync::atomic::Ordering::Relaxed), PUT_BY_GIVEN.load(std::sync::atomic::Ordering::Relaxed))),
+        None => Some(free),
+    }
+}
+
+/// Room given to a merge or a fold to put by in beside the log, until it
+/// ends.
+pub(crate) struct PutBy(u64);
+
+impl PutBy {
+    /// `bytes` of it, where `dir` is beside the log; none needed elsewhere.
+    pub(crate) fn given(dir: &std::path::Path, bytes: u64) -> PutBy {
+        match beside_log(dir) {
+            Some(_) => {
+                PUT_BY_GIVEN.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                PutBy(bytes)
+            }
+            None => PutBy(0),
+        }
+    }
+}
+
+impl Drop for PutBy {
+    fn drop(&mut self) {
+        PUT_BY_GIVEN.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Where a merge whose index sections come to `bytes` at the most puts
+/// them by: in `scratch`, with room given for them there, where there is
+/// that room; or in memory where there is not, beside the log, counted.
+fn put_by_for(scratch: Option<&std::path::Path>, bytes: u64) -> (Option<&std::path::Path>, Option<PutBy>) {
+    let Some(dir) = scratch else { return (None, None) };
+    match (room_to_put_by(dir), beside_log(dir)) {
+        (Some(room), Some((_, metrics))) if room < bytes => {
+            if metrics.merges_put_by_in_memory.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                eprintln!(
+                    "a merge holds in memory what it would have put by in {}: the {} MiB it may need there are more than the disk has beside what the server's log may come to (siglake_merges_put_by_in_memory counts such merges; --scratch-dir on another disk leaves the log its own)",
+                    dir.display(),
+                    bytes >> 20
+                );
+            }
+            (None, None)
+        }
+        _ => (Some(dir), Some(PutBy::given(dir, bytes))),
+    }
+}
+
 /// `dir` if a file can be made in it. If not there is no such place, and
 /// merges hold in memory what they would have put by: said once, here.
 fn usable(dir: std::path::PathBuf) -> Option<std::path::PathBuf> {
@@ -2163,7 +2279,9 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
     let (data_key, index_key) = (store.key(&data_path), store.key(&index_path));
 
     let (starts, from): (Vec<(usize, usize)>, Vec<PartFrom>) = parts_of(store, &opened, how.part_bytes)?.into_iter().map(|part| ((part.source, part.group), part.from)).unzip();
-    // An index of every row, or none.
+    // An index of every row, or none. What of the merged one is put by is
+    // no more than the sources' indexes are.
+    let index_bytes: u64 = opened.iter().filter_map(|s| s.file.index.as_ref().map(|index| index.size)).sum();
     let indexes: Option<Vec<(IndexAt, u64)>> = opened.iter_mut().map(|s| s.index.take().map(|index| (index, s.file.rows))).collect();
     let (footers, paths): (Vec<ParquetMetaData>, Vec<String>) = opened.into_iter().map(|s| (s.footer, s.file.path)).unzip();
 
@@ -2188,6 +2306,9 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
         let sent = match indexes {
             Some(mut indexes) => {
                 let heads = indexes.iter_mut().map(|(at, rows)| Head::of(at, *rows, &of_store, &runtime, step)).collect::<Result<Vec<_>>>()?;
+                // Beside the server's log only where that leaves the log its
+                // room: held until the index is sent.
+                let (scratch, _given) = put_by_for(scratch, index_bytes);
                 Some(send_merged_index(heads, shape, Box::new(Stopping { to: Ending(PartSink::new(index_upload_bytes, index_tx, of_index)), stopped: index_stopped }), scratch)?)
             }
             None => None,
@@ -6756,6 +6877,49 @@ pub(crate) mod tests {
         // Past the bound the sources go to two files.
         let fewer = Together { most: 3, ..now };
         assert_eq!(is_full_of(&footers, fewer).map_err(|err| err.downcast::<Crowded>().unwrap().0), Err(vec![3, 1]));
+    }
+
+    /// What is put by on the disk of the server's log leaves the log the
+    /// room it may still come to, and a sixteenth of the disk besides; what
+    /// merges and folds under way were given of it is not given again.
+    #[test]
+    fn what_is_put_by_beside_the_log_leaves_the_log_its_room() {
+        use std::sync::atomic::Ordering::Relaxed;
+        const GIB: u64 = 1 << 30;
+        // 16 GiB, 6 free: the log may come to 8 and has 7; 1 is given.
+        assert_eq!(room_beside(16 * GIB, 6 * GIB, 8 * GIB, 7 * GIB, GIB), 3 * GIB);
+        // With the log as far from its most as there is free, nothing.
+        assert_eq!(room_beside(16 * GIB, 6 * GIB, 8 * GIB, 3 * GIB, 0), 0);
+        assert_eq!(room_beside(16 * GIB, 12 * GIB, 8 * GIB, 0, 0), 3 * GIB);
+        // A directory beside a log whose most is more than the disk has
+        // free: a merge holds in memory what it would have put by there,
+        // and is counted, once for each.
+        let dir = std::env::temp_dir().join(format!("siglake-beside-log-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, free) = crate::wal::disk(&dir).unwrap();
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        BESIDE_LOG_FOR.lock().unwrap().push((dir.clone(), free + disk, metrics.clone()));
+        assert_eq!(room_to_put_by(&dir), Some(0));
+        for n in 1..=2 {
+            let (at, given) = put_by_for(Some(&dir), 1 << 20);
+            assert!(at.is_none() && given.is_none());
+            assert_eq!(metrics.merges_put_by_in_memory.load(Relaxed), n);
+        }
+        // Where the log has all it may have, the room is the free less a
+        // sixteenth, and what one merge is given is not the next's.
+        metrics.uncommitted_log_bytes.store(free + disk, Relaxed);
+        let room = room_to_put_by(&dir).unwrap();
+        assert!(room > 0, "{room} of {free}");
+        let (at, given) = put_by_for(Some(&dir), room / 2);
+        assert_eq!((at, PUT_BY_GIVEN.load(Relaxed)), (Some(dir.as_path()), room / 2));
+        drop(given);
+        assert_eq!(PUT_BY_GIVEN.load(Relaxed), 0);
+        assert_eq!(metrics.merges_put_by_in_memory.load(Relaxed), 2);
+        // A directory that is not beside the log has what is free.
+        let elsewhere = std::env::temp_dir().join(format!("siglake-beside-none-{}", uuid::Uuid::now_v7().simple()));
+        assert!(put_by_for(Some(&elsewhere), u64::MAX).0.is_some());
+        BESIDE_LOG_FOR.lock().unwrap().retain(|(beside, _, _)| beside != &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A file is made with 1,024 row groups that are few rows and few stored

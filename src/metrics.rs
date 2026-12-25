@@ -430,6 +430,11 @@ counters! {
     /// which stay in the files they were in: since this server started.
     folds_left,
     fold_rows_left,
+    /// Merges that held in memory what they would have put by, where that
+    /// is on the disk of the server's log and the disk has too little
+    /// beside what the log may come to ([`crate::merge::room_to_put_by`]):
+    /// since this server started.
+    merges_put_by_in_memory,
     /// Bytes appended to the write-ahead log.
     wal_bytes,
     /// Write-ahead log sync calls.
