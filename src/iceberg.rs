@@ -5971,6 +5971,65 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A manifest, a list of manifests and a file list cut short. None is
+    /// read with a panic. A file list is refused at every length. A
+    /// manifest and a list of manifests are refused at every length but
+    /// one, which this holds to nothing: the end of the header, where an
+    /// Avro container is a whole one of no entries. That one is for
+    /// whoever reads the object to refuse, by the length a list records of
+    /// its manifest and the rows a snapshot counts. A changed bit is held
+    /// to nothing but that it is read without a panic: none of the three
+    /// has a checksum, and one may read as another value.
+    #[test]
+    fn a_manifest_cut_short_anywhere_but_the_end_of_its_header_is_refused() {
+        let options = TableOptions::default();
+        let manifest = encode_manifest(7, &[file(1), file(2), file(3)], options.shape, options.partition);
+        let header = encode_manifest(7, &[], options.shape, options.partition).len();
+        assert_eq!(decode_manifest(&manifest, options.shape).unwrap().len(), 3);
+        let read = crate::damaged::damaged(&manifest, &[header], 5, |bytes| decode_manifest(bytes, options.shape));
+        assert!(read.stopped.is_empty() && read.cut_and_read.iter().all(|len| *len == header) && read.refused > 0, "a manifest: {}", read.said());
+
+        let refs: Vec<ManifestRef> = (1..=3)
+            .map(|n| ManifestRef {
+                path: format!("file:///tmp/t/metadata/m{n}.avro"),
+                length: 4000 + n,
+                sequence_number: n,
+                min_sequence_number: n,
+                added_snapshot_id: 90 + n,
+                added_files: 3,
+                existing_files: 0,
+                deleted_files: 0,
+                added_rows: 3000,
+                existing_rows: 0,
+                deleted_rows: 0,
+                days: None,
+            })
+            .collect();
+        let list = encode_manifest_list(99, Some(98), 7, &refs);
+        let header = encode_manifest_list(99, Some(98), 7, &[]).len();
+        assert_eq!(decode_manifest_list(&list).unwrap(), refs);
+        let read = crate::damaged::damaged(&list, &[header], 6, decode_manifest_list);
+        assert!(read.stopped.is_empty() && read.cut_and_read.iter().all(|len| *len == header) && read.refused > 0, "a list of manifests: {}", read.said());
+
+        // The files of a gathered manifest, in the object beside it, are
+        // written and read as a file list is.
+        let listed = |n: u64| ListedFile {
+            path: format!("data/f{n}.parquet"),
+            rows: 1000 * n,
+            size: 40_000 + n,
+            min_ts_ns: 10 * n as i64,
+            max_ts_ns: 10 * n as i64 + 9,
+            sorted: true,
+            day: None,
+            index: Some(ListedIndex::Sized(format!("index/f{n}.puffin"), 900 + n)),
+        };
+        let manifests = vec![ListedManifest { path: "metadata/m1.avro".to_string(), files: (1..=3).map(listed).collect(), apart: None }];
+        let files = FileList { format: FILE_LIST_FORMAT, version: 7, snapshot_id: 99, shape: options.shape.to_string(), rows: 6000, positions: true, fields: vec!["body".to_string()], packs: Vec::new(), manifests };
+        let files = files.encode().unwrap();
+        let read = crate::damaged::damaged(&files, &[], 7, |bytes| Ok(serde_json::to_value(FileList::decode(bytes)?)?));
+        assert!(read.stopped.is_empty() && read.cut_and_read.is_empty() && read.refused > 0, "a file list: {}", read.said());
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn two_writers_commit_to_one_table() {
         let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
@@ -6243,6 +6302,67 @@ mod tests {
         assert_eq!(version_objects(&store, 3).0, format!("metadata/{}", names[2]));
         assert!(catalog.forget(&name).await.unwrap());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A commit that adds no snapshot (how long the rows are kept, the term
+    /// packs named, an expiry of old snapshots) is made on the version its
+    /// handle knows. When another writer has committed meanwhile, it is
+    /// made again on that commit: the other's rows stay, and the change is
+    /// there. A commit of rows that meets such a change keeps it likewise.
+    /// So for a table in a directory and for one kept in a catalog.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_commit_of_no_rows_that_meets_anothers_commit_loses_neither() {
+        for in_catalog in [false, true] {
+            let (dir, store, other, kept) = match in_catalog {
+                true => {
+                    let (dir, store, catalog, name) = cataloged();
+                    let other = store.clone().in_catalog(catalog.clone(), name.clone());
+                    (dir, store, other, Some((catalog, name)))
+                }
+                false => {
+                    let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
+                    let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+                    (dir, store.clone(), store, None)
+                }
+            };
+            let mut a = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+            a.append(&[file(1)], None).await.unwrap();
+            a.append(&[file(2)], None).await.unwrap();
+            let mut b = Table::open_or_create(other, TableOptions::default()).await.unwrap();
+            assert_eq!((a.version(), b.version()), (3, 3), "in a catalog: {in_catalog}");
+
+            // How long the rows are kept, said by a handle one commit behind.
+            assert_eq!(b.append(&[file(3)], None).await.unwrap().version, 4);
+            assert!(a.set_retention(Retention::For(Duration::from_secs(86_400))).await.unwrap());
+            assert_eq!(a.version(), 5, "in a catalog: {in_catalog}");
+            // Rows, committed by a handle that has not seen that.
+            let rows = b.append(&[file(4)], None).await.unwrap();
+            assert_eq!((rows.version, rows.conflicts), (6, 1), "in a catalog: {in_catalog}");
+            // The term packs, named by a handle one commit behind.
+            let packs = vec![PackRef { path: "index/pack-1.ktp".to_string(), size: 1234, tail: 0, tally: None, least: 0 }];
+            let named = a.set_term_packs(&packs).await.unwrap().expect("a commit");
+            assert_eq!((named.version, named.conflicts), (7, 1), "in a catalog: {in_catalog}");
+            // The other has met a writer by now, and looks before it commits.
+            let rows = b.append(&[file(5)], None).await.unwrap();
+            assert_eq!((rows.version, rows.conflicts), (8, 0), "in a catalog: {in_catalog}");
+            // An expiry by a handle one commit behind: of the three old
+            // snapshots it knows, and then of the four there are.
+            let expired = a.expire(i64::MAX).await.unwrap().expect("a commit");
+            assert_eq!((expired.version, expired.conflicts), (9, 1), "in a catalog: {in_catalog}");
+
+            // Every commit of rows is in the table, and every change.
+            let table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+            assert_eq!((table.version(), table.total_rows()), (9, 150), "in a catalog: {in_catalog}");
+            assert_eq!(table.retention().seconds(), Some(86_400), "in a catalog: {in_catalog}");
+            assert_eq!(table.term_packs(), packs, "in a catalog: {in_catalog}");
+            assert_eq!(table.state.doc["snapshots"].as_array().unwrap().len(), 1, "in a catalog: {in_catalog}");
+            let read = read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap();
+            assert_eq!((read.version, read.rows, read.files.len()), (9, 150, 5), "in a catalog: {in_catalog}");
+            if let Some((catalog, name)) = kept {
+                assert!(catalog.forget(&name).await.unwrap());
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

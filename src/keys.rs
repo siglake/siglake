@@ -790,6 +790,41 @@ mod tests {
         table.find(key, &buckets[range.start as usize..range.end as usize]).unwrap()
     }
 
+    /// Keys read back damaged. The table that says where each bucket is,
+    /// and the buckets, cut short or with a bit changed, are refused: never
+    /// read as other keys or as other rows.
+    #[test]
+    fn keys_cut_short_or_changed_are_refused() {
+        let ids = file(4_000, 600, 7);
+        let keys = built(&ids);
+        let walked = |table: &[u8], buckets: &[u8]| -> Result<Vec<(u64, Option<Vec<u32>>)>> {
+            let table = KeyTable::parse(table)?;
+            let mut all = Vec::new();
+            table.walk(buckets, |key, rows| all.push((key, rows.map(<[u32]>::to_vec))))?;
+            Ok(all)
+        };
+        assert!(walked(&keys.table, &keys.buckets).unwrap().len() > 500);
+        let table = crate::damaged::damaged(&keys.table, &[], 1, |table| walked(table, &keys.buckets));
+        assert!(table.all_refused(), "the table: {}", table.said());
+        let buckets = crate::damaged::damaged(&keys.buckets, &[], 2, |buckets| walked(&keys.table, buckets));
+        assert!(buckets.all_refused(), "the buckets: {}", buckets.said());
+        // And as a merge reads them, a bucket at a time.
+        let merged = |buckets: &[u8]| -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+            Ok(merge(&[(Some((&keys.table[..], buckets)), 4_000)])?.map(|merged| (merged.table, merged.buckets)))
+        };
+        let merged = crate::damaged::damaged(&keys.buckets, &[], 2, merged);
+        assert!(merged.all_refused(), "the buckets, merged: {}", merged.said());
+        // One bucket, as a reader has it of the store. No bytes are a
+        // bucket too, the one of no key: a table gives no bucket that
+        // length, and a reader asks the store for none.
+        let table = KeyTable::parse(&keys.table).unwrap();
+        let key = table.key(&ids[0]);
+        let bucket = &keys.buckets[table.bucket(key).start as usize..table.bucket(key).end as usize];
+        assert!(matches!(table.find(key, bucket).unwrap(), Found::Rows(_)));
+        let one = crate::damaged::damaged(bucket, &[], 3, |bucket| table.find(key, bucket));
+        assert!(one.refused > 0 && one.cut_and_read == [0] && one.changed_and_same.is_empty() && one.changed_and_other.is_empty() && one.stopped.is_empty(), "one bucket: {}", one.said());
+    }
+
     #[test]
     fn every_id_is_found_with_its_rows_and_others_are_not() {
         let ids = file(200_000, 30_000, 1);

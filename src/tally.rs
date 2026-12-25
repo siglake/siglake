@@ -569,6 +569,14 @@ mod tests {
         assert!(Tally::parse(&frame[..5]).is_err());
     }
 
+    /// A tally read back damaged: cut short or with a bit changed it is
+    /// refused, and never read as another tally.
+    #[test]
+    fn a_tally_cut_short_or_changed_is_refused() {
+        let read = crate::damaged::damaged(&tally().frame().unwrap(), &[], 4, Tally::parse);
+        assert!(read.all_refused(), "{}", read.said());
+    }
+
     #[test]
     fn a_question_is_asked_of_sets_and_counted_by_file() {
         let tally = tally();
