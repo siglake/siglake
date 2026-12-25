@@ -100,13 +100,13 @@
   is made of: sources that all say the same long strings make one row group,
   and are counted as a few. 30 million rows of 50,000 pods
   with 16,000 bytes each, merged until nothing more was taken (`siglake
-  merge --target-rows 40000000`), were three files of 702, 983 and 134 small
-  row groups, and of 832, 945 and 125 again, the first two of each named
-  full; 1.0.2 made one file of 112 row groups, 126.7 and 128.5 bytes a row
-  for 30.5 and 31.1. A reader asked by sixteen at once counts one pod's rows
-  in such files 750 and 668 times a second, for 2,183 and 1,933 of 1.0.2's
-  file, and answers every column of the latest 100 rows 495 and 470 times a
-  second for 3 and 1. A file merged by an earlier release stays as it is.
+  merge --target-rows 40000000`), were three files of 741, 956 and 235 small
+  row groups, and of 722, 973 and 56 again, the first two of each named
+  full; 1.0.2 made one file of 112 and of 111 row groups, 130.7 and 125.5
+  bytes a row for 31.7 and 30.1. A reader asked by sixteen at once counts one
+  pod's rows in such files 733 and 830 times a second, for 1,906 and 2,175 of
+  1.0.2's file, and answers every column of the latest 100 rows 593 and 405
+  times a second for 1 and 2. A file merged by an earlier release stays as it is.
 - **A name that a request says once is held once until it is in the file.** In
   the tables of logs, traces and metrics a batch kept a resource's and a
   scope's attributes once, and copied into every row the service's name, the

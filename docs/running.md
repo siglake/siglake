@@ -2875,13 +2875,13 @@ nothing more, twice (questions a second by sixteen at once):
 
 | | 1.0.2's merge | this release's |
 |---|---|---|
-| files; small row groups | one of 112 row groups, none small | three: 702 and 983 (both named `-full`) and 134; then 832 and 945 (`-full`) and 125 |
-| bytes of file a row | 126.7; 128.5 | 30.5; 31.1 |
-| the merge, and its processor | 106 s, 185 s; 104 s, 192 s | 96 s, 168 s; 91 s, 171 s |
-| a pod's rows, counted | 2,183; 1,933 | 750; 668 |
-| the latest 20 rows of a pod | 1,872; 1,641 | 2,523; 2,110 |
-| every column of the latest 100 rows | 3; 1 | 495; 470 |
-| the most the reader held | 13.3 GiB; 3.9 | 1.1 GiB; 1.1 |
+| files; small row groups | one of 112 row groups, none small; one of 111 | three: 741 and 956 (both named `-full`) and 235; then 722 and 973 (`-full`) and 56 |
+| bytes of file a row | 130.7; 125.5 | 31.7; 30.1 |
+| the merge, and its processor | 113 s, 189 s; 109 s, 202 s | 102 s, 172 s; 91 s, 169 s |
+| a pod's rows, counted | 1,906; 2,175 | 733; 830 |
+| the latest 20 rows of a pod | 1,648; 1,876 | 2,367; 2,577 |
+| every column of the latest 100 rows | 1; 2 | 593; 405 |
+| the most the reader held | 4.0 GiB; 3.5 | 1.1 GiB; 1.0 |
 
 The answers were the same. A larger
 `--dictionary-page-mib` makes fewer of them. Where every row carries a long
