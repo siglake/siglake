@@ -1197,7 +1197,7 @@ For `siglake ingest`:
 | `--merge-fold-room-mib` | 8192, or half of the scratch disk where that is less; an eighth of the memory the process may use where the scratch place is in memory | What the folds of the process may have put by at one time. Less makes more files of a day, which are merged after; late rows that come to more than eight times this (64 GiB at the least) with every value written out, and to more than 64 times what they are stored, are not folded: see "Rows that come late". |
 | `--merge-keep-mb` | 4096 where the process may use 32 GiB or more; less below that | The most MiB of committed files kept in memory until their commit is merged, so that a merge reads nothing back from the store; the files a merge under way has taken are counted among them until it ends. Files that wait for their commit are kept up to as much again, counted apart, so the two are twice this at the most. Past either a file is not kept (of the committed, the oldest go), and its merge reads it from the store. A server that merges nothing keeps none. Below 32 GiB the default is a sixteenth of what the process may use, or a quarter of what it has beyond 16 GiB where that is more (512 at 8 GiB, 1,024 at 16, 2,048 at 24, for a container's limit; a machine without one goes by the memory its kernel says, which is a little under what it is sold as): what that is for and what it costs is under "An ingest server in a small container". |
 | `--batch-mb` | 512, or a seventh of the memory the process may use for each worker where that is less, three workers counted at the least: 438 at 3 GiB a worker for three and more; for one or two 146 at 3 GiB, 292 at 6 and 438 at 9 | The MiB of requests, as OTLP, a worker's batch ends at, where its rows are not `--batch-rows` before that: at 438 rows of under 876 bytes are, at 146 rows of under 292. A batch of longer rows is held over four times while it is written. One worker in 3 GiB wrote rows of 940 bytes a tenth slower at 146 than at 438 (of words 93,582 a second for 102,943, of random letters 130,162 for 143,972), in two to two and a half times the files, and held 1.4 GiB for 2.2 and 1.9. |
-| `--ingest-memory-mb` | three quarters of the memory the process may use, less 16 for each worker; half of it at the least | The MiB that a server's requests, batches, files on their way and merges may hold together before its batches end sooner and wait for one another to be written, and its merges for them: see "An ingest server in a small container". While less is held it changes nothing. 0: each part has its own bound and there is none for all. |
+| `--ingest-memory-mb` | three quarters of the memory the process may use, less 16 for each worker; half of it at the least | The MiB that a server's requests, batches, files on their way and merges may hold together before its batches end sooner and wait for one another to be written, and its merges for them, ten seconds at the most: a target, not a bound; see "An ingest server in a small container". While less is held it changes nothing. 0: each part has its own bound and there is none for all. |
 | `--max-uploads-mb` | 4096, or an eighth of the memory the process may use where that is less | The most MiB of files on their way to the store at one time, of all the tables of a server together, beside how many are being sent, which is 32 for each table (one that waits to be tried again is not among them). A worker whose file finds no room waits. A file larger than this goes by itself. A file that its store refuses is tried until it is taken, and keeps its room: `--refused-uploads-mb` is what a table refused so may have of it. |
 | `--refused-uploads-mb` | a quarter of `--max-uploads-mb` | Once the store has taken none of a table's files for five seconds, refusing them, or for thirty without an answer (ten, where as many of its files as may be sent at once are), requests for that table are answered 429 while more MiB of files than this are on their way, those of every table together. 0: they are taken for as long as there is room for any request, and the server's other tables come to wait with that one. See "When the store fails". |
 | `--max-uncommitted-mb` | half of the disk the log is on | How much of the log may be behind rows written to the store and not yet committed to their tables. While commits cannot be made (the catalog away, the store refusing) a server goes on taking rows into its log; past this much its requests wait until commits are made again, so that the log's disk is not filled. Without a log, 65536. |
@@ -2233,8 +2233,8 @@ MiB/s): it is not set unless you set it.
 
 ### An ingest server in a small container
 
-What an ingest server holds is counted in one place, and held to three quarters
-of the memory the process may use less 16 MiB for each worker
+What an ingest server holds is counted in one place, against a target of three
+quarters of the memory the process may use less 16 MiB for each worker
 (`--ingest-memory-mb`): the requests that wait for a batch, the batches of all
 its tables, each with the three times its rows that writing it takes beside, the
 files on their way to the store and those kept for a merge, and what the merges
@@ -2330,9 +2330,16 @@ after 1.0 and 47.5 s), where at the default they went on. One request that
 is much more in its columns than it was sent as ("A request that is more
 than one file"), a batch of one row of a hundred megabytes, or a merge of files with
 very long strings may need more than the quarter that is left by themselves.
-And it is of the process's own memory: a sidecar in the same container, or a
-log on a file system in memory, is to be left room for by a smaller
-`--ingest-memory-mb`.
+
+`--ingest-memory-mb` is a target and not a bound. The batches give way to it,
+but a merge that has its turn waits for room in it for 10 s at the most, and
+then goes ahead, so the process may hold more than it is told. Told 2,288 MiB
+in 8 GiB, a server of one worker (`--ingest-threads 2`) sent rows of letters
+by three tables held 4,314 MiB of its own at the most, and 3.4 to 4.4 GiB in
+other runs of the same, while its count said its merges needed up to
+6,308 MiB; every row was there once. So a smaller `--ingest-memory-mb` does
+not leave room in the same container for anything else: give a sidecar a
+container of its own, and the log a disk, not a file system in memory.
 
 A server says at its start what it goes by:
 

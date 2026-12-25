@@ -43,13 +43,16 @@
   together. In a container of 3 GiB a server of one worker was ended by the
   kernel 2 s after logs, traces and metrics were sent to it at full pace
   together, and after 49 s of one busy table with twenty quiet ones beside it.
-  Now `--ingest-memory-mb` holds them together: three quarters of the memory
+  Now `--ingest-memory-mb` counts them together: three quarters of the memory
   the process may use, less 16 MiB for each worker, unless told, and 0 for no
   such bound. Where they come to more, a batch ends sooner, one waits for
   another to be written, no more workers join for a table that has one, no file
-  is kept in memory for its merge, and a merge waits for up to ten seconds. The
-  allocator's own is counted with it, and given back while memory is short; so
-  is what merges put by where `--scratch-dir` is in memory, as `/tmp` is on
+  is kept in memory for its merge, and a merge waits for up to ten seconds
+  for room, and then goes ahead: the number is a target, which the batches
+  give way to, and not a bound on the process. Told 2,288 MiB in 8 GiB, a
+  server of one worker sent rows of letters held 3.4 to 4.4 GiB of its own.
+  The allocator's own is counted with it, and given back while memory is
+  short; so is what merges put by where `--scratch-dir` is in memory, as `/tmp` is on
   many systems, which a container is charged for and nothing counted. Both
   loads go on for as long as they are sent (two minutes here), with one, two,
   four and sixteen workers in the 3 GiB, and every row is there once ("An
