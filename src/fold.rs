@@ -155,15 +155,15 @@ impl Room {
         Room::of(ROOM.min(disk.map_or(u64::MAX, |bytes| bytes / 2)).min(if in_memory { memory / 8 } else { u64::MAX }))
     }
 
-    /// What is free now where rows are put by, as far as can be told: on
-    /// the disk of the server's log, what that leaves the log
+    /// What is free now in `dir`, where rows are put by, as far as can be
+    /// told: on the disk of the server's log, what that leaves the log
     /// ([`crate::merge::room_to_put_by`]).
-    fn free(&self) -> u64 {
+    fn free_in(&self, dir: Option<&std::path::Path>) -> u64 {
         #[cfg(test)]
         if self.free.load(Relaxed) < u64::MAX {
             return self.free.load(Relaxed);
         }
-        scratch().and_then(crate::merge::room_to_put_by).unwrap_or(u64::MAX)
+        dir.and_then(crate::merge::room_to_put_by).unwrap_or(u64::MAX)
     }
 
     /// What the rows of one fold may be in full.
@@ -665,20 +665,28 @@ pub(crate) async fn fold_files(store: &Store, sources: Vec<MergeSource>, shape: 
     // What says where they are comes to little beside them, but of few.
     let wanted = (whole / 3).max((whole + whole / 32 + (1 << 20)).min(PART)).min(how.room.most);
     let _room = how.room.take(wanted).await?;
-    // Others fill the disk too: some of what is free is left to them.
-    let free = how.room.free();
-    let put_by = wanted.min(free / 4 * 3);
-    if put_by < wanted.min(PART / 4) {
-        return Err(Crowded { wanted: wanted.min(PART / 4), free }.into());
-    }
-    // Given until the fold ends, where it is beside the server's log.
-    let _given = scratch().map(|dir| crate::merge::PutBy::given(dir, put_by));
+    let (put_by, _given) = put_by_in(&how.room, wanted, scratch())?;
     let read_bytes = Sizes::default().read_bytes.min(put_by as usize / 8);
     let file_bytes = Sizes::file_bytes_for(crate::metrics::memory_bytes());
     match fold_as(store, &sources, &footers, shape, column_stats, how, Sizes { put_by, read_bytes, file_bytes, ..Sizes::default() }).await {
         Err(err) if err.is::<Past>() => Err(TooLong { in_full, stored, most: put_by, one: true }.into()),
         done => done,
     }
+}
+
+/// What a fold that wants `wanted` puts by in `dir`: three quarters of what
+/// is free there at the most, for others fill the disk too, and the room
+/// given to it until it ends where `dir` is beside the server's log; put off
+/// ([`Crowded`]) where that is less than a part worth having. Looked at and
+/// given at once, as a merge's ([`crate::merge::taking`]).
+fn put_by_in(room: &Room, wanted: u64, dir: Option<&std::path::Path>) -> Result<(u64, Option<crate::merge::PutBy>)> {
+    let _taking = crate::merge::taking();
+    let free = room.free_in(dir);
+    let put_by = wanted.min(free / 4 * 3);
+    if put_by < wanted.min(PART / 4) {
+        return Err(Crowded { wanted: wanted.min(PART / 4), free }.into());
+    }
+    Ok((put_by, dir.map(|dir| crate::merge::PutBy::given(dir, put_by))))
 }
 
 /// The footers of a fold's sources.
@@ -1248,6 +1256,26 @@ mod tests {
             rows += read(&stored(&store, &file.path).await).num_rows();
         }
         assert_eq!((rows, files.iter().all(|file| std::path::Path::new(file.path.trim_start_matches("file://")).exists())), (2_020, true));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Beside the server's log, a fold takes three quarters at the most of
+    /// what the log leaves there, not of what is free, and is given it until
+    /// it ends.
+    #[test]
+    fn a_fold_beside_the_log_takes_of_what_the_log_leaves_and_is_given_it() {
+        let _alone = crate::merge::BESIDE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!("siglake-fold-beside-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_, free) = crate::wal::disk(&dir).unwrap();
+        // The log may come to half of what is free, and has none of it.
+        crate::merge::BESIDE_LOG_FOR.lock().unwrap().push((dir.clone(), free / 2, 0, Arc::new(crate::metrics::Metrics::default())));
+        let room = crate::merge::room_to_put_by(&dir).unwrap();
+        let (put_by, given) = put_by_in(&Room::of(ROOM), free, Some(&dir)).unwrap();
+        assert!(put_by <= room / 4 * 3 + (64 << 20), "{put_by} put by, of {room} that the log leaves and {free} free");
+        assert_eq!(given.as_ref().map(crate::merge::PutBy::bytes), Some(put_by));
+        drop(given);
+        crate::merge::BESIDE_LOG_FOR.lock().unwrap().retain(|(beside, ..)| beside != &dir);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

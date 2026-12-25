@@ -1402,11 +1402,31 @@ static BESIDE_LOG: std::sync::Mutex<Option<BesideLog>> = std::sync::Mutex::new(N
 /// [`BESIDE_LOG`] says of it, so that no other test's are.
 #[cfg(test)]
 #[allow(clippy::type_complexity)]
-static BESIDE_LOG_FOR: std::sync::Mutex<Vec<(std::path::PathBuf, u64, u64, std::sync::Arc<crate::metrics::Metrics>)>> = std::sync::Mutex::new(Vec::new());
+pub(crate) static BESIDE_LOG_FOR: std::sync::Mutex<Vec<(std::path::PathBuf, u64, u64, std::sync::Arc<crate::metrics::Metrics>)>> = std::sync::Mutex::new(Vec::new());
+
+/// For the tests that look at what is given beside a log, which is the
+/// process's: one at a time.
+#[cfg(test)]
+pub(crate) static BESIDE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// What the merges and folds under way have been given of the room to put
 /// by beside a log ([`PutBy`]).
 static PUT_BY_GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Held from a look at the room to put by beside the log until what was
+/// taken of it is given ([`taking`]).
+static TAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Held while a merge or a fold looks at the room beside the log and is
+/// given what it takes of it, so that two do not both take the same room.
+pub(crate) fn taking() -> std::sync::MutexGuard<'static, ()> {
+    TAKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// For the tests: directories whose merges wait this long between their
+/// look at the room and the giving of it.
+#[cfg(test)]
+static PAUSE_AFTER_LOOK: std::sync::Mutex<Vec<(std::path::PathBuf, std::time::Duration)>> = std::sync::Mutex::new(Vec::new());
 
 /// Say that this process's log is in `log`, that the rows it has not yet
 /// committed may have `most` bytes of it behind them, and that the requests
@@ -1478,6 +1498,14 @@ impl PutBy {
     }
 }
 
+#[cfg(test)]
+impl PutBy {
+    /// What it was given.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.0
+    }
+}
+
 impl Drop for PutBy {
     fn drop(&mut self) {
         PUT_BY_GIVEN.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
@@ -1489,7 +1517,13 @@ impl Drop for PutBy {
 /// that room; or in memory where there is not, beside the log, counted.
 fn put_by_for(scratch: Option<&std::path::Path>, bytes: u64) -> (Option<&std::path::Path>, Option<PutBy>) {
     let Some(dir) = scratch else { return (None, None) };
-    match (room_to_put_by(dir), beside_log(dir)) {
+    let _taking = taking();
+    let room = room_to_put_by(dir);
+    #[cfg(test)]
+    if let Some((_, pause)) = PAUSE_AFTER_LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(paused, _)| dir.starts_with(paused)) {
+        std::thread::sleep(*pause);
+    }
+    match (room, beside_log(dir)) {
         (Some(room), Some((_, _, metrics))) if room < bytes => {
             if metrics.merges_put_by_in_memory.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
                 eprintln!(
@@ -6908,6 +6942,7 @@ pub(crate) mod tests {
     /// merges and folds under way were given of it is not given again.
     #[test]
     fn what_is_put_by_beside_the_log_leaves_the_log_its_room() {
+        let _alone = BESIDE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         use std::sync::atomic::Ordering::Relaxed;
         const GIB: u64 = 1 << 30;
         // 16 GiB, 6 free: the log may come to 8 and has 7; 1 is given.
@@ -6951,6 +6986,7 @@ pub(crate) mod tests {
     /// more than a sixteenth of its disk: the room keeps whichever is more.
     #[test]
     fn the_log_keeps_room_for_its_segments_in_no_batch_by_what_the_server_holds_of_requests() {
+        let _alone = BESIDE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         use std::sync::atomic::Ordering::Relaxed;
         const MIB: u64 = 1 << 20;
         // A disk of 16 GiB, 15,120 MiB free, the log's most 8,000 MiB and
@@ -6974,6 +7010,40 @@ pub(crate) mod tests {
         let (_, free) = crate::wal::disk(&dir).unwrap();
         let wanted = free.saturating_sub(disk / 8);
         assert!(room <= wanted + 64 * MIB, "{room} for {wanted}: the requests' room was not kept");
+        BESIDE_LOG_FOR.lock().unwrap().retain(|(beside, ..)| beside != &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two merges that look at the room beside the log at once do not both
+    /// take what only one of them may: the second looks once the first has
+    /// been given its part.
+    #[test]
+    fn two_merges_do_not_both_take_the_room_beside_the_log_that_one_may() {
+        let _alone = BESIDE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!("siglake-beside-two-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        BESIDE_LOG_FOR.lock().unwrap().push((dir.clone(), 0, 0, metrics.clone()));
+        PAUSE_AFTER_LOOK.lock().unwrap().push((dir.clone(), std::time::Duration::from_millis(300)));
+        let room = room_to_put_by(&dir).unwrap();
+        assert!(room > 1 << 20, "{room}");
+        let bytes = room / 10 * 6;
+        let on_disk: Vec<bool> = std::thread::scope(|scope| {
+            let takes: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let (at, given) = put_by_for(Some(&dir), bytes);
+                        // Held until both have taken theirs.
+                        std::thread::sleep(std::time::Duration::from_millis(700));
+                        drop(given);
+                        at.is_some()
+                    })
+                })
+                .collect();
+            takes.into_iter().map(|take| take.join().unwrap()).collect()
+        });
+        assert!(on_disk.iter().filter(|&&on| on).count() <= 1, "{on_disk:?}: both took {bytes} of {room}");
+        PAUSE_AFTER_LOOK.lock().unwrap().retain(|(paused, _)| paused != &dir);
         BESIDE_LOG_FOR.lock().unwrap().retain(|(beside, ..)| beside != &dir);
         std::fs::remove_dir_all(&dir).unwrap();
     }
