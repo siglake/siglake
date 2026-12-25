@@ -13,8 +13,8 @@
 //!    [`Door::asks`]). It is answered within [`GOOD_FOR`] of that time,
 //!    either way, and once while the reader runs and its clock goes forward:
 //!    what it answered it keeps in memory for twice as long by a clock of its
-//!    own. Started anew, or with its clock set back by more than that, it
-//!    may answer it once more; what it says then opens nothing, since a
+//!    own. Started anew, or with its clock set back by more than half a
+//!    minute, it may answer it once more; what it says then opens nothing, since a
 //!    request is let in by a proof that only the secret makes (step 3).
 //! 2. The reader that is asked says which reader it is and of which build,
 //!    with bytes of its own and a proof made over all of it and over the

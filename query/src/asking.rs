@@ -1080,7 +1080,7 @@ impl NoPart {
         // A reader refuses a request for a part by its length before it looks at what it bears,
         // and says nothing of that in its own log.
         if status == 413 {
-            return NoPart::of(Lacks::Version, "it takes no request for a part as long as this one, 413: the readers of a deployment are to be told one --max-question-bytes");
+            return NoPart::of(Lacks::Version, "it, or a proxy in front of it, takes no request for a part as long as this one, 413: the readers of a deployment are to be told one --max-question-bytes, and a proxy in front of a reader is to take a body of as much and a quarter of a mebibyte more");
         }
         if status == 411 {
             return NoPart::of(Lacks::Version, "it was not told how long the request is, 411: what stands between the two readers is to hand on content-length");

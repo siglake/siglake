@@ -55,8 +55,9 @@
 # itself, take the room that the readers' requests need, and hold replies
 # back: it changes no answer, and costs time. Where others can do that on the
 # cluster's network, what goes between the pods has to be encrypted, by the
-# network plugin or by a mesh with TLS on both sides, or closed to them by a
-# rule. This component brings neither.
+# network plugin or by a mesh with TLS on both sides. A rule of who may reach
+# the pods cannot stand in for that, as the next lines say. This component
+# brings no encryption.
 #
 # Why it ships no NetworkPolicy: a policy tells pods and ports apart and not
 # paths, and the readers ask each other at /peer on port 7280, where they
