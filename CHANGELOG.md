@@ -3434,6 +3434,40 @@
   four senders of bodies of 60 MiB in six of seven ways of packing them.
   Planned for 1.0.3; a smaller `--max-decompressed-mb` is what bounds it
   until then.
+- **What a reader holds of questions that are still arriving, bounded.** A
+  reader keeps the body of a question as it arrives, up to
+  `--max-question-bytes` (1 MiB), with no limit of time on one that comes
+  slowly or never ends and no bound on how many arrive at once. 1.0.1 does
+  the same. Connections that each sent nearly a MiB to `/api/v1/sql` and kept
+  the last of it back ended a reader of 8 GiB without tokens at 5,436 to
+  5,451 of them in three runs, and one of 1.0.1 at 5,336 to 5,473 (the
+  published programs of this release's last candidate and of 1.0.1, over
+  HTTP/1.1), some 1.5 MiB held for each. In the candidate it is so at
+  `/api/v1/explain` and at `/mcp`, which 1.0.1 has not, as at `/api/v1/sql`:
+  2,500 such connections held 4.0 to 4.1 GiB at each. A body stopped after
+  its first byte, one sent a byte a second and headers that never ended were
+  all still open after 60 s.
+
+  Where a reader has tokens, a body is kept only of a request whose token may
+  ask. In both programs 2,500 requests at `/api/v1/sql` with no token, with
+  one the reader does not know and with one that may only send were refused
+  (401, 401 and 403) before the body was read, and held nothing; with one
+  that may ask, of whichever workspace, they held 4.0 to 4.3 GiB. A reader
+  without tokens can be held so by whoever reaches its address.
+
+  `--max-questions` and `--questions-memory-mib` do not bound it, since they
+  count a question once its body is read: at 1 and 64 the candidate held 6.4
+  GiB for 4,000 connections. What helps until it is mended: tokens; and
+  something before the reader that takes a question whole before it hands it
+  on, and bounds how many it takes at once and for how long (advice, and not
+  run here). Have it count questions and not connections, since one
+  connection of HTTP/2 may carry 100. Where questions are short, a smaller
+  `--max-question-bytes` has each hold less: a body that says it is longer is
+  refused (413) and not kept, at `/mcp` one that is longer by more than 16
+  KiB. A smaller limit of open files bounds it over HTTP/1.1 alone, and new
+  connections then wait, a health check's among them: at 1,024 the candidate
+  held 1.7 GiB at the most and at 4,096 6.5 GiB, and was not ended. Planned
+  for 1.0.3.
 - **A question may still end a reader, or hold it for long, that the bounds on
   planning let through.** They reckon by how a question is written ("What a
   question may take" in
