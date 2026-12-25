@@ -468,9 +468,15 @@ impl Call {
 
 /// The rows of `rows` that take `branch` of `case`, `None` for its `else`: each
 /// condition is of those that no condition before it took, as the case has it.
-/// None where a condition cannot be worked out.
+/// None where a condition cannot be worked out, and where one calls a function
+/// that is reckoned: it would be made of all the rows here at once, which is
+/// what giving them a few at a time is for.
 fn taken_by(case: &Arc<dyn PhysicalExpr>, branch: Option<usize>, rows: &RecordBatch) -> Option<RecordBatch> {
     let case = case.downcast_ref::<CaseExpr>()?;
+    let reckoned = |expr: &Arc<dyn PhysicalExpr>| expr.exists(|part| Ok(crate::reckoned::is_reckoned(part))).unwrap_or(true);
+    if case.expr().is_some_and(reckoned) || case.when_then_expr().iter().any(|(when, _)| reckoned(when)) {
+        return None;
+    }
     let of = |expr: &Arc<dyn PhysicalExpr>, rows: &RecordBatch| expr.evaluate(rows).and_then(|value| value.into_array(rows.num_rows())).ok();
     let (mut left, mut base) = (rows.clone(), match case.expr() {
         Some(base) => Some(of(base, rows)?),
@@ -977,6 +983,27 @@ mod tests {
         for sql in ["select case when value < 0 then repeat('x', 3000000000) else 'none' end as s from range(0, 3)", "select case when count(*) < 0 then length(repeat('x', 3000000000)) else count(*) end as n from range(0, 3)"] {
             let got = rows(sql, &left, 1).await.0.unwrap_or_else(|why| panic!("{sql}: {why}"));
             assert_eq!(whole(&got), whole(&plain(sql).await), "{sql}");
+        }
+    }
+
+    /// A `case` whose condition calls one that makes much is not worked out to
+    /// find the rows of a branch, which would make that call of all the rows at
+    /// once: the call in the branch is reckoned for all of them, as of no `case`.
+    #[tokio::test]
+    async fn a_case_whose_condition_makes_much_is_not_worked_out_for_its_branches() {
+        // 75 MB of the condition's texts of the 5,000 rows, 16 KB of each.
+        let left = left(40, 1);
+        for sql in [
+            "select case when length(repeat(cast(value as varchar), 4000)) > 1 then repeat(cast(value as varchar), 100) else 'y' end as s from range(0, 5000)",
+            "select case length(repeat(cast(value as varchar), 4000)) when 0 then 'y' else repeat(cast(value as varchar), 100) end as s from range(0, 5000)",
+            // One that only puts together what it is given, beside a long text.
+            "select case when length(concat(cast(value as varchar), repeat('x', 16000))) > 1 then repeat(cast(value as varchar), 100) else 'y' end as s from range(0, 5000)",
+        ] {
+            let (got, plan) = rows(sql, &left, 1).await;
+            assert!(plan.contains("FewRows"), "{plan}");
+            assert_eq!(whole(&got.unwrap()), whole(&plain(sql).await), "{sql}");
+            // Nor was any of it asked for, and refused, to find those rows.
+            assert_eq!((left.promised(), left.refused()), (0, 0), "{sql}");
         }
     }
 

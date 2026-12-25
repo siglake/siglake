@@ -257,6 +257,12 @@ pub(crate) fn makes_more(expr: &Arc<dyn PhysicalExpr>) -> Option<&ScalarFunction
     expr.downcast_ref::<ScalarFunctionExpr>().filter(|call| call.fun().inner().is::<Reckoned>() && !AS_MUCH.contains(&call.fun().name()))
 }
 
+/// Whether `expr` is a call that is reckoned before it is made: of any of
+/// [`TOLD`] and [`GROW`], and of `a || b` where it is.
+pub(crate) fn is_reckoned(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.downcast_ref::<ScalarFunctionExpr>().is_some_and(|call| call.fun().inner().is::<Reckoned>() || call.fun().inner().is::<Joined>())
+}
+
 /// The bytes that such a call makes of all of `rows`: what it is given is
 /// worked out for it. 0 where that fails, which whoever makes it will find.
 pub(crate) fn makes(call: &ScalarFunctionExpr, rows: &RecordBatch) -> u64 {

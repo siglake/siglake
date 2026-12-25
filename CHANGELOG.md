@@ -18,8 +18,9 @@
     `encode`, `replace`, `regexp_replace` and `translate`. How much it will be
     is reckoned from what the function is given, and of a constant from how
     often a plan was seen to hold one; of one in a branch of a `case`, for the
-    rows that take that branch. `a || b` is reckoned so only in a question that
-    also calls one of these or writes out a text of 64 KiB or more. One value of
+    rows that take that branch, unless a condition of the `case` calls one of
+    these. `a || b` is reckoned so only in a question that also calls one of
+    these or writes out a text of 64 KiB or more. One value of
     more than a fifth of the reader's memory is refused as the asker's (400;
     `--longest-value-mib`), and what the reader has not left at that moment is
     refused for memory (507). Of 546 questions made to take much, 320 ended a
