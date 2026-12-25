@@ -2802,9 +2802,10 @@ mod tests {
         assert_eq!(calls(), before, "{why}");
     }
 
-    /// One refused after the last rule of its planning is not run: a function
-    /// that counts the batches it is called for is called for none. Were it
-    /// run, it would be refused when its rows were all made.
+    /// One refused by the last rule of its planning, after which none asks
+    /// whether it still is, is not run: a function that counts the batches it
+    /// is called for is called for none. (The rules are gone through once
+    /// here: where they are gone through again, it is refused there.)
     #[tokio::test(flavor = "multi_thread")]
     async fn a_question_refused_after_its_plan_is_made_is_not_run() {
         let called = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -2819,13 +2820,16 @@ mod tests {
         let counted = datafusion::logical_expr::create_udf("counted", vec![int.clone()], int, datafusion::logical_expr::Volatility::Volatile, Arc::new(counted));
         let sql = "select counted(value) as v from range(0, 3)";
         let calls = || called.load(std::sync::atomic::Ordering::SeqCst);
-        let engine = Engine::with_catalog(&[], &Options { memory_watch: false, ..Options::default() }, None).unwrap();
-        engine.ctx.register_udf(counted.clone());
-        engine.run(sql).await.unwrap();
+        let once = || {
+            let engine = Engine::with_catalog(&[], &Options { memory_watch: false, ..Options::default() }, None).unwrap();
+            engine.ctx.register_udf(counted.clone());
+            engine.ctx.state_ref().write().config_mut().options_mut().optimizer.max_passes = 1;
+            engine
+        };
+        once().run(sql).await.unwrap();
         assert!(calls() > 0);
         let before = calls();
-        let engine = Engine::with_catalog(&[], &Options { memory_watch: false, ..Options::default() }, None).unwrap();
-        engine.ctx.register_udf(counted);
+        let engine = once();
         engine.ctx.add_optimizer_rule(Arc::new(Last(Arc::default(), true)));
         match engine.run_within(sql, Within::default()).await {
             Err(Unanswered::Memory(why)) => assert!(why.to_string().contains("refused by the last rule"), "{why}"),
