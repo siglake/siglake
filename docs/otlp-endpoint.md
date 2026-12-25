@@ -423,7 +423,11 @@ up without knowing what became of it.
 A request for a table whose files the store refuses, while as much of them
 waits as may (`--refused-uploads-mb`), is refused with 429 as well, at once
 and with `Retry-After: 5`: a server holds up no other table for one that
-cannot be stored.
+cannot be stored, and the others go on. Several refused at once take some of
+their pace: with ten tables of twelve refused, two tables sent 40,000
+records a second were answered 36,300 a second each, never more than 5 s
+without new rows, and a larger `--max-uploads-mb` gives them all of it, for
+memory ("When the store fails" in [running.md](running.md)).
 
 It is 429 and not 503 because the server is well and is asking its senders
 to slow down, where the other refusals for now are of a server that cannot

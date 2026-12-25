@@ -3756,8 +3756,9 @@ request the client has given up on.
   them is taken: 256 MiB of files with 8 GiB, which are some gigabytes of
   requests, so a table that is sent little goes on for hours. The other tables
   go on as they were. What the refused one had taken is written into files and
-  waits, all but the last quarter of the room, which is left to the others;
-  every row that was answered 200 is in the log. When the store takes a file
+  waits, all but the last quarter of the room, which is left to the others
+  from the first of its files that the store refuses; every row that was
+  answered 200 is in the log. When the store takes a file
   again, all that waits is stored and committed, and its requests are taken,
   which is within five seconds. The table is not closed for want of requests
   meanwhile. With two workers in 8 GiB, two tables were sent 40,000 records a
@@ -3770,6 +3771,23 @@ request the client has given up on.
   its workers stood still behind them, its requests then took all the memory
   there is for requests, and those of the other tables waited, were answered
   429 and came to an eighth of their pace within a minute.
+  **Several tables refused at once** still take some of the others' pace,
+  with the room as it is by default: in the five seconds before any of them
+  is told apart, files of each go out and wait, and the room for the others
+  is its last quarter. Four workers in 8 GiB (`--max-uploads-mb` 1,024 there),
+  two tables sent 40,000 records a second each, 90 s of refusals; records a
+  second answered for each of the two, and the longest either had no new
+  rows:
+
+  | refused at once | the default | `--max-uploads-mb 3072` |
+  |---|---|---|
+  | five tables of seven | 37,949 and 38,082; 5 s | 39,877 and 39,877; 10 s |
+  | ten tables of twelve | 36,324 and 36,368; 5 s | 39,787 and 39,787; 5 s |
+
+  The larger room is memory: the server held 7,599 and 7,538 MiB at the most
+  with it, for 6,306 and 6,752 by default. Every row was there once in each.
+  Where several tables of one server may be refused together, give it that
+  room and the memory for it.
 
 `SIGLAKE_STORE_FAULTS` puts such failures into a program's store, to see
 this: `put=0.02,put-after=0.02,get=0.02,get-body=0.01,list=0.05,delete=0.1,stall=0.01,stall-ms=2000`

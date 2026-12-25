@@ -1691,7 +1691,10 @@ const WAITED_FOR_AFTER: Duration = if cfg!(test) { Duration::from_millis(600) } 
 /// its senders are told to send again ([`Refused::no_more`]), before
 /// anything of a request is taken. What it had taken by then is still
 /// written into files and waits, all but the last quarter of the room, which
-/// its workers leave to the others ([`Uploader::submit`]).
+/// its workers leave to the others ([`Uploader::submit`]). They leave it from
+/// the first refusal of one of its files, before the table is known to be
+/// refused: ten tables of twelve whose store refused them had filled all the
+/// room in that time, and the other two had no new row for 55 s.
 pub struct Refused {
     /// The table, as the log names it.
     table: String,
@@ -1703,13 +1706,16 @@ pub struct Refused {
     since: Mutex<(usize, tokio::time::Instant)>,
     /// Whether the store refuses them.
     is: tokio::sync::watch::Sender<bool>,
+    /// Whether they leave the others the last quarter of the room: from the
+    /// first that the store refuses until it takes one.
+    held_back: tokio::sync::watch::Sender<bool>,
     /// Whether the log says that the table's senders are told no more.
     said: std::sync::atomic::AtomicBool,
 }
 
 impl Refused {
     pub(crate) fn new(table: String, metrics: Arc<Metrics>, waiting: Arc<Waiting>) -> Arc<Refused> {
-        Arc::new(Refused { table, metrics, waiting, since: Mutex::new((0, tokio::time::Instant::now())), is: tokio::sync::watch::Sender::new(false), said: Default::default() })
+        Arc::new(Refused { table, metrics, waiting, since: Mutex::new((0, tokio::time::Instant::now())), is: tokio::sync::watch::Sender::new(false), held_back: tokio::sync::watch::Sender::new(false), said: Default::default() })
     }
 
     fn since(&self) -> std::sync::MutexGuard<'_, (usize, tokio::time::Instant)> {
@@ -1734,6 +1740,7 @@ impl Refused {
     fn taken(&self) {
         let mut since = self.since();
         *since = (since.0.saturating_sub(1), tokio::time::Instant::now());
+        self.held_back.send_if_modified(std::mem::take);
         if self.is.send_if_modified(std::mem::take) {
             self.metrics.tables_refused_by_store.fetch_sub(1, Relaxed);
             eprintln!(
@@ -1746,6 +1753,7 @@ impl Refused {
 
     /// The store has refused one.
     fn failed(&self, why: &anyhow::Error) {
+        self.held_back.send_if_modified(|held_back| !std::mem::replace(held_back, true));
         self.not_taken(REFUSED_AFTER, || format!("The last try: {why:#}"));
     }
 
@@ -1767,6 +1775,7 @@ impl Refused {
         if since.0 == 0 || long < after {
             return;
         }
+        self.held_back.send_if_modified(|held_back| !std::mem::replace(held_back, true));
         if self.is.send_if_modified(|is| !std::mem::replace(is, true)) {
             self.metrics.tables_refused_by_store.fetch_add(1, Relaxed);
             let then = match self.waiting.refused {
@@ -1794,6 +1803,14 @@ impl Refused {
         self.waiting.under_way.clone().try_acquire_many_owned(mib).expect("the room")
     }
 
+    /// As a store that has refused one file of the table leaves it, and no
+    /// more yet: for a test.
+    #[cfg(test)]
+    pub(crate) fn refused_once_for_tests(&self) {
+        self.sent();
+        self.failed(&anyhow::anyhow!("403"));
+    }
+
     /// And as one that has taken them.
     #[cfg(test)]
     pub(crate) fn taken_for_tests(&self) {
@@ -1815,11 +1832,11 @@ impl Refused {
     }
 
     /// Waits until a file of `permits` MiB of the table may go for the room
-    /// there is: at once, but where the store refuses the table's files and
-    /// no more than the last quarter would be left. That is the other
-    /// tables'.
+    /// there is: at once, but where the store has refused the table's files
+    /// ([`Refused::held_back`]) and no more than the last quarter would be
+    /// left. That is the other tables'.
     async fn leaves_room(&self, permits: u32) {
-        let mut is = self.is.subscribe();
+        let mut is = self.held_back.subscribe();
         let most = self.waiting.most_under_way - self.waiting.most_under_way / 4;
         while *is.borrow_and_update() && self.waiting.on_their_way() + permits > most && self.since().0 > 0 {
             let _ = tokio::time::timeout(Duration::from_millis(100), is.changed()).await;
@@ -1947,7 +1964,7 @@ impl Uploader {
     /// ends, for it to be counted out of the server's workers meanwhile.
     async fn room(&self, bytes: usize, aside: &dyn Fn(bool)) -> OwnedSemaphorePermit {
         let permits = self.waiting.permits(bytes);
-        let mut is = self.refused.is.subscribe();
+        let mut is = self.refused.held_back.subscribe();
         loop {
             if *is.borrow_and_update() {
                 aside(true);
@@ -5147,6 +5164,49 @@ pub(crate) mod tests {
         assert_eq!(metrics.uncommitted_kept_bytes.load(Relaxed), 1000);
         drop((one, other));
         assert_eq!(metrics.uncommitted_kept_bytes.load(Relaxed), 0);
+    }
+
+    /// A table leaves the other tables the last quarter of the room from the
+    /// first refusal of one of its files, before it is known to be refused,
+    /// and has all of it again once the store takes one.
+    #[test]
+    fn a_table_leaves_the_others_their_room_from_the_first_refusal_of_its_files() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let metrics = Arc::new(Metrics::default());
+        let waiting = Waiting::new(1 << 10, 0, 16);
+        let (store, _) = Sent::over(u64::MAX);
+        let (done, stored) = flume::unbounded();
+        let uploader = Arc::new(Uploader::new(rt.handle().clone(), Some(store), &UploadOptions::default(), metrics.clone(), done, waiting.clone()));
+        let one = arrow::array::RecordBatch::try_from_iter([("a", Arc::new(arrow::array::Int64Array::from(vec![1])) as arrow::array::ArrayRef)]).unwrap();
+        let metadata = crate::parquet_out::encode(&one, &parquet::file::properties::WriterProperties::new(), 0, Vec::new()).unwrap().metadata;
+        let job = FileJob {
+            relative_path: "data/0.parquet".to_string(),
+            bytes: Bytes::from(vec![0u8; 1 << 20]),
+            sidecar: None,
+            summary: None,
+            metadata,
+            rows: 1,
+            min_ts_ns: 0,
+            max_ts_ns: 0,
+            day: None,
+            tokens: BatchTokens::new(Vec::new(), 1, None),
+        };
+        // Twelve MiB of the other tables' files are on their way, and the
+        // store has refused one of the table's.
+        let others = waiting.on_their_way_for_tests(12);
+        uploader.refused().refused_once_for_tests();
+        assert!(!uploader.refused().is());
+        let handed = {
+            let uploader = uploader.clone();
+            std::thread::spawn(move || uploader.submit(job, &|_| {}, &mut || {}))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        let waited = !handed.is_finished();
+        uploader.refused().taken_for_tests();
+        handed.join().unwrap();
+        assert_eq!(stored.recv_timeout(Duration::from_secs(60)).expect("the table's file").relative_path, "data/0.parquet");
+        assert!(waited, "the table's file took the last quarter of the room");
+        drop(others);
     }
 
     /// A table whose files the store refuses has as many of them waiting as

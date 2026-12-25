@@ -18,11 +18,18 @@
   Now a table of which the store has taken nothing for five seconds is told
   apart: its requests are answered 429 once files of a quarter of
   `--max-uploads-mb` wait for the store (`--refused-uploads-mb`; 0 never to),
-  its workers leave the last quarter of that room to the others, its uploads
-  have turns of their own, and no table's log segments wait for another's.
-  When the store takes files again, all that was taken is committed, once
-  ("When the store fails" in docs/running.md). New in `/metrics`:
-  `siglake_tables_refused_by_store` and `siglake_refused_store`.
+  its uploads have turns of their own, and no table's log segments wait for
+  another's. From the first file of it that the store refuses, its workers
+  leave the last quarter of that room to the others. When the store takes
+  files again, all that was taken is committed, once ("When the store fails"
+  in docs/running.md). New in `/metrics`: `siglake_tables_refused_by_store`
+  and `siglake_refused_store`. **Open:** several tables refused at once still
+  take some of the others' pace. With ten tables of twelve refused for 90 s,
+  four workers in 8 GiB, the other two, sent 40,000 records a second each,
+  were answered 36,324 and 36,368 a second, never more than 5 s without new
+  rows; with five of seven, 37,949 and 38,082. A larger
+  room holds it, for memory: with `--max-uploads-mb 3072`, 39,787 and 39,877
+  a second, and the server held 7,599 MiB at the most for 6,752.
 - **What an ingest server holds is counted in one place, and its batches end
   sooner where that is as much as it may hold.** In every release until now the
   requests that wait, each table's batches, the files on their way to the store
