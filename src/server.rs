@@ -3360,9 +3360,12 @@ pub fn run_serve(mut args: ServeArgs) -> Result<()> {
         args.engine.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB)
     );
     let metrics = Arc::new(Metrics::default());
-    // What merges and folds put by on the log's disk leaves the log its room.
+    // What merges and folds put by on the log's disk leaves the log its room:
+    // what its rows not yet committed may have behind them, and what its
+    // requests in no batch yet may come to, as `begin` holds them.
     if let Some(dir) = args.wal() {
-        crate::merge::set_beside_log(dir, (args.engine.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB) as u64) << 20, metrics.clone());
+        let requests = requests_budget_mib(args.ingest_threads.max(1), args.engine.workers, args.segment_mb, args.max_segments, crate::metrics::memory_and_whence().0);
+        crate::merge::set_beside_log(dir, (args.engine.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB) as u64) << 20, (requests as u64) << 20, metrics.clone());
     }
     let (engine, tables, shards) = begin(&args, &metrics)?;
     let threads = shards.len();
