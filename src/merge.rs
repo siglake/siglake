@@ -4548,11 +4548,14 @@ fn terms_by_heap<'a>(mut segments: Vec<Segment<'a>>, in_store: bool, positions: 
         let (mut count, mut last) = (0u32, 0u32);
         for &place in &by_term.those {
             let segment = &mut segments[place];
-            count += segment.append_rows(&mut postings, &mut last)?;
-            if positions {
-                segment.positions(&mut gathered)?;
-            }
-            segment.advance()?;
+            let mut take = || -> Result<()> {
+                count += segment.append_rows(&mut postings, &mut last)?;
+                if positions {
+                    segment.positions(&mut gathered)?;
+                }
+                segment.advance()
+            };
+            take().with_context(|| segment.read())?;
         }
         by_term.settle(&segments);
         let held = if positions { Some(gathered.finish(&term, builder, carried_bytes)?) } else { None };
@@ -7257,10 +7260,15 @@ pub(crate) mod tests {
     /// changed there by `damage`, merged at hand, read by their ends and
     /// read whole: what each ends with, and that nothing was stored.
     async fn refusals(set: &str, what: &str, damage: impl Fn(&mut Vec<u8>)) -> Vec<String> {
+        refusals_in(set, what, 1 << 20, damage).await
+    }
+
+    /// The same, of sources in row groups of `rows`.
+    async fn refusals_in(set: &str, what: &str, rows: usize, damage: impl Fn(&mut Vec<u8>)) -> Vec<String> {
         let dir = std::env::temp_dir().join(format!("siglake-merge-refusals-{}", uuid::Uuid::now_v7().simple()));
         let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
         let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
-        let mut sources: Vec<Source> = (0..3).map(|i| source(&attributed(i * 3000, 3000), set)).collect();
+        let mut sources: Vec<Source> = (0..3).map(|i| source_of_groups(&attributed(i * 3000, 3000), set, rows)).collect();
         for (i, source) in sources.iter_mut().enumerate() {
             let mut sidecar = source.index.clone().unwrap().to_vec();
             if i == 1 {
@@ -7368,6 +7376,34 @@ pub(crate) mod tests {
                 assert!(said.contains("index/s1.puffin"), "{eighth} eighths on: {said}");
             }
         }
+    }
+
+    /// The same of a merge by the heap ([`terms_by_heap`]), as one of more
+    /// row groups than [`HEAP_FROM`] goes: anywhere in the terms of an
+    /// index and what they list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_merge_by_the_heap_that_meets_a_damaged_index_says_which() {
+        let set = "time-buckets,group-counts,seg3,positions,fields,minutes,attributes";
+        let within = |file: &[u8], part: &[u8]| part.as_ptr() as usize - file.as_ptr() as usize;
+        let trailer_at = |file: &[u8]| {
+            let (_, blob) = index::puffin_blob(file).unwrap();
+            within(file, blob) + blob.len() - TRAILER_LEN
+        };
+        // Three sources of three row groups each.
+        assert!(!walked(9));
+        let mut unnamed = Vec::new();
+        for eighth in 1..8 {
+            let damage = |file: &mut Vec<u8>| {
+                let at = within(file, index::puffin_blob(file).unwrap().1) + (trailer_at(file) - within(file, index::puffin_blob(file).unwrap().1)) * eighth / 8;
+                file[at] ^= 1;
+            };
+            for said in refusals_in(set, "the terms", 1000, damage).await {
+                if !said.contains("index/s1.puffin") {
+                    unnamed.push(format!("{eighth} eighths on: {said}"));
+                }
+            }
+        }
+        assert!(unnamed.is_empty(), "{unnamed:#?}");
     }
 
     /// The end of an index says where its directory is, with no checksum. It

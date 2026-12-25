@@ -1287,6 +1287,21 @@
     ]
   },
   {
+    "name": "a-merge-by-the-heap-does-not-name-a-damaged-index",
+    "file": "src/merge.rs",
+    "by": "core: a_merge_by_the_heap_that_meets_a_damaged_index_says_which",
+    "old": [
+      "            take().with_context(|| segment.read())?;",
+      "        }",
+      "        by_term.settle(&segments);"
+    ],
+    "new": [
+      "            take()?;",
+      "        }",
+      "        by_term.settle(&segments);"
+    ]
+  },
+  {
     "name": "by-key-out",
     "file": "query/src/provider.rs",
     "by": "reader: spans_asked_for_by_trace",
