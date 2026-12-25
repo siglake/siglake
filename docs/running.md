@@ -2845,6 +2845,20 @@ pods with 8,000 bytes gave (questions a second, the most memory):
 | every column of the latest 100 rows with a word | 171, 172; 0.6 GiB | 40, 43; 1.3 GiB |
 | the ten pods with the most rows | 3, 3; 3.7 GiB | 3, 3; 4.1 GiB |
 
+**Open: the latest rows of one long name.** One request of 1,048,576 log
+records, 2 KB as sent, whose scope's name is 126 KiB and whose records have
+no time of their own, so that each has the time the server took it at: all
+of them are the latest rows of the table, one row group of one file, and the
+question a view of logs opens with, every column of the latest 100 rows,
+reads that row group on one thread. Beside 400,000 ordinary rows, alone on
+16 processors, it took 16.07 s, and the latest 100 of their service 16.04;
+of the 502 files that 1.0.2 made of the same request, 0.04 s. Where the
+126 KiB are an attribute of the resource, 1.0.2 is as slow (16.28 s) and so
+is this release (15.93 s). The text of the latest 100 rows took 0.01 s, and
+records with a time each 0.07 s. A reader told `--max-seconds 4` answered it
+504 after 4.06 s: where such senders may be, a reader's `--max-seconds` is
+what bounds it.
+
 **What it takes of the server.** Such a request holds one worker until it is
 written, and the others go on. A metric's name of 126 KiB over 1,048,576 data
 points, two megabytes sent, kept it 134 s and was 501 files of one commit. A

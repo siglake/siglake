@@ -91,9 +91,15 @@
   and a row group ends where their different values fill a dictionary as it
   does for those. That request is one file now, after 5 s of a processor, and
   the server holds 0.4 GiB for 0.9; ordinary ones cost what they did, and read
-  as they did. (A question that goes through that name in every row takes 16 s
-  of the one file for 5 s of the 501: it is one row group, which one thread
-  reads.) A metric's name is still written in every row.
+  as they did. A metric's name is still written in every row. **Open:** where
+  the rows of such a request have no time of their own, so that each has the
+  time the server took it at, all of them are the latest, and the question a
+  view of logs opens with, every column of the latest 100 rows, reads the one
+  row group they are on one thread: 16.07 s, for 0.04 s of the 502 files
+  1.0.2 made of them. 1.0.2 takes as long (16.28 s) where the 126 KiB are an
+  attribute of the resource, and so does this release (15.93 s). A reader's
+  `--max-seconds` bounds it: told 4, it answered 504 after 4.06 s. Rows with
+  a time each take 0.07 s.
 - **A server comes up on its own log in the memory it ran in, but for a log
   of very many tables.** In every release until now a start read back the
   logs of sixteen tables at once, each as far ahead of its workers as its
