@@ -2757,6 +2757,53 @@ mod tests {
         assert!(answer.stats["waited_for_memory_ms"].is_null());
     }
 
+    /// A rule of the planning that counts how often it is called, and refuses
+    /// the question it is called for where told to.
+    #[derive(Debug)]
+    struct Last(Arc<std::sync::atomic::AtomicU64>, bool);
+
+    impl datafusion::optimizer::OptimizerRule for Last {
+        fn name(&self) -> &str {
+            "last"
+        }
+
+        fn rewrite(&self, plan: datafusion::logical_expr::LogicalPlan, _config: &dyn datafusion::optimizer::OptimizerConfig) -> datafusion::error::Result<datafusion::common::tree_node::Transformed<datafusion::logical_expr::LogicalPlan>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(question) = whose::here().filter(|_| self.1) {
+                question.refuse(asked::Refused::Memory("refused by the last rule".into()));
+            }
+            Ok(datafusion::common::tree_node::Transformed::no(plan))
+        }
+    }
+
+    /// A question that is refused as its plan is made ends there: no rule of
+    /// the planning after the one that refused it is called.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_refused_as_it_is_planned_is_planned_no_further() {
+        let engine = Engine::with_catalog(&[], &Options { memory_full_bytes: 1 << 30, memory_watch: false, ..Options::default() }, None).unwrap();
+        let called = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        engine.ctx.add_optimizer_rule(Arc::new(Last(called.clone(), false)));
+        let calls = || called.load(std::sync::atomic::Ordering::SeqCst);
+        engine.run("select value from range(0, 3)").await.unwrap();
+        assert!(calls() > 0);
+        let before = calls();
+        // 20 MB of text, which its plan holds many times over.
+        let Err(Unanswered::Memory(why)) = engine.run_within("select length(repeat('x', 20000000)) as n from range(0, 3)", Within::default()).await else { panic!("answered") };
+        assert!(why.to_string().starts_with("the plan of the question, with the texts that repeat makes in it, was to make "), "{why}");
+        assert_eq!(calls(), before, "{why}");
+    }
+
+    /// One refused after the last rule of its planning is not run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_refused_after_its_plan_is_made_is_not_run() {
+        let engine = Engine::with_catalog(&[], &Options { memory_watch: false, ..Options::default() }, None).unwrap();
+        engine.ctx.add_optimizer_rule(Arc::new(Last(Arc::default(), true)));
+        match engine.run_within("select value from range(0, 3)", Within::default()).await {
+            Err(Unanswered::Memory(why)) => assert!(why.to_string().contains("refused by the last rule"), "{why}"),
+            other => panic!("{:?}", other.map(|answer| answer.stats)),
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "a question that is refused a second time waits for itself: known in 1.0.3, to be turned on with the mend, due in 1.0.4"]
     async fn a_question_refused_again_waits_for_as_much_as_before_and_not_for_itself() {
