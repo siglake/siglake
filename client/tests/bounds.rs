@@ -88,6 +88,14 @@ fn the_bytes_of_a_call_bound_what_is_held_of_its_answer() {
             assert!(fake.poured() < 24 * MIB, "{tool}: {} bytes were taken", fake.poured());
         }
 
+        // Nor a list of attributes longer than so many keys can be.
+        let fake = Fake::start(vec![pouring(unending("200 OK", "application/json", "{\"keys\":[\""), &more(), 48 * MIB)]).await;
+        let server = Server::new(fake.client(None), limits, 0);
+        let (result, said) = called(&server, "find_attributes", json!({"table": "acme.logs"})).await;
+        assert_eq!((result["isError"].as_bool(), said["kind"].as_str()), (Some(true), Some("reply")), "{said}");
+        assert!(fake.closed_within(1, Duration::from_secs(5)).await);
+        assert!(fake.poured() < 24 * MIB, "{} bytes were taken", fake.poured());
+
         // A plan longer than a call may have is read as far as that.
         let fake = Fake::start(vec![pouring(unending("200 OK", "text/plain", "ProjectionExec: expr=[count(*)]\n"), b"  AggregateExec: mode=Final\n", 48 * MIB)]).await;
         let server = Server::new(fake.client(None), limits, 0);

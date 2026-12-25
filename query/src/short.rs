@@ -606,20 +606,27 @@ pub(crate) mod tests {
         let props = writer_properties(how, shape).unwrap();
         let file = encode_as(rows, &props, 0, built.footer, copies).unwrap();
         assert_eq!(siglake::parquet_out::short_footer(&file.metadata).is_some(), copies);
-        let (data, index) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
-        store.store.put(&store.key(&data), file.bytes.clone().into()).await.unwrap();
-        let sidecar = built.sidecar.expect("an index file");
-        store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
         let times = rows.column_by_name(col::TIMESTAMP_NS).unwrap().as_primitive::<arrow::datatypes::Int64Type>().values().to_vec();
+        put_file(store, table, name, file.bytes.clone(), &file.metadata, built.sidecar.expect("an index file"), shape, times).await
+    }
+
+    /// Commit a data file and its index to the table, whoever wrote them,
+    /// whose rows are at `times`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn put_file(store: &Store, table: &mut Table, name: &str, bytes: bytes::Bytes, footer: &parquet::file::metadata::ParquetMetaData, sidecar: bytes::Bytes, shape: Shape, times: Vec<i64>) {
+        let (data, index) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
+        let size = bytes.len() as u64;
+        store.store.put(&store.key(&data), bytes.into()).await.unwrap();
+        store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
         let file = DataFile {
             path: store.url_for(&data),
-            size: file.bytes.len() as u64,
-            rows: rows.num_rows() as u64,
+            size,
+            rows: footer.file_metadata().num_rows() as u64,
             min_ts_ns: *times.iter().min().unwrap(),
             max_ts_ns: *times.iter().max().unwrap(),
             sorted: shape == Shape::Otel,
             day: None,
-            stats: Some(ColumnStats::from_footer(&file.metadata)),
+            stats: Some(ColumnStats::from_footer(footer)),
             index: Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: siglake::index::index_tail(&sidecar) }),
             index_blob: None,
         };
@@ -659,7 +666,8 @@ pub(crate) mod tests {
 
     /// What a file says of its copies and of how many rows of a long column
     /// to read at one time stays with its footer, before the marks that the
-    /// reader puts there, and nothing else it says.
+    /// reader puts there, which of its dictionaries hold everything last of
+    /// them, and nothing else it says.
     #[tokio::test]
     async fn what_a_file_says_of_how_to_read_it_is_kept_of_its_footer() {
         let props = writer_properties(&ParquetOptions::default(), Shape::Otel).unwrap();
@@ -673,7 +681,8 @@ pub(crate) mod tests {
             store.put(&path, file.bytes.clone().into()).await.unwrap();
             let footer = crate::parquet_io::Footers::new(1 << 10).get(&store, &path, file.bytes.len() as u64).await.unwrap();
             let kept: Vec<_> = footer.file_metadata().key_value_metadata().unwrap().iter().filter(|said| said.key != "ARROW:schema").map(|said| (said.key.clone(), said.value.clone())).collect();
-            let asked: Vec<_> = said[1..].iter().map(|(key, said)| (key.clone(), Some(said.clone()))).chain(marks.iter().map(|key| (key.to_string(), None))).collect();
+            let whole = Some((crate::parquet_io::SPILLED.to_string(), Some(String::new())));
+            let asked: Vec<_> = said[1..].iter().map(|(key, said)| (key.clone(), Some(said.clone()))).chain(marks.iter().map(|key| (key.to_string(), None))).chain(whole).collect();
             assert_eq!(kept, asked);
         }
     }

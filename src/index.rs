@@ -176,10 +176,12 @@ pub const ATTRIBUTE_BYTE: u8 = 1;
 /// The longest value of an attribute that is a term. An attribute with a
 /// longer one is found through the file's keys, however many rows hold it.
 pub const ATTRIBUTE_VALUE_MAX: usize = 256;
-/// How many rows of a file must hold an attribute for it to be a term of the
-/// file's index. One that fewer hold is found through the file's keys
-/// ([`crate::keys`]): a request's id is in a row or two, and as a term it
-/// would cost its own length in the dictionary of every file it is in.
+/// How many rows of a row group must hold an attribute for it to be a term
+/// of the row group's index: many rows of a file may hold one that is a term
+/// of none of its row groups. One that fewer hold is found through the
+/// file's keys ([`crate::keys`]): a request's id is in a row or two, and as
+/// a term it would cost its own length in the dictionary of every file it is
+/// in.
 pub static ATTRIBUTE_TERM_ROWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16);
 /// Whose attribute values the indexes of a table's files hold, and with
 /// them the file's keys and the maps the table names as indexed. A value of

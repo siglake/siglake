@@ -192,7 +192,7 @@ try:
     tools = sorted(tool["name"] for tool in json.loads(spoken.stdout.splitlines()[-1])["result"]["tools"])
 except (ValueError, KeyError, IndexError, TypeError):
     tools = []
-expect("siglake mcp gives an agent's host four tools", spoken.returncode == 0 and tools == ["describe_table", "explain_query", "list_tables", "query_sql"], [spoken.returncode, spoken.stdout[:300], spoken.stderr[:300]])
+expect("siglake mcp gives an agent's host five tools", spoken.returncode == 0 and tools == ["describe_table", "explain_query", "find_attributes", "list_tables", "query_sql"], [spoken.returncode, spoken.stdout[:300], spoken.stderr[:300]])
 
 # For agents.
 status, text = http("GET", ASK + "/api/v1/tables")

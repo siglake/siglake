@@ -30,5 +30,8 @@ done
 echo "$L readers of $T ready $(date -u +%H:%M:%S)"
 python3 "$HERE/sql_contract_check.py" "$L" "$A" "$PA" "$B" "$PB" "$C" "$PC" "$R/sql-contract-check.jsonl"
 kill -TERM "$PA" "$PB" "$PC" 2>/dev/null; wait "$PA" "$PB" "$PC" 2>/dev/null
-grep -ciE 'panic|allocation' "$R/sqlc.$L.a.log" "$R/sqlc.$L.b.log" "$R/sqlc.$L.c.log" | sed "s/^/$L panics or failed allocations in /"
+# A question refused for memory is an answer the check asks for, and its
+# words ("Additional allocation failed") are in the log: what is looked for
+# is the program's own allocation that failed, which ends it.
+grep -ciE 'panic|memory allocation of' "$R/sqlc.$L.a.log" "$R/sqlc.$L.b.log" "$R/sqlc.$L.c.log" | sed "s/^/$L panics or failed allocations in /"
 echo "SQL-CONTRACT-DONE $L $(date -u +%H:%M:%S)"

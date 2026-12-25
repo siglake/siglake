@@ -477,11 +477,16 @@ curl -s host:7280/api/v1/sql -H 'content-type: application/json' -d '{
   "query": "select timestamp, service_name, body from acme.logs where word_terms(body, '\''timeout'\'') order by timestamp_ns desc limit 20"}'
 curl -s host:7280/api/v1/sql -H 'content-type: application/json' -d '{"query": "describe acme.traces"}'
 curl -s host:7280/api/v1/tables
+curl -s host:7280/api/v1/attributes -d '{"table": "acme.traces", "from": "2026-01-31T12:00:00Z"}'
+curl -s host:7280/api/v1/attributes/values -d '{"table": "acme.traces", "key": "http.route"}'
 curl -s host:7280/api/v1/sql -H 'accept: text/csv' -d '{"query": "select timestamp, service_name, body from acme.logs limit 1000"}' > rows.csv
 ```
 
-The last lists the tables a question may name: with tokens, those of the
-workspaces the request's token may ask of.
+`/api/v1/tables` lists the tables a question may name: with tokens, those of
+the workspaces the request's token may ask of. `/api/v1/attributes` lists the
+keys of a table's attributes, and `/api/v1/attributes/values` the values under
+one, for menus and completion, without reading the rows for the keys
+([which attributes a table has](sql-endpoint.md#which-attributes-a-table-has)).
 
 A reader looks for a newer version of each table every second
 (`--follow-ms`), so rows can be asked a few seconds after they were
@@ -1325,7 +1330,7 @@ For `siglake query`:
 | `--max-seconds` | 300 | The longest a question may run (504). Its asker is told within a tenth of a second of its being over, whatever the question is doing, and the reading of rows for it ends. It does not end the making of a plan, which goes on to its end on one processor: `--max-planning-seconds` bounds that. How soon processors are given back is under "What a question may take" in [sql-endpoint.md](sql-endpoint.md). |
 | `--max-planning-seconds` | 10 | How long a question may take to be planned, as the reader reckons it before it makes the plan: a longer one is refused at once (400), and the words say what of it is too much and how to ask it otherwise. It is no clock. The reader counts the parts of the question as they will be planned, its joins, the sets of columns it groups by and the fields of the types it makes, and holds each to a most that was put for some ten seconds on an AWS m9gd processor and about a GiB of memory with the allocator's huge pages off (what a plan holds of a table's row groups is not in it, and some questions take several times that); the setting moves all of them by the same share, so 20 lets through twice of each and a question that needs twice the memory. Start a reader whose askers you do not all know with 3: at 10 and at 5 there are questions of a few hundred bytes that pass and end a reader of 8 GiB, and at 3 none that was tried did, asked alone ([what it costs](sql-endpoint.md#what-a-question-may-take)). 0: no such bound, and a question of a few hundred bytes can hold a processor for hours or take all the memory there is, with nothing that ends it but the reader's own end. It does not lift what keeps the reader standing, which is the same at every setting: 2,000 operators and 500 steps over one another, 1,000 levels of a type given as text, 5,000 `with`s and some 16 in one another, and 120 aggregates or windows over all rows over one another, which with more never end ([what a question may take](sql-endpoint.md#what-a-question-may-take)). |
 | `--max-rows` | 100,000 | The most rows of an answer sent whole; a longer one is cut and says so. An answer sent as its rows are read (lines of JSON, an Arrow stream, CSV, a Parquet file) is not cut. |
-| `--max-answer-bytes` | 512 MiB | The most bytes of the rows of an answer sent whole, as they are sent; a longer one is refused (507), and the reader holds no more of its text than this. It holds an answer twice over while it makes the reply: lower it for a reader of little memory. The rows on their way, up to 8,192 at a time, are not in it, and an answer sent as its rows are read has no most ([what a question may take](sql-endpoint.md#what-a-question-may-take)). 0: no most, and one question's answer can take all the memory there is. |
+| `--max-answer-bytes` | 512 MiB | The most bytes of the rows of an answer sent whole, as they are sent; a longer one is refused (507), and the reader holds no more of its text than this. Of a look at a table's attributes both what it found and the reply are held to it. It holds an answer twice over while it makes the reply (of a look, in what was measured, two to four times what is counted here where it found 10,000 long keys, and three to seven times where it found as many long values; where little is counted more times over and little in all, 9 MiB for 0.75 and 25 for 1.2): lower it for a reader of little memory. The rows on their way, up to 8,192 at a time, are not in it, and an answer sent as its rows are read has no most ([what a question may take](sql-endpoint.md#what-a-question-may-take)). 0: no most, and one question's answer can take all the memory there is. |
 | `--max-question-bytes` | 1 MiB | The longest question (413). |
 | `--no-mcp` | off | Do not answer the Model Context Protocol at `/mcp`: the address is then none of the reader's (404). Unasked, answering it costs its code in the program, ten lines in a scrape and a line at the start; asked, a call that reads rows is a question, and its answer is held whole until it is sent. |
 | `--allow` | `SIGLAKE_ALLOW`, or none | An origin whose pages may ask the reader and read what they are answered (`https://app.example.com`, with its scheme), or a name the reader may be asked under (`reader.internal`, or `.internal` for every name under it); may be given more than once, and where it is given the environment's list is left out whole. What has no scheme is a name, whatever was meant. A reader without tokens refuses (403) a request that bears an `Origin` not listed, and, where it listens on loopback only or once any name is listed, one under a name that is neither `localhost`, an address in figures nor listed. A reader with tokens refuses no origin but at `/mcp`, and holds a request to its name once a name is listed ([what a web page is refused](#what-a-web-page-is-refused)). |
@@ -1805,7 +1810,18 @@ What this does not do:
   with every place taken, and `siglake_query_long_questions_under_way`
   can stand above `--long-questions` by them.
 - A question answered while its plan is made, such as a count by a column
-  that the index answers, has no scan left and is not long by its plan.
+  that the index answers, has no scan left and is not long by its plan. Nor
+  is a question which attributes a table has
+  ([`/api/v1/attributes`](sql-endpoint.md#which-attributes-a-table-has)):
+  what it reads of the files' dictionaries it reads as its plan is made. It
+  is never told to come back for a place, and becomes long only as it
+  runs. (One for the values under a key reads rows, and is held as a
+  question in SQL is.) It takes from the same room for memory as every
+  question does: with 256 MiB for questions (`--questions-memory-mib`) and
+  24 such questions at once of a table made to be a nuisance, of four
+  million different keys, about one in eighteen of the short questions
+  beside them that read rows was given up (507: 71 of 1,269), and none of those
+  that an index answers or that read nothing.
 - The plan's bytes are the most its scans may read: the columns whole of
   every row group left, though an index chose a few of its rows, and
   though the reader holds some of it already. A question can be counted
@@ -2561,7 +2577,8 @@ The log tells of the first of them, and no more than once a minute of another:
 when it was asked, its length in bytes, the workspaces it names, and the first
 twelve digits of the SHA-256 of its text. The text is not said, since it holds
 what its asker looked for. Whoever may have asked it can reckon the same of
-the `query` they sent:
+the `query` they sent, or of the whole body of a request to
+`/api/v1/attributes`:
 
 ```bash
 printf %s "$query" | sha256sum | cut -c1-12

@@ -831,6 +831,33 @@ pub async fn tables(client: &Client, retries: u32) -> Result<(Vec<TableName>, Ve
     Ok((tables.tables, body))
 }
 
+/// Which attributes a table has, or which values stand under one, as a
+/// reader tells them: each as it is written there.
+#[derive(Deserialize)]
+pub struct Attributes {
+    #[serde(alias = "values")]
+    pub keys: Vec<Box<RawValue>>,
+    pub truncated: bool,
+    pub complete: bool,
+    /// What made the list incomplete, a line for each.
+    pub incomplete: Vec<Box<RawValue>>,
+    pub complete_since: Option<String>,
+    /// The times of the first and the last row of what the list is told
+    /// from.
+    pub first_time: Option<String>,
+    pub last_time: Option<String>,
+    pub stats: Option<Box<RawValue>>,
+}
+
+/// The keys of a table's attributes, or with a `key` in `body` the values
+/// under it. A reply longer than `most` bytes is not held.
+pub async fn attributes(client: &Client, body: &serde_json::Map<String, serde_json::Value>, retries: u32, most: usize) -> Result<Attributes, Failure> {
+    let path = if body.contains_key("key") { "/api/v1/attributes/values" } else { "/api/v1/attributes" };
+    let mut reply = send(client, http::Method::POST, path, Some("application/json"), Some(&serde_json::to_vec(body).unwrap_or_default()), false, retries).await?;
+    let told = reply.collect(most).await?.ok_or_else(|| Failure::new(Kind::Reply, format!("the list is longer than {most} bytes")))?;
+    serde_json::from_slice(&told).map_err(|_| not_the_form(client, &reply, "a list of attributes"))
+}
+
 /// A question's plan, as text. It reads no row.
 pub async fn explain(client: &Client, asked: &Asked, retries: u32) -> Result<String, Failure> {
     let mut reply = send(client, http::Method::POST, "/api/v1/explain", Some("text/plain"), Some(&asked.body()), false, retries).await?;

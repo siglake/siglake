@@ -552,7 +552,7 @@ fn busy(endpoint: &Endpoint) -> Response<Body> {
 /// Whether a request is one a tool makes of a reader. No other is given to
 /// the reader on a tool's behalf, whatever the code that asks comes to ask.
 fn a_tools(method: &Method, path: &str) -> bool {
-    matches!((method, path), (&Method::POST, "/api/v1/sql") | (&Method::POST, "/api/v1/explain") | (&Method::GET, "/api/v1/tables"))
+    matches!((method, path), (&Method::POST, "/api/v1/sql" | "/api/v1/explain" | "/api/v1/attributes" | "/api/v1/attributes/values") | (&Method::GET, "/api/v1/tables"))
 }
 
 /// Where the answering of one request stands, between the door it came in
@@ -2223,6 +2223,8 @@ mod tests {
             (Method::POST, PATH),
             (Method::GET, "/api/v1/sql"),
             (Method::GET, "/api/v1/explain"),
+            (Method::GET, "/api/v1/attributes"),
+            (Method::POST, "/api/v1/attributes/"),
             (Method::POST, "/api/v1/tables"),
             (Method::DELETE, "/api/v1/sql"),
             (Method::POST, "/api/v1/sql/"),
@@ -2269,7 +2271,7 @@ mod tests {
         let (failed, said) = ask("bearer   ask-acme  ", "query_sql", count("acme.logs")).await;
         assert!(!failed, "{said}");
         // A question, a plan and a description of another workspace's table are refused as the reader refuses them, and say where a token is set here.
-        for (tool, arguments) in [("query_sql", count("other.logs")), ("explain_query", count("other.logs")), ("describe_table", json!({"table": "other.logs"}))] {
+        for (tool, arguments) in [("query_sql", count("other.logs")), ("explain_query", count("other.logs")), ("describe_table", json!({"table": "other.logs"})), ("find_attributes", json!({"table": "other.logs"})), ("find_attributes", json!({"table": "other.logs", "key": "service_name"}))] {
             let (failed, said) = ask("Bearer ask-acme", tool, arguments.clone()).await;
             assert!(failed && said["kind"] == "token" && said["error"].as_str().unwrap().contains(crate::NOT_FOR), "{tool}: {said}");
             assert_eq!(said["hint"], TOKEN_HINT, "{tool}");
@@ -2682,6 +2684,11 @@ mod tests {
             ("prompts/list", json!({})),
             call("list_tables", json!({})),
             call("describe_table", json!({"table": "acme.logs"})),
+            call("find_attributes", json!({"table": "acme.logs"})),
+            call("find_attributes", json!({"table": "acme.logs", "prefix": "se", "limit": 2})),
+            call("find_attributes", json!({"table": "acme.logs", "key": "service_name", "of": "column", "from": 0})),
+            call("find_attributes", json!({"table": "acme.logs", "key": "service_name", "of": "nothing"})),
+            call("find_attributes", json!({"table": "acme.nowhere"})),
             call("query_sql", json!({"sql": "select count(*) as n, 'a' as word from acme.logs"})),
             call("query_sql", json!({"sql": "select value, value * 1.5 as more, repeat('é', 3) as text from generate_series(1, 40)", "max_rows": 7})),
             call("query_sql", json!({"sql": "select repeat('x', 200) as s from generate_series(1, 400)", "max_rows": 400, "max_bytes": 3000})),
@@ -2743,7 +2750,7 @@ mod tests {
             }
         }
         // The two of another workspace's table and the one that names a table by no workspace, in each revision.
-        assert_eq!((told, not_for), (48, 6));
+        assert_eq!((told, not_for), (58, 6));
         questions.shutdown_timeout(Duration::from_secs(2));
         std::fs::remove_file(&file).unwrap();
     }

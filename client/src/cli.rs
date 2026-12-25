@@ -39,7 +39,7 @@ pub enum Command {
     /// Whether the reader is there, is ready, and takes the token
     Status(StatusArgs),
     /// An MCP server on standard input and output, for an agent's host to start
-    #[command(after_help = "Four tools that only read: list_tables, describe_table, query_sql, explain_query; and a guide\nto the tables and the SQL as the resource siglake://query-guide. The token is SIGLAKE_TOKEN's,\na --token-file's or a profile's. docs/mcp.md says how a host is told of it.")]
+    #[command(after_help = "Five tools that only read: list_tables, describe_table, find_attributes, query_sql, explain_query;\nand a guide to the tables and the SQL as the resource siglake://query-guide. The token is SIGLAKE_TOKEN's,\na --token-file's or a profile's. docs/mcp.md says how a host is told of it.")]
     Mcp(McpArgs),
     /// The addresses and tokens kept for later
     #[command(subcommand)]
