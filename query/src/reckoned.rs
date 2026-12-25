@@ -265,6 +265,34 @@ pub(crate) fn makes(call: &ScalarFunctionExpr, rows: &RecordBatch) -> u64 {
     if GROW.contains(&name) { grown(name, &args, rows.num_rows(), 0) } else { made(name, &args, rows.num_rows()) }.bytes
 }
 
+/// Why no question may ask for what such a call makes of `rows`, where one value
+/// of it is longer than any may be, which fewer rows do not mend.
+pub(crate) fn asks_too_much(call: &ScalarFunctionExpr, rows: &RecordBatch, left: &Left) -> Option<Refused> {
+    let args = call.args().iter().map(|arg| arg.evaluate(rows)).collect::<Result<Vec<_>>>().ok()?;
+    let name = call.fun().name();
+    too_long(left, name, all_of(name, &args, rows.num_rows()).longest, call.return_type()).map(Refused::Question)
+}
+
+/// What function `name` is to make of all that it is given.
+fn all_of(name: &str, args: &[ColumnarValue], rows: usize) -> Made {
+    if GROW.contains(&name) { grown(name, args, rows, much(rows)) } else { made(name, args, rows) }
+}
+
+/// Why function `name` may not make one value of `longest` bytes, of type `of`.
+fn too_long(left: &Left, name: &str, longest: u64, of: &DataType) -> Option<String> {
+    if is_narrow(of) && longest > i32::MAX as u64 {
+        return Some(format!("{name} was asked for a text of {longest} bytes, and one is of no more than {}", i32::MAX));
+    }
+    (left.longest() > 0 && longest > left.longest())
+        .then(|| format!("{name} was asked for one value of {longest} bytes, and this reader makes none of more than {} (--longest-value-mib)", left.longest()))
+}
+
+/// Whether it is a text of 32-bit places. One is of 2 GiB at the most, and so are
+/// all of a column's together: some of the functions end their thread there.
+fn is_narrow(of: &DataType) -> bool {
+    matches!(of, DataType::Utf8 | DataType::Binary)
+}
+
 /// Whether nothing but constants is given: one value is made of them, whatever
 /// the rows.
 fn constant(args: &[ColumnarValue]) -> bool {
@@ -274,8 +302,7 @@ fn constant(args: &[ColumnarValue]) -> bool {
 impl ScalarUDFImpl for Reckoned {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let rows = if constant(&args.args) { 1 } else { args.number_rows };
-        let made = if GROW.contains(&self.name()) { grown(self.name(), &args.args, rows, much(rows)) } else { made(self.name(), &args.args, rows) };
-        match asked(&self.left, self.name(), made, args.return_field.data_type(), &args.args)? {
+        match asked(&self.left, self.name(), all_of(self.name(), &args.args, rows), args.return_field.data_type(), &args.args)? {
             Asked::Nothing(nothing) => Ok(ColumnarValue::Scalar(nothing)),
             Asked::Made(_room) => self.of.inner().invoke_with_args(args),
         }
@@ -402,9 +429,7 @@ fn asked(left: &Arc<Left>, name: &str, made: Made, of: &DataType, given: &[Colum
     if bytes < LITTLE || bytes < LEAST && !constant(given) {
         return Ok(Asked::Made(None));
     }
-    // A text of 32-bit places is of 2 GiB at the most, and so are all of a
-    // column's together: some of the functions end their thread there.
-    let narrow = matches!(of, DataType::Utf8 | DataType::Binary);
+    let narrow = is_narrow(of);
     let refuse = |why: Refused| match &planning {
         Some(question) => {
             question.refuse(why);
@@ -412,17 +437,12 @@ fn asked(left: &Arc<Left>, name: &str, made: Made, of: &DataType, given: &[Colum
         }
         None => Err(DataFusionError::External(Box::new(why))),
     };
-    if narrow && longest > i32::MAX as u64 {
-        let why = format!("{name} was asked for a text of {longest} bytes, and one is of no more than {}", i32::MAX);
-        // One that stands where no row comes to is no fault, and is left as it
-        // is written: but not with much beside it that was worked out for it.
-        return match given.iter().map(|arg| at_most(arg, 1)).sum::<u64>() > LEAST {
-            true => refuse(Refused::Question(why)),
-            false => Err(DataFusionError::Execution(why)),
-        };
-    }
-    if left.longest() > 0 && longest > left.longest() {
-        return refuse(Refused::Question(format!("{name} was asked for one value of {longest} bytes, and this reader makes none of more than {} (--longest-value-mib)", left.longest())));
+    if let Some(why) = too_long(left, name, longest, of) {
+        // A text of more than any may be that stands where no row comes to is no
+        // fault, and is left as it is written: but not with much beside it that
+        // was worked out for it.
+        let is_left = narrow && longest > i32::MAX as u64 && given.iter().map(|arg| at_most(arg, 1)).sum::<u64>() <= LEAST;
+        return if is_left { Err(DataFusionError::Execution(why)) } else { refuse(Refused::Question(why)) };
     }
     let is_text = |of: &DataType| matches!(of, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Binary | DataType::LargeBinary | DataType::BinaryView);
     let texts = || given.iter().filter(|arg| is_text(&arg.data_type())).map(|arg| at_most(arg, 1)).sum();

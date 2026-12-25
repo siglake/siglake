@@ -60,7 +60,7 @@ use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties};
 use futures::StreamExt;
 
-use crate::asked::{Left, Room};
+use crate::asked::{Left, Refused, Room};
 use crate::handed::{Hands, Takes};
 use crate::provider::as_its_input;
 
@@ -72,6 +72,13 @@ enum Makes {
 }
 
 impl Makes {
+    /// Why no question may ask for it, where that is so: said rather than that
+    /// there is no room for it.
+    fn asks_too_much(&self, rows: &RecordBatch, left: &Left) -> Option<Refused> {
+        let Makes::OfEach(row) = self else { return None };
+        row.calls.iter().filter_map(|(call, _)| crate::reckoned::makes_more(&call.call)).find_map(|call| crate::reckoned::asks_too_much(call, rows, left))
+    }
+
     /// Of `rows`, which come after those that `so_far` was told of; and what it
     /// is with them.
     fn of(&self, rows: &RecordBatch, so_far: &SoFar, look: Look) -> Result<(u64, SoFar)> {
@@ -577,7 +584,7 @@ impl FewRows {
                 first = rows.saturating_mul(2);
             }
             so_far = made.1;
-            let room = left.room("a step of the question", made.0)?;
+            let room = left.room("a step of the question", made.0).map_err(|why| makes.asks_too_much(&batch.slice(0, rows), &left).map_or(why, |why| DataFusionError::External(Box::new(why))))?;
             if rows < batch.num_rows() {
                 *rest = Some(batch.slice(rows, batch.num_rows() - rows));
             }
@@ -686,7 +693,6 @@ as_its_input!(Gathers, grouping, |this, grouping| Gathers { grouping, rooms: thi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::asked::Refused;
     use datafusion::prelude::{SessionConfig, SessionContext};
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
@@ -794,6 +800,18 @@ mod tests {
         assert!(why.starts_with("a step of the question was to make "), "{why}");
         assert_eq!((small.promised(), small.refused()), (0, 1));
         rows(&sql, &left, 1).await.0.unwrap();
+        // One value of more than any may be is the asker's: fewer rows do not mend it.
+        for (sql, says) in [
+            ("select max(length(repeat('ab', 2000000000 + value))) as m from range(0, 3)", "repeat was asked for a text of 4000000000 bytes, and one is of no more than 2147483647"),
+            ("select max(length(repeat('ab', 200000000 + value))) as m from range(0, 3)", "repeat was asked for one value of 400000000 bytes, and this reader makes none of more than 33554432 (--longest-value-mib)"),
+        ] {
+            let small = Left::of(150 * MIB, 32 * MIB, MIB, || 0, || {});
+            match rows(sql, &small, 1).await.0 {
+                Err(DataFusionError::External(why)) => assert!(matches!(why.downcast_ref::<Refused>(), Some(Refused::Question(why)) if why == says), "{why}"),
+                other => panic!("{:?}", other.map(|rows| rows.len())),
+            }
+            assert_eq!(small.promised(), 0);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
