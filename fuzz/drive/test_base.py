@@ -310,6 +310,25 @@ class Numbers(unittest.TestCase):
             test_ending.OWN["began"].pop(other.pid, None)
 
 
+@unittest.skipUnless(subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0, "no `sudo -n` here")
+class Bounded(unittest.TestCase):
+    def test_a_program_past_the_window(self):
+        """A program in a group of its own ends at the end of a night's window, even if its night and the guard are gone."""
+        os.environ["SIGLAKE_FUZZ_UNTIL"] = str(int(time.time()) + 3)
+        try:
+            program = base.Capped("bounded", ["sleep", "60"], "100M", f"{TOP}/bounded.log")
+        finally:
+            del os.environ["SIGLAKE_FUZZ_UNTIL"]
+        try:
+            program.process.wait(20)
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            alive = program.alive()
+            program.stop()
+        self.assertFalse(alive, "it ran on past its window")
+
+
 class Drivers(unittest.TestCase):
     """The drivers that work in a directory a person names, told the wrong one."""
 

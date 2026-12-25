@@ -192,6 +192,19 @@ needs, beyond the above:
     | 3 | both |
     | another | the night itself ended: 130 or 143 by a signal, 1 without its last two lines by an error. `OUT/found.json` has what it had found by then |
 
+    A night refuses, 2, where processes of another run of the suite are
+    there, and names each with its run, `PID-SECONDS`, PID the night or
+    driver that began it. Where that one is no more (`ps -p PID`), it and its
+    guard were killed together, by a `kill -9` of the job's whole group say,
+    and left programs in their groups, which `systemctl list-units
+    'siglake-fuzz-*'` lists. A group that a night began ends by itself an hour
+    after that night's window (its minutes, each step's `--over` and a minute,
+    `again`'s 25 minutes and what it began by then): some seven and a half
+    hours after the night began, with the defaults. To begin before that, end those
+    groups by their names, `sudo -n systemctl kill -s KILL UNIT`, of that run
+    alone; a group that a driver began on its own, not under a night, has no
+    such limit and stays until it is ended so.
+
 Outside this directory the suite touches three files of the tree: the
 top-level `.dockerignore` leaves `fuzz` out of an image's build context, so
 that the image is built as before without this directory's builds and

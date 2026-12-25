@@ -70,6 +70,7 @@ SENT = {  # whose findings are given again by the driver itself, which says what
     "answers": "answers.py {p} {o} --again {i}",
 }
 ONCE_MORE = 1500  # the seconds that all of this may take
+MARGIN = 3600  # the seconds past a night's window before what it left is ended
 TIMES = 3  # how often what looks new is tried on both builds before it is said to be: a fault may come at one time and not at the next
 
 
@@ -289,9 +290,11 @@ def main():
         refuse(f"{out} has a run already")
     base.hold("night")  # two at once would share the names of their runs, and the machine
     if left := base.others(wait=10, groups_too=True):
-        refuse(f"processes of another run of this suite are there, which would be in the way of this one: {json.dumps(left)}. End that run, or, if it is no more, these processes")
+        refuse(f"processes of another run of this suite are there, which would be in the way of this one: {json.dumps(left)}. End that run, or, if it is no more, these processes: what a night that is gone left in its groups ends by itself an hour after its window")
     base.guard()
     base.adopt()
+    # The end of this night's window, and a margin: what a night and its guard killed together leave in their groups is ended then (`base.Capped`).
+    os.environ["SIGLAKE_FUZZ_UNTIL"] = str(int(time.time() + args.minutes * 60 + len(steps) * (args.over + 60) + (ONCE_MORE + 2 * TIMES * 600) * bool(args.beside) + MARGIN))
     os.makedirs(out, exist_ok=True)
     programs, whole = os.path.abspath(args.programs), sum(s[1] for s in steps)
     other = args.beside and os.path.abspath(args.beside)

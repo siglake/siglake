@@ -240,6 +240,8 @@ class Capped:
         self.group = f"{SLICE}/{self.unit}"
         self.log = log
         keep = [f"--setenv={k}={v}" for k, v in (env or {}).items()]
+        if re.fullmatch(r"[0-9]{1,12}", until := os.environ.get("SIGLAKE_FUZZ_UNTIL", "")):  # a night's: what it and its guard leave is ended then
+            keep += ["-p", f"RuntimeMaxSec={max(1, int(until) - int(time.time()))}"]
         if os.environ.get("SIGLAKE_FUZZ_WRITE_MB"):  # a slower disk: no more than so many megabytes a second written by the group
             keep += ["-p", f"IOWriteBandwidthMax={os.environ.get('SIGLAKE_FUZZ_WRITE_ON', ROOT)} {os.environ['SIGLAKE_FUZZ_WRITE_MB']}M"]
         with open(log, "ab") as out:
