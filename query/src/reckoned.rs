@@ -54,6 +54,9 @@ use crate::asked::{Left, Refused, Room, LEAST};
 /// DataFusion has them under.
 const TOLD: [&str; 9] = ["repeat", "lpad", "rpad", "range", "generate_series", "array_repeat", "array_resize", "arrow_cast", "arrow_try_cast"];
 
+/// Those of them that pad a text.
+const PADS: [&str; 2] = ["lpad", "rpad"];
+
 /// And those that make several times what they are given, or put a value that
 /// is one for all rows beside each row's own. No other does, of all that are
 /// registered: a test names them, so that a new one is looked at.
@@ -285,8 +288,10 @@ fn all_of(name: &str, args: &[ColumnarValue], rows: usize) -> Made {
 }
 
 /// Why function `name` may not make one value of `longest` bytes, of type `of`.
+/// Of a padded text only the reader's own most: how long one may be is the
+/// function's to say, in letters and in bytes.
 fn too_long(left: &Left, name: &str, longest: u64, of: &DataType) -> Option<String> {
-    if is_narrow(of) && longest > i32::MAX as u64 {
+    if is_narrow(of) && longest > i32::MAX as u64 && !PADS.contains(&name) {
         return Some(format!("{name} was asked for a text of {longest} bytes, and one is of no more than {}", i32::MAX));
     }
     (left.longest() > 0 && longest > left.longest())
@@ -1096,6 +1101,16 @@ mod tests {
             assert_eq!(said, answered(&plain, sql).await, "{sql}");
             let why = said.as_ref().err().map_or("", String::as_str);
             assert!(length.is_none_or(|words| why.contains(words)) && !why.contains("was asked for"), "{sql}: {said:?}");
+        }
+        assert_eq!(left.promised(), 0);
+        // Of fewer letters than that and more bytes than a text may have,
+        // where the reader has no most of its own for one, nothing is made and
+        // the text is no fault of the asker's: as the reader says of one that
+        // is made, more than a column holds.
+        let (wide, left) = within(4000, 0);
+        for sql in ["select length(rpad('a', 600000000, '😀'))", "select length(lpad('a', 1100000000, 'é'))"] {
+            let why = answered(&wide, sql).await.expect_err(sql);
+            assert!(why.contains("Offset overflow error") && !why.contains("was asked for"), "{sql}: {why}");
         }
         assert_eq!(left.promised(), 0);
     }
