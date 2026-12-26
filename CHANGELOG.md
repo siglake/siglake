@@ -72,6 +72,12 @@
     time: `max(length(case when severity_number > 100 then repeat('x', 1000000)
     else body end))`, whose branch no row takes, took 0.14 s for 0.024. A call
     there, as `repeat(body, 100000)`, is reckoned for the rows that take it.
+    To find them each condition before it is worked out of the rows in hand,
+    and again as the rows are made: some three times over. With
+    `regexp_count(body, '[aeiou][^aeiou]+[aeiou]') > 0` as the condition of
+    `repeat(body, 100)`, over 40,000 texts of 14.5 KB, the question took 2.4 s,
+    where with the call reckoned for every row it took 1.2; 1.0.2 was ended by
+    it.
   - `replace` of one letter by more than one looks once more at each byte of
     the texts: `count(*)` of rows `where replace(body, 'a', 'bb') like '%bbc%'`
     over 40,000 texts of 14.5 KB took 0.98 s for 0.90. Where what is put in is
