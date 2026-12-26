@@ -3376,6 +3376,29 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
     Ok((engine, tables, shards))
 }
 
+/// The most MiB of the log that rows not yet committed may have behind them,
+/// and the line that says so at the start: as told (`--max-uncommitted-mb`);
+/// or, told nothing, half of what the log's disk has for it, `start` being
+/// what is free there and what the log holds already. Not of the disk's
+/// size: on a disk that other data fills, half of the size may be more than
+/// is free, and the log would fill the disk before any request waits.
+fn uncommitted_bound(told: Option<usize>, start: Option<(u64, u64)>) -> (Option<usize>, String) {
+    const SAYS: &str = "rows stored and not yet committed may have";
+    match (told, start) {
+        (None, Some((free, held))) => {
+            let most = (((free + held) / 2) >> 20).max(1) as usize;
+            let said = format!(
+                "{SAYS} {most} MiB of the log behind them: half of the {} MiB its disk has for it, {} free and {} of the log's own (--max-uncommitted-mb)",
+                (free + held) >> 20,
+                free >> 20,
+                held >> 20
+            );
+            (Some(most), said)
+        }
+        (told, _) => (told, format!("{SAYS} {} MiB of the log behind them", told.unwrap_or(crate::sink::Waiting::MIB))),
+    }
+}
+
 pub fn run_serve(mut args: ServeArgs) -> Result<()> {
     // Before anything of the log is read or deleted, and until the last
     // commit of this run has let go of what it covers: this server alone
@@ -3385,22 +3408,26 @@ pub fn run_serve(mut args: ServeArgs) -> Result<()> {
         None => None,
     };
     // How much of the log may be behind rows not yet committed, where
-    // nobody said: half of the size of the disk the log is on, whatever
-    // else is on it.
-    if let (None, Some(disk)) = (args.engine.max_uncommitted_mb, args.wal().and_then(|dir| crate::wal::disk_bytes(dir))) {
-        args.engine.max_uncommitted_mb = Some(((disk / 2) >> 20).max(1) as usize);
-    }
-    eprintln!(
-        "rows stored and not yet committed may have {} MiB of the log behind them",
-        args.engine.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB)
-    );
+    // nobody said: half of what its disk has for it now.
+    let start = args.wal().and_then(|dir| crate::wal::at_start(dir));
+    let (most, said) = uncommitted_bound(args.engine.max_uncommitted_mb, start);
+    args.engine.max_uncommitted_mb = most;
+    eprintln!("{said}");
     let metrics = Arc::new(Metrics::default());
     // What merges and folds put by on the log's disk leaves the log its room:
     // what its rows not yet committed may have behind them, and what its
-    // requests in no batch yet may come to, as `begin` holds them.
+    // requests in no batch yet and its workers' open batches may come to, as
+    // `begin` holds them.
     if let Some(dir) = args.wal() {
         let requests = requests_budget_mib(args.ingest_threads.max(1), args.engine.workers, args.segment_mb, args.max_segments, crate::metrics::memory_and_whence().0);
-        crate::merge::set_beside_log(dir, (args.engine.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB) as u64) << 20, (requests as u64) << 20, metrics.clone());
+        let batch_mb = args.engine.batch_mb.unwrap_or_else(|| crate::engine::batch_mb_for(args.engine.workers, crate::metrics::memory_bytes()));
+        let reserve = crate::merge::Reserve {
+            most: (args.engine.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB) as u64) << 20,
+            start: start.map_or(0, |(free, held)| free + held),
+            unplaced: (requests as u64) << 20,
+            batches: ((batch_mb * args.engine.workers) as u64) << 20,
+        };
+        crate::merge::set_beside_log(dir, reserve, metrics.clone());
     }
     let (engine, tables, shards) = begin(&args, &metrics)?;
     let threads = shards.len();
@@ -6806,6 +6833,24 @@ mod tests {
         say_while_opening(3, Duration::from_millis(10), || None, |line| said.push(line));
         say_while_opening(3, Duration::from_millis(10), || Some(3), |line| said.push(line));
         assert!(said.is_empty(), "{said:?}");
+    }
+
+    /// Told nothing, the log may have half of what its disk has for it
+    /// behind rows not yet committed: what is free and what the log holds,
+    /// not half of the disk. The line at the start says so; a bound that was
+    /// told stays as it was told.
+    #[test]
+    fn a_bound_nobody_told_is_half_of_what_the_logs_disk_has_for_it() {
+        const MIB: u64 = 1 << 20;
+        // A disk of 885 GB with 232 GB free and 2 GiB of the log's own.
+        let (most, said) = uncommitted_bound(None, Some((221_253 * MIB, 2_048 * MIB)));
+        assert_eq!(most, Some(111_650));
+        assert_eq!(said, "rows stored and not yet committed may have 111650 MiB of the log behind them: half of the 223301 MiB its disk has for it, 221253 free and 2048 of the log's own (--max-uncommitted-mb)");
+        assert_eq!(uncommitted_bound(Some(4_000), Some((221_253 * MIB, 0))), (Some(4_000), "rows stored and not yet committed may have 4000 MiB of the log behind them".to_string()));
+        // No log, and nothing told: the engine's own.
+        assert_eq!(uncommitted_bound(None, None).0, None);
+        // A full disk still has a MiB.
+        assert_eq!(uncommitted_bound(None, Some((0, 0))).0, Some(1));
     }
 
     /// The requests that wait are in the count of the server's, and its
