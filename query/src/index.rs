@@ -2030,14 +2030,23 @@ fn phrase_matches(group: &seg2::Group, terms: &[PhraseTerm], out: &mut Bitmap) -
                 in_row.clear();
                 walk.row(|position| in_row.push(position))?;
                 *walked = rank + 1;
-                let mut next = 0usize;
-                starts.retain(|&start| {
+                // The starts that this word follows are kept, in their order.
+                // Written out and not left to `retain`: this is asked of
+                // every row for every word, and where the compiler made a
+                // call of it a phrase's rows took a third longer to find.
+                let (mut next, mut kept) = (0usize, 0usize);
+                for at in 0..starts.len() {
+                    let start = starts[at];
                     let wanted = start + *offset;
                     while next < in_row.len() && in_row[next] < wanted {
                         next += 1;
                     }
-                    in_row.get(next) == Some(&wanted)
-                });
+                    if in_row.get(next) == Some(&wanted) {
+                        starts[kept] = start;
+                        kept += 1;
+                    }
+                }
+                starts.truncate(kept);
             }
             Ok(!starts.is_empty())
         };
