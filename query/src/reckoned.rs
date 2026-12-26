@@ -551,13 +551,15 @@ fn made(name: &str, args: &[ColumnarValue], rows: usize) -> Made {
         // Of so many characters, as long as what fills it has them; a text that is longer is cut.
         // Of a row whose text or filling is null nothing, and of one padded to
         // more letters than a text may have nothing either: the function says
-        // why, in its own words, before it makes any.
+        // why, in its own words, before it makes any. Nor of a filling that is
+        // empty, which adds no letter to a text, whatever length is asked for.
         ("lpad" | "rpad", [text, length, fill @ ..]) => {
+            let empty = |fill: &ColumnarValue| matches!(fill, ColumnarValue::Scalar(fill) if fill.try_as_str().flatten().is_some_and(str::is_empty));
             let wide = match fill.first() {
                 Some(fill @ ColumnarValue::Scalar(_)) => widest(fill),
                 _ => 1,
             };
-            let fill = fill.first().map_or(Of::One(Some(0)), there);
+            let fill = fill.first().map_or(Of::One(Some(0)), |fill| if empty(fill) { Of::One(None) } else { there(fill) });
             each_row(rows, [&wholes(length), &there(text), &fill], |[length, _, _]| if length > i32::MAX as u64 { 0 } else { length.saturating_mul(wide) })
         }
         // The number of the row is written out for each, twice.
@@ -1113,6 +1115,28 @@ mod tests {
             assert!(why.contains("Offset overflow error") && !why.contains("was asked for"), "{sql}: {why}");
         }
         assert_eq!(left.promised(), 0);
+    }
+
+    /// A text padded with nothing is as long as it was, whatever length is
+    /// asked for: a reader with the marks of one of 8 GiB answers it, and
+    /// refuses the same length of a filling of one letter.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_text_padded_with_nothing_is_answered_whatever_length_is_asked_for() {
+        let marks = Options { memory_full_bytes: 7_680 << 20, longest_value_bytes: 1_638 << 20, memory_watch: false, ..Options::default() };
+        let engine = Engine::with_catalog(&[], &marks, None).unwrap();
+        for pad in ["lpad", "rpad"] {
+            // Of three rows together more than the reader may hold, and of one value more than any may be.
+            for length in ["1000000000", "2000000000"] {
+                let of = |fill: &str| format!("select max(length({pad}('ab', {length} + value, '{fill}'))) n from range(0, 3)");
+                let said = engine.run_within(&of(""), Within::default()).await.unwrap_or_else(|why| panic!("{}: {why:?}", of(""))).to_json().unwrap();
+                assert!(said.contains("\"n\":2}"), "{}: {said}", of(""));
+                let refused = engine.run_within(&of("x"), Within::default()).await.map(|answer| answer.to_json().unwrap());
+                match length {
+                    "1000000000" => assert!(matches!(&refused, Err(Unanswered::Memory(why)) if why.to_string().contains("was to make 9537 MiB")), "{}: {refused:?}", of("x")),
+                    _ => assert!(matches!(&refused, Err(Unanswered::Question(why)) if why.to_string().contains(&format!("{pad} was asked for one value of "))), "{}: {refused:?}", of("x")),
+                }
+            }
+        }
     }
 
     /// The plan of a question holds what is worked out of nothing but
