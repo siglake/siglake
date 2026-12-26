@@ -1152,19 +1152,29 @@ mod tests {
     /// ends there, and is not planned with a part of it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_question_is_refused_as_it_is_planned_for_what_its_plan_would_hold() {
-        // Far more than the process of these tests holds, and far less than what is asked for.
-        let engine = Engine::with_catalog(&[], &Options { memory_full_bytes: 16 << 30, longest_value_bytes: 1 << 30, memory_watch: false, ..Options::default() }, None).unwrap();
+        // The reader has no mark, for one goes by what its process holds, which here is every test that runs
+        // beside this one: its functions are told of 16 GiB, of which nothing is held.
+        let engine = Engine::with_catalog(&[], &Options::default(), None).unwrap();
+        let left = Left::of(16 << 30, 1 << 30, 32 * MIB, || 0, || {});
+        for name in TOLD.into_iter().chain(GROW) {
+            let of = engine.ctx.udf(name).unwrap().inner().downcast_ref::<Reckoned>().expect("a function that is reckoned").of.clone();
+            engine.ctx.register_udf(ScalarUDF::new_from_impl(Reckoned { of, left: left.clone() }));
+        }
         let list = |texts: usize| format!("select array_length([{}]) n", vec!["repeat('x', 1000000)"; texts].join(", "));
         assert!(engine.run(&list(20)).await.unwrap().to_json().unwrap().contains("\"n\":20"));
-        assert_eq!(engine.steps_refused(), 0);
+        assert_eq!(left.refused(), 0);
         let Err(Unanswered::Memory(why)) = engine.run_within(&list(600), Within::default()).await else { panic!("answered") };
         assert!(why.to_string().starts_with("the plan of the question, with the texts that repeat makes in it, was to make "), "{why}");
-        assert_eq!(engine.steps_refused(), 1);
+        assert_eq!(left.refused(), 1);
         for texts in ["repeat('x', 700000000)", "'a' || repeat('x', 200000000) || repeat('y', 200000000)", "encode(repeat('x', 200000000), 'hex')"] {
             assert!(matches!(engine.run_within(&format!("select length({texts}) n"), Within::default()).await, Err(Unanswered::Memory(_))), "{texts}");
         }
         assert!(matches!(engine.run_within("select range(0, 2000000000) n", Within::default()).await, Err(Unanswered::Question(_))));
         assert!(engine.run("select length(repeat('x', 20000000)) n").await.unwrap().to_json().unwrap().contains("\"n\":20000000"));
+        // And a reader counts what its own functions refuse: this one the same, for more than its mark, whatever its process holds.
+        let marked = Engine::with_catalog(&[], &Options { memory_full_bytes: 1 << 30, memory_watch: false, ..Options::default() }, None).unwrap();
+        assert!(matches!(marked.run_within("select length(repeat('x', 20000000)) n", Within::default()).await, Err(Unanswered::Memory(_))));
+        assert_eq!(marked.steps_refused(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
