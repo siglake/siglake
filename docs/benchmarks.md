@@ -8,13 +8,16 @@ One run of each benchmark, what it was run on, and how to run it
 again. Every figure here is from a result line under `results/`, and the
 status dashboard's data is built from the same lines
 (`dashboard/build_data.py`), but for the traces and the metrics, which are
-the benchmark repository's. The newest figures are release `1.0.1`'s on its
+the benchmark repository's. The newest full sets are release `1.0.1`'s on its
 defaults, of 20 and 24 December 2026 ([Release 1.0.1 on its
-defaults](#release-101-on-its-defaults)). Every other benchmark here is of
+defaults](#release-101-on-its-defaults)). Most of the others here are of
 18 December 2026, run with the programs of release `1.0.0` as its page on
 GitHub holds them (`scripts/release_bench.sh` and `scripts/ten_billion.sh`
 with `RELEASE_PUBLISHED=1`): the two of a billion rows on arm64 and on x86,
 the ten billion rows on arm64, with the index named under the rule below.
+One load is newer: Hippodrome's rows sent to release `1.0.2` by its own
+client on 26 December 2026 ([Hippodrome, a billion
+rows](#hippodrome-a-billion-rows)).
 
 ## The machine and the rule
 
@@ -78,7 +81,7 @@ like for like. With them, ten billion rows load at 5.8% less.
 
 ## Release 1.0.1 on its defaults
 
-The newest figures are of release 1.0.1, as its page on GitHub holds its
+The newest full sets are of release 1.0.1, as its page on GitHub holds its
 programs, with every setting at its default: the index holds the
 resource's and scope's attribute values too. The logs were loaded and
 asked by the rule above on 24 December 2026, on the same machine type,
@@ -207,7 +210,20 @@ The load is 11.9 times the published one until every row can be asked for.
 The two are not the same work: the publisher's client read the rows from
 Parquet and made JSON of them as it sent, on the engine's machine, which
 took 2,313 processor seconds of its own, where siglake was sent OTLP
-requests made beforehand, which took its sender 45. The question nearest
+requests made beforehand, which took its sender 45.
+
+With the reading of the Parquet file and the making of the requests in the
+time, a load by release 1.0.2 was 7.2 times the published one until every
+row could be asked for. On 26 December that release's own client read the
+same Parquet file and made OTLP requests of it as it sent them, beside a
+server of release 1.0.2 on its defaults on one machine of the same type,
+with the table in S3, and every row was in the table after 298.3 s
+(3,351,823 rows/s, 1,374 MiB/s). Nothing was left to merge after 329.5 s
+(3,034,776 rows/s, 1,244 MiB/s), 6.6 times the published rate to that
+moment; some 30 of the 31 s between the two are the server's wait for a
+quiet table before its last merge.
+
+Of the questions asked of release 1.0.0's table, the one nearest
 its published figure takes 78% of that time cold and 63% warm. The figures
 in the table are by the benchmark's own rule, under which an engine is not
 started again between the tries of a question and keeps what it holds of
@@ -510,7 +526,12 @@ and 11 fully cached where they took 319; a tenant's day takes 243 against
 and two counts over every row, take 12 to 26% longer with a third more
 files. The load's rate is the same; the server was then left 856 s, until
 nothing waited, where it was left 355, set waits among both, for 4.5% more
-processor time over the whole.
+processor time over the whole. Since 1.0.2 the folds of this load are made
+one at a time on the defaults: from its last commit, and with no set wait
+counted, the table was at rest after 2,655 s (1.0.2), and 2,666 and 2,670
+(the candidate of 1.0.3), where 1.0.1 took 855 and 864, and the candidate
+with `--merge-fold-room-mib 32768` 920 (one load): "What it costs" under
+"Rows that come late" in [running.md](running.md).
 
 ## From one day to the next
 

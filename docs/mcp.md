@@ -407,9 +407,10 @@ the protocol's own words around the SQL.
 
 A call is told that its time is over when a question at `/api/v1/sql`
 is, within a tenth of a second of it, whatever the threads questions are
-answered on are doing: its time is kept where requests are taken. (A
-plan that is being made then is made to its end all the same, on one
-processor.) That is so of each call of a request that holds several: each
+answered on are doing: its time is kept where requests are taken. (The
+making of a plan ends then between two of its steps, and a step that is
+long goes on to its end, on one processor.) That is so of each call of a
+request that holds several: each
 is asked, and what the reader first says of it is read, where requests are
 taken, and the message after it is begun there; and their answers wait no
 more than a tenth of a second for those threads before they are put

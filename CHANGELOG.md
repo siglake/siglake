@@ -36,8 +36,10 @@
   have passed by: a `cast` of a text that is no number, or of a number too
   large for its type. It is worked out for every row now where it is long, and
   then asked. The words are those of any such value (400); `try_cast` makes a
-  null of it, and `--max-filter-parts 0` plans such a question as 1.0.2 did.
-  Of 307,430 made-up questions of one to eight `with`s four failed so.
+  null of it. Of 307,430 made-up questions of one to eight `with`s four failed
+  so. `--max-filter-parts 0` plans such a question as 1.0.2 did; with that and a
+  `--max-planning-seconds` above its default of 3, one question can end a
+  reader of 8 GiB, as one could end 1.0.2's.
 - **Move what runs a table's upkeep first**, the compactor or the server
   that keeps the table, then the writers; readers at any time. Until it is
   moved, its looks delete by lists of files without a sum, which one changed
@@ -400,7 +402,8 @@
   files whose footers are held are gone through many to a task. The same takes
   3.1 ms, the newest ten rows 4.6 where 1.0.2 took 14.9 and 1.0.1 10.5, and a
   count of the rows with a word 5.7 where they took 8.0 and 6.3. A question
-  over few of a table's files is planned in the time of those few, as before.
+  over few of a table's files is planned by those few and not by all of them,
+  as before.
 - **Steps that double are planned quickly.** Six and eight steps of `case when
   a > 1 then a + 1 else a end` over a table of two files, asked for the least,
   took 26 and 348 ms to plan in 1.0.2 and 21 and 277 in 1.0.1. They take 1.6
@@ -1089,6 +1092,17 @@
   6 s, and 8,000 aggregates with a filter each 3.4 s. A long expression that is
   all a `select` asks for may take a third more than the setting says: a text
   put together of 992 attributes takes 3.9 s at 3.
+- **The quickest questions as quick as in 1.0.1.** 1.0.2's list had planning as
+  quick as 1.0.1's as planned for this release, which mended it for questions
+  over many files and for steps that double (under "Changed"). The quickest
+  questions still take longer than in 1.0.1: seven counts that are answered in
+  about a millisecond from what the reader holds took 1.00 ms in 1.0.1, 1.12 in
+  1.0.2 and 1.14 in this release's candidate (the published programs asked in
+  turn on one machine over one table of the hard corpus's billion rows, fully
+  cached, in three rounds). The candidate took 0.02, 0.02 and 0.05 ms more than
+  1.0.2 in the three rounds, and the rounds of 1.0.2 lie 0.05 apart: that does
+  not settle whether it is slower than 1.0.2. Of the longer questions of the
+  same run some take longer than in 1.0.1 since 1.0.2, and some less.
 
 - **A bound on all that questions take.** What can still end a reader is in
   "What a question may take" in docs/sql-endpoint.md. Of what 1.0.2's list has
@@ -1121,6 +1135,109 @@
 - **With `--memory-waiting` a question refused a second time waits in vain**, as
   is said above: the room it was given the first time is counted as taken still.
   The setting is new and is off unless it is given.
+
+- **What a reader holds of questions that are still arriving, bounded.** 1.0.2's
+  list has it as planned for this release, and it is as it was there: a reader
+  keeps the body of a question as it arrives, up to `--max-question-bytes`, with
+  no limit of time on one that comes slowly or never ends and no bound on how
+  many arrive at once, at `/api/v1/sql`, `/api/v1/explain` and `/mcp`, and at
+  this release's own `/api/v1/attributes` and `/api/v1/attributes/values`. What
+  helps is what 1.0.2's entry names: tokens, which leave it to those whose token
+  may ask; something before the reader that takes a question whole before it
+  hands it on, and bounds how many it takes at once and for how long (advice,
+  and not run); and, where questions are short, a smaller
+  `--max-question-bytes`, with which each holds less. This release's own
+  programs were not measured for it. A build on the way to it, a reader of 8 GiB
+  without tokens, was ended by 5,434 connections that each sent nearly a MiB of
+  a question to `/api/v1/sql` and kept the last of it back, about as many as end
+  1.0.2.
+- **What the requests under way at an ingest server hold, bounded together.**
+  Planned for this release by 1.0.2's list too, and as it was there: each may be
+  256 MiB decompressed, every connection may send one at a time and one of
+  HTTP/2 as many as 200 at once (by reading the code, not by a run), and none is
+  counted before it is in the log. The requests that `--ingest-memory-mb` counts
+  ("What an ingest server holds is counted in one place", above) are those in
+  the log that wait for a batch; those under way it sees only in what the whole
+  process holds, and it bounds neither how many they are nor what they hold: one
+  that waits for room waits with its body held. A smaller `--max-decompressed-mb`
+  has each hold less and does not bound how many there are: one worker of 1.0.2
+  in 3 GiB took two of 256 MiB at once and eight of 120, and was ended by four
+  and by sixteen, and it was not run again for this release ("A request that is
+  more than one file" in docs/running.md).
+- **Folds of late rows beside one another where each is large, on the
+  defaults.** Since 1.0.2 the folds of a process share a room for what they put
+  by on the scratch disk (`--merge-fold-room-mib`: 8 GiB unless told, or less on
+  a small disk or in memory), and a fold is given its part of it before it reads
+  a row: a third of what its rows come to with every value written out, but 256
+  MiB at the least or all they come to, or the whole room where that is less.
+  One whose part is not free waits for another to end. So as many folds are made
+  at once as have their parts in the room together, and where no two have, one
+  at a time, though a server has up to four merges of old files and folds under
+  way at once (`--merge-old-jobs`). 1.0.2's list did not have it, and the
+  documents said of a small room only that it makes more files of a day. After a
+  load of ten thousand million rows of the hard corpus with the room it has
+  unless told, 3.5% of them late, the 30 folds had some 11.5 million rows each
+  and asked for 3.9 to 5.1 GiB (computed from the footers of the files they
+  wrote): no two that followed one another had room in the 8 together, and one
+  ended every 75 to 97 s with about one processor at work, where 1.0.1, which
+  has no such room, made about four at a time. The table was at rest 2,655 s
+  after its last commit with 1.0.2, and 2,666 and 2,670 s with this release's
+  candidate, for 855 and 864 with 1.0.1; its rows were acknowledged, committed
+  and merged within 2% of one another in all of them (on machines of 16
+  processors and 64 GiB). With `--merge-fold-room-mib 32768` and nothing else
+  changed the candidate made about four at a time again and was at rest after
+  920 s (one load; the least that would do was not looked for). What that cost
+  there: the disk of the log and of what folds put by held 20.0 GiB more than at
+  rest at the most, for 5.4 to 6.4 with one fold at a time and 19.0 and 19.7
+  with 1.0.1 (looked at every 30 s). What it costs in memory these loads do not
+  say: the process held 7,765 MiB at the most while four ran and 3,707 to 5,398
+  with one at a time, but 1.0.1's two loads held 4,429 and 8,522, and the loads
+  lay up to 2.8 GiB apart at their last commit, before any fold. No rows came in
+  while the folds ran, and nothing was asked of the table but one question every
+  30 s. By the source and not by a run: a fold is counted as 2 GiB of the
+  quarter of its memory that a server's merges of old files may need together,
+  so whatever the room a server needs 16 GiB for two at once and 32 for four,
+  and a machine sold as 16 has a little less and makes one; and a fold that
+  waits for its part keeps its place and its 2 GiB, so where such folds have all
+  the places, or all of that quarter, merges of old files wait behind them. A
+  larger room also moves what is left unfolded, which is measured by eight times
+  the room, 256 GiB for 64 ("What is not folded" under "Rows that come late" in
+  docs/running.md); no load tried that. A fold that waits for its part has its
+  place among the merges of old files and is counted in
+  `siglake_old_merges_in_flight` as one at work is: nothing counts it apart, and
+  no line of the log names it. docs/running.md had it among
+  `siglake_old_rows_waiting`, which was nothing in these loads with four or five
+  folds still to be made. What shows it, on a server that takes no rows, is
+  `siglake_old_merges_in_flight` at four for many minutes with about one
+  processor at work, and `siglake_folds` going up by no more than one in any
+  half minute, where with four at a time it went up by three or four in some. A
+  thousand million rows of the same corpus have too few late rows a day to be
+  folded, and were at rest as soon as with 1.0.1 (394.7 s after the load began
+  for 394.2). docs/running.md says how the room is shared and what a larger one
+  did there ("What it costs" under "Rows that come late").
+- **What else 1.0.2's list names that this release did not mend.** These are as
+  that list has them, by a reading of the source but where a run is named: a
+  reader past `--memory-high-mib` that reads one row group at a time and has the
+  others wait for as long as that lasts (in runs of a build on the way to this
+  release, on the defaults, beside 24 askers of a long funnel, 18 of 100 short
+  questions were refused and one waited 54 s; two settings to be tried against
+  it are in "A question refused for the memory that others hold can wait for
+  it", above); a question refused for memory within a second of a large
+  question's end; some questions of 128 steps or more over one another that do
+  not end before their time is over; what a log has committed once it made no
+  commit for more than thirty days, whose rows may then be in the table twice; a
+  subquery without columns as an argument of an aggregate, which is answered 500
+  though the fault is the question's, as this release's candidate did when it
+  was asked once; and the merges of `siglake compact`, which go by the
+  processors and not by the memory unless `--jobs` and `--old-jobs` say less.
+  The two causes in DataFusion, which that list had as planned for this release,
+  are there still, and the reader works round them: the one by which a column's
+  type is asked anew for every file it now works round by making long columns
+  first ("A column that a filter would write out long is made first and then
+  asked", above). A live tail and a query language for metrics are not in it,
+  and no release is named for either. Two were not asked of this release, so it
+  is not known whether they are as they were: a grouping by names of megabytes,
+  and a pattern that is each row's own text.
 
 ## 1.0.2, 25 December 2026
 

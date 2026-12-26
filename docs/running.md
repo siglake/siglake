@@ -76,7 +76,8 @@ prototype's repository, before the code moved here.
   cannot be written ends the server: a merge whose sources' indexes come to
   more than is left holds what it would have put by in memory, counted
   (`siglake_merges_put_by_in_memory`), and a fold has three quarters of what
-  is left at the most, or waits (`siglake_folds_left`). The room is less by
+  is left at the most, or waits, counted among
+  `siglake_merges_waiting_after_failure`. The room is less by
   all the log may still come to, so it is merges of large indexes that are
   held in memory, and long before the log is full: in the run on a disk of 16
   GiB below the first was after about a minute, when some 1,100 MiB of the
@@ -1095,7 +1096,7 @@ late rows go with their days, where a file of sixty days' late rows stays until
 its newest row is past.
 
 - **Who folds**: whoever puts the table's old files together. A server that
-  keeps its own table folds in the room it has for merges of old files, and
+  keeps its own table folds in the places it has for merges of old files, and
   after them: beside an ingest that fills the machine that is one at a time,
   so the folds of a load wait for its end. A compactor folds for the servers
   started with `--compactor` (`--fold-late`, on). It writes the files with
@@ -1109,24 +1110,54 @@ its newest row is past.
   with one another as above, because a day's few late rows make a small
   file and a question about every day opens one more file for each day: the
   measurement below. 0 folds whatever the table holds.
-- **What it costs**: the late rows are read, put in order, indexed and
-  written once more, and wait meanwhile on the scratch disk
-  (`--scratch-dir`), compressed, with every value written out: what a request
-  says once for all of its rows is there once for each. The folds of a
-  process have so much put by there at one time and no more
-  (`--merge-fold-room-mib`): 8 GiB, or half of the disk where that is less,
-  or an eighth of the memory the process may use where the scratch place is
-  held in memory or there is none. A fold with no more room writes the files
-  of the day it has the most of, and goes on. So a small room makes more
-  files of a day, which its merges put together as they do any: five million
-  late rows of thirty days were 57 files with 384 MiB, which is what a server
-  in 3 GiB has with `/tmp` in memory, and 30 with room for all of them, and
-  30 either way once the first merges were done, three seconds later. Where
-  the disk is too full for a fold it waits, says so once, and is made when
-  there is room. Two servers are not to share a small scratch disk: each
-  counts on half of it, and both wait as long before they try again. The
-  scratch directory of a server that folds belongs on a disk: what is put by
-  in a `/tmp` that is held in memory counts against the container's limit.
+- **What it costs**: the late rows are read, put in order, indexed and written
+  once more, and wait meanwhile on the scratch disk (`--scratch-dir`),
+  compressed, with every value written out: what a request says once for all of
+  its rows is there once for each. The folds of a process have so much put by
+  there at one time and no more (`--merge-fold-room-mib`): 8 GiB, or half of
+  the disk where that is less, or an eighth of the memory the process may use
+  where the scratch place is held in memory or there is none. A fold is given
+  its part of that before it reads a row, a third of what its rows come to
+  written out so, but 256 MiB at the least or all they come to, or the whole
+  room where that is less, and one whose part is not free waits for another to
+  end. So as many folds are made at once as have their parts in the room
+  together, and where no two have, one at a time, though a server has up to
+  four merges of old files and folds under way at once (`--merge-old-jobs`).
+  After a load of ten thousand million rows of the hard corpus, 3.5% of them
+  late, on machines of 16 processors and 64 GiB, 30 folds of some 11.5 million
+  rows each asked for 3.9 to 5.1 GiB (computed from the footers of the files
+  they wrote), and no two that followed one another had room in the 8 together:
+  one ended every 75 to 97 s with about one processor at work, and the table
+  was at rest 2,655 s after its last commit (1.0.2), and 2,666 and 2,670 s (the
+  candidate of 1.0.3). 1.0.1, which had no such room, made about four at a time
+  and was at rest after 855 and 864 s. With `--merge-fold-room-mib 32768` and
+  nothing else changed the candidate made about four at a time again and was at
+  rest after 920 s (one load; the least that would do was not looked for), and
+  the disk, which held the log too, had 20.0 GiB more on it than at rest at the
+  most, for 5.4 to 6.4 with one fold at a time (looked at every 30 s). What the
+  larger room costs in memory those loads do not say: the process held 7,765
+  MiB at the most while four ran and 3,707 to 5,398 with one at a time, but
+  they lay up to 1.9 GiB apart at their last commit, before any fold, and two
+  loads of 1.0.1, with four at a time, held 4,429 and 8,522. No rows came in
+  while the folds ran, and nothing was asked of the table but one question
+  every 30 s. By the source and not by a run: a fold is counted as 2 GiB of the
+  quarter of its memory that a server's merges of old files may need together,
+  so whatever the room a server needs 16 GiB for two at once and 32 for four,
+  and a machine sold as 16 has a little less and makes one; and a fold that
+  waits for its part keeps its place and its 2 GiB, so where such folds have
+  all the places, or all of that quarter, merges of old files wait behind them.
+  A fold that has put by as much as its part, or three quarters of what was
+  free there where that is less, writes the files of the day it has the most
+  of, and goes on. So a small room makes more files of a day, which its merges
+  put together as they do any: five million late rows of thirty days were 57
+  files with 384 MiB, which is what a server in 3 GiB has with `/tmp` in
+  memory, and 30 with room for all of them, and 30 either way once the first
+  merges were done, three seconds later. Where the disk is too full for a fold
+  it waits, says so once, and is made when there is room. Two servers are not
+  to share a small scratch disk: each counts on half of it, and both wait as
+  long before they try again. The scratch directory of a server that folds
+  belongs on a disk: what is put by in a `/tmp` that is held in memory counts
+  against the container's limit.
 - **What is not folded**: late rows that come to more than 64 GiB with every
   value written out, or eight times the room where that is more, and also to
   more than 64 times what they are stored. Ordinary rows are 10 to 40 times;
@@ -1148,15 +1179,21 @@ its newest row is past.
   late rows together as files of several days, which the server then
   folds again. It is not for such a table.
 - `siglake_folds`, `siglake_fold_rows` and `siglake_fold_files` count them. A
-  fold under way is counted in `siglake_old_merges_in_flight`, and one that
-  waits for room is among `siglake_old_rows_waiting`. A fold is made whole or
-  not at all: one of some two thousand writes failed once and was then made
-  over a store that refused one write in 2,500, and was not made in four
-  minutes over one that refused one in a hundred. Its rows stay where they were
-  until then. A fold that fails takes the files it had stored out of the store
-  before it is tried again; what a server or a compactor had stored of one when
-  it was killed is named by nothing, and is deleted by upkeep a day later
-  (`--upkeep-orphan-secs`).
+  fold that has one of the places of the merges of old files is counted in
+  `siglake_old_merges_in_flight`, at work or waiting for its part of the room,
+  and one that waits for such a place is among `siglake_old_rows_waiting`.
+  Nothing counts the folds that wait for their part, and no line of the log
+  names them: what shows it, on a server that takes no rows, is
+  `siglake_old_merges_in_flight` at four for many minutes with about one
+  processor at work, and `siglake_folds` going up by no more than one in any
+  half minute, where with four at a time it went up by three or four in some. A
+  fold is made whole or not at all: one of some two thousand writes failed once
+  and was then made over a store that refused one write in 2,500, and was not
+  made in four minutes over one that refused one in a hundred. Its rows stay
+  where they were until then. A fold that fails takes the files it had stored
+  out of the store before it is tried again; what a server or a compactor had
+  stored of one when it was killed is named by nothing, and is deleted by
+  upkeep a day later (`--upkeep-orphan-secs`).
 
 Measured on the hard corpus's billion rows, which have 390,000 late rows a
 day: too few, so they were folded all the same (`--merge-fold-day-rows 0`)
@@ -1196,7 +1233,8 @@ That is why a table has to have more late rows a day before they are
 folded, and on its defaults a server folds nothing of this corpus: a load
 so run made no fold and left 35 files, 7 of them of late rows of several
 days (2.93M rows/s, 2,296 MiB/s). The measurement where a table has enough
-is to come with the ten billion rows, which have 3.9 million a day.
+is that of the ten billion rows, which have 3.9 million a day: "Late rows
+folded and not" in [benchmarks.md](benchmarks.md).
 
 Put ahead of the merges of old files, the folds held the one place for old
 work for the whole of such a load (4 of the 19 merges of old files were
@@ -1299,7 +1337,7 @@ For `siglake ingest`:
 | `--merge-max-file-gib` | 128 | The most stored bytes the sources of one merged file come to, their indexes not counted: a merge stops short of it, and a file of half as much or more is left as it is, whatever its rows; so is a commit whose files come to more than it together, and so are small old files between two files of half as much or more, as they are between two files of half the rows. Very wide rows are left in more, smaller files for it: old files of rows over about 3.4 kB stored are put together into fewer than `--merge-old-target-rows` rows, and fresh merges of rows over about 13.7 kB into fewer than `--merge-target-rows`. Rows of a few hundred bytes never meet it. `siglake_merges_bound_by_bytes` counts the merges it shaped. 0 for no bound; anything more is a bound, and nothing is merged under one of a few bytes. A table one of whose merges was refused for what one word's positions would come to is held to fewer than this from then on, 1 GiB at the least; a setting of 1 GiB or less is never lowered so: see below this table. |
 | `--merge-fold-late`, `--merge-fold-day-rows` | on, 2,500,000 | Late rows are folded into their days in a table that has this many of them a day: see "Rows that come late". They are read and written once more (4.5% more processor time on a load with 3.5% of its rows late), and below that many a day the questions not bounded in time are slower for it. |
 | `--merge-jobs` | 3; 2 where the process may use less than 8 GiB of memory and 1 under 5.3 (5,462 MiB) | The merges of a server's own fresh files that run at once, of all its tables together. Each takes a processor and holds some 160 MiB, and up to 4 MiB of each part of each of its sources' indexes: some 900 MiB for 55 files of rows of random letters, far less for ordinary rows. Where it is 1 and the memory under 5.3 GiB, merges of old files and folds of late rows take the same one place in their turn, so fresh files wait while a long fold runs. One at a time kept up with one worker at full pace: 5 to 21 of some 47 files were not merged at its last commit in three loads, 8 of 51 in one with three merges, and 3 or 4 files were left within 34 s either way. |
-| `--merge-fold-room-mib` | 8192, or half of the scratch disk where that is less; an eighth of the memory the process may use where the scratch place is in memory | What the folds of the process may have put by at one time. Less makes more files of a day, which are merged after; late rows that come to more than eight times this (64 GiB at the least) with every value written out, and to more than 64 times what they are stored, are not folded: see "Rows that come late". |
+| `--merge-fold-room-mib` | 8192, or half of the scratch disk where that is less; an eighth of the memory the process may use where the scratch place is in memory | What the folds of the process may have put by at one time. A fold waits for its part of it, a third of its rows with every value written out, but 256 MiB at the least or all they come to, or the whole room where that is less, so only as many are made at once as have their parts in it together: after ten thousand million rows of the hard corpus 30 folds of some 11.5 million rows each were made one at a time, one ending every 75 to 97 s, and about four at a time with 32768. Less also makes more files of a day, which are merged after; late rows that come to more than eight times this (64 GiB at the least) with every value written out, and to more than 64 times what they are stored, are not folded: see "Rows that come late". |
 | `--merge-keep-mb` | 4096 where the process may use 32 GiB or more; less below that | The most MiB of committed files kept in memory until their commit is merged, so that a merge reads nothing back from the store; the files a merge under way has taken are counted among them until it ends. Files that wait for their commit are kept up to as much again, counted apart, so the two are twice this at the most. Past either a file is not kept (of the committed, the oldest go), and its merge reads it from the store. A server that merges nothing keeps none. Below 32 GiB the default is a sixteenth of what the process may use, or a quarter of what it has beyond 16 GiB where that is more (512 at 8 GiB, 1,024 at 16, 2,048 at 24, for a container's limit; a machine without one goes by the memory its kernel says, which is a little under what it is sold as): what that is for and what it costs is under "An ingest server in a small container". |
 | `--batch-mb` | 512, or a seventh of the memory the process may use for each worker where that is less, three workers counted at the least: 438 at 3 GiB a worker for three and more; for one or two 146 at 3 GiB, 292 at 6 and 438 at 9 | The MiB of requests, as OTLP, a worker's batch ends at, where its rows are not `--batch-rows` before that: at 438 rows of under 876 bytes are, at 146 rows of under 292. A batch of longer rows is held over four times while it is written. One worker in 3 GiB wrote rows of 940 bytes a tenth slower at 146 than at 438 (of words 93,582 a second for 102,943, of random letters 130,162 for 143,972), in two to two and a half times the files, and held 1.4 GiB for 2.2 and 1.9. |
 | `--ingest-memory-mb` | three quarters of the memory the process may use, less 16 for each worker; half of it at the least | The MiB that a server's requests, batches, files on their way and merges may hold together before its batches end sooner and wait for one another to be written, and its merges for them, ten seconds at the most: a target, not a bound; see "An ingest server in a small container". While less is held it changes nothing. 0: each part has its own bound and there is none for all. |
@@ -2490,9 +2528,11 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   may, and `siglake_workspace_refused_limit` the same for each workspace:
   see "What a workspace may send".
 - **Compaction**: `siglake_old_rows_waiting`, the rows of merges and folds
-  that are due and not at work: not begun, or begun and waiting for one of
-  the places a process's tables share. A number that stays above nothing
-  says there are too few compactors. `siglake_folds`, `siglake_fold_rows` and
+  that are due and have no place: not begun, or begun and waiting for one of
+  the places a process's tables share. A fold that has its place and waits
+  for its part of the room is not among them ("Rows that come late"). A
+  number that stays above nothing says there are too few compactors, or that
+  folds wait for one another's room. `siglake_folds`, `siglake_fold_rows` and
   `siglake_fold_files` count late rows folded into their days, and
   `siglake_folds_left` and `siglake_fold_rows_left` those that are not folded
   because they are too much with every value written out ("Rows that come
@@ -2507,8 +2547,9 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   is a failure and is counted with the failures.
   `siglake_merges_in_flight` and `siglake_old_merges_in_flight` are the merges
   begun, of fresh files and of old ones, and both count those that wait for one
-  of the places there are (`--merge-jobs`): more than there are places says
-  only that merges are due. Nothing counts those that have a place. And
+  of the places there are (`--merge-jobs`, and `--merge-old-jobs` for those
+  of old files): more than there are places says only that merges are due.
+  Nothing counts those that have a place. And
   `siglake_merges_waiting_after_failure` those that failed and wait to be made
   again: above nothing for long, a merge is failing every time, and the log
   says which and for what. A server's table is at rest, its files no longer
@@ -3603,10 +3644,12 @@ workers with a row of 127 MiB each at once held 28.4 GiB of 48. In 1.0.0 and
 start. So one that takes requests from senders you do not trust has 3 GiB of
 memory a worker, as any other. **What is not bounded** is the requests under
 way: each may be 256 MiB decompressed (`--max-decompressed-mb`), every
-connection may send one, and none is counted before it is in the log. One
-worker in 3 GiB took two of 256 MiB at once, and eight of 120, and was ended by
-four and by sixteen. A smaller `--max-decompressed-mb` is what bounds that
-until a later release does. The requests that are measured before they are
+connection may send one at a time and one of HTTP/2 as many as 200 at once (by
+reading the code, not by a run), and none is counted before it is in the log.
+One worker of 1.0.2 in 3 GiB took two of 256 MiB at once, and eight of 120, and
+was ended by four and by sixteen. A smaller `--max-decompressed-mb` has each
+hold less; nothing in this release bounds how many there are. The requests that
+are measured before they are
 taken, two at a time, are beside it ([the limits of a
 request](otlp-endpoint.md#the-body)).
 
@@ -5960,8 +6003,9 @@ And of readers:
   first** where what the files are asked by would come to more than 1,000
   parts (`--max-filter-parts`). It may then fail where 1.0.2 answered, if a
   value of the column cannot be made in a row the filter would have passed
-  by; `try_cast` makes a null of such a value, and `--max-filter-parts 0`
-  plans such a question as 1.0.2 did.
+  by; `try_cast` makes a null of such a value. `--max-filter-parts 0` plans
+  such a question as 1.0.2 did; with that and a `--max-planning-seconds` above
+  its default of 3, one question can end a reader of 8 GiB.
 - **A question that makes much in one step may be refused where 1.0.2
   answered it**, before it makes it: one value of more than a fifth of the
   reader's memory as the asker's (400, `--longest-value-mib`), and what the

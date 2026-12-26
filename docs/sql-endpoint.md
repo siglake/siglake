@@ -685,7 +685,7 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   which no question runs. It is told once, and counted as it was told. A
   question given up stops asking the store; what it had already asked for
   is taken and let go. One whose plan is still being made is told of as any
-  is, and the plan is made to its end ("Planning", above).
+  is, and the making ends between two of its steps ("Planning", above).
 - **An asker that reads nothing** of an answer sent as its rows are read
   does not keep its question. The question is ended when its time is over
   as any other is, by a watch of its own that does not wait for the
