@@ -682,6 +682,10 @@ pub(crate) async fn fold_files(store: &Store, sources: Vec<MergeSource>, shape: 
 fn put_by_in(room: &Room, wanted: u64, dir: Option<&std::path::Path>) -> Result<(u64, Option<crate::merge::PutBy>)> {
     let _taking = crate::merge::taking();
     let free = room.free_in(dir);
+    #[cfg(test)]
+    if let Some(dir) = dir {
+        crate::merge::pause_after_look(dir);
+    }
     let put_by = wanted.min(free / 4 * 3);
     if put_by < wanted.min(PART / 4) {
         return Err(Crowded { wanted: wanted.min(PART / 4), free }.into());
@@ -1275,6 +1279,42 @@ mod tests {
         assert!(put_by <= room / 4 * 3 + (64 << 20), "{put_by} put by, of {room} that the log leaves and {free} free");
         assert_eq!(given.as_ref().map(crate::merge::PutBy::bytes), Some(put_by));
         drop(given);
+        crate::merge::BESIDE_LOG_FOR.lock().unwrap().retain(|(beside, ..)| beside != &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two folds that look at the room beside the log at once take no more
+    /// of it together than there is: the second looks once the first has
+    /// been given its part.
+    #[test]
+    fn two_folds_take_no_more_of_the_room_beside_the_log_than_there_is() {
+        let _alone = crate::merge::BESIDE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!("siglake-fold-two-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::merge::BESIDE_LOG_FOR.lock().unwrap().push((dir.clone(), 0, 0, Arc::new(crate::metrics::Metrics::default())));
+        crate::merge::PAUSE_AFTER_LOOK.lock().unwrap().push((dir.clone(), std::time::Duration::from_millis(300)));
+        let room = crate::merge::room_to_put_by(&dir).unwrap();
+        let wanted = room / 10 * 6;
+        let rooms = Room::of(ROOM);
+        let taken: Vec<u64> = std::thread::scope(|scope| {
+            let takes: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| match put_by_in(&rooms, wanted, Some(&dir)) {
+                        Ok((put_by, given)) => {
+                            // Held until both have taken theirs.
+                            std::thread::sleep(std::time::Duration::from_millis(700));
+                            drop(given);
+                            put_by
+                        }
+                        Err(_) => 0,
+                    })
+                })
+                .collect();
+            takes.into_iter().map(|take| take.join().unwrap()).collect()
+        });
+        // What other tests write meanwhile may change what is free, by a little.
+        assert!(taken.iter().sum::<u64>() <= room + (64 << 20), "{taken:?} taken of {room}");
+        crate::merge::PAUSE_AFTER_LOOK.lock().unwrap().retain(|(paused, _)| paused != &dir);
         crate::merge::BESIDE_LOG_FOR.lock().unwrap().retain(|(beside, ..)| beside != &dir);
         std::fs::remove_dir_all(&dir).unwrap();
     }

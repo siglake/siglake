@@ -1423,10 +1423,20 @@ pub(crate) fn taking() -> std::sync::MutexGuard<'static, ()> {
     TAKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// For the tests: directories whose merges wait this long between their
-/// look at the room and the giving of it.
+/// For the tests: directories whose merges and folds wait this long
+/// between their look at the room and the giving of it.
 #[cfg(test)]
-static PAUSE_AFTER_LOOK: std::sync::Mutex<Vec<(std::path::PathBuf, std::time::Duration)>> = std::sync::Mutex::new(Vec::new());
+pub(crate) static PAUSE_AFTER_LOOK: std::sync::Mutex<Vec<(std::path::PathBuf, std::time::Duration)>> = std::sync::Mutex::new(Vec::new());
+
+/// For the tests: the wait a merge or a fold that looked at the room in
+/// `dir` makes before it is given its part, where one was said.
+#[cfg(test)]
+pub(crate) fn pause_after_look(dir: &std::path::Path) {
+    let pause = PAUSE_AFTER_LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(paused, _)| dir.starts_with(paused)).map(|(_, pause)| *pause);
+    if let Some(pause) = pause {
+        std::thread::sleep(pause);
+    }
+}
 
 /// Say that this process's log is in `log`, that the rows it has not yet
 /// committed may have `most` bytes of it behind them, and that the requests
@@ -1520,9 +1530,7 @@ fn put_by_for(scratch: Option<&std::path::Path>, bytes: u64) -> (Option<&std::pa
     let _taking = taking();
     let room = room_to_put_by(dir);
     #[cfg(test)]
-    if let Some((_, pause)) = PAUSE_AFTER_LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(paused, _)| dir.starts_with(paused)) {
-        std::thread::sleep(*pause);
-    }
+    pause_after_look(dir);
     match (room, beside_log(dir)) {
         (Some(room), Some((_, _, metrics))) if room < bytes => {
             if metrics.merges_put_by_in_memory.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
