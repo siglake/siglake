@@ -472,10 +472,12 @@
     over where an aggregate by a key is of it, and 5 to 12 times in a condition
     or a column, and where it stands is not known as it is made. So they may
     come to a 160th of what the reader has left of `--memory-full-mib`. On a
-    reader with `--peers` it is half of that, some 24 MB of 8 GiB, whether or
-    not a peer is asked: the question is planned twice there, and what each
-    plan makes is counted. In `explain` what is past the first MiB of them
-    stands as it was written.
+    reader with `--peers` it is half of that, some 24 MB of 8 GiB, for a
+    question of one table that could be asked in parts, whether or not a peer
+    is then asked: it is planned twice there, and what each plan makes is
+    counted. A question of two tables or of none is planned once, and has room
+    for as much as without `--peers`. In `explain` what is past the first MiB
+    of them stands as it was written.
   - Rows of which a step makes so much that it is given few of them at a time
     are made on fewer threads at once where the reader has not ten times that
     left; and a step that makes one text or list of more than some 760 MB of a
@@ -828,7 +830,8 @@
   1.5)` and `between 0.0 and 0.0` found only the rows whose zero was written
   with the sign asked for, with no word that others were left out. Both are
   asked of the index now, which still answers by itself. Tables need not be
-  written again. 1.0.1 and 1.0.2 have the fault.
+  written again. 1.0.1 and 1.0.2 have the fault. Yash Verma found the fault and
+  sent its first mend.
 - **A question at fault is told so where it was told that the reader had
   failed** (400 in the place of 500): `between` whose sides cannot be
   compared, a stride of `array_slice` past what it takes, `nth_value(x, 0)`,
@@ -851,13 +854,13 @@
   A length past 2,147,483,647 is the question's fault (400), before room is
   asked for. Rows that come to more than 2 GiB together are taken a few at a
   time and answered, as in `select count(lpad('x', 1000000 + value)) from
-  range(0, 5000)`; in a `where` they are not taken so, and are refused for
-  memory (507), before room is asked for. It is bytes that are counted,
-  whatever characters the text is padded with. Of a text or a filling that is
-  null, nothing is made and no length refused. So in every release. Rows that
-  come to less ask for what they make before they make it, as the other calls
-  that make much do ("A step that is about to make more than the reader has
-  memory for", above).
+  range(0, 5000)`; made in a `where`, a `having` or an `order by` they are not
+  taken so, and are refused for memory (507), before room is asked for. It is
+  bytes that are counted, whatever characters the text is padded with. Of a
+  text or a filling that is null, nothing is made and no length refused. So in
+  every release. Rows that come to less ask for what they make before they make
+  it, as the other calls that make much do ("A step that is about to make more
+  than the reader has memory for", above).
 
 - **`select severity_number / 4 as k, count(*) as n from logs where
   severity_number / 4 = 4 group by 1` is answered.** Where rows were filtered
@@ -1105,8 +1108,9 @@
     `--memory-full-mib` is what there is against all of it.
   - What a question that was given up still holds is counted as on its way back
     for up to 0.4 s, and no other is given up for it meanwhile.
-  - A long text that is made of each row in a `where` is made of a whole batch,
-    and is refused for memory (507) where fewer rows would have fitted.
+  - A long text that is made of each row in a `where`, a `having` or an `order
+    by` is made of a whole batch, and is refused for memory (507) where fewer
+    rows would have fitted.
 - **With `--memory-waiting` a question refused a second time waits in vain**, as
   is said above: the room it was given the first time is counted as taken still.
   The setting is new and is off unless it is given.

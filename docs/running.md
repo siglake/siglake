@@ -2137,8 +2137,11 @@ there are parts.
   more than the reader has left (`--memory-full-mib`), it is asked again of the
   asked reader alone, as above, before it is refused for memory (507): so what
   one reader answers alone is answered with peers as well, and a question that
-  is refused is refused as it is without them. A question the reader gives up
-  because it comes near the most memory it may hold itself is not asked again.
+  is refused is refused as it is without them. What is worked out of constants
+  while a question is planned is the exception: with peers there is room for
+  half as much of it ([what a reader holds](#what-a-reader-holds)). A question
+  the reader gives up because it comes near the most memory it may hold itself
+  is not asked again.
 - **Slow.** A reader that is slow and says that it is there is waited for:
   an aggregate's part sends nothing of its groups until it is done. No part
   is asked a second time, of the same reader or of another. The question's
@@ -3924,7 +3927,11 @@ To see what holds a server's or a reader's memory:
   asks for 160 times what they are: a reader of 8 GiB answers a question that
   makes 45 MB of them, and not one that makes 50, wherever in it they stand
   (12 times and some 600 MB would do for one in a condition or a column, and
-  not for one in an aggregate). A step that is given few
+  not for one in an aggregate). A reader with `--peers` plans a question of one
+  table that could be asked in parts twice, whether or not a peer is then
+  asked, and counts what each plan makes: such a question has room for half,
+  some 24 MB, and 25 are refused. One of two tables or of none is planned
+  once, and has room for as much as without peers. A step that is given few
   rows at a time, for it makes much of each, asks for ten times what it makes
   of them, and its parts wait for that in turn.
   `siglake_query_memory_steps_refused` counts the refusals. What cannot tell
