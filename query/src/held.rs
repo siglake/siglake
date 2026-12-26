@@ -189,6 +189,12 @@ pub(crate) fn less_by(refused: DataFusionError, how: &str) -> DataFusionError {
     }
 }
 
+/// Whether a refusal of memory is for what every question holds, and not for
+/// the asker's own alone, as one of too large an answer is.
+pub(crate) fn is_of_all(said: &str) -> bool {
+    said.contains(OF_ALL) || said.contains(NO_MORE)
+}
+
 /// What a question is told of a refusal of memory that was not worded
 /// here, when the words it came with list who holds the most.
 pub(crate) const NO_MORE: &str = "the questions under way hold as much memory together as they may: this one asked for more";
@@ -431,6 +437,10 @@ impl LetGo {
 pub(crate) struct Own {
     all: Arc<dyn MemoryPool>,
     held: AtomicUsize,
+    /// The most it has held at once.
+    most: AtomicUsize,
+    /// Whether one of its steps was refused room.
+    refused: std::sync::atomic::AtomicBool,
     /// The steps registered with this count, those that hold nothing as
     /// well: each may yet take, with or without asking.
     registered: AtomicUsize,
@@ -481,8 +491,20 @@ impl Own {
         std::mem::take(&mut *self.told.lock().expect("what the log was told"))
     }
 
+    /// Whether a step of it was refused room, however that step then said so:
+    /// some say that they may write to no disk.
+    pub(crate) fn was_refused(&self) -> bool {
+        self.refused.load(Relaxed)
+    }
+
+    /// The most the question has held, what its steps were refused among it.
+    pub(crate) fn most(&self) -> usize {
+        self.most.load(Relaxed)
+    }
+
     fn more(&self, bytes: usize) {
-        self.held.fetch_add(bytes, SeqCst);
+        let before = self.held.fetch_add(bytes, SeqCst);
+        self.most.fetch_max(before + bytes, Relaxed);
     }
 
     /// Whoever takes the count to nothing wakes the wait: also where what
@@ -632,6 +654,7 @@ impl MemoryPool for Own {
         self.asking.looked.pass();
         let given = self.all.try_grow(reservation, additional);
         if given.is_err() {
+            self.refused.store(true, Relaxed);
             self.less(additional);
         }
         given
@@ -898,6 +921,8 @@ impl Mine {
         let own = Arc::new(Own {
             all,
             held: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+            refused: std::sync::atomic::AtomicBool::new(false),
             registered: AtomicUsize::new(0),
             nothing: tokio::sync::Notify::new(),
             gone,
@@ -1186,6 +1211,32 @@ pub(crate) fn task_of(state: &dyn datafusion::catalog::Session) -> Arc<datafusio
     }
 }
 
+/// One like `task`, whose steps ask `memory` for theirs.
+pub(crate) fn with_memory(task: &datafusion::execution::TaskContext, memory: Arc<dyn MemoryPool>) -> Arc<datafusion::execution::TaskContext> {
+    let env = task.runtime_env();
+    let env = datafusion::execution::runtime_env::RuntimeEnv {
+        memory_pool: memory,
+        disk_manager: env.disk_manager.clone(),
+        cache_manager: env.cache_manager.clone(),
+        object_store_registry: env.object_store_registry.clone(),
+    };
+    Arc::new(like(task, Arc::new(env)))
+}
+
+/// One like `task`, with the parts of a question's making that `env` has.
+fn like(task: &datafusion::execution::TaskContext, env: Arc<datafusion::execution::runtime_env::RuntimeEnv>) -> datafusion::execution::TaskContext {
+    datafusion::execution::TaskContext::new(
+        task.task_id(),
+        task.session_id(),
+        task.session_config().clone(),
+        task.scalar_functions().clone(),
+        task.higher_order_functions().clone(),
+        task.aggregate_functions().clone(),
+        task.window_functions().clone(),
+        env,
+    )
+}
+
 /// `task`, with what is run with it counted to the question `own` is of.
 fn of_question(task: Arc<datafusion::execution::TaskContext>, own: Arc<Own>) -> Arc<datafusion::execution::TaskContext> {
     let env = env_of(&own, &task.runtime_env());
@@ -1194,16 +1245,7 @@ fn of_question(task: Arc<datafusion::execution::TaskContext>, own: Arc<Own>) -> 
     // counted to the question either way.
     Arc::new(match Arc::try_unwrap(task) {
         Ok(task) => task.with_runtime(env),
-        Err(task) => datafusion::execution::TaskContext::new(
-            task.task_id(),
-            task.session_id(),
-            task.session_config().clone(),
-            task.scalar_functions().clone(),
-            task.higher_order_functions().clone(),
-            task.aggregate_functions().clone(),
-            task.window_functions().clone(),
-            env,
-        ),
+        Err(task) => like(&task, env),
     })
 }
 

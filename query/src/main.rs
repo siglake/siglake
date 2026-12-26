@@ -143,6 +143,28 @@ struct Common {
     /// than 0 questions are given up that would have fitted.
     #[arg(long, default_value_t = 0)]
     memory_ahead_ms: u64,
+    /// How many questions that were refused for memory may wait for what others
+    /// hold, each to be begun again in its turn where there is room for it. One
+    /// that waits is not counted among those answered at once. 0: one that is
+    /// refused is told so at once (507). Two for each thread, with
+    /// `--memory-high-mib` at the value of `--memory-full-mib`, is what was tried.
+    /// To be tried, and not recommended: a question that is begun again and
+    /// refused a second time waits until `--memory-wait-ms` is over and is then
+    /// refused, even when nothing else holds memory.
+    #[arg(long, default_value_t = 0)]
+    memory_waiting: usize,
+    /// The most milliseconds such a question waits, from when it was first
+    /// refused: past that it is told that it was.
+    #[arg(long, default_value_t = siglake_query::turns::LONGEST.as_millis() as u64)]
+    memory_wait_ms: u64,
+    /// The most MiB that a function may be asked to make one value of, as
+    /// repeat('x', 2000000000) and range(0, 2000000000) are: one that is asked
+    /// for more is refused (400), and one that is asked for what the reader has
+    /// not left is given up (507, kind `memory`), before it makes any. Told
+    /// nothing: a fifth of the memory the reader may count on. 0: as much as
+    /// is left.
+    #[arg(long)]
+    longest_value_mib: Option<u64>,
     /// MiB of text that a batch of long rows is to hold, where a question
     /// reads many: rows of 100 KB are then read and put together some 300 at
     /// a time, and not by the 8,192 that others are, of which no count is
@@ -739,6 +761,9 @@ fn engine(common: &Common, versions_for_parts: u64) -> Result<(Engine, usize)> {
         scans_memory_bytes: siglake_query::held::scans_most_for(common.scans_memory_mib, may_count_on, kept),
         memory_high_bytes: siglake_query::held::high_for(common.memory_high_mib, may_count_on),
         memory_full_bytes: siglake_query::held::full_for(common.memory_full_mib, may_count_on),
+        memory_waiting: common.memory_waiting,
+        memory_wait_ms: common.memory_wait_ms,
+        longest_value_bytes: siglake_query::asked::longest_for(common.longest_value_mib, may_count_on),
         batch_text_bytes: common.batch_text_mib.max(1).saturating_mul(1 << 20),
         best_groups: common.best_groups,
         memory_watch: !common.no_memory_watch,

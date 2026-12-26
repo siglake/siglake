@@ -53,6 +53,14 @@
   is kept of the gathered manifests read for them is not counted, so tables
   few and of many files may hold more than the setting ("And a most for what
   they take", below). With both settings 0 every table is kept, as before.
+- **A question that makes much in one step may be refused where 1.0.2
+  answered it**, before it makes it: one value of more than a fifth of the
+  reader's memory as the asker's (400, `--longest-value-mib`), and more than
+  some 48 MB of constants on a reader of 8 GiB for memory (507), as
+  `length(repeat('x', 1500000000))` is; so may one text or list of more than
+  some 760 MB of a row, and `string_agg` or `array_agg` of more than about 1
+  GiB of texts on one of 8 GiB ("A step that is about to make more than the
+  reader has memory for", below).
 
 ### New
 
@@ -406,6 +414,145 @@
   took 19 s. `explain verbose` shows a stand-in for the files of a scan of more
   than 256 until `RowGroupsNamed`.
 
+- **A step that is about to make more than the reader has memory for is
+  refused before it makes it.** Until now what a step makes in one go was
+  counted, if it was, once it was there, and one question ended a reader of 8
+  GiB with every other question it was answering. Three ways were named in
+  1.0.2's "Not in it yet"; each ended such a reader in every run or nearly,
+  and 1.0.0 and 1.0.1 as well. By default each of the three is refused now, in
+  ten askings of ten, and the reader answers the next question:
+  - *A function told to make much*, or that makes many times what it is given:
+    `repeat`, `lpad`, `rpad`, `range`, `generate_series`, `array_repeat`,
+    `array_resize`, `make_array`, `concat`, `concat_ws`, `overlay`,
+    `array_concat`, `array_append`, `array_prepend`, `array_to_string`,
+    `encode`, `replace`, `regexp_replace` and `translate`. How much it will be
+    is reckoned from what the function is given, and of a constant from how
+    often a plan was seen to hold one; of one in a branch of a `case`, for the
+    rows that take that branch, unless a condition of the `case` calls one of
+    these. `a || b` is reckoned so only in a question that also calls one of
+    these or writes out a text of 64 KiB or more. One value of
+    more than a fifth of the reader's memory is refused as the asker's (400;
+    `--longest-value-mib`), and what the reader has not left at that moment is
+    refused for memory (507). Of 546 questions made to take much, 320 ended a
+    reader of 8 GiB of 1.0.2, each asked once and alone. Asked three times over,
+    one of them ended it now, once: it is the first under "Not in it yet".
+  - *Very many made columns*: `select severity_number + 0 as c0,
+    severity_number + 1 as c1, ...` of 5,000 such. A step that makes much of
+    each row is given fewer rows at a time, as many as it makes 32 MiB of
+    (`--batch-text-mib`), and fewer on many threads. Nothing is copied for it.
+  - *Texts gathered* by `string_agg` and `array_agg`, in a grouping or over a
+    window: a table joined with itself by a column of one value, with the other
+    side's texts gathered. What each batch adds is asked for before it is
+    gathered, and with it what handing it all on will take.
+
+  What it costs:
+  - A question that makes more than some 48 MB of constants, on a reader of 8
+    GiB, is refused (507), where up to 1.7 GB were answered with 6.4 GiB held:
+    `length(repeat('x', 1500000000))`. A plan was seen to hold one 160 times
+    over where an aggregate by a key is of it, and 5 to 12 times in a condition
+    or a column, and where it stands is not known as it is made. So they may
+    come to a 160th of what the reader has left of `--memory-full-mib`. In
+    `explain` what is past the first MiB of them stands as it was written.
+  - Rows of which a step makes so much that it is given few of them at a time
+    are made on fewer threads at once where the reader has not ten times that
+    left; and a step that makes one text or list of more than some 760 MB of a
+    row is refused, as in `select count(*) from (select unnest(range(0,
+    200000000)))`, which was answered in 30 s with 7.4 GiB held.
+  - `string_agg` and `array_agg` are refused once what they hold, and what it
+    takes to hand it on, are more than the reader has. On one of 8 GiB with
+    nothing else to do up to 1 GiB of texts gathered take as long as they did,
+    and 1.5 GiB 0.55 to 0.8 s for 0.3 to 0.5, for the parts of the grouping wait
+    for each other's room there. From about there on some are refused that were
+    answered: 1.2 GiB of a table's texts in three groups 3 times of 100 (on an
+    earlier build of these changes; the later ones do not touch how texts are
+    gathered). Of 2 GiB more are, and all from 2.5 GiB on. 1.0.2 answered `array_agg` of 2 GiB,
+    and was ended by `string_agg` of 2 GiB and by most that gathered more.
+  - A question that makes a long text of each of very many rows and keeps a
+    number of it, as `max(length(repeat(body, 200000)))` over every row, ended
+    the reader in 2 s. It is given a few rows at a time now, holds 0.9 GiB, and
+    goes on to its time limit (504, `--max-seconds`), for what it asks is
+    terabytes of copying.
+  - Of 36 questions over 200,000 rows, each asked 41 times of either release and
+    in both orders, 29 took as long as they did to within 4 in 100, and two were
+    faster by 13. The length of a `repeat` and three distinct counts took 4 to 7
+    in 100 longer (0.1 to 1.1 ms), and a window by trace id 3 to 5. A text of 2
+    MB that is written in the question and cut anew for each row (`left('...',
+    severity_number)`) took 0.46 s for 0.26.
+  - A long text written out in a branch of a `case` is counted beside every
+    row, whether its branch is taken or not, and the rows are given a few at a
+    time: `max(length(case when severity_number > 100 then repeat('x', 1000000)
+    else body end))`, whose branch no row takes, took 0.14 s for 0.024. A call
+    there, as `repeat(body, 100000)`, is reckoned for the rows that take it.
+    To find them each condition before it is worked out of the rows in hand,
+    and again as the rows are made: some three times over. With
+    `regexp_count(body, '[aeiou][^aeiou]+[aeiou]') > 0` as the condition of
+    `repeat(body, 100)`, over 40,000 texts of 14.5 KB, the question took 2.4 s,
+    where with the call reckoned for every row it took 1.2; 1.0.2 was ended by
+    it.
+  - `replace` of one letter by more than one looks once more at each byte of
+    the texts: `count(*)` of rows `where replace(body, 'a', 'bb') like '%bbc%'`
+    over 40,000 texts of 14.5 KB took 0.98 s for 0.90. Where what is put in is
+    no longer than what it is put for, and of `regexp_replace` where it is no
+    longer than the least the pattern finds, nothing is looked at; other forms
+    of either are looked at row by row.
+
+  How much room is asked for the copies of a long text, ten times what a step
+  makes of its rows and 160 times a constant, was set in a second try. What it
+  was to hold was written down before either: none of 17 questions of long texts
+  to end a reader of 8 GiB in ten askings each, neither of two in thirty, and
+  none of the 546 in three. With 3 and 12 times, four of the 17 ended it, two of
+  them every time. With 10 and 160 none of the 17 did in 170 askings; one of the
+  two did in 2 of 30, and the same one once among the 546, which misses the
+  mark and is named below. Of 27 more questions, written after the numbers were
+  set, 18 ended 1.0.2 both times they were asked, and one ended this once in 135
+  askings.
+
+  A refusal says what "was to make" how many MiB, and
+  `siglake_query_memory_steps_refused` at `/metrics` counts them. `0` for
+  `--memory-full-mib` turns all of it off but for the longest value.
+
+- **Counts of different values, groupings by a column of tens of millions of
+  them, and windows over as many partitions no longer end a reader.** Asked
+  alone, the first of these ended one of 8 GiB in 28 of 30 runs and the others
+  in every one. 1.0.2 has them all. 1.0.1 has the first two, and was not asked
+  the others:
+  - `select severity_text, count(distinct body), count(distinct trace_id) from
+    logs where ... group by 1` over 31 of 125 million rows is answered now in 57
+    of 60 askings, in 3 s with 7 GiB held, and refused (507) in the others. Over
+    44 million and more it is refused.
+  - `select count(distinct trace_id), count(distinct span_id) from logs` over
+    all 125 million is answered, in 6.4 s with 5 GiB held.
+  - `select count(distinct span_id) from logs` over as many, all different, is
+    refused; it is answered over 112 million, as it was.
+  - `count(*) over (partition by span_id)` over 24 million is refused; it is
+    answered over 19 million, as it was.
+
+  What a grouping hands on from one of its steps to the next, the table it finds
+  its groups by, and the rows a window keeps are asked for now before they are
+  made, and the parts of one grouping take turns where there is not room for all
+  of them at once. Different ids and texts are held in a set of our own, of 31
+  to 62 bytes for an id of 16, where it was some 150. `array_agg(distinct ...)`
+  of two columns over 25 million rows, answered in two of three runs before with
+  7.5 GiB held, is refused. Two distinct counts of 200,000 texts, all different
+  and with no group, take 4 to 5 in 100 longer (1.4 ms), and of ids 12 to 15 in
+  100 less.
+
+- **A question refused for the memory that others hold can wait for it**, where
+  the reader is told how many may (`--memory-waiting`; 0, and so none, unless
+  given). It gives back what it has, holds nothing while it waits, and is begun
+  again in its turn, for `--memory-wait-ms` at the most (10 seconds). Together
+  with `--memory-high-mib` at the value of `--memory-full-mib` it had a reader
+  of 8 GiB on 16 threads give 1.6 to 98 times the heavy answers it gave under
+  five of six loads, none of the sixth as before, and 1.6 to 8 times the short
+  ones beside them. It is no default: on 4 GiB and 8 threads more than 1 of 100
+  short questions were refused with it in four of the six, which was the bound.
+  It is to be tried, and not recommended: a question that is begun again and
+  refused a second time waits until `--memory-wait-ms` is over and is then
+  refused, even when nothing else holds memory. These figures were measured with
+  that fault in, and it is not known whether they change once it is mended.
+  "What a reader holds" in docs/running.md has every figure, for which readers
+  the two are to be tried, and what they cost.
+
 ### Fixed
 
 - An answer of rows without columns (`select from logs limit 3`) that was
@@ -573,9 +720,10 @@
   come to more than 2 GiB together are refused for memory (507), both before
   room is asked for. It is bytes that are counted, whatever characters the
   text is padded with. Of a text or a filling that is null, nothing is made
-  and no length refused. So in every release. Rows that come to less, on many
-  threads at once, are as they were: see 1.0.2's list of what can end a
-  reader.
+  and no length refused. So in every release. Rows that come to less ask
+  for what they make before they make it, as the other calls that make much
+  do ("A step that is about to make more than the reader has memory for",
+  above).
 
 - **`select severity_number / 4 as k, count(*) as n from logs where
   severity_number / 4 = 4 group by 1` is answered.** Where rows were filtered
@@ -595,6 +743,19 @@
   service_name as x from logs union all select coalesce(log_attributes['k'],
   'none') from logs) group by x` was refused with 500 in every release, for a
   note that the one's column carries beside its type and the other's does not.
+
+- **A text laid out beside many rows no longer fails a question with 500.** A
+  constant of 100 MB beside 30 rows, as in `string_agg(repeat('x', 100000000),
+  '')`, or a text of 200 MB made of each of 20, came to more than the 2 GiB that
+  one column of a batch holds, and the question failed as by a fault of the
+  reader's. Such rows are taken a few at a time now, and the question is
+  answered. Where that cannot be, it is refused for memory (507): a list of 3 GB
+  in one row, or a text that long made of each row in a `where`. 1.0.2 has it.
+- **With `--spare-threads` an ordinary question is no longer forgotten until its
+  time is over.** A thread that was told to be spare went to sleep with what had
+  given way on it, and nothing else woke that. With 64 spare threads on a full
+  machine 23 of 81 questions waited so, and now none of 262. The setting stays
+  off unless it is given. 1.0.2 has it.
 
 ### Not in it yet
 
@@ -629,6 +790,37 @@
   6 s, and 8,000 aggregates with a filter each 3.4 s. A long expression that is
   all a `select` asks for may take a third more than the setting says: a text
   put together of 992 attributes takes 3.9 s at 3.
+
+- **A bound on all that questions take.** What can still end a reader is in
+  "What a question may take" in docs/sql-endpoint.md. Of what 1.0.2's list has
+  under this head, the first two entries are refused now but for these, which
+  1.0.2 has as well (the releases before it were not asked them):
+  - A grouping, a `union` or a distinct count by a long text that is made of
+    each row, as `count(distinct repeat(body || 'x', 100000))`: asked alone it
+    ended a reader of 8 GiB in 4 of 88 runs, and 1.0.2 in 23 of 31. Every thread
+    has a batch in hand when the question is refused, and ends that first.
+  - Steps that do not say what they are about to make: a sort, a join, `unnest`,
+    and `array_agg(distinct ...)` over a window. No question of these was found
+    that ends a reader of 8 GiB asked alone.
+  - Many questions at once that each take much as they begin. 24 askers of
+    `count(distinct body)` over 37 GB of texts ended a reader of 8 GiB in 10 of
+    41 runs of 45 s, and two such askers, with fifteen light ones beside, in 1
+    of 10 runs of a minute, where 1.0.2 was ended in 3 of 6; and 48 askers of
+    the different ones of 600 values of 3 MB in 3 of 35, where 1.0.2 was ended
+    by those in 5 of 5. Four askers of a table of 128,000 rows joined with
+    itself eight times ended one in 3 of 3 runs, within 0.7 s, where one asker
+    is answered in 0.5 s with 3.2 GiB held: that is what the joins hold as they
+    run. A reader of 4 GiB on 8 threads was ended by the first in 2 of 3 runs of
+    a minute, and by 26 mixed heavy questions in 1 of 3; 1.0.2 was not asked at
+    that size. Fewer questions at once (`--max-questions`) or a lower
+    `--memory-full-mib` is what there is against all of it.
+  - What a question that was given up still holds is counted as on its way back
+    for up to 0.4 s, and no other is given up for it meanwhile.
+  - A long text that is made of each row in a `where` is made of a whole batch,
+    and is refused for memory (507) where fewer rows would have fitted.
+- **With `--memory-waiting` a question refused a second time waits in vain**, as
+  is said above: the room it was given the first time is counted as taken still.
+  The setting is new and is off unless it is given.
 
 ## 1.0.2, 25 December 2026
 

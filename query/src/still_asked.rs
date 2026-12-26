@@ -320,8 +320,10 @@ mod tests {
         })
         .await;
         assert!(still().is_ok());
-        // Each rule as it says itself.
+        // Each rule as it says itself, with the look at what a question has
+        // left after each.
         let names = |rules: &[Arc<dyn OptimizerRule + Send + Sync>]| rules.iter().map(|rule| (rule.name().to_string(), rule.apply_order().is_some())).collect::<Vec<_>>();
-        assert_eq!(names(&state.optimizer().rules)[..Optimizer::new().rules.len()], names(&Optimizer::new().rules));
+        let rules = crate::asked::StillAsked::between(Optimizer::new().rules);
+        assert_eq!(names(&state.optimizer().rules)[..rules.len()], names(&rules));
     }
 }

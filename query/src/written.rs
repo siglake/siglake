@@ -769,7 +769,7 @@ fn held_in(expr: &Expr, within: &[(f64, f64)]) -> (f64, f64) {
     match expr {
         Expr::BinaryExpr(binary) if binary.op == Operator::StringConcat => (all(), most().1),
         Expr::ScalarFunction(call) => match call.name() {
-            "concat" | "concat_ws" | "array_concat" | "replace" => (all(), most().1),
+            "concat" | "concat_ws" | "array_concat" | "replace" | "||" => (all(), most().1),
             // A struct is made of the columns it is given as they are, and copies none.
             "make_array" | "array_append" | "array_prepend" => (all(), most().0),
             "array_element" | "get_field" | "map_extract" => (most().1, most().1),

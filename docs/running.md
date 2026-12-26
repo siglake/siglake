@@ -1380,10 +1380,13 @@ For `siglake query`:
 | `--scans-memory-mib` | a quarter of the reader's memory beside what it keeps | What the scans of all questions may hold of the row groups they are reading (1,484 MiB of 8 GiB, 1,420 with a catalog). A row group for which there is no room waits, and those that wait take turns by question ([long questions beside short ones](#long-questions-beside-short-ones)). 0 is no most: 48 askers of questions that read every row then end a reader of 8 GiB. |
 | `--memory-high-mib` | four fifths of the reader's memory | The memory the reader holds past which no row group is started while another is being read. 0: no such mark. |
 | `--memory-full-mib` | fifteen sixteenths of the reader's memory | The memory the reader holds past which a question that asks for more is given up (507), and the one that holds the most whether it asks or not, and past which the reader has its allocator hand back what was freed whole before a question is told that it failed: the reply waits for that, not past the question's own time, and the allocator is not asked within a second of the last asking, nor for an asker who has gone. 0: no such mark, and a reader that holds more than it counts is killed at its limit. |
+| `--memory-waiting` | 0 | How many questions refused for the memory that others hold may wait for it, each to be begun again in its turn. One that waits is not counted among those answered at once (`--max-questions`). One more than this is refused at once (507), and with 0 every one is. To be tried, together with `--memory-high-mib`, and not recommended: a question that is begun again and refused a second time waits until `--memory-wait-ms` is over and is then refused, even when nothing else holds memory ([what a reader holds](#what-a-reader-holds) says more). |
+| `--memory-wait-ms` | 10,000 | The longest such a question waits, from when it was refused first, however often it is begun again. Past it the asker is told the refusal, and how long the question had waited. A question's own time goes on while it waits. |
+| `--longest-value-mib` | a fifth of the reader's memory | The most that a function may be asked to make one value of, as `repeat('x', 2000000000)` and `range(0, 2000000000)` are (1,638 MiB of 8 GiB). One asked for more is refused before it makes any (400, kind `question`). 0: as much as the reader has left ([what a reader holds](#what-a-reader-holds)). |
 | `--no-memory-watch` | off | Past that mark give up only a question that asks for more, and not the one that holds the most ([what a reader holds](#what-a-reader-holds)). |
 | `--memory-ahead-ms` | 0 | Go by what the reader would hold in so long at the pace it grows, once it holds half the mark, and not by what it holds. A question that is given up stops a moment later and takes more until then: with 150 a reader of 8 GiB outlived 48 askers at once of a count that ends it at 0. The price is that large questions are given up that would have fitted, one asked alone among them. |
 | `--best-groups` | 10,000 | The most groups that a question with a grouping, an order and a limit (`select distinct v ... order by v limit 100`) keeps alone. What they may take is asked for before the first row, on every thread, whether there are as many or not. One with a higher limit and offset keeps every group there is and is counted what they take, which is slower, and refused where they are more than there is room for. 0: every such question does. |
-| `--batch-text-mib` | 32 | MiB of text that a batch of long rows is to hold where a question reads many: rows of 100 KB are read and put together some 300 at a time, and not by the 8,192 that others are. Of a batch no count is kept, and each thread has some. Less holds less and is slower. More has the rows of few files on fewer threads, which is less where a long text of each group is kept: the first and the last prompt of 2,000 users in 8 files, refused in half of the runs by a reader of 8 GiB at 32, were answered at 512. |
+| `--batch-text-mib` | 32 | MiB of text that a batch of long rows is to hold where a question reads many: rows of 100 KB are read and put together some 300 at a time, and not by the 8,192 that others are. And MiB that a step is to make of the rows it is given at one time: one that makes 5,000 numbers of a row is given some 500 rows at a time. On many threads it is less, so that all of them together make no more than a sixteenth of `--memory-full-mib`. Of a batch no count is kept, and each thread has some. Less holds less and is slower. More has the rows of few files on fewer threads, which is less where a long text of each group is kept: the first and the last prompt of 2,000 users in 8 files, refused in half of the runs by a reader of 8 GiB at 32, were answered at 512. |
 | `--peer-secret` | `SIGLAKE_PEER_SECRET_FILE`, or none | The file of the secret every reader of a deployment is started with: one line of 32 bytes or more (`openssl rand -hex 32`), read once, when the reader starts. With it a reader answers a part of another reader's question to a reader that shows that it has the same; it is sent to nobody, and whoever has it may read every table ([what readers say to each other](#what-readers-say-to-each-other)). Without it the reader answers no part and asks for none. |
 | `--parts-threads` | half of `--threads` | Threads that the parts of other readers' questions are planned and read on, beside those the reader answers its own askers with. No part is given one of those, so whatever its peers ask of a reader, its own askers have every one of them ([a part](#a-part)). They share the processors. More of them give the peers' questions more of this reader and its own askers less. |
 | `--parts-at-once` | four for each of `--parts-threads` | Parts of other readers' questions answered at once, in places of their own beside those of `--max-questions`. One more is not taken: the reader that asked for it runs it itself, and nobody is refused for it. 0 is no most. |
@@ -2606,8 +2609,12 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   `siglake_query_memory_full_refusals` (times a question asked for more
   past `siglake_query_memory_full_bytes`), with
   `siglake_query_memory_full_given_up` (questions given up there for holding
-  the most) and `siglake_query_memory_full_let_go` (times what the reader
-  keeps was let go of for it). A reader whose scans wait for
+  the most), `siglake_query_memory_full_let_go` (times what the reader
+  keeps was let go of for it) and `siglake_query_memory_steps_refused`
+  (times a step was refused what it was about to make).
+  `siglake_query_memory_waiting` questions wait for memory that others hold,
+  `siglake_query_memory_waited` have, and one was begun again
+  `siglake_query_memory_begun_again` times. A reader whose scans wait for
   long, or that gives questions up for memory, wants more memory or more
   readers beside it. Of a reader that finds its tables through the catalog
   `siglake_query_tables_kept` is how many of those it keeps now,
@@ -3652,19 +3659,34 @@ To see what holds a server's or a reader's memory:
   asked for and each step of putting them together, and the set chosen
   for as long as the file is read by it. A question for which there is no
   room is given up (507) and the others go on.
-- **The first rows of what a question makes**, which has no most in this
-  release. Rows are made up to 8,192 at a time, fewer where they are long
-  (`--batch-text-mib`), and counted after, by
-  `--questions-memory-mib` where they are sorted or grouped and by
-  `--max-answer-bytes` where they are the answer. Of a table's rows that is
-  little. Of a function that makes much of little it is not: ten columns of
-  `repeat('x', 200000)` held some 15 GB before the question was refused, one
-  row of `array_repeat` 5.5 GB, and a list of a constant worked out while
-  its question was planned 12.6 GB; four of the first at once are more than
-  a machine of 64 GiB has, and end the reader, and one of them ends a reader
-  of 8 GiB, before the watch below can stop it. One whose askers are not all
-  trusted is given fewer questions at once (`--max-questions`) and a limit
-  on memory of its own, so that it ends alone and is started again.
+- **The rows a question makes, on their way.** They are made up to 8,192 at a
+  time, fewer where they are long or where much is made of each
+  (`--batch-text-mib`), and counted after, by `--questions-memory-mib` where
+  they are sorted or grouped and by `--max-answer-bytes` where they are the
+  answer.
+- **What a step is about to make**, where it can tell. What some steps make
+  between two looks at the reader's memory is more than it has: a function
+  told to make a text of two billion letters, or a long one for each row; a
+  row of thousands of made columns; a grouping that gathers all the texts
+  it is given (`string_agg`, `array_agg`), which makes them all once more to
+  hand them on; the different values of a distinct count, and the groups of a
+  grouping, whose table doubles beside itself; and the rows a window keeps.
+  These ask before they make it. The parts of one grouping, which all grow at
+  once, take turns where there is not room for all of them, for 5 s at the
+  most. They are given it where the memory the process holds, with what others
+  were promised and may not have made yet, comes with it to no more than
+  `--memory-full-mib`, and the question is given up where not (507, kind `memory`; the words say what "was
+  to make" so many MiB). That holds of what is worked out of constants while
+  a question is planned as well: the plan holds each many times over, so it
+  asks for 160 times what they are: a reader of 8 GiB answers a question that
+  makes 45 MB of them, and not one that makes 50, wherever in it they stand
+  (12 times and some 600 MB would do for one in a condition or a column, and
+  not for one in an aggregate). A step that is given few
+  rows at a time, for it makes much of each, asks for ten times what it makes
+  of them, and its parts wait for that in turn.
+  `siglake_query_memory_steps_refused` counts the refusals. What cannot tell
+  is in [what can still end a
+  reader](sql-endpoint.md#what-a-question-may-take).
 - **What its scans are reading**, which has a room for all of them together
   (`--scans-memory-mib`: a quarter of what the reader's memory leaves beside
   what it keeps, 1,484 or 1,420 MiB of 8 GiB). A row group is read when there
@@ -3746,14 +3768,87 @@ processors idle, is that. More memory or more readers are what it wants, and
 fewer questions at once (`--max-questions`, [holding long questions
 apart](#holding-long-questions-apart)) keep it off.
 
-Where that is seen, `--memory-high-mib` at the value of `--memory-full-mib`
-(7680 on a reader of 8 GiB) has questions refused instead of all waiting:
-under the same load a reader gave 47 answers to the funnels and 5,400 to the
-others in 110 s, for 3 and 349, and no ordinary question was seen to wait
-longer than 2 s. It ends no reader that lived without it in the loads that
-were tried, and it saves none: 48 counts at once of 600 values of 3 MB ended a
-reader of 8 GiB with it (4 of 5) as without (5 of 5). A reader of 1.0.1 can be
-set so too: under the same load it answered the others 3,600 to 3,700 times
+**Two settings to be tried where many heavy questions share a reader with short
+ones.** Give both or neither:
+
+- `--memory-high-mib` at the value of `--memory-full-mib` (7680 on a reader of
+  8 GiB) has questions refused instead of all waiting for one row group at a
+  time.
+- `--memory-waiting` at two for each thread (32 on 16) has a question refused
+  for memory wait for what others hold. While others hold an eighth of what
+  there is or more, one that is refused gives back what it has, stands in a
+  line, and is begun again when there is a quarter more room than it had: the
+  first that came first, but one that had next to nothing (a 64th of what there
+  is) goes as soon as there is room. One that waits holds nothing, is none of
+  `--max-questions`, and is told the refusal after all when it has waited
+  `--memory-wait-ms`, when `--memory-waiting` wait before it, or when its own
+  time is over. An answer that waited says how long in its `stats`
+  (`waited_for_memory_ms`). A question is refused at once, as without it, where
+  nobody else holds much, for its answer's size, and where its rows are sent as
+  they are read (`application/x-ndjson` and its kind): what was sent cannot be
+  taken back.
+
+**`--memory-waiting` has a fault that is known and not mended.** A question that
+is begun again and refused a second time waits until `--memory-wait-ms` is over
+and is then refused, even when nothing else holds memory: the room it was given
+the first time is counted as taken still while it waits. The figures below were
+measured with this fault in, and whether they change once it is mended is not
+known.
+
+Six loads were run with both and with neither, on readers of two sizes, three
+rounds of a minute each beside 15 askers of short questions: 24 askers of a
+funnel of 20 steps, 60 of a sort of every row by its text, 16 that put together
+the texts of seven groups, 16 of a grouping by five million texts, 24 of
+`count(distinct body)` over 37 GB, and 26 of them mixed. Each pair of figures is
+with neither, then with both. Refused is refused for memory (507). Where all
+places were taken (`--max-questions`, 64 and 32 of them) short ones were told to
+come back as well (503), and asked again at once: that is not in the tables.
+
+8 GiB, 16 threads:
+
+| Load | Heavy answers | Short answers | Short ones refused, of 100 | 99 of 100 short ones within | Half within | Longest |
+|---|---|---|---|---|---|---|
+| funnels | 21, 333 | 5,115, 17,438 | 18.3, 0.8 | 12.9 s, 0.98 s | 11 ms, 38 ms | 54 s, 4.9 s |
+| sorts | 6,256, 10,041 | 18,955, 30,460 | 0.8, 0.1 | 0.41 s, 0.38 s | 58 ms, 57 ms | 0.8 s, 0.9 s |
+| texts put together | 154, 855 | 22,279, 84,517 | 0, 0 | 0.74 s, 0.21 s | 40 ms, 24 ms | 1.7 s, 1.1 s |
+| grouping | 5, 489 | 63,747, 160,812 | 6.3, 0 | 0.13 s, 0.06 s | 33 ms, 15 ms | 0.2 s, 0.4 s |
+| different texts | 0, 0 | 5,993, 17,019 | 0.4, 0.04 | 6.1 s, 2.8 s | 12 ms, 14 ms | 8.3 s, 4.6 s |
+| mixed | 221, 1,018 | 5,294, 43,331 | 0.06, 0.16 | 8.2 s, 0.84 s | 11 ms, 23 ms | 10 s, 3.1 s |
+
+4 GiB, 8 threads:
+
+| Load | Heavy answers | Short answers | Short ones refused, of 100 | 99 of 100 short ones within | Half within | Longest |
+|---|---|---|---|---|---|---|
+| funnels | 10, 81 | 3,157, 9,362 | 10.1, 4.5 | 19.6 s, 1.6 s | 20 ms, 93 ms | 37 s, 7.4 s |
+| sorts | 989, 1,058 | 8,864, 11,388 | 1.8, 2.2 | 0.37 s, 0.37 s | 60 ms, 68 ms | 0.6 s, 0.7 s |
+| texts put together | 4, 370 | 24,023, 99,943 | 0, 0 | 0.43 s, 0.14 s | 83 ms, 22 ms | 0.7 s, 0.5 s |
+| grouping | 0, 0 | 52,431, 129,583 | 10.1, 0.06 | 0.14 s, 0.07 s | 41 ms, 21 ms | 0.2 s, 0.8 s |
+| different texts | 0, 0 | 5,071, 23,895 | 1.4, 1.5 | 1.7 s, 0.96 s | 20 ms, 23 ms | 3.0 s, 2.4 s |
+| mixed | 36, 313 | 3,951, 22,526 | 4.2, 3.7 | 2.6 s, 0.89 s | 22 ms, 51 ms | 3.6 s, 2.5 s |
+
+No answer differed. The two are no default because one of the five bounds that
+were written down before the run did not hold: that no more than 1 of 100 short
+questions be refused with them. It held in every load at 8 GiB, and at 4 GiB it
+did not in four of the six. So they are to be tried, and not recommended, on a
+reader of 8 GiB and 16 threads that is asked like this, and on one of 4 GiB only
+where one short question of 20 may be refused; and on either with the fault
+named above, by which a question refused twice is told so only when its wait is
+over. No other size was tried. What they cost: the time within which half of the
+short questions are answered is up to five times as long, some are refused that
+waited before and were answered, as in the mixed load at 8 GiB (69 where 3
+were), work is done twice, and a refusal of a heavy one comes up to 10 s later
+than it did.
+
+They do not keep a reader alive. That of 4 GiB was ended by the load of
+different texts in two of three runs with neither and in one of three with
+both, and by the mixed load in one of three with neither. That of 8 GiB was
+ended in none of these, and has been by the different texts in others ([what can
+still end a reader](sql-endpoint.md#what-a-question-may-take)).
+
+`--memory-waiting` alone, with the first mark where it is unless told, had
+short questions wait longer: of a hundred, one waited 28 s and more, for 14 s
+without. `--memory-high-mib` alone can be given to a reader of 1.0.1: under the
+load of funnels one answered the short questions 3,600 to 3,700 times in 110 s
 where it had 250, and the funnels no more often (5 and 6 times). No other load
 was run on a 1.0.1 set so.
 
@@ -5494,6 +5589,11 @@ And of readers:
   value of the column cannot be made in a row the filter would have passed
   by; `try_cast` makes a null of such a value, and `--max-filter-parts 0`
   plans such a question as 1.0.2 did.
+- **A question that makes much in one step may be refused where 1.0.2
+  answered it**, before it makes it: one value of more than a fifth of the
+  reader's memory as the asker's (400, `--longest-value-mib`), and what the
+  reader has not left room for (507), as more than some 48 MB of constants
+  on a reader of 8 GiB ([what a reader holds](#what-a-reader-holds)).
 
 ## Moving from 1.0.0
 

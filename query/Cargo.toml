@@ -46,6 +46,8 @@ mimalloc = { version = "0.1", default-features = false }
 object_store = { version = "0.14", features = ["aws", "gcp"] }
 parquet = { version = "60", default-features = false, features = ["arrow", "async", "crc", "zstd", "snap", "lz4"] }
 regex = "1"
+# How short a text a pattern finds, by the parser that `regex` is built on.
+regex-syntax = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros", "io-util", "signal"] }

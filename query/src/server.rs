@@ -706,6 +706,9 @@ fn prometheus(engine: &Engine, served: &Served, tables: bool, answers: bool) -> 
     let (given_up, let_go) = engine.given_up();
     let _ = writeln!(text, "siglake_query_memory_full_given_up {given_up}");
     let _ = writeln!(text, "siglake_query_memory_full_let_go {let_go}");
+    let _ = writeln!(text, "siglake_query_memory_steps_refused {}", engine.steps_refused());
+    let (waiting, waited, begun_again) = engine.waits_for_memory();
+    let _ = writeln!(text, "siglake_query_memory_waiting {waiting}\nsiglake_query_memory_waited {waited}\nsiglake_query_memory_begun_again {begun_again}");
     if let Some(scans) = engine.scans_memory() {
         let _ = writeln!(text, "siglake_query_scans_memory_bytes {}", scans.held);
         let _ = writeln!(text, "siglake_query_scans_memory_limit_bytes {}", scans.most);
