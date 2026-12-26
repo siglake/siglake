@@ -1438,6 +1438,447 @@
     ]
   },
   {
+    "name": "a-question-refused-as-it-is-planned-is-planned-on",
+    "file": "query/src/asked.rs",
+    "by": "reader: the_making_of_a_plan_goes_no_further_once_its_question_is_refused_or_given_up a_question_refused_as_it_is_planned_is_planned_no_further",
+    "old": "        let Some(question) = crate::whose::here() else { return Ok(Transformed::no(plan)) };\n        match question.refused() {\n            Some(why) => Err(DataFusionError::External(Box::new(why.clone()))),\n            None if question.is_over() => Err(DataFusionError::External(Box::new(crate::held::LetGo))),\n            None => Ok(Transformed::no(plan)),\n        }\n",
+    "new": "        Ok(Transformed::no(plan))\n"
+  },
+  {
+    "name": "the-allocator-is-not-asked-for-what-was-freed",
+    "file": "query/src/asked.rs",
+    "by": "reader: what_is_about_to_be_made_is_refused_where_the_reader_would_be_past_its_mark_with_it",
+    "old": "        if left().is_err() && given",
+    "new": "        if false && left().is_err() && given"
+  },
+  {
+    "name": "what-others-were-promised-is-not-counted-in-a-look",
+    "file": "query/src/asked.rs",
+    "by": "reader: steps_that_take_turns_are_refused_only_where_there_is_no_room_for_one_alone what_is_about_to_be_made_is_refused_where_the_reader_would_be_past_its_mark_with_it a_part_asks_for_all_it_holds_at_its_end_though_its_turn_is_not_over",
+    "old": "        let promised = self.left.promised.fetch_add(bytes, SeqCst).saturating_add(bytes);",
+    "new": "        let promised = if true { self.left.promised.fetch_add(bytes, SeqCst); bytes } else { self.left.promised.fetch_add(bytes, SeqCst).saturating_add(bytes) };"
+  },
+  {
+    "name": "little-asks-are-not-added-up",
+    "file": "query/src/asked.rs",
+    "by": "reader: what_is_about_to_be_made_is_refused_where_the_reader_would_be_past_its_mark_with_it a_window_is_asked_for_the_rows_it_keeps_and_for_an_array_of_each_partition",
+    "old": "        if self.bytes < self.looked + LEAST {",
+    "new": "        if false && self.bytes < self.looked + LEAST || true && bytes < LEAST {"
+  },
+  {
+    "name": "a-function-makes-what-it-is-told-without-asking",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: a_plan_that_is_told_has_no_long_constants_written_out what_is_told_to_make_more_than_there_is_is_refused_before_it_makes_any",
+    "old": "    let Made { bytes, beside, longest } = made;\n",
+    "new": "    let Made { bytes, beside, longest } = made;\n    if true { return Ok(Asked::Made(None)); }\n"
+  },
+  {
+    "name": "a-constant-refused-as-it-is-planned-fails-there",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: a_question_is_refused_as_it_is_planned_for_what_its_plan_would_hold",
+    "old": "        Some(question) => {\n            question.refuse(why);\n            Ok(Asked::Nothing(ScalarValue::try_from(of)?))\n        }\n        None => Err(DataFusionError::External(Box::new(why))),\n    };\n    if let Some(why) = too_long",
+    "new": "        Some(question) if false => {\n            question.refuse(why);\n            Ok(Asked::Nothing(ScalarValue::try_from(of)?))\n        }\n        _ => Err(DataFusionError::External(Box::new(why))),\n    };\n    if let Some(why) = too_long"
+  },
+  {
+    "name": "a-call-written-shorter-is-not-reckoned",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: what_is_told_to_make_more_than_there_is_is_refused_before_it_makes_any",
+    "old": "            ExprSimplifyResult::Simplified(expr) => ",
+    "new": "            ExprSimplifyResult::Simplified(expr) if true => ExprSimplifyResult::Simplified(expr),\n            ExprSimplifyResult::Simplified(expr) => "
+  },
+  {
+    "name": "texts-put-together-beside-a-long-one-do-not-ask",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: two_texts_put_together_are_named_as_they_were_and_ask_only_beside_long_ones",
+    "old": "        if !(joins && long) {",
+    "new": "        if !(joins && long) || true {"
+  },
+  {
+    "name": "texts-put-together-that-ask-lose-their-names",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: two_texts_put_together_are_named_as_they_were_and_ask_only_beside_long_ones",
+    "old": "                Ok(asks.update_data(|expr| name.restore(expr)))",
+    "new": "                if true { return Ok(asks); }\n                Ok(asks.update_data(|expr| name.restore(expr)))"
+  },
+  {
+    "name": "a-value-past-the-longest-is-not-refused",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: a_question_is_refused_as_it_is_planned_for_what_its_plan_would_hold what_is_told_to_make_more_than_there_is_is_refused_before_it_makes_any",
+    "old": "    (left.longest() > 0 && longest > left.longest())\n",
+    "new": "    (false && left.longest() > 0 && longest > left.longest())\n"
+  },
+  {
+    "name": "a-type-of-a-huge-fixed-width-is-not-refused",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: what_is_told_to_make_more_than_there_is_is_refused_before_it_makes_any",
+    "old": "            bytes if bytes > LONGEST_FIXED => ",
+    "new": "            bytes if bytes > LONGEST_FIXED && false => "
+  },
+  {
+    "name": "a-constant-is-reckoned-once-and-not-as-the-plan-holds-it",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: a_question_is_refused_as_it_is_planned_for_what_its_plan_would_hold",
+    "old": "question.planned(bytes, texts()).saturating_mul(PLANNED)",
+    "new": "question.planned(bytes, texts()).saturating_mul(if true { 1 } else { PLANNED })"
+  },
+  {
+    "name": "a-step-that-makes-much-of-each-row-is-given-every-row",
+    "file": "query/src/made.rs",
+    "by": "reader: a_step_that_makes_much_of_each_row_is_given_as_many_as_make_a_batch what_a_grouping_gathers_is_asked_for_before_it_is_held_and_until_it_is_handed_on",
+    "old": "        if let Some(makes) = few {",
+    "new": "        if let Some(makes) = few.filter(|_| false) {"
+  },
+  {
+    "name": "what-a-grouping-gathers-is-not-asked-for",
+    "file": "query/src/made.rs",
+    "by": "reader: a_window_is_asked_for_the_rows_it_keeps_and_for_an_array_of_each_partition what_a_grouping_gathers_is_asked_for_before_it_is_held_and_until_it_is_handed_on",
+    "old": "        if let Some((makes, times, held)) = all {",
+    "new": "        if let Some((makes, times, held)) = all.filter(|_| false) {"
+  },
+  {
+    "name": "a-step-given-few-rows-asks-for-nothing",
+    "file": "query/src/made.rs",
+    "by": "reader: a_step_given_few_rows_has_room_for_the_copies_of_what_it_makes_and_its_parts_take_turns a_step_that_makes_much_of_each_row_is_given_as_many_as_make_a_batch",
+    "old": "                let room = room.map_err(|why| makes.asks_too_much(&few, &left)",
+    "new": "                let room = if true { left.room(STEP, 0) } else { room };\n                let room = room.map_err(|why| makes.asks_too_much(&few, &left)"
+  },
+  {
+    "name": "a-step-refused-for-its-rows-does-not-say-which",
+    "file": "query/src/made.rs",
+    "by": "reader: a_step_that_makes_much_of_each_row_is_given_as_many_as_make_a_batch",
+    "old": "                let room = room.map_err(|why| makes.asks_too_much(&few, &left)",
+    "new": "                let room = room.map_err(|why| makes.asks_too_much(&few, &left).filter(|_| false)"
+  },
+  {
+    "name": "a-step-given-few-rows-asks-for-one-copy",
+    "file": "query/src/made.rs",
+    "by": "reader: a_step_given_few_rows_has_room_for_the_copies_of_what_it_makes_and_its_parts_take_turns a_step_that_makes_much_of_each_row_is_given_as_many_as_make_a_batch",
+    "old": "made.0.saturating_mul(COPIES)).await",
+    "new": "made.0.saturating_mul(if true { 1 } else { COPIES })).await"
+  },
+  {
+    "name": "the-parts-of-a-step-given-few-rows-do-not-take-turns",
+    "file": "query/src/made.rs",
+    "by": "reader: its_parts_take_turns",
+    "old": "(Makes::OfEach(_), true) => left.room_in_turn(STEP, made.0.saturating_mul(COPIES)).await,\n                    _ => left.room(STEP, made.0),",
+    "new": "(Makes::OfEach(_), true) if false => left.room_in_turn(STEP, made.0.saturating_mul(COPIES)).await,\n                    _ => left.room(STEP, if true { made.0.saturating_mul(COPIES) } else { made.0 }),"
+  },
+  {
+    "name": "a-merge-lays-a-long-constant-beside-its-rows",
+    "file": "query/src/made.rs",
+    "by": "reader: a_long_constant_is_not_laid_beside_the_rows_that_a_merge_compares",
+    "old": "        if let Some(merge) = step.downcast_ref::<SortPreservingMergeExec>() {",
+    "new": "        if let Some(merge) = step.downcast_ref::<SortPreservingMergeExec>().filter(|_| false) {"
+  },
+  {
+    "name": "a-grouping-lets-go-of-its-room-before-it-hands-on",
+    "file": "query/src/made.rs",
+    "by": "reader: what_a_grouping_gathers_is_asked_for_before_it_is_held_and_until_it_is_handed_on",
+    "old": "        let groups = self.grouping.execute(partition, context)?;",
+    "new": "        let groups = self.grouping.execute(partition, context)?; if true { drop(held); return Ok(groups); }"
+  },
+  {
+    "name": "a-window-does-not-ask-for-the-rows-it-keeps",
+    "file": "query/src/made.rs",
+    "by": "reader: a_window_is_asked_for_the_rows_it_keeps_and_for_an_array_of_each_partition what_a_grouping_gathers_is_asked_for_before_it_is_held_and_until_it_is_handed_on",
+    "old": "        match windows_of(&step)? {",
+    "new": "        match windows_of(&step)?.filter(|_| false) {"
+  },
+  {
+    "name": "a-call-that-makes-more-is-not-counted-in-a-row",
+    "file": "query/src/made.rs",
+    "by": "reader: a_step_given_few_rows_has_room_for_the_copies_of_what_it_makes_and_its_parts_take_turns a_step_that_makes_much_of_each_row_is_given_as_many_as_make_a_batch",
+    "old": "        None if crate::reckoned::makes_more(expr).is_some() => {",
+    "new": "        None if crate::reckoned::makes_more(expr).is_some() && false => {"
+  },
+  {
+    "name": "a-step-is-given-rows-without-a-look-at-them",
+    "file": "query/src/made.rs",
+    "by": "reader: a_step_given_few_rows_has_room_for_the_copies_of_what_it_makes_and_its_parts_take_turns a_step_that_makes_much_of_each_row_is_given_as_many_as_make_a_batch",
+    "old": "                    made = makes.of(&batch.slice(0, rows), &so_far, Look::Some)?;\n                }\n                // By halves: the long rows may lie together.\n                while made.0 > most && rows > 1 {\n                    rows = rows.div_ceil(2);\n                    made = makes.of(&batch.slice(0, rows), &so_far, Look::Some)?;",
+    "new": "                    made = makes.of(&batch.slice(0, rows), &so_far, if true { Look::No } else { Look::Some })?;\n                }\n                // By halves: the long rows may lie together.\n                while made.0 > most && rows > 1 {\n                    rows = rows.div_ceil(2);\n                    made = makes.of(&batch.slice(0, rows), &so_far, if true { Look::No } else { Look::Some })?;"
+  },
+  {
+    "name": "a-step-forgets-what-its-rows-made-so-far",
+    "file": "query/src/made.rs",
+    "by": "reader: what_a_grouping_gathers_is_asked_for_before_it_is_held_and_until_it_is_handed_on",
+    "old": "            so_far = made.1;",
+    "new": "            if false { so_far = made.1; }"
+  },
+  {
+    "name": "a-spare-thread-sleeps-with-what-gave-way-on-it",
+    "file": "query/src/server/at_work.rs",
+    "by": "reader: a_task_that_gave_way_on_a_thread_goes_on_while_the_thread_sleeps",
+    "old": "            tokio::task::block_in_place(|| {});\n",
+    "new": "            if false { tokio::task::block_in_place(|| {}); }\n"
+  },
+  {
+    "name": "a-spare-thread-wakes-no-other-before-it-sleeps",
+    "file": "query/src/server/at_work.rs",
+    "by": "reader: a_task_that_gave_way_on_a_thread_goes_on_while_the_thread_sleeps",
+    "old": "            tokio::spawn(async {});\n            tokio::spawn(async {});\n",
+    "new": "            if false { tokio::spawn(async {});\n            tokio::spawn(async {}); }\n"
+  },
+  {
+    "name": "a-distinct-count-grows-its-table-without-asking",
+    "file": "query/src/distinct.rs",
+    "by": "reader: the_table_is_asked_for_as_well_as_the_values_and_one_id_is_another_in_each_group",
+    "old": "            let _room = self.left.room(\"a distinct count\", places as u64 * 8)?;",
+    "new": "            let _room = if true { self.left.room(\"x\", 0)? } else { self.left.room(\"a distinct count\", places as u64 * 8)? };"
+  },
+  {
+    "name": "one-value-of-two-groups-is-counted-once",
+    "file": "query/src/distinct.rs",
+    "by": "reader: one_id_is_another",
+    "old": "&& self.groups[number] == group &&",
+    "new": "&& (self.groups[number] == group || true) &&"
+  },
+  {
+    "name": "a-distinct-count-handed-on-loses-the-rest",
+    "file": "query/src/distinct.rs",
+    "by": "reader: groups_are_handed_on_a_part_at_a_time_and_taken_from_either",
+    "old": "                rest.found(group, value, rest.hash(group, value))?;",
+    "new": "                if false { rest.found(group, value, rest.hash(group, value))?; }"
+  },
+  {
+    "name": "a-null-is-counted-as-a-value",
+    "file": "query/src/distinct.rs",
+    "by": "reader: groups_are_handed_on_a_part_at_a_time_and_taken_from_either values_are_counted_as_they_were",
+    "old": "        if self.nulls.is_some_and(|nulls| nulls.is_null(row)) {",
+    "new": "        if self.nulls.is_some_and(|nulls| nulls.is_null(row)) && false {"
+  },
+  {
+    "name": "a-table-past-what-a-column-holds-is-made",
+    "file": "query/src/distinct.rs",
+    "by": "reader: a_table_that_is_too_large_for_a_column_or_of_another_type_is_refused_and_not_made",
+    "old": "                ends.push(i32::try_from(end).map_err(|_| past(end))?);",
+    "new": "                ends.push(if true { end as i32 } else { i32::try_from(end).map_err(|_| past(end))? });"
+  },
+  {
+    "name": "a-table-of-numbers-is-never-asked-for",
+    "file": "query/src/distinct.rs",
+    "by": "reader: a_table_of_numbers_is_asked_for_where_it_grows_and_not_where_they_are_there what_a_grouping_hands_on_is_counted_until_the_next_has_it",
+    "old": "        if self.most <= holds || table_for(self.most, bytes) < LEAST {",
+    "new": "        if self.most <= holds || table_for(self.most, bytes) < LEAST || true {"
+  },
+  {
+    "name": "values-already-there-are-not-counted-before-a-refusal",
+    "file": "query/src/distinct.rs",
+    "by": "reader: a_table_of_numbers_is_asked_for_where_it_grows_and_not_where_they_are_there",
+    "old": "            self.most = there(&mut self.set)? + more;\n",
+    "new": "            if false { self.most = there(&mut self.set)? + more; }\n"
+  },
+  {
+    "name": "what-a-grouping-hands-on-is-not-held-to-the-pool",
+    "file": "query/src/handed.rs",
+    "by": "reader: what_a_grouping_hands_on_is_counted_until_the_next_has_it",
+    "old": "        if pool.reserved().saturating_add(bytes + copy) > most {",
+    "new": "        if false && pool.reserved().saturating_add(bytes + copy) > most {"
+  },
+  {
+    "name": "what-was-handed-on-is-counted-until-the-end",
+    "file": "query/src/handed.rs",
+    "by": "reader: what_was_taken_is_not_counted_with_the_next",
+    "old": "            count.done(std::mem::take(&mut last));",
+    "new": "            if false { count.done(std::mem::take(&mut last)); }"
+  },
+  {
+    "name": "what-was-taken-is-counted-still",
+    "file": "query/src/handed.rs",
+    "by": "reader: what_was_taken_is_not_counted_with_the_next",
+    "old": "                room.lock().unwrap_or_else(PoisonError::into_inner).less(bytes as u64);",
+    "new": "                if false { room.lock().unwrap_or_else(PoisonError::into_inner).less(bytes as u64); }"
+  },
+  {
+    "name": "a-grouping-grows-its-table-without-asking",
+    "file": "query/src/grown.rs",
+    "by": "reader: a_grouping_whose_table_the_reader_has_no_room_for_is_refused_before_that_grows a_part_asks_for_all_it_holds_at_its_end_though_its_turn_is_not_over",
+    "old": "        let (more, times) = if rows.is_some() { (part.may_make(), 2) } else { (held, 1) };",
+    "new": "        let (more, times) = if true { (0, 0) } else if rows.is_some() { (part.may_make(), 2) } else { (held, 1) };"
+  },
+  {
+    "name": "a-part-that-hands-on-keeps-its-turn",
+    "file": "query/src/grown.rs",
+    "by": "reader: the_parts_of_a_grouping_take_turns_where_there_is_no_room_for_all_at_once",
+    "old": "                run.has(partition, None);\n                rows\n",
+    "new": "                if false { run.has(partition, None); }\n                rows\n"
+  },
+  {
+    "name": "a-table-is-asked-for-whatever-the-rows-since-it-grew",
+    "file": "query/src/grown.rs",
+    "by": "reader: a_table_is_asked_for_only_where_the_rows_since_it_grew_may_fill_it",
+    "old": "filter(|(at, by)| at + by / of_each <= rows)",
+    "new": "filter(|(at, by)| true || at + by / of_each <= rows)"
+  },
+  {
+    "name": "a-grouping-begun-again-remembers-how-it-grew",
+    "file": "query/src/grown.rs",
+    "by": "reader: a_table_is_asked_for_only_where_the_rows_since_it_grew_may_fill_it",
+    "old": "        self.grew.lock().unwrap_or_else(PoisonError::into_inner).clear();",
+    "new": "        if false { self.grew.lock().unwrap_or_else(PoisonError::into_inner).clear(); }"
+  },
+  {
+    "name": "a-step-counted-here-is-said-to-be-another",
+    "file": "query/src/made.rs",
+    "by": "reader: values_are_counted_as_they_were",
+    "old": "            _ => return Ok(if counted_here { Transformed::yes(step) }",
+    "new": "            _ => return Ok(if counted_here && false { Transformed::yes(step) }"
+  },
+  {
+    "name": "a-distinct-gathering-is-taken-for-one-that-keeps-every-value",
+    "file": "query/src/made.rs",
+    "by": "reader: what_a_grouping_hands_on_is_counted_until_the_next_has_it a_grouping_that_holds_values_is_told_by_what_it_holds_and_takes_few_lists_at_a_time",
+    "old": "    !aggregate.is_distinct() && [\"array_agg\"",
+    "new": "    (!aggregate.is_distinct() || true) && [\"array_agg\""
+  },
+  {
+    "name": "a-window-does-not-ask-for-its-arrays",
+    "file": "query/src/made.rs",
+    "by": "reader: a_window_is_asked_for_the_rows_it_keeps_and_for_an_array_of_each_partition",
+    "old": "        made += partitions.len() as f64 * self.arrays * ARRAY;",
+    "new": "        if false { made += partitions.len() as f64 * self.arrays * ARRAY; }"
+  },
+  {
+    "name": "steps-alike-do-not-wait-for-each-other",
+    "file": "query/src/asked.rs",
+    "by": "reader: steps_that_take_turns_are_refused_only_where_there_is_no_room_for_one_alone the_parts_of_a_grouping_take_turns_where_there_is_no_room_for_all_at_once",
+    "old": "                Err(_) if others > 0 && began.elapsed() < IN_TURN => {",
+    "new": "                Err(_) if others > 0 && began.elapsed() < IN_TURN && false => {"
+  },
+  {
+    "name": "a-question-begun-again-waits-holding-what-it-had",
+    "file": "query/src/lib.rs",
+    "by": "reader: a_question_refused_for_what_others",
+    "old": "            mine.back(until).await;\n            drop(question);\n            let next",
+    "new": "            if false { mine.back(until).await; }\n            drop(question);\n            let next"
+  },
+  {
+    "name": "a-question-refused-alone-waits",
+    "file": "query/src/lib.rs",
+    "by": "reader: a_question_refused_for_what_others_hold_waits_and_is_answered_once_they_let_go_of_it",
+    "old": "first.is_none() && !self.turns.is_much(others) {",
+    "new": "first.is_none() && !self.turns.is_much(others) || true {"
+  },
+  {
+    "name": "a-question-refused-by-its-own-count-does-not-wait",
+    "file": "query/src/lib.rs",
+    "by": "reader: a_question_refused_for_what_others",
+    "old": "(mine.own().was_refused() || held::is_of_all(&said))",
+    "new": "(mine.own().was_refused() && false || held::is_of_all(&said))"
+  },
+  {
+    "name": "what-a-question-begun-again-takes-is-not-counted",
+    "file": "query/src/turns.rs",
+    "by": "reader: a_question_waits_for_as_much_as_it_had_and_a_quarter_more_and_in_its_turn",
+    "old": "        let (counted, taken) = (held.counted + to_take(|wants| wants.counted), held.taken + to_take(|wants| wants.taken));",
+    "new": "        let (counted, taken) = if true { (held.counted, held.taken) } else { (held.counted + to_take(|wants| wants.counted), held.taken + to_take(|wants| wants.taken)) };"
+  },
+  {
+    "name": "a-question-is-begun-again-out-of-its-turn",
+    "file": "query/src/turns.rs",
+    "by": "reader: a_question_waits_for_as_much_as_it_had_and_a_quarter_more_and_in_its_turn",
+    "old": "                if line.waiting.front() == Some(&place.1) || self.is_little(had) {",
+    "new": "                if line.waiting.front() == Some(&place.1) || true || self.is_little(had) {"
+  },
+  {
+    "name": "a-question-of-little-waits-its-turn",
+    "file": "query/src/turns.rs",
+    "by": "reader: a_question_waits_for_as_much_as_it_had_and_a_quarter_more_and_in_its_turn",
+    "old": "                if line.waiting.front() == Some(&place.1) || self.is_little(had) {",
+    "new": "                if line.waiting.front() == Some(&place.1) || false && self.is_little(had) {"
+  },
+  {
+    "name": "a-part-at-its-end-keeps-its-turn",
+    "file": "query/src/grown.rs",
+    "by": "reader: a_part_asks_for_all_it_holds_at_its_end_though_its_turn_is_not_over",
+    "old": "        if rows.is_some() && turn.left > 0 && turn.held == held {",
+    "new": "        if (rows.is_some() || true) && turn.left > 0 && turn.held == held {"
+  },
+  {
+    "name": "a-part-asks-only-for-its-own-question",
+    "file": "query/src/grown.rs",
+    "by": "reader: a_part_asks_where_there_is_room_for_its_question_and_not_for_what_all_of_them_hold",
+    "old": ".max(self.seen.pool.reserved() as u64);",
+    "new": ".max(if true { 0 } else { self.seen.pool.reserved() as u64 });"
+  },
+  {
+    "name": "an-explained-plan-works-out-its-long-constants",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: a_plan_that_is_told_has_no_long_constants_written_out",
+    "old": "question.is_explained() && question.planned",
+    "new": "question.is_explained() && false && question.planned"
+  },
+  {
+    "name": "a-call-in-a-branch-is-reckoned-for-every-row",
+    "file": "query/src/made.rs",
+    "by": "reader: a_call_in_a_branch_of_a_case_is_reckoned_for_the_rows_that_take_it",
+    "old": "        for (case, branch) in &self.branches {",
+    "new": "        for (case, branch) in self.branches.iter().filter(|_| false) {"
+  },
+  {
+    "name": "what-cannot-grow-is-looked-at-row-by-row",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: what_cannot_grow_is_reckoned_without_a_look_at_each_row",
+    "old": "    if let Some(made) = unlooked(name, args, rows) {",
+    "new": "    if let Some(made) = unlooked(name, args, rows).filter(|_| false) {"
+  },
+  {
+    "name": "a-question-refused-after-it-is-planned-is-run",
+    "file": "query/src/lib.rs",
+    "by": "reader: a_question_refused_after_its_plan_is_made_is_not_run",
+    "old": "            watched.runs().map_err(|why| datafusion::error::DataFusionError::External(Box::new(why)))?;",
+    "new": "            let _ = watched.runs();"
+  },
+  {
+    "name": "nothing-looks-between-the-rules-a-plan-is-made-by",
+    "file": "query/src/lib.rs",
+    "by": "reader: a_question_refused_as_it_is_planned_is_planned_no_further",
+    "old": "made_first::Limits::of(asked::StillAsked::between(datafusion::optimizer::Optimizer::new().rules))",
+    "new": "made_first::Limits::of(datafusion::optimizer::Optimizer::new().rules)"
+  },
+  {
+    "name": "a-refused-question-is-let-go-of-before-its-asker-is-told",
+    "file": "query/src/lib.rs",
+    "by": "reader: a_question_refused_is_watched_until_its_asker_is_told",
+    "old": "                last = Some(question);\n                break answer;\n            };\n            // Refused, while others hold much: they are waited for, and it is\n            // begun again ([`turns`]).\n            let had = turns::Holds { counted: mine.own().most() as u64, taken: question.had() }.at_least(wanted);\n            let others = turns::Holds { counted: (self.questions_memory() as u64).saturating_sub(mine.own().held() as u64), taken: self.watch.others(Some(&question)) };\n            let said = why.to_string();\n            let for_others = (mine.own().was_refused() || held::is_of_all(&said)) && !said.starts_with(TOO_MUCH_TEXT);\n            if !for_others || first.is_none() && !self.turns.is_much(others) {\n                last = Some(question);\n                break Err(Unanswered::Memory(why));",
+    "new": "                last = Some(question).filter(|_| false);\n                break answer;\n            };\n            // Refused, while others hold much: they are waited for, and it is\n            // begun again ([`turns`]).\n            let had = turns::Holds { counted: mine.own().most() as u64, taken: question.had() }.at_least(wanted);\n            let others = turns::Holds { counted: (self.questions_memory() as u64).saturating_sub(mine.own().held() as u64), taken: self.watch.others(Some(&question)) };\n            let said = why.to_string();\n            let for_others = (mine.own().was_refused() || held::is_of_all(&said)) && !said.starts_with(TOO_MUCH_TEXT);\n            if !for_others || first.is_none() && !self.turns.is_much(others) {\n                last = Some(question).filter(|_| false);\n                break Err(Unanswered::Memory(why));"
+  },
+  {
+    "name": "a-null-text-or-filling-padded-is-reckoned-as-if-padded",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: a_text_is_padded_or_refused_as_the_function_has_it",
+    "old": "each_row(rows, [&wholes(length), &there(text), &fill], |[length, _, _]| if length > i32::MAX as u64 { 0 } else { length.saturating_mul(wide) })",
+    "new": "{ let _ = (there(text), &fill); each_row(rows, [&wholes(length)], |[length]| if length > i32::MAX as u64 { 0 } else { length.saturating_mul(wide) }) }"
+  },
+  {
+    "name": "a-padded-length-past-what-a-text-may-have-is-reckoned",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: a_text_is_padded_or_refused_as_the_function_has_it",
+    "old": "each_row(rows, [&wholes(length), &there(text), &fill], |[length, _, _]| if length > i32::MAX as u64 { 0 } else { length.saturating_mul(wide) })",
+    "new": "each_row(rows, [&wholes(length), &there(text), &fill], |[length, _, _]| length.saturating_mul(wide))"
+  },
+  {
+    "name": "a-padded-text-of-more-bytes-than-one-may-have-is-the-askers-fault",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: a_text_is_padded_or_refused_as_the_function_has_it a_text_padded_past_what_there_is_room_for_is_refused",
+    "old": "if is_narrow(of) && longest > i32::MAX as u64 && !PADS.contains(&name) {",
+    "new": "if is_narrow(of) && longest > i32::MAX as u64 && !PADS.contains(&\"\") {"
+  },
+  {
+    "name": "a-condition-that-makes-much-is-worked-out-for-a-branch",
+    "file": "query/src/made.rs",
+    "by": "reader: a_case_whose_condition_makes_much_is_not_worked_out_for_its_branches",
+    "old": "    if case.expr().is_some_and(reckoned) || case.when_then_expr().iter().any(|(when, _)| reckoned(when)) {",
+    "new": "    if false && (case.expr().is_some_and(reckoned) || case.when_then_expr().iter().any(|(when, _)| reckoned(when))) {"
+  },
+  {
+    "name": "a-step-given-few-rows-keeps-its-thread",
+    "file": "query/src/made.rs",
+    "by": "reader: a_step_given_few_rows_gives_up_its_thread_between_them",
+    "old": "                tokio::task::coop::consume_budget().await;\n",
+    "new": ""
+  },
+  {
     "name": "no-replay",
     "file": "src/server.rs",
     "by": "end-to-end: killed told workspace",
