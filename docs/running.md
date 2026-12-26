@@ -5909,18 +5909,20 @@ And of servers that take rows:
 
 - **One that writes the events table of siglake 0.5** (`--shape events`) is
   not moved as it is: this release neither reads nor writes such a table.
-  Stop it once its log is empty, and give the new one a location for a table
-  of logs and a log of its own.
+  Let the old release store what is in its log: stop it, and see that
+  `--wal-dir` holds no segment. Then give the new one a location for a table of
+  logs and a log of its own.
 - **One told nothing is held to less.** Its memory to three quarters of what
-  the process may use, less 16 MiB for each worker (`--ingest-memory-mb`,
-  [in a small container](#an-ingest-server-in-a-small-container)), and its
-  log to half of what the log's disk has for it when the server starts, no
-  longer of the disk's size (`--max-uncommitted-mb`). A server with memory to
-  spare may take fewer rows a second than on 1.0.2, and one whose log shares
-  its disk with other data may answer 429 sooner while commits cannot be made.
+  the process may use, less 16 MiB for each worker, and to half of it at the
+  least (`--ingest-memory-mb`, [in a small
+  container](#an-ingest-server-in-a-small-container)), and its log to half of
+  what the log's disk has for it when the server starts, no longer of the
+  disk's size (`--max-uncommitted-mb`). A server with memory to spare may take
+  fewer rows a second than on 1.0.2, and one whose log shares its disk with
+  other data may answer 429 sooner while commits cannot be made.
   `--ingest-memory-mb 0` holds the memory as 1.0.2 did, and a
-  `--max-uncommitted-mb` under what that disk will have free lets the log grow
-  further.
+  `--max-uncommitted-mb` that is more than that half, and less than the disk
+  will have free, lets the log grow further.
 - **One that is told no `--scratch-dir` puts what its merges set aside on the
   disk of its log**, and no longer in the system's place for temporary files.
   A small disk under many workers has no room for it, and merges then hold it
@@ -5945,7 +5947,8 @@ And of readers:
   answered it**, before it makes it: one value of more than a fifth of the
   reader's memory as the asker's (400, `--longest-value-mib`), and what the
   reader has not left room for (507), as more than some 48 MB of constants
-  on a reader of 8 GiB ([what a reader holds](#what-a-reader-holds)).
+  on a reader of 8 GiB, or some 24 on one with `--peers` ([what a reader
+  holds](#what-a-reader-holds)).
 
 ## Moving from 1.0.0
 

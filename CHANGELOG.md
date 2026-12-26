@@ -56,21 +56,22 @@
 - **A question that makes much in one step may be refused where 1.0.2
   answered it**, before it makes it: one value of more than a fifth of the
   reader's memory as the asker's (400, `--longest-value-mib`), and more than
-  some 48 MB of constants on a reader of 8 GiB for memory (507), as
-  `length(repeat('x', 1500000000))` is; so may one text or list of more than
-  some 760 MB of a row, and `string_agg` or `array_agg` of more than about 1
-  GiB of texts on one of 8 GiB ("A step that is about to make more than the
-  reader has memory for", below).
+  some 48 MB of constants on a reader of 8 GiB, or some 24 on one with
+  `--peers`, for memory (507), as `length(repeat('x', 1500000000))` is; so may
+  one text or list of more than some 760 MB of a row, and `string_agg` or
+  `array_agg` of more than about 1 GiB of texts on one of 8 GiB ("A step that
+  is about to make more than the reader has memory for", below).
 - **A server that writes the events table of siglake 0.5 is not moved as it
-  is** (`--shape events`): this release neither reads nor writes one. Stop it
-  once its log is empty, and give the new one a location for a table of logs
-  and a log of its own ("The events table of siglake 0.5", below).
+  is** (`--shape events`): this release neither reads nor writes one. Let the
+  old release store what is in its log: stop it, and see that `--wal-dir` holds
+  no segment. Then give the new one a location for a table of logs and a log of
+  its own ("The events table of siglake 0.5", below).
 - **An ingest server told nothing is held to less**: what it holds in memory
-  to three quarters of what the process may use, less 16 MiB for each worker
-  (`--ingest-memory-mb`), and its log to half of what the log's disk has for
-  it at the start, where it was half of the disk's size
-  (`--max-uncommitted-mb`). With memory to spare the first costs rows: 13 in
-  100 fewer a second of one table with eight workers in 16 GiB. Where other
+  to three quarters of what the process may use, less 16 MiB for each worker,
+  and to half of it at the least (`--ingest-memory-mb`), and its log to half of
+  what the log's disk has for it at the start, where it was half of the disk's
+  size (`--max-uncommitted-mb`). With memory to spare the first costs rows: 13
+  in 100 fewer a second of one table with eight workers in 16 GiB. Where other
   data shares the log's disk, the second may answer 429 sooner while commits
   cannot be made ("What an ingest server holds is counted in one place" and
   "Told nothing, a server's log is bounded", below).
@@ -470,8 +471,11 @@
     `length(repeat('x', 1500000000))`. A plan was seen to hold one 160 times
     over where an aggregate by a key is of it, and 5 to 12 times in a condition
     or a column, and where it stands is not known as it is made. So they may
-    come to a 160th of what the reader has left of `--memory-full-mib`. In
-    `explain` what is past the first MiB of them stands as it was written.
+    come to a 160th of what the reader has left of `--memory-full-mib`. On a
+    reader with `--peers` it is half of that, some 24 MB of 8 GiB, whether or
+    not a peer is asked: the question is planned twice there, and what each
+    plan makes is counted. In `explain` what is past the first MiB of them
+    stands as it was written.
   - Rows of which a step makes so much that it is given few of them at a time
     are made on fewer threads at once where the reader has not ten times that
     left; and a step that makes one text or list of more than some 760 MB of a
@@ -844,14 +848,16 @@
   is past all measure.** `select count(lpad(body, severity_number *
   1000000000000000, body)) from logs` ended it, over three rows as over a
   million, since the room of all rows was asked for before any was looked at.
-  A length past 2,147,483,647 is the question's fault (400), and rows that
-  come to more than 2 GiB together are refused for memory (507), both before
-  room is asked for. It is bytes that are counted, whatever characters the
-  text is padded with. Of a text or a filling that is null, nothing is made
-  and no length refused. So in every release. Rows that come to less ask
-  for what they make before they make it, as the other calls that make much
-  do ("A step that is about to make more than the reader has memory for",
-  above).
+  A length past 2,147,483,647 is the question's fault (400), before room is
+  asked for. Rows that come to more than 2 GiB together are taken a few at a
+  time and answered, as in `select count(lpad('x', 1000000 + value)) from
+  range(0, 5000)`; in a `where` they are not taken so, and are refused for
+  memory (507), before room is asked for. It is bytes that are counted,
+  whatever characters the text is padded with. Of a text or a filling that is
+  null, nothing is made and no length refused. So in every release. Rows that
+  come to less ask for what they make before they make it, as the other calls
+  that make much do ("A step that is about to make more than the reader has
+  memory for", above).
 
 - **`select severity_number / 4 as k, count(*) as n from logs where
   severity_number / 4 = 4 group by 1` is answered.** Where rows were filtered
@@ -1029,15 +1035,16 @@
   merge, a compactor, upkeep or a reader that is told to open one says that it
   is an events table and that this release neither reads nor writes one, and
   changes nothing of it or of its log. **If a server of yours writes one, then
-  before you upgrade it** stop the old release once its log is empty, and give
-  the new one a location for a table of logs and a log of its own. The rows that
-  are there stay in the old table, which nothing copies into the new one: read
-  them with another Iceberg reader, and keep the programs of 1.0.2 where its
-  files are still to be merged or dropped. It kept a few things that a table of
-  logs does not: how many attributes a sender says it dropped, a trace or span id
-  of a wrong length, whether a value was bytes or was there at all (a table of
-  logs has it as text), and where a record's time was taken from ("A request that
-  is more than one file" in docs/running.md).
+  before you upgrade it** let the old release store what is in its log: stop
+  it, and see that `--wal-dir` holds no segment. Then give the new one a
+  location for a table of logs and a log of its own. The rows that are there
+  stay in the old table, which nothing copies into the new one: read them with
+  another Iceberg reader, and keep the programs of 1.0.2 where its files are
+  still to be merged or dropped. It kept a few things that a table of logs does
+  not: how many attributes a sender says it dropped, a trace or span id of a
+  wrong length, whether a value was bytes or was there at all (a table of logs
+  has it as text), and where a record's time was taken from ("A request that is
+  more than one file" in docs/running.md).
 
 ### Not in it yet
 
