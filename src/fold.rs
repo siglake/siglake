@@ -1269,7 +1269,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (_, free) = crate::wal::disk(&dir).unwrap();
         // The log may come to half of what is free, and has none of it.
-        crate::merge::BESIDE_LOG_FOR.lock().unwrap().push((dir.clone(), free / 2, 0, Arc::new(crate::metrics::Metrics::default())));
+        crate::merge::BESIDE_LOG_FOR.lock().unwrap().push((dir.clone(), crate::merge::Reserve { most: free / 2, ..crate::merge::Reserve::default() }, Arc::new(crate::metrics::Metrics::default())));
         let room = crate::merge::room_to_put_by(&dir).unwrap();
         let (put_by, given) = put_by_in(&Room::of(ROOM), free, Some(&dir)).unwrap();
         assert!(put_by <= room / 4 * 3 + (64 << 20), "{put_by} put by, of {room} that the log leaves and {free} free");
