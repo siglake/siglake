@@ -974,10 +974,11 @@ mod tests {
             let refused = std::iter::successors(Some(&why as &(dyn std::error::Error + 'static)), |cause| cause.source()).find_map(|cause| cause.downcast_ref::<Refused>().cloned());
             refused.unwrap_or_else(|| panic!("{sql}: {why}"))
         };
-        let rows = match ctx.sql(sql).await {
-            Ok(asked) => asked.collect().await.map_err(of)?,
-            Err(why) => return Err(of(why)),
-        };
+        let asked = ctx.sql(sql).await.map_err(of)?;
+        let task = Arc::new(asked.task_ctx());
+        // With fewer rows at a time for a step that makes much of each, where `ctx` was told what is left.
+        let plan = asked.create_physical_plan().await.and_then(|plan| crate::made::few_rows(plan, &task)).map_err(of)?;
+        let rows = datafusion::physical_plan::collect(plan, task).await.map_err(of)?;
         let first = rows.iter().find(|rows| rows.num_rows() > 0).expect("a row");
         Ok(arrow::util::display::array_value_to_string(first.column(0), 0).unwrap())
     }
@@ -1118,23 +1119,30 @@ mod tests {
     }
 
     /// A text padded with nothing is as long as it was, whatever length is
-    /// asked for: a reader with the marks of one of 8 GiB answers it, and
-    /// refuses the same length of a filling of one letter.
-    #[tokio::test(flavor = "multi_thread")]
+    /// asked for: with the marks of a reader of 8 GiB it is answered, and the
+    /// same length of a filling of one letter is refused.
+    #[tokio::test]
     async fn a_text_padded_with_nothing_is_answered_whatever_length_is_asked_for() {
-        let marks = Options { memory_full_bytes: 7_680 << 20, longest_value_bytes: 1_638 << 20, memory_watch: false, ..Options::default() };
-        let engine = Engine::with_catalog(&[], &marks, None).unwrap();
+        // The reader's own functions and its look at what a step makes of each
+        // row, and not a reader: one goes by what its process holds, which here
+        // is every test that runs beside this one.
+        let (ctx, left) = within(7_680, 1_638);
+        for function in crate::udf::all() {
+            ctx.register_udf(function);
+        }
+        ctx.state_ref().write().config_mut().set_extension(left.clone());
         for pad in ["lpad", "rpad"] {
-            // Of three rows together more than the reader may hold, and of one value more than any may be.
+            // Of one row as many times over as there is to be room for, more than there is; and of one value more than any may be.
             for length in ["1000000000", "2000000000"] {
-                let of = |fill: &str| format!("select max(length({pad}('ab', {length} + value, '{fill}'))) n from range(0, 3)");
-                let said = engine.run_within(&of(""), Within::default()).await.unwrap_or_else(|why| panic!("{}: {why:?}", of(""))).to_json().unwrap();
-                assert!(said.contains("\"n\":2}"), "{}: {said}", of(""));
-                let refused = engine.run_within(&of("x"), Within::default()).await.map(|answer| answer.to_json().unwrap());
+                let of = |fill: &str| format!("select max(length({pad}('ab', {length} + value, '{fill}'))) from range(0, 3)");
+                let empty = said(&ctx, &of("")).await;
+                assert!(matches!(&empty, Ok(two) if two == "2"), "{}: {empty:?}", of(""));
+                let letter = said(&ctx, &of("x")).await;
                 match length {
-                    "1000000000" => assert!(matches!(&refused, Err(Unanswered::Memory(why)) if why.to_string().contains("was to make 9537 MiB")), "{}: {refused:?}", of("x")),
-                    _ => assert!(matches!(&refused, Err(Unanswered::Question(why)) if why.to_string().contains(&format!("{pad} was asked for one value of "))), "{}: {refused:?}", of("x")),
+                    "1000000000" => assert!(matches!(&letter, Err(Refused::Memory(why)) if why.contains("a step of the question was to make 9537 MiB")), "{}: {letter:?}", of("x")),
+                    _ => assert!(matches!(&letter, Err(Refused::Question(why)) if why.contains(&format!("{pad} was asked for one value of 2000000000 bytes"))), "{}: {letter:?}", of("x")),
                 }
+                assert_eq!(left.promised(), 0);
             }
         }
     }
