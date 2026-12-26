@@ -1789,6 +1789,13 @@ fn kind_of(doc: &Value, named: &str) -> Result<(Shape, Partition)> {
     Ok((shape, partition))
 }
 
+/// The same of a table kept by its own directory, by its version `version`.
+async fn kind_at(store: &Store, version: u64) -> Result<(Shape, Partition)> {
+    let bytes = get(store, &Table::metadata_key(store, version)).await?.with_context(|| format!("version {version} of the table at {} left the store while it was read", store.url))?;
+    let doc: Value = serde_json::from_slice(&bytes).with_context(|| format!("parse metadata version {version}"))?;
+    kind_of(&doc, &format!("at {}", store.url))
+}
+
 /// What a table was made as, by its own metadata: what a server that is
 /// told a table by its name alone writes it as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2365,8 +2372,9 @@ impl Table {
     /// left: the hint of the version that is lost, and the lists of its
     /// files, are taken away. Says which version is lost. Nobody but an
     /// operator asks for this: what was committed since `version` is out of
-    /// the table from here on, and upkeep deletes its files in time.
-    pub async fn go_on_from(store: &Store, version: u64) -> Result<u64> {
+    /// the table from here on, and upkeep deletes its files in time. A table
+    /// of another kind than `options` say is refused as it is.
+    pub async fn go_on_from(store: &Store, options: TableOptions, version: u64) -> Result<u64> {
         if store.pointer.is_some() {
             bail!("the table at {} is kept in a catalog, which says what its newest version is", store.url);
         }
@@ -2377,9 +2385,13 @@ impl Table {
         if *newest != version {
             bail!("the newest version of the table at {} that is left is {newest}, and not {version}", store.url);
         }
-        // Read before anything is taken away.
-        if version_refs(store, Shape::Otel, version, false).await?.is_none() {
+        // Read, and held to what it was told as, before anything is taken away.
+        if version_refs(store, options.shape, version, false).await?.is_none() {
             bail!("version {version} of the table at {} left the store while it was read", store.url);
+        }
+        let (shape, partition) = kind_at(store, version).await?;
+        if (shape, partition) != (options.shape, options.partition) {
+            bail!("the table at {} is one of --shape {shape} and --partition {partition}, and was told as one of --shape {} and --partition {}: nothing of it is taken away", store.url, options.shape, options.partition);
         }
         let lists = listed.lists.iter().filter(|of| **of > version).map(|of| file_list_key(store, *of));
         // The hint last: until it is gone the table is refused as before.
@@ -4276,7 +4288,13 @@ pub async fn versions_to_the_newest(store: &Store) -> Result<Vec<u64>> {
         let Some(lost) = listed.lost(hinted) else { return Ok(listed.versions) };
         if last {
             let (there, act) = match listed.versions.last() {
-                Some(newest) => (format!("the newest there is version {newest}"), format!("have the table go on from version {newest}, without what was committed since, by `siglake file-list --go-on-from {newest}`")),
+                Some(newest) => {
+                    // The command takes a table for one of logs that is not divided, unless it is told.
+                    let (shape, partition) = kind_at(store, *newest).await.unwrap_or((Shape::Otel, Partition::None));
+                    let shape = if shape == Shape::Otel { String::new() } else { format!(" --shape {shape}") };
+                    let partition = if partition == Partition::None { String::new() } else { format!(" --partition {partition}") };
+                    (format!("the newest there is version {newest}"), format!("have the table go on from version {newest}, without what was committed since, by `siglake file-list --go-on-from {newest}{shape}{partition}`"))
+                }
                 None => ("no version is there".to_string(), "take away what is left of the table, for another to be made in its place".to_string()),
             };
             bail!("metadata/v{lost}.metadata.json of the table at {} is not in the store, and the table was at version {lost}: {there}. Nothing is committed to the table, and nothing of it is deleted. Put the file back; or {act}", store.url);
@@ -7371,7 +7389,7 @@ mod tests {
         let before = stored(&dir);
         let told = |version: u64| {
             let store = store.clone();
-            async move { format!("{:#}", Table::go_on_from(&store, version).await.unwrap_err()) }
+            async move { format!("{:#}", Table::go_on_from(&store, TableOptions::default(), version).await.unwrap_err()) }
         };
         assert!(told(11).await.contains("none after it is lost"));
         stored_file(&dir, &store, 10);
@@ -7382,7 +7400,7 @@ mod tests {
             assert!(told(not).await.contains("is 11, and not"));
         }
         assert_eq!(stored(&dir), stays);
-        assert_eq!(Table::go_on_from(&store, 11).await.unwrap(), 12);
+        assert_eq!(Table::go_on_from(&store, TableOptions::default(), 11).await.unwrap(), 12);
         forget_gathered(&store, &HashSet::new());
         // Before anyone writes the newest list again a reader finds none, and goes by the version's own.
         assert!(!dir.join(CURRENT_LIST).exists());
@@ -7402,6 +7420,50 @@ mod tests {
         assert_eq!((now.version, now.rows, now.files.len()), (12, 90, 8));
         assert!(now.files.iter().all(|file| file.path != counted(&store, 10).path));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A table that is not of the shape it is told as, or not divided so, is
+    /// not gone on from, and its hint and every list stay: `siglake file-list`
+    /// takes it for one of logs that is not divided unless it is told, and the
+    /// words that send an operator there name what to tell it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_table_told_as_another_kind_is_not_gone_on_from_and_keeps_its_lists() {
+        const KINDS: [(Shape, Partition, &str); 4] = [
+            (Shape::Otel, Partition::None, "--go-on-from 2`"),
+            (Shape::Traces, Partition::None, "--go-on-from 2 --shape traces`"),
+            (Shape::Otel, Partition::Day, "--go-on-from 2 --partition day`"),
+            (Shape::Metrics, Partition::Day, "--go-on-from 2 --shape metrics --partition day`"),
+        ];
+        let of = |shape: Shape, partition: Partition| TableOptions { shape, partition, ..Default::default() };
+        for (shape, partition, told) in KINDS {
+            let dir = std::env::temp_dir().join(format!("siglake-iceberg-go-on-kind-test-{}", uuid::Uuid::now_v7().simple()));
+            let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+            for sub in ["data", "index"] {
+                std::fs::create_dir_all(dir.join(sub)).unwrap();
+            }
+            let mut table = Table::open_or_create(store.clone(), of(shape, partition)).await.unwrap();
+            for nth in 1..=2 {
+                // Of the day of its rows, where the table is divided by day.
+                table.append(&[DataFile { day: (partition == Partition::Day).then_some(19_675), ..file(nth) }], None).await.unwrap();
+            }
+            std::fs::remove_file(dir.join("metadata/v3.metadata.json")).unwrap();
+            let lists = ["metadata/v3.files.json.zst", CURRENT_LIST, "metadata/version-hint.text"];
+            let all = || stored(&dir).into_iter().map(|name| (std::fs::read(dir.join(&name)).unwrap(), name)).collect::<Vec<_>>();
+            let before = all();
+            assert!(lists.iter().all(|list| before.iter().any(|(_, name)| name == list)), "{told}");
+            let said = format!("{:#}", Table::open(store.clone(), of(shape, partition)).await.err().expect("opened"));
+            assert!(said.contains(told), "{told}: {said}");
+            for (other, divided, _) in KINDS.into_iter().filter(|(other, divided, _)| (*other, *divided) != (shape, partition)) {
+                let said = format!("{:#}", Table::go_on_from(&store, of(other, divided), 2).await.unwrap_err());
+                assert!(said.contains(&format!("is one of --shape {shape} and --partition {partition},")), "{told}: {said}");
+                assert!(before == all(), "{told}: something was taken away as of {other}, {divided}");
+            }
+            assert_eq!(Table::go_on_from(&store, of(shape, partition), 2).await.unwrap(), 3, "{told}");
+            assert!(lists.iter().all(|list| !dir.join(list).exists()), "{told}");
+            let table = Table::open(store.clone(), of(shape, partition)).await.unwrap().unwrap();
+            assert_eq!((table.version(), table.total_rows()), (2, 10), "{told}");
+            std::fs::remove_dir_all(dir).ok();
+        }
     }
 
     /// No honest state of a table has its hint above its newest version:
@@ -7554,6 +7616,18 @@ mod tests {
                 refused("a reader", read_snapshot(&store, shape).await.err());
             }
             assert!(before == all(), "with its lists {lists}: something of it was changed");
+            // Nor where its newest metadata is lost and it is to go on from the version before.
+            if lists {
+                let newest = dir.join("metadata/v2.metadata.json");
+                let bytes = std::fs::read(&newest).unwrap();
+                std::fs::remove_file(&newest).unwrap();
+                let left = all();
+                for shape in [Shape::Otel, Shape::Traces, Shape::Metrics] {
+                    refused("whoever has it go on", Table::go_on_from(&store, TableOptions { shape, ..Default::default() }, 1).await.err());
+                }
+                assert!(left == all(), "its lists were taken away");
+                std::fs::write(&newest, bytes).unwrap();
+            }
             for path in before.iter().map(|(path, _)| path).filter(|path| path.to_string_lossy().ends_with(".files.json.zst")) {
                 std::fs::remove_file(path).unwrap();
             }
@@ -9223,7 +9297,8 @@ mod tests {
         // Gone, and no name above it: the version put and the one before
         // it were taken out of the store by another hand. The versions are
         // listed three times, and the hint names the one before, which held
-        // the second file.
+        // the second file. The refusal then reads the newest that is left, to
+        // say what kind of table it is.
         let (store, asked) = Asked::over();
         let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
         for n in 1..=2 {
@@ -9236,7 +9311,7 @@ mod tests {
         let mut commit = Box::pin(table.append(&files, Some(&delta)));
         assert!(tokio::time::timeout(Duration::from_millis(1200), &mut commit).await.is_err());
         let said = asked.said();
-        assert_eq!(said[..12], ["put 4", "get 3", "list", "list", "list", "delete 4", "get 4", "get 3", "list", "list", "get 4", "get 3"]);
+        assert_eq!(said[..13], ["put 4", "get 3", "list", "list", "list", "delete 4", "get 4", "get 3", "list", "list", "get 2", "get 4", "get 3"]);
         assert!(!said[1..].iter().any(|said| said.starts_with("put")), "{said:?}");
         asked.arrive(3, third).await;
         let outcome = commit.await.unwrap();

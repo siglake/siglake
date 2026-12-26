@@ -776,8 +776,9 @@
   deleted their files a day later. All of them now refuse the table and say
   which file is missing. Rows that a running server has taken stay in its
   log until the file is back. Where it is lost for good, `siglake file-list
-  --go-on-from <version>` goes on from the version it is told. A table in a
-  catalog never had the fault. So in every release.
+  --go-on-from <version>` goes on from the version it is told, with the table's
+  `--shape` and `--partition` where the words name them. A table in a catalog
+  never had the fault. So in every release.
 - **A merge no longer makes a file whose index says it holds no column.** What
   an index holds is said at its file's end, in words no checksum is of. With
   one bit of them changed in one of the files a merge takes, the merge ended

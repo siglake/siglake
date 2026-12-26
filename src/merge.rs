@@ -1002,7 +1002,8 @@ pub struct FileListArgs {
     /// For a table without a catalog whose newest metadata file is lost,
     /// which every other command refuses: go on from this version, the
     /// newest that is left. What was committed since is out of the table,
-    /// and upkeep deletes its files in time.
+    /// and upkeep deletes its files in time. Nothing is changed of a table
+    /// that is not of --shape and --partition.
     #[arg(long)]
     pub go_on_from: Option<u64>,
 }
@@ -1017,7 +1018,7 @@ pub fn run_file_list(args: FileListArgs) -> Result<()> {
         let started = Instant::now();
         let options = TableOptions { shape: args.shape, partition: args.partition, ..Default::default() };
         let lost = match args.go_on_from {
-            Some(version) => Some(Table::go_on_from(&store, version).await?),
+            Some(version) => Some(Table::go_on_from(&store, options, version).await?),
             None => None,
         };
         let Some(mut table) = Table::open(store.clone(), options).await? else { bail!("there is no table at {}", store.url) };

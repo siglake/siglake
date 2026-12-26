@@ -2590,12 +2590,14 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   lost version by its list of files, or, where that is gone too, refuses.
   Put the file back, from a copy or from an earlier state of the bucket
   where it keeps those. Only if there is none: `siglake file-list --table …
-  --go-on-from <version>`, with the newest version that is left, which the
-  words name. That takes away the hint and the lists of what came after and
-  writes both for that version. The rows committed since are then not in the
+  --go-on-from <version>`, with the newest version that is left, and with the
+  table's `--shape` and `--partition` where it is not one of logs in one piece:
+  the words name each. That takes away the hint and the lists of what came
+  after and writes both for that version; of a table of another kind than it is
+  told, it takes nothing away. The rows committed since are then not in the
   table, and upkeep deletes their files once they are a day older than the
-  oldest version kept. Start readers of the table again after it. A table in
-  a catalog has no such state: the catalog says which file is its newest, and
+  oldest version kept. Start readers of the table again after it. A table in a
+  catalog has no such state: the catalog says which file is its newest, and
   whoever wants a file that is not there fails by its name.
 - **The versions of a table without a catalog**:
   `siglake_looks_lost_after_put` counts the commits after which the
@@ -3612,15 +3614,16 @@ The start says so and how many rows the request has, keeps the file under
 field, was deprecated in 1.0.2, the last release that writes it, and is gone.
 `--shape events` is refused at the start. A table that was made so is refused
 in the same plain words by whatever is told to open it (a server, a merge, a
-compactor, upkeep, a reader), and nothing of it or of its log is changed. It
-stays an Iceberg table that any reader of those reads, as it was for the reader
-of 1.0, which never answered for one; nothing copies its rows into a table of
-logs. That has all it had but how many attributes a sender says it dropped, a
-trace or span id of a wrong length, whether a value was bytes or was there at
-all, and where a record's time was taken from. **Before moving a server that
-writes one**, let the old release store what is in its log: stop it, and see
-that `--wal-dir` holds no segment. Then give the new release a location of its
-own for a table of logs, and a log of its own.
+compactor, upkeep, `siglake file-list` with `--go-on-from` or without, a
+reader), and nothing of it or of its log is changed. It stays an Iceberg table
+that any reader of those reads, as it was for the reader of 1.0, which never
+answered for one; nothing copies its rows into a table of logs. That has all it
+had but how many attributes a sender says it dropped, a trace or span id of a
+wrong length, whether a value was bytes or was there at all, and where a
+record's time was taken from. **Before moving a server that writes one**, let
+the old release store what is in its log: stop it, and see that `--wal-dir`
+holds no segment. Then give the new release a location of its own for a table
+of logs, and a log of its own.
 
 ### What a compactor holds
 
