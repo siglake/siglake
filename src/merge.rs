@@ -7425,6 +7425,40 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A merge, as it is run, asks for the room beside the log for what it
+    /// puts by of its index: it holds that in memory, and is counted, where
+    /// the log leaves it none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_merge_as_it_is_run_asks_for_the_room_beside_the_log() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = std::env::temp_dir().join(format!("siglake-merge-beside-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        // The merge has it for as long as it runs, on threads of its own.
+        let scratch: &'static std::path::Path = Box::leak(dir.join("scratch").into_boxed_path());
+        std::fs::create_dir_all(scratch).unwrap();
+        let ((disk, free), metrics) = (crate::wal::disk(&dir).unwrap(), Arc::new(crate::metrics::Metrics::default()));
+        let mut merging = Vec::new();
+        for i in 0..3 {
+            let mut source = source_of_groups(&attributed(i * 3000, 3000), "time-buckets,group-counts,seg3,positions,fields,minutes", 3000);
+            let sidecar = source.index.clone().unwrap();
+            let (data, index) = (format!("data/s{i}.parquet"), format!("index/s{i}.puffin"));
+            store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
+            store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+            source.file.path = store.url_for(&data);
+            source.file.index = Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: 0 });
+            merging.push(MergeSource { file: source.file.clone(), kept: None });
+        }
+        // The log may still come to more than the disk has free.
+        BESIDE_LOG_FOR.lock().unwrap().push((scratch.to_path_buf(), Reserve { most: free + disk, start: disk, ..Reserve::default() }, metrics.clone()));
+        let how = Streaming { whole_index_bytes: 0, scratch: Some(scratch), ..Streaming::default() };
+        let merged = merge_files_as(&store, merging, Shape::Otel, true, 4, &how).await;
+        BESIDE_LOG_FOR.lock().unwrap().retain(|(beside, ..)| beside != scratch);
+        merged.unwrap();
+        assert_eq!(metrics.merges_put_by_in_memory.load(Relaxed), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The log's segments that are in no batch yet come to what the server
     /// holds of requests before they wait (`--max-segments`), which may be
     /// more than a sixteenth of its disk: the room keeps whichever is more.

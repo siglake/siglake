@@ -1065,6 +1065,35 @@ mod tests {
         }
     }
 
+    /// A reader told nothing of its longest value has a fifth of the memory
+    /// it may count on for one: more is the question's fault. Told 0 it has
+    /// none, and the same question is refused for memory.
+    #[test]
+    fn a_reader_told_nothing_of_its_longest_value_has_a_fifth_of_its_memory_for_one() {
+        let may_count_on = siglake::metrics::memory_bytes();
+        // Where that cannot be read there is no most.
+        if may_count_on == 0 {
+            return;
+        }
+        // One list of as many bytes as the reader may count on.
+        let sql = format!("select array_length(range(0, {})) as n", may_count_on / 8);
+        let most = format!("this reader makes none of more than {} (--longest-value-mib)", may_count_on / siglake_query::asked::LONGEST);
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(siglake_query::chains::STACK_BYTES).enable_all().build().unwrap();
+        for (told, the_questions) in [(None, true), (Some("0"), false)] {
+            let table = format!("logs=file://{}", std::env::temp_dir().join("siglake-query-no-table").display());
+            let flags = told.map(|mib| ["--longest-value-mib", mib]).into_iter().flatten();
+            let Command::Sql { common, .. } = Cli::try_parse_from(["siglake-query", "sql", "--table", table.as_str()].into_iter().chain(flags).chain(["select 1"])).unwrap().command else { panic!("not the command that asks") };
+            let (engine, _) = engine(&common, 0).unwrap();
+            let sql = sql.clone();
+            let refused = runtime.block_on(runtime.spawn(async move { engine.run_within(&sql, siglake_query::Within::default()).await.map(|answer| answer.to_json().unwrap()) })).unwrap();
+            match (&refused, the_questions) {
+                (Err(siglake_query::Unanswered::Question(why)), true) => assert!(why.to_string().contains(&most), "{why}"),
+                (Err(siglake_query::Unanswered::Memory(_)), false) => {}
+                _ => panic!("told {told:?}: {refused:?}"),
+            }
+        }
+    }
+
     #[test]
     fn serve_asks_the_readers_it_is_told_of_and_none_without_the_secret() {
         let told = |flags: &[&str]| match Cli::try_parse_from(["siglake-query", "serve"].iter().chain(flags)).map_err(|err| err.to_string())?.command {

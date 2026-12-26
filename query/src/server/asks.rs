@@ -1482,6 +1482,60 @@ async fn a_question_with_no_memory_to_put_its_parts_together_is_asked_again_alon
     }
 }
 
+/// A question asked again of the reader alone is planned as one that was not
+/// asked before: what is worked out as the plan is made is counted from
+/// nothing, and as what a plan will hold, and not as what one that is run
+/// makes ([`crate::given_up::Question::plans`]). In both forms of an answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_plan_of_a_question_asked_again_is_counted_anew() {
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::logical_expr::{create_udf, ColumnarValue, Volatility};
+    let readers = Readers::of("counted-anew", 2).await;
+    // `noted(text)` is the bytes of a constant text, worked out as a plan is made: it notes whether the
+    // question is taken for one that is run, and what was worked out for its plan so far.
+    let noted = |notes: &Arc<Mutex<Vec<(bool, u64)>>>| {
+        let notes = notes.clone();
+        let says = move |values: &[ColumnarValue]| {
+            let question = crate::whose::here().expect("a question's work");
+            notes.lock().unwrap().push((question.is_run(), question.planned(0, 0)));
+            datafusion::arrow::compute::kernels::length::length(&values[0].clone().into_array(1)?).map(ColumnarValue::Array).map_err(Into::into)
+        };
+        create_udf("noted", vec![DataType::Utf8], DataType::Int32, Volatility::Immutable, Arc::new(says))
+    };
+    let refused = || datafusion::error::DataFusionError::ResourcesExhausted("no more than this".into());
+    let (notes, once) = (Arc::default(), Arc::default());
+    let asker = readers.asker().await;
+    readers.asked[0].engine.ctx.register_udf(noted(&Arc::default()));
+    readers.asked[0].engine.ctx.register_udf(ends(&Arc::default(), refused));
+    asker.engine.ctx.register_udf(noted(&notes));
+    asker.engine.ctx.register_udf(ends(&once, refused));
+    let sql = "select service_name, ends(count(*)) as n, min(timestamp_ns) as first from logs where length(body) < noted(repeat('x', 1000000)) group by service_name";
+    // A text of a million letters, made of one of one.
+    const MADE: u64 = 999_999;
+    let taken = || std::mem::take(&mut *notes.lock().unwrap());
+    let (whole, stats) = answered(&asker, sql).await;
+    assert_eq!((&stats["parts"], stats.get("asked_again_alone")), (&parts(2, "states", 0), None));
+    let in_parts = taken();
+    assert!(in_parts.first() == Some(&(false, MADE)) && in_parts.iter().all(|(runs, _)| !runs), "{in_parts:?}");
+    // Once more as it is planned for its parts, and then as it is planned alone.
+    let whole = sorted(whole);
+    let anew = |form: &str| {
+        let both = taken();
+        assert!(both.len() > in_parts.len() && both[..in_parts.len()] == in_parts, "{form}: {both:?}");
+        assert_eq!(both[in_parts.len()], (false, MADE), "{form}: {both:?}");
+        assert!(both.iter().all(|(runs, _)| !runs), "{form}: {both:?}");
+    };
+    once.store(true, Relaxed);
+    let (rows, stats) = answered(&asker, sql).await;
+    assert_eq!((sorted(rows), &stats["asked_again_alone"]), (whole.clone(), &json!(true)));
+    anew("whole");
+    once.store(true, Relaxed);
+    let (rows, last) = streamed(&asker, sql).await;
+    assert_eq!((sorted(rows), &last["stats"]["asked_again_alone"]), (whole, &json!(true)), "{last}");
+    anew("as lines");
+    readers.gone();
+}
+
 /// A reader near the most memory it may hold gives up a part as it gives
 /// up a question of its own, and gives up a question it asked its peers
 /// for the parts of as one it did not.
