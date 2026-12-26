@@ -1416,9 +1416,24 @@ impl Tables {
         // hundreds of tables is not ready until all of them are open.
         let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
         let started = std::sync::Mutex::new(Vec::new());
+        let (threads, ended) = (left.len().min(AT_ONCE), AtomicUsize::new(0));
         std::thread::scope(|scope| {
-            for _ in 0..left.len().min(AT_ONCE) {
+            // A start says how far it is now and then: it does not listen
+            // until every table's log is read back.
+            if starting && !left.is_empty() {
+                let (all, opened) = (left.len(), || (ended.load(Relaxed) < threads).then(|| started.lock().expect("the tables opened").len()));
+                scope.spawn(move || say_while_opening(all, SAY_OPENING_EVERY, opened, |line| eprintln!("{line}")));
+            }
+            for _ in 0..threads {
                 scope.spawn(|| {
+                    // Counted as it ends, however it ends.
+                    struct Ends<'a>(&'a AtomicUsize);
+                    impl Drop for Ends<'_> {
+                        fn drop(&mut self) {
+                            self.0.fetch_add(1, Relaxed);
+                        }
+                    }
+                    let _ends = Ends(&ended);
                     while !failed.load(Relaxed) {
                         let Some(name) = left.get(next.fetch_add(1, Relaxed)) else { break };
                         // As a request of the server's own kind would
@@ -1885,6 +1900,25 @@ impl Tables {
 /// How many tables a server starts on at once where it opens those an
 /// earlier run left rows of, and how many it ends at once when it leaves.
 const AT_ONCE: usize = 16;
+
+/// How often a start says how far it is while it reads tables' logs back.
+const SAY_OPENING_EVERY: Duration = Duration::from_secs(10);
+
+/// While a start opens the `all` tables that have rows left in the log,
+/// which reads their logs back before the server listens: a line every
+/// `every`, how many of them are open (`opened`, until it says the start has
+/// ended) and how long the start has been at it.
+fn say_while_opening(all: usize, every: Duration, opened: impl Fn() -> Option<usize>, mut say: impl FnMut(String)) {
+    let since = Instant::now();
+    let mut next = every;
+    while let Some(done) = opened().filter(|done| *done < all) {
+        if since.elapsed() >= next {
+            say(format!("the start has opened {done} of the {all} tables with rows left in the log after {:.1} s, and listens once it has read back the others' logs", since.elapsed().as_secs_f64()));
+            next += every;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 
 /// A table to make under the root that servers of several tables are given,
 /// before any request names it.
@@ -6751,6 +6785,26 @@ mod tests {
         engine.shutdown().unwrap();
         assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(9));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A start says how far it is now and then while it reads tables' logs
+    /// back, and nothing once every table is open or the start has ended.
+    #[test]
+    fn a_start_says_how_far_it_is_while_it_reads_logs_back() {
+        // One table of three open until two lines are said, then all.
+        let (began, lines, said) = (Instant::now(), std::cell::Cell::new(0), std::cell::RefCell::new(Vec::new()));
+        say_while_opening(3, Duration::from_millis(100), || Some(if lines.get() < 2 { 1 } else { 3 }), |line| {
+            said.borrow_mut().push(line);
+            lines.set(lines.get() + 1);
+        });
+        let said = said.into_inner();
+        assert!(began.elapsed() >= Duration::from_millis(200), "{said:?}");
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said.iter().all(|line| line.starts_with("the start has opened 1 of the 3 tables with rows left in the log after ") && line.ends_with(" s, and listens once it has read back the others' logs")), "{said:?}");
+        let mut said = Vec::new();
+        say_while_opening(3, Duration::from_millis(10), || None, |line| said.push(line));
+        say_while_opening(3, Duration::from_millis(10), || Some(3), |line| said.push(line));
+        assert!(said.is_empty(), "{said:?}");
     }
 
     /// The requests that wait are in the count of the server's, and its
