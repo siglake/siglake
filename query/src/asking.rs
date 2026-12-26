@@ -69,8 +69,9 @@
 //! of nobody ([`PLANNED_BY_EACH`]). A part is a question where it is
 //! answered: planned within that reader's bound, counted, refused and
 //! given up as any other. What has come of the replies is counted to the
-//! question that asked ([`Read`]). Where it may hold no more for them, that
-//! is no answer yet: the question is asked again of this reader alone
+//! question that asked ([`Read`]). Where it may hold no more for them, or a
+//! step that puts them together is refused what it was to make, that is no
+//! answer yet: the question is asked again of this reader alone
 //! ([`asked_again`]), and refused where that is refused.
 //!
 //! A peer that works says so. An aggregate's part has nothing to send until
@@ -1534,13 +1535,16 @@ impl std::error::Error for Lost {}
 /// Whether a question asked in parts that failed for `err` is asked again
 /// of this reader alone, where nothing of its answer was given. A part was
 /// lost ([`Lost`]), wherever that is among the causes. Or the question may
-/// hold no more: put together from parts it holds what each of them sent,
-/// which one reader's plan does not, so whether it is more than this
-/// reader has room for is told by the reader alone, as it is where there
-/// are no peers.
+/// hold no more, or a step of it was refused what it was to make
+/// ([`crate::asked::Refused::Memory`]): put together from parts it holds
+/// what each of them sent, which one reader's plan does not, so whether it
+/// is more than this reader has room for is told by the reader alone, as it
+/// is where there are no peers. An answer sent whole goes by the same,
+/// which is [`crate::Unanswered::Memory`] there.
 pub(crate) fn asked_again(err: &DataFusionError) -> bool {
-    let lost = std::iter::successors(Some(err as &(dyn std::error::Error + 'static)), |cause| cause.source()).any(|cause| cause.is::<Lost>());
-    lost || matches!(err.find_root(), DataFusionError::ResourcesExhausted(_))
+    let causes = || std::iter::successors(Some(err as &(dyn std::error::Error + 'static)), |cause| cause.source());
+    let no_room = |cause: &(dyn std::error::Error + 'static)| matches!(cause.downcast_ref(), Some(crate::asked::Refused::Memory(_)));
+    causes().any(|cause| cause.is::<Lost>() || no_room(cause)) || matches!(err.find_root(), DataFusionError::ResourcesExhausted(_))
 }
 
 /// A part as it comes from a peer: its reply has begun, and has said the

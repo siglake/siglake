@@ -1443,6 +1443,45 @@ async fn a_question_with_no_room_for_its_parts_is_asked_of_the_reader_alone() {
     }
 }
 
+/// `ends(n)`, which gives its number back; and once each time `once` is set,
+/// it ends the question for `why` in its place.
+fn ends(once: &Arc<AtomicBool>, why: fn() -> datafusion::error::DataFusionError) -> datafusion::logical_expr::ScalarUDF {
+    let (once, int) = (once.clone(), datafusion::arrow::datatypes::DataType::Int64);
+    let gives = move |values: &[datafusion::logical_expr::ColumnarValue]| match once.swap(false, Relaxed) {
+        true => Err(why()),
+        false => Ok(values[0].clone()),
+    };
+    datafusion::logical_expr::create_udf("ends", vec![int.clone()], int, datafusion::logical_expr::Volatility::Immutable, Arc::new(gives))
+}
+
+/// A question asked in parts of which a step that puts them together is
+/// refused what it was to make is asked again of the reader alone, in
+/// whatever form its answer is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_with_no_memory_to_put_its_parts_together_is_asked_again_alone_in_every_form() {
+    for of in [2, 4] {
+        let readers = Readers::of("no-memory", of).await;
+        let sql = "select service_name, ends(count(*)) as n, min(timestamp_ns) as first from logs group by service_name";
+        let whole = sorted(answered(&readers.alone().await, &sql.replace("ends(count(*))", "count(*)")).await.0);
+        let asker = readers.asker().await;
+        let refused = || datafusion::error::DataFusionError::External(Box::new(crate::asked::Refused::Memory("a grouping was to make 16 MiB at one time, and the reader has not so much memory left".into())));
+        let (never, once) = (Arc::default(), Arc::default());
+        readers.asked.iter().for_each(|reader| reader.engine.ctx.register_udf(ends(&never, refused)));
+        asker.engine.ctx.register_udf(ends(&once, refused));
+        let (rows, stats) = answered(&asker, sql).await;
+        assert_eq!((sorted(rows), &stats["parts"], stats.get("asked_again_alone")), (whole.clone(), &parts(of, "states", 0), None), "{of} readers");
+        once.store(true, Relaxed);
+        let (rows, stats) = answered(&asker, sql).await;
+        assert_eq!((sorted(rows), stats.get("parts"), &stats["asked_again_alone"]), (whole.clone(), None, &json!(true)), "{of} readers");
+        once.store(true, Relaxed);
+        let (rows, last) = streamed(&asker, sql).await;
+        assert_eq!((sorted(rows), last["stats"].get("parts"), &last["stats"]["asked_again_alone"]), (whole.clone(), None, &json!(true)), "{of} readers: {last}");
+        settled(&asker).await;
+        assert_eq!((metric(&asker, "siglake_query_questions"), metric(&asker, "siglake_query_questions_failed"), once.load(Relaxed)), (3, 0, false), "{of} readers");
+        readers.gone();
+    }
+}
+
 /// A reader near the most memory it may hold gives up a part as it gives
 /// up a question of its own, and gives up a question it asked its peers
 /// for the parts of as one it did not.

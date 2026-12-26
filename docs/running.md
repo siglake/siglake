@@ -2133,12 +2133,12 @@ there are parts.
 - **No room for the parts together.** What the asked reader holds of the
   replies is counted to the question, each piece from when it says how
   long it is. Where the question may hold no more
-  (`--questions-memory-mib`), it is asked again of the asked reader alone,
-  as above, before it is refused for memory (507): so what one reader
-  answers alone is answered with peers as well, and a question that is
-  refused is refused as it is without them. A question the reader gives up
-  because it comes near the most memory it may hold itself is not asked
-  again.
+  (`--questions-memory-mib`), or a step that puts the parts together is to make
+  more than the reader has left (`--memory-full-mib`), it is asked again of the
+  asked reader alone, as above, before it is refused for memory (507): so what
+  one reader answers alone is answered with peers as well, and a question that
+  is refused is refused as it is without them. A question the reader gives up
+  because it comes near the most memory it may hold itself is not asked again.
 - **Slow.** A reader that is slow and says that it is there is waited for:
   an aggregate's part sends nothing of its groups until it is done. No part
   is asked a second time, of the same reader or of another. The question's
