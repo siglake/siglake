@@ -1462,6 +1462,13 @@ pub fn set_beside_log(log: &std::path::Path, reserve: Reserve, metrics: std::syn
     }
 }
 
+/// For the tests: no log is beside what this process puts by any more, as
+/// before [`set_beside_log`].
+#[cfg(test)]
+pub(crate) fn no_log_beside() {
+    *BESIDE_LOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
 /// The file system `dir` is on: that of the nearest directory above it that
 /// is there.
 fn device_of(dir: &std::path::Path) -> Option<u64> {
@@ -1471,7 +1478,7 @@ fn device_of(dir: &std::path::Path) -> Option<u64> {
 
 /// Where `dir` is on the file system of the server's log: what the log may
 /// come to there, and the server's counts.
-fn beside_log(dir: &std::path::Path) -> Option<(Reserve, std::sync::Arc<crate::metrics::Metrics>)> {
+pub(crate) fn beside_log(dir: &std::path::Path) -> Option<(Reserve, std::sync::Arc<crate::metrics::Metrics>)> {
     #[cfg(test)]
     if let Some((_, reserve, metrics)) = BESIDE_LOG_FOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(beside, ..)| dir.starts_with(beside)) {
         return Some((*reserve, metrics.clone()));

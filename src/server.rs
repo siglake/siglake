@@ -6905,6 +6905,51 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A server that is told no `--batch-mb` keeps room on its log's disk
+    /// for the batches its engine will have: for each worker what its memory
+    /// gives one, and not some other figure.
+    #[test]
+    fn a_server_told_no_batch_mb_keeps_room_for_the_batches_its_memory_gives() {
+        use clap::Parser;
+        let dir = std::env::temp_dir().join(format!("siglake-batches-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Workers, the GiB the process may use, and the MiB of a batch.
+        for (workers, gib, batch) in [(8, 4, 73), (16, 48, 438), (16, 64, 512), (1, 3, 146)] {
+            crate::metrics::MEMORY_HERE.set(gib << 30);
+            let mut asked = Asked::parse_from(["serve", "--wal-dir", dir.to_str().unwrap(), "--workers", &workers.to_string()]);
+            let reserve = bound_the_log(&mut asked.serve, |_| {});
+            crate::metrics::MEMORY_HERE.set(0);
+            assert_eq!(reserve.unwrap().batches, (workers * batch) << 20, "{workers} workers in {gib} GiB");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The start itself tells merges and folds what to leave the log on its
+    /// disk, before it opens a table. It is run up to where it reads the
+    /// log's name, which here is none.
+    #[test]
+    fn a_start_tells_merges_and_folds_what_to_leave_its_log() {
+        use clap::Parser;
+        // What is told is told the process: no test that looks at the room
+        // beside a log runs meanwhile, and it is taken back at once.
+        let _alone = crate::merge::BESIDE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!("siglake-tells-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("log-name"), b"no name").unwrap();
+        let before = crate::merge::beside_log(&dir).is_some();
+        let asked = Asked::parse_from(["serve", "--wal-dir", dir.to_str().unwrap(), "--workers", "3", "--batch-mb", "40", "--max-uncommitted-mb", "50"]);
+        let ended = run_serve(asked.serve);
+        let told = crate::merge::beside_log(&dir);
+        crate::merge::no_log_beside();
+        let ended = format!("{:#}", ended.unwrap_err());
+        assert!(ended.contains("the name of the log could not be read"), "{ended}");
+        assert!(!before);
+        let (reserve, _) = told.expect("merges and folds are told of the log");
+        assert_eq!((reserve.most, reserve.batches), (50 << 20, (3 * 40) << 20));
+        assert!(reserve.start > 0 && reserve.unplaced > 0, "{reserve:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The requests that wait are in the count of the server's, and its
     /// engine's workers are held to it: a batch is cut where it has no room.
     #[test]
