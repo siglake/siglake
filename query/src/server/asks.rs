@@ -1461,7 +1461,9 @@ fn ends(once: &Arc<AtomicBool>, why: fn() -> datafusion::error::DataFusionError)
 async fn a_question_with_no_memory_to_put_its_parts_together_is_asked_again_alone_in_every_form() {
     for of in [2, 4] {
         let readers = Readers::of("no-memory", of).await;
-        let sql = "select service_name, ends(count(*)) as n, min(timestamp_ns) as first from logs group by service_name";
+        // In order, so that no row is sent before each stream of the last step has worked out its own: a question is
+        // asked again only where none was.
+        let sql = "select service_name, ends(count(*)) as n, min(timestamp_ns) as first from logs group by service_name order by service_name";
         let whole = sorted(answered(&readers.alone().await, &sql.replace("ends(count(*))", "count(*)")).await.0);
         let asker = readers.asker().await;
         let refused = || datafusion::error::DataFusionError::External(Box::new(crate::asked::Refused::Memory("a grouping was to make 16 MiB at one time, and the reader has not so much memory left".into())));
@@ -1509,7 +1511,8 @@ async fn the_plan_of_a_question_asked_again_is_counted_anew() {
     readers.asked[0].engine.ctx.register_udf(ends(&Arc::default(), refused));
     asker.engine.ctx.register_udf(noted(&notes));
     asker.engine.ctx.register_udf(ends(&once, refused));
-    let sql = "select service_name, ends(count(*)) as n, min(timestamp_ns) as first from logs where length(body) < noted(repeat('x', 1000000)) group by service_name";
+    // In order, as above.
+    let sql = "select service_name, ends(count(*)) as n, min(timestamp_ns) as first from logs where length(body) < noted(repeat('x', 1000000)) group by service_name order by service_name";
     // A text of a million letters, made of one of one.
     const MADE: u64 = 999_999;
     let taken = || std::mem::take(&mut *notes.lock().unwrap());
