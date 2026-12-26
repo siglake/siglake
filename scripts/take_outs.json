@@ -1592,6 +1592,13 @@
     "new": "        all.map(|bytes| (bytes / most.max(1)) as usize).sum()\n"
   },
   {
+    "name": "a-zero-is-asked-of-the-index-with-the-sign-it-was-given-alone",
+    "file": "query/src/provider.rs",
+    "by": "reader: zero_of_either_sign_in_a_typed_double_attribute_matches_both",
+    "old": "                    ScalarValue::Float64(Some(number)) if *number == 0.0 => return Some(Node::Or([0.0, -0.0].map(|zero| attribute(map, key, double_text(zero))).into())),\n",
+    "new": ""
+  },
+  {
     "name": "a-phrase-goes-on-from-its-first-starts-and-not-those-that-hold",
     "file": "query/src/index.rs",
     "by": "reader: an_index_with_positions_answers_as_the_rows_do",
