@@ -472,12 +472,15 @@
     over where an aggregate by a key is of it, and 5 to 12 times in a condition
     or a column, and where it stands is not known as it is made. So they may
     come to a 160th of what the reader has left of `--memory-full-mib`. On a
-    reader with `--peers` it is half of that, some 24 MB of 8 GiB, for a
-    question of one table that could be asked in parts, whether or not a peer
-    is then asked: it is planned twice there, and what each plan makes is
-    counted. A question of two tables or of none is planned once, and has room
-    for as much as without `--peers`. In `explain` what is past the first MiB
-    of them stands as it was written.
+    reader with `--peers` it is half of that, some 24 MB of 8 GiB, for an
+    aggregate of one table and for a sort of one that keeps a few rows by
+    anything but its time, whether or not a peer is then asked (for two
+    distinct counts, `median` or `string_agg` none is): such a question is
+    planned twice there, and what each plan makes is counted. The latest rows,
+    a few rows as they are found, a window, an aggregate that takes its rows in
+    an order, and a question of two tables or of none are planned once, and
+    have room for as much as without `--peers`. In `explain` what is past the
+    first MiB of them stands as it was written.
   - Rows of which a step makes so much that it is given few of them at a time
     are made on fewer threads at once where the reader has not ten times that
     left; and a step that makes one text or list of more than some 760 MB of a
@@ -891,8 +894,12 @@
 - **With `--spare-threads` an ordinary question is no longer forgotten until its
   time is over.** A thread that was told to be spare went to sleep with what had
   given way on it, and nothing else woke that. With 64 spare threads on a full
-  machine 23 of 81 questions waited so, and now none of 262. The setting stays
-  off unless it is given. 1.0.2 has it.
+  machine 23 of 81 questions waited so, and now none of 262. 1.0.2 has it. What
+  1.0.2 does not have: a thread that was let in may now stay so after the long
+  turns have ended. `siglake_query_spare_threads_let_in` does not go back to 0
+  then, and fewer threads sleep than were asked for. No question was lost or
+  answered wrongly in the runs that showed it. The setting stays off unless it
+  is given, and a reader without it has none of this.
 - **A table whose files the store refuses no longer holds up the server's
   other tables.** Files that a store refuses are tried until it takes them.
   In every release until now they kept the places of the uploads, the

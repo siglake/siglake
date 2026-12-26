@@ -2135,13 +2135,17 @@ there are parts.
   long it is. Where the question may hold no more
   (`--questions-memory-mib`), or a step that puts the parts together is to make
   more than the reader has left (`--memory-full-mib`), it is asked again of the
-  asked reader alone, as above, before it is refused for memory (507): so what
-  one reader answers alone is answered with peers as well, and a question that
-  is refused is refused as it is without them. What is worked out of constants
-  while a question is planned is the exception: with peers there is room for
-  half as much of it ([what a reader holds](#what-a-reader-holds)). A question
-  the reader gives up because it comes near the most memory it may hold itself
-  is not asked again.
+  asked reader alone, once, before it is refused for memory (507), where no row
+  of its answer had been sent: so what one reader answers alone is answered with
+  peers as well, and a question that is refused is refused as it is without
+  them. Two things are excepted. The groups of an aggregate are put together in
+  several streams, and where its answer is sent as the rows are read, those of
+  one may have gone out before another has no room: it is not asked again then,
+  and fails (the kind `memory`, in the last line of an answer sent as lines of
+  JSON; other forms end short). And of what is worked out of constants while a
+  question is planned there is room for half as much with peers ([what a reader
+  holds](#what-a-reader-holds)). A question the reader gives up because it comes
+  near the most memory it may hold itself is not asked again.
 - **Slow.** A reader that is slow and says that it is there is waited for:
   an aggregate's part sends nothing of its groups until it is done. No part
   is asked a second time, of the same reader or of another. The question's
@@ -2797,10 +2801,12 @@ in their turns while questions wait for one, and as many as those are let in;
 `siglake_query_spare_threads_let_in` says how many are, of
 `siglake_query_spare_threads`. `/healthz` says no from the same number of
 questions on, with them or without. **They are to be tried, and not for
-production in this release**: with them an ordinary question may, seldom, stand
-still until its time is over (the last line below). Give a reader few of them,
-and only one that has memory to spare. What they are worth, and what they cost,
-on 16 processors:
+production in this release**: one that was let in may stay so after the long
+turns have ended. `siglake_query_spare_threads_let_in` does not go back to 0
+then, and fewer threads sleep than were asked for. No question was lost or
+answered wrongly in the runs that showed it. Give a reader few of them, and
+only one that has memory to spare. What they are worth, and what they cost, on
+16 processors:
 
 | | none | 64 spare threads |
 |---|---|---|
@@ -2811,13 +2817,16 @@ on 16 processors:
 | The middle answer to a short question, 64 askers of it at once and nothing else | 1.02 and 14.5 ms | 1.09 and 15.7 ms, none let in |
 | Three ordinary questions of a table of many small row groups, four askers, 20 s allowed: on a quiet machine, and on one whose processors other programs had all taken | 278 of 278 answered, the slowest in 1.3 s; 180 of 180, the slowest in 15 s | 276 of 277, **one not answered in 20 s** while the others took 1.3 s at the most; **26 of 88 not answered in 20 s** |
 
-The last line is why a reader has none unless told. Spare threads go by how
-long a thread has worked and not by what it does, which the runtime says once
-in 61 turns: honest questions whose turns take 8 ms and more, with others
-waiting, may have them let in as well, and there are more threads than
-processors for that while. For questions that are long to plan they are worth
-little since 1.0.3, which plans those beside the threads that answer: the
-third and the fourth line were measured on it, and the others on 1.0.2.
+The last line is of 1.0.2, where a thread sent back to sleep kept what had
+given way on it, and nothing else woke that. It is mended in 1.0.3: with 64
+spare threads on a full machine none of 262 questions waited so. A reader still
+has none unless told. Spare threads go by how long a thread has worked and not
+by what it does, which the runtime says once in 61 turns: honest questions
+whose turns take 8 ms and more, with others waiting, may have them let in as
+well, and there are more threads than processors for that while. For questions
+that are long to plan they are worth little since 1.0.3, which plans those
+beside the threads that answer: the third and the fourth line were measured on
+it, and the others on 1.0.2.
 
 The log tells of the first of them, and no more than once a minute of another:
 when it was asked, its length in bytes, the workspaces it names, and the first
@@ -3927,13 +3936,16 @@ To see what holds a server's or a reader's memory:
   asks for 160 times what they are: a reader of 8 GiB answers a question that
   makes 45 MB of them, and not one that makes 50, wherever in it they stand
   (12 times and some 600 MB would do for one in a condition or a column, and
-  not for one in an aggregate). A reader with `--peers` plans a question of one
-  table that could be asked in parts twice, whether or not a peer is then
-  asked, and counts what each plan makes: such a question has room for half,
-  some 24 MB, and 25 are refused. One of two tables or of none is planned
-  once, and has room for as much as without peers. A step that is given few
-  rows at a time, for it makes much of each, asks for ten times what it makes
-  of them, and its parts wait for that in turn.
+  not for one in an aggregate). A reader with `--peers` plans an aggregate of
+  one table twice, and so a sort of one that keeps a few rows by anything but
+  its time, whether or not a peer is then asked (for two distinct counts,
+  `median` or `string_agg` none is), and counts what each plan makes: such a
+  question has room for half, some 24 MB, and 25 are refused. The latest rows,
+  a few rows as they are found, a window, an aggregate that takes its rows in
+  an order, and a question of two tables or of none are planned once, and have
+  room for as much as without peers. A step that is given few rows at a time,
+  for it makes much of each, asks for ten times what it makes of them, and its
+  parts wait for that in turn.
   `siglake_query_memory_steps_refused` counts the refusals. What cannot tell
   is in [what can still end a
   reader](sql-endpoint.md#what-a-question-may-take).

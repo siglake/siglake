@@ -594,10 +594,10 @@ enum Command {
         /// Threads beside those it answers with, which sleep until some of
         /// those have been in one turn of a question for half a second, as
         /// working out a costly column over many rows is one, and are let in
-        /// for them then, so that others are answered meanwhile. With them an
-        /// ordinary question may, seldom, stand still until its time is over.
-        /// A question that is long to plan needs none: its plan is made beside
-        /// the threads that answer. Told nothing, none.
+        /// for them then, so that others are answered meanwhile. One that was
+        /// let in may stay so after the long turns have ended. A question that
+        /// is long to plan needs none: its plan is made beside the threads that
+        /// answer. Told nothing, none.
         #[arg(long)]
         spare_threads: Option<usize>,
         /// Say at `/healthz` that the reader is not well (503), to be started
