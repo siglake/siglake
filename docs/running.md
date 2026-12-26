@@ -67,50 +67,60 @@ prototype's repository, before the code moved here.
   what it has, and for its segments in no batch yet, which no count has, the
   most the server holds of requests before they wait, as its line `requests
   wait when N MiB of them are held (--max-segments)` says, or a sixteenth of
-  the disk, whichever is more), since a log that cannot be written ends the
-  server: a merge whose sources' indexes come to more than is left holds what
-  it would have put by in memory, counted (`siglake_merges_put_by_in_memory`),
-  and a fold has three quarters of what is left at the most, or waits
-  (`siglake_folds_left`). The room is less by all the log may still come to,
-  so it is merges of large indexes that are held in memory, and long before
-  the log is full: in the run on a disk of 16 GiB below the first was after
-  about a minute, when some 1,100 MiB of the log's 7,977 were behind rows not
-  yet committed. Such a merge is held to nothing but the merges in flight, and
-  takes the process past `--ingest-memory-mb`: that load in 4 GiB, its log on
-  a disk of 4 GiB (1,975 MiB its bound), held 3,790 to 3,878 MiB of its own
-  for a target of 2,944, four merges in memory each time, and every row was
-  there once, three times of three. Nor does the room count the segments whose
-  rows are committed and whose delete failed: they stay on the log's disk,
-  named by every commit, until a delete goes through. On a log's disk of 16
-  GiB (15,120 MiB free to the server), five tables sent rows of 2,400 bytes as
-  fast as they were taken, eight workers in 16 GiB, their late rows folded
+  what the disk had for the log at the start, whichever is more, and what the
+  workers' open batches may hold, `--batch-mb` for each), since a log that
+  cannot be written ends the server: a merge whose sources' indexes come to
+  more than is left holds what it would have put by in memory, counted
+  (`siglake_merges_put_by_in_memory`), and a fold has three quarters of what
+  is left at the most, or waits (`siglake_folds_left`). The room is less by
+  all the log may still come to, so it is merges of large indexes that are
+  held in memory, and long before the log is full: in the run on a disk of 16
+  GiB below the first was after about a minute, when some 1,100 MiB of the
+  log's 7,559 were behind rows not yet committed. Such a merge is held to
+  nothing but the merges in flight, and takes the process past
+  `--ingest-memory-mb`: that load in 4 GiB, its log on a disk of 4 GiB (1,865
+  MiB its bound), held 3,683 to 3,837 MiB of its own for a target of 2,944, 20
+  merges in memory each time, and every row was there once, three times of
+  three. Nor does the room count the segments whose rows are committed and
+  whose delete failed: they stay on the log's disk, named by every commit,
+  until a delete goes through. On a log's disk of 16 GiB (15,120 MiB free to
+  the server), five tables sent rows of 2,400 bytes as fast as they were
+  taken, eight workers in 16 GiB, their late rows folded
   (`--merge-fold-day-rows 500000`), and one table's commits refused from 180 s
-  for 300 s: the log came to its bound (7,632 MiB behind rows not yet
-  committed), the disk to 12,172 MiB used at the most, 56 merges held in
-  memory what they would have put by, the server held 14,365 MiB at the most,
-  and every row was there once. A `--max-uncommitted-mb` told at or past what
-  the log's disk has free leaves merges and folds no room on it at all: every
+  for 300 s: the log came to its bound (7,234 MiB behind rows not yet
+  committed), the disk to 8,243 MiB used at the most, 22 merges held in memory
+  what they would have put by, the server held 12,387 MiB at the most, and
+  every row was there once. A `--max-uncommitted-mb` told at or past what the
+  log's disk has free leaves merges and folds no room on it at all: every
   merge then holds in memory what it would have put by, and every fold waits,
-  for as long as the log is under its bound. So does the default on a disk
-  shared with other data: `--max-uncommitted-mb` told nothing is half of the
-  size of the log's disk, whatever else is on it, and the room keeps a
-  sixteenth of the size besides, so that merges have no room there once
-  everything on the disk but the log's rows not yet committed takes more than
-  about seven sixteenths of it. On a disk of 256 GiB of which other data took
-  74% (66,806 MiB free, the bound 128,473 MiB), the load above held 94 merges
-  in memory and the process 13,990 MiB at the most for a target of 12,160, and
-  a thousand million rows of a hard log corpus sent as fast as a server of 32
-  GiB took them held 45, and every row was there both times. And the bound is
-  then more than the disk has free: on a disk of 16 GiB as full (4,149 MiB
-  free, the bound 7,977 MiB), three tables sent rows as fast as they were
-  taken and one table's commits refused, the log filled the disk 20 s into the
-  refusal and the server ended ("No space left on device"). On such a disk
-  tell `--max-uncommitted-mb` under half of what is free, or give the log a
-  disk of its own, or put what merges put by on another disk
-  (`--scratch-dir`). 1.0.2's default is the same. The manifests in
-  `deploy/k8s` give the server and the compactor `--scratch-dir=/scratch`, an
-  `emptyDir` on the node's own disk: what is put by is then neither on the
-  log's volume, nor in memory.
+  for as long as the log is under its bound. Told nothing,
+  `--max-uncommitted-mb` is half of what the log's disk has for it when the
+  server starts: what is free there and what the log's directory holds
+  already, but for what merges put by in it. The line at the start says the
+  three figures (`rows stored and not yet committed may have 33402 MiB of the
+  log behind them: half of the 66805 MiB its disk has for it, 66805 free and 0
+  of the log's own (--max-uncommitted-mb)`). In 1.0.2 and before it was half
+  of the disk's size, whatever else was on it. The figure is taken at the
+  start, and does not follow what other data does on the disk afterwards. On a
+  disk of 256 GiB of which other data took 74% (66,805 MiB free), the load
+  above held 2 merges in memory, the first after about six minutes with some
+  11 GiB of the log behind rows not yet committed, and every row was there
+  once; with half of the size (128,473 MiB) it held 94. A thousand million
+  rows of a hard log corpus, sent as fast as a server of 32 GiB took them,
+  held none there (45 with half of the size), and every row was there. On a
+  disk of 16 GiB as full (4,148 MiB free, the bound 2,074 MiB), three tables
+  sent rows as fast as they were taken and one table's commits were refused:
+  the log came to its bound, requests were answered 429, at least 1,372 MiB of
+  the disk stayed free, the server lived, every row was there once, and 23
+  merges held in memory what they would have put by. With half of the size
+  (7,977 MiB) the log filled that disk 20 s into the refusal and the server
+  ended ("No space left on device"). Where merges are to hold nothing in
+  memory, or where other data on the log's disk may grow after the start, give
+  the log a disk of its own, or tell `--max-uncommitted-mb` under half of what
+  will be free, or put what merges put by on another disk (`--scratch-dir`).
+  The manifests in `deploy/k8s` give the server and the compactor
+  `--scratch-dir=/scratch`, an `emptyDir` on the node's own disk: what is put
+  by is then neither on the log's volume, nor in memory.
 - **A Postgres database for the catalog** (`SIGLAKE_CATALOG`), when there is
   more than one table. It holds a row a table (the two tables Iceberg's JDBC
   catalog keeps, and one of siglake's own that says which program keeps each
@@ -1232,7 +1242,7 @@ For `siglake ingest`:
 | `--ingest-memory-mb` | three quarters of the memory the process may use, less 16 for each worker; half of it at the least | The MiB that a server's requests, batches, files on their way and merges may hold together before its batches end sooner and wait for one another to be written, and its merges for them, ten seconds at the most: a target, not a bound; see "An ingest server in a small container". While less is held it changes nothing. 0: each part has its own bound and there is none for all. |
 | `--max-uploads-mb` | 4096, or an eighth of the memory the process may use where that is less | The most MiB of files on their way to the store at one time, of all the tables of a server together, beside how many are being sent, which is 32 for each table (one that waits to be tried again is not among them). A worker whose file finds no room waits. A file larger than this goes by itself. A file that its store refuses is tried until it is taken, and keeps its room: `--refused-uploads-mb` is what a table refused so may have of it. |
 | `--refused-uploads-mb` | a quarter of `--max-uploads-mb` | Once the store has taken none of a table's files for five seconds, refusing them, or for thirty without an answer (ten, where as many of its files as may be sent at once are), requests for that table are answered 429 while more MiB of files than this are on their way, those of every table together. 0: they are taken for as long as there is room for any request, and the server's other tables come to wait with that one. See "When the store fails". |
-| `--max-uncommitted-mb` | half of the size of the disk the log is on | How much of the log may be behind rows written to the store and not yet committed to their tables. While commits cannot be made (the catalog away, the store refusing) a server goes on taking rows into its log; past this much its requests wait until commits are made again, so that the log's disk is not filled. The default is half of the disk's size whatever else is on it: where other data fills the disk past half, that is more than is free, the log may fill the disk while commits fail, and a log that cannot be written ends the server; nor do merges have room on such a disk ("A scratch disk for merges" in [What it needs](#what-it-needs)). There, tell it under half of what is free, or give the log a disk of its own. Without a log, 65536. |
+| `--max-uncommitted-mb` | half of what the log's disk has for it at the start: what is free there and what the log holds | How much of the log may be behind rows written to the store and not yet committed to their tables. While commits cannot be made (the catalog away, the store refusing) a server goes on taking rows into its log; past this much its requests wait until commits are made again, so that the log's disk is not filled. The default is worked out when the server starts, and its line at the start says it; it does not follow what other data does on the disk afterwards. 1.0.2's was half of the disk's size, whatever else was on it ("A scratch disk for merges" in [What it needs](#what-it-needs)). Without a log, 65536. |
 | `--max-wait-secs` | 4 | How long a request may wait for room in a server whose memory for requests is all taken, before it is refused with 429 and `Retry-After: 1`, none of it taken. In a billion rows sent without pause the longest wait was 0.47 s (Hippodrome) and 0.63 s (the hard corpus), and none was refused; a server that is full, its workers held by what waits for a commit, answers within the four seconds where it left requests waiting for as long as that lasted. A request that has to be measured first ([the limits of a request](otlp-endpoint.md#the-body)) waits for that as long at the most, and after it for room as long again. 0 waits however long it takes. |
 | `--max-batch-age-secs`, `--commit-interval-secs` | 5, 5 | How soon rows can be asked. A server holds rows for as many seconds as the first before it writes their file, unless the file is full sooner, and commits what it has written every so many seconds as the second. A record sent by itself can be asked ten seconds after its acknowledgement: four sent in turn took 9.9 to 10.1 s, with a reader that looks for a new version every second (`scripts/readme_check.py`). Less of either is sooner, and where rows come few at a time it is more files and more commits for the same rows. |
 | `--max-tables` | 16 | Named tables open at once. One more is refused with 503 until a table has been idle for `--table-evict-secs` (10). What each costs is under "Many small tables on one server". |

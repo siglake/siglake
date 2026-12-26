@@ -394,9 +394,10 @@ pub struct EngineArgs {
     /// then the requests, so that the log's disk is not filled. Of the
     /// files that wait, no more than --merge-keep-mb are kept in memory
     /// for their merges. A server that writes several tables has this
-    /// much for all of them together. Told nothing: half of the size of the
-    /// disk the log is on, whatever else is on it, which on a disk that other
-    /// data fills past half is more than is free; and 65536 with no log.
+    /// much for all of them together. Told nothing: half of what the log's
+    /// disk has for it when the server starts, what is free there and what
+    /// the log's directory holds already, not of the disk's size; it does not
+    /// follow what other data does on the disk afterwards. 65536 with no log.
     #[arg(long)]
     pub max_uncommitted_mb: Option<usize>,
     /// After this many seconds with no rows committed, the commits the
