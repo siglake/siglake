@@ -39,6 +39,10 @@ one machine of 16 arm64 vCPU writing to S3 in the same region:
 | metrics, 1 billion points over 7 days | 1.0.1, 20 December | 6.74M points/s (2,062 MiB/s) | 5.59M points/s (1,709 MiB/s) | 22.6 bytes a point | 494.9 / none / 202.5 ms, 17 of 18 questions |
 | metrics, 10 billion points over 14 days | 1.0.1, 20 December | 6.29M points/s (1,957 MiB/s) | 4.79M points/s (1,490 MiB/s) | 28.7 bytes a point | 1,282.8 / none / 559.0 ms, 17 of 18 questions |
 
+The OTLP requests of every load had been made before it began, those of
+the logs by `siglake prep` from the benchmark's Parquet files, and making
+them is in none of the ingest rates.
+
 Times are geometric means over a benchmark's questions: 57 for Hippodrome,
 16 operations for the hard log corpus, 20 for the traces and 18 for the
 metrics. Cold is the first ask of a reader that has just started; warm is

@@ -743,7 +743,7 @@ It expects the payload files under `/data/payloads`. Hippodrome's is the
 public Hippodrome parquet turned into OTLP requests once (`siglake prep`).
 The hard corpus is made by the siglake 0.5 benchmark's generator
 (`bench/hippodrome_stress/scale_corpus.py` of that repository) and turned
-into OTLP requests once (`siglake prep-ndjson`). The load is what
+into OTLP requests once (`siglake prep`, from its Parquet files). The load is what
 `scripts/e2e.sh` does: the server's defaults but for the index named above,
 sixteen connections, and the server left until it has merged what a table
 at rest has waiting.
