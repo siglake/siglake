@@ -3385,7 +3385,8 @@ pub fn run_serve(mut args: ServeArgs) -> Result<()> {
         None => None,
     };
     // How much of the log may be behind rows not yet committed, where
-    // nobody said: half of the disk the log is on.
+    // nobody said: half of the size of the disk the log is on, whatever
+    // else is on it.
     if let (None, Some(disk)) = (args.engine.max_uncommitted_mb, args.wal().and_then(|dir| crate::wal::disk_bytes(dir))) {
         args.engine.max_uncommitted_mb = Some(((disk / 2) >> 20).max(1) as usize);
     }

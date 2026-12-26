@@ -64,9 +64,9 @@
   log such a load leaves may end the server again at each start, as it ends
   1.0.2: what a start reads back is in no count. Of three such logs, of
   twelve and of 200 tables, two ended a server started on them in the same
-  3 GiB, after 0.49 and 1.24 s, and the third came up at 3,036 MiB; in 4 GiB
-  each came up, every row there once after 10.1 to 10.9 s, at 3,424 to
-  3,559 MiB ("What a start holds" in docs/running.md).
+  3 GiB, after 0.49 and 1.24 s, and the third came up, once, 36 MiB under
+  its limit; in 4 GiB each came up, every row there once after 10.1 to
+  10.9 s, at 3,424 to 3,559 MiB ("What a start holds" in docs/running.md).
   `--ingest-memory-mb 1536` (half of the memory) holds all but the last with
   one, two and four workers, and 1024 (a third) the letters with sixteen, at
   some cost to ordinary rows: 115,919, 153,274 and 152,874 rows a second of
@@ -165,18 +165,29 @@
   `siglake_merges_put_by_in_memory`, and a fold takes three quarters of what
   is left at the most, or waits. The room is less by all the log may still
   come to, so it is merges of large indexes that are held in memory, and long
-  before the log is full: on a log's disk of 16 GiB the first was within 85 s,
-  when less than a fifth of the log's 7,977 MiB was behind rows not yet
+  before the log is full: on a log's disk of 16 GiB the first was after about
+  a minute, when some 1,100 MiB of the log's 7,977 were behind rows not yet
   committed. Those take the process past its target: in 4 GiB, its log on a
   disk of 4 GiB, the load below held 3,790 to 3,878 MiB for a target of 2,944,
   three times of three, and every row was there once. On a log's disk of 16
   GiB, five tables sent rows of 2,400 bytes as fast as they were taken, their
   late rows folded, and one table's commits refused for 300 s: the log came to
-  its bound, the disk to 12,353 MiB used at the most of the 15,120 it had, 26
-  merges held in memory what they would have put by, and every row was there
-  once. A `--max-uncommitted-mb` at or past what that disk has free leaves
-  them no room there at all. The compactor, and a server without a log, put
-  them where they did; `--scratch-dir none` holds them in memory.
+  its bound, the disk to 12,172 MiB used at the most of the 15,120 it had, 56
+  merges held in memory what they would have put by, the process 14,365 MiB at
+  the most for a target of 12,160, and every row was there once. A
+  `--max-uncommitted-mb` at or past what that disk has free leaves them no
+  room there at all. **Open:** so does the default where other data shares the
+  log's disk. Told nothing, `--max-uncommitted-mb` is half of the disk's size
+  whatever else is on it, as in 1.0.2, and with the sixteenth the room is
+  nothing once all on the disk but the log's rows not yet committed takes
+  about seven sixteenths of it. On a disk of 256 GiB of which other data took
+  74%, the load above held 94 merges in memory, and a thousand million rows of
+  a hard log corpus 45, and every row was there both times; on a disk of 16
+  GiB as full the log filled the disk 20 s after one table's commits were
+  refused, and the server ended. There tell `--max-uncommitted-mb` under half
+  of what is free, give the log a disk of its own, or name a `--scratch-dir`
+  on another disk. The compactor, and a server without a log, put them where
+  they did; `--scratch-dir none` holds them in memory.
 - **A server that is told to stop says what it waits for, and begins no
   merge.** A stop waits for the merge a table has under way, which takes
   seconds and for rows whose words are mostly their own minutes, and in
