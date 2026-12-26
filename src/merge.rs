@@ -1381,32 +1381,18 @@ pub(crate) fn scratch() -> Option<&'static std::path::Path> {
     SCRATCH.get_or_init(|| usable(std::env::temp_dir().join("siglake-scratch"))).as_deref()
 }
 
-/// What a server's log may come to on its disk, which what merges and folds
-/// put by there leaves it ([`room_beside`]).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Reserve {
-    /// The most bytes its rows not yet committed may have behind them
-    /// (`--max-uncommitted-mb`), and the count of what they have now.
-    pub most: u64,
-    /// What the log's disk had for it when the server started: what was
-    /// free there and what the log held. A sixteenth of it is kept besides.
-    pub start: u64,
-    /// The most bytes of requests the server holds before they wait
-    /// (`--max-segments`, as the server says it): the log's segments that
-    /// are in no batch yet, and so in no count, come to no more.
-    pub unplaced: u64,
-    /// What the workers' open batches may hold (`--batch-mb` for each):
-    /// the log behind them, and behind a batch that waits for its place, is
-    /// in no count either.
-    pub batches: u64,
-}
-
 /// A server's log on the disk that merges and folds put by on, where they
 /// share one ([`set_beside_log`]).
 struct BesideLog {
     /// The file system of the log's directory.
     device: u64,
-    reserve: Reserve,
+    /// The most bytes its rows not yet committed may have behind them
+    /// (`--max-uncommitted-mb`), and the count of what they have now.
+    most: u64,
+    /// The most bytes of requests the server holds before they wait
+    /// (`--max-segments`, as the server says it): the log's segments that
+    /// are in no batch yet, and so in no count, come to no more.
+    unplaced: u64,
     metrics: std::sync::Arc<crate::metrics::Metrics>,
 }
 
@@ -1416,7 +1402,7 @@ static BESIDE_LOG: std::sync::Mutex<Option<BesideLog>> = std::sync::Mutex::new(N
 /// [`BESIDE_LOG`] says of it, so that no other test's are.
 #[cfg(test)]
 #[allow(clippy::type_complexity)]
-pub(crate) static BESIDE_LOG_FOR: std::sync::Mutex<Vec<(std::path::PathBuf, Reserve, std::sync::Arc<crate::metrics::Metrics>)>> = std::sync::Mutex::new(Vec::new());
+pub(crate) static BESIDE_LOG_FOR: std::sync::Mutex<Vec<(std::path::PathBuf, u64, u64, std::sync::Arc<crate::metrics::Metrics>)>> = std::sync::Mutex::new(Vec::new());
 
 /// For the tests that look at what is given beside a log, which is the
 /// process's: one at a time.
@@ -1442,13 +1428,14 @@ pub(crate) fn taking() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 static PAUSE_AFTER_LOOK: std::sync::Mutex<Vec<(std::path::PathBuf, std::time::Duration)>> = std::sync::Mutex::new(Vec::new());
 
-/// Say that this process's log is in `log` and may come to what `reserve`
-/// says. What merges and folds put by on the same file system then leaves
-/// the log its room ([`room_to_put_by`]): a log that cannot be written to
-/// ends the server.
-pub fn set_beside_log(log: &std::path::Path, reserve: Reserve, metrics: std::sync::Arc<crate::metrics::Metrics>) {
+/// Say that this process's log is in `log`, that the rows it has not yet
+/// committed may have `most` bytes of it behind them, and that the requests
+/// it holds before they wait come to `unplaced`. What merges and folds put
+/// by on the same file system then leaves the log its room
+/// ([`room_to_put_by`]): a log that cannot be written to ends the server.
+pub fn set_beside_log(log: &std::path::Path, most: u64, unplaced: u64, metrics: std::sync::Arc<crate::metrics::Metrics>) {
     if let Some(device) = device_of(log) {
-        *BESIDE_LOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(BesideLog { device, reserve, metrics });
+        *BESIDE_LOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(BesideLog { device, most, unplaced, metrics });
     }
 }
 
@@ -1459,37 +1446,37 @@ fn device_of(dir: &std::path::Path) -> Option<u64> {
     dir.ancestors().find_map(|dir| std::fs::metadata(dir).ok()).map(|meta| meta.dev())
 }
 
-/// Where `dir` is on the file system of the server's log: what the log may
-/// come to there, and the server's counts.
-fn beside_log(dir: &std::path::Path) -> Option<(Reserve, std::sync::Arc<crate::metrics::Metrics>)> {
+/// Where `dir` is on the file system of the server's log: the most the log
+/// may have behind rows not yet committed, what its segments in no batch
+/// may come to, and the server's counts.
+fn beside_log(dir: &std::path::Path) -> Option<(u64, u64, std::sync::Arc<crate::metrics::Metrics>)> {
     #[cfg(test)]
-    if let Some((_, reserve, metrics)) = BESIDE_LOG_FOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(beside, ..)| dir.starts_with(beside)) {
-        return Some((*reserve, metrics.clone()));
+    if let Some((_, most, unplaced, metrics)) = BESIDE_LOG_FOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(beside, ..)| dir.starts_with(beside)) {
+        return Some((*most, *unplaced, metrics.clone()));
     }
     let beside = BESIDE_LOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let log = beside.as_ref()?;
-    (device_of(dir) == Some(log.device)).then(|| (log.reserve, log.metrics.clone()))
+    (device_of(dir) == Some(log.device)).then(|| (log.most, log.unplaced, log.metrics.clone()))
 }
 
-/// The room a log that may come to `reserve` and has `now` bytes behind
-/// rows not yet committed leaves what is put by on its disk, `free` bytes
-/// of it free, where merges and folds under way were given `given` of it:
-/// what is free, less what the log may still come to, less what was given.
-/// The log may still come to its most less what it has; and, in no count,
-/// for its segments in no batch yet what the server holds of requests or a
-/// sixteenth of what the disk had for the log at the start, whichever is
-/// more, and what the workers' open batches hold.
-fn room_beside(reserve: Reserve, free: u64, now: u64, given: u64) -> u64 {
-    free.saturating_sub(reserve.most.saturating_sub(now) + reserve.unplaced.max(reserve.start / 16) + reserve.batches).saturating_sub(given)
+/// The room the log leaves what is put by on a disk of `disk` bytes, `free`
+/// of them free, where the log may have `most` bytes behind rows not yet
+/// committed and has `now`, its segments in no batch yet may come to
+/// `unplaced`, and merges and folds under way were given `given` of it:
+/// what is free, less what the log may still come to (its most less what it
+/// has, and for the segments in no batch, which no count has, `unplaced` or
+/// a sixteenth of the disk, whichever is more), less what was given.
+fn room_beside(disk: u64, free: u64, most: u64, now: u64, unplaced: u64, given: u64) -> u64 {
+    free.saturating_sub(most.saturating_sub(now) + unplaced.max(disk / 16)).saturating_sub(given)
 }
 
 /// What may be put by in `dir` now: where it is on the file system of the
 /// server's log, what [`room_beside`] leaves; elsewhere, what is free there.
 /// None where that cannot be told.
 pub(crate) fn room_to_put_by(dir: &std::path::Path) -> Option<u64> {
-    let (_, free) = crate::wal::disk(dir)?;
+    let (disk, free) = crate::wal::disk(dir)?;
     match beside_log(dir) {
-        Some((reserve, metrics)) => Some(room_beside(reserve, free, metrics.uncommitted_log_bytes.load(std::sync::atomic::Ordering::Relaxed), PUT_BY_GIVEN.load(std::sync::atomic::Ordering::Relaxed))),
+        Some((most, unplaced, metrics)) => Some(room_beside(disk, free, most, metrics.uncommitted_log_bytes.load(std::sync::atomic::Ordering::Relaxed), unplaced, PUT_BY_GIVEN.load(std::sync::atomic::Ordering::Relaxed))),
         None => Some(free),
     }
 }
@@ -1537,7 +1524,7 @@ fn put_by_for(scratch: Option<&std::path::Path>, bytes: u64) -> (Option<&std::pa
         std::thread::sleep(*pause);
     }
     match (room, beside_log(dir)) {
-        (Some(room), Some((_, metrics))) if room < bytes => {
+        (Some(room), Some((_, _, metrics))) if room < bytes => {
             if metrics.merges_put_by_in_memory.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
                 eprintln!(
                     "a merge holds in memory what it would have put by in {}: the {} MiB it may need there are more than the disk has beside what the server's log may come to (siglake_merges_put_by_in_memory counts such merges; --scratch-dir on another disk leaves the log its own)",
@@ -6958,13 +6945,11 @@ pub(crate) mod tests {
         let _alone = BESIDE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         use std::sync::atomic::Ordering::Relaxed;
         const GIB: u64 = 1 << 30;
-        // 16 GiB had for the log at the start, 6 free: the log may come to 8
-        // and has 7; 1 is given.
-        let reserve = Reserve { most: 8 * GIB, start: 16 * GIB, ..Reserve::default() };
-        assert_eq!(room_beside(reserve, 6 * GIB, 7 * GIB, GIB), 3 * GIB);
+        // 16 GiB, 6 free: the log may come to 8 and has 7; 1 is given.
+        assert_eq!(room_beside(16 * GIB, 6 * GIB, 8 * GIB, 7 * GIB, 0, GIB), 3 * GIB);
         // With the log as far from its most as there is free, nothing.
-        assert_eq!(room_beside(reserve, 6 * GIB, 3 * GIB, 0), 0);
-        assert_eq!(room_beside(reserve, 12 * GIB, 0, 0), 3 * GIB);
+        assert_eq!(room_beside(16 * GIB, 6 * GIB, 8 * GIB, 3 * GIB, 0, 0), 0);
+        assert_eq!(room_beside(16 * GIB, 12 * GIB, 8 * GIB, 0, 0, 0), 3 * GIB);
         // A directory beside a log whose most is more than the disk has
         // free: a merge holds in memory what it would have put by there,
         // and is counted, once for each.
@@ -6972,7 +6957,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (disk, free) = crate::wal::disk(&dir).unwrap();
         let metrics = Arc::new(crate::metrics::Metrics::default());
-        BESIDE_LOG_FOR.lock().unwrap().push((dir.clone(), Reserve { most: free + disk, start: disk, ..Reserve::default() }, metrics.clone()));
+        BESIDE_LOG_FOR.lock().unwrap().push((dir.clone(), free + disk, 0, metrics.clone()));
         assert_eq!(room_to_put_by(&dir), Some(0));
         for n in 1..=2 {
             let (at, given) = put_by_for(Some(&dir), 1 << 20);
@@ -7007,10 +6992,9 @@ pub(crate) mod tests {
         // A disk of 16 GiB, 15,120 MiB free, the log's most 8,000 MiB and
         // none of it had: with 1,280 MiB of requests before they wait, a
         // sixteenth (1,024 MiB) is less.
-        let reserve = Reserve { most: 8_000 * MIB, start: 16_384 * MIB, unplaced: 1_280 * MIB, batches: 0 };
-        assert_eq!(room_beside(reserve, 15_120 * MIB, 0, 0), (15_120 - 8_000 - 1_280) * MIB);
+        assert_eq!(room_beside(16_384 * MIB, 15_120 * MIB, 8_000 * MIB, 0, 1_280 * MIB, 0), (15_120 - 8_000 - 1_280) * MIB);
         // With 512 MiB of requests, the sixteenth is more.
-        assert_eq!(room_beside(Reserve { unplaced: 512 * MIB, ..reserve }, 15_120 * MIB, 0, 0), (15_120 - 8_000 - 1_024) * MIB);
+        assert_eq!(room_beside(16_384 * MIB, 15_120 * MIB, 8_000 * MIB, 0, 512 * MIB, 0), (15_120 - 8_000 - 1_024) * MIB);
         // The same where the log is said to be beside a directory: the
         // room there is less by what the requests are past a sixteenth.
         let dir = std::env::temp_dir().join(format!("siglake-beside-unplaced-{}", uuid::Uuid::now_v7().simple()));
@@ -7019,7 +7003,7 @@ pub(crate) mod tests {
         let metrics = Arc::new(crate::metrics::Metrics::default());
         let most = free / 4;
         metrics.uncommitted_log_bytes.store(most, Relaxed);
-        BESIDE_LOG_FOR.lock().unwrap().push((dir.clone(), Reserve { most, start: disk, unplaced: disk / 8, batches: 0 }, metrics.clone()));
+        BESIDE_LOG_FOR.lock().unwrap().push((dir.clone(), most, disk / 8, metrics.clone()));
         let room = room_to_put_by(&dir).unwrap();
         // What is free may change between the two looks, by a little, and
         // what other tests' merges are given makes the room less still.
@@ -7028,45 +7012,6 @@ pub(crate) mod tests {
         assert!(room <= wanted + 64 * MIB, "{room} for {wanted}: the requests' room was not kept");
         BESIDE_LOG_FOR.lock().unwrap().retain(|(beside, ..)| beside != &dir);
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// The sixteenth the room keeps is of what the log's disk had for it at
-    /// the start, not of the disk: on a disk that other data fills, a
-    /// sixteenth of the disk may be most of what is free.
-    #[test]
-    fn the_log_keeps_a_sixteenth_of_what_its_disk_had_for_it_at_the_start() {
-        let _alone = BESIDE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        const MIB: u64 = 1 << 20;
-        // 4,096 MiB free and nothing of the log's at the start: 256 kept.
-        let reserve = Reserve { start: 4_096 * MIB, ..Reserve::default() };
-        assert_eq!(room_beside(reserve, 4_096 * MIB, 0, 0), 3_840 * MIB);
-        // A directory beside a log that had a quarter of what is free at
-        // the start: the room is less by a sixteenth of that, not of the disk.
-        let dir = std::env::temp_dir().join(format!("siglake-beside-start-{}", uuid::Uuid::now_v7().simple()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (disk, free) = crate::wal::disk(&dir).unwrap();
-        let start = free / 4;
-        assert!(disk / 16 > start / 16 + 256 * MIB, "{disk} {free}: the disk is too full for this test");
-        BESIDE_LOG_FOR.lock().unwrap().push((dir.clone(), Reserve { start, ..Reserve::default() }, Arc::new(crate::metrics::Metrics::default())));
-        let room = room_to_put_by(&dir).unwrap();
-        // What is free may change between the two looks, by a little.
-        let (_, free) = crate::wal::disk(&dir).unwrap();
-        let wanted = free - start / 16;
-        assert!(room + 64 * MIB >= wanted, "{room} for {wanted}: a sixteenth of the disk ({}) was kept", disk / 16);
-        BESIDE_LOG_FOR.lock().unwrap().retain(|(beside, ..)| beside != &dir);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// The log behind the workers' open batches, and behind a batch that
-    /// waits for its place, is in no count: the room keeps what the batches
-    /// may hold, besides the requests in no batch yet.
-    #[test]
-    fn the_log_keeps_room_for_what_its_workers_open_batches_may_hold() {
-        const MIB: u64 = 1 << 20;
-        let reserve = Reserve { batches: 2_336 * MIB, ..Reserve::default() };
-        assert_eq!(room_beside(reserve, 8_192 * MIB, 0, 0), (8_192 - 2_336) * MIB);
-        // As well as the requests, not whichever is more.
-        assert_eq!(room_beside(Reserve { unplaced: 1_280 * MIB, ..reserve }, 8_192 * MIB, 0, 0), (8_192 - 2_336 - 1_280) * MIB);
     }
 
     /// Two merges that look at the room beside the log at once do not both
@@ -7078,7 +7023,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("siglake-beside-two-{}", uuid::Uuid::now_v7().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let metrics = Arc::new(crate::metrics::Metrics::default());
-        BESIDE_LOG_FOR.lock().unwrap().push((dir.clone(), Reserve::default(), metrics.clone()));
+        BESIDE_LOG_FOR.lock().unwrap().push((dir.clone(), 0, 0, metrics.clone()));
         PAUSE_AFTER_LOOK.lock().unwrap().push((dir.clone(), std::time::Duration::from_millis(300)));
         let room = room_to_put_by(&dir).unwrap();
         assert!(room > 1 << 20, "{room}");

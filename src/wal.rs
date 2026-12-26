@@ -609,27 +609,10 @@ fn writer_loop(rx: flume::Receiver<Msg>, durable: watch::Sender<u64>, sync: WalS
     Ok(())
 }
 
-/// What the disk of the log in `wal_dir` has for it, where that can be
-/// told: what is free there, and what the log's directory holds already
-/// (the space its files take, but for what merges put by there). What the
-/// log may hold of rows not yet committed is a share of the two together,
-/// so that it comes to its bound before its disk is full, whatever else is
-/// on the disk.
-pub fn at_start(wal_dir: &Path) -> Option<(u64, u64)> {
-    fn held(dir: &Path, skip: &Path) -> u64 {
-        use std::os::unix::fs::MetadataExt;
-        let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
-        entries
-            .flatten()
-            .map(|entry| match entry.file_type() {
-                Ok(kind) if kind.is_dir() && entry.path() != skip => held(&entry.path(), skip),
-                Ok(kind) if kind.is_file() => entry.metadata().map_or(0, |meta| meta.blocks() * 512),
-                _ => 0,
-            })
-            .sum()
-    }
-    let (_, free) = disk(wal_dir)?;
-    Some((free, held(wal_dir, &wal_dir.join(crate::merge::SCRATCH_IN_LOG))))
+/// The size of the disk the log in `wal_dir` is on, where it can be told:
+/// what the log may hold of rows not yet committed is a share of it.
+pub fn disk_bytes(wal_dir: &Path) -> Option<u64> {
+    disk(wal_dir).map(|(bytes, _)| bytes)
 }
 
 /// The size of the disk `dir` is on, and what is free of it.
@@ -4314,30 +4297,5 @@ mod tests {
         }
         assert_eq!(left_in(&dir).unwrap().0.len(), 1);
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// What the log's disk has for it at the start is what is free there
-    /// and what its directory holds, its segments and its other files, but
-    /// not what merges put by in it: not the disk's size.
-    #[test]
-    fn what_the_logs_disk_has_for_it_is_what_is_free_and_its_own() {
-        use std::os::unix::fs::MetadataExt;
-        let dir = std::env::temp_dir().join(format!("siglake-at-start-{}", uuid::Uuid::now_v7().simple()));
-        std::fs::create_dir_all(dir.join("shard-0")).unwrap();
-        std::fs::create_dir_all(dir.join(crate::merge::SCRATCH_IN_LOG)).unwrap();
-        std::fs::write(dir.join("shard-0").join("00000001.wal"), vec![7u8; 3 << 20]).unwrap();
-        std::fs::write(dir.join("name"), b"a log").unwrap();
-        std::fs::write(dir.join(crate::merge::SCRATCH_IN_LOG).join("part"), vec![7u8; 1 << 20]).unwrap();
-        let own: u64 = [dir.join("shard-0").join("00000001.wal"), dir.join("name")].iter().map(|file| std::fs::metadata(file).unwrap().blocks() * 512).sum();
-        assert!(own >= 3 << 20, "{own}");
-        let (free, held) = at_start(&dir).unwrap();
-        assert_eq!(held, own);
-        // What is free is less than the disk by at least what is on it,
-        // and other tests may write meanwhile.
-        let (size, _) = disk(&dir).unwrap();
-        assert!(free + own <= size, "{free} free and {own} held of {size}");
-        let (_, now) = disk(&dir).unwrap();
-        assert!(free.abs_diff(now) < 256 << 20, "{free} then {now}");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
