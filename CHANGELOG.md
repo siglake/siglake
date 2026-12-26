@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.3, not yet released
+## 1.0.3, 27 December 2026
 
 ### Moving from 1.0.2
 
