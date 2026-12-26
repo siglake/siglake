@@ -65,12 +65,21 @@ a maintainer to approve it.
 
 ### Licensing and sign-off
 
-Contributions use the project's [Apache License 2.0](LICENSE). There is no
-Contributor License Agreement (CLA).
+Siglake is published under the [Apache License 2.0](LICENSE).
 
-Every commit must include a `Signed-off-by:` trailer certifying the
-[Developer Certificate of Origin 1.1](https://developercertificate.org/): you
-wrote the change or have the right to contribute it under the project's
+**The agreement.** Before we merge your first change, we ask you to agree to
+our [Contributor License Agreement](CLA.md). You do it once, by posting one
+sentence as a comment on your pull request; an automated comment there tells
+you which. You keep the copyright in your work and give Limnion, Inc. a
+license to offer it under the Apache License 2.0, and under no other.
+
+If your employer owns what you write, you need its permission. It can also
+sign the [corporate agreement](CLA-CORPORATE.md), which covers everyone it
+lists.
+
+**The sign-off.** Every commit must also include a `Signed-off-by:` trailer
+certifying the [Developer Certificate of Origin 1.1](https://developercertificate.org/):
+you wrote the change or have the right to contribute it under the project's
 license. Add the trailer using your configured name and email:
 
 ```sh
@@ -78,3 +87,8 @@ git commit -s
 ```
 
 To add a missing sign-off to your latest commit, use `git commit --amend -s`.
+
+**Work done with AI tools** is welcome, and you answer for it as for your
+own: read it, understand it, and check that it copies nobody. Name the tool
+in a `Co-Authored-By:` trailer. A tool cannot agree to anything, so a pull
+request is opened by the person who answers for it.

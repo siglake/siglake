@@ -1,0 +1,112 @@
+name: cla
+
+# Goes to .github/workflows/cla.yml. Says on every open pull request whether
+# everyone in it is covered by the contributor license agreement, and keeps
+# the signatures, in a private repository of our own (siglake/cla-signatures).
+#
+# What it writes, it writes as a GitHub App of our own that exists for this
+# alone. The App's key is the one secret, in the environment `CLA`, which hands
+# it to runs on main only. The two tokens made from it end with the job.
+#
+# IT NEVER TOUCHES A PULL REQUEST'S CODE. Every trigger below runs the file
+# and the script as they are on main, looks at all open pull requests through
+# GitHub's API, and takes nothing out of the event but the comparisons in the
+# job's `if`. Keep it so: no `ref:` of a pull request, no `run:` with a
+# ${{ github.event... }} in it, no other step in this job. Whoever can change
+# what runs here can write to both repositories as the App.
+#
+# There is no `pull_request_target` here on purpose. GitHub blocks that event
+# by default in public repositories since 2 December 2026, and this check does
+# not need it: a new pull request is seen when its `ci` run is asked for, and
+# at the latest half an hour later by the clock.
+on:
+  issue_comment:
+    types: [created]          # someone signs
+  workflow_run:
+    workflows: [ci]
+    types: [requested]        # a pull request was opened, or commits were pushed to it
+  schedule:
+    - cron: "11,41 * * * *"   # whatever the other two missed
+  workflow_dispatch:          # by hand, from main
+
+# Nothing by default; the job asks for what it needs.
+permissions: {}
+
+# One at a time: two runs must not write the same signature. `queue: max` lets
+# all that come wait their turn. By default a run that waits is dropped for the
+# next one, and the next may be an ordinary comment, whose job is skipped below:
+# the signature it pushed out would then wait for the clock.
+concurrency:
+  group: cla
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  look:
+    # An app's comment starts workflows, and our own App's holds the very sentence it asks for: no app's comment counts.
+    if: >-
+      (github.event_name != 'issue_comment' || github.event.comment.user.type != 'Bot') &&
+      (github.event_name != 'issue_comment' || contains(github.event.comment.body, 'Contributor License Agreement, version')) &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read          # to check out this repository; for the rest there are the App's tokens
+    # Holds the App's key, and gives it to runs on main only.
+    environment:
+      name: CLA
+      deployment: false
+    steps:
+      - name: The check, as it is on main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: A token that can write to the signatures and to nothing else
+        id: keep
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.CLA_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CLA_APP_PRIVATE_KEY }}
+          owner: siglake
+          repositories: cla-signatures
+          permission-contents: write
+      - name: A token for the pull requests and statuses of this repository
+        id: say
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.CLA_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CLA_APP_PRIVATE_KEY }}
+          owner: siglake
+          repositories: siglake
+          permission-contents: read         # the commits of a pull request, which anyone can read here
+          permission-pull-requests: write   # the one comment
+          permission-statuses: write        # cla/signed on the pull request's last commit
+      - name: The signatures
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: siglake/cla-signatures
+          ref: main
+          token: ${{ steps.keep.outputs.token }}
+          path: signatures
+      - name: Look for new signatures
+        env:
+          GITHUB_TOKEN: ${{ steps.say.outputs.token }}
+          CLA_APP_SLUG: ${{ steps.say.outputs.app-slug }}
+        run: python3 -I .github/cla/check.py collect signatures
+      - name: Keep them
+        # Before anyone is told that they have signed: if this step fails, the next does not run.
+        working-directory: signatures
+        run: |
+          mkdir -p signatures
+          git add signatures
+          git diff --cached --quiet && exit 0
+          login=$(jq -er .app.login ../.github/cla/config.json)
+          number=$(jq -er .app.id ../.github/cla/config.json)
+          git -c user.name="$login" -c user.email="$number+$login@users.noreply.github.com" \
+            commit -q -m "Signatures found by run $GITHUB_RUN_ID of $GITHUB_REPOSITORY"
+          git push -q origin HEAD:main
+      - name: Say so on every open pull request
+        env:
+          GITHUB_TOKEN: ${{ steps.say.outputs.token }}
+          CLA_APP_SLUG: ${{ steps.say.outputs.app-slug }}
+        run: python3 -I .github/cla/check.py report signatures

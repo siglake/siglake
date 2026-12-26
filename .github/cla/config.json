@@ -1,0 +1,24 @@
+{
+ "individual": {"version": "1.0", "document": "CLA.md", "sha256": "03fb44d4908822e8f81cde4933d26d70650b167da3d59d2b0a5bf55f24541bca", "accepted": ["1.0"]},
+ "company": {"document": "CLA-CORPORATE.md", "accepted": ["1.0"]},
+ "contact": "legal@limnion.ai",
+ "sentence": "I have read the Siglake Contributor License Agreement, version {version}, and I agree to it. Full name: {name}",
+ "name_shown": "YOUR FULL NAME",
+ "status": "cla/signed",
+ "signing_issue": null,
+ "app": {"login": "siglake-cla-manager[bot]", "id": 373755063},
+ "allow": {
+  "accounts": [
+   {"login": "toddboom", "id": 53132, "why": "the owner, whose work is the company's by a contract of its own"},
+   {"login": "siglake-manager[bot]", "id": 327690314, "why": "the project's own App, acting for the owner"},
+   {"login": "dependabot[bot]", "id": 49699333, "why": "version updates; an app cannot sign"}
+  ],
+  "unlinked_emails": ["lm@localhost"]
+ },
+ "tools": [
+  "noreply@anthropic.com",
+  "175728472+Copilot@users.noreply.github.com",
+  "198982749+Copilot@users.noreply.github.com",
+  "cursoragent@cursor.com"
+ ]
+}
