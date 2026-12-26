@@ -573,7 +573,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "siglake-client"
-version = "1.0.2"
+version = "1.0.3-rc.1"
 dependencies = [
  "bytes",
  "clap",
