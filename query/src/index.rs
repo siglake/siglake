@@ -2615,6 +2615,10 @@ mod tests {
                 3 => "a a a b to to to place order".to_string(),
                 4 => String::new(),
                 5 => format!("place {} order failed to place the order", i % 11),
+                // Of two places where "north east west" may start: the first fails and the second holds; and neither
+                // holds, the phrase's second word following the second alone and its third the first.
+                6 if i % 4 == 0 => "north by north east west".to_string(),
+                6 if i % 4 == 1 => "north by west north east".to_string(),
                 _ => format!("GET /api/v{}/cart took {}ms", i % 3, i % 40),
             })
             .collect();
@@ -2644,6 +2648,7 @@ mod tests {
             leaf("word_phrase", "to"),
             leaf("word_phrase", "nothing here"),
             leaf("word_phrase", "order place"),
+            leaf("word_phrase", "north east west"),
             leaf("word_terms", "to a"),
             leaf("word_any", "b 500"),
             leaf("word_prefix", "v"),

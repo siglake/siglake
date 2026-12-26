@@ -1592,6 +1592,13 @@
     "new": "        all.map(|bytes| (bytes / most.max(1)) as usize).sum()\n"
   },
   {
+    "name": "a-phrase-goes-on-from-its-first-starts-and-not-those-that-hold",
+    "file": "query/src/index.rs",
+    "by": "reader: an_index_with_positions_answers_as_the_rows_do",
+    "old": "                        starts[kept] = start;\n                        kept += 1;\n",
+    "new": "                        kept += 1;\n"
+  },
+  {
     "name": "a-table-is-gone-on-from-whatever-kind-it-is-told-as",
     "file": "src/iceberg.rs",
     "by": "core: a_table_told_as_another_kind_is_not_gone_on_from_and_keeps_its_lists",
