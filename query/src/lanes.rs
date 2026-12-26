@@ -72,7 +72,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::parquet_io::{Reading, RoomShare, ScanRoom};
-use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::aggregates::AggregateExec;
@@ -187,7 +186,7 @@ impl Shape {
             (a, b) => a.or(b),
         };
         if let Some(scan) = node.downcast_ref::<DataSourceExec>() {
-            if scan.downcast_to_file_source::<ParquetSource>().is_some() {
+            if crate::named::parquet(scan).is_some() {
                 self.scans += 1;
                 self.few &= fewest(keeps, node.fetch()).is_some_and(|rows| rows <= FEW_ROWS);
                 self.grouped |= grouped;
@@ -257,10 +256,10 @@ tokio::task_local! {
 
 /// A question out of the count of those under way for as long as this is
 /// held ([`ASIDE`]).
-struct Aside(Option<Arc<dyn Fn(bool) + Send + Sync>>);
+pub(crate) struct Aside(Option<Arc<dyn Fn(bool) + Send + Sync>>);
 
 impl Aside {
-    fn stood() -> Aside {
+    pub(crate) fn stood() -> Aside {
         let told = ASIDE.try_with(Arc::clone).ok();
         if let Some(told) = &told {
             told(true);
@@ -303,6 +302,8 @@ pub struct Counted {
 pub struct Lanes {
     pub settings: Settings,
     seats: Option<Arc<tokio::sync::Semaphore>>,
+    /// As many places again for parts of other readers' questions.
+    seats_of_parts: Option<Arc<tokio::sync::Semaphore>>,
     threads: Option<tokio::runtime::Runtime>,
     pub counted: Counted,
 }
@@ -320,7 +321,8 @@ extern "C" {
 
 impl Lanes {
     pub fn new(settings: Settings) -> std::io::Result<Arc<Lanes>> {
-        let seats = (settings.at_once > 0).then(|| Arc::new(tokio::sync::Semaphore::new(settings.at_once)));
+        let at_once = settings.at_once;
+        let seats = || (at_once > 0).then(|| Arc::new(tokio::sync::Semaphore::new(at_once)));
         let threads = match settings.threads {
             0 => None,
             threads => {
@@ -336,12 +338,12 @@ impl Lanes {
                 Some(builder.build()?)
             }
         };
-        Ok(Arc::new(Lanes { settings, seats, threads, counted: Counted::default() }))
+        Ok(Arc::new(Lanes { settings, seats: seats(), seats_of_parts: seats(), threads, counted: Counted::default() }))
     }
 
     /// A reader that holds no question apart.
     pub fn none() -> Arc<Lanes> {
-        Arc::new(Lanes { settings: Settings::default(), seats: None, threads: None, counted: Counted::default() })
+        Arc::new(Lanes { settings: Settings::default(), seats: None, seats_of_parts: None, threads: None, counted: Counted::default() })
     }
 
     /// A question begun: short until it is known to be long.
@@ -353,24 +355,43 @@ impl Lanes {
     /// planned to read is counted there as its scans are made
     /// ([`RoomShare::plans`]), and the question is long or not by that.
     pub fn question_of(self: &Arc<Self>, share: Arc<RoomShare>) -> Arc<Question> {
-        Arc::new(Question { number: NUMBER.fetch_add(1, Relaxed), lanes: self.clone(), long: AtomicU8::new(0), began: Instant::now(), share, shape: Mutex::new(Shape::default()), read: AtomicU64::new(0), seat: Mutex::new(None), over: Default::default(), again_from: Default::default(), plan_only: false })
+        Arc::new(Question { number: NUMBER.fetch_add(1, Relaxed), lanes: self.clone(), long: AtomicU8::new(0), began: Instant::now(), share, shape: Mutex::new(Shape::default()), read: AtomicU64::new(0), seat: Mutex::new(None), of_a_part: Default::default(), over: Default::default(), again_from: Default::default(), plan_only: false })
     }
 
     /// One whose plan is made and no row read, as for `EXPLAIN`: what its
     /// plan's making reads is counted to it, and it is never a long
     /// question for that, takes no place and is in no count of them.
     pub fn plan_only(self: &Arc<Self>) -> Arc<Question> {
-        Arc::new(Question { number: NUMBER.fetch_add(1, Relaxed), lanes: self.clone(), long: AtomicU8::new(0), began: Instant::now(), share: Arc::default(), shape: Mutex::new(Shape::default()), read: AtomicU64::new(0), seat: Mutex::new(None), over: Default::default(), again_from: Default::default(), plan_only: true })
+        Arc::new(Question { number: NUMBER.fetch_add(1, Relaxed), lanes: self.clone(), long: AtomicU8::new(0), began: Instant::now(), share: Arc::default(), shape: Mutex::new(Shape::default()), read: AtomicU64::new(0), seat: Mutex::new(None), of_a_part: Default::default(), over: Default::default(), again_from: Default::default(), plan_only: true })
     }
 
-    /// The places among the long questions that are taken now.
+    /// The places among the long questions that are taken now, those of
+    /// parts of other readers' questions among them.
     pub fn places_taken(&self) -> usize {
-        self.seats.as_ref().map_or(0, |seats| self.settings.at_once.saturating_sub(seats.available_permits()))
+        [&self.seats, &self.seats_of_parts].into_iter().flatten().map(|seats| self.settings.at_once.saturating_sub(seats.available_permits())).sum()
     }
 
     /// Whether `question`, whose plan of `shape` is made, is a long one by
     /// it, and why.
     pub fn class(&self, question: &Question, shape: Shape) -> Option<Why> {
+        self.class_among(question, shape, 1)
+    }
+
+    /// [`Lanes::class`] where `question`'s plan is of one part in `parts`
+    /// of a question's work: a part of another reader's question
+    /// ([`crate::shared`]). Classed by its own figures, the part of a
+    /// long question would be short on every reader that has one, so the
+    /// part is classed by what it forecasts of the whole question: the
+    /// rows and the bytes its scans were left with, `parts` times over,
+    /// the tables' rows being dealt among the parts by files and by
+    /// stretches of them. That is all of the whole question that is told
+    /// here. The shape is the part's own plan's, and what was read while
+    /// the plan was made is the part's own, counted once. And where the
+    /// rows are dealt unevenly, as the few files of a small question are,
+    /// the forecast is off by as much. So the readers of one question may
+    /// class it differently, and differently from a reader that answered
+    /// it alone: each holds its own part as its own figures say.
+    pub(crate) fn class_among(&self, question: &Question, shape: Shape, parts: usize) -> Option<Why> {
         let settings = &self.settings;
         *question.shape.lock().expect("shape") = shape;
         // No scan is left in the plan: what the question reads was read
@@ -381,6 +402,7 @@ impl Lanes {
             return None;
         }
         let [_, _, rows, _, most] = question.planned();
+        let (rows, most) = (rows.saturating_mul(parts as u64), most.saturating_mul(parts as u64));
         if settings.long_bytes > 0 && !shape.few && most > settings.long_bytes {
             return Some(Why::Bytes);
         }
@@ -390,18 +412,36 @@ impl Lanes {
         None
     }
 
-    /// `question` is long, as its plan says (`why`): counted as one, and
-    /// given its place among the long questions answered at once, which it
-    /// waits for as long as one may. `Err` when it had none by then.
-    pub async fn seat(&self, question: &Question, why: Why) -> Result<(), Full> {
+    /// `question` is long, for `why`: counted as one, once.
+    fn long_by(&self, question: &Question, why: Why) {
         if question.long.compare_exchange(0, why as u8, Relaxed, Relaxed).is_ok() {
             self.counted.long_by[why as usize - 1].fetch_add(1, Relaxed);
             self.counted.long_under_way.fetch_add(1, Relaxed);
         }
+    }
+
+    /// The places `question` has one of where it is long: those of the
+    /// parts of other readers' questions, or those of the reader's own.
+    fn seats_for(&self, question: &Question) -> Option<&Arc<tokio::sync::Semaphore>> {
+        if question.of_a_part.load(Relaxed) { &self.seats_of_parts } else { &self.seats }.as_ref()
+    }
+
+    /// `question` is long, as its plan says (`why`): counted as one, and
+    /// given its place among the long questions answered at once, which it
+    /// waits for as long as one may. `Err` when it had none by then.
+    ///
+    /// A part of another reader's question has a place among as many that
+    /// parts have to themselves, so that none of the reader's own askers
+    /// waits for one a part has. It waits for none: the reader that asked
+    /// for it waits meanwhile, and runs it itself where it is told that
+    /// there is none.
+    pub async fn seat(&self, question: &Question, why: Why) -> Result<(), Full> {
+        self.long_by(question, why);
         if question.seat.lock().expect("seat").is_some() {
             return Ok(());
         }
-        let Some(seats) = &self.seats else { return Ok(()) };
+        let Some(seats) = self.seats_for(question) else { return Ok(()) };
+        let wait = if question.of_a_part.load(Relaxed) { Duration::ZERO } else { self.settings.wait };
         let seat = match seats.clone().try_acquire_owned() {
             Ok(seat) => seat,
             Err(_) => {
@@ -410,7 +450,7 @@ impl Lanes {
                 // among them however the wait ends.
                 let aside = Aside::stood();
                 self.counted.waited.fetch_add(1, Relaxed);
-                let seat = tokio::time::timeout(self.settings.wait, seats.clone().acquire_owned()).await;
+                let seat = tokio::time::timeout(wait, seats.clone().acquire_owned()).await;
                 drop(aside);
                 self.counted.waited_ns.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
                 match seat {
@@ -418,7 +458,7 @@ impl Lanes {
                     _ => {
                         let refused = self.counted.refused.fetch_add(1, Relaxed);
                         question.not_over();
-                        return Err(Full { at_once: self.settings.at_once, waited: self.settings.wait, again_after: AGAIN_AFTER[refused as usize % AGAIN_AFTER.len()] });
+                        return Err(Full { at_once: self.settings.at_once, waited: wait, again_after: AGAIN_AFTER[refused as usize % AGAIN_AFTER.len()] });
                     }
                 }
             }
@@ -575,6 +615,8 @@ pub struct Question {
     /// The bytes read of the store for it so far.
     read: AtomicU64,
     seat: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+    /// It is a part of another reader's question ([`Question::is_a_part`]).
+    of_a_part: std::sync::atomic::AtomicBool,
     /// It became long with every place taken and is counted as gone on
     /// without one ([`Counted::over`]).
     over: std::sync::atomic::AtomicBool,
@@ -654,13 +696,19 @@ impl Question {
         self.share.planned(None)
     }
 
+    /// It is a part of another reader's question: said before its plan is
+    /// made, and so before it is known to be long.
+    pub fn is_a_part(&self) {
+        self.of_a_part.store(true, Relaxed);
+    }
+
     /// Its plan is made again: what the first one counted is forgotten.
     pub fn planned_again(&self) {
         self.share.plans_again();
     }
 
-    /// Its plan is made again, and `counted` is what the reader had
-    /// counted of its tables until now: what is said of this question's
+    /// Its plan is made again, and `counted` is what had been counted of
+    /// the tables it scans until now: what is said of this question's
     /// plan that is not its own count ([`Question::planned`]) is counted
     /// from there, and so is the second plan's alone.
     pub fn planned_again_from(&self, counted: serde_json::Value) {
@@ -668,8 +716,8 @@ impl Question {
         *self.again_from.lock().expect("again from") = Some(counted);
     }
 
-    /// What the reader had counted of its tables when the plan was begun
-    /// a second time, if it was.
+    /// What had been counted of its tables when the plan was begun a
+    /// second time, if it was.
     pub fn again_from(&self) -> Option<serde_json::Value> {
         self.again_from.lock().expect("again from").clone()
     }
@@ -709,7 +757,7 @@ impl Question {
         let counted = &self.lanes.counted;
         counted.long_by[why as usize - 1].fetch_add(1, Relaxed);
         counted.long_under_way.fetch_add(1, Relaxed);
-        if let Some(seats) = &self.lanes.seats {
+        if let Some(seats) = self.lanes.seats_for(self) {
             match seats.clone().try_acquire_owned() {
                 Ok(seat) => *self.seat.lock().expect("seat") = Some(seat),
                 Err(_) => {
@@ -1218,7 +1266,7 @@ mod tests {
         }
         let schema = Arc::new(arrow::datatypes::Schema::empty());
         let plan = Arc::new(Fails(Arc::new(PlanProperties::new(EquivalenceProperties::new(schema), Partitioning::UnknownPartitioning(1), EmissionType::Incremental, Boundedness::Bounded))));
-        match engine.rows_of(plan, engine.ctx.task_ctx(), &question) {
+        match engine.rows_of(plan, engine.ctx.task_ctx(), &question, false) {
             Err(why) => assert!(why.to_string().contains("cannot be begun"), "{why}"),
             Ok(_) => panic!("rows of a plan that cannot be begun"),
         }
@@ -1333,7 +1381,7 @@ mod tests {
                     // The question's count of what it holds, kept until its rows are read.
                     let mine = engine.mine();
                     let frame = engine.ctx.sql(sql).await.unwrap();
-                    let (plan, context) = engine.planned_for(frame, &question, &mine).await.unwrap_or_else(|err| panic!("{err}"));
+                    let (plan, context, _) = engine.planned_for(frame, &question, &mine, None).await.unwrap_or_else(|err| panic!("{err}"));
                     let (widest, schema) = (widest(&plan), plan.schema());
                     let batches = datafusion::physical_plan::collect(plan, context).await.unwrap();
                     (widest, question.is_long(), arrow::compute::concat_batches(&schema, &batches).unwrap())

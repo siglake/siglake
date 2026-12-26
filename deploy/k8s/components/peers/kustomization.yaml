@@ -1,0 +1,116 @@
+# Peers: the readers answer a question in parts. A question forecast to read
+# a gibibyte or more is asked of every reader at once, each for a part of
+# the table's rows, and the reader it was asked of puts the parts together
+# (`siglake query --help`: --peers-name, --peer-secret, --parts-from-mib).
+# Without this component every question is answered by the one reader it was
+# asked of. Added to an overlay of the base
+# (`components: [../../components/peers]`).
+#
+# The readers find each other by a name. `siglake-query-peers`, beside this,
+# is a headless Service of the readers: its name answers the address of
+# every ready pod. Each reader looks the name up every 5 seconds, and asks
+# each address the name answers which reader it is before it asks that
+# address for a part: one that is the reader itself, or of another release,
+# or not ready, is asked for none. So the autoscaler adds readers and takes
+# them away as it does without parts:
+#
+#   a reader added    is asked for parts from the first lookup that answers
+#                     it once it is ready: within 5 seconds, and as long as
+#                     the cluster's DNS keeps an answer
+#   one taken away    is told to end, takes no more connections, and sends
+#                     the answers and the parts it has under way, for 30
+#                     seconds. A part asked of it after that moment is
+#                     refused at once and run by the reader that asked,
+#                     which asks it for no other. A part cut off when the
+#                     30 seconds are over is run again by the reader that
+#                     asked where none of its rows had been put with the
+#                     others; where some had, the question is asked again
+#                     of that reader alone, and fails only where a part of
+#                     its answer was sent already
+#   no answer to the  the readers of the last answer are asked for 30
+#   name              seconds more, and then each reader answers alone
+#                     until the name is answered again
+#
+# The readers show each other that they are of one deployment by a secret
+# they were all started with: the key `secret` of the Secret `siglake-peers`,
+# which has to be there. A pod without it does not start.
+#
+#   kubectl -n siglake create secret generic siglake-peers \
+#     --from-literal=secret="$(openssl rand -hex 32)"
+#
+# A reader reads the secret once, when it starts. After the Secret is
+# changed the readers are started again (kubectl rollout restart); until all
+# of them have been, a reader of the old secret and one of the new answer no
+# part of each other's questions, and every question still.
+#
+# What readers say to each other goes by http between the pods, sealed with
+# keys made of the secret: neither the secret nor a token is ever sent, and
+# what else answers for the name, or stands between two pods, reads nothing of
+# a question and can put no answer in a reader's place. Whoever has the secret
+# may read every table of the readers: it is kept as a token for every
+# workspace is ("What readers say to each other" in docs/running.md).
+#
+# That is all that plain http gives. Whoever can listen or send between two
+# pods can still use once, in a reader's place, what it has just shown of
+# itself, take the room that the readers' requests need, and hold replies
+# back: it changes no answer, and costs time. Where others can do that on the
+# cluster's network, what goes between the pods has to be encrypted, by the
+# network plugin or by a mesh with TLS on both sides. A rule of who may reach
+# the pods cannot stand in for that, as the next lines say. This component
+# brings no encryption.
+#
+# Why it ships no NetworkPolicy: a policy tells pods and ports apart and not
+# paths, and the readers ask each other at /peer on port 7280, where they
+# answer everybody. So one for that port has to let in, on the pods
+# {app.kubernetes.io/name: siglake, app.kubernetes.io/component: query},
+#
+#   the readers themselves   pods of the same two labels, in this namespace
+#   whoever asks questions   the ingress controller or gateway, and every
+#                            pod that asks at `siglake-query` itself
+#                            (dashboards, agents, jobs)
+#   what reads /metrics      the scraper's pods, in their namespace
+#
+# (the probes need nothing: a node reaches its own pods whatever a policy
+# says), and what the overlay adds that asks the readers. Whoever is let in
+# to ask questions reaches /peer by the same rule, where without the secret
+# they are refused before anything they send is read.
+#
+# Who the second and third are is known to the cluster and not to this
+# file, and a policy that let in the readers alone would refuse every
+# question. Written with them, it keeps the rest of the cluster from the
+# readers, which is worth having with or without this component.
+#
+# A pod's /metrics says how many readers a question asked of it now would be
+# asked of beside itself (`siglake_query_peers_at_hand`), and how many
+# lookups of the name were not answered
+# (`siglake_query_peers_lookups_failed`); the questions it asked in parts,
+# their parts, and those of them it ran itself because a reader gave none
+# (`siglake_query_questions_in_parts`, `siglake_query_parts_asked`,
+# `siglake_query_parts_run_here`); and the parts among the questions it
+# answered (`siglake_query_parts_for_peers`). A part is one of the questions
+# under way on the pod that answers it, which an autoscaler by that measure
+# counts with the rest (components/own-measures).
+#
+# It renders (kubectl kustomize) on the base alone, with every other
+# component, and beneath overlays/aws and overlays/single-node: the Service
+# beside the readers', and the flag, the variable and the Secret's volume in
+# the readers' pods. It has not been applied to a cluster.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - service.yaml
+patches:
+  - target: {kind: Deployment, name: siglake-query}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --peers-name=http://siglake-query-peers:7280
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: SIGLAKE_PEER_SECRET_FILE, value: /peers/secret}
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts/-
+        value: {name: peers, mountPath: /peers, readOnly: true}
+      - op: add
+        path: /spec/template/spec/volumes/-
+        value: {name: peers, secret: {secretName: siglake-peers}}

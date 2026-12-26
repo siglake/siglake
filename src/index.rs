@@ -40,7 +40,7 @@ use arrow::array::{Array, AsArray, MapArray, RecordBatch, StringArray};
 use arrow::datatypes::{Int32Type, Int64Type, TimestampMicrosecondType};
 use bytes::Bytes;
 
-use crate::batch::{col, Shape};
+use crate::batch::{col, same, Shape, Texts};
 use crate::parquet_out::even;
 use crate::keys::{key_hash, seeded_hash, BuiltKeys, KeysBuilder, KEYS_BLOB_TYPE, KEYS_TABLE_BLOB_TYPE, KEY_ROW_BITS};
 
@@ -153,7 +153,7 @@ pub const KNOWN_FIELD_COLUMNS: [&str; 5] = [col::SCOPE_NAME, col::SERVICE_NAME, 
 /// The columns of a table of `shape` whose values an index holds as terms.
 pub fn field_columns_of(shape: Shape) -> &'static [&'static str] {
     match shape {
-        Shape::Otel | Shape::Events => &FIELD_COLUMNS,
+        Shape::Otel => &FIELD_COLUMNS,
         Shape::Traces => &SPAN_FIELD_COLUMNS,
         Shape::Metrics => &POINT_FIELD_COLUMNS,
     }
@@ -176,10 +176,12 @@ pub const ATTRIBUTE_BYTE: u8 = 1;
 /// The longest value of an attribute that is a term. An attribute with a
 /// longer one is found through the file's keys, however many rows hold it.
 pub const ATTRIBUTE_VALUE_MAX: usize = 256;
-/// How many rows of a file must hold an attribute for it to be a term of the
-/// file's index. One that fewer hold is found through the file's keys
-/// ([`crate::keys`]): a request's id is in a row or two, and as a term it
-/// would cost its own length in the dictionary of every file it is in.
+/// How many rows of a row group must hold an attribute for it to be a term
+/// of the row group's index: many rows of a file may hold one that is a term
+/// of none of its row groups. One that fewer hold is found through the
+/// file's keys ([`crate::keys`]): a request's id is in a row or two, and as
+/// a term it would cost its own length in the dictionary of every file it is
+/// in.
 pub static ATTRIBUTE_TERM_ROWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16);
 /// Whose attribute values the indexes of a table's files hold, and with
 /// them the file's keys and the maps the table names as indexed. A value of
@@ -557,7 +559,7 @@ pub struct FieldTerm {
 
 /// The values of `columns` in `rows` as terms, in byte order. Every row is
 /// under exactly one term of each column.
-pub fn field_terms(columns: &[(&str, &StringArray)], rows: std::ops::Range<usize>) -> Vec<FieldTerm> {
+pub fn field_terms(columns: &[(&str, Texts<'_>)], rows: std::ops::Range<usize>) -> Vec<FieldTerm> {
     let mut out: Vec<FieldTerm> = Vec::new();
     for &(column, values) in columns {
         let first = out.len();
@@ -565,11 +567,12 @@ pub fn field_terms(columns: &[(&str, &StringArray)], rows: std::ops::Range<usize
         let mut last_rows: Vec<u32> = Vec::new();
         let mut rest: Option<usize> = None;
         // Rows come in runs of one value, so most only compare with the row before.
-        let mut previous: Option<(&[u8], usize)> = None;
+        let mut previous: Option<(&str, usize)> = None;
         for (row, i) in rows.clone().enumerate() {
-            let value = values.value(i).as_bytes();
+            let string = values.value(i);
+            let value = string.as_bytes();
             let at = match previous {
-                Some((seen, at)) if seen == value => at,
+                Some((seen, at)) if same(seen, string) => at,
                 _ => {
                     let mut add = |term: Vec<u8>| {
                         out.push(FieldTerm { term, count: 0, rows: Vec::new() });
@@ -583,7 +586,7 @@ pub fn field_terms(columns: &[(&str, &StringArray)], rows: std::ops::Range<usize
                     }
                 }
             };
-            previous = Some((value, at));
+            previous = Some((string, at));
             let row = row as u32;
             let term = &mut out[at];
             put_uvarint(&mut term.rows, u64::from(row - last_rows[at - first]));
@@ -616,7 +619,6 @@ pub fn attribute_columns_of(shape: Shape, record: bool) -> &'static [(&'static s
             (col::SCOPE_ATTRIBUTES, crate::points::SCOPE_ATTRIBUTES_FIELD_ID),
         ],
         (Shape::Metrics, false) => &[(col::RESOURCE_ATTRIBUTES, crate::points::RESOURCE_ATTRIBUTES_FIELD_ID), (col::SCOPE_ATTRIBUTES, crate::points::SCOPE_ATTRIBUTES_FIELD_ID)],
-        (Shape::Events, _) => &[],
     }
 }
 
@@ -1647,13 +1649,10 @@ pub fn severity_terms(numbers: &[i32], rows: std::ops::Range<usize>) -> Vec<Fiel
 }
 
 /// The columns of `batch`, rows of a table of `shape`, whose values are terms.
-fn field_columns(batch: &RecordBatch, shape: Shape) -> Result<Vec<(&'static str, &StringArray)>> {
+fn field_columns(batch: &RecordBatch, shape: Shape) -> Result<Vec<(&'static str, Texts<'_>)>> {
     field_columns_of(shape)
         .iter()
-        .map(|&name| {
-            let column = batch.column_by_name(name).with_context(|| format!("no {name} column to index the values of"))?;
-            Ok((name, column.as_string_opt::<i32>().with_context(|| format!("the {name} column is not of strings"))?))
-        })
+        .map(|&name| Ok((name, Texts::named(batch, name).context("the values of columns are indexed")?)))
         .collect()
 }
 
@@ -1744,21 +1743,14 @@ fn build_rows(batch: &RecordBatch, shape: Shape, set: &IndexSet, ends: &[usize],
         };
         let columns_counted: &[&str] = match shape {
             Shape::Otel => &[col::SERVICE_NAME, col::SEVERITY_TEXT],
-            // The four columns siglake 0.5 counts for its events table.
-            Shape::Events => {
-                &[crate::events::col::HOST, crate::events::col::SOURCE, crate::events::col::SOURCETYPE, crate::events::col::INDEX]
-            }
             Shape::Traces => &[col::SERVICE_NAME, crate::spans::col::SPAN_NAME],
             Shape::Metrics => &[col::SERVICE_NAME, crate::points::col::METRIC_NAME],
         };
         for &name in columns_counted {
-            let array = batch.column_by_name(name).with_context(|| format!("{name} column"))?.as_string::<i32>();
-            counted(name, count_values_by_hour(array.iter(), ts, GROUP_COUNT_CAP));
+            counted(name, count_values_by_hour(Texts::named(batch, name)?.iter(), ts, GROUP_COUNT_CAP));
         }
-        if shape != Shape::Events {
-            let resources = batch.column_by_name(col::RESOURCE_ATTRIBUTES).context("resource_attributes column")?.as_map();
-            counted(HOST_ATTRIBUTE, count_values_by_hour(map_values(resources, HOST_ATTRIBUTE), ts, GROUP_COUNT_CAP));
-        }
+        let resources = batch.column_by_name(col::RESOURCE_ATTRIBUTES).context("resource_attributes column")?.as_map();
+        counted(HOST_ATTRIBUTE, count_values_by_hour(map_values(resources, HOST_ATTRIBUTE), ts, GROUP_COUNT_CAP));
         if let Some(blob) = encode_group_counts(&columns)? {
             out.footer.push((GROUP_COUNTS_KEY.to_string(), blob));
         }
@@ -1837,9 +1829,6 @@ fn build_rows(batch: &RecordBatch, shape: Shape, set: &IndexSet, ends: &[usize],
         }
         out.stats.inverted_wrap_ns = wrap.elapsed().as_nanos() as u64;
         out.stats.inverted_ns = t.elapsed().as_nanos() as u64 - out.stats.term_bloom_ns;
-    }
-    if (set.fields || set.minutes || set.attributes) && shape == Shape::Events {
-        bail!("column values, minutes and attributes are indexed for the tables with a column per field");
     }
     if set.seg2 || set.seg3 {
         let t = Instant::now();
@@ -2110,7 +2099,7 @@ pub fn count_values<'a>(values: impl Iterator<Item = Option<&'a str>>, cap: usiz
             continue;
         };
         if let Some((current, rows)) = &mut run {
-            if *current == value {
+            if same(current, value) {
                 *rows += 1;
                 continue;
             }
@@ -2184,7 +2173,7 @@ pub fn count_values_by_hour<'a>(
             continue;
         };
         if let Some((current, rows)) = &mut run {
-            if *current == value {
+            if same(current, value) {
                 *rows += 1;
                 continue;
             }
@@ -2223,34 +2212,9 @@ pub fn sum_hours(by_hour: &BTreeMap<i64, ColumnCounts>) -> ColumnCounts {
     total
 }
 
-/// The keys of a map column, or its values: a string for each entry, or
-/// strings kept apart and for each entry the number of its own among them.
-#[derive(Clone, Copy)]
-struct EntryStrings<'a> {
-    strings: &'a StringArray,
-    numbers: Option<&'a arrow::array::Int32Array>,
-}
-
-impl<'a> EntryStrings<'a> {
-    fn of(array: &'a arrow::array::ArrayRef) -> Self {
-        match array.as_dictionary_opt::<Int32Type>() {
-            Some(kept) => EntryStrings { strings: kept.values().as_string::<i32>(), numbers: Some(kept.keys()) },
-            None => EntryStrings { strings: array.as_string::<i32>(), numbers: None },
-        }
-    }
-
-    #[inline]
-    fn get(&self, entry: usize) -> Option<&'a str> {
-        match self.numbers {
-            Some(numbers) => numbers.is_valid(entry).then(|| self.strings.value(numbers.value(entry) as usize)),
-            None => self.strings.is_valid(entry).then(|| self.strings.value(entry)),
-        }
-    }
-}
-
 /// For each row of a string-to-string map column, the value stored under `key`.
 pub fn map_values<'a>(map: &'a MapArray, key: &'a str) -> impl Iterator<Item = Option<&'a str>> + 'a {
-    let (keys, values) = (EntryStrings::of(map.keys()), EntryStrings::of(map.values()));
+    let [keys, values] = [map.keys(), map.values()].map(|strings| Texts::of(strings).expect("a map of strings"));
     // Where the keys are kept apart, which of them are the one sought is
     // found once, and an entry is a number to look up.
     let sought: Vec<bool> = match keys.numbers {
@@ -4044,7 +4008,7 @@ impl std::io::Write for Passing {
 enum Spool {
     Held(Vec<u8>),
     /// In a file that has no name any more: it is gone when it is let go.
-    Filed { file: std::io::BufWriter<std::fs::File>, len: u64 },
+    Filed { file: std::io::BufWriter<ScratchFile>, len: u64 },
     /// Sent on as they come, after the `from` bytes sent before them.
     Sent { to: Passing, from: u64 },
     /// Where they belong already: this many.
@@ -4057,14 +4021,67 @@ enum Spool {
 
 /// A new file in `dir` that has no name any more, to write and read back:
 /// it is gone when it is let go.
-pub(crate) fn scratch_file(dir: &std::path::Path) -> Result<std::fs::File> {
+pub(crate) fn scratch_file(dir: &std::path::Path) -> Result<ScratchFile> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     std::fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_nanos());
     let path = dir.join(format!("siglake-{}-{}-{now}.section", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).with_context(|| format!("make {}", path.display()))?;
     std::fs::remove_file(&path).with_context(|| format!("unlink {}", path.display()))?;
-    Ok(file)
+    Ok(ScratchFile { file, counted: crate::merge::in_memory(dir).then_some(&PUT_BY_IN_MEMORY), bytes: 0 })
+}
+
+/// What the files of [`scratch_file`] hold where that is in memory.
+static PUT_BY_IN_MEMORY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The memory that what the process has put by takes, where the directory
+/// for it is on a file system that is held there (tmpfs): a container is
+/// charged for it as for any other, and it is in no figure of the process.
+pub(crate) fn put_by_in_memory() -> u64 {
+    PUT_BY_IN_MEMORY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A file of [`scratch_file`], written once from its beginning on.
+pub(crate) struct ScratchFile {
+    file: std::fs::File,
+    /// Where what it holds is counted, if it is, and what that is.
+    counted: Option<&'static std::sync::atomic::AtomicU64>,
+    bytes: u64,
+}
+
+impl std::io::Write for ScratchFile {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.file.write(bytes)?;
+        if let Some(all) = self.counted {
+            self.bytes += written as u64;
+            all.fetch_add(written as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl std::io::Read for ScratchFile {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(into)
+    }
+}
+
+impl std::io::Seek for ScratchFile {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
+impl Drop for ScratchFile {
+    fn drop(&mut self) {
+        if let Some(all) = self.counted {
+            all.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 impl Spool {
@@ -4959,6 +4976,7 @@ pub fn seg4_index(body: &StringArray, row_group_rows: usize, block_bytes: usize)
 /// [`seg3_index`], or with `positions` [`seg4_index`], in which the values of
 /// `columns` are terms as well.
 pub fn index_with_fields(body: &StringArray, columns: &[(&str, &StringArray)], row_group_rows: usize, block_bytes: usize, positions: bool) -> Result<Vec<u8>> {
+    let columns: Vec<(&str, Texts)> = columns.iter().map(|&(name, strings)| (name, Texts::own(strings))).collect();
     let text = Text::of(body);
     let mut s = InvertedScratch::of_any_script();
     let mut writer = if positions { Seg2Writer::new_v4(block_bytes)? } else { Seg2Writer::new_v3(block_bytes)? };
@@ -4971,7 +4989,7 @@ pub fn index_with_fields(body: &StringArray, columns: &[(&str, &StringArray)], r
             read_terms(text, start..end, false, false, true, &mut s);
         }
         order_terms(&mut s);
-        writer.push_group(end - start, &mut s, &field_terms(columns, start..end))?;
+        writer.push_group(end - start, &mut s, &field_terms(&columns, start..end))?;
         start = end;
     }
     Ok(writer.finish())
@@ -5177,9 +5195,7 @@ pub fn puffin_keys(file: &[u8]) -> Result<Option<(&[u8], &[u8])>> {
     let footer: serde_json::Value = serde_json::from_slice(&file[footer_start..n - 12])?;
     let of = |kind: &str| -> Result<Option<&[u8]>> {
         let Some(blob) = footer["blobs"].as_array().and_then(|blobs| blobs.iter().find(|blob| blob["type"] == kind)) else { return Ok(None) };
-        let offset = blob["offset"].as_u64().context("blob offset")? as usize;
-        let length = blob["length"].as_u64().context("blob length")? as usize;
-        Ok(Some(file.get(offset..offset + length).context("blob outside the file")?))
+        Ok(Some(blob_bytes(file, blob)?))
     };
     Ok(of(KEYS_TABLE_BLOB_TYPE)?.zip(of(KEYS_BLOB_TYPE)?))
 }
@@ -5211,10 +5227,15 @@ pub fn puffin_blob(file: &[u8]) -> Result<(serde_json::Value, &[u8])> {
     let footer_start = (n - 12).checked_sub(footer_len).context("Puffin footer longer than the file")?;
     let footer: serde_json::Value = serde_json::from_slice(&file[footer_start..n - 12])?;
     let blob = footer["blobs"].get(0).context("Puffin file without a blob")?.clone();
-    let offset = blob["offset"].as_u64().context("blob offset")? as usize;
-    let length = blob["length"].as_u64().context("blob length")? as usize;
-    let bytes = file.get(offset..offset + length).context("blob outside the file")?;
+    let bytes = blob_bytes(file, &blob)?;
     Ok((blob, bytes))
+}
+
+/// The bytes of the blob that a Puffin file's footer describes as `blob`.
+fn blob_bytes<'a>(file: &'a [u8], blob: &serde_json::Value) -> Result<&'a [u8]> {
+    let (offset, length) = (blob["offset"].as_u64().context("blob offset")?, blob["length"].as_u64().context("blob length")?);
+    let within = offset.checked_add(length).filter(|end| *end <= file.len() as u64);
+    Ok(&file[offset as usize..within.context("blob outside the file")? as usize])
 }
 
 /// How many bytes at the end of an index file, as [`puffin_file`] writes
@@ -6511,6 +6532,35 @@ mod tests {
             put_uvarint(&mut bytes, u64::from(value));
             assert_eq!(varint_len(value) as usize, bytes.len(), "{value}");
         }
+    }
+
+    /// What is put by on a file system in memory is counted for as long as
+    /// it is there, and what is put by on a disk is not.
+    #[test]
+    fn what_is_put_by_in_memory_is_counted_while_it_is_there() {
+        use std::io::{Read, Seek, Write};
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static ALL: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("siglake-put-by-{}", uuid::Uuid::now_v7().simple()));
+        let mut files = [scratch_file(&dir).unwrap(), scratch_file(&dir).unwrap()];
+        for file in &mut files {
+            assert_eq!(file.counted.is_some(), crate::merge::in_memory(&dir));
+            file.counted = Some(&ALL);
+            file.write_all(&[7; 10_000]).unwrap();
+        }
+        assert_eq!(ALL.load(Relaxed), 20_000);
+        let [mut one, two] = files;
+        drop(two);
+        let mut back = Vec::new();
+        one.rewind().unwrap();
+        one.read_to_end(&mut back).unwrap();
+        assert_eq!((back, ALL.load(Relaxed)), (vec![7; 10_000], 10_000));
+        drop(one);
+        assert_eq!(ALL.load(Relaxed), 0);
+        // Where there is such a file system for certain.
+        let shared = std::path::Path::new("/dev/shm");
+        assert!(!crate::merge::in_memory(shared) || scratch_file(shared).unwrap().counted.is_some());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

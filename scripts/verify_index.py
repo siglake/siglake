@@ -487,14 +487,13 @@ def check_file(fs, root, path, statistics=None):
     with fs.open_input_file(path) as f:
         file = pq.ParquetFile(f)
         kv = {k.decode(): v.decode() for k, v in (file.metadata.metadata or {}).items()}
-        # siglake 0.5's events table, or a table with a column per OTLP field:
-        # of log records, of spans or of data points. Each has a column of
-        # text whose words are indexed, and columns whose values are counted.
+        # A table of log records, of spans or of data points. Each has a
+        # column of text whose words are indexed, and columns whose values
+        # are counted.
         names = file.schema_arrow.names
-        events = "raw" in names
-        text = "raw" if events else "span_name" if "span_name" in names else "metric_name" if "metric_name" in names else "body"
-        counted_names = ["host", "source", "sourcetype", "index"] if events else ["service_name", "severity_text" if text == "body" else text]
-        counted_columns = counted_names if events else [name for name in counted_names if name != text] + ["resource_attributes"]
+        text = "span_name" if "span_name" in names else "metric_name" if "metric_name" in names else "body"
+        counted_names = ["service_name", "severity_text" if text == "body" else text]
+        counted_columns = [name for name in counted_names if name != text] + ["resource_attributes"]
         group_rows = [file.metadata.row_group(i).num_rows for i in range(file.metadata.num_row_groups)]
         # A row group at a time: pyarrow cannot read the map column of a
         # merged file, of ten million rows, in one piece.
@@ -516,8 +515,7 @@ def check_file(fs, root, path, statistics=None):
     if "siglake.group_counts.v1" in kv:
         stored = decode_group_counts(kv["siglake.group_counts.v1"])
         expected = {name: table.column(name) for name in counted_names}
-        if not events:
-            expected["host.name"] = pc.map_lookup(table.column("resource_attributes"), "host.name", "first")
+        expected["host.name"] = pc.map_lookup(table.column("resource_attributes"), "host.name", "first")
         ok, detail = True, {}
         for name, column in expected.items():
             counted = {v["values"]: v["counts"] for v in pc.value_counts(column).to_pylist() if v["values"] is not None}

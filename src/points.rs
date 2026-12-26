@@ -20,7 +20,7 @@ use arrow::array::{ArrayRef, BooleanArray, Int32Array, Int64Array, ListArray, Pr
 use arrow::buffer::{NullBuffer, ScalarBuffer};
 use arrow::datatypes::{ArrowPrimitiveType, DataType, Field, Fields, Float64Type, Int32Type, Int64Type, Schema, SchemaRef, TimeUnit};
 
-use crate::batch::{field, map_type, with_sources, BatchInfo, FixedCol, MapCol, MapTemplate, Shape, StrCol};
+use crate::batch::{field, map_type, with_sources, BatchInfo, FixedCol, MapCol, MapTemplate, SaidCol, Saying, Shape, StrCol};
 use crate::otlp::{load_template, now_ns, push_key_value, push_key_value_typed, set_utf8, Templates, TypedMaps};
 use crate::pb::{PbResult, Reader, Value};
 use crate::room::{Counted, Place, Room, COLUMN_BYTES};
@@ -320,9 +320,9 @@ pub struct PointBatchBuilder {
     pub ts_ns: Vec<i64>,
     pub start_ns: Vec<i64>,
     pub name: StrCol,
-    pub description: StrCol,
-    pub unit: StrCol,
-    pub kind: StrCol,
+    pub description: SaidCol,
+    pub unit: SaidCol,
+    pub kind: SaidCol,
     pub temporality: Vec<i32>,
     pub monotonic: Vec<bool>,
     pub point_attrs: MapCol,
@@ -345,12 +345,12 @@ pub struct PointBatchBuilder {
     pub quantiles: ListCol<Float64Type>,
     pub quantile_values: ListCol<Float64Type>,
     pub exemplars: ExemplarsCol,
-    pub service: StrCol,
-    pub res_schema_url: StrCol,
+    pub service: SaidCol,
+    pub res_schema_url: SaidCol,
     pub res_attrs: MapCol,
-    pub scope_schema_url: StrCol,
-    pub scope_name: StrCol,
-    pub scope_version: StrCol,
+    pub scope_schema_url: SaidCol,
+    pub scope_name: SaidCol,
+    pub scope_version: SaidCol,
     pub scope_attrs: MapCol,
     /// The attributes sent as numbers and booleans
     /// ([`crate::batch::TYPED_ENDINGS`]): the point's own, its resource's
@@ -377,9 +377,9 @@ impl PointBatchBuilder {
             ts_ns: Vec::new(),
             start_ns: Vec::new(),
             name: StrCol::default(),
-            description: StrCol::default(),
-            unit: StrCol::default(),
-            kind: StrCol::default(),
+            description: SaidCol::default(),
+            unit: SaidCol::default(),
+            kind: SaidCol::default(),
             temporality: Vec::new(),
             monotonic: Vec::new(),
             point_attrs: MapCol::new(),
@@ -402,12 +402,12 @@ impl PointBatchBuilder {
             quantiles: ListCol::default(),
             quantile_values: ListCol::default(),
             exemplars: ExemplarsCol::new(),
-            service: StrCol::default(),
-            res_schema_url: StrCol::default(),
+            service: SaidCol::default(),
+            res_schema_url: SaidCol::default(),
             res_attrs: MapCol::new(),
-            scope_schema_url: StrCol::default(),
-            scope_name: StrCol::default(),
-            scope_version: StrCol::default(),
+            scope_schema_url: SaidCol::default(),
+            scope_name: SaidCol::default(),
+            scope_version: SaidCol::default(),
             scope_attrs: MapCol::new(),
             point_typed: TypedMaps::default(),
             res_typed: TypedMaps::default(),
@@ -426,7 +426,8 @@ impl PointBatchBuilder {
     /// The bytes its strings and the entries of its maps and lists take
     /// together ([`crate::room`]).
     pub fn bytes(&self) -> usize {
-        [&self.name, &self.description, &self.unit, &self.kind, &self.service, &self.res_schema_url, &self.scope_schema_url, &self.scope_name, &self.scope_version].map(StrCol::data_len).iter().sum::<usize>()
+        self.name.data_len()
+            + self.said().map(SaidCol::data_len).iter().sum::<usize>()
             + [&self.res_attrs, &self.scope_attrs, &self.point_attrs, &self.exemplars.attrs].map(MapCol::bytes).iter().sum::<usize>()
             + [&self.point_typed, &self.res_typed, &self.scope_typed].map(TypedMaps::bytes).iter().sum::<usize>()
             + 8 * [&self.bucket_counts, &self.positive_counts, &self.negative_counts].map(|list| list.values.len()).iter().sum::<usize>()
@@ -434,9 +435,14 @@ impl PointBatchBuilder {
             + ENTRY * self.exemplars.time_ns.len()
     }
 
+    /// The columns of what a request says once for many rows.
+    fn said(&self) -> [&SaidCol; 8] {
+        [&self.description, &self.unit, &self.kind, &self.service, &self.res_schema_url, &self.scope_schema_url, &self.scope_name, &self.scope_version]
+    }
+
     /// See [`MapCol::beside`].
     pub(crate) fn beside(&self) -> usize {
-        [&self.res_attrs, &self.scope_attrs, &self.point_attrs, &self.exemplars.attrs].map(MapCol::beside).iter().sum::<usize>() + [&self.point_typed, &self.res_typed, &self.scope_typed].map(TypedMaps::beside).iter().sum::<usize>()
+        self.said().map(SaidCol::beside).iter().sum::<usize>() + [&self.res_attrs, &self.scope_attrs, &self.point_attrs, &self.exemplars.attrs].map(MapCol::beside).iter().sum::<usize>() + [&self.point_typed, &self.res_typed, &self.scope_typed].map(TypedMaps::beside).iter().sum::<usize>()
     }
 
     #[inline]
@@ -454,10 +460,12 @@ impl PointBatchBuilder {
 
     /// Note where the rows of the resource's and the scope's maps come from
     /// ([`MapCol::note_sources`]): the batches then say so in a column after
-    /// the table's own for each.
+    /// the table's own for each. And keep once what a request says once for
+    /// many rows ([`SaidCol`]).
     pub fn note_sources(&mut self) {
         self.res_attrs.note_sources();
         self.scope_attrs.note_sources();
+        [&mut self.description, &mut self.unit, &mut self.kind, &mut self.service, &mut self.res_schema_url, &mut self.scope_schema_url, &mut self.scope_name, &mut self.scope_version].into_iter().for_each(SaidCol::keep_once);
     }
 
     /// Turn the buffered rows into a `RecordBatch` and reset the builder.
@@ -484,9 +492,9 @@ impl PointBatchBuilder {
             Arc::new(Int64Array::from(ts_ns)),
             Arc::new(Int64Array::from(start_ns)),
             Arc::new(self.name.finish()),
-            Arc::new(self.description.finish()),
-            Arc::new(self.unit.finish()),
-            Arc::new(self.kind.finish()),
+            self.description.finish(),
+            self.unit.finish(),
+            self.kind.finish(),
             Arc::new(numbers(&mut self.temporality)),
             Arc::new(BooleanArray::from(monotonic)),
             Arc::new(self.point_attrs.finish(&map_entries(&schema, col::POINT_ATTRIBUTES))),
@@ -509,12 +517,12 @@ impl PointBatchBuilder {
             Arc::new(self.quantiles.finish(&element(col::QUANTILES))),
             Arc::new(self.quantile_values.finish(&element(col::QUANTILE_VALUES))),
             Arc::new(self.exemplars.finish(&element(col::EXEMPLARS))),
-            Arc::new(self.service.finish()),
-            Arc::new(self.res_schema_url.finish()),
+            self.service.finish(),
+            self.res_schema_url.finish(),
             Arc::new(self.res_attrs.finish(&map_entries(&schema, col::RESOURCE_ATTRIBUTES))),
-            Arc::new(self.scope_schema_url.finish()),
-            Arc::new(self.scope_name.finish()),
-            Arc::new(self.scope_version.finish()),
+            self.scope_schema_url.finish(),
+            self.scope_name.finish(),
+            self.scope_version.finish(),
             Arc::new(self.scope_attrs.finish(&map_entries(&schema, col::SCOPE_ATTRIBUTES))),
         ];
         let (mut columns, mut absent) = (columns, Vec::new());
@@ -693,14 +701,14 @@ fn buckets(message: &[u8], counts: &mut ListCol<Int64Type>) -> i32 {
 pub struct PointDecoder {
     res: Templates,
     scope: MapTemplate,
-    service: Vec<u8>,
-    res_schema_url: Vec<u8>,
-    scope_schema_url: Vec<u8>,
-    scope_name: Vec<u8>,
-    scope_version: Vec<u8>,
+    service: Saying,
+    res_schema_url: Saying,
+    scope_schema_url: Saying,
+    scope_name: Saying,
+    scope_version: Saying,
     name: Vec<u8>,
-    description: Vec<u8>,
-    unit: Vec<u8>,
+    description: Saying,
+    unit: Saying,
     scratch: Vec<u8>,
 }
 
@@ -758,11 +766,8 @@ impl PointDecoder {
         }
         room.under(0, resource.len() + schema_url.len());
         self.res.load(resource, 1, &mut self.scratch);
-        self.service.clear();
-        if let Some(v) = self.res.service() {
-            self.service.extend_from_slice(v);
-        }
-        set_utf8(&mut self.res_schema_url, schema_url);
+        self.service.set(self.res.service().unwrap_or_default());
+        self.res_schema_url.set(schema_url);
 
         let (mut r, mut at) = room.from(1, rm);
         while let Some((f, v)) = r.next_or_end() {
@@ -799,9 +804,9 @@ impl PointDecoder {
         }
         room.under(1, scope.len() + schema_url.len());
         load_template(&mut self.scope, scope, 3, &mut self.scratch);
-        set_utf8(&mut self.scope_name, name);
-        set_utf8(&mut self.scope_version, version);
-        set_utf8(&mut self.scope_schema_url, schema_url);
+        self.scope_name.set(name);
+        self.scope_version.set(version);
+        self.scope_schema_url.set(schema_url);
 
         let (mut r, mut at) = room.from(2, sm);
         while let Some((f, v)) = r.next_or_end() {
@@ -830,8 +835,8 @@ impl PointDecoder {
         }
         room.under(2, name.len() + description.len() + unit.len());
         set_utf8(&mut self.name, name);
-        set_utf8(&mut self.description, description);
-        set_utf8(&mut self.unit, unit);
+        self.description.set(description);
+        self.unit.set(unit);
 
         let (mut r, mut at) = room.from(3, metric);
         while let Some((f, v)) = r.next_or_end() {
@@ -887,8 +892,8 @@ impl PointDecoder {
             out.push_timestamp(ts);
             out.start_ns.push(p.start as i64);
             out.name.push_valid(&self.name);
-            out.description.push_valid(&self.description);
-            out.unit.push_valid(&self.unit);
+            out.description.say(&self.description);
+            out.unit.say(&self.unit);
             out.kind.push_valid(kind.name().as_bytes());
             out.temporality.push(temporality as i32);
             out.monotonic.push(monotonic);
@@ -913,14 +918,14 @@ impl PointDecoder {
             out.quantiles.end_row();
             out.quantile_values.end_row();
             out.exemplars.end_row();
-            out.service.push_valid(&self.service);
-            out.res_schema_url.push_valid(&self.res_schema_url);
+            out.service.say(&self.service);
+            out.res_schema_url.say(&self.res_schema_url);
             let resource = self.res.current();
             out.res_attrs.push_template(resource);
             out.res_typed.push_template(resource);
-            out.scope_schema_url.push_valid(&self.scope_schema_url);
-            out.scope_name.push_valid(&self.scope_name);
-            out.scope_version.push_valid(&self.scope_version);
+            out.scope_schema_url.say(&self.scope_schema_url);
+            out.scope_name.say(&self.scope_name);
+            out.scope_version.say(&self.scope_version);
             out.scope_attrs.push_template(&self.scope);
             out.scope_typed.push_template(&self.scope);
         }

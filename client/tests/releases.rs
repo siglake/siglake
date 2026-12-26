@@ -188,6 +188,14 @@ fn the_mcp_server_tells_a_model_of_a_table_that_is_not_there_from_either_reader(
             assert_eq!(fake.requests().len(), 1, "{tool}");
         }
 
+        // The list of attributes is asked for at a path neither has: what to ask instead is said.
+        let fake = Fake::start(vec![no_such_path(), no_table()]).await;
+        let server = Server::new(fake.client(None), Limits::default(), 0);
+        let (_, said) = called(&server, "find_attributes", json!({"table": "acme.logs"})).await;
+        assert!(said["kind"] == "request" && said["hint"].as_str().unwrap().contains("query_sql"), "{said}");
+        let (_, said) = called(&server, "find_attributes", json!({"table": "acme.nope"})).await;
+        assert_eq!((said["kind"].as_str(), said["error"].as_str()), (Some("table"), Some("no table named \"acme.nope\"")), "{said}");
+
         // From 1.0.0: the reader's list says it was the table, and the tables there are go with it.
         let fake = Fake::start(vec![no_answer(), listed()]).await;
         let server = Server::new(fake.client(None), Limits::default(), 0);
@@ -196,4 +204,40 @@ fn the_mcp_server_tells_a_model_of_a_table_that_is_not_there_from_either_reader(
         assert!(said["hint"].as_str().unwrap().contains("acme.logs, acme.traces"), "{said}");
         assert_eq!(fake.requests().len(), 2);
     });
+}
+
+#[test]
+fn a_table_drawn_for_a_person_says_how_long_it_keeps_its_rows_where_the_reader_does() {
+    let columns = || {
+        let lines = "{\"columns\":[\"column_name\",\"data_type\",\"is_nullable\"]}\n{\"rows\":[{\"column_name\":\"body\",\"data_type\":\"Utf8\",\"is_nullable\":\"NO\"}]}\n{\"row_count\":1,\"truncated\":false,\"stats\":{}}\n";
+        reply(chunked("200 OK", "application/x-ndjson", &[lines], &[]))
+    };
+    let kept = |seconds: &str| reply(whole("200 OK", "application/json", "", &format!("{{\"name\":\"acme.logs\",\"workspace\":\"acme\",\"table\":\"logs\",\"retention_seconds\":{seconds}}}")));
+    let asks = |fake: &Fake, more: &[&str]| ran(siglake(&[&["describe", "acme.logs", "--endpoint", &fake.url()], more].concat()), WAIT);
+    for (seconds, said) in [("2592000", "the table keeps its rows for 30 days"), ("0", "the table keeps its rows for ever"), ("null", "does not say how long it keeps its rows")] {
+        let fake = Fake::apart(vec![columns(), kept(seconds)]);
+        let ran = asks(&fake, &["--format", "table", "--errors", "text"]);
+        assert!(ran.code == Some(0) && ran.out().contains("body") && ran.err.contains(said), "{seconds}: {ran:?}");
+        assert_eq!(firsts(&fake), ["POST /api/v1/sql HTTP/1.1", "GET /api/v1/tables/acme.logs HTTP/1.1"]);
+    }
+    // The name is the table's own, whatever letters a path has a use for are in it.
+    let fake = Fake::apart(vec![columns(), kept("3600")]);
+    let ran = ran(siglake(&["describe", "acme.a/b 5%?", "--endpoint", &fake.url(), "--format", "table", "--errors", "text"]), WAIT);
+    assert!(ran.code == Some(0) && ran.err.contains("for 1 hour"), "{ran:?}");
+    assert_eq!(firsts(&fake), ["POST /api/v1/sql HTTP/1.1", "GET /api/v1/tables/acme.a%2Fb%205%25%3F HTTP/1.1"]);
+    let fake = Fake::apart(vec![columns(), kept("3600")]);
+    let ran = asks(&fake, &["--format", "table", "--errors", "json"]);
+    let said: Value = serde_json::from_str(ran.err.trim()).unwrap();
+    assert_eq!((said["notice"].as_str(), said["retention_seconds"].as_u64()), (Some("retention"), Some(3600)), "{ran:?}");
+    // A reader before 1.0.3 has no such address: the columns are there, and nothing is made up.
+    let no_such_path = reply(whole("404 Not Found", "application/json", "", "{\"error\":\"no such path\",\"kind\":\"request\"}"));
+    let fake = Fake::apart(vec![columns(), no_such_path]);
+    let ran = asks(&fake, &["--format", "table", "--errors", "text"]);
+    assert!(ran.code == Some(0) && ran.out().contains("body") && ran.err.is_empty(), "{ran:?}");
+    // To a program, and to one who wants to be told nothing, one request and the columns.
+    for more in [&["--format", "ndjson"][..], &["--format", "table", "--quiet"]] {
+        let fake = Fake::apart(vec![columns(), kept("3600")]);
+        let ran = asks(&fake, more);
+        assert!(ran.code == Some(0) && ran.err.is_empty() && fake.requests().len() == 1, "{more:?}: {ran:?}");
+    }
 }

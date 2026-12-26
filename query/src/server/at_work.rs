@@ -253,9 +253,23 @@ impl AtWork {
     }
 
     /// One thread of `questions` more sleeps, whichever comes to it.
+    ///
+    /// The runtime keeps some tasks for the thread they are on, where no other
+    /// finds them: what was woken last on it, and those that gave way there,
+    /// which are woken once it has nothing else to do. A question's steps give
+    /// way often, and a question of which one was kept by a thread that went to
+    /// sleep stood still for as long as that slept. So what the thread keeps is
+    /// handed on first, as `block_in_place` does for whoever is to block, and
+    /// another is woken to come for it.
     fn sleeps_on(self: &Arc<Self>, questions: &Handle) {
         let this = self.clone();
-        questions.spawn(async move { this.lot.sleep() });
+        questions.spawn(async move {
+            tokio::task::block_in_place(|| {});
+            // The second has the first go where the others look, which wakes one.
+            tokio::spawn(async {});
+            tokio::spawn(async {});
+            this.lot.sleep()
+        });
     }
 
     fn look(self: &Arc<Self>, look: &mut Look, workspaces: &impl Fn(&str) -> Vec<String>) {
@@ -414,7 +428,7 @@ mod tests {
         for _ in 0..3 {
             let question = endpoint.served.begin(endpoint.limits.at_once).unwrap();
             let (kept, begun) = (kept.0.clone(), begun.clone());
-            asked.push(endpoint.begin_asked("select 1".to_string(), Some(question.stands_aside()), async move {
+            asked.push(endpoint.begin_asked("select 1".to_string(), Some(question.stands_aside()), false, async move {
                 let _question = question;
                 begun.fetch_add(1, SeqCst);
                 while kept.load(SeqCst) {
@@ -454,7 +468,7 @@ mod tests {
         let asked: Vec<_> = (0..2)
             .map(|_| {
                 let (kept, begun) = (kept.0.clone(), begun.clone());
-                endpoint.begin_asked("select 1".to_string(), None, async move {
+                endpoint.begin_asked("select 1".to_string(), None, false, async move {
                     begun.fetch_add(1, SeqCst);
                     while kept.load(SeqCst) {
                         std::thread::sleep(Duration::from_millis(1));
@@ -518,6 +532,48 @@ mod tests {
         }
         drop(kept);
         questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_task_that_gave_way_on_a_thread_goes_on_while_the_thread_sleeps() {
+        // Tasks that give way over and over, as those of a question do, and are
+        // then the thread's own until it has nothing else to do; and a thread
+        // that goes to sleep and is let in, over and over. With one of them the
+        // other threads sleep as the runtime has them, and one is to be woken.
+        for tasks in [1, 6] {
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+            let (at_work, kept) = (Arc::new(AtWork::default()), Arc::new(AtomicBool::new(true)));
+            let turns: Vec<Arc<AtomicUsize>> = (0..tasks).map(|_| Arc::default()).collect();
+            for turns in &turns {
+                let (turns, kept) = (turns.clone(), kept.clone());
+                runtime.spawn(async move {
+                    while kept.load(SeqCst) {
+                        tokio::task::yield_now().await;
+                        turns.fetch_add(1, SeqCst);
+                    }
+                });
+            }
+            let within = |still: &dyn Fn() -> bool| {
+                let began = Instant::now();
+                while still() && began.elapsed() < Duration::from_secs(5) {
+                    std::thread::yield_now();
+                }
+                !still()
+            };
+            let stands = (0..600).find(|_| {
+                at_work.sleeps_on(runtime.handle());
+                let slept = within(&|| at_work.lot.state().threads.is_empty());
+                let before: Vec<usize> = turns.iter().map(|turns| turns.load(SeqCst)).collect();
+                let went_on = within(&|| turns.iter().zip(&before).any(|(turns, before)| turns.load(SeqCst) < before + 2));
+                at_work.lot.let_in(1);
+                !(slept && went_on && within(&|| !at_work.lot.state().threads.is_empty()))
+            });
+            // Before anything is told, or a thread that sleeps holds the end of the runtime.
+            kept.store(false, SeqCst);
+            at_work.lot.over();
+            runtime.shutdown_timeout(Duration::from_secs(2));
+            assert_eq!(stands, None, "one of {tasks} stood still while a thread slept, in that round");
+        }
     }
 
     #[test]

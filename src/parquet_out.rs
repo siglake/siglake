@@ -16,8 +16,7 @@ use parquet::file::metadata::{KeyValue, ParquetMetaData, SortingColumn};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesBuilder, WriterVersion};
 use parquet::schema::types::ColumnPath;
 
-use crate::batch::{col, Shape};
-use crate::events;
+use crate::batch::{col, same, Shape, Texts};
 use crate::points;
 use crate::spans;
 
@@ -75,14 +74,8 @@ pub enum RowOrder {
 }
 
 impl RowOrder {
-    /// The order of a table of `shape` where nobody said one. The events
-    /// table has no column for a service.
-    pub fn unsaid(shape: Shape) -> RowOrder {
-        match shape {
-            Shape::Events => RowOrder::Time,
-            _ => RowOrder::ServiceSeverityBody,
-        }
-    }
+    /// The order where nobody said one.
+    pub const UNSAID: RowOrder = RowOrder::ServiceSeverityBody;
 }
 
 impl FromStr for RowOrder {
@@ -178,9 +171,6 @@ pub fn writer_properties_builder(opts: &ParquetOptions, shape: Shape) -> Result<
         Shape::Otel => {
             (&[col::TIMESTAMP, col::TIMESTAMP_NS, col::OBSERVED_TIMESTAMP_NS], &[col::BODY, col::TRACE_ID, col::SPAN_ID], &[1])
         }
-        // siglake 0.5 declares the order (timestamp, timestamp_ns). Rows sorted by
-        // the nanoseconds are in that order too.
-        Shape::Events => (&[events::col::TIMESTAMP, events::col::TIMESTAMP_NS], &[events::col::RAW], &[0, 6]),
         // A span's length is as varied as its ids.
         Shape::Traces => (
             &[col::TIMESTAMP, col::TIMESTAMP_NS, spans::col::END_TIMESTAMP_NS],
@@ -209,7 +199,6 @@ pub fn writer_properties_builder(opts: &ParquetOptions, shape: Shape) -> Result<
         Shape::Otel => &[col::LOG_ATTRIBUTES, col::RESOURCE_ATTRIBUTES, col::SCOPE_ATTRIBUTES],
         Shape::Traces => &[col::RESOURCE_ATTRIBUTES, col::SCOPE_ATTRIBUTES, spans::col::SPAN_ATTRIBUTES],
         Shape::Metrics => &[points::col::POINT_ATTRIBUTES, col::RESOURCE_ATTRIBUTES, col::SCOPE_ATTRIBUTES],
-        Shape::Events => &[],
     };
     // The maps of typed values that stand beside each are written as it
     // is, and so is the copy of the record's own without its long values.
@@ -240,9 +229,6 @@ pub fn writer_properties_builder(opts: &ParquetOptions, shape: Shape) -> Result<
         // service_name, scope_name, severity_number, severity_text, then
         // timestamp_ns.
         (RowOrder::ServiceScopeSeverity, Shape::Otel) => vec![8, 14, 7, 6, 1],
-        (RowOrder::Service | RowOrder::ServiceSeverity | RowOrder::ServiceSeverityText | RowOrder::ServiceSeverityBody | RowOrder::ServiceScopeSeverity, Shape::Events) => {
-            bail!("rows in order of service need the table with a column per field")
-        }
         // Spans: service_name, then timestamp_ns.
         (RowOrder::Service, Shape::Traces) => vec![13, 1],
         // Spans have no severity: service_name, span_name, then timestamp_ns,
@@ -275,7 +261,7 @@ pub fn in_order(batch: &RecordBatch, shape: Shape, order: RowOrder) -> Result<Re
         RowOrder::Service | RowOrder::ServiceSeverity | RowOrder::ServiceSeverityText | RowOrder::ServiceSeverityBody | RowOrder::ServiceScopeSeverity => match shape {
             Shape::Traces => sort_spans_apart(batch, order, None)?.0,
             Shape::Metrics => sort_points_apart(batch, order, None)?.0,
-            Shape::Otel | Shape::Events => sort_by_service_apart(batch, order, None)?.0,
+            Shape::Otel => sort_by_service_apart(batch, order, None)?.0,
         },
     })
 }
@@ -370,7 +356,7 @@ fn text_start(text: &[u8]) -> [u8; TEXT_START_BYTES] {
 }
 
 /// Where each row's text stands among the texts of `body` by how it begins,
-/// see [`text_start`], and how many places there are. Texts that begin alike
+/// see [`text_start`], and how many places there are. Strings that begin alike
 /// share a place. A file's lines come from a few hundred templates, so the
 /// starts are ranked, not the rows.
 fn text_ranks(body: &StringArray) -> (Vec<u32>, usize) {
@@ -449,11 +435,8 @@ fn sort_by_runs(batch: &RecordBatch, first: &str, second: Option<&str>, by_sever
     let ts = batch.column_by_name(col::TIMESTAMP_NS).context("timestamp_ns column")?.as_primitive::<Int64Type>().values();
     // None of these columns holds nulls: a row without a service, a scope or
     // a severity text has an empty one.
-    let service = batch.column_by_name(first).with_context(|| format!("{first} column"))?.as_string::<i32>();
-    let scope = match second {
-        Some(name) => Some(batch.column_by_name(name).with_context(|| format!("{name} column"))?.as_string::<i32>()),
-        None => None,
-    };
+    let service = Texts::named(batch, first)?;
+    let scope = second.map(|name| Texts::named(batch, name)).transpose()?;
     let number = if by_severity { Some(batch.column_by_name(col::SEVERITY_NUMBER).context("severity_number column")?.as_primitive::<Int32Type>().values()) } else { None };
     let text = if by_text { Some(batch.column_by_name(col::SEVERITY_TEXT).context("severity_text column")?.as_string::<i32>()) } else { None };
 
@@ -468,7 +451,7 @@ fn sort_by_runs(batch: &RecordBatch, first: &str, second: Option<&str>, by_sever
     for i in 0..rows {
         let source = (service.value(i), scope.map_or("", |scope| scope.value(i)));
         let id = match last {
-            Some((previous, id)) if previous == source => id,
+            Some((previous, id)) if same(previous.0, source.0) && same(previous.1, source.1) => id,
             _ => *seen.entry(source).or_insert_with(|| {
                 sources.push(source);
                 sources.len() as u32 - 1
@@ -782,11 +765,11 @@ pub fn even(rows: usize, each: usize) -> Vec<usize> {
 /// that is mostly of such. The names, versions and ids of a fleet, however many
 /// they are, are written in full past the limit as they always were: that is
 /// little, and packs well.
-const LONG: usize = 512;
+pub(crate) const LONG: usize = 512;
 
 /// How many times the limit of a dictionary one may be, at most, where rows
 /// say again too little within the limit and enough within more.
-const LONGER: usize = 4;
+pub(crate) const LONGER: usize = 4;
 
 /// The fewest rows a row group has on average where row groups end for what a
 /// dictionary holds and could be larger if it were given up.
@@ -799,24 +782,29 @@ fn in_full_is_little(in_full: usize, rows: usize) -> bool {
     in_full <= crate::room::BATCH_BYTES.max(rows.saturating_mul(crate::batch::REPEATED_BYTES))
 }
 
-/// The strings of a column of a map as a batch keeps them: once each, and of
-/// each row the numbers of its own.
+/// The strings of a column of a map, or of a column ([`crate::batch::SaidCol`]),
+/// as a batch keeps them: once each, and of each row the numbers of its own.
 struct Said<'a> {
-    of_rows: &'a [i32],
+    /// Where those of each row are; None where each has one.
+    of_rows: Option<&'a [i32]>,
     numbers: &'a [i32],
     lengths: &'a [i32],
 }
 
 impl<'a> Said<'a> {
-    /// Those of the maps of `batch`, each by its place in a file.
+    /// Those of `batch`, each by its place in a file.
     fn of(batch: &'a RecordBatch) -> impl Iterator<Item = (ColumnPath, Said<'a>)> {
+        let columns = batch.schema_ref().fields().iter().zip(batch.columns()).filter_map(|(field, column)| {
+            let Texts { strings, numbers } = Texts::of(column)?;
+            Some((ColumnPath::new(vec![field.name().clone()]), Said { of_rows: None, numbers: numbers?.values(), lengths: strings.value_offsets() }))
+        });
         let maps = batch.schema_ref().fields().iter().zip(batch.columns()).filter_map(|(field, column)| Some((field, column.as_map_opt()?)));
-        maps.flat_map(|(field, map)| [("key", map.keys()), ("value", map.values())].map(|(leaf, strings)| (field, map, leaf, strings))).filter_map(|(field, map, leaf, strings)| {
+        columns.chain(maps.flat_map(|(field, map)| [("key", map.keys()), ("value", map.values())].map(|(leaf, strings)| (field, map, leaf, strings))).filter_map(|(field, map, leaf, strings)| {
             let strings = strings.as_dictionary_opt::<Int32Type>()?;
             let kept = strings.values().as_string_opt::<i32>()?;
             let path = ColumnPath::new(vec![field.name().clone(), "key_value".to_string(), leaf.to_string()]);
-            Some((path, Said { of_rows: map.value_offsets(), numbers: strings.keys().values(), lengths: kept.value_offsets() }))
-        })
+            Some((path, Said { of_rows: Some(map.value_offsets()), numbers: strings.keys().values(), lengths: kept.value_offsets() }))
+        }))
     }
 
     /// What all the strings come to in a dictionary's page.
@@ -831,7 +819,12 @@ impl<'a> Said<'a> {
 
     /// The strings of these rows.
     fn numbers(&self, rows: std::ops::Range<usize>) -> &'a [i32] {
-        &self.numbers[self.of_rows[rows.start] as usize..self.of_rows[rows.end] as usize]
+        let at = |row: usize| self.of_rows.map_or(row, |ends| ends[row] as usize);
+        &self.numbers[at(rows.start)..at(rows.end)]
+    }
+
+    fn rows(&self) -> usize {
+        self.of_rows.map_or(self.numbers.len(), |ends| ends.len() - 1)
     }
 
     /// A string's bytes in a dictionary's page: its own and its length's.
@@ -848,7 +841,7 @@ impl<'a> Said<'a> {
     /// where one is mostly let be `limit` bytes long. None where they are as
     /// any column's.
     fn cut(&self, limit: usize, each: usize) -> Option<Vec<usize>> {
-        let (rows, whole) = (self.of_rows.len() - 1, self.whole());
+        let (rows, whole) = (self.rows(), self.whole());
         if whole < limit {
             return None;
         }
@@ -886,7 +879,7 @@ impl<'a> Said<'a> {
             }
             more
         };
-        for row in 0..self.of_rows.len() - 1 {
+        for row in 0..self.rows() {
             let mut its = more(row, ends.len());
             if row - first == each || (held + its > most && held > 0) {
                 ends.push(row);
@@ -896,9 +889,45 @@ impl<'a> Said<'a> {
             held += its;
             written += its;
         }
-        ends.push(self.of_rows.len() - 1);
+        ends.push(self.rows());
         (ends, written)
     }
+}
+
+/// The columns of a string that is said once for many rows
+/// ([`crate::batch::SaidCol`]) and may be long.
+pub(crate) const SAID: [&str; 7] = [col::SERVICE_NAME, col::RESOURCE_SCHEMA_URL, col::SCOPE_SCHEMA_URL, col::SCOPE_NAME, col::SCOPE_VERSION, points::col::METRIC_DESCRIPTION, points::col::METRIC_UNIT];
+
+/// `batch` with what its resources and scopes say kept once each, as a
+/// worker's batch has it, where that may be long strings which a file is to
+/// say once ([`Groups::of`]): for whoever has read the rows from files, each
+/// with its strings in full. As it is where a file says them in full past a
+/// dictionary of `limit` bytes all the same, which nothing is looked up for.
+pub fn said_once(batch: &RecordBatch, limit: usize) -> Result<RecordBatch> {
+    let schema = batch.schema();
+    let (mut fields, mut columns) = (schema.fields().to_vec(), batch.columns().to_vec());
+    let kept = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+    let may_be_long = |strings: &StringArray| {
+        let lengths = || strings.value_offsets().windows(2).map(|ends| (ends[1] - ends[0]) as usize);
+        let in_full = lengths().sum::<usize>() + 4 * strings.len();
+        in_full >= limit && (!in_full_is_little(in_full, batch.num_rows()) || lengths().filter(|&bytes| bytes >= LONG).sum::<usize>() >= limit / 2)
+    };
+    for (at, column) in batch.columns().iter().enumerate() {
+        let field = &schema.fields()[at];
+        if SAID.contains(&field.name().as_str()) && column.as_string_opt::<i32>().is_some_and(may_be_long) {
+            fields[at] = Arc::new(field.as_ref().clone().with_data_type(kept.clone()));
+            columns[at] = arrow::compute::cast(column, &kept)?;
+        }
+        let Some(map) = column.as_map_opt().filter(|_| [col::RESOURCE_ATTRIBUTES, col::SCOPE_ATTRIBUTES].contains(&field.name().as_str())) else { continue };
+        let may_be = [map.keys(), map.values()].into_iter().filter_map(|strings| strings.as_string_opt::<i32>()).any(may_be_long);
+        let (DataType::Map(entries, ordered), true) = (field.data_type(), may_be) else { continue };
+        let strings = [map.keys(), map.values()].map(|strings| arrow::compute::cast(strings, &kept)).into_iter().collect::<Result<Vec<ArrayRef>, _>>()?;
+        let leaves: arrow::datatypes::Fields = map.entries().fields().iter().map(|leaf| leaf.as_ref().clone().with_data_type(kept.clone())).collect();
+        let entry = Arc::new(entries.as_ref().clone().with_data_type(DataType::Struct(leaves.clone())));
+        fields[at] = Arc::new(field.as_ref().clone().with_data_type(DataType::Map(entry.clone(), *ordered)));
+        columns[at] = Arc::new(MapArray::try_new(entry, map.offsets().clone(), StructArray::try_new(leaves, strings, None)?, map.nulls().cloned(), *ordered)?);
+    }
+    Ok(RecordBatch::try_new(Arc::new(arrow::datatypes::Schema::new_with_metadata(fields, schema.metadata().clone())), columns)?)
 }
 
 /// What a file of the rows of `batch` in row groups with these ends says of
@@ -927,7 +956,7 @@ fn long_rows(batch: &RecordBatch, ends: &[usize]) -> Vec<(usize, Vec<(String, us
 
 /// How often each string of a column is said on average where a file keeps its
 /// dictionary past the limit of one ([`Groups::of`]).
-const REPEATED: usize = 4;
+pub(crate) const REPEATED: usize = 4;
 
 pub fn encode(batch: &RecordBatch, props: &WriterProperties, size_hint: usize, footer: Vec<(String, String)>) -> Result<EncodedFile> {
     encode_as(batch, props, size_hint, footer, crate::batch::short_copies_made())
@@ -1103,6 +1132,25 @@ mod tests {
                 }
                 assert_eq!(read, ROWS);
             }
+            // And of the strings that are a column of their own.
+            let of_scope = |field: u32| message(&[(1, &message(&[(field, &long)]))]);
+            let service = message(&[(1, &message(&[(1, &attribute(b"service.name", &text(&long)))]))]);
+            let own = [("service_name", 1, service), ("resource_schema_url", 1, message(&[(3, &long)])), ("scope_schema_url", 2, message(&[(3, &long)])), ("scope_name", 2, of_scope(1)), ("scope_version", 2, of_scope(2)), ("metric_description", 3, message(&[(2, &long)])), ("metric_unit", 3, message(&[(3, &long)]))];
+            assert_eq!(own.each_ref().map(|(column, ..)| *column), SAID);
+            for (column, whose, says) in own.iter().filter(|(_, whose, _)| *whose < 3 || shape == Shape::Metrics) {
+                let mut around: [&[u8]; 4] = [&[]; 4];
+                around[*whose] = says;
+                let mut rows = crate::otlp::Rows::new(shape);
+                rows.note_sources();
+                rows.decode(&saying(shape, &around, ROWS, &[]));
+                let batch = rows.finish().0;
+                assert!(batch.column_by_name(column).unwrap().get_array_memory_size() < 2 * LONG, "{shape}, {column}");
+                let file = encode(&batch, &props, 0, Vec::new()).unwrap();
+                assert!(file.bytes.len() < 4 * LONG, "{shape}, {column}: a file of {} bytes", file.bytes.len());
+                let back = ParquetRecordBatchReaderBuilder::try_new(file.bytes.clone()).unwrap().with_batch_size(500).build().unwrap().map(|back| back.unwrap());
+                let rows = back.map(|back| back.column_by_name(column).unwrap().as_string::<i32>().iter().filter(|one| one.unwrap().as_bytes() == long).count());
+                assert_eq!(rows.sum::<usize>(), ROWS, "{shape}, {column}");
+            }
             // Five of them that only together are past the limit.
             let five: Vec<u8> = [b"a", b"b", b"c", b"d", b"e"].iter().flat_map(|letter| saying(shape, &[&[], &message(&[(1, &message(&[(1, &attribute(b"k", &text(&letter.repeat(LONG / 4))))]))]), &[], &[]], ROWS, &[])).collect();
             let mut rows = crate::otlp::Rows::new(shape);
@@ -1134,7 +1182,7 @@ mod tests {
             let of_rows: Vec<i32> = (0..=rows as i32).collect();
             let numbers: Vec<i32> = (0..rows).map(|row| of(row) as i32).collect();
             let lengths: Vec<i32> = (0..=strings).map(|i| (i * long) as i32).collect();
-            Said { of_rows: &of_rows, numbers: &numbers, lengths: &lengths }.cut(LIMIT, 1 << 20)
+            Said { of_rows: Some(&of_rows), numbers: &numbers, lengths: &lengths }.cut(LIMIT, 1 << 20)
         };
         // Within the limit there is nothing to say.
         assert_eq!(cut(1_000, 8_000, 100_000, &|row| row / 100), None);
@@ -1151,7 +1199,7 @@ mod tests {
         // long one of them is.
         let lengths: Vec<i32> = (0..=20_000).map(|i| i * 1_000 + if i > 9 { 1 << 20 } else { 0 }).collect();
         let each: Vec<i32> = (0..=20_000).collect();
-        assert_eq!(Said { of_rows: &each, numbers: &each[..20_000], lengths: &lengths }.cut(LIMIT, 1 << 20), None);
+        assert_eq!(Said { of_rows: Some(&each), numbers: &each[..20_000], lengths: &lengths }.cut(LIMIT, 1 << 20), None);
         assert_eq!(cut(20_000, 8_000, 20_000, &|row| row * 7_919 % 20_000), None);
         assert_eq!(cut(5_000, 8_000, 10_000, &|row| row / 2), None);
         // One after another and round again: a thousand rows would be a

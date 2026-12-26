@@ -45,6 +45,14 @@ const FRAME_HEAD: usize = 8;
 /// The most sets one file's rows may fall into before the tally is given up
 /// with the terms it has: what bounds the memory of making one.
 const FILE_SETS_MOST: usize = 1 << 20;
+/// The most bytes the sets of a tally may take in memory, a bit for each term
+/// in each set, before it is given up with the terms it has: two million sets
+/// of 512 terms, where one a pack has room for has some ten thousand. One
+/// that is read may take as much, or [`SETS_TIMES`] what it is unpacked.
+const SETS_BYTES: usize = 128 << 20;
+/// A set takes three bytes of a tally at the least, its bits and where a file
+/// names it, and of 6,000 terms 750 bytes in memory.
+const SETS_TIMES: usize = 256;
 
 fn put_uvarint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
@@ -78,6 +86,15 @@ impl<'a> Cursor<'a> {
         let n = self.uvarint()?;
         ensure!(n <= most as u64, "tally: a count of {n} where at most {most} fit");
         Ok(n as usize)
+    }
+
+    /// How many things follow, each of a byte at the least: more than there
+    /// are bytes left is refused, before room is made for them.
+    fn many(&mut self, most: usize) -> Result<usize> {
+        self.count(most).and_then(|n| {
+            ensure!(n <= self.bytes.len() - self.pos, "tally: a count of {n} in {} bytes", self.bytes.len() - self.pos);
+            Ok(n)
+        })
     }
 
     fn take(&mut self, len: usize) -> Result<&'a [u8]> {
@@ -219,16 +236,16 @@ impl Tally {
         ensure!(frame.len() >= FRAME_HEAD, "a tally of {} bytes is no tally", frame.len());
         let raw_len = u32::from_le_bytes(frame[..4].try_into().expect("four bytes")) as usize;
         let crc = u32::from_le_bytes(frame[4..8].try_into().expect("four bytes"));
-        let raw = zstd::bulk::decompress(&frame[FRAME_HEAD..], raw_len).context("decompress a tally")?;
+        let raw = crate::seg2::unzstd(&frame[FRAME_HEAD..], raw_len).context("decompress a tally")?;
         ensure!(raw.len() == raw_len && crc32fast::hash(&raw) == crc, "a tally does not match its checksum");
         let mut c = Cursor { bytes: &raw, pos: 0 };
-        let n_fields = c.count(1 << 10)?;
+        let n_fields = c.many(1 << 10)?;
         let mut fields = Vec::with_capacity(n_fields);
         for _ in 0..n_fields {
             let len = c.count(1 << 16)?;
             fields.push(String::from_utf8(c.take(len)?.to_vec()).context("tally: a column name that is not text")?);
         }
-        let n_terms = c.count(1 << 20)?;
+        let n_terms = c.many(1 << 20)?;
         let mut terms: Vec<Box<[u8]>> = Vec::with_capacity(n_terms);
         let mut term: Vec<u8> = Vec::new();
         for _ in 0..n_terms {
@@ -241,8 +258,9 @@ impl Tally {
             terms.push(term.as_slice().into());
         }
         let words = n_terms.div_ceil(64);
-        let n_sets = c.count(1 << 26)?;
+        let n_sets = c.many(1 << 26)?;
         ensure!(words > 0 || n_sets == 0, "a tally of sets without terms");
+        ensure!(n_sets * words * 8 <= SETS_BYTES.max(raw.len() * SETS_TIMES), "a tally of {} bytes that says it has {n_sets} sets of {n_terms} terms", raw.len());
         let mut sets = vec![0u64; n_sets * words];
         for set in 0..n_sets {
             let held = &mut sets[set * words..(set + 1) * words];
@@ -255,11 +273,11 @@ impl Tally {
                 held[(bit / 64) as usize] |= 1 << (bit % 64);
             }
         }
-        let n_files = c.count(1 << 24)?;
+        let n_files = c.many(1 << 24)?;
         let mut files = Vec::with_capacity(n_files);
         for _ in 0..n_files {
             let rows = u32::try_from(c.uvarint()?).context("tally: a file of too many rows")?;
-            let n = c.count(n_sets)?;
+            let n = c.many(n_sets)?;
             let mut held: Vec<(u32, u32)> = Vec::with_capacity(n);
             let (mut set, mut covered) = (0u64, 0u64);
             for i in 0..n {
@@ -483,8 +501,14 @@ fn sets_of(file: &TallyFile, at: usize, terms: &[TallyTerm], words: usize) -> Re
 /// Tally `files` over `terms`, which are in byte order, with up to `threads`
 /// files worked on at once. `fields` are the columns whose every value is
 /// among the terms. `None` when the rows of some file fall into too many
-/// sets to hold: fewer terms tell fewer sets apart.
+/// sets to hold, or those of all files would take more than [`SETS_BYTES`]:
+/// fewer terms tell fewer sets apart.
 pub fn build(files: &[TallyFile], terms: &[TallyTerm], fields: Vec<String>, threads: usize) -> Result<Option<Tally>> {
+    build_within(files, terms, fields, threads, SETS_BYTES)
+}
+
+/// [`build`], with sets of no more than `sets_bytes`.
+fn build_within(files: &[TallyFile], terms: &[TallyTerm], fields: Vec<String>, threads: usize, sets_bytes: usize) -> Result<Option<Tally>> {
     ensure!(!terms.is_empty(), "a tally is of at least one term");
     ensure!(terms.windows(2).all(|pair| pair[0].term < pair[1].term), "the terms of a tally are in order");
     ensure!(terms.iter().all(|term| term.parts.len() == files.len()), "a term of a tally says what every file holds of it");
@@ -513,6 +537,9 @@ pub fn build(files: &[TallyFile], terms: &[TallyTerm], fields: Vec<String>, thre
     let mut all: Vec<&[u64]> = by_file.iter().flatten().map(|(set, _)| set.as_slice()).collect();
     all.sort_unstable();
     all.dedup();
+    if all.len() * words * 8 > sets_bytes {
+        return Ok(None);
+    }
     let numbers: AHashMap<&[u64], u32> = all.iter().enumerate().map(|(i, set)| (*set, i as u32)).collect();
     let mut counted = Vec::with_capacity(files.len());
     for (file, sets) in files.iter().zip(&by_file) {
@@ -557,6 +584,32 @@ mod tests {
         assert_eq!(read.choose(|holds| holds(64) || holds(63)), vec![false, true, true]);
     }
 
+    /// Eight words that each row of a file holds or not, every way there is:
+    /// 256 sets, of eight bytes each.
+    #[test]
+    fn a_tally_whose_sets_take_too_much_is_not_made() {
+        let words = ["ant", "bee", "cat", "dog", "eel", "fox", "gnu", "hen"];
+        let rows = 1u32 << 14;
+        let body: Vec<String> = (0..rows)
+            .map(|row| {
+                let holds = row.wrapping_mul(2_654_435_769) >> 24;
+                words.iter().enumerate().filter(|(i, _)| holds >> i & 1 == 1).map(|(_, word)| *word).collect::<Vec<_>>().join(" ")
+            })
+            .collect();
+        let index = crate::index::seg3_index(&arrow::array::StringArray::from(body), rows as usize, crate::index::SEG3_BLOCK_BYTES).unwrap();
+        let trailer = crate::seg2::Trailer::parse(&index).unwrap();
+        let place = trailer.directory_within(index.len() as u64).unwrap();
+        let directory = crate::seg2::Directory::parse(&index[place.start as usize..place.end as usize], &trailer).unwrap();
+        let entries: Vec<Entry> = words.iter().map(|word| directory.groups[0].own_entry(word.as_bytes()).expect("a word of thousands of rows")).collect();
+        let terms: Vec<TallyTerm> = words.iter().zip(&entries).map(|(word, entry)| TallyTerm { term: word.as_bytes(), parts: vec![Some(entry)] }).collect();
+        let postings = (0, Bytes::from(index));
+        let files = [TallyFile { n_rows: rows, postings: &postings }];
+        let made = build_within(&files, &terms, Vec::new(), 1, 256 * 8).unwrap().expect("a tally");
+        assert_eq!((made.n_sets(), made.files[0].1.iter().map(|(_, rows)| rows).sum::<u32>()), (256, rows));
+        assert_eq!(build_within(&files, &terms, Vec::new(), 1, 256 * 8 - 1).unwrap(), None);
+        assert_eq!(build(&files, &terms, Vec::new(), 1).unwrap(), Some(made));
+    }
+
     #[test]
     fn a_tally_that_does_not_add_up_is_refused() {
         let mut short = tally();
@@ -567,6 +620,14 @@ mod tests {
         frame[last] ^= 1;
         assert!(Tally::parse(&frame).is_err());
         assert!(Tally::parse(&frame[..5]).is_err());
+    }
+
+    /// A tally read back damaged: cut short or with a bit changed it is
+    /// refused, and never read as another tally.
+    #[test]
+    fn a_tally_cut_short_or_changed_is_refused() {
+        let read = crate::damaged::damaged(&tally().frame().unwrap(), &[], 4, Tally::parse);
+        assert!(read.all_refused(), "{}", read.said());
     }
 
     #[test]

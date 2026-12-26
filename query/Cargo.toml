@@ -27,21 +27,27 @@ siglake = { path = ".." }
 siglake-client = { path = "../client" }
 ahash = "0.8"
 anyhow = "1"
-arrow = { version = "60", default-features = false, features = ["ipc", "json"] }
+arrow = { version = "60", default-features = false, features = ["ipc", "ipc_compression", "json"] }
 async-trait = "0.1"
 aws-lc-rs = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
-datafusion = { version = "56", default-features = false, features = ["parquet", "sql", "datetime_expressions", "regex_expressions", "string_expressions", "unicode_expressions", "nested_expressions"] }
+# Each family of functions that a question may call is named here: two of them
+# (`math_expressions`, `encoding_expressions`) came only by the defaults of
+# another crate of DataFusion's, which its next version may not have.
+datafusion = { version = "56", default-features = false, features = ["parquet", "sql", "datetime_expressions", "regex_expressions", "string_expressions", "unicode_expressions", "nested_expressions", "math_expressions", "encoding_expressions", "crypto_expressions"] }
+datafusion-datasource = { version = "56", default-features = false }
 futures = "0.3"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful", "http1", "server"] }
 mimalloc = { version = "0.1", default-features = false }
 object_store = { version = "0.14", features = ["aws", "gcp"] }
-parquet = { version = "60", default-features = false, features = ["arrow", "async", "zstd", "snap", "lz4"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "async", "crc", "zstd", "snap", "lz4"] }
 regex = "1"
+# How short a text a pattern finds, by the parser that `regex` is built on.
+regex-syntax = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros", "io-util", "signal"] }

@@ -381,6 +381,28 @@ struct Keys {
     buckets: u64,
 }
 
+/// The terms of an index that begin alike, before one of them is read
+/// ([`Indexes::terms_under`]).
+#[derive(Debug)]
+pub(crate) struct TermsUnder {
+    index: Arc<OpenIndex>,
+    /// The dictionary blocks they are in: of which row group of the index,
+    /// and which of its blocks.
+    blocks: Vec<(usize, usize, seg2::Block)>,
+    /// The rows of the data file they are of: those of each row group of
+    /// the index that was asked of. A merge puts one over the rows of many
+    /// row groups of the file.
+    pub rows: Vec<Range<u64>>,
+    prefix: Vec<u8>,
+}
+
+impl TermsUnder {
+    /// The bytes their blocks take in the file.
+    pub fn bytes(&self) -> u64 {
+        self.blocks.iter().map(|(_, _, block)| block.dict.len as u64).sum()
+    }
+}
+
 impl OpenIndex {
     fn holds(&self, column: &str) -> bool {
         self.fields.iter().any(|field| field == column)
@@ -511,7 +533,10 @@ pub struct Indexes {
     /// Whether a term an index's directory lists, with where its postings
     /// are, is read from there and not from its dictionary block.
     own_terms: bool,
-    kept: Mutex<KeptBlocks>,
+    /// The dictionary blocks kept, which may be those of other tables as
+    /// well, and where this one's files are, by which its own are known.
+    kept: Arc<DictionaryBlocks>,
+    at: Box<str>,
     /// What is read of index files beyond their dictionary blocks, a term's
     /// rows and positions, kept between questions.
     slices: Option<Arc<Slices>>,
@@ -530,29 +555,78 @@ pub struct Indexes {
 /// Dictionary blocks kept between questions, as they are stored: a question
 /// about a term then needs no request to learn where the term's rows are,
 /// and none at all when the block's count of them is the answer. When the
-/// blocks pass `limit` bytes, those kept longest are let go.
+/// blocks pass `limit` bytes, those kept longest are let go, whichever
+/// table they are of: a reader's tables share one of these
+/// ([`Indexes::sharing_dictionary_blocks`]), and the limit is the reader's.
+/// A block is known by its file's place, which holds the same bytes for as
+/// long as it is there: a table the reader let go of finds its blocks again.
+#[derive(Debug, Default)]
+pub struct DictionaryBlocks {
+    kept: Mutex<KeptBlocks>,
+    /// What a file's place is made two numbers with, by which its blocks are
+    /// known: drawn as the reader starts, so that nobody who names a table
+    /// can name one whose numbers are another's.
+    known_by: [std::hash::RandomState; 2],
+}
+
+impl DictionaryBlocks {
+    pub fn of(bytes: usize) -> Arc<DictionaryBlocks> {
+        Arc::new(DictionaryBlocks { kept: Mutex::new(KeptBlocks { limit: bytes, ..KeptBlocks::default() }), known_by: Default::default() })
+    }
+
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, KeptBlocks>> {
+        self.kept.lock()
+    }
+
+    /// What the index file at `key` of the table at `at` is known by: no two
+    /// of any number of files have the same.
+    fn file_of(&self, at: &str, key: &Path) -> [u64; 2] {
+        self.known_by.each_ref().map(|by| std::hash::BuildHasher::hash_one(by, (at, key.as_ref())))
+    }
+}
+
+/// A block, by its index file ([`DictionaryBlocks::file_of`]), row group and its
+/// place there.
+type BlockOf = ([u64; 2], u32, u32);
+
+fn block_of(file: [u64; 2], group: usize, block: usize) -> BlockOf {
+    (file, group as u32, block as u32)
+}
+
 #[derive(Debug, Default)]
 struct KeptBlocks {
     limit: usize,
     bytes: usize,
-    /// By index, row group and block.
-    blocks: HashMap<(u64, usize, usize), Bytes>,
-    order: VecDeque<(u64, usize, usize)>,
+    blocks: HashMap<BlockOf, Bytes>,
+    order: VecDeque<BlockOf>,
 }
 
 impl KeptBlocks {
-    fn keep(&mut self, block: (u64, usize, usize), stored: &[u8]) {
-        if stored.len() > self.limit || self.blocks.contains_key(&block) {
+    /// What a block of `stored` bytes takes in memory: its bytes as the
+    /// allocator rounds them, and what it is known by, which for a block of
+    /// a small file is more. That is a place in a table that is filled to
+    /// seven in thirty-two at the least, since what is taken out of it leaves
+    /// a mark until it is made again; one in a ring filled to a half at the
+    /// least; and the count of who holds the bytes.
+    fn takes(stored: usize) -> usize {
+        const PLACE: usize = (std::mem::size_of::<(BlockOf, Bytes)>() + 1) * 32 / 7;
+        const TURN: usize = std::mem::size_of::<BlockOf>() * 2;
+        const HELD: usize = 32;
+        (stored + 8) * 9 / 8 + PLACE + TURN + HELD
+    }
+
+    fn keep(&mut self, block: BlockOf, stored: &[u8]) {
+        if Self::takes(stored.len()) > self.limit || self.blocks.contains_key(&block) {
             return;
         }
         // A copy: what was read holds the block's neighbours as well.
         self.blocks.insert(block, Bytes::copy_from_slice(stored));
         self.order.push_back(block);
-        self.bytes += stored.len();
+        self.bytes += Self::takes(stored.len());
         while self.bytes > self.limit {
             let Some(oldest) = self.order.pop_front() else { break };
             if let Some(gone) = self.blocks.remove(&oldest) {
-                self.bytes -= gone.len();
+                self.bytes -= Self::takes(gone.len());
             }
         }
     }
@@ -587,7 +661,8 @@ fn join(a: &[u8], b: &[u8]) -> Vec<u8> {
 
 impl Indexes {
     pub fn new(tail_bytes: u64) -> Self {
-        Indexes { open: Mutex::new(HashMap::new()), tail_bytes: tail_bytes.max(64), tails: Mutex::default(), open_by: Open::Whole, first: AtomicBool::new(false), runs: false, block_characters: true, own_terms: true, kept: Mutex::default(), slices: None, room: None, work: IndexWork::default(), #[cfg(test)] made_again: Mutex::default() }
+        static TABLES: AtomicU64 = AtomicU64::new(0);
+        Indexes { at: TABLES.fetch_add(1, Relaxed).to_string().into(), open: Mutex::new(HashMap::new()), tail_bytes: tail_bytes.max(64), tails: Mutex::default(), open_by: Open::Whole, first: AtomicBool::new(false), runs: false, block_characters: true, own_terms: true, kept: Arc::default(), slices: None, room: None, work: IndexWork::default(), #[cfg(test)] made_again: Mutex::default() }
     }
 
     /// The same, counting in `pool` what answering holds: the sets of rows
@@ -606,11 +681,17 @@ impl Indexes {
         let room = MemoryConsumer::new("index").register(&crate::held::room_of(pool));
         // A question the reader has let go of is refused as that, and not
         // as one for which there was no room.
-        room.try_grow(bytes).map_err(|err| match crate::held::LetGo::said(&err) {
+        room.try_grow(bytes).map_err(|err| Self::no_room(key, bytes, err))?;
+        Ok(Some(room))
+    }
+
+    /// Why the `bytes` that the part of an answer from the index of `key`
+    /// holds have no room, where `err` refused them.
+    pub(crate) fn no_room(key: &Path, bytes: usize, err: datafusion::error::DataFusionError) -> anyhow::Error {
+        match crate::held::LetGo::said(&err) {
             true => anyhow::Error::new(crate::held::LetGo),
             false => anyhow::Error::new(crate::held::NoRoom(format!("the index of {key} has no room for the {bytes} bytes its part of the answer holds: {err}"))),
-        })?;
-        Ok(Some(room))
+        }
     }
 
     /// The same, keeping in `slices` what questions read of the rows and
@@ -622,10 +703,22 @@ impl Indexes {
     /// The same, keeping up to `bytes` of the dictionary blocks questions
     /// read, for the questions after them.
     pub fn keeping_dictionary_blocks(self, bytes: usize) -> Self {
-        Indexes { kept: Mutex::new(KeptBlocks { limit: bytes, ..KeptBlocks::default() }), ..self }
+        self.sharing_dictionary_blocks(DictionaryBlocks::of(bytes))
     }
 
-    /// How many dictionary blocks are kept, and their bytes.
+    /// The same, keeping them in `kept`, with those of other tables.
+    pub fn sharing_dictionary_blocks(self, kept: Arc<DictionaryBlocks>) -> Self {
+        Indexes { kept, ..self }
+    }
+
+    /// The same, of the table at `url`: what is kept of its files' blocks is
+    /// found by whoever reads the table there next.
+    pub fn at(self, url: &str) -> Self {
+        Indexes { at: url.into(), ..self }
+    }
+
+    /// How many dictionary blocks are kept, and what they take in memory,
+    /// with those of the tables they are kept with.
     pub fn kept(&self) -> (usize, usize) {
         let kept = self.kept.lock().expect("kept dictionary blocks");
         (kept.blocks.len(), kept.bytes)
@@ -799,12 +892,44 @@ impl Indexes {
     /// so it stays when what was read of them is let go; what was said of
     /// the table's files before is forgotten.
     pub fn tell_tails(&self, tails: impl IntoIterator<Item = (Path, u64)>) {
-        let tails: HashMap<Path, u64> = tails.into_iter().collect();
+        self.tell_tails_keeping(tails, |_| false);
+    }
+
+    /// The same when the reader comes to answer from another version of the
+    /// table: `tails` are that version's, and how index files are opened is
+    /// decided from them alone. Of what was said before, what `beside`
+    /// wants stays: the index files of the versions the reader keeps beside
+    /// the one it answers from ([`Indexes::tell_tails_beside`]).
+    pub fn tell_tails_keeping(&self, tails: impl IntoIterator<Item = (Path, u64)>, beside: impl Fn(&Path) -> bool) {
+        let mut tails: HashMap<Path, u64> = tails.into_iter().collect();
         // Directories that would not stay held together are not read whole.
         if let Open::FirstPast(bytes) = self.open_by {
             self.first.store(tails.values().sum::<u64>() > bytes, Relaxed);
         }
-        *self.tails.lock().expect("index tails") = tails;
+        let mut told = self.tails.lock().expect("index tails");
+        for (path, tail) in told.drain().filter(|(path, _)| beside(path)) {
+            tails.entry(path).or_insert(tail);
+        }
+        *told = tails;
+    }
+
+    /// What a version of the table says of its index files that the reader
+    /// reads beside the one it answers its own questions from: added to
+    /// what was said. How index files are opened stays as the version it
+    /// answers from decided it.
+    pub fn tell_tails_beside(&self, tails: impl IntoIterator<Item = (Path, u64)>) {
+        self.tails.lock().expect("index tails").extend(tails);
+    }
+
+    /// Forget what the table said of the index files `keep` does not want.
+    pub fn forget_tails(&self, keep: impl Fn(&Path) -> bool) {
+        self.tails.lock().expect("index tails").retain(|path, _| keep(path));
+    }
+
+    /// Of how many index files the table has said where their directories
+    /// lie, and whether index files are opened by their first levels now.
+    pub fn tails_told(&self) -> (usize, bool) {
+        (self.tails.lock().expect("index tails").len(), self.first.load(Relaxed))
     }
 
     /// Open the index file at `key`, `size` bytes long.
@@ -835,9 +960,9 @@ impl Indexes {
             [SEG2_BLOB_TYPE, SEG3_BLOB_TYPE, SEG4_BLOB_TYPE].iter().any(|kind| blob["type"] == *kind) && blob.get("compression-codec").is_none(),
             "{key} does not hold a segmented index"
         );
-        let (offset, length) = (blob["offset"].as_u64().context("blob offset")?, blob["length"].as_u64().context("blob length")?);
-        let blob_end = offset + length;
-        ensure!(length >= TRAILER_LEN as u64 && blob_end <= size, "the index of {key} is outside its file");
+        let place = blob["offset"].as_u64().zip(blob["length"].as_u64());
+        let (offset, length) = place.with_context(|| format!("the footer of {key} is damaged: it does not say where the index is"))?;
+        let blob_end = offset.checked_add(length).filter(|&end| length >= TRAILER_LEN as u64 && end <= size).with_context(|| format!("the index of {key} is outside its file"))?;
         // A table of keys lies between the index and the footer. Where what
         // was read ends short of the index's trailer because of it, the
         // trailer and as much again before it are one more request.
@@ -866,9 +991,10 @@ impl Indexes {
             }
             None => None,
         };
-        let trailer = Trailer::parse(&tail[in_tail(blob_end - TRAILER_LEN as u64..blob_end)])?;
-        let dir = offset + trailer.dir_offset..offset + trailer.dir_offset + trailer.dir_len;
-        ensure!(dir.end <= blob_end - TRAILER_LEN as u64, "the index directory of {key} is outside the index");
+        let damaged = |why: anyhow::Error| anyhow::anyhow!("the end of the index of {key} is damaged: {why:#}");
+        let trailer = Trailer::parse(&tail[in_tail(blob_end - TRAILER_LEN as u64..blob_end)]).map_err(damaged)?;
+        let dir = trailer.directory_within(length).map_err(damaged)?;
+        let dir = offset + dir.start..offset + dir.end;
         // What was read of the directory: its end.
         let end = &tail[..in_tail(tail_start..dir.end.max(tail_start)).end];
         let mut level = None;
@@ -973,6 +1099,79 @@ impl Indexes {
             }
         }
         Ok(Some(rows))
+    }
+
+    /// Where the index file at `key` has the terms that begin with `prefix`,
+    /// where it holds the attributes of `map`; none where it does not. The
+    /// terms are those of the row groups of the index that `of` says are
+    /// asked of, by where their rows are in the file.
+    pub(crate) async fn terms_under(&self, store: &dyn ObjectStore, key: &Path, size: u64, map: &str, prefix: &[u8], of: impl Fn(&Range<u64>) -> bool) -> Result<Option<TermsUnder>> {
+        let index = self.open(store, key, size).await?;
+        if !index.holds(map) {
+            return Ok(None);
+        }
+        let directory = &index.directory;
+        let mut fetch = Fetch::default();
+        // Of a directory held as runs of blocks the runs are read first,
+        // which say where their blocks are.
+        let mut read: Option<Vec<seg2::HeldGroup>> = None;
+        if directory.in_runs() {
+            let asking = directory.asking();
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            for (g, group) in asking.groups.iter().enumerate() {
+                group.blocks_for_prefix(prefix).for_each(|b| drop(group.block(b)));
+                for m in group.asked() {
+                    fetch.want(index.blob, Section::Entries(g, m), group.run_places(m).0);
+                    runs.push((g, m));
+                }
+            }
+            fetch.run(store, key, self.slices.as_deref(), true).await?;
+            let mut groups = Vec::with_capacity(directory.groups.len());
+            for (g, group) in directory.groups.iter().enumerate() {
+                let mut entries: Vec<(usize, &[u8])> = Vec::new();
+                for (_, m) in runs.iter().filter(|(of, _)| *of == g) {
+                    entries.push((*m, fetch.held.get(&Section::Entries(g, *m)).context("index: the entries of a run of blocks were not read")?));
+                }
+                groups.push(group.with_runs(entries).with_context(|| format!("a run of blocks of {key}"))?);
+            }
+            read = Some(groups);
+        }
+        let groups: &[seg2::HeldGroup] = read.as_deref().unwrap_or(&directory.groups);
+        let (mut blocks, mut rows) = (Vec::new(), Vec::new());
+        for (g, group) in groups.iter().enumerate() {
+            let its = u64::from(group.head.first_row)..u64::from(group.head.first_row) + u64::from(group.head.n_rows);
+            if of(&its) {
+                blocks.extend(group.blocks_for_prefix(prefix).map(|b| (g, b, group.block(b))));
+                rows.push(its);
+            }
+        }
+        Ok(Some(TermsUnder { index, blocks, rows, prefix: prefix.to_vec() }))
+    }
+
+    /// Give `each` the terms of `under`, which are of the index file at
+    /// `key`. One comes once for each row group of the index that has it.
+    ///
+    /// Counted to the question while they are read: the blocks as they are
+    /// stored. They are opened one at a time.
+    pub(crate) async fn each_term(&self, store: &dyn ObjectStore, key: &Path, under: &TermsUnder, mut each: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        let directory = &under.index.directory;
+        let _room = self.room_for(key, under.bytes() as usize)?;
+        let mut fetch = Fetch::default();
+        for (g, b, block) in &under.blocks {
+            fetch.want(under.index.blob, Section::Dictionary(*g, *b), block.dict.range());
+        }
+        fetch.run(store, key, self.slices.as_deref(), true).await?;
+        for (g, b, block) in &under.blocks {
+            let stored = fetch.held.get(&Section::Dictionary(*g, *b)).context("index: a dictionary block was not read")?;
+            let opened = block.dict.open(stored)?;
+            let mut terms = seg2::Terms::new(&opened, directory.version, &directory.groups[*g].head, block)?;
+            while terms.next()?.is_some() {
+                if terms.term().starts_with(&under.prefix) {
+                    each(terms.term())?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Ask the index file at `key` which rows of its data file match `node`.
@@ -1299,12 +1498,13 @@ impl Indexes {
         // needs, and the round after this one fetches exactly those.
         let mut to_read: Vec<(usize, usize)> = Vec::new();
         let mut kept_here = 0u64;
+        let file = self.kept.file_of(&self.at, key);
         {
             let kept = self.kept.lock().expect("kept dictionary blocks");
             let wanted: Vec<Section> = fetch.wanted.keys().copied().collect();
             for section in wanted {
                 let Section::Dictionary(g, b) = section else { continue };
-                match kept.blocks.get(&(index.id, g, b)) {
+                match kept.blocks.get(&block_of(file, g, b)) {
                     Some(stored) => {
                         fetch.wanted.remove(&section);
                         fetch.held.insert(section, stored.clone());
@@ -1330,7 +1530,7 @@ impl Indexes {
             if kept.limit > 0 {
                 for (g, b) in &to_read {
                     if let Some(stored) = fetch.held.get(&Section::Dictionary(*g, *b)) {
-                        kept.keep((index.id, *g, *b), stored);
+                        kept.keep(block_of(file, *g, *b), stored);
                     }
                 }
             }
@@ -1830,14 +2030,23 @@ fn phrase_matches(group: &seg2::Group, terms: &[PhraseTerm], out: &mut Bitmap) -
                 in_row.clear();
                 walk.row(|position| in_row.push(position))?;
                 *walked = rank + 1;
-                let mut next = 0usize;
-                starts.retain(|&start| {
+                // The starts that this word follows are kept, in their order.
+                // Written out and not left to `retain`: this is asked of
+                // every row for every word, and where the compiler made a
+                // call of it a phrase's rows took a third longer to find.
+                let (mut next, mut kept) = (0usize, 0usize);
+                for at in 0..starts.len() {
+                    let start = starts[at];
                     let wanted = start + *offset;
                     while next < in_row.len() && in_row[next] < wanted {
                         next += 1;
                     }
-                    in_row.get(next) == Some(&wanted)
-                });
+                    if in_row.get(next) == Some(&wanted) {
+                        starts[kept] = start;
+                        kept += 1;
+                    }
+                }
+                starts.truncate(kept);
             }
             Ok(!starts.is_empty())
         };
@@ -2108,6 +2317,29 @@ mod tests {
             Node::Or(children) => children.iter().any(|child| holds(child, row, is, within)),
             Node::Not(child) => !holds(child, row, is, within),
             Node::True => true,
+        }
+    }
+
+    /// What is kept of dictionary blocks is what they take in memory, and
+    /// not their bytes alone: a block of a small file is a few hundred
+    /// bytes, or fewer than it takes to know it by.
+    #[test]
+    fn dictionary_blocks_are_kept_within_what_they_take_in_memory() {
+        for (of, blocks) in [(10usize, 100_000u64), (100, 60_000), (700, 20_000), (4000, 5_000)] {
+            let limit = 4 << 20;
+            let mut kept = KeptBlocks { limit, ..KeptBlocks::default() };
+            let mut most = 0;
+            for n in 0..blocks {
+                kept.keep(block_of([n, 1], (n % 7) as usize, n as usize), &vec![1; of]);
+                // A table of places filled to seven in eight at the most and a byte beside each, a
+                // ring that doubles, and each block's own bytes and what counts who holds them.
+                let places = (kept.blocks.capacity() * 8 / 7).next_power_of_two() * (std::mem::size_of::<(BlockOf, Bytes)>() + 1);
+                let own: usize = kept.blocks.len() * ((of + 8) * 9 / 8 + 32);
+                most = most.max(places + kept.order.capacity() * std::mem::size_of::<BlockOf>() + own);
+            }
+            assert!(kept.bytes <= limit && most <= limit + limit / 10, "blocks of {of} bytes: {most} bytes held, {} counted", kept.bytes);
+            assert!(most > limit / 2, "blocks of {of} bytes: {most} bytes held of {limit}");
+            assert_eq!(kept.blocks.len(), kept.order.len());
         }
     }
 
@@ -2383,6 +2615,10 @@ mod tests {
                 3 => "a a a b to to to place order".to_string(),
                 4 => String::new(),
                 5 => format!("place {} order failed to place the order", i % 11),
+                // Of two places where "north east west" may start: the first fails and the second holds; and neither
+                // holds, the phrase's second word following the second alone and its third the first.
+                6 if i % 4 == 0 => "north by north east west".to_string(),
+                6 if i % 4 == 1 => "north by west north east".to_string(),
                 _ => format!("GET /api/v{}/cart took {}ms", i % 3, i % 40),
             })
             .collect();
@@ -2412,6 +2648,7 @@ mod tests {
             leaf("word_phrase", "to"),
             leaf("word_phrase", "nothing here"),
             leaf("word_phrase", "order place"),
+            leaf("word_phrase", "north east west"),
             leaf("word_terms", "to a"),
             leaf("word_any", "b 500"),
             leaf("word_prefix", "v"),
@@ -2815,6 +3052,46 @@ mod tests {
             // Every row is under the term: sixteen or more of a row group hold each.
             assert!(found == expected, "{map}[{name}] = {value}: {} rows of {}", found.count(), expected.count());
             assert_eq!(indexes.ask(&store, &key, size, &node, false).await.unwrap().count(), count as u64);
+        }
+        // The values under a key that enough rows hold for terms are listed,
+        // each once for every row group that has it: by a reader of whole
+        // directories and one that holds their blocks as runs.
+        for reader in [Indexes::new(4096), Indexes::new(4096).in_runs()] {
+            let listed_of = async |rows: Range<u64>, map: &str, name: &str, begins: &str| {
+                let mut terms = std::collections::BTreeSet::new();
+                let of_key = siglake::index::attribute_term(map, name.as_bytes(), b"").len();
+                let prefix = siglake::index::attribute_term(map, name.as_bytes(), begins.as_bytes());
+                let base = siglake::batch::typed_base(map).unwrap_or(map);
+                let under = reader.terms_under(&store, &key, size, base, &prefix, |of| of.start < rows.end && rows.start < of.end).await.unwrap()?;
+                // It says which rows its terms are of, the ones asked of among them.
+                assert!(under.rows.iter().any(|of| of.start <= rows.start && rows.start < of.end) && under.rows.last().unwrap().end >= rows.end.min(n as u64));
+                let each = |term: &[u8]| {
+                    terms.insert(String::from_utf8(term[of_key..].to_vec()).unwrap());
+                    Ok(())
+                };
+                reader.each_term(&store, &key, &under, each).await.unwrap();
+                Some(terms.into_iter().collect::<Vec<_>>())
+            };
+            let listed = async |map: &str, name: &str, begins: &str| listed_of(0..u64::MAX, map, name, begins).await;
+            let terms = |all: &[&str]| Some(all.iter().map(|term| term.to_string()).collect::<Vec<_>>());
+            for (map, name, begins, wanted) in [
+                ("resource_attributes", "zone", "", &["zone-0", "zone-1", "zone-2"][..]),
+                ("resource_attributes", "zone", "zone-2", &["zone-2"]),
+                ("resource_attributes_double", "cpu.limit", "", &["0.25", "0.5", "1e21", "2.0"]),
+                ("log_attributes_int", "status", "", &["200", "404", "500"]),
+                ("log_attributes", "status", "", &["500"]),
+                // Of one row each, and of none.
+                ("log_attributes_int", "seq", "", &[]),
+                ("resource_attributes", "zon", "", &[]),
+            ] {
+                assert_eq!(listed(map, name, begins).await, terms(wanted), "{map}[{name}] from {begins:?}");
+            }
+            // Of the row groups asked of alone, by where their rows are: the first and the last ten resources'.
+            for (rows, wanted) in [(0..1, &["-1", "-2", "0", "1", "2", "3", "4", "5", "6", "7"]), (n as u64 - 1..n as u64, &["-2", "10", "2", "3", "4", "5", "6", "7", "8", "9"])] {
+                assert_eq!(listed_of(rows, "resource_attributes_int", "process.pid", "").await, terms(wanted));
+            }
+            // Of a map it does not hold it says nothing.
+            assert_eq!(listed("span_attributes", "zone", "").await, None);
         }
         // Two at once, and one beside a word.
         let both = Node::And(vec![attribute("resource_attributes_bool", "spot", "true"), attribute("log_attributes_int", "status", "404")]);

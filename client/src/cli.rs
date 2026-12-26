@@ -28,7 +28,7 @@ const GRACE: Duration = Duration::from_secs(5);
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Ask a question in SQL
-    #[command(after_help = "Examples:\n  siglake sql \"select service_name, count(*) from acme.logs group by 1 order by 2 desc\"\n  siglake sql -f question.sql --format parquet -o answer.parquet\n  echo \"select count(*) from acme.traces\" | siglake sql --format json\n\nThe answer goes to standard output and nothing else does. An answer cut at its most rows\nsays so on standard error, and a failure says its kind there and in the exit code.")]
+    #[command(after_help = "Examples:\n  siglake sql \"select service_name, count(*) from acme.logs group by 1 order by 2 desc\"\n  siglake sql -f question.sql --format parquet -o answer.parquet\n  siglake sql 'select count(*) from acme.logs where service_name = $1' --value cart\n  echo \"select count(*) from acme.traces\" | siglake sql --format json\n\nThe answer goes to standard output and nothing else does. An answer cut at its most rows\nsays so on standard error, and a failure says its kind there and in the exit code.")]
     Sql(SqlArgs),
     /// The tables a question may name
     Tables(TablesArgs),
@@ -39,7 +39,7 @@ pub enum Command {
     /// Whether the reader is there, is ready, and takes the token
     Status(StatusArgs),
     /// An MCP server on standard input and output, for an agent's host to start
-    #[command(after_help = "Four tools that only read: list_tables, describe_table, query_sql, explain_query; and a guide\nto the tables and the SQL as the resource siglake://query-guide. The token is SIGLAKE_TOKEN's,\na --token-file's or a profile's. docs/mcp.md says how a host is told of it.")]
+    #[command(after_help = "Five tools that only read: list_tables, describe_table, find_attributes, query_sql, explain_query;\nand a guide to the tables and the SQL as the resource siglake://query-guide. The token is SIGLAKE_TOKEN's,\na --token-file's or a profile's. docs/mcp.md says how a host is told of it.")]
     Mcp(McpArgs),
     /// The addresses and tokens kept for later
     #[command(subcommand)]
@@ -189,6 +189,41 @@ pub struct AnswerArgs {
     pub quiet: bool,
 }
 
+/// The values a question names as `$1`, `$2`, which are sent beside its SQL.
+#[derive(Debug, Clone, Default, Args)]
+pub struct ValuesArgs {
+    /// A value that the question names as $1, and with each one more $2, $3:
+    /// a text, sent beside the SQL and never read as SQL. Write the question
+    /// in single quotes, or the shell reads $1 as its own
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true, help_heading = "The question's values")]
+    pub value: Vec<String>,
+    /// All of them as one list in JSON, where some are numbers, true, false
+    /// or null: '["cart", 20]'
+    #[arg(long, value_name = "JSON", value_parser = parse_values, conflicts_with = "value", help_heading = "The question's values")]
+    pub values: Option<Values>,
+}
+
+/// A list of values as it was given.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Values(Vec<serde_json::Value>);
+
+fn parse_values(text: &str) -> Result<Values, String> {
+    match serde_json::from_str(text) {
+        Ok(serde_json::Value::Array(values)) => Ok(Values(values)),
+        Ok(_) => Err("it is no list: write [\"cart\", 20]".into()),
+        Err(err) => Err(format!("it is not JSON ({err}): write [\"cart\", 20]")),
+    }
+}
+
+impl ValuesArgs {
+    fn sent(self) -> Vec<serde_json::Value> {
+        match self.values {
+            Some(Values(values)) => values,
+            None => self.value.into_iter().map(serde_json::Value::String).collect(),
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct SqlArgs {
     /// The question: one SQL statement. Without it, and without --file, it
@@ -197,6 +232,8 @@ pub struct SqlArgs {
     /// Read the question from a file
     #[arg(short = 'f', long, value_name = "FILE", conflicts_with = "question")]
     pub file: Option<PathBuf>,
+    #[command(flatten)]
+    pub values: ValuesArgs,
     #[command(flatten)]
     pub answer: AnswerArgs,
     #[command(flatten)]
@@ -243,6 +280,8 @@ pub struct ExplainArgs {
     /// Read the question from a file
     #[arg(short = 'f', long, value_name = "FILE", conflicts_with = "question")]
     pub file: Option<PathBuf>,
+    #[command(flatten)]
+    pub values: ValuesArgs,
     /// Give the plan up after this long: 30s, 500ms, 2m. Unless said the
     /// client waits 305s for it; none waits without end
     #[arg(long, value_name = "TIME|none", value_parser = parse_wait)]
@@ -467,7 +506,7 @@ struct Outcome {
 async fn sql(args: SqlArgs) -> Result<(), Failure> {
     let (query, token) = question(args.question.as_deref(), args.file.as_deref(), &args.connection)?;
     let (client, _) = client_for(&args.connection, token, &Says { errors: args.say.errors, quiet: args.answer.quiet })?;
-    answer(&client, query, &args.answer, args.say.errors, Some(DEFAULT_ROWS)).await.map_err(tables_are)
+    answer(&client, query, args.values.sent(), &args.answer, args.say.errors, Some(DEFAULT_ROWS)).await.map_err(tables_are)
 }
 
 /// Where the tables there are are to be had, said with a question the
@@ -486,7 +525,7 @@ async fn describe(args: DescribeArgs) -> Result<(), Failure> {
     let token = if args.connection.token_stdin { Some(config::token_from_stdin()?) } else { None };
     let (client, _) = client_for(&args.connection, token, &Says { errors: args.say.errors, quiet: args.answer.quiet })?;
     let client = client.waiting(times(args.answer.timeout).2);
-    match answer(&client, format!("DESCRIBE {}", ask::quoted(&args.table)), &args.answer, args.say.errors, None).await {
+    match answer(&client, format!("DESCRIBE {}", ask::quoted(&args.table)), Vec::new(), &args.answer, args.say.errors, None).await {
         // A reader from 1.0.1 says it itself (404, kind `table`), and
         // nothing more is asked to know it. The tables there are are said
         // with it to a person, for one request more; a program is told
@@ -502,8 +541,25 @@ async fn describe(args: DescribeArgs) -> Result<(), Failure> {
         // A reader of 1.0.0 says a question it could not answer: its list
         // says whether it was the table.
         Err(failure) if failure.kind == Kind::Question => Err(no_such_table(&client, &args.table, failure, "siglake tables").await),
+        // Beside the columns, to a person: a program that wants it asks for
+        // it (`GET /api/v1/tables/<name>`). The columns are the answer, and
+        // a reader that does not say this, as one before 1.0.3, is no failure.
+        Ok(()) if for_people(&args.answer) => {
+            if let Ok(kept) = ask::kept(&client, &args.table, 0).await {
+                let words = kept.words();
+                Says { errors: args.say.errors, quiet: args.answer.quiet }.note(serde_json::json!({"notice": "retention", "table": args.table, "retention_seconds": kept.retention_seconds, "message": words}), &words);
+            }
+            Ok(())
+        }
         ended => ended,
     }
+}
+
+/// Whether the answer is drawn as a table on standard output, and what may
+/// be said beside it is wanted.
+fn for_people(args: &AnswerArgs) -> bool {
+    let to_file = args.output.as_deref().is_some_and(|path| path.as_os_str() != "-");
+    !args.quiet && !to_file && args.format.map_or(args.expanded || std::io::stdout().is_terminal(), |format| format == Format::Table)
 }
 
 /// This client's words for one table that is not there, where the reader
@@ -548,7 +604,7 @@ fn tables_near(table: &str, names: &[&str], all: &str) -> String {
 }
 
 /// Ask, and write the answer where and how the arguments say.
-async fn answer(client: &Client, query: String, args: &AnswerArgs, errors: Errors, default_rows: Option<u64>) -> Result<(), Failure> {
+async fn answer(client: &Client, query: String, values: Vec<serde_json::Value>, args: &AnswerArgs, errors: Errors, default_rows: Option<u64>) -> Result<(), Failure> {
     let says = Says { errors, quiet: args.quiet };
     let stdout_is_terminal = std::io::stdout().is_terminal();
     let file = args.output.as_deref().filter(|path| path.as_os_str() != "-");
@@ -569,7 +625,7 @@ async fn answer(client: &Client, query: String, args: &AnswerArgs, errors: Error
     };
     let (sent, whole, wait) = times(args.timeout);
     let client = &client.waiting(wait);
-    let asked = Asked { query, max_rows, timeout: sent };
+    let asked = Asked { query, values, max_rows, timeout: sent };
     // With a file named, the signals that end a command are heard from
     // before anything is written beside its name.
     let mut stops = file.and_then(|_| Stops::watch());
@@ -730,7 +786,7 @@ async fn explain(args: ExplainArgs) -> Result<(), Failure> {
     let (client, _) = client_for(&args.connection, token, &Says { errors: args.say.errors, quiet: false })?;
     let (sent, whole, wait) = times(args.timeout);
     let client = client.waiting(wait);
-    let asked = Asked { query, max_rows: None, timeout: sent };
+    let asked = Asked { query, values: args.values.sent(), max_rows: None, timeout: sent };
     let planned = match (whole, sent) {
         (Some(whole), Some(timeout)) => tokio::time::timeout(whole, ask::explain(&client, &asked, args.retry)).await.map_err(|_| Failure::new(Kind::Time, format!("no plan within {timeout:?}")))?,
         _ => ask::explain(&client, &asked, args.retry).await,

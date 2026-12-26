@@ -272,8 +272,7 @@ impl CountByMinute {
             return Ok(None);
         }
         let Ok(provider) = source_as_provider(&scan.source) else { return Ok(None) };
-        let tables = self.tables.tables();
-        let Some(table) = tables.iter().find(|table| std::ptr::addr_eq(Arc::as_ptr(table), Arc::as_ptr(&provider))) else { return Ok(None) };
+        let Some(table) = self.tables.scanned_by(&provider) else { return Ok(None) };
         if !table.indexed().minutes {
             return Ok(None);
         }
@@ -358,8 +357,7 @@ impl CountByValues {
             return Ok(None);
         }
         let Ok(provider) = source_as_provider(&scan.source) else { return Ok(None) };
-        let tables = self.tables.tables();
-        let Some(table) = tables.iter().find(|table| std::ptr::addr_eq(Arc::as_ptr(table), Arc::as_ptr(&provider))) else { return Ok(None) };
+        let Some(table) = self.tables.scanned_by(&provider) else { return Ok(None) };
         let indexed = table.indexed();
         // One or two columns whose values the indexes hold.
         let mut columns: Vec<String> = Vec::new();

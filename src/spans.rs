@@ -17,8 +17,8 @@ use arrow::array::{ArrayRef, Int32Array, Int64Array, ListArray, RecordBatch, Str
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 
-use crate::batch::{field, map_type, typed_fields, with_sources, BatchInfo, FixedCol, MapCol, MapTemplate, Shape, StrCol};
-use crate::otlp::{load_template, now_ns, push_key_value, push_key_value_typed, set_utf8, Templates, TypedMaps};
+use crate::batch::{field, map_type, typed_fields, with_sources, BatchInfo, FixedCol, MapCol, MapTemplate, SaidCol, Saying, Shape, StrCol};
+use crate::otlp::{load_template, now_ns, push_key_value, push_key_value_typed, Templates, TypedMaps};
 use crate::pb::{Reader, Value};
 use crate::room::{Place, Room, COLUMN_BYTES};
 
@@ -292,12 +292,12 @@ pub struct SpanBatchBuilder {
     pub kind: Vec<i32>,
     pub status_code: Vec<i32>,
     pub status_message: StrCol,
-    pub service: StrCol,
-    pub res_schema_url: StrCol,
+    pub service: SaidCol,
+    pub res_schema_url: SaidCol,
     pub res_attrs: MapCol,
-    pub scope_schema_url: StrCol,
-    pub scope_name: StrCol,
-    pub scope_version: StrCol,
+    pub scope_schema_url: SaidCol,
+    pub scope_name: SaidCol,
+    pub scope_version: SaidCol,
     pub scope_attrs: MapCol,
     pub span_attrs: MapCol,
     /// The attributes sent as numbers and booleans
@@ -338,12 +338,12 @@ impl SpanBatchBuilder {
             kind: Vec::new(),
             status_code: Vec::new(),
             status_message: StrCol::default(),
-            service: StrCol::default(),
-            res_schema_url: StrCol::default(),
+            service: SaidCol::default(),
+            res_schema_url: SaidCol::default(),
             res_attrs: MapCol::new(),
-            scope_schema_url: StrCol::default(),
-            scope_name: StrCol::default(),
-            scope_version: StrCol::default(),
+            scope_schema_url: SaidCol::default(),
+            scope_name: SaidCol::default(),
+            scope_version: SaidCol::default(),
             scope_attrs: MapCol::new(),
             span_attrs: MapCol::new(),
             span_typed: TypedMaps::default(),
@@ -368,19 +368,22 @@ impl SpanBatchBuilder {
     /// The bytes its strings and the entries of its maps and lists take
     /// together ([`crate::room`]).
     pub fn bytes(&self) -> usize {
-        [&self.trace_state, &self.name, &self.status_message, &self.service, &self.res_schema_url, &self.scope_schema_url, &self.scope_name, &self.scope_version, &self.events.name, &self.links.trace_state]
-            .map(StrCol::data_len)
-            .iter()
-            .sum::<usize>()
+        self.said().map(SaidCol::data_len).iter().sum::<usize>()
+            + [&self.trace_state, &self.name, &self.status_message, &self.events.name, &self.links.trace_state].map(StrCol::data_len).iter().sum::<usize>()
             + [&self.res_attrs, &self.scope_attrs, &self.span_attrs, &self.events.attrs, &self.links.attrs].map(MapCol::bytes).iter().sum::<usize>()
             + [&self.span_typed, &self.res_typed, &self.scope_typed].map(TypedMaps::bytes).iter().sum::<usize>()
             + EVENT * self.events.time_ns.len()
             + LINK * self.links.flags.len()
     }
 
+    /// The columns of what a request says once for many rows.
+    fn said(&self) -> [&SaidCol; 5] {
+        [&self.service, &self.res_schema_url, &self.scope_schema_url, &self.scope_name, &self.scope_version]
+    }
+
     /// See [`MapCol::beside`].
     pub(crate) fn beside(&self) -> usize {
-        [&self.res_attrs, &self.scope_attrs, &self.span_attrs, &self.events.attrs, &self.links.attrs].map(MapCol::beside).iter().sum::<usize>() + [&self.span_typed, &self.res_typed, &self.scope_typed].map(TypedMaps::beside).iter().sum::<usize>()
+        self.said().map(SaidCol::beside).iter().sum::<usize>() + [&self.res_attrs, &self.scope_attrs, &self.span_attrs, &self.events.attrs, &self.links.attrs].map(MapCol::beside).iter().sum::<usize>() + [&self.span_typed, &self.res_typed, &self.scope_typed].map(TypedMaps::beside).iter().sum::<usize>()
     }
 
     #[inline]
@@ -398,10 +401,12 @@ impl SpanBatchBuilder {
 
     /// Note where the rows of the resource's and the scope's maps come from
     /// ([`MapCol::note_sources`]): the batches then say so in a column after
-    /// the table's own for each.
+    /// the table's own for each. And keep once what a request says once for
+    /// many rows ([`SaidCol`]).
     pub fn note_sources(&mut self) {
         self.res_attrs.note_sources();
         self.scope_attrs.note_sources();
+        [&mut self.service, &mut self.res_schema_url, &mut self.scope_schema_url, &mut self.scope_name, &mut self.scope_version].into_iter().for_each(SaidCol::keep_once);
     }
 
     /// Turn the buffered rows into a `RecordBatch` and reset the builder.
@@ -437,12 +442,12 @@ impl SpanBatchBuilder {
             Arc::new(numbers(&mut self.kind)),
             Arc::new(numbers(&mut self.status_code)),
             Arc::new(self.status_message.finish()),
-            Arc::new(self.service.finish()),
-            Arc::new(self.res_schema_url.finish()),
+            self.service.finish(),
+            self.res_schema_url.finish(),
             Arc::new(self.res_attrs.finish(&map_entries(&schema, col::RESOURCE_ATTRIBUTES))),
-            Arc::new(self.scope_schema_url.finish()),
-            Arc::new(self.scope_name.finish()),
-            Arc::new(self.scope_version.finish()),
+            self.scope_schema_url.finish(),
+            self.scope_name.finish(),
+            self.scope_version.finish(),
             Arc::new(self.scope_attrs.finish(&map_entries(&schema, col::SCOPE_ATTRIBUTES))),
             Arc::new(self.span_attrs.finish(&map_entries(&schema, col::SPAN_ATTRIBUTES))),
             Arc::new(numbers(&mut self.dropped_attrs)),
@@ -470,11 +475,11 @@ impl SpanBatchBuilder {
 pub struct SpanDecoder {
     res: Templates,
     scope: MapTemplate,
-    service: Vec<u8>,
-    res_schema_url: Vec<u8>,
-    scope_schema_url: Vec<u8>,
-    scope_name: Vec<u8>,
-    scope_version: Vec<u8>,
+    service: Saying,
+    res_schema_url: Saying,
+    scope_schema_url: Saying,
+    scope_name: Saying,
+    scope_version: Saying,
     scratch: Vec<u8>,
 }
 
@@ -531,11 +536,8 @@ impl SpanDecoder {
         }
         room.under(0, resource.len() + schema_url.len());
         self.res.load(resource, 1, &mut self.scratch);
-        self.service.clear();
-        if let Some(v) = self.res.service() {
-            self.service.extend_from_slice(v);
-        }
-        set_utf8(&mut self.res_schema_url, schema_url);
+        self.service.set(self.res.service().unwrap_or_default());
+        self.res_schema_url.set(schema_url);
 
         let (mut r, mut at) = room.from(1, rs);
         while let Some((f, v)) = r.next_or_end() {
@@ -572,9 +574,9 @@ impl SpanDecoder {
         }
         room.under(1, scope.len() + schema_url.len());
         load_template(&mut self.scope, scope, 3, &mut self.scratch);
-        set_utf8(&mut self.scope_name, name);
-        set_utf8(&mut self.scope_version, version);
-        set_utf8(&mut self.scope_schema_url, schema_url);
+        self.scope_name.set(name);
+        self.scope_version.set(version);
+        self.scope_schema_url.set(schema_url);
 
         let (mut r, mut at) = room.from(2, ss);
         while let Some((f, v)) = r.next_or_end() {
@@ -652,14 +654,14 @@ impl SpanDecoder {
         out.kind.push(kind as i32);
         out.status_code.push(status_code as i32);
         out.status_message.push(status_message);
-        out.service.push_valid(&self.service);
-        out.res_schema_url.push_valid(&self.res_schema_url);
+        out.service.say(&self.service);
+        out.res_schema_url.say(&self.res_schema_url);
         let resource = self.res.current();
         out.res_attrs.push_template(resource);
         out.res_typed.push_template(resource);
-        out.scope_schema_url.push_valid(&self.scope_schema_url);
-        out.scope_name.push_valid(&self.scope_name);
-        out.scope_version.push_valid(&self.scope_version);
+        out.scope_schema_url.say(&self.scope_schema_url);
+        out.scope_name.say(&self.scope_name);
+        out.scope_version.say(&self.scope_version);
         out.scope_attrs.push_template(&self.scope);
         out.scope_typed.push_template(&self.scope);
         out.dropped_attrs.push(dropped_attrs as i32);

@@ -15,6 +15,9 @@ use crate::out::Sink;
 #[derive(Debug, Clone)]
 pub struct Asked {
     pub query: String,
+    /// What it names as `$1`, `$2`, in that order: sent beside the SQL and
+    /// never as a part of it.
+    pub values: Vec<serde_json::Value>,
     /// The most rows of the answer; `None` sets no most.
     pub max_rows: Option<u64>,
     /// After which the reader gives the question up.
@@ -25,6 +28,10 @@ impl Asked {
     pub fn body(&self) -> Vec<u8> {
         let mut body = serde_json::Map::new();
         body.insert("query".into(), self.query.clone().into());
+        // A reader before 1.0.3 refuses the key: it is sent where it says anything.
+        if !self.values.is_empty() {
+            body.insert("values".into(), self.values.clone().into());
+        }
         if let Some(rows) = self.max_rows {
             body.insert("max_rows".into(), rows.into());
         }
@@ -831,6 +838,64 @@ pub async fn tables(client: &Client, retries: u32) -> Result<(Vec<TableName>, Ve
     Ok((tables.tables, body))
 }
 
+/// Which attributes a table has, or which values stand under one, as a
+/// reader tells them: each as it is written there.
+#[derive(Deserialize)]
+pub struct Attributes {
+    #[serde(alias = "values")]
+    pub keys: Vec<Box<RawValue>>,
+    pub truncated: bool,
+    pub complete: bool,
+    /// What made the list incomplete, a line for each.
+    pub incomplete: Vec<Box<RawValue>>,
+    pub complete_since: Option<String>,
+    /// The times of the first and the last row of what the list is told
+    /// from.
+    pub first_time: Option<String>,
+    pub last_time: Option<String>,
+    pub stats: Option<Box<RawValue>>,
+}
+
+/// The keys of a table's attributes, or with a `key` in `body` the values
+/// under it. A reply longer than `most` bytes is not held.
+pub async fn attributes(client: &Client, body: &serde_json::Map<String, serde_json::Value>, retries: u32, most: usize) -> Result<Attributes, Failure> {
+    let path = if body.contains_key("key") { "/api/v1/attributes/values" } else { "/api/v1/attributes" };
+    let mut reply = send(client, http::Method::POST, path, Some("application/json"), Some(&serde_json::to_vec(body).unwrap_or_default()), false, retries).await?;
+    let told = reply.collect(most).await?.ok_or_else(|| Failure::new(Kind::Reply, format!("the list is longer than {most} bytes")))?;
+    serde_json::from_slice(&told).map_err(|_| not_the_form(client, &reply, "a list of attributes"))
+}
+
+/// How long a table keeps its rows, as the table says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct Kept {
+    /// 0 is for ever; `None` where the table does not say.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub retention_seconds: Option<u64>,
+}
+
+impl Kept {
+    pub fn words(self) -> String {
+        const EACH: [(u64, &str); 4] = [(86_400, "day"), (3_600, "hour"), (60, "minute"), (1, "second")];
+        match self.retention_seconds {
+            None => "the table does not say how long it keeps its rows: as long as the program that keeps it is told".into(),
+            Some(0) => "the table keeps its rows for ever".into(),
+            Some(seconds) => {
+                // In the largest unit that says it whole.
+                let (of, unit) = EACH.into_iter().find(|(of, _)| seconds % of == 0).unwrap_or((1, "second"));
+                format!("the table keeps its rows for {} {unit}{}", seconds / of, if seconds == of { "" } else { "s" })
+            }
+        }
+    }
+}
+
+/// How long `table` keeps its rows. A reader before 1.0.3 has no such
+/// address, and its reply is a failure like another.
+pub async fn kept(client: &Client, table: &str, retries: u32) -> Result<Kept, Failure> {
+    let mut reply = send(client, http::Method::GET, &format!("/api/v1/tables/{}", in_a_path(table)), Some("application/json"), None, false, retries).await?;
+    let body = reply.collect(MOST_REFUSAL).await?.unwrap_or_default();
+    serde_json::from_slice(&body).map_err(|_| not_the_form(client, &reply, "a table"))
+}
+
 /// A question's plan, as text. It reads no row.
 pub async fn explain(client: &Client, asked: &Asked, retries: u32) -> Result<String, Failure> {
     let mut reply = send(client, http::Method::POST, "/api/v1/explain", Some("text/plain"), Some(&asked.body()), false, retries).await?;
@@ -898,7 +963,7 @@ pub async fn ready(client: &Client) -> Result<Result<(), String>, Failure> {
 /// when the question could not be asked. A reader says them to every asker
 /// who takes them, so `Some(false)` is something on the way that drops them.
 pub async fn trailers_arrive(client: &Client) -> Option<bool> {
-    let asked = Asked { query: "select 1 as one".into(), max_rows: Some(1), timeout: Some(Duration::from_secs(10)) };
+    let asked = Asked { query: "select 1 as one".into(), values: Vec::new(), max_rows: Some(1), timeout: Some(Duration::from_secs(10)) };
     let mut reply = send(client, http::Method::POST, "/api/v1/sql", Some(Form::Csv.accept()), Some(&asked.body()), true, 0).await.ok()?;
     if reply.content_type() != Form::Csv.accept() {
         return None;
@@ -952,9 +1017,36 @@ pub fn quoted(table: &str) -> String {
     table.split('.').map(|part| format!("\"{}\"", part.replace('"', "\"\""))).collect::<Vec<_>>().join(".")
 }
 
+/// A name as one part of a request's path: every byte that a path may have
+/// a use for is said by its number, so that `/`, a space, `%` and `?` are the
+/// name's own.
+pub fn in_a_path(name: &str) -> String {
+    let said = |byte: u8| match byte {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => char::from(byte).to_string(),
+        byte => format!("%{byte:02X}"),
+    };
+    name.bytes().map(said).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_is_one_part_of_a_path_whatever_its_letters() {
+        for (name, said) in [("acme.logs", "acme.logs"), ("a/b", "a%2Fb"), ("a b", "a%20b"), ("50%", "50%25"), ("who?", "who%3F"), ("a#b\r\n", "a%23b%0D%0A"), ("stra\u{df}e", "stra%C3%9Fe"), ("", "")] {
+            assert_eq!(in_a_path(name), said);
+        }
+    }
+
+    #[test]
+    fn how_long_rows_are_kept_is_said_in_the_largest_unit_that_says_it() {
+        for (seconds, said) in [("null", "does not say"), ("0", "for ever"), ("1", "for 1 second"), ("90", "for 90 seconds"), ("3600", "for 1 hour"), ("86400", "for 1 day"), ("2592000", "for 30 days"), ("93600", "for 26 hours")] {
+            let kept: Kept = serde_json::from_str(&format!(r#"{{"name": "acme.logs", "retention_seconds": {seconds}}}"#)).unwrap();
+            assert!(kept.words().contains(said), "{seconds}: {}", kept.words());
+        }
+        assert!(serde_json::from_str::<Kept>("{}").is_err(), "a reply that does not say is not one that says there is no word");
+    }
 
     /// The rows and the other lines that bytes fed in these parts come to.
     fn split(parts: &[&[u8]]) -> Result<(Vec<String>, Vec<String>), Failure> {
@@ -1094,12 +1186,12 @@ mod tests {
 
     #[test]
     fn a_question_is_the_three_keys_and_no_other() {
-        let asked = Asked { query: "select 1".into(), max_rows: Some(0), timeout: Some(Duration::from_millis(1500)) };
+        let asked = Asked { query: "select 1".into(), values: Vec::new(), max_rows: Some(0), timeout: Some(Duration::from_millis(1500)) };
         let body: serde_json::Value = serde_json::from_slice(&asked.body()).unwrap();
         assert_eq!(body, serde_json::json!({"query": "select 1", "max_rows": 0, "timeout_ms": 1500}));
-        let bare = Asked { query: "select \"a\"\n".into(), max_rows: None, timeout: None };
+        let bare = Asked { query: "select \"a\"\n".into(), values: Vec::new(), max_rows: None, timeout: None };
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&bare.body()).unwrap(), serde_json::json!({"query": "select \"a\"\n"}));
-        let short = Asked { query: "x".into(), max_rows: None, timeout: Some(Duration::from_micros(10)) };
+        let short = Asked { query: "x".into(), values: Vec::new(), max_rows: None, timeout: Some(Duration::from_micros(10)) };
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&short.body()).unwrap()["timeout_ms"], 1, "the reader takes no 0");
     }
 

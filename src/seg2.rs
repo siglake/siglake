@@ -40,9 +40,41 @@ thread_local! {
     static UNZSTD: std::cell::RefCell<zstd::bulk::Decompressor<'static>> = std::cell::RefCell::new(zstd::bulk::Decompressor::new().expect("zstd context"));
 }
 
+/// Room up to this is made for what a file says it unpacks to with nothing
+/// asked: a megabyte asked for in vain is little, and nearly every section is
+/// far below it.
+const ROOM_UNASKED: usize = 1 << 20;
+
 /// `stored` decompressed, which is to be `raw_len` bytes.
+///
+/// How long it is to be is mostly said by a file, and by a part of it that
+/// has no checksum of its own. So past [`ROOM_UNASKED`] that much room is
+/// made only where the frame itself says the same length and has blocks
+/// enough to come to it. Otherwise the room grows with what is unpacked, and
+/// what comes to more than was said is refused.
 pub fn unzstd(stored: &[u8], raw_len: usize) -> std::io::Result<Vec<u8>> {
+    if raw_len > ROOM_UNASKED && !(raw_len <= unpacks_to_most(stored.len()) && matches!(zstd::zstd_safe::get_frame_content_size(stored), Ok(Some(said)) if said == raw_len as u64)) {
+        return unzstd_within(stored, raw_len);
+    }
     UNZSTD.with(|context| context.borrow_mut().decompress(stored, raw_len))
+}
+
+/// `stored` decompressed, however long that is up to `most` bytes, and
+/// refused where it is longer: the room for it grows as it comes.
+pub fn unzstd_within(stored: &[u8], most: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    zstd::stream::read::Decoder::with_buffer(stored)?.take((most as u64).saturating_add(1)).read_to_end(&mut out)?;
+    if out.len() > most {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("it unpacks to more than {most} bytes")));
+    }
+    Ok(out)
+}
+
+/// The most bytes that so many `stored` ones can unpack to as zstd: a block
+/// takes four at the least and comes to 128 KiB at the most.
+fn unpacks_to_most(stored: usize) -> usize {
+    (stored / 4 + 1).saturating_mul(128 << 10)
 }
 
 /// Bytes of the trailer at the end of the index.
@@ -73,7 +105,19 @@ impl Trailer {
 
     /// The directory's bytes within the index.
     pub fn directory(&self) -> Range<u64> {
-        self.dir_offset..self.dir_offset + self.dir_len
+        self.dir_offset..self.dir_offset.saturating_add(self.dir_len)
+    }
+
+    /// The directory's bytes within an index of `len` bytes. They end where
+    /// this trailer begins, so a place that does not is not read: one that
+    /// says nothing would have the whole index read as its directory. Of
+    /// version 2, which others wrote as well, it is asked that they lie
+    /// before the trailer.
+    pub fn directory_within(&self, len: u64) -> Result<Range<u64>> {
+        let end = len.checked_sub(TRAILER_LEN as u64).context("an index shorter than its trailer")?;
+        let within = self.dir_offset.checked_add(self.dir_len).is_some_and(|at| at == end || (self.version == 2 && at < end));
+        ensure!(within, "the trailer of an index puts its directory where it is not");
+        Ok(self.directory())
     }
 }
 
@@ -291,6 +335,14 @@ impl<'a> Cursor<'a> {
         u32::try_from(self.uvarint()?).context("index: number out of range")
     }
 
+    /// How many things follow, each of a byte at the least: more than there
+    /// are bytes left is refused, before room is made for them.
+    fn many(&mut self) -> Result<usize> {
+        let n = self.uvarint()?;
+        ensure!(n <= (self.bytes.len() - self.pos) as u64, "index: a count of {n} in {} bytes", self.bytes.len() - self.pos);
+        Ok(n as usize)
+    }
+
     fn take(&mut self, len: usize) -> Result<&'a [u8]> {
         let end = self.pos.checked_add(len).filter(|&end| end <= self.bytes.len()).context("index: truncated bytes")?;
         let out = &self.bytes[self.pos..end];
@@ -309,14 +361,14 @@ impl Directory {
         ensure!(bytes.len() as u64 == trailer.dir_len && crc32fast::hash(bytes) == trailer.dir_crc, "the index directory does not match its checksum");
         let mut c = Cursor { bytes, pos: 0 };
         let n_rows = c.u32()?;
-        let n_groups = c.uvarint()? as usize;
+        let n_groups = c.many()?;
         let mut groups = Vec::with_capacity(n_groups.min(1 << 16));
         // Where each group's long postings and long positions are.
         let mut long: Vec<(Range<u64>, Range<u64>)> = Vec::with_capacity(n_groups.min(1 << 16));
         for _ in 0..n_groups {
             let (first_row, rows) = (c.u32()?, c.u32()?);
             let sections = Sections::read(&mut c, trailer)?;
-            let n_blocks = c.uvarint()? as usize;
+            let n_blocks = c.many()?;
             let mut blocks = Vec::with_capacity(n_blocks.min(1 << 20));
             for _ in 0..n_blocks {
                 let (first_term, block) = read_block(&mut c, trailer.version, &sections)?;
@@ -354,7 +406,7 @@ impl Directory {
                 let v4 = trailer.version >= 4;
                 let mut s = Cursor { bytes: section, pos: 0 };
                 for (group, (postings, positions)) in groups.iter_mut().zip(&long) {
-                    let count = s.uvarint()? as usize;
+                    let count = s.many()?;
                     let bitmap_len = group.n_rows.div_ceil(8);
                     // What is stored on its own lies in the order of the terms.
                     let mut at = (postings.start, positions.start);
@@ -651,13 +703,13 @@ impl Held {
         ensure!(bytes.len() as u64 == trailer.dir_len && crc32fast::hash(bytes) == trailer.dir_crc, "the index directory does not match its checksum");
         let mut c = Cursor { bytes, pos: 0 };
         let n_rows = c.u32()?;
-        let n_groups = c.uvarint()? as usize;
+        let n_groups = c.many()?;
         let mut groups: Vec<HeldGroup> = Vec::with_capacity(n_groups.min(1 << 16));
         let mut all_chars: Vec<Option<Vec<u64>>> = Vec::new();
         for _ in 0..n_groups {
             let (first_row, rows) = (c.u32()?, c.u32()?);
             let sections = Sections::read(&mut c, trailer)?;
-            let n_blocks = c.uvarint()? as usize;
+            let n_blocks = c.many()?;
             let from = c.pos;
             let mut starts = Vec::with_capacity(n_blocks.min(1 << 20));
             for _ in 0..n_blocks {
@@ -696,7 +748,7 @@ impl Held {
                 ensure!(s.pos == section.len(), "the index directory's last terms do not match its row groups");
             } else if tag == SECTION_OWN {
                 for group in groups.iter_mut() {
-                    let count = s.uvarint()? as usize;
+                    let count = s.many()?;
                     let (from, end) = (s.pos, group.own_ends());
                     let mut at = group.own_starts();
                     let mut marks = Vec::with_capacity(count.min(1 << 20) / LIST_STEP + 1);
@@ -740,7 +792,7 @@ impl Held {
             return Ok(None);
         }
         let n_rows = c.u32()?;
-        let n_groups = c.uvarint()? as usize;
+        let n_groups = c.many()?;
         let mut groups: Vec<HeldGroup> = Vec::with_capacity(n_groups.min(1 << 16));
         for _ in 0..n_groups {
             let (first_row, rows) = (c.u32()?, c.u32()?);
@@ -751,7 +803,7 @@ impl Held {
             let last_len = c.uvarint()? as usize;
             let last: Box<[u8]> = c.take(last_len)?.into();
             let n_runs = n_blocks.div_ceil(RUN_BLOCKS);
-            let mut marks: Vec<RunMark> = Vec::with_capacity(n_runs.min(1 << 20));
+            let mut marks: Vec<RunMark> = Vec::with_capacity(n_runs.min(body.len() - c.pos));
             let mut firsts: Vec<u8> = Vec::new();
             for _ in 0..n_runs {
                 let term_len = c.uvarint()? as usize;
@@ -2108,9 +2160,67 @@ mod tests {
             .collect()
     }
 
+    /// How long a section is once it is unpacked stands in places no sum
+    /// covers. Room is made by it where the section can come to that.
+    #[test]
+    fn a_length_no_section_can_come_to_makes_no_room() {
+        use crate::wal::tests::largest;
+        let little = zstd::bulk::compress(b"a", 3).unwrap();
+        assert_eq!(little.len(), 10);
+        // The frame says one byte, and says the same as it was told.
+        let lying = [&[0x28, 0xb5, 0x2f, 0xfd, 0xa0][..], &3_000_000_000u32.to_le_bytes(), &[9, 0, 0, b'a']].concat();
+        for (stored, said) in [(&little, 3_060_000_000usize), (&lying, 3_000_000_000), (&little, usize::MAX)] {
+            let (read, asked) = largest(|| unzstd(stored, said));
+            assert!(read.map_or(true, |read| read == b"a") && asked <= 1 << 20, "{said}: {asked} bytes asked for");
+        }
+        // What does come to it is read, whether its frame says so or not,
+        // and what comes to more than was said is refused.
+        let text: Vec<u8> = rows().concat().into_bytes().repeat(5);
+        assert!(text.len() > 2 * ROOM_UNASKED);
+        let (told, untold) = (zstd::bulk::compress(&text, 3).unwrap(), zstd::stream::encode_all(&text[..], 3).unwrap());
+        assert!(matches!(zstd::zstd_safe::get_frame_content_size(&untold), Ok(None)));
+        for stored in [&told, &untold] {
+            assert!(unzstd(stored, text.len()).unwrap() == text && unzstd_within(stored, text.len()).unwrap() == text);
+            assert!(unzstd(stored, text.len() - 1).is_err() && unzstd_within(stored, text.len() - 1).is_err());
+            assert!(unzstd(&stored[..stored.len() - 1], text.len()).is_err());
+        }
+        assert!(unzstd(&told[..], 1 << 20).is_err());
+    }
+
     fn directory(index: &[u8]) -> Directory {
         let trailer = Trailer::parse(index).unwrap();
         Directory::parse(&index[trailer.dir_offset as usize..(trailer.dir_offset + trailer.dir_len) as usize], &trailer).unwrap()
+    }
+
+    /// A merge carries a term's rows over as the differences they stand in,
+    /// and does not walk them. So it counts them, and holds the last of them
+    /// to their row group: a term that says more rows than it has, or fewer,
+    /// is refused before it is written into another file, where nothing
+    /// could tell it from a term that has them.
+    #[test]
+    fn differences_carried_over_are_as_many_as_their_term_says() {
+        let term = |rows: u32, raw: &'static [u8]| TermRows { rows, first_row: 1_000, n_rows: 500, bitmap: false, raw: Cow::Borrowed(raw) };
+        // The rows 3, 5 and 205 of the row group.
+        let raw: &[u8] = &[3, 2, 0xc8, 0x01];
+        let (mut out, mut last) = (vec![9], 40);
+        term(3, raw).append_differences(100, &mut out, &mut last).unwrap();
+        assert_eq!((&out[..], last), (&[9, 0xa7, 0x08, 2, 0xc8, 0x01][..], 1_305));
+        let mut walked = Vec::new();
+        term(3, raw).for_each(|row| walked.push(row)).unwrap();
+        assert_eq!(walked, [1_003, 1_005, 1_205]);
+        for (rows, raw, why) in [
+            (2, raw, "do not hold the rows their term has"),
+            (4, raw, "do not hold the rows their term has"),
+            (1, raw, "do not hold the rows their term has"),
+            (2, &raw[..3], "end early"),
+            (3, &raw[..3], "do not hold the rows their term has"),
+            (1, &[0x83], "end early"),
+            (2, &[3, 0xf4, 0x03], "outside its row group"),
+            (2, &[3, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01], "too long"),
+        ] {
+            let said = term(rows, raw).append_differences(100, &mut Vec::new(), &mut 40).expect_err("rows that are not there").to_string();
+            assert!(said.contains(why), "{rows} rows in {raw:?}: {said}");
+        }
     }
 
     fn slice<'a>(index: &'a [u8], span: &Span) -> &'a [u8] {
@@ -2129,6 +2239,38 @@ mod tests {
         }
         assert_eq!(out.len(), entry.rows as usize);
         out
+    }
+
+    /// Every term of an index with its rows, as a reader that has the whole
+    /// index reads them, or what was refused first: a part that lies
+    /// outside the index among it.
+    fn read_terms(index: &[u8]) -> Result<BTreeMap<Vec<u8>, Vec<u32>>> {
+        let part = |offset: u64, len: u64| index.get(offset as usize..offset.saturating_add(len) as usize).context("a part of the index lies outside it");
+        let trailer = Trailer::parse(index)?;
+        let directory = Directory::parse(part(trailer.dir_offset, trailer.dir_len)?, &trailer)?;
+        let mut out: BTreeMap<Vec<u8>, Vec<u32>> = BTreeMap::new();
+        for group in &directory.groups {
+            for block in &group.blocks {
+                let raw = block.dict.open(part(block.dict.offset, u64::from(block.dict.len))?)?;
+                let mut shared: Option<Vec<u8>> = None;
+                let mut terms = Terms::new(&raw, directory.version, group, block)?;
+                while let Some(entry) = terms.next()? {
+                    let mut rows = Vec::new();
+                    match &entry.place {
+                        Place::Shared(_) => {
+                            if shared.is_none() {
+                                shared = Some(block.postings.open(part(block.postings.offset, u64::from(block.postings.len))?)?);
+                            }
+                            entry.for_each_row(group, shared.as_deref().expect("just opened"), |row| rows.push(row))?;
+                        }
+                        Place::Own { range, .. } => entry.for_each_row(group, part(range.start, range.end.saturating_sub(range.start))?, |row| rows.push(row))?,
+                    }
+                    ensure!(rows.len() == entry.rows as usize, "a term lists {} rows and says {}", rows.len(), entry.rows);
+                    out.entry(terms.term().to_vec()).or_default().extend(rows);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Every term of an index, with its rows as [`TermRows`] gives them.
@@ -3786,6 +3928,62 @@ mod tests {
             let found = all_terms(&index);
             assert_eq!(found.keys().collect::<Vec<_>>(), expected.keys().collect::<Vec<_>>());
             assert!(found == expected, "groups of {group_rows}");
+        }
+    }
+
+    /// An index file read back damaged: the index of a file's words, the
+    /// keys of its rows and the footer that places them, as they are
+    /// stored together, in each version of the index a reader takes. Cut
+    /// short it is refused. With a bit changed it is refused, or read as
+    /// it was where the bit says nothing: every part but the footer is
+    /// checked against a checksum of what it holds. A bit of the footer
+    /// may lose the file its keys, which a reader then does without. It
+    /// is never read as other terms, other rows or other keys, and never
+    /// with a panic.
+    #[test]
+    fn an_index_file_cut_short_or_changed_is_refused_or_read_as_it_was() {
+        use crate::index::{puffin_blob, puffin_index_file, puffin_keys, Keyed, SEG2_BLOB_TYPE, SEG3_BLOB_TYPE, SEG4_BLOB_TYPE};
+        const ROWS: u64 = 1_500;
+        let body = StringArray::from(rows().into_iter().take(ROWS as usize).collect::<Vec<_>>());
+        let mut keys = crate::keys::KeysBuilder::with_capacity(ROWS as usize);
+        for row in 0..ROWS {
+            keys.push(row, &(row / 7).to_le_bytes());
+        }
+        let keys = keys.finish(ROWS).unwrap();
+        let keyed = || Some(Keyed { column: Some("trace_id"), attributes: "", field_id: 4, built: &keys });
+        let files = [
+            ("version 2", puffin_index_file(SEG2_BLOB_TYPE, 10, &seg2_index(&body, 500).unwrap(), &[], None).unwrap()),
+            ("version 3 with keys", puffin_index_file(SEG3_BLOB_TYPE, 10, &seg3_index(&body, 500, 1 << 10).unwrap(), &[], keyed()).unwrap()),
+            ("version 4 with keys", puffin_index_file(SEG4_BLOB_TYPE, 10, &seg4_index(&body, 500, 1 << 10).unwrap(), &[], keyed()).unwrap()),
+        ];
+        type Keys = Vec<(u64, Option<Vec<u32>>)>;
+        let read = |file: &[u8]| -> Result<(BTreeMap<Vec<u8>, Vec<u32>>, Option<Keys>)> {
+            let (_, index) = puffin_blob(file)?;
+            let keys = match puffin_keys(file)? {
+                Some((table, buckets)) => {
+                    let table = crate::keys::KeyTable::parse(table)?;
+                    let mut all = Vec::new();
+                    table.walk(buckets, |key, rows| all.push((key, rows.map(<[u32]>::to_vec))))?;
+                    Some(all)
+                }
+                None => None,
+            };
+            Ok((read_terms(index)?, keys))
+        };
+        for (seed, (what, file)) in files.iter().enumerate() {
+            let written = read(file).unwrap();
+            assert!(written.0.len() > 1_000 && written.1.as_ref().map_or(*what == "version 2", |keys| keys.len() > 200), "{what}");
+            // Where the footer begins, and the index's own trailer: every
+            // byte of it, the version and the place of the directory.
+            let footer = file.len() - 12 - u32::from_le_bytes(file[file.len() - 12..file.len() - 8].try_into().unwrap()) as usize;
+            let (blob, index) = puffin_blob(file).unwrap();
+            let index_ends = blob["offset"].as_u64().unwrap() as usize + index.len();
+            let named: Vec<usize> = (index_ends - TRAILER_LEN..index_ends).chain([4, footer]).collect();
+            let damaged = crate::damaged::damaged(file, &named, 10 + seed as u64, read);
+            assert!(damaged.refused > 1_000 && damaged.cut_and_read.is_empty() && damaged.stopped.is_empty(), "{what}: {}", damaged.said());
+            for (at, other) in &damaged.changed_and_other {
+                assert!(*at >= footer && other.0 == written.0 && other.1.is_none(), "{what}: {}", damaged.said());
+            }
         }
     }
 

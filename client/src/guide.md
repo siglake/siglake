@@ -11,6 +11,11 @@ reader, and a question only reads.
   that name alone.
 - `describe_table` gives a table's columns and their types. Do not guess a
   column's name: ask.
+- `find_attributes` gives the keys of a table's attributes, each with the
+  column that holds it (`log_attributes_int`) and the type its values were
+  sent as, and with `key` the values under one. It reads what the files say
+  of themselves and only the latest of the rows, so it is the way to learn
+  what to ask for; `complete` says whether anything may be missing.
 - `information_schema` and every `SHOW` statement (`SHOW TABLES`,
   `SHOW COLUMNS`) are off, and are refused with the kind `question`.
   `DESCRIBE acme.logs` works as a question too, and so does `DESCRIBE` of a

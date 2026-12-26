@@ -10,5 +10,6 @@ scripts
 infra
 tools
 docs
+fuzz
 **/__pycache__
 *.otlp

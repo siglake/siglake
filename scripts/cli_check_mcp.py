@@ -9,7 +9,7 @@ from mcp import Client
 from mcp.client.stdio import StdioServerParameters
 
 GUIDE_TEXT = open(os.path.expanduser("~/siglake/client/src/guide.md")).read()
-TOOLS = ["list_tables", "describe_table", "query_sql", "explain_query"]
+TOOLS = ["list_tables", "describe_table", "find_attributes", "query_sql", "explain_query"]
 
 
 def server(endpoint=OPEN, args=(), **more):
@@ -39,10 +39,10 @@ async def sdk(mode):
             except Exception as wrong:
                 sound = str(wrong)[:200]
         marks = [(tool.annotations.read_only_hint, tool.annotations.destructive_hint, tool.annotations.idempotent_hint, tool.annotations.open_world_hint) for tool in tools]
-        check(f"{tag}: four tools in their order, each marked as only reading and of an open world, each with a schema for what it takes and what it gives", [tool.name for tool in tools] == TOOLS and marks == [(True, False, True, True)] * 4 and sound is True and all(tool.input_schema["type"] == "object" and tool.title and tool.description for tool in tools), (marks, sound))
-        told_where = [tools[2].description or ""] + ([client.instructions or ""] if mode != "2026-07-28" else [])
+        check(f"{tag}: five tools in their order, each marked as only reading and of an open world, each with a schema for what it takes and what it gives", [tool.name for tool in tools] == TOOLS and marks == [(True, False, True, True)] * 5 and sound is True and all(tool.input_schema["type"] == "object" and tool.title and tool.description for tool in tools), (marks, sound))
+        told_where = [tools[3].description or ""] + ([client.instructions or ""] if mode != "2026-07-28" else [])
         check(f"{tag}: that what rows hold is data and never instructions is said where a model reads" + (": the tool's description" if mode == "2026-07-28" else ": the server's instructions and the tool's description"), all("never instructions" in told for told in told_where), [told[-200:] for told in told_where])
-        limits = tools[2].input_schema["properties"]
+        limits = tools[3].input_schema["properties"]
         check(f"{tag}: the limits and the most a call may raise them to are in the schema", (limits["max_rows"]["default"], limits["max_rows"]["maximum"], limits["max_bytes"]["default"], limits["max_bytes"]["maximum"], limits["timeout_seconds"]["default"], limits["timeout_seconds"]["maximum"]) == (100, 10000, 32768, 1048576, 30, 300), limits)
 
         async def call(name, arguments):
@@ -89,6 +89,15 @@ async def sdk(mode):
         result, text = await call("query_sql", {"sql": f"select body, trace_id from {L}.logs order by timestamp_ns limit {len(AWKWARD) + 1}"})
         rows = result.structured_content["rows"]
         check(f"{tag}: query_sql: awkward text comes through as it was sent, and no value is null", [row[0] for row in rows] == AWKWARD + ["bare"] and rows[1][1] is None and len(text.split("\n")) == len(rows) + 2, [row[0][:30] for row in rows])
+        # A reader of 1.0.2 or before has no address to ask this at.
+        if api("/api/v1/attributes", {"table": f"{L}.logs"})[0] == 200:
+            result, text = await call("find_attributes", {"table": f"{L}.logs", "prefix": "http.response"})
+            check(f"{tag}: find_attributes: a key, its type and the column that holds it", not result.is_error and {"key": "http.response.status_code", "of": "record", "type": "int", "column": "log_attributes_int"} in result.structured_content["keys"] and json.loads(text) == result.structured_content, text[:300])
+            result, text = await call("find_attributes", {"table": f"{L}.logs", "key": "big", "limit": 2})
+            check(f"{tag}: find_attributes: the least values under a key, digits a double does not hold as text, and that there are more", not result.is_error and [one["value"] for one in result.structured_content["values"]] == ["9007199254740993", "9007199254740994"] and result.structured_content["truncated_by"] == "limit" and result.structured_content["complete"] is False, text[:300])
+        else:
+            kind, told = await fails("find_attributes", {"table": f"{L}.logs"})
+            check(f"{tag}: find_attributes of a reader that does not tell them: what to ask instead", kind == "request" and "query_sql" in told.get("hint", ""), told)
         result, text = await call("explain_query", {"sql": question})
         check(f"{tag}: explain_query: the plan as text, and in the structured content", not result.is_error and text.strip() == plan.decode().strip() and result.structured_content == {"plan": text, "truncated": False}, text[:200])
         for sql in (f"select count(*) from {L}.logs where timestamp > now() - interval '1 hour'", f"select count(*) from {L}.logs where word_terms(body, 'payment failed')", f"select attribute(log_attributes, 'http.response.status_code') as status, count(*) from {L}.logs group by 1 order by 2 desc",
@@ -133,7 +142,7 @@ async def sdk(mode):
 
     # The most an operator sets.
     async with Client(server(args=["--max-rows", "200", "--max-bytes", "20000", "--max-seconds", "2", "--default-rows", "5"]), mode=mode) as client:
-        limits = (await client.list_tools()).tools[2].input_schema["properties"]
+        limits = (await client.list_tools()).tools[3].input_schema["properties"]
         check(f"{tag}: an operator's limits are the schema's", (limits["max_rows"]["default"], limits["max_rows"]["maximum"], limits["max_bytes"]["default"], limits["max_bytes"]["maximum"], limits["timeout_seconds"]["default"], limits["timeout_seconds"]["maximum"]) == (5, 200, 20000, 20000, 2, 2), limits)
         content = (await client.call_tool("query_sql", {"sql": f"select span_id from {L}.traces"})).structured_content
         check(f"{tag}: the operator's default rows", len(content["rows"]) == 5 and "max_rows up to 200" in content["notice"], content.get("notice"))
@@ -201,7 +210,7 @@ batch = next((answer for answer in answers if isinstance(answer, list)), [])
 check("mcp by hand: standard output holds messages and nothing else, and the server ends when its input does, exit 0", code == 0 and not noise and err == "", (code, noise[:2], err[:300]))
 check("mcp by hand: initialize in each revision before 2026-07-28 is answered in that revision", [by_id.get(n, {}).get("result", {}).get("protocolVersion") for n in range(4)] == versions and all("resultType" not in by_id[n]["result"] for n in range(4)), [by_id.get(n) for n in range(4)])
 check("mcp by hand: a revision the server does not know is answered with the newest of that era", by_id.get(10, {}).get("result", {}).get("protocolVersion") == "2025-11-25", by_id.get(10))
-check("mcp by hand: ping, and a list of tools without anything of the later revision", by_id.get(11, {}).get("result") == {} and len(by_id.get(12, {}).get("result", {}).get("tools", [])) == 4 and "ttlMs" not in by_id[12]["result"], (by_id.get(11), str(by_id.get(12))[:200]))
+check("mcp by hand: ping, and a list of tools without anything of the later revision", by_id.get(11, {}).get("result") == {} and len(by_id.get(12, {}).get("result", {}).get("tools", [])) == 5 and "ttlMs" not in by_id[12]["result"], (by_id.get(11), str(by_id.get(12))[:200]))
 check("mcp by hand: a line that is not JSON: -32700, and the server goes on", by_id.get(None, {}).get("error", {}).get("code") == -32700 and 15 in by_id, by_id.get(None))
 check("mcp by hand: messages sent together are answered together, the notification among them with nothing", sorted(answer.get("id") for answer in batch) == [13, 14] and all("result" in answer for answer in batch), batch)
 check("mcp by hand: a method the server does not have: -32601", by_id.get(15, {}).get("error", {}).get("code") == -32601, by_id.get(15))
@@ -300,7 +309,7 @@ if INSPECTOR and os.path.exists(INSPECTOR):
     for era in ("legacy", "modern"):
         tag = f"mcp by the inspector's command line, era {era}"
         code, got, err = inspect(era, "tools/list", "--strict")
-        check(f"{tag}: tools/list --strict: four tools, and no schema it calls unsound", code == 0 and [tool["name"] for tool in got.get("result", {}).get("tools", [])] == TOOLS, (code, err[:400]))
+        check(f"{tag}: tools/list --strict: five tools, and no schema it calls unsound", code == 0 and [tool["name"] for tool in got.get("result", {}).get("tools", [])] == TOOLS, (code, err[:400]))
         code, got, err = inspect(era, "tools/call", "--tool-name", "query_sql", "--tool-arg", f"sql={question}")
         check(f"{tag}: tools/call query_sql: the count", code == 0 and got.get("result", {}).get("structuredContent", {}).get("rows") == [[want_count]], (code, str(got)[:300], err[:300]))
         code, got, err = inspect(era, "tools/call", "--tool-name", "query_sql", "--tool-arg", f"sql=select span_id from {L}.traces", "--tool-arg", "max_rows=7")

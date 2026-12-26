@@ -96,7 +96,7 @@ for port in 7290 7291 7292 7293; do
   for _ in $(seq 600); do curl -sf -o /dev/null "http://127.0.0.1:$port/readyz" && break; sleep 0.1; done
 done
 
-CLIENT="$B" WORK="$W" INSPECTOR="${INSPECTOR:-/data/mcp-tools/node_modules/.bin/mcp-inspector}" CLAUDE_CODE="${CLAUDE_CODE:-/data/cc/node_modules/.bin/claude}" "$PY" scripts/cli_check.py check "$L" "$T" | tee -a $R/cli-check.jsonl | cut -c1-6000
+CLIENT="$B" CORE="$S" WORK="$W" INSPECTOR="${INSPECTOR:-/data/mcp-tools/node_modules/.bin/mcp-inspector}" CLAUDE_CODE="${CLAUDE_CODE:-/data/cc/node_modules/.bin/claude}" "$PY" scripts/cli_check.py check "$L" "$T" | tee -a $R/cli-check.jsonl | cut -c1-6000
 STATUS="${PIPESTATUS[0]}"
 cp -f "$W/checks.jsonl" "$R/cli-check.$L.checks.jsonl" 2>/dev/null
 

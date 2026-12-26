@@ -98,22 +98,28 @@ fn kept_for_merges(args: &ServeArgs, own: bool) -> Option<u64> {
     (own || (args.tables_root.is_some() && args.engine.merge)).then_some(args.engine.merge_keep_mb)
 }
 
-/// What a server says at its start of the memory it may use and of the two
-/// things it holds by a default that follows it. `merge_keep_mb` is `None`
+/// What a server says at its start of the memory it may use and of the
+/// three things it holds by a default that follows it: all of ingest
+/// (`all_mib`, zero for no such bound), and of that the files kept for their
+/// merges and the requests. `merge_keep_mb` is `None`
 /// for a server that merges nothing, which keeps no file whatever the flag
 /// says.
-fn memory_line(may_use: u64, of_a_group: bool, merge_keep_mb: Option<u64>, requests_mib: usize) -> String {
+fn memory_line(may_use: u64, of_a_group: bool, all_mib: u64, merge_keep_mb: Option<u64>, requests_mib: usize) -> String {
     let may = match (may_use, of_a_group) {
         (0, _) => "what the process may use could not be read".to_string(),
         (bytes, true) => format!("the process may use {} MiB (its control group's limit)", bytes >> 20),
         (bytes, false) => format!("the process may use {} MiB (the machine's)", bytes >> 20),
+    };
+    let all = match all_mib {
+        0 => "nothing holds its parts to it together (--ingest-memory-mb)".to_string(),
+        mib => format!("batches end sooner where {mib} MiB are held (--ingest-memory-mb)"),
     };
     let kept = match merge_keep_mb {
         None => "no files are kept for merges, since this server merges none".to_string(),
         Some(0) => "no files are kept for the merges (--merge-keep-mb)".to_string(),
         Some(mib) => format!("up to {mib} MiB of committed files are kept for the merges (--merge-keep-mb)"),
     };
-    format!("memory: {may}; {kept}, and requests wait when {requests_mib} MiB of them are held (--max-segments)")
+    format!("memory: {may}; {all}; {kept}, and requests wait when {requests_mib} MiB of them are held (--max-segments)")
 }
 
 fn default_threads() -> usize {
@@ -650,15 +656,44 @@ fn may_send(shard: &Shard, named: &Named, signal: Signal) -> Result<(), crate::l
     })
 }
 
+/// Why a request is refused whose table's files the store refuses.
+const NOT_STORED: &str = "the store takes none of this table's files for now, and as much of them waits as may: send again";
+/// The seconds its sender is told to wait: a file is tried again every five
+/// at the most.
+const NOT_STORED_SECS: u64 = 5;
+
+/// Whether a request is for a table whose files the store takes, or that
+/// has room for more that wait for it ([`crate::sink::Refused`]). Asked, as
+/// [`may_send`] is, once the request is read and before anything of it is
+/// decompressed or counted. It costs a look at one number on a server with no
+/// such table.
+fn stored(shard: &Shard, to: Addressed<'_>) -> bool {
+    if shard.metrics.tables_refused_by_store.load(Relaxed) == 0 {
+        return true;
+    }
+    // A thread that has had no request for the table yet knows none of it,
+    // and takes this one.
+    let refused = shard.known(to).is_some_and(|lane| lane.sender.refused().no_more());
+    if refused {
+        shard.metrics.refused_store.fetch_add(1, Relaxed);
+    }
+    !refused
+}
+
 /// What a request sent over HTTP is answered when its workspace has sent
 /// what it may: 429, and in Retry-After the seconds until the workspace
 /// has something left again, a minute at most.
 fn refused_limit(json: bool, over: crate::limits::Over) -> Response<RespBody> {
+    told_to_wait(json, SENT_WHAT_IT_MAY, over.seconds.ceil().clamp(1.0, 60.0) as u64)
+}
+
+/// 429, why, and in Retry-After how many seconds to wait.
+fn told_to_wait(json: bool, why: &'static str, seconds: u64) -> Response<RespBody> {
     let mut resp = match json {
-        true => refused_json(StatusCode::TOO_MANY_REQUESTS, SENT_WHAT_IT_MAY),
-        false => refused(StatusCode::TOO_MANY_REQUESTS, SENT_WHAT_IT_MAY),
+        true => refused_json(StatusCode::TOO_MANY_REQUESTS, why),
+        false => refused(StatusCode::TOO_MANY_REQUESTS, why),
     };
-    resp.headers_mut().insert("retry-after", HeaderValue::from(over.seconds.ceil().clamp(1.0, 60.0) as u64));
+    resp.headers_mut().insert("retry-after", HeaderValue::from(seconds));
     resp
 }
 
@@ -720,6 +755,13 @@ struct OpenTable {
     seed: u64,
     /// Set once the table is being closed: no thread is given a lane of it.
     closing: AtomicBool,
+}
+
+impl OpenTable {
+    /// Whether the store refuses the table's files.
+    fn refused(&self) -> bool {
+        self.lanes.iter().any(|lane| lane.lock().expect("a table's lanes").as_ref().is_some_and(|lane| lane.sender.refused().is()))
+    }
 }
 
 /// A table that requests name, as the server has it: open, being opened
@@ -1374,9 +1416,24 @@ impl Tables {
         // hundreds of tables is not ready until all of them are open.
         let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
         let started = std::sync::Mutex::new(Vec::new());
+        let (threads, ended) = (left.len().min(AT_ONCE), AtomicUsize::new(0));
         std::thread::scope(|scope| {
-            for _ in 0..left.len().min(AT_ONCE) {
+            // A start says how far it is now and then: it does not listen
+            // until every table's log is read back.
+            if starting && !left.is_empty() {
+                let (all, opened) = (left.len(), || (ended.load(Relaxed) < threads).then(|| started.lock().expect("the tables opened").len()));
+                scope.spawn(move || say_while_opening(all, SAY_OPENING_EVERY, opened, |line| eprintln!("{line}")));
+            }
+            for _ in 0..threads {
                 scope.spawn(|| {
+                    // Counted as it ends, however it ends.
+                    struct Ends<'a>(&'a AtomicUsize);
+                    impl Drop for Ends<'_> {
+                        fn drop(&mut self) {
+                            self.0.fetch_add(1, Relaxed);
+                        }
+                    }
+                    let _ends = Ends(&ended);
                     while !failed.load(Relaxed) {
                         let Some(name) = left.get(next.fetch_add(1, Relaxed)) else { break };
                         // As a request of the server's own kind would
@@ -1723,9 +1780,13 @@ impl Tables {
         let now = unix_ms();
         let due: Vec<(String, Arc<OpenTable>, watch::Sender<bool>)> = {
             let mut open = self.open.blocking_lock();
+            // Closing a table waits until the store has its files, and one is
+            // closed after another: one whose files the store refuses is
+            // left for when it takes them.
             let mut without: Vec<(u64, String)> = open
                 .iter()
                 .filter_map(|(key, slot)| match slot {
+                    Slot::Open(table) if table.refused() => None,
                     Slot::Open(table) => Some((now.saturating_sub(table.used.load(Relaxed)), key.clone())),
                     Slot::Opening(_) | Slot::Closing(_) => None,
                 })
@@ -1839,6 +1900,25 @@ impl Tables {
 /// How many tables a server starts on at once where it opens those an
 /// earlier run left rows of, and how many it ends at once when it leaves.
 const AT_ONCE: usize = 16;
+
+/// How often a start says how far it is while it reads tables' logs back.
+const SAY_OPENING_EVERY: Duration = Duration::from_secs(10);
+
+/// While a start opens the `all` tables that have rows left in the log,
+/// which reads their logs back before the server listens: a line every
+/// `every`, how many of them are open (`opened`, until it says the start has
+/// ended) and how long the start has been at it.
+fn say_while_opening(all: usize, every: Duration, opened: impl Fn() -> Option<usize>, mut say: impl FnMut(String)) {
+    let since = Instant::now();
+    let mut next = every;
+    while let Some(done) = opened().filter(|done| *done < all) {
+        if since.elapsed() >= next {
+            say(format!("the start has opened {done} of the {all} tables with rows left in the log after {:.1} s, and listens once it has read back the others' logs", since.elapsed().as_secs_f64()));
+            next += every;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 
 /// A table to make under the root that servers of several tables are given,
 /// before any request names it.
@@ -2159,6 +2239,78 @@ async fn within<T>(until: Option<tokio::time::Instant>, waited: impl std::future
 /// has been told to stop.
 const LEAVE: Duration = Duration::from_secs(10);
 
+/// What a server that was told to stop waits for now, by its own figures:
+/// `answering` while its request threads have not ended. `refused` is how
+/// many tries of an upload had failed when it was told.
+fn waits_for(m: &Metrics, answering: bool, refused: u64) -> String {
+    let count = |n: u64, one: &str, more: &str| (n > 0).then(|| format!("{n} {}", if n == 1 { one } else { more }));
+    let (uploads, refused) = (m.uploads_in_flight.load(Relaxed), m.upload_retries.load(Relaxed).saturating_sub(refused));
+    let waits: Vec<String> = [
+        answering.then(|| "the requests under way to be answered".to_string()),
+        count(m.queue_depth.load(Relaxed), "segment of requests to be written", "segments of requests to be written"),
+        count(uploads, "file on its way to the store", "files on their way to the store").map(|files| match refused {
+            0 => files,
+            refused => format!("{files} (which failed {refused} tries since: a file the store refuses is tried until it is taken, and the log, where there is one, has its rows)"),
+        }),
+        count(m.uncommitted_batches.load(Relaxed), "batch of rows to be committed", "batches of rows to be committed"),
+        count(m.merges_in_flight.load(Relaxed), "merge under way or waiting for its place", "merges under way or waiting for their place"),
+        count(m.old_merges_in_flight.load(Relaxed), "merge of old files to be ended where it is", "merges of old files to be ended where they are"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    match waits.is_empty() {
+        true => "the last writes to the tables".to_string(),
+        false => waits.join(", "),
+    }
+}
+
+/// Says in the log what a server that was told to stop still waits for, two
+/// seconds in and every ten after that, until this is let go of. A stop
+/// takes as long as what is under way does, which may be a merge of many
+/// rows or a store that takes no file, and said nothing meanwhile.
+struct StopSays {
+    /// Whether the request threads have ended, and whether the stop has.
+    told: Arc<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StopSays {
+    fn begin(metrics: Arc<Metrics>, first: Duration, then: Duration, mut say: impl FnMut(String) + Send + 'static) -> StopSays {
+        let told = Arc::new((std::sync::Mutex::new((false, false)), std::sync::Condvar::new()));
+        let (theirs, refused, began) = (told.clone(), metrics.upload_retries.load(Relaxed), Instant::now());
+        let thread = std::thread::Builder::new().name("stop-says".into()).spawn(move || {
+            let mut next = first;
+            let mut told = theirs.0.lock().expect("how far the stop is");
+            while !told.1 {
+                let waits = next.saturating_sub(began.elapsed());
+                if waits.is_zero() {
+                    say(format!("stopping for {:.0} s: waits for {}", began.elapsed().as_secs_f64(), waits_for(&metrics, !told.0, refused)));
+                    next += then;
+                    continue;
+                }
+                told = theirs.1.wait_timeout(told, waits).expect("how far the stop is").0;
+            }
+        });
+        StopSays { told, thread: thread.ok() }
+    }
+
+    /// The request threads have ended.
+    fn answered(&self) {
+        self.told.0.lock().expect("how far the stop is").0 = true;
+    }
+}
+
+impl Drop for StopSays {
+    fn drop(&mut self) {
+        self.told.0.lock().expect("how far the stop is").1 = true;
+        self.told.1.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// `age`, up to a tenth either side.
 fn about(age: Duration) -> Duration {
     use std::hash::{BuildHasher, Hasher};
@@ -2227,21 +2379,36 @@ impl Shard {
         }
     }
 
-    async fn lane(&self, to: Addressed<'_>) -> Result<Arc<Lane>, Refusal> {
-        let (which, value): (u8, &[u8]) = match (to.table, to.workspace) {
-            (Some(table), _) => (b't', table.as_bytes()),
-            (None, Some(workspace)) => (b'w', workspace.as_bytes()),
-            (None, None) if !self.own_nowhere && self.own.shape.signal() == to.signal => return Ok(self.own.clone()),
-            (None, None) => (b'w', DEFAULT_WORKSPACE.as_bytes()),
-        };
-        let Some(tables) = &self.tables else { return Err(Refusal(StatusCode::NOT_FOUND, "this server writes one table, and takes no request that names one".into())) };
+    /// What a request's table is known by to this thread: whether it names a
+    /// table (`t`) or a workspace (`w`), and which. None for the server's own
+    /// table.
+    fn names<'a>(&self, to: Addressed<'a>) -> Option<(u8, &'a [u8])> {
+        match (to.table, to.workspace) {
+            (Some(table), _) => Some((b't', table.as_bytes())),
+            (None, Some(workspace)) => Some((b'w', workspace.as_bytes())),
+            (None, None) if !self.own_nowhere && self.own.shape.signal() == to.signal => None,
+            (None, None) => Some((b'w', DEFAULT_WORKSPACE.as_bytes())),
+        }
+    }
+
+    /// The lane a request of this thread had before for the same table, if
+    /// one did and the table is open.
+    fn known(&self, to: Addressed<'_>) -> Option<Arc<Lane>> {
+        let Some((which, value)) = self.names(to) else { return Some(self.own.clone()) };
         // By the kind as well: a workspace is three tables.
         let key = [&[to.signal as u8, which][..], value].concat();
         let known = self.named.lock().expect("a thread's lanes").get(&key).and_then(Weak::upgrade);
-        if let Some(lane) = known.filter(|lane| !lane.closed.load(Relaxed)) {
+        known.filter(|lane| !lane.closed.load(Relaxed))
+    }
+
+    async fn lane(&self, to: Addressed<'_>) -> Result<Arc<Lane>, Refusal> {
+        let Some((which, value)) = self.names(to) else { return Ok(self.own.clone()) };
+        let Some(tables) = &self.tables else { return Err(Refusal(StatusCode::NOT_FOUND, "this server writes one table, and takes no request that names one".into())) };
+        if let Some(lane) = self.known(to) {
             lane.used.store(unix_ms(), Relaxed);
             return Ok(lane);
         }
+        let key = [&[to.signal as u8, which][..], value].concat();
         let name = match which {
             b't' => table_named(value)?,
             _ => TableName { namespace: workspace_named(value)?, table: to.signal.table().to_string() },
@@ -2406,20 +2573,28 @@ impl Shard {
         Ok(Appended::Taken)
     }
 
+    /// Close this thread's segments that are at their age. One whose table
+    /// has a full queue of them waits for its place on a task of its own:
+    /// the other tables' are closed at their age whatever the workers of
+    /// that one wait for.
     async fn seal_if_old(&self) {
         for lane in self.lanes() {
-            let mut st = lane.state.lock().await;
-            if st.open.as_ref().is_some_and(|s| s.created.elapsed() >= self.max_segment_age) {
-                lane.seal(&mut st).await;
+            // Held, it is by a request that waits for the same queue or by
+            // that task: the segment that was open is on its way.
+            let Ok(st) = lane.state.try_lock() else { continue };
+            if st.open.as_ref().is_none_or(|s| s.created.elapsed() < self.max_segment_age) {
+                continue;
+            }
+            drop(st);
+            let mut sealed = Box::pin(async move { lane.seal(&mut *lane.state.lock().await).await });
+            if futures_util::poll!(&mut sealed).is_pending() {
+                tokio::spawn(sealed);
             }
         }
     }
 
     async fn seal_now(&self) {
-        for lane in self.lanes() {
-            let mut st = lane.state.lock().await;
-            lane.seal(&mut st).await;
-        }
+        futures_util::future::join_all(self.lanes().into_iter().map(|lane| async move { lane.seal(&mut *lane.state.lock().await).await })).await;
     }
 }
 
@@ -2814,6 +2989,10 @@ async fn ingest_http(req: Request<Incoming>, shard: &Shard, sender: &Sender, sig
         shard.metrics.rejected.fetch_add(1, Relaxed);
         return Ok(refused_limit(json, over));
     }
+    if !stored(shard, named.addressed(signal)) {
+        shard.metrics.rejected.fetch_add(1, Relaxed);
+        return Ok(told_to_wait(json, NOT_STORED, NOT_STORED_SECS));
+    }
     let (payload, encoding) = decompress(encoding, body.clone(), shard.limits.decompressed)?;
     let untold = sender.untold(&named, signal);
     if json {
@@ -2904,6 +3083,9 @@ async fn ingest_grpc(req: Request<Incoming>, shard: &Shard, sender: &Sender, sig
         // The message plus its five-byte prefix.
         let body = read_body(req, shard.limits.grpc_message + 5).await?;
         may_send(shard, &named, signal).map_err(|_| Refusal(StatusCode::TOO_MANY_REQUESTS, SENT_WHAT_IT_MAY.into()))?;
+        if !stored(shard, named.addressed(signal)) {
+            return Err(Refusal(StatusCode::TOO_MANY_REQUESTS, NOT_STORED.into()));
+        }
         if body.len() < 5 {
             return Err(Refusal(StatusCode::BAD_REQUEST, "missing gRPC message".into()));
         }
@@ -3068,7 +3250,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
         None => None,
     };
     let shared = match args.tables_root.is_some() {
-        true => Some(Shared::new(&args.engine)?),
+        true => Some(Shared::new(&args.engine, metrics)?),
         false => None,
     };
     // What the server remembers of the requests it takes, and the seed of
@@ -3083,7 +3265,9 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
     // A permit a MiB of what the segments hold.
     let budget = requests_budget_mib(threads, args.engine.workers, args.segment_mb, args.max_segments, may_use);
     let permits = Arc::new(Semaphore::new(budget));
-    eprintln!("{}", memory_line(may_use, of_a_group, kept_for_merges(args, engine.merges()), budget));
+    let held = permits.clone();
+    engine.held().requests(move || ((budget - held.available_permits().min(budget)) * PERMIT_BYTES) as u64);
+    eprintln!("{}", memory_line(may_use, of_a_group, engine.held().most_mib(), kept_for_merges(args, engine.merges()), budget));
 
     // Replay what an earlier run acknowledged but did not commit, before
     // taking new traffic.
@@ -3192,6 +3376,52 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
     Ok((engine, tables, shards))
 }
 
+/// The most MiB of the log that rows not yet committed may have behind them,
+/// and the line that says so at the start: as told (`--max-uncommitted-mb`);
+/// or, told nothing, half of what the log's disk has for it, `start` being
+/// what is free there and what the log holds already. Not of the disk's
+/// size: on a disk that other data fills, half of the size may be more than
+/// is free, and the log would fill the disk before any request waits.
+fn uncommitted_bound(told: Option<usize>, start: Option<(u64, u64)>) -> (Option<usize>, String) {
+    const SAYS: &str = "rows stored and not yet committed may have";
+    match (told, start) {
+        (None, Some((free, held))) => {
+            let most = (((free + held) / 2) >> 20).max(1) as usize;
+            let said = format!(
+                "{SAYS} {most} MiB of the log behind them: half of the {} MiB its disk has for it, {} free and {} of the log's own (--max-uncommitted-mb)",
+                (free + held) >> 20,
+                free >> 20,
+                held >> 20
+            );
+            (Some(most), said)
+        }
+        (told, _) => (told, format!("{SAYS} {} MiB of the log behind them", told.unwrap_or(crate::sink::Waiting::MIB))),
+    }
+}
+
+/// How much of the log may be behind rows not yet committed: told nothing,
+/// half of what the log's disk has for it now ([`uncommitted_bound`]), set in
+/// `args` and said. And, where there is a log, what it may come to on its
+/// disk, which what merges and folds put by there leaves it: what its rows
+/// not yet committed may have behind them, what its requests in no batch yet
+/// and its workers' open batches may come to, as `begin` holds them, and what
+/// its disk had for it, of which a sixteenth is kept.
+fn bound_the_log(args: &mut ServeArgs, mut say: impl FnMut(String)) -> Option<crate::merge::Reserve> {
+    let start = args.wal().and_then(|dir| crate::wal::at_start(dir));
+    let (most, said) = uncommitted_bound(args.engine.max_uncommitted_mb, start);
+    args.engine.max_uncommitted_mb = most;
+    say(said);
+    args.wal()?;
+    let requests = requests_budget_mib(args.ingest_threads.max(1), args.engine.workers, args.segment_mb, args.max_segments, crate::metrics::memory_and_whence().0);
+    let batch_mb = args.engine.batch_mb.unwrap_or_else(|| crate::engine::batch_mb_for(args.engine.workers, crate::metrics::memory_bytes()));
+    Some(crate::merge::Reserve {
+        most: (args.engine.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB) as u64) << 20,
+        start: start.map_or(0, |(free, held)| free + held),
+        unplaced: (requests as u64) << 20,
+        batches: ((batch_mb * args.engine.workers) as u64) << 20,
+    })
+}
+
 pub fn run_serve(mut args: ServeArgs) -> Result<()> {
     // Before anything of the log is read or deleted, and until the last
     // commit of this run has let go of what it covers: this server alone
@@ -3201,15 +3431,13 @@ pub fn run_serve(mut args: ServeArgs) -> Result<()> {
         None => None,
     };
     // How much of the log may be behind rows not yet committed, where
-    // nobody said: half of the disk the log is on.
-    if let (None, Some(disk)) = (args.engine.max_uncommitted_mb, args.wal().and_then(|dir| crate::wal::disk_bytes(dir))) {
-        args.engine.max_uncommitted_mb = Some(((disk / 2) >> 20).max(1) as usize);
-    }
-    eprintln!(
-        "rows stored and not yet committed may have {} MiB of the log behind them",
-        args.engine.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB)
-    );
+    // nobody said: half of what its disk has for it now.
+    let reserve = bound_the_log(&mut args, |line| eprintln!("{line}"));
     let metrics = Arc::new(Metrics::default());
+    // What merges and folds put by on the log's disk leaves the log its room.
+    if let (Some(dir), Some(reserve)) = (args.wal(), reserve) {
+        crate::merge::set_beside_log(dir, reserve, metrics.clone());
+    }
     let (engine, tables, shards) = begin(&args, &metrics)?;
     let threads = shards.len();
     let mut conn_txs = Vec::with_capacity(threads);
@@ -3258,16 +3486,23 @@ pub fn run_serve(mut args: ServeArgs) -> Result<()> {
         Ok::<_, anyhow::Error>(())
     })?;
 
+    let told = Instant::now();
     eprintln!("shutting down: sealing segments and flushing workers");
+    // No merge begins from here on: the stop would wait for it.
+    metrics.leaving.store(true, Relaxed);
+    let says = StopSays::begin(metrics.clone(), Duration::from_secs(2), Duration::from_secs(10), |said| eprintln!("{said}"));
     drop(conn_txs);
     for h in handles {
         let _ = h.join();
     }
+    says.answered();
     let named = tables.map(|tables| tables.shutdown());
     engine.shutdown()?;
     if let Some(named) = named {
         named?;
     }
+    drop(says);
+    eprintln!("stopped, {:.1} s after it was told to: every table is let go", told.elapsed().as_secs_f64());
     reporter.store(true, Relaxed);
     eprintln!("final: {}", serde_json::to_string(&metrics.snapshot())?);
     Ok(())
@@ -3619,6 +3854,33 @@ mod tests {
     /// was where an eighth of the memory is as much, an eighth of the
     /// memory where it is less, never under a segment a thread, and what
     /// it is told.
+    /// A server that was told to stop says what it still waits for, a while
+    /// in and every so often after that, and nothing once it has stopped.
+    #[test]
+    fn a_stop_that_takes_long_says_what_it_waits_for() {
+        let metrics = Arc::new(Metrics::default());
+        metrics.upload_retries.store(7, Relaxed);
+        assert_eq!(waits_for(&metrics, true, 7), "the requests under way to be answered");
+        assert_eq!(waits_for(&metrics, false, 7), "the last writes to the tables");
+        let (heard, said) = std::sync::mpsc::channel();
+        let says = StopSays::begin(metrics.clone(), Duration::from_millis(50), Duration::from_millis(50), move |line| heard.send(line).unwrap());
+        assert_eq!(said.recv_timeout(Duration::from_secs(10)).unwrap(), "stopping for 0 s: waits for the requests under way to be answered");
+        metrics.queue_depth.store(1, Relaxed);
+        metrics.uploads_in_flight.store(3, Relaxed);
+        metrics.upload_retries.store(12, Relaxed);
+        metrics.uncommitted_batches.store(2, Relaxed);
+        metrics.merges_in_flight.store(1, Relaxed);
+        says.answered();
+        let last = "1 segment of requests to be written, 3 files on their way to the store (which failed 5 tries since: a file the store refuses is tried until it is taken, and the log, where there is one, has its rows), 2 batches of rows to be committed, 1 merge under way or waiting for its place";
+        let until = Instant::now() + Duration::from_secs(10);
+        while !said.recv_timeout(Duration::from_secs(10)).unwrap().ends_with(&format!("waits for {last}")) {
+            assert!(Instant::now() < until);
+        }
+        drop(says);
+        // It has ended, and with it what it said by.
+        while said.recv().is_ok() {}
+    }
+
     #[test]
     fn the_requests_held_follow_the_memory_only_where_it_is_small() {
         // Sixteen threads and workers, segments of 32 MiB: 1,536 MiB on a
@@ -3637,18 +3899,18 @@ mod tests {
         assert_eq!(requests_budget_mib(16, 16, 32, 100, 8 << 30), 3200);
         assert_eq!(requests_budget_mib(16, 16, 32, 4, 8 << 30), 512);
         assert_eq!(
-            memory_line(8 << 30, true, Some(1024), 1024),
-            "memory: the process may use 8192 MiB (its control group's limit); up to 1024 MiB of committed files are kept for the merges (--merge-keep-mb), and requests wait when 1024 MiB of them are held (--max-segments)"
+            memory_line(8 << 30, true, 6144, Some(1024), 1024),
+            "memory: the process may use 8192 MiB (its control group's limit); batches end sooner where 6144 MiB are held (--ingest-memory-mb); up to 1024 MiB of committed files are kept for the merges (--merge-keep-mb), and requests wait when 1024 MiB of them are held (--max-segments)"
         );
-        assert!(memory_line(61 << 30, false, Some(4096), 1536).starts_with("memory: the process may use 62464 MiB (the machine's); up to 4096 MiB"));
-        assert!(memory_line(0, false, Some(4096), 1536).starts_with("memory: what the process may use could not be read; up to 4096 MiB"));
+        assert!(memory_line(61 << 30, false, 46848, Some(4096), 1536).starts_with("memory: the process may use 62464 MiB (the machine's); batches end sooner where 46848 MiB are held (--ingest-memory-mb); up to 4096 MiB"));
+        assert!(memory_line(0, false, 0, Some(4096), 1536).starts_with("memory: what the process may use could not be read; nothing holds its parts to it together (--ingest-memory-mb); up to 4096 MiB"));
         // A server that merges nothing keeps no file whatever the flag
         // says, and one told to keep none says so.
         assert_eq!(
-            memory_line(8 << 30, true, None, 384),
-            "memory: the process may use 8192 MiB (its control group's limit); no files are kept for merges, since this server merges none, and requests wait when 384 MiB of them are held (--max-segments)"
+            memory_line(8 << 30, true, 1000, None, 384),
+            "memory: the process may use 8192 MiB (its control group's limit); batches end sooner where 1000 MiB are held (--ingest-memory-mb); no files are kept for merges, since this server merges none, and requests wait when 384 MiB of them are held (--max-segments)"
         );
-        assert!(memory_line(8 << 30, true, Some(0), 384).contains("; no files are kept for the merges (--merge-keep-mb), and requests wait"));
+        assert!(memory_line(8 << 30, true, 1000, Some(0), 384).contains("; no files are kept for the merges (--merge-keep-mb), and requests wait"));
         // A server of the tables that requests name has none of its own, and
         // merges those.
         use clap::Parser;
@@ -4190,7 +4452,6 @@ mod tests {
         assert!(logs.attributes && !logs.record_attributes);
         assert!(spans.attributes && !spans.record_attributes);
         assert!(points.attributes && points.record_attributes);
-        assert!(!of(&["--shape", "events"]).attributes);
         // A list that is given is the whole of what is built.
         let plain = of(&["--index", crate::engine::DEFAULT_INDEX]);
         assert!(!plain.attributes && plain.seg3 && plain.keys);
@@ -4365,14 +4626,11 @@ mod tests {
     /// starts after it puts every row in the table once.
     #[test]
     fn a_server_killed_between_two_files_of_a_request_puts_each_of_its_rows_in_the_table_once() {
-        use crate::batch::Shape::{Events, Metrics, Otel, Traces};
-        for (shape, signal, named) in [(Otel, Signal::Logs, "acme.logs"), (Events, Signal::Logs, "acme.logs"), (Traces, Signal::Traces, "acme.traces"), (Metrics, Signal::Metrics, "acme.metrics")] {
+        use crate::batch::Shape::{Metrics, Otel, Traces};
+        for (shape, signal, named) in [(Otel, Signal::Logs, "acme.logs"), (Traces, Signal::Traces, "acme.traces"), (Metrics, Signal::Metrics, "acme.metrics")] {
             let dir = scratch("between-files");
             let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
-            let mut flags = vec!["--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir", wal.to_str().unwrap()];
-            if shape == Events {
-                flags.extend(["--shape", "events", "--order", "time", "--index", "none"]);
-            }
+            let flags = ["--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir", wal.to_str().unwrap()];
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             let name = HeaderValue::from_static(named);
             let to = || Addressed { signal, table: Some(&name), workspace: None, untold: None, key: None };
@@ -4381,7 +4639,8 @@ mod tests {
             // files handed over.
             crate::pipeline::STANDS_STILL_AFTER.lock().unwrap().push((address.clone(), 1 << 20, 2));
             let (metrics, engine, tables, shard) = begun(&flags);
-            let requests = [(10, 7), (4_096, 1_000), (10, 5)].map(|(name, rows)| Bytes::from(crate::room::tests::request(shape, name, rows, &[])));
+            let request = |rows| crate::room::tests::request(shape, 10, rows, &[]);
+            let requests = [request(7), crate::room::tests::long_rows(shape, 4_096, 1_000), request(5)].map(Bytes::from);
             rt.block_on(async {
                 for request in &requests {
                     assert_eq!(take_sent(&shard, to(), request.clone(), Encoding::Identity, request.clone()).await.map_err(|Refusal(status, _)| status), Ok(Took::Now), "{shape}");
@@ -4548,6 +4807,117 @@ mod tests {
             let said = refused(status, "no");
             assert_eq!((said.status(), said.headers().get("retry-after").is_none(), grpc_status(status)), (status, true, over_grpc));
         }
+    }
+
+    /// A thread closes the segments of its other tables at their age though
+    /// one table's queue is full and stays so.
+    #[test]
+    fn a_table_whose_queue_is_full_holds_up_no_other_tables_segments() {
+        let dir = scratch("full-queue");
+        let root = format!("file://{}", dir.join("root").display());
+        let (_metrics, engine, tables, shard) = begun(&["--sink", "null", "--no-wal", "--tables-root", &root, "--new-tables", "--max-segment-age-secs", "0.001"]);
+        let memory = Arc::new(Semaphore::new(64));
+        let lane = |depth: usize| {
+            let (sender, queue) = SegmentSender::to_a_queue(depth);
+            (Arc::new(Lane { state: Mutex::new(ShardState { open: None, next_id: 0 }), sender, wal: None, closed: AtomicBool::new(false), used: Default::default(), shape: crate::batch::Shape::Otel, taken: Default::default(), workspace: Arc::from("default"), seed: 0 }), queue)
+        };
+        let open = |rows: usize| {
+            let payload = logs(rows);
+            Some(OpenSegment { id: 0, bytes: payload.len(), payloads: vec![payload], from: vec![None], keys: Vec::new(), records: rows as u64, created: Instant::now(), wal_path: None, logged: 0, last_frame: None, permit: memory.clone().try_acquire_many_owned(1).unwrap(), room: PERMIT_BYTES })
+        };
+        // The table that is full is looked at first or second, whichever
+        // way the thread's lanes come.
+        let ((full, theirs), (one, ones), (two, twos)) = (lane(1), lane(8), lane(8));
+        for (name, lane) in [("0", &one), ("1", &full), ("2", &two)] {
+            shard.named.lock().unwrap().insert(name.as_bytes().to_vec(), Arc::downgrade(lane));
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            for round in 1..=3usize {
+                for lane in [&full, &one, &two] {
+                    // The one with a full queue still has the segment it
+                    // waits with from the second round on.
+                    if let Ok(mut st) = lane.state.try_lock() {
+                        st.open = open(round);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::time::timeout(Duration::from_secs(10), shard.seal_if_old()).await.expect("the segments of a thread wait behind one table's queue");
+                assert_eq!([&ones, &twos].map(|queue| queue.try_recv().map(|segment| segment.records)), [Ok(round as u64), Ok(round as u64)]);
+            }
+            // The full table's go one after another as there is room, each
+            // once.
+            for rows in [1, 2] {
+                let segment = tokio::time::timeout(Duration::from_secs(10), theirs.recv_async()).await.expect("a segment").unwrap();
+                assert_eq!(segment.records, rows);
+            }
+            assert!(theirs.is_empty());
+        });
+        drop(shard);
+        tables.unwrap().shutdown().unwrap();
+        engine.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A table whose files the store refuses, with as much waiting as may:
+    /// its requests are answered 429 before anything of them is taken, in
+    /// every writing of them, and told when to come again; the server's
+    /// other tables' are taken, and its own once the store takes its files.
+    #[test]
+    fn requests_for_a_table_whose_files_the_store_refuses_are_told_to_wait_and_no_others() {
+        let dir = scratch("refused-table");
+        let root = format!("file://{}", dir.join("root").display());
+        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--no-wal", "--tables-root", &root, "--new-tables", "--max-uploads-mb", "16", "--table-idle-secs", "1"]);
+        let header = |value: &str| HeaderValue::from_str(value).unwrap();
+        let (logs_of, workspace) = (header("acme.logs"), header("acme"));
+        let to = |table: Option<&str>| (table.map(header), Signal::Logs);
+        let is_stored = |table: Option<&str>, workspace: Option<&HeaderValue>| {
+            let (table, signal) = to(table);
+            stored(&shard, Addressed { signal, table: table.as_ref(), workspace, untold: None, key: None })
+        };
+        // By its workspace's name it is the same table.
+        assert_eq!(send(&tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap(), &shard, Signal::Logs, None, Some("acme"), logs(3)), Ok(()));
+        assert_eq!(give(&shard, &[(Some("acme.logs"), 3), (Some("other.logs"), 3), (None, 3)]), vec![Ok(()); 3]);
+        let began = Instant::now();
+        while metrics.rows_uploaded.load(Relaxed) < 12 {
+            assert!(began.elapsed() < Duration::from_secs(60), "the rows sent are not stored");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let lane = shard.known(Addressed::logs(Some(&logs_of))).expect("the table's lane");
+        // Refused, and with room for more of its files to wait.
+        let some = lane.sender.refused().refused_for_tests(3);
+        assert_eq!(metrics.tables_refused_by_store.load(Relaxed), 1);
+        assert!(is_stored(Some("acme.logs"), None));
+        // With as much as may.
+        let more = lane.sender.refused().refused_for_tests(1);
+        assert!(!is_stored(Some("acme.logs"), None));
+        assert!(is_stored(Some("other.logs"), None) && is_stored(None, None) && is_stored(Some("new.logs"), None));
+        assert!(!is_stored(None, Some(&workspace)));
+        assert_eq!(metrics.refused_store.load(Relaxed), 2);
+        for json in [false, true] {
+            let said = told_to_wait(json, NOT_STORED, NOT_STORED_SECS);
+            assert_eq!((said.status(), said.headers()["retry-after"].to_str().unwrap()), (StatusCode::TOO_MANY_REQUESTS, "5"));
+        }
+        // It is not closed for want of requests while that lasts, which
+        // would wait for the store with every other table's closing behind
+        // it; the other table is.
+        let open = |key: &str| tables.as_ref().unwrap().open.blocking_lock().contains_key(key);
+        let began = Instant::now();
+        while open("other.logs") {
+            assert!(began.elapsed() < Duration::from_secs(60), "the other table is still open");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Asked for a moment after the other, and as long ago now.
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(open("acme.logs"));
+        // The store takes one.
+        lane.sender.refused().taken_for_tests();
+        assert!(is_stored(Some("acme.logs"), None));
+        assert_eq!((metrics.refused_store.load(Relaxed), metrics.tables_refused_by_store.load(Relaxed)), (2, 0));
+        drop((some, more, lane, shard));
+        tables.unwrap().shutdown().unwrap();
+        engine.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -6452,6 +6822,153 @@ mod tests {
         engine.shutdown().unwrap();
         assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(9));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A start says how far it is now and then while it reads tables' logs
+    /// back, and nothing once every table is open or the start has ended.
+    #[test]
+    fn a_start_says_how_far_it_is_while_it_reads_logs_back() {
+        // One table of three open until two lines are said, then all.
+        let (began, lines, said) = (Instant::now(), std::cell::Cell::new(0), std::cell::RefCell::new(Vec::new()));
+        say_while_opening(3, Duration::from_millis(100), || Some(if lines.get() < 2 { 1 } else { 3 }), |line| {
+            said.borrow_mut().push(line);
+            lines.set(lines.get() + 1);
+        });
+        let said = said.into_inner();
+        assert!(began.elapsed() >= Duration::from_millis(200), "{said:?}");
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said.iter().all(|line| line.starts_with("the start has opened 1 of the 3 tables with rows left in the log after ") && line.ends_with(" s, and listens once it has read back the others' logs")), "{said:?}");
+        let mut said = Vec::new();
+        say_while_opening(3, Duration::from_millis(10), || None, |line| said.push(line));
+        say_while_opening(3, Duration::from_millis(10), || Some(3), |line| said.push(line));
+        assert!(said.is_empty(), "{said:?}");
+    }
+
+    /// Told nothing, the log may have half of what its disk has for it
+    /// behind rows not yet committed: what is free and what the log holds,
+    /// not half of the disk. The line at the start says so; a bound that was
+    /// told stays as it was told.
+    #[test]
+    fn a_bound_nobody_told_is_half_of_what_the_logs_disk_has_for_it() {
+        const MIB: u64 = 1 << 20;
+        // A disk of 885 GB with 232 GB free and 2 GiB of the log's own.
+        let (most, said) = uncommitted_bound(None, Some((221_253 * MIB, 2_048 * MIB)));
+        assert_eq!(most, Some(111_650));
+        assert_eq!(said, "rows stored and not yet committed may have 111650 MiB of the log behind them: half of the 223301 MiB its disk has for it, 221253 free and 2048 of the log's own (--max-uncommitted-mb)");
+        assert_eq!(uncommitted_bound(Some(4_000), Some((221_253 * MIB, 0))), (Some(4_000), "rows stored and not yet committed may have 4000 MiB of the log behind them".to_string()));
+        // No log, and nothing told: the engine's own.
+        assert_eq!(uncommitted_bound(None, None).0, None);
+        // A full disk still has a MiB.
+        assert_eq!(uncommitted_bound(None, Some((0, 0))).0, Some(1));
+    }
+
+    /// A server's log is bounded by half of what its disk has for it now,
+    /// what is free there and what the log holds, and the line at the start
+    /// says so; a bound that is told stays as told. Told or not, what merges
+    /// leave the log on its disk keeps a sixteenth of that same figure, and
+    /// what the workers' open batches may hold.
+    #[test]
+    fn a_servers_log_and_its_room_are_bounded_by_what_its_disk_has_for_it() {
+        use clap::Parser;
+        const MIB: u64 = 1 << 20;
+        let dir = std::env::temp_dir().join(format!("siglake-bound-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(dir.join("shard-0")).unwrap();
+        std::fs::write(dir.join("shard-0").join("00000001.wal"), vec![7u8; 64 << 20]).unwrap();
+        let (wal, (free, held)) = (dir.to_str().unwrap(), crate::wal::at_start(&dir).unwrap());
+        assert!(held >= 64 * MIB, "{held}");
+        // What other tests write meanwhile may change what is free, by a
+        // little; the disk's size is more by all else that is on it.
+        let now = |start: u64| start.abs_diff(free + held) < 256 * MIB;
+        let requests = |asked: &ServeArgs| (requests_budget_mib(asked.ingest_threads.max(1), asked.engine.workers, asked.segment_mb, asked.max_segments, crate::metrics::memory_and_whence().0) as u64) * MIB;
+        // Told nothing.
+        let mut asked = Asked::parse_from(["serve", "--wal-dir", wal, "--workers", "3", "--batch-mb", "40"]);
+        let mut said = Vec::new();
+        let reserve = bound_the_log(&mut asked.serve, |line| said.push(line)).unwrap();
+        assert!(now(reserve.start), "{reserve:?}: {free} free and {held} held");
+        let most = ((reserve.start / 2) >> 20) as usize;
+        assert_eq!(asked.serve.engine.max_uncommitted_mb, Some(most));
+        assert_eq!(said, [format!("rows stored and not yet committed may have {most} MiB of the log behind them: half of the {} MiB its disk has for it, {} free and {} of the log's own (--max-uncommitted-mb)", reserve.start >> 20, (reserve.start - held) >> 20, held >> 20)]);
+        assert_eq!((reserve.most, reserve.unplaced, reserve.batches), (most as u64 * MIB, requests(&asked.serve), 3 * 40 * MIB));
+        // Told.
+        let mut asked = Asked::parse_from(["serve", "--wal-dir", wal, "--workers", "2", "--batch-mb", "24", "--max-uncommitted-mb", "4000"]);
+        let mut said = Vec::new();
+        let reserve = bound_the_log(&mut asked.serve, |line| said.push(line)).unwrap();
+        assert_eq!(asked.serve.engine.max_uncommitted_mb, Some(4000));
+        assert_eq!(said, ["rows stored and not yet committed may have 4000 MiB of the log behind them"]);
+        assert!(now(reserve.start), "{reserve:?}: {free} free and {held} held");
+        assert_eq!((reserve.most, reserve.unplaced, reserve.batches), (4000 * MIB, requests(&asked.serve), 2 * 24 * MIB));
+        // No log: nothing beside it, and the engine's own bound.
+        let mut asked = Asked::parse_from(["serve", "--no-wal"]);
+        let mut said = Vec::new();
+        assert!(bound_the_log(&mut asked.serve, |line| said.push(line)).is_none());
+        assert_eq!((asked.serve.engine.max_uncommitted_mb, said), (None, vec![format!("rows stored and not yet committed may have {} MiB of the log behind them", crate::sink::Waiting::MIB)]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A server that is told no `--batch-mb` keeps room on its log's disk
+    /// for the batches its engine will have: for each worker what its memory
+    /// gives one, and not some other figure.
+    #[test]
+    fn a_server_told_no_batch_mb_keeps_room_for_the_batches_its_memory_gives() {
+        use clap::Parser;
+        let dir = std::env::temp_dir().join(format!("siglake-batches-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Workers, the GiB the process may use, and the MiB of a batch.
+        for (workers, gib, batch) in [(8, 4, 73), (16, 48, 438), (16, 64, 512), (1, 3, 146)] {
+            crate::metrics::MEMORY_HERE.set(gib << 30);
+            let mut asked = Asked::parse_from(["serve", "--wal-dir", dir.to_str().unwrap(), "--workers", &workers.to_string()]);
+            let reserve = bound_the_log(&mut asked.serve, |_| {});
+            crate::metrics::MEMORY_HERE.set(0);
+            assert_eq!(reserve.unwrap().batches, (workers * batch) << 20, "{workers} workers in {gib} GiB");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The start itself tells merges and folds what to leave the log on its
+    /// disk, before it opens a table. It is run up to where it reads the
+    /// log's name, which here is none.
+    #[test]
+    fn a_start_tells_merges_and_folds_what_to_leave_its_log() {
+        use clap::Parser;
+        // What is told is told the process: no test that looks at the room
+        // beside a log runs meanwhile, and it is taken back at once.
+        let _alone = crate::merge::BESIDE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!("siglake-tells-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("log-name"), b"no name").unwrap();
+        let before = crate::merge::beside_log(&dir).is_some();
+        let asked = Asked::parse_from(["serve", "--wal-dir", dir.to_str().unwrap(), "--workers", "3", "--batch-mb", "40", "--max-uncommitted-mb", "50"]);
+        let ended = run_serve(asked.serve);
+        let told = crate::merge::beside_log(&dir);
+        crate::merge::no_log_beside();
+        let ended = format!("{:#}", ended.unwrap_err());
+        assert!(ended.contains("the name of the log could not be read"), "{ended}");
+        assert!(!before);
+        let (reserve, _) = told.expect("merges and folds are told of the log");
+        assert_eq!((reserve.most, reserve.batches), (50 << 20, (3 * 40) << 20));
+        assert!(reserve.start > 0 && reserve.unplaced > 0, "{reserve:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The requests that wait are in the count of the server's, and its
+    /// engine's workers are held to it: a batch is cut where it has no room.
+    #[test]
+    fn a_servers_count_has_its_requests_and_holds_its_workers() {
+        let (_, engine, _, shard) = begun(&["--sink", "null", "--no-wal"]);
+        assert_eq!(engine.held().said_for_tests(), 0);
+        let waiting = shard.permits.clone().try_acquire_many_owned(3).unwrap();
+        assert_eq!(engine.held().said_for_tests(), 3 * PERMIT_BYTES as u64);
+        drop(waiting);
+        assert_eq!(engine.held().said_for_tests(), 0);
+        drop(shard);
+        engine.shutdown().unwrap();
+        // One that may hold a MiB cuts the batch of requests of more.
+        let (metrics, engine, _, shard) = begun(&["--sink", "null", "--no-wal", "--ingest-memory-mb", "1"]);
+        assert_eq!(give(&shard, &[(None, 30_000), (None, 30_000)]), vec![Ok(()), Ok(())]);
+        drop(shard);
+        engine.shutdown().unwrap();
+        assert_eq!(metrics.records_in.load(Relaxed), 60_000);
+        assert!(metrics.batches_cut_by_memory.load(Relaxed) > 0);
     }
 
     #[test]

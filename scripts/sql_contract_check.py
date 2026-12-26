@@ -533,7 +533,36 @@ status, said, data, ended, _ = formed(A, {"query": "select nothing from logs"}, 
 expect("what is wrong before any row is told with a status and in JSON, whatever was asked for", status == 400 and ended and said == "application/json" and json.loads(data).get("kind") == "question", [status, said, data[:200].decode()])
 out["forms"] = forms
 
-# 11. What the readers counted.
+# 11. Which attributes the table has, against the rows of its newest hour: a
+# list is of whole row groups, so it has every key and value of theirs and may
+# have others of the rows beside them.
+newest_hour = newest - 3600 * 10**9
+within = f"from logs where timestamp_ns >= {newest_hour}"
+status, told, took, _ = whole(A, {"table": "logs", "from": newest_hour, "limit": 10000}, "/api/v1/attributes")
+keys = {(key["column"], key["key"]) for key in told["keys"] if key["of"] != "column"} if status == 200 else set()
+_, columns, _, _ = whole(A, {"query": "describe logs"})
+maps = [column["column_name"] for column in columns["rows"] if column["data_type"].startswith("Map(") and not column["column_name"].endswith("_short")]
+held, by_rows = set(), 0.0
+for column in maps:
+    _, found, seconds, _ = whole(A, {"query": f"select distinct unnest(map_keys({column})) as k {within}"})
+    held |= {(column, row["k"]) for row in found["rows"]}
+    by_rows += seconds
+out["attributes"] = {"keys_told": len(keys), "keys_held": len(held), "seconds": round(took, 4), "seconds_by_the_rows": round(by_rows, 3), "bytes": told["stats"]["bytes"] if status == 200 else None}
+expect("the keys told are those of the rows, with the columns that hold them", status == 200 and told["complete"] and not told["incomplete"] and len(held) > 0 and held <= keys, out["attributes"])
+# The table is written to by nobody, and its newest row is among those looked at.
+_, last, _, _ = whole(A, {"query": "select timestamp from logs order by timestamp_ns desc limit 1"})
+expect("the time of the last row the keys are of, as a row has it", status == 200 and told["first_time"] < told["last_time"] == last["rows"][0]["timestamp"], [told.get("first_time"), told.get("last_time"), last["rows"]])
+# Every sender names its service; a text of more than 256 bytes is left out.
+column, key = min(held, key=lambda one: (one[1] != "service.name", one))
+status, told, took, _ = whole(A, {"table": "logs", "key": key, "from": newest_hour, "limit": 10000, "row_groups": 65536}, "/api/v1/attributes/values")
+_, found, _, _ = whole(A, {"query": f"select distinct {column}['{key.replace(chr(39), chr(39) * 2)}'] as v {within}", "max_rows": 10000})
+values = {json.dumps(value["value"]) for value in told["values"]} if status == 200 else set()
+expect("and so are the values under one", status == 200 and len(values) > 0 and (told["truncated"] or {json.dumps(row["v"]) for row in found["rows"] if "v" in row and len(str(row["v"]).encode()) <= 256} <= values), [key, len(values), round(took, 3)])
+for body, status_wanted, kind in [({"table": "logs", "keys": 1}, 400, "request"), ({"table": "not_there"}, 404, "table"), ({"table": "logs", "key": "body", "of": "column"}, 400, "question")]:
+    status, reply, _, _ = whole(A, body, "/api/v1/attributes/values" if "key" in body else "/api/v1/attributes")
+    expect(f"attributes asked for as {json.dumps(body)} are refused", status == status_wanted and reply.get("kind") == kind, [status, reply])
+
+# 12. What the readers counted.
 time.sleep(0.5)
 a, b = metrics(A), metrics(B)
 out["counted"] = {name: {key: reader[key] for key in ["questions", "questions_failed", "questions_out_of_time", "questions_refused", "questions_under_way"]} for name, reader in [("a", a), ("b", b)]}

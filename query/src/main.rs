@@ -143,6 +143,28 @@ struct Common {
     /// than 0 questions are given up that would have fitted.
     #[arg(long, default_value_t = 0)]
     memory_ahead_ms: u64,
+    /// How many questions that were refused for memory may wait for what others
+    /// hold, each to be begun again in its turn where there is room for it. One
+    /// that waits is not counted among those answered at once. 0: one that is
+    /// refused is told so at once (507). Two for each thread, with
+    /// `--memory-high-mib` at the value of `--memory-full-mib`, is what was tried.
+    /// To be tried, and not recommended: a question that is begun again and
+    /// refused a second time waits until `--memory-wait-ms` is over and is then
+    /// refused, even when nothing else holds memory.
+    #[arg(long, default_value_t = 0)]
+    memory_waiting: usize,
+    /// The most milliseconds such a question waits, from when it was first
+    /// refused: past that it is told that it was.
+    #[arg(long, default_value_t = siglake_query::turns::LONGEST.as_millis() as u64)]
+    memory_wait_ms: u64,
+    /// The most MiB that a function may be asked to make one value of, as
+    /// repeat('x', 2000000000) and range(0, 2000000000) are: one that is asked
+    /// for more is refused (400), and one that is asked for what the reader has
+    /// not left is given up (507, kind `memory`), before it makes any. Told
+    /// nothing: a fifth of the memory the reader may count on. 0: as much as
+    /// is left.
+    #[arg(long)]
+    longest_value_mib: Option<u64>,
     /// MiB of text that a batch of long rows is to hold, where a question
     /// reads many: rows of 100 KB are then read and put together some 300 at
     /// a time, and not by the 8,192 that others are, of which no count is
@@ -295,6 +317,26 @@ struct Common {
     /// outlive a question.
     #[arg(long, default_value_t = 500)]
     metadata_cache_mb: u64,
+    /// The tables found in the catalog that the reader keeps, those it was
+    /// started with not among them: of each its version, its list of files,
+    /// what is held of those files' metadata, and what was counted of it.
+    /// Past so many, those asked about longest ago are let go of when a
+    /// question ends, none that a question holds among them. A question
+    /// that names one again finds it in the catalog again, as it is there
+    /// then, and waits for that. 0: every table that was ever asked about.
+    #[arg(long, default_value_t = siglake_query::TABLES_KEPT)]
+    tables_kept: usize,
+    /// How much those tables may hold together of themselves, in MiB: what
+    /// every table takes, its list of files, and the directories of its term
+    /// packs, and not what `--metadata-cache-mb` counts. Past it those asked
+    /// about longest ago are let go of as by `--tables-kept`, but for the
+    /// sixteen asked about last, however large. Of a reader with a catalog it
+    /// is counted to what is kept between questions, by which
+    /// `--questions-memory-mib` and `--scans-memory-mib` are chosen where they
+    /// are not told. 0: any number. Default: one part in 32 of the memory the
+    /// reader may use.
+    #[arg(long)]
+    tables_kept_mib: Option<u64>,
     /// Read of a data file's page indexes only where its pages are, and not
     /// what it says of the values in each: a scan then passes pages by on
     /// the rows the index chose alone.
@@ -388,14 +430,23 @@ struct Common {
     long_nice: i32,
     /// The seconds a question may take to be planned, as they are reckoned
     /// before it is: one that would take longer is refused (400), and the
-    /// words say what of it is too much. A plan that is being made cannot be
-    /// ended, not by --max-seconds either, and holds a processor and memory
-    /// to its end: about 1 GiB at the most as this is set, over a table of few
-    /// files, and more as it is raised. Each scan in a plan holds some 2 kB
-    /// beside that for each row group of its table. 0: a question is planned
+    /// words say what of it is too much. A reckoning, and no meter: most of
+    /// what comes near it holds half a GiB or less while it is planned, with
+    /// the allocator's huge pages off, and some questions hold several times
+    /// that; more as this is raised. Each scan in a plan holds some 1 kB beside
+    /// that for each row group of its table. A plan that is being made is ended
+    /// between two of its steps, by --max-seconds too, and not within one, which
+    /// has a processor and what it holds to its end. 0: a question is planned
     /// whatever it takes.
-    #[arg(long, default_value_t = siglake_query::chains::PLANNING_SECONDS)]
+    #[arg(long, default_value_t = siglake_query::chains::DEFAULT_SECONDS)]
     max_planning_seconds: f64,
+    /// How many parts there may be to go through again for each file that a
+    /// question opens: the operators, columns and values of what it filters by,
+    /// with every column written out as what it stands for, and what a column
+    /// that is made by many casts is asked for its type. Past it the longest
+    /// columns are worked out for every row and then asked. 0: any number.
+    #[arg(long, default_value_t = siglake_query::made_first::PARTS)]
+    max_filter_parts: usize,
 }
 
 #[derive(Subcommand)]
@@ -500,8 +551,12 @@ enum Command {
         /// The most bytes of an answer's rows where it is sent whole, as
         /// they are sent: an answer of more is refused (507) once that many
         /// were made. The reader holds such an answer twice over while it
-        /// makes the reply, and as many of them as are asked for at once.
-        /// An answer sent as its rows are read has no most. 0: no most.
+        /// makes the reply (what a look at a table's attributes found, in
+        /// what was measured, two to four times where it is 10,000 long
+        /// keys and three to seven where it is as many long values; where
+        /// little is counted more times over, and little in all), and as
+        /// many of them as are asked for at once. An answer sent as its
+        /// rows are read has no most. 0: no most.
         #[arg(long, default_value_t = siglake_query::server::ANSWER_BYTES)]
         max_answer_bytes: usize,
         /// The most questions answered at once: one more is told to come
@@ -538,11 +593,11 @@ enum Command {
         limits: Option<std::path::PathBuf>,
         /// Threads beside those it answers with, which sleep until some of
         /// those have been in one turn of a question for half a second, as
-        /// the making of a costly plan is one, and are let in for them then,
-        /// so that others are answered meanwhile. As many more plans may be
-        /// made at once, and nothing counts what they hold: a reader of 8 GiB
-        /// with 64 was ended for its memory where one with none lived. Told
-        /// nothing, none.
+        /// working out a costly column over many rows is one, and are let in
+        /// for them then, so that others are answered meanwhile. With them an
+        /// ordinary question may, seldom, stand still until its time is over.
+        /// A question that is long to plan needs none: its plan is made beside
+        /// the threads that answer. Told nothing, none.
         #[arg(long)]
         spare_threads: Option<usize>,
         /// Say at `/healthz` that the reader is not well (503), to be started
@@ -551,6 +606,87 @@ enum Command {
         /// quarters of the threads it answers with. 0: never.
         #[arg(long)]
         unwell_at: Option<usize>,
+        /// The file of the secret the readers of this deployment are all
+        /// started with: with it the reader is told that it has peers, and
+        /// answers a part of a question to a reader that shows that it has
+        /// the same. The secret itself is sent to nobody. Whoever has it may
+        /// read every table of these readers: it is kept as a token for
+        /// every workspace is. The file is read once, when the reader
+        /// starts, and holds one line of 32 bytes or more, which are to be
+        /// random (`openssl rand -hex 32` makes one). Default: the
+        /// file the environment's SIGLAKE_PEER_SECRET_FILE names, and
+        /// without either the reader answers no part and knows of none.
+        #[arg(long)]
+        peer_secret: Option<std::path::PathBuf>,
+        /// Threads the parts of other readers' questions are answered with,
+        /// beside those this reader answers its own askers with
+        /// (--threads), which no part is given: so whatever its peers send
+        /// it, its own askers have every one of those. They share the
+        /// processors. Told nothing, half as many as --threads. Fewer leave
+        /// more of the processors to the reader's own askers and make its
+        /// peers wait longer for the parts it answers.
+        #[arg(long)]
+        parts_threads: Option<usize>,
+        /// The most parts of other readers' questions answered at once, in
+        /// places of their own beside --max-questions: one more is not
+        /// taken, and the reader that asked for it runs it itself. Told
+        /// nothing: four for each of --parts-threads. 0: no most.
+        #[arg(long)]
+        parts_at_once: Option<u64>,
+        /// Mebibytes that requests of other readers for parts may hold
+        /// together while they come, before they are opened: until then
+        /// nothing says that a reader of this deployment sent one. One that
+        /// there is no room for is refused before any of it is read, and the
+        /// reader that sent it runs the part itself. One is some thousand
+        /// bytes, and a quarter of a mebibyte more than --max-question-bytes
+        /// at the most: that much there is always room for. 0: no most.
+        #[arg(long, default_value_t = siglake_query::server::PEER_REQUESTS_BYTES >> 20)]
+        peer_requests_mib: u64,
+        /// Mebibytes that the versions of all tables may hold together which
+        /// are kept for parts of other readers' questions: the version this
+        /// reader left last, and those that readers which have followed a
+        /// table less far or further ask at. A list of 190,000 files takes
+        /// 100. A part that is asked at a version there is no room for is run
+        /// by the reader that asked. 0: no most.
+        #[arg(long, default_value_t = 256)]
+        parts_versions_mib: u64,
+        /// The other readers of this deployment, by their addresses
+        /// (http://host:port), with commas between them or the flag given
+        /// again, each address one reader's and not a balancer's of
+        /// several: this reader asks them for parts of its questions, each
+        /// for a part of a table's rows, and puts what they give with its
+        /// own part. It names the others and not itself, they are started
+        /// with the same secret (--peer-secret), and they read the same
+        /// tables. Without it every question is this reader's own.
+        #[arg(long, value_delimiter = ',')]
+        peers: Vec<String>,
+        /// The other readers of this deployment, by a name that answers
+        /// the address of every reader (http://name:port), as the name of
+        /// a headless Service does: in place of --peers, for readers that
+        /// are added and taken away while the deployment runs. The name
+        /// is looked up every 5 seconds, and each address it answers is
+        /// asked which reader it is before it is asked for a part: so the
+        /// name may answer this reader too, and a reader of another
+        /// release, and neither is asked. While its lookups fail the
+        /// peers of its last answer are kept for 30 seconds, and then the
+        /// reader answers alone until the name answers again.
+        #[arg(long, conflicts_with = "peers")]
+        peers_name: Option<String>,
+        /// Seconds a peer that was asked for a part may give nothing of
+        /// it, not even that it is there, which one that works says every
+        /// half second: then this reader runs the part itself, and asks
+        /// that peer for no other until it has said that it is there. So a
+        /// question waits no longer than this for a reader that is gone or
+        /// stands still. 0: as long as the question may take.
+        #[arg(long, default_value_t = 3.0)]
+        peers_silent_seconds: f64,
+        /// Mebibytes a question is forecast to read, by the files of its
+        /// table that its times do not leave out, from which it is asked
+        /// of the peers in parts: one that reads less is answered by this
+        /// reader alone, and costs no asking. 0: every question that can
+        /// be asked in parts is.
+        #[arg(long, default_value_t = 1024)]
+        parts_from_mib: u64,
     },
     /// Run one query and print its reply.
     Sql {
@@ -589,7 +725,8 @@ enum Command {
     },
 }
 
-fn engine(common: &Common) -> Result<(Engine, usize)> {
+/// The engine of a reader told `common`, whose versions kept for parts may hold `versions_for_parts` bytes.
+fn engine(common: &Common, versions_for_parts: u64) -> Result<(Engine, usize)> {
     let threads = common.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get())).max(1);
     let named = |tables: &[String], flag: &str| {
         tables
@@ -603,6 +740,11 @@ fn engine(common: &Common) -> Result<(Engine, usize)> {
     if tables.is_empty() && siglake::catalog::Catalog::from_env()?.is_none() {
         anyhow::bail!("no table is told (--table, --traces-table, --metrics-table) and SIGLAKE_CATALOG names no catalog to find tables in");
     }
+    let may_count_on = siglake::metrics::memory_bytes();
+    let tables_kept_bytes = siglake_query::held::tables_most_for(common.tables_kept_mib, may_count_on);
+    // What it keeps between questions, all of it full: of a reader that finds tables in a catalog, them too.
+    let of_tables = if siglake::catalog::Catalog::from_env()?.is_some() { tables_kept_bytes } else { 0 };
+    let kept = of_tables + (common.metadata_cache_mb << 20) + if common.keep_no_data { 0 } else { (common.storage_cache_mb << 20) + ((common.dictionary_cache_mb as u64) << 20) };
     let options = Options {
         region: common.region.clone(),
         scan_partitions: common.scan_partitions,
@@ -615,19 +757,13 @@ fn engine(common: &Common) -> Result<(Engine, usize)> {
         second_request_percent: common.second_request_percent,
         store_retries: common.store_retries,
         io_threads: common.io_threads,
-        questions_memory_bytes: siglake_query::held::most_for(
-            common.questions_memory_mib,
-            siglake::metrics::memory_bytes(),
-            // What it keeps between questions, all of it full.
-            (common.metadata_cache_mb << 20) + if common.keep_no_data { 0 } else { (common.storage_cache_mb << 20) + ((common.dictionary_cache_mb as u64) << 20) },
-        ),
-        scans_memory_bytes: siglake_query::held::scans_most_for(
-            common.scans_memory_mib,
-            siglake::metrics::memory_bytes(),
-            (common.metadata_cache_mb << 20) + if common.keep_no_data { 0 } else { (common.storage_cache_mb << 20) + ((common.dictionary_cache_mb as u64) << 20) },
-        ),
-        memory_high_bytes: siglake_query::held::high_for(common.memory_high_mib, siglake::metrics::memory_bytes()),
-        memory_full_bytes: siglake_query::held::full_for(common.memory_full_mib, siglake::metrics::memory_bytes()),
+        questions_memory_bytes: siglake_query::held::most_for(common.questions_memory_mib, may_count_on, kept),
+        scans_memory_bytes: siglake_query::held::scans_most_for(common.scans_memory_mib, may_count_on, kept),
+        memory_high_bytes: siglake_query::held::high_for(common.memory_high_mib, may_count_on),
+        memory_full_bytes: siglake_query::held::full_for(common.memory_full_mib, may_count_on),
+        memory_waiting: common.memory_waiting,
+        memory_wait_ms: common.memory_wait_ms,
+        longest_value_bytes: siglake_query::asked::longest_for(common.longest_value_mib, may_count_on),
         batch_text_bytes: common.batch_text_mib.max(1).saturating_mul(1 << 20),
         best_groups: common.best_groups,
         memory_watch: !common.no_memory_watch,
@@ -658,6 +794,8 @@ fn engine(common: &Common) -> Result<(Engine, usize)> {
         storage_cache_range_bytes: common.storage_cache_range_kib << 10,
         keep_data: !common.keep_no_data,
         metadata_cache_bytes: common.metadata_cache_mb << 20,
+        tables_kept: common.tables_kept,
+        tables_kept_bytes,
         column_index: !common.no_column_index,
         index_runs: common.index_runs,
         whole_footers: common.whole_footers,
@@ -685,6 +823,8 @@ fn engine(common: &Common) -> Result<(Engine, usize)> {
             nice: common.long_nice.clamp(0, 19),
         },
         max_planning_seconds: common.max_planning_seconds,
+        versions_for_parts_bytes: versions_for_parts,
+        max_filter_parts: common.max_filter_parts,
     };
     Ok((Engine::new(&tables, &options)?, threads))
 }
@@ -702,17 +842,26 @@ fn main() -> Result<()> {
         }
     }
     match cli.command {
-        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow, spare_threads, unwell_at } => {
+        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow, spare_threads, unwell_at, peer_secret, parts_threads, parts_at_once, peer_requests_mib, parts_versions_mib, peers: asks_of, peers_name, peers_silent_seconds, parts_from_mib } => {
             let mut limits = siglake_query::server::Limits {
                 question_bytes: max_question_bytes,
                 time: (max_seconds > 0.0).then(|| std::time::Duration::from_secs_f64(max_seconds)),
                 rows: (max_rows > 0).then_some(max_rows),
                 answer_bytes: (max_answer_bytes > 0).then_some(max_answer_bytes),
                 at_once: None,
+                parts_at_once: None,
+                peer_requests_bytes: (peer_requests_mib > 0).then(|| peer_requests_mib.saturating_mul(1 << 20)),
                 taken: siglake_query::server::TAKEN,
             };
             let tokens = siglake::tokens::Tokens::named(tokens.as_deref())?;
             let allowed = siglake::allowed::named(allow)?;
+            let peers_of_the_environment = std::env::var_os(siglake_query::shared::PEER_SECRET_ENV).filter(|named| !named.is_empty()).map(std::path::PathBuf::from);
+            let peers = siglake_query::shared::Peers::named(peer_secret.as_deref(), peers_of_the_environment.as_deref())?;
+            let silent = silent_told(peers_silent_seconds)?;
+            let asks = match peers_name.as_deref() {
+                Some(name) => Some(asks_by_name(peers.as_deref(), name, parts_from_mib, silent)?),
+                None => asks_named(peers.as_deref(), &asks_of, parts_from_mib, silent)?,
+            };
             let held_to = siglake_query::server::limits_taken(held_to.as_deref(), std::env::var_os(siglake::limits::LIMITS_ENV).filter(|named| !named.is_empty()).map(std::path::PathBuf::from))?;
             if !no_program_read {
                 let (bytes, took) = siglake_query::program::read();
@@ -721,7 +870,7 @@ fn main() -> Result<()> {
             if !no_random_seed {
                 eprintln!("seeded the random generator in {:.0} ms", siglake_query::program::seed_random().as_secs_f64() * 1e3);
             }
-            let (engine, threads) = engine(&common)?;
+            let (engine, threads) = engine(&common, parts_versions_mib.saturating_mul(1 << 20))?;
             let engine = Arc::new(engine);
             match engine.questions_memory_limit() {
                 0 => eprintln!("the questions under way may hold any amount of memory together"),
@@ -740,6 +889,8 @@ fn main() -> Result<()> {
                 None => eprintln!("any number of questions are answered at once"),
                 Some(most) => eprintln!("{most} questions are answered at once, and one more is told to come back"),
             }
+            let parts_threads = siglake_query::home::threads_for(parts_threads, threads);
+            limits.parts_at_once = siglake_query::held::at_once_for(parts_at_once, parts_threads);
             if !no_mcp {
                 eprintln!("the Model Context Protocol is answered at /mcp, to whoever a question is answered");
             }
@@ -757,6 +908,21 @@ fn main() -> Result<()> {
                     engine.follow(std::time::Duration::from_millis(follow_ms));
                 }
                 let endpoint = siglake_query::server::Endpoint::held_to(engine.clone(), tokens, ready_unread, limits, held_to);
+                if let Some(peers) = peers {
+                    let most = limits.parts_at_once.map_or("any number".to_string(), |most| most.to_string());
+                    eprintln!("the reader has peers: a part of a question is answered to a reader that shows it has their secret, {most} at once, with {parts_threads} threads beside the {threads} the reader answers its own askers with");
+                    endpoint.answers_parts(peers);
+                    endpoint.threads_of_parts(parts_threads);
+                }
+                if let Some(asks) = asks {
+                    let asked = match &peers_name {
+                        Some(name) => format!("those that {name} answers, looked up every {} s", siglake_query::asking::LOOKED_UP_EVERY.as_secs()),
+                        None => asks_of.join(", "),
+                    };
+                    eprintln!("the reader asks its peers for parts of a question forecast to read {parts_from_mib} MiB or more: {asked}");
+                    asks.looks_up();
+                    engine.asks_parts(asks);
+                }
                 endpoint.mcp.told(siglake_query::server::mcp::Settings::of(!no_mcp, mcp_max_rows, mcp_max_bytes, limits.time));
                 endpoint.allows(allowed);
                 endpoint.threads(at_work);
@@ -770,7 +936,7 @@ fn main() -> Result<()> {
             served
         }
         Command::Sql { common, repeat, explain, query } => {
-            let (engine, threads) = engine(&common)?;
+            let (engine, threads) = engine(&common, 0)?;
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).thread_stack_size(siglake_query::chains::STACK_BYTES).enable_all().build()?;
             // On a thread of the runtime's, which has the stack a question
             // may need, and not on this one, which has the system's.
@@ -848,9 +1014,137 @@ fn main() -> Result<()> {
     }
 }
 
+/// How long a peer may give nothing of a part, from the seconds `serve` was
+/// told (`--peers-silent-seconds`): 0 is for as long as the question may
+/// take. A peer that works says so twice a second, and what it says may come
+/// late: less than a second is refused, by which peers that work would be
+/// taken for gone.
+fn silent_told(seconds: f64) -> Result<Option<std::time::Duration>> {
+    match seconds {
+        0.0 => Ok(None),
+        seconds if (1.0..=86_400.0).contains(&seconds) => Ok(Some(std::time::Duration::from_secs_f64(seconds))),
+        _ => anyhow::bail!("--peers-silent-seconds is 1 or more, up to a day, or 0 for as long as a question may take: {seconds} is neither"),
+    }
+}
+
+/// The readers `serve` asks for the parts of its questions, from what it
+/// was told: their addresses (`--peers`), the deployment's secret, and the
+/// mebibytes a question is forecast to read from which it is asked in
+/// parts. None where no address was given. The readers it asks answer a
+/// part to a reader that shows it has the secret, and to no other: without it
+/// the addresses are no setting, and a reader that asked would be refused
+/// each time. A peer may give nothing of a part for as long as `silent`.
+fn asks_named(secret: Option<&siglake_query::shared::Peers>, named: &[String], from_mib: u64, silent: Option<std::time::Duration>) -> Result<Option<std::sync::Arc<siglake_query::asking::Asks>>> {
+    match (secret, named.is_empty()) {
+        (_, true) => Ok(None),
+        (Some(secret), false) => Ok(Some(std::sync::Arc::new(siglake_query::asking::Asks::named(named, secret, from_mib.saturating_mul(1 << 20))?.silent_for(silent)))),
+        (None, false) => anyhow::bail!("--peers names readers that answer a part of a question only to one that shows it has the deployment's secret: give --peer-secret as well, or name its file in {}", siglake_query::shared::PEER_SECRET_ENV),
+    }
+}
+
+/// The readers `serve` asks for the parts of its questions where it was
+/// told the name that answers them (`--peers-name`) in place of their
+/// addresses: as [`asks_named`], and refused without the secret as that
+/// is.
+fn asks_by_name(secret: Option<&siglake_query::shared::Peers>, name: &str, from_mib: u64, silent: Option<std::time::Duration>) -> Result<std::sync::Arc<siglake_query::asking::Asks>> {
+    match secret {
+        Some(secret) => Ok(std::sync::Arc::new(siglake_query::asking::Asks::by_name(name, secret, from_mib.saturating_mul(1 << 20))?.silent_for(silent))),
+        None => anyhow::bail!("--peers-name names readers that answer a part of a question only to one that shows it has the deployment's secret: give --peer-secret as well, or name its file in {}", siglake_query::shared::PEER_SECRET_ENV),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peer_may_be_silent_for_a_second_or_more_or_as_long_as_a_question_takes() {
+        assert_eq!([0.0, 1.0, 3.0].map(|seconds| silent_told(seconds).unwrap()), [None, Some(std::time::Duration::from_secs(1)), Some(std::time::Duration::from_secs(3))]);
+        for refused in [0.5, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(silent_told(refused).unwrap_err().to_string().contains("--peers-silent-seconds is 1 or more"), "{refused}");
+        }
+    }
+
+    /// A reader told nothing of its longest value has a fifth of the memory
+    /// it may count on for one: more is the question's fault. Told 0 it has
+    /// none, and the same question is refused for memory.
+    #[test]
+    fn a_reader_told_nothing_of_its_longest_value_has_a_fifth_of_its_memory_for_one() {
+        let may_count_on = siglake::metrics::memory_bytes();
+        // Where that cannot be read there is no most.
+        if may_count_on == 0 {
+            return;
+        }
+        // One list of as many bytes as the reader may count on.
+        let sql = format!("select array_length(range(0, {})) as n", may_count_on / 8);
+        let most = format!("this reader makes none of more than {} (--longest-value-mib)", may_count_on / siglake_query::asked::LONGEST);
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(siglake_query::chains::STACK_BYTES).enable_all().build().unwrap();
+        for (told, the_questions) in [(None, true), (Some("0"), false)] {
+            let table = format!("logs=file://{}", std::env::temp_dir().join("siglake-query-no-table").display());
+            let flags = told.map(|mib| ["--longest-value-mib", mib]).into_iter().flatten();
+            let Command::Sql { common, .. } = Cli::try_parse_from(["siglake-query", "sql", "--table", table.as_str()].into_iter().chain(flags).chain(["select 1"])).unwrap().command else { panic!("not the command that asks") };
+            let (engine, _) = engine(&common, 0).unwrap();
+            let sql = sql.clone();
+            let refused = runtime.block_on(runtime.spawn(async move { engine.run_within(&sql, siglake_query::Within::default()).await.map(|answer| answer.to_json().unwrap()) })).unwrap();
+            match (&refused, the_questions) {
+                (Err(siglake_query::Unanswered::Question(why)), true) => assert!(why.to_string().contains(&most), "{why}"),
+                (Err(siglake_query::Unanswered::Memory(_)), false) => {}
+                _ => panic!("told {told:?}: {refused:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn serve_asks_the_readers_it_is_told_of_and_none_without_the_secret() {
+        let told = |flags: &[&str]| match Cli::try_parse_from(["siglake-query", "serve"].iter().chain(flags)).map_err(|err| err.to_string())?.command {
+            Command::Serve { peers, parts_from_mib, .. } => Ok::<_, String>((peers, parts_from_mib)),
+            _ => Err("not the command that serves".to_string()),
+        };
+        // Told nothing: it asks nobody, and would ask from a gibibyte.
+        assert_eq!(told(&[]), Ok((Vec::new(), 1024)));
+        let (named, from_mib) = told(&["--peers", "http://10.0.0.2:7280,http://10.0.0.3:7280", "--peers", "http://10.0.0.4:7280", "--parts-from-mib", "0"]).unwrap();
+        assert_eq!((named.len(), from_mib), (3, 0));
+        let secret = siglake_query::shared::Peers::of(b"what the readers were all started with").unwrap();
+        // With the secret they are the readers it asks; without an address it asks none.
+        assert!(asks_named(Some(&secret), &named, from_mib, None).unwrap().is_some());
+        assert!(asks_named(Some(&secret), &[], from_mib, None).unwrap().is_none() && asks_named(None, &[], from_mib, None).unwrap().is_none());
+        // Addresses without the secret are refused, in words that say what is missing; and what is no address, in words that say which.
+        let refused = asks_named(None, &named, from_mib, None).unwrap_err().to_string();
+        assert!(refused.contains("--peer-secret") && refused.contains("SIGLAKE_PEER_SECRET_FILE"), "{refused}");
+        let refused = asks_named(Some(&secret), &["10.0.0.2:7280".to_string()], from_mib, None).unwrap_err().to_string();
+        assert!(refused.contains("a peer's address") && refused.contains("10.0.0.2:7280"), "{refused}");
+        // And more readers than a question has parts for, with this one's own.
+        let many: Vec<String> = (0..4096).map(|nth| format!("http://10.0.{}.{}:7280", nth / 256, nth % 256)).collect();
+        assert!(asks_named(Some(&secret), &many[..4095], from_mib, None).unwrap().is_some());
+        let refused = asks_named(Some(&secret), &many, from_mib, None).unwrap_err().to_string();
+        assert!(refused.contains("4096 peers are named") && refused.contains("4096 parts at the most"), "{refused}");
+    }
+
+    #[test]
+    fn serve_asks_the_readers_that_a_name_answers_in_place_of_addresses() {
+        let told = |flags: &[&str]| match Cli::try_parse_from(["siglake-query", "serve"].iter().chain(flags)).map_err(|err| err.to_string())?.command {
+            Command::Serve { peers, peers_name, .. } => Ok::<_, String>((peers, peers_name)),
+            _ => Err("not the command that serves".to_string()),
+        };
+        let name = "http://siglake-query-peers:7280";
+        assert_eq!(told(&[]), Ok((Vec::new(), None)));
+        assert_eq!(told(&["--peers-name", name]), Ok((Vec::new(), Some(name.to_string()))));
+        // One or the other: a reader is told its peers' addresses or the name that answers them.
+        let refused = told(&["--peers-name", name, "--peers", "http://10.0.0.2:7280"]).unwrap_err();
+        assert!(refused.contains("--peers-name") && refused.contains("cannot be used with"), "{refused}");
+        // With the secret the name's readers are those it asks; without it the name is refused as
+        // addresses are, in words that say what is missing.
+        let secret = siglake_query::shared::Peers::of(b"what the readers were all started with").unwrap();
+        assert!(asks_by_name(Some(&secret), name, 1024, None).is_ok());
+        let refused = asks_by_name(None, name, 1024, None).unwrap_err().to_string();
+        assert!(refused.contains("--peers-name") && refused.contains("--peer-secret") && refused.contains("SIGLAKE_PEER_SECRET_FILE"), "{refused}");
+        // A name is given as http: what is behind it is reached at its addresses, which no
+        // certificate is for. And what is no address of a name is refused in words that say so.
+        let refused = asks_by_name(Some(&secret), "https://siglake-query-peers:7280", 1024, None).unwrap_err().to_string();
+        assert!(refused.contains("http://name:port") && refused.contains("is sealed with what their secret makes"), "{refused}");
+        let refused = asks_by_name(Some(&secret), "siglake-query-peers:7280", 1024, None).unwrap_err().to_string();
+        assert!(refused.contains("the peers' name") && refused.contains("siglake-query-peers:7280"), "{refused}");
+    }
 
     /// What `serve` was told of the Model Context Protocol: whether not to
     /// answer it, and the most rows and bytes of a call.

@@ -16,20 +16,26 @@
 //! answer and not the whole, and for a Parquet file no more than [`HELD`]
 //! of it.
 //!
+//! A sixth form is not asked for with `Accept`: the reply to a reader that
+//! asks for a part of a question ([`Form::Part`], [`crate::shared`]).
+//!
 //! The lines of JSON end with a line that counts the rows, or that says
 //! what went wrong. The other three have no place to say that something
 //! went wrong after their first bytes were sent, so nothing is said in
 //! them: the reply is ended short of how HTTP says a body ends, which
 //! every HTTP client tells from an answer that is whole. What is written
 //! here is therefore only ever the whole of an answer or the first of one.
+//! A part's reply ends as the lines of JSON do, with what that line says:
+//! in a frame of its own, after the frames of its Arrow stream.
 
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
-use arrow::array::{Array, ArrayRef, AsArray, LargeStringArray, RecordBatch, StringArray, StringViewArray};
+use arrow::array::{Array, ArrayRef, AsArray, LargeStringArray, RecordBatch, RecordBatchOptions, StringArray, StringViewArray};
 use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
-use arrow::ipc::writer::StreamWriter;
+use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
+use arrow::ipc::CompressionType;
 use arrow::json::writer::{make_encoder, EncoderOptions, NullableEncoder};
 use arrow::util::display::ArrayFormatter;
 use bytes::Bytes;
@@ -63,6 +69,76 @@ pub enum Form {
     Csv,
     /// A Parquet file.
     Parquet,
+    /// What a part of a question gives where its plan is cut, for the
+    /// reader that asked for the part ([`crate::shared::Sent`]): no
+    /// `Accept` names it, and a request that asks for a part has it
+    /// whatever it accepts.
+    ///
+    /// The reply is frames, each a byte that says what it is, the length
+    /// of what follows in eight bytes, the lowest first, and that many
+    /// bytes. A frame of `a` is the next bytes of an Arrow stream, whole
+    /// messages of it. The stream has the columns as the part's plan has
+    /// them, with no view sent as plain text: the reader that asked puts
+    /// them with its own part's, of the same types. Beside the schema it
+    /// says the terms the part was planned on and the words of its cut.
+    /// Its buffers are compressed (LZ4): what crosses between readers is
+    /// mostly the states of an aggregate's groups, which are long.
+    ///
+    /// The last frame, of `e`, says how the part ended, in the JSON that
+    /// the last line of an answer in lines of JSON is: the count of the
+    /// rows and what answering took, or what went wrong and of which kind.
+    /// So a part that failed after its first rows, as one refused memory
+    /// then, says so, and a reply that ends without the frame was cut
+    /// short: its reader is gone, or the connection is. This is in the
+    /// body and not after it as HTTP's trailers are, which what stands
+    /// between two readers may not hand on; and in frames, because nothing
+    /// that reads an Arrow stream as it arrives says where the stream ended
+    /// and what follows it begins.
+    Part,
+}
+
+/// The frames of a part's reply ([`Form::Part`]): bytes of its Arrow
+/// stream, how it ended, and one that says nothing but that its reader is
+/// there and at work on it, wherever among the others it comes.
+pub const PART_ROWS: u8 = b'a';
+pub const PART_ENDED: u8 = b'e';
+pub const PART_THERE: u8 = b't';
+
+/// How often a part's reply says that its reader is there, while it has
+/// nothing else to say; and how long the reply waits for what the part comes
+/// to before it begins and says that.
+pub const THERE_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// What a frame begins with: the byte that says what it is, and its
+/// length in eight bytes, which say any length a reply has.
+const FRAME_HEAD: usize = 9;
+
+/// A frame of a part's reply begun: room for what it is and for its
+/// length, which is known once its bytes are written after them.
+fn frame_begun(kind: u8) -> Vec<u8> {
+    let mut frame = vec![0; FRAME_HEAD];
+    frame[0] = kind;
+    frame
+}
+
+/// The frame whose bytes were written after [`frame_begun`], its length
+/// said.
+fn frame_ended(mut frame: Vec<u8>) -> Vec<u8> {
+    let length = (frame.len() - FRAME_HEAD) as u64;
+    frame[1..FRAME_HEAD].copy_from_slice(&length.to_le_bytes());
+    frame
+}
+
+/// The frame that says how a part ended, in `said`.
+fn frame_of_the_end(said: &str) -> Vec<u8> {
+    let mut frame = frame_begun(PART_ENDED);
+    frame.extend_from_slice(said.as_bytes());
+    frame_ended(frame)
+}
+
+/// The frame that says that a part's reader is there.
+pub(crate) fn frame_of_one_there() -> Bytes {
+    Bytes::from(frame_begun(PART_THERE))
 }
 
 /// What an asker says it accepts to have its answer in each form.
@@ -104,13 +180,26 @@ impl Form {
             Form::Arrow => "application/vnd.apache.arrow.stream",
             Form::Csv => "text/csv; charset=utf-8; header=present",
             Form::Parquet => "application/vnd.apache.parquet",
+            Form::Part => "application/vnd.siglake.part",
         }
     }
 
     /// Whether what went wrong after the first rows were sent can be said
     /// in the reply itself. Where it cannot, the reply is ended short.
     pub fn says_what_went_wrong(self) -> bool {
-        matches!(self, Form::Whole | Form::Lines)
+        matches!(self, Form::Whole | Form::Lines | Form::Part)
+    }
+
+    /// What a reply in this form ends with when `said`, which says what
+    /// went wrong, is the last of it: for a form that has a place for that
+    /// ([`Form::says_what_went_wrong`]), after whole parts of its answer.
+    /// A line of the lines of JSON, and the last frame of a part's reply,
+    /// which follows whole frames wherever the Arrow stream in them stood.
+    pub fn last(self, said: &str) -> Bytes {
+        match self {
+            Form::Part => Bytes::from(frame_of_the_end(said)),
+            _ => Bytes::from(format!("{said}\n")),
+        }
     }
 }
 
@@ -120,6 +209,7 @@ pub enum Written {
     Arrow { writer: StreamWriter<Vec<u8>>, sent: SchemaRef },
     Csv { nested: EncoderOptions },
     Parquet { writer: ArrowWriter<Vec<u8>>, sent: SchemaRef },
+    Part { writer: StreamWriter<Vec<u8>>, sent: SchemaRef },
 }
 
 impl Written {
@@ -158,6 +248,13 @@ impl Written {
                 let first = taken(&mut writer)?;
                 (Written::Parquet { writer, sent }, first)
             }
+            Form::Part => {
+                let sent = part_as(schema);
+                let compressed = IpcWriteOptions::default().try_with_compression(Some(CompressionType::LZ4_FRAME))?;
+                let mut writer = StreamWriter::try_new_with_options(frame_begun(PART_ROWS), &sent, compressed)?;
+                let first = frame_ended(std::mem::replace(writer.get_mut(), frame_begun(PART_ROWS)));
+                (Written::Part { writer, sent }, Bytes::from(first))
+            }
         })
     }
 
@@ -177,8 +274,17 @@ impl Written {
                 writer.write(&as_sent(batch, sent)?)?;
                 Ok(Bytes::from(std::mem::take(writer.get_mut())))
             }
+            Written::Part { writer, sent } => {
+                writer.write(&as_sent(batch, sent)?)?;
+                Ok(Bytes::from(frame_ended(std::mem::replace(writer.get_mut(), frame_begun(PART_ROWS)))))
+            }
             Written::Csv { nested } => csv_rows(batch, nested),
             Written::Parquet { writer, sent } => {
+                // A Parquet file counts its rows by its columns: of rows without columns it would say
+                // that there are none.
+                if sent.fields().is_empty() && batch.num_rows() > 0 {
+                    bail!("rows without columns are held by no Parquet file, which counts its rows by its columns: an Arrow stream holds them");
+                }
                 writer.write(&as_sent(batch, sent)?)?;
                 if writer.memory_size() >= HELD {
                     writer.flush()?;
@@ -191,7 +297,9 @@ impl Written {
     /// The bytes that end the answer, of `rows` rows, cut or not at the
     /// most it might have. Lines of JSON say both and what answering took
     /// in their last line, and a Parquet file in its own metadata; an Arrow
-    /// stream ends with its mark of the end, and CSV with nothing.
+    /// stream ends with its mark of the end, and CSV with nothing. A part's
+    /// reply ends with both: the mark, in the last frame of its stream, and
+    /// what the last line of the lines says, in a frame of its own.
     pub fn end(&mut self, rows: usize, truncated: bool, stats: &Value) -> Result<Bytes> {
         match self {
             Written::Lines => {
@@ -204,6 +312,12 @@ impl Written {
                 Ok(Bytes::from(std::mem::take(writer.get_mut())))
             }
             Written::Csv { .. } => Ok(Bytes::new()),
+            Written::Part { writer, .. } => {
+                writer.finish()?;
+                let mut last = frame_ended(std::mem::take(writer.get_mut()));
+                last.extend_from_slice(&frame_of_the_end(&json!({"row_count": rows, "truncated": truncated, "stats": stats}).to_string()));
+                Ok(Bytes::from(last))
+            }
             Written::Parquet { writer, .. } => {
                 writer.append_key_value_metadata(KeyValue::new(TRUNCATED.to_string(), truncated.to_string()));
                 writer.append_key_value_metadata(KeyValue::new(STATS.to_string(), stats.to_string()));
@@ -221,6 +335,47 @@ fn taken(writer: &mut ArrowWriter<Vec<u8>>) -> Result<Bytes> {
     // itself, and never reads it back.
     writer.sync()?;
     Ok(Bytes::from(std::mem::take(writer.inner_mut())))
+}
+
+/// Whether the rows of `batch` can be written as text, in JSON or not
+/// (`json`), or it is the question's fault that they cannot: its times are of
+/// a zone that nobody knows, which some functions take as they are given it;
+/// or, in JSON, one of its columns has a map whose keys are no text, which is
+/// for the question to make so, or for its asker to ask for in another form.
+pub(crate) fn as_text_may(batch: &RecordBatch, json: bool) -> std::result::Result<(), crate::Unanswered> {
+    /// The first type that `of` is or is made of for which `found` gives something.
+    fn first<T>(of: &DataType, found: &impl Fn(&DataType) -> Option<T>) -> Option<T> {
+        found(of).or_else(|| match of {
+            DataType::Map(item, _) | DataType::List(item) | DataType::LargeList(item) | DataType::ListView(item) | DataType::LargeListView(item) | DataType::FixedSizeList(item, _) => first(item.data_type(), found),
+            DataType::Struct(fields) => fields.iter().find_map(|field| first(field.data_type(), found)),
+            DataType::Dictionary(_, value) => first(value, found),
+            _ => None,
+        })
+    }
+    let unknown_zone = |of: &DataType| match of {
+        DataType::Timestamp(_, Some(zone)) if zone.parse::<arrow::array::timezone::Tz>().is_err() => Some(zone.to_string()),
+        _ => None,
+    };
+    let keyed_by = |of: &DataType| match of {
+        DataType::Map(entries, _) => match entries.data_type() {
+            DataType::Struct(entry) => entry.first().map(|key| key.data_type()).filter(|key| !matches!(key, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)).cloned(),
+            _ => None,
+        },
+        _ => None,
+    };
+    if batch.num_rows() == 0 {
+        return Ok(());
+    }
+    let schema = batch.schema();
+    if let Some((column, zone)) = schema.fields().iter().find_map(|field| Some((field.name(), first(field.data_type(), &unknown_zone)?))) {
+        return Err(crate::Unanswered::Question(anyhow::anyhow!("the times of the column {column:?} are of the zone {zone:?}, and there is none of that name: name one as 'Europe/Paris' or as '+02:00'")));
+    }
+    match schema.fields().iter().filter(|_| json).find_map(|field| Some((field.name(), first(field.data_type(), &keyed_by)?))) {
+        None => Ok(()),
+        Some((column, key)) => Err(crate::Unanswered::Question(anyhow::anyhow!(
+            "the column {column:?} has a map whose keys are {key}, and a name in JSON is text: make the map with keys that are (`map([cast(k as varchar)], [v])`), or ask for the answer as an Arrow stream (`Accept: application/vnd.apache.arrow.stream`)"
+        ))),
+    }
 }
 
 /// The schema an Arrow stream or a Parquet file is sent with. Text and
@@ -245,14 +400,26 @@ fn sent_as(schema: &SchemaRef) -> SchemaRef {
     Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
-/// `batch` with the schema it is sent with.
+/// The schema a part of a question is sent with: the columns as the
+/// part's plan has them, each of the type it has there, since they are put
+/// with the other parts' and not read by an asker's own program. What is
+/// said beside the schema is kept. Every column may be without a value,
+/// as in the two forms above and for their reason.
+fn part_as(schema: &SchemaRef) -> SchemaRef {
+    let fields: Vec<FieldRef> = schema.fields().iter().map(|field| Arc::new(field.as_ref().clone().with_nullable(true))).collect();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+}
+
+/// `batch` with the schema it is sent with. Its rows are as many as the
+/// batch says, whatever its columns: a question may ask for rows without
+/// columns (`select from`), which no column counts.
 fn as_sent(batch: &RecordBatch, sent: &SchemaRef) -> Result<RecordBatch> {
     if batch.num_columns() != sent.fields().len() {
         bail!("rows of {} columns in an answer of {}", batch.num_columns(), sent.fields().len());
     }
     let columns: Vec<ArrayRef> =
         batch.columns().iter().zip(sent.fields()).map(|(column, field)| if column.data_type() == field.data_type() { Ok(column.clone()) } else { arrow::compute::cast(column, field.data_type()) }).collect::<Result<_, _>>()?;
-    Ok(RecordBatch::try_new(sent.clone(), columns)?)
+    Ok(RecordBatch::try_new_with_options(sent.clone(), columns, &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())))?)
 }
 
 /// The cells of one column of a batch.
@@ -569,6 +736,11 @@ pub(crate) mod tests {
         let none = written(Form::Arrow, &[batch(0, 0)], false);
         let (schema, read) = arrow_read(&none.concat());
         assert_eq!((none.len(), schema.fields().len(), read.len()), (2, 12, 0));
+        // Rows without columns, which a question may ask for (`select from`): as many of them, counted
+        // by nothing but the batch they came in.
+        let bare = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &RecordBatchOptions::new().with_row_count(Some(7))).unwrap();
+        let (schema, read) = arrow_read(&written(Form::Arrow, std::slice::from_ref(&bare), false).concat());
+        assert_eq!((schema.fields().len(), read.iter().map(|batch| batch.num_rows()).collect::<Vec<_>>()), (0, vec![7]));
         // Without its end a stream is the first of an answer, and a reader that asks for the end is told there is none.
         let short = [&parts[0][..], &parts[1][..], &parts[2][..parts[2].len() / 2]].concat();
         let mut reader = arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(&short[..]), None).unwrap();
@@ -589,6 +761,134 @@ pub(crate) mod tests {
         // Without its end it is no Parquet file at all.
         let short = parts[..parts.len() - 1].concat();
         assert!(parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(Bytes::from(short)).is_err());
+        // Rows without columns are held by no Parquet file, which counts its rows by its columns and would
+        // say that there are none: refused in words. None of them is a file of no rows, as of any columns.
+        let (mut file, _) = Written::begin(Form::Parquet, &[], &bare.schema()).unwrap();
+        let why = file.rows(&bare).err().map(|why| why.to_string());
+        assert!(why.as_deref().is_some_and(|why| why.starts_with("rows without columns")), "{why:?}");
+        let (mut file, first) = Written::begin(Form::Parquet, &[], &bare.schema()).unwrap();
+        let rest = [file.rows(&bare.slice(0, 0)).unwrap(), file.end(0, false, &json!({})).unwrap()];
+        let (schema, read, _, _) = parquet_read([&first[..], &rest[0][..], &rest[1][..]].concat());
+        assert_eq!((schema.fields().len(), read.iter().map(|batch| batch.num_rows()).sum::<usize>()), (0, 0));
+    }
+
+    /// A part's reply read as the reader that asked for the part reads
+    /// it: the bytes of its Arrow stream, out of the frames that hold them,
+    /// and what its last frame says of how the part ended, where it has
+    /// that frame. `Err` for what is no whole frame, and for a frame after
+    /// the last.
+    pub(crate) fn frames_of(reply: &[u8]) -> Result<(Vec<u8>, Option<String>), String> {
+        let (mut stream, mut ended, mut rest) = (Vec::new(), None, reply);
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix(&frame_of_one_there()[..]) {
+                rest = after;
+                continue;
+            }
+            if ended.is_some() {
+                return Err("a frame after the one that says how the part ended".to_string());
+            }
+            if rest.len() < FRAME_HEAD {
+                return Err(format!("a frame is begun and not said: {} bytes of it", rest.len()));
+            }
+            let length = u64::from_le_bytes(rest[1..FRAME_HEAD].try_into().unwrap());
+            let Some(held) = usize::try_from(length).ok().filter(|length| *length <= rest.len() - FRAME_HEAD) else {
+                return Err(format!("a frame of {length} bytes has {} of them", rest.len() - FRAME_HEAD));
+            };
+            let (frame, after) = rest[FRAME_HEAD..].split_at(held);
+            match rest[0] {
+                PART_ROWS => stream.extend_from_slice(frame),
+                PART_ENDED => ended = Some(String::from_utf8(frame.to_vec()).map_err(|err| err.to_string())?),
+                other => return Err(format!("a frame of the kind {other}, which is none")),
+            }
+            rest = after;
+        }
+        Ok((stream, ended))
+    }
+
+    /// [`frames_of`] a reply that is whole frames.
+    pub(crate) fn frames(reply: &[u8]) -> (Vec<u8>, Option<String>) {
+        frames_of(reply).unwrap_or_else(|why| panic!("{why}"))
+    }
+
+    #[test]
+    fn a_part_of_a_question_is_sent_as_its_plan_has_it_and_says_how_it_ended() {
+        let batches = [batch(0, 500), batch(500, 1), batch(501, 300)];
+        let said = std::collections::HashMap::from([("siglake.part.terms".to_string(), "3 parts".to_string())]);
+        let schema: SchemaRef = Arc::new(batches[0].schema().as_ref().clone().with_metadata(said.clone()));
+        let (mut written, first) = Written::begin(Form::Part, &[], &schema).unwrap();
+        let mut parts = vec![first];
+        for batch in &batches {
+            parts.push(written.rows(batch).unwrap());
+        }
+        parts.push(written.end(801, false, &json!({"elapsed_ms": 1.5})).unwrap());
+        // Each part of the reply is whole frames: the reader that asked reads them as they come.
+        for part in &parts {
+            frames(part);
+        }
+        let (stream, ended) = frames(&parts.concat());
+        // How it ended is the last of it, as the last line of the lines of JSON says it.
+        let ended: Value = serde_json::from_str(&ended.unwrap()).unwrap();
+        assert_eq!(ended, json!({"row_count": 801, "truncated": false, "stats": {"elapsed_ms": 1.5}}));
+        let lines = Written::begin(Form::Lines, &[], &schema).unwrap().0.end(801, false, &json!({"elapsed_ms": 1.5})).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&lines).unwrap(), ended);
+        // The stream is whole, with its own end, and says beside its schema what was said there.
+        assert_eq!(&stream[stream.len() - 8..], &[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+        let (sent, read) = arrow_read(&stream);
+        assert_eq!(sent.metadata(), &said);
+        // The columns are of the types the plan has them in, views and all: they are put with the other
+        // parts', and no asker's program reads them. Each may be without a value.
+        for (sent, planned) in sent.fields().iter().zip(batches[0].schema().fields()) {
+            assert_eq!((sent.name(), sent.data_type(), sent.is_nullable()), (planned.name(), planned.data_type(), true));
+        }
+        assert_eq!((sent.field_with_name("view").unwrap().data_type(), sent.field_with_name("bytes_view").unwrap().data_type()), (&DataType::Utf8View, &DataType::BinaryView));
+        assert_eq!(read.iter().map(|batch| batch.num_rows()).collect::<Vec<_>>(), vec![500, 1, 300]);
+        assert_eq!(as_json(&read), as_json(&batches));
+        for (read, batch) in read.iter().zip(&batches) {
+            assert_eq!(read.columns(), batch.columns());
+        }
+        // Its buffers are compressed: text that says the same thing over and over is a fraction of itself.
+        let long: ArrayRef = Arc::new(StringArray::from((0..4000).map(|n| format!("the state of group {} is long and much like the last", n % 7)).collect::<Vec<_>>()));
+        let long = RecordBatch::try_from_iter([("state", long)]).unwrap();
+        let sizes: Vec<usize> = [Form::Arrow, Form::Part].into_iter().map(|form| written_of(form, std::slice::from_ref(&long)).concat().len()).collect();
+        assert!(sizes[1] * 4 < sizes[0], "{sizes:?}");
+        let (stream, _) = frames(&written_of(Form::Part, std::slice::from_ref(&long)).concat());
+        assert_eq!(arrow_read(&stream).1[0].columns(), long.columns());
+        // No row at all: the schema, the stream's end, and how it ended.
+        let (mut written, first) = Written::begin(Form::Part, &[], &schema).unwrap();
+        let (stream, ended) = frames(&[first, written.end(0, false, &json!({})).unwrap()].concat());
+        let (sent, read) = arrow_read(&stream);
+        assert_eq!((sent.fields().len(), read.len()), (12, 0));
+        assert_eq!(serde_json::from_str::<Value>(&ended.unwrap()).unwrap(), json!({"row_count": 0, "truncated": false, "stats": {}}));
+    }
+
+    /// [`written`], as one of the forms that has no row to leave out.
+    fn written_of(form: Form, batches: &[RecordBatch]) -> Vec<Bytes> {
+        written(form, batches, false)
+    }
+
+    #[test]
+    fn what_went_wrong_is_the_last_of_a_reply_that_has_a_place_for_it() {
+        assert!(Form::Part.says_what_went_wrong() && Form::Lines.says_what_went_wrong() && !Form::Arrow.says_what_went_wrong());
+        // The last line of the lines of JSON.
+        assert_eq!(&Form::Lines.last(r#"{"error":"no more memory","kind":"memory"}"#)[..], &b"{\"error\":\"no more memory\",\"kind\":\"memory\"}\n"[..]);
+        // The last frame of a part's reply, after whatever whole frames came before it: a part that
+        // failed after its first rows says so, and how.
+        let rows = batch(0, 40);
+        let (mut written, first) = Written::begin(Form::Part, &[], &rows.schema()).unwrap();
+        let reply = [first, written.rows(&rows).unwrap(), Form::Part.last(r#"{"error":"no more memory","kind":"memory"}"#)].concat();
+        let (stream, ended) = frames(&reply);
+        assert_eq!(ended.as_deref(), Some(r#"{"error":"no more memory","kind":"memory"}"#));
+        // What came before it is read as far as it came: the stream has no end of its own.
+        assert_eq!(arrow_read(&stream).1.iter().map(|batch| batch.num_rows()).sum::<usize>(), 40);
+        assert_ne!(&stream[stream.len() - 8..], &[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+        // A reply that was cut short has no such frame, wherever it was cut: after whole frames, where
+        // it reads as one that ended without a word, and within one, where it is no frame.
+        let short = [Written::begin(Form::Part, &[], &rows.schema()).unwrap().1, Written::begin(Form::Part, &[], &rows.schema()).unwrap().0.rows(&rows).unwrap()].concat();
+        assert_eq!(frames(&short).1, None);
+        assert!(frames_of(&reply[..reply.len() - 3]).is_err());
+        // No name an asker gives asks for the form.
+        assert_eq!(Form::accepted(["application/vnd.siglake.part"]), Form::Whole);
+        assert_eq!(Form::Part.content_type(), "application/vnd.siglake.part");
     }
 
     #[test]

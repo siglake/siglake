@@ -711,7 +711,7 @@ async fn compact_table(
             index,
             parquet: crate::parquet_out::ParquetOptions {
                 record_map_pages: index.attributes_of() != crate::index::Attributes::Resource,
-                order: crate::parquet_out::RowOrder::unsaid(shape),
+                order: crate::parquet_out::RowOrder::UNSAID,
                 ..Default::default()
             },
             day_rows: args.fold_day_rows,
@@ -947,6 +947,11 @@ async fn tidy(table: &mut Table, cfg: &UpkeepConfig, merger: &Merger, metrics: &
                 break;
             }
         }
+    }
+    // And the lists of its files an earlier release left without a sum have
+    // one from here on.
+    if let Err(err) = table.seal().await {
+        eprintln!("the table's lists of files stay as they are for now: {err:#}");
     }
     let (store, cfg, metrics, shape) = (table.store().clone(), cfg.clone(), metrics.clone(), table.options().shape);
     *look_over = Some(tokio::spawn(async move { crate::upkeep::run_counted(&store, shape, &cfg, &metrics).await }));

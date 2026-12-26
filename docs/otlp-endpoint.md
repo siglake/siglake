@@ -154,7 +154,7 @@ trusted can be given a smaller `--max-decompressed-mb` than the default of
 256.
 
 Nor do bytes bound what a resource, a scope or a metric says: it is said
-once, and written in every row under it. A name of 4,096 bytes over a
+once, and is every row's under it. A metric's name of 4,096 bytes over a
 million rows is two megabytes sent and four gigabytes of one column, which
 no file's column holds. A request is taken all the same, and where its
 rows fill what the columns of one batch may hold (1 GiB together, or 256 MiB
@@ -174,31 +174,23 @@ is allowed, and of a row which one of the request it is and how many bytes it
 was sent as. Both are counted as the table's columns would hold them, and not
 as they were sent:
 
-- in tables of logs, traces and metrics the attributes of a resource and
-  those of a scope are kept once in a batch. Where they are no more than 16 KiB
-  together they repeat next to nothing, whatever `--repeated-maps` says. Where
-  they are more they are counted in every row, as whoever reads the file has
-  them: one attribute of 50 MB over 20,000 rows is a terabyte, though it is
-  sent as 49 KB. A scope's name and version, the addresses of their schemas and
-  a metric's name, description and unit are counted in every row however long
-  they are, and so is a service's name, once more where it is counted as an
-  attribute;
-- in the events table every row has the resource's attributes, as JSON. A
-  byte that is no text (`\u0001`) is six there, and what plain JSON loses
-  the type of (bytes, two values under one key, a number that is none) is
-  written once more with its type. They are counted twice, since a record
-  with attributes of the same names has the resource's written beside its
-  own once more;
+- in tables of logs, traces and metrics the attributes of a resource, those of
+  a scope, and each of a service's name, a scope's name and version, the
+  addresses of their schemas and a metric's description and unit are kept once
+  in a batch. One of these that is no more than 16 KiB repeats next to nothing,
+  whatever `--repeated-maps` says. One that is more is counted in every row, as
+  whoever reads the file has it: one attribute of 50 MB over 20,000 rows is a
+  terabyte, though it is sent as 49 KB. A metric's name is counted in every row
+  however long it is;
 - a row is mostly as large as it was sent. An attribute, an exemplar or a
   link that says nothing is two bytes sent and is counted as 64, which it
   takes while its file is written: so a row has some two million of them at
-  the most (128 MiB of 64), its resource's among them. An empty value in a list
-  is 128 in the events table.
+  the most (128 MiB of 64), its resource's among them.
 
 Whether a request is one of these is known of nearly every request by its
 count: where its longest row and what is said around one are under 1 MB
-together (0.4 in an events table), and what its rows repeat is under 4 GiB in
-all (1.3), it is taken as it is, however long it is. Where it is not, its parts
+together, and what its rows repeat is under 4 GiB in all, it is taken as it
+is, however long it is. Where it is not, its parts
 are decoded once each to be measured before it is answered, on a thread that
 takes no requests, two requests at a time, or one where it is over 16 MiB. What
 was made to take long, 256 MB decompressed, was answered in 0.3 s with 0.3 GB
@@ -424,6 +416,15 @@ five that the OpenTelemetry Collector's exporters give one attempt unless
 told (`timeout`; its OTLP/HTTP exporter gives thirty, and the SDKs' ten
 for a batch), so that a sender is answered and does not give the request
 up without knowing what became of it.
+
+A request for a table whose files the store refuses, while as much of them
+waits as may (`--refused-uploads-mb`), is refused with 429 as well, at once
+and with `Retry-After: 5`: a server holds up no other table for one that
+cannot be stored, and the others go on. Several refused at once take some of
+their pace: with ten tables of twelve refused, two tables sent 40,000
+records a second were answered 36,300 a second each, never more than 5 s
+without new rows, and a larger `--max-uploads-mb` gives them all of it, for
+memory ("When the store fails" in [running.md](running.md)).
 
 It is 429 and not 503 because the server is well and is asking its senders
 to slow down, where the other refusals for now are of a server that cannot

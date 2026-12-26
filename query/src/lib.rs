@@ -12,16 +12,34 @@
 // macro takes within the default limit.
 #![recursion_limit = "256"]
 
+pub mod asked;
+pub mod asking;
 pub mod bound;
 pub mod chains;
 pub mod counts;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../src/damaged.rs"]
+mod damaged;
+mod distinct;
+mod door;
+#[cfg(test)]
+mod faults;
 pub mod forms;
+mod figures;
 mod given_up;
 mod giving;
+mod grown;
+mod handed;
 pub mod held;
+pub mod home;
 pub mod index;
 pub mod kept;
 pub mod lanes;
+mod later;
+mod made;
+pub mod made_first;
+mod named;
 pub mod newest;
 pub mod pack;
 pub mod paced;
@@ -30,15 +48,23 @@ pub mod parted;
 pub mod program;
 pub mod provider;
 pub mod server;
+mod reckoned;
 mod settle;
 pub mod shared;
+pub mod turns;
 pub mod short;
 pub mod soon;
+mod still_asked;
 pub mod store;
 pub mod text;
 pub mod udf;
+mod unbroken;
+mod united;
+pub mod values;
 pub mod whose;
 mod written;
+#[cfg(test)]
+mod zeros;
 
 /// The tests' own: as the program's, over the system's allocator.
 #[cfg(test)]
@@ -63,8 +89,13 @@ use crate::newest::NewestFirst;
 use crate::index::Indexes;
 use crate::kept::Registry;
 use crate::parquet_io::Footers;
-use crate::provider::{LogsTable, ScanOptions};
+use crate::provider::attributes::{self, Look, RowsUnder};
+use crate::provider::{LogsTable, Registered, ScanOptions};
 use crate::store::{Counted, Reads, Slices};
+use crate::values::Words;
+
+/// What [`Options::tables_kept`] is unless told.
+pub const TABLES_KEPT: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -119,6 +150,14 @@ pub struct Options {
     /// every question it has under way. 0: no such mark. The program gives
     /// a share of its memory unless told ([`held::full_for`]).
     pub memory_full_bytes: u64,
+    /// The most bytes that a function may be asked to make one value of, as
+    /// `repeat` and `range` may ([`asked::longest_for`]). 0: as many as there is
+    /// memory for.
+    pub longest_value_bytes: u64,
+    /// How many questions may wait for memory that others hold, and how long
+    /// each may ([`turns`]). 0 of either: one that is refused is told so.
+    pub memory_waiting: usize,
+    pub memory_wait_ms: u64,
     /// The bytes of text a batch of long rows is to hold: as many rows are
     /// put together as hold so many, where a question reads many long ones.
     pub batch_text_bytes: u64,
@@ -222,6 +261,16 @@ pub struct Options {
     /// says: past it, those asked for longest ago are let go. 0: none, and
     /// only the table's version and its list of files outlive a question.
     pub metadata_cache_bytes: u64,
+    /// The tables found in a catalog that are kept: past them those asked
+    /// about longest ago are let go of when a question ends, with all that
+    /// is held of them, and found again when they are asked about again
+    /// ([`kept::Registry::let_go`]). 0: every one.
+    pub tables_kept: usize,
+    /// The bytes those may hold together of themselves, which is their
+    /// lists of files and their term packs' directories and not what
+    /// `metadata_cache_bytes` counts: past them the same is done, but for the
+    /// sixteen asked about last. 0: any number.
+    pub tables_kept_bytes: u64,
     /// Read with a data file's footer what the file says of the values in
     /// each page, its column index, and let a scan pass pages by with it.
     pub column_index: bool,
@@ -259,11 +308,20 @@ pub struct Options {
     /// The seconds a question is reckoned to take to plan at the most
     /// ([`chains::Room`]). 0: as long as it takes.
     pub max_planning_seconds: f64,
+    /// The bytes the versions of all tables may hold together that a reader
+    /// keeps for parts of other readers' questions, beside the versions it
+    /// answers its own from ([`provider::KeptForParts`]). 0: no most.
+    pub versions_for_parts_bytes: u64,
+    /// How many parts there may be to go through again for each file that a
+    /// question opens, its filters with their columns written out among them,
+    /// before the longest columns are made first and then asked
+    /// ([`made_first`]). 0: any number.
+    pub max_filter_parts: usize,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, batch_text_bytes: parquet_io::BATCH_TEXT, best_groups: 10_000, memory_watch: true, memory_ahead_ms: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default(), max_planning_seconds: chains::PLANNING_SECONDS }
+        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, longest_value_bytes: 0, memory_waiting: 0, memory_wait_ms: turns::LONGEST.as_millis() as u64, batch_text_bytes: parquet_io::BATCH_TEXT, best_groups: 10_000, memory_watch: true, memory_ahead_ms: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, tables_kept: TABLES_KEPT, tables_kept_bytes: 0, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default(), max_planning_seconds: chains::DEFAULT_SECONDS, versions_for_parts_bytes: 256 << 20, max_filter_parts: made_first::PARTS }
     }
 }
 
@@ -337,9 +395,36 @@ async fn plan_in(state: &mut datafusion::execution::session_state::SessionState,
     if !run || matches!(plan, datafusion::logical_expr::LogicalPlan::Explain(_)) {
         state.config_mut().set_extension(Arc::new(bound::NotRun));
     }
-    let plan = state.optimize(plan)?;
+    let _turn = still_asked::turn(state).await;
+    let plan = still_asked::aside(|| state.optimize(plan))?;
     written::arranged(&plan, chains::Room::of(state))?;
-    state.query_planner().create_physical_plan(&plan, state).await
+    let made = still_asked::aside_of(state.query_planner().create_physical_plan(&plan, state)).await;
+    made.map_err(|err| if wants_a_query_first(&err, &plan) { datafusion::error::DataFusionError::Plan(VALUE_OF_A_QUERY.to_string()) } else { err })
+}
+
+/// Told of a row of `values` with a query in the place of a value.
+const VALUE_OF_A_QUERY: &str = "a query in the place of one value is not taken where the value is wanted before the question is run, as in a row of `values`: write `select (select ...)`, with `union all` between the rows";
+
+/// Whether `err` is that `plan` has such a row. DataFusion works out the
+/// rows of `values` as it makes a plan, before any query is run, and says of
+/// a query's value that is wanted before it was run no more than that: so it
+/// would of a plan of our making that asked for one too early, and then it is
+/// no fault of the question's.
+fn wants_a_query_first(err: &datafusion::error::DataFusionError, plan: &datafusion::logical_expr::LogicalPlan) -> bool {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::error::DataFusionError as E;
+    use datafusion::logical_expr::{Expr, LogicalPlan};
+    if !matches!(err.find_root(), E::Internal(said) if said.starts_with("ScalarSubqueryExpr evaluated before the subquery was executed")) {
+        return false;
+    }
+    let mut found = false;
+    let _ = plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Values(rows) = node {
+            found |= rows.values.iter().flatten().any(|value| value.exists(|part| Ok(matches!(part, Expr::ScalarSubquery(_)))).unwrap_or(false));
+        }
+        Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    });
+    found
 }
 
 /// Why a reader does not start with a table named `<workspace>.<table>`.
@@ -362,7 +447,9 @@ pub struct Within {
     /// them: none said, every one's. Its plan is held to them once it is
     /// made and before anything is read for it, whatever its words were
     /// taken to name ([`Engine::workspaces_asked`]): a plan that reads a
-    /// table of another workspace is [`Unanswered::NotFor`].
+    /// table of another workspace is [`Unanswered::NotFor`]. A part of the
+    /// question that is asked of another reader is asked with them, and held
+    /// to them there.
     pub workspaces: Option<Arc<[String]>>,
 }
 
@@ -394,6 +481,47 @@ impl std::fmt::Display for NotFor {
 }
 
 impl std::error::Error for NotFor {}
+
+/// The table of the reader's that `provider` reads: itself, or the one it
+/// was made to answer of.
+fn table_read(provider: &dyn datafusion::catalog::TableProvider) -> Option<&LogsTable> {
+    let of_attributes = || provider.downcast_ref::<Look>().or_else(|| provider.downcast_ref::<RowsUnder>().map(|rows| rows.look.as_ref())).map(|look| look.table.as_ref());
+    provider.downcast_ref::<LogsTable>().or_else(of_attributes)
+}
+
+/// Whether `provider`, which is no table of the reader's, is known to read
+/// no table at all. There are two such in a plan as a question is taken for
+/// it: the rows `range` and `generate_series` make, and what a recursive
+/// query calls itself by, whose rows are those of its own terms, which are
+/// in the plan beside it. Any other is one that nobody has said this of.
+fn reads_no_table(provider: &dyn datafusion::catalog::TableProvider) -> bool {
+    use datafusion::{datasource::cte_worktable::CteWorkTable, functions_table::generate_series::GenerateSeriesTable};
+    provider.is::<GenerateSeriesTable>() || provider.is::<CteWorkTable>()
+}
+
+/// The workspace of the table `named` in a question: what stands before the
+/// table's own name, and the default one where nothing does.
+fn workspace_named(named: &datafusion::common::TableReference) -> &str {
+    named.schema().unwrap_or(siglake::server::DEFAULT_WORKSPACE)
+}
+
+/// What is put to the reader. Whichever it is, it is planned, held to its
+/// asker's token, run and counted in one way.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Put<'a> {
+    /// A question in SQL, with the values it names where they were sent
+    /// beside it.
+    Sql(Words<'a>),
+    /// One about the keys or the values of a table's attributes.
+    Attributes(&'a Arc<attributes::Asked>),
+}
+
+/// A question in SQL, as its words and the values they name.
+impl<'a> From<Words<'a>> for Put<'a> {
+    fn from(words: Words<'a>) -> Self {
+        Put::Sql(words)
+    }
+}
 
 /// Why a question was not answered.
 #[derive(Debug)]
@@ -432,12 +560,28 @@ pub enum Unanswered {
     /// read for it but what making its plan read, and it may be answered
     /// when it is asked again.
     Busy(anyhow::Error),
+    /// It asks for a part of another reader's question, and this reader
+    /// does not answer the part as it was asked ([`shared`]): the reader
+    /// that asks is of another build, the table is asked at a version the
+    /// store no longer has or at another list of its files, or the plan
+    /// has no place to cut. Nothing is wrong with the question, which one
+    /// reader may answer.
+    Part(anyhow::Error),
+    /// It was asked of the reader's peers in parts ([`asking`]), and a part
+    /// was lost when some of its rows had been worked into the answer
+    /// already: the peer went away, or failed. Nothing is wrong with the
+    /// question. Where nothing of the answer had been given, the reader
+    /// asks it again of itself alone and its asker is told nothing of the
+    /// part: so this is told of an answer that was being sent, in the last
+    /// of its reply where the form has a place for that. Asked again, the
+    /// question is answered without the peer.
+    Peer(anyhow::Error),
 }
 
 impl std::fmt::Display for Unanswered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Unanswered::Question(why) | Unanswered::Table(why) | Unanswered::Failed(why) | Unanswered::Store(why) | Unanswered::Memory(why) | Unanswered::Away(why) | Unanswered::Busy(why) => write!(f, "{why:#}"),
+            Unanswered::Question(why) | Unanswered::Table(why) | Unanswered::Failed(why) | Unanswered::Store(why) | Unanswered::Memory(why) | Unanswered::Away(why) | Unanswered::Busy(why) | Unanswered::Part(why) | Unanswered::Peer(why) => write!(f, "{why:#}"),
             Unanswered::Time(limit) => write!(f, "the question was given up after {} ms, as long as it might take", limit.as_millis()),
             Unanswered::Size(most) => write!(f, "the answer is of more than {most} bytes of rows, the most the reader holds of one that it sends whole: ask for fewer rows or columns. One sent as its rows are read (Accept: application/x-ndjson) may be of any length, and the reader holds about four batches of it, of up to 8192 rows each, until they are taken"),
             Unanswered::NotFor => f.write_str(NOT_FOR),
@@ -609,6 +753,16 @@ impl Unanswered {
         }
     }
 
+    /// As it is told of a question whose values were sent apart: what the
+    /// engine refuses of one is told with what each of them is
+    /// ([`Words::said_of`]).
+    fn asked_with(self, words: Words<'_>) -> Unanswered {
+        match self {
+            Unanswered::Question(said) if !words.values.is_empty() => Unanswered::Question(anyhow::Error::msg(words.said_of(format!("{said:#}")))),
+            other => other,
+        }
+    }
+
     fn of(err: datafusion::error::DataFusionError) -> Unanswered {
         use arrow::error::ArrowError;
         use datafusion::error::DataFusionError as E;
@@ -627,12 +781,29 @@ impl Unanswered {
         if causes().any(|cause| cause.is::<NotFor>()) {
             return Unanswered::NotFor;
         }
+        // A part that a peer gave some of and not all, in words that name
+        // the peer.
+        if let Some(lost) = causes().find_map(|cause| cause.downcast_ref::<asking::Lost>()) {
+            return Unanswered::Peer(anyhow::Error::msg(lost.to_string()));
+        }
+        // A part of another reader's question that is not answered as it
+        // was asked, in the refusal's own words.
+        if let Some(refused) = causes().find_map(|cause| cause.downcast_ref::<shared::Refused>()) {
+            return Unanswered::Part(anyhow::Error::msg(refused.to_string()));
+        }
         // A task that ended without its result, as one that panicked does:
         // what it says of itself is the panic's own words, which are the
         // reader's to read and not the asker's.
         if matches!(err.find_root(), E::ExecutionJoin(..)) || causes().any(|cause| cause.is::<tokio::task::JoinError>()) {
             eprintln!("a question failed by a fault of the reader's own: {said}");
             return Unanswered::Failed(anyhow::Error::msg(TASK_ENDED));
+        }
+        if let Some(refused) = causes().find_map(|cause| cause.downcast_ref::<asked::Refused>()) {
+            let said = anyhow::Error::msg(refused.to_string());
+            return match refused {
+                asked::Refused::Memory(_) => Unanswered::Memory(said),
+                asked::Refused::Question(_) => Unanswered::Question(said),
+            };
         }
         if causes().any(|cause| cause.is::<siglake::catalog::Away>()) {
             return Unanswered::Away(said);
@@ -666,12 +837,34 @@ impl Unanswered {
         if no_such_table(&err) {
             return Unanswered::Table(said);
         }
+        if let E::Internal(own) = err.find_root() {
+            if let Some((_, words)) = SAID_AS_ITS_OWN.iter().find(|(says, _)| says(own)) {
+                return Unanswered::Question(anyhow::Error::msg(if words.is_empty() { own.clone() } else { words.to_string() }));
+            }
+        }
         match askers {
             true => Unanswered::Question(said),
             false => Unanswered::Failed(said),
         }
     }
 }
+
+/// Whether what DataFusion says as of a fault of its own is of a question's
+/// fault, by its words, and what the asker is told: its words without what
+/// it adds of where to report it, or, where those are of its insides, others.
+/// Each was met by a question that is at fault however it is asked again,
+/// and is said in one place of DataFusion's, of nothing but what the
+/// question gave: the types of the sides of its `between`; its stride; the
+/// place it asks `nth_value` for; the map it asks the most or the least of.
+/// An error of its own that is not one of these stays a failure of the
+/// reader's.
+type Says = fn(&str) -> bool;
+const SAID_AS_ITS_OWN: [(Says, &str); 4] = [
+    (|said| said.starts_with("Failed to coerce types ") && said.ends_with(" in BETWEEN expression"), ""),
+    (|said| said.strip_prefix("array_slice got invalid stride: ").is_some_and(|stride| stride.parse::<i64>().is_ok()), ""),
+    (|said| said.ends_with("Nth value indices are 1 based. 0 is invalid index"), "nth_value counts from 1 at the first value, or from -1 at the last: there is none at 0"),
+    (|said| said.starts_with("Min/Max accumulator not implemented for type Map("), "min and max want values that have an order, and those of a map have none: ask for one of its entries (`max(m['key'])`)"),
+];
 
 /// Told of a question that failed because a step of it put more text into one
 /// column of a batch than its 2 GiB ([`too_much_text`]).
@@ -720,6 +913,8 @@ impl Unanswered {
             Unanswered::Failed(_) => Unanswered::Failed(said()),
             Unanswered::Store(_) => Unanswered::Store(said()),
             Unanswered::Away(_) => Unanswered::Away(said()),
+            Unanswered::Part(_) => Unanswered::Part(said()),
+            Unanswered::Peer(_) => Unanswered::Peer(said()),
             Unanswered::Time(limit) => Unanswered::Time(*limit),
             Unanswered::Size(most) => Unanswered::Size(*most),
             Unanswered::NotFor => Unanswered::NotFor,
@@ -734,7 +929,7 @@ impl Unanswered {
     /// What went wrong, for a caller that does not tell the kinds apart.
     fn said(self) -> anyhow::Error {
         match self {
-            Unanswered::Question(err) | Unanswered::Table(err) | Unanswered::Failed(err) | Unanswered::Store(err) | Unanswered::Memory(err) | Unanswered::Away(err) | Unanswered::Busy(err) => err,
+            Unanswered::Question(err) | Unanswered::Table(err) | Unanswered::Failed(err) | Unanswered::Store(err) | Unanswered::Memory(err) | Unanswered::Away(err) | Unanswered::Busy(err) | Unanswered::Part(err) | Unanswered::Peer(err) => err,
             why @ (Unanswered::Time(_) | Unanswered::Size(_) | Unanswered::NotFor) => anyhow::anyhow!("{why}"),
         }
     }
@@ -757,12 +952,21 @@ impl Unanswered {
 
 /// What is known of a question when its rows begin to be read.
 struct Begun {
+    /// The tables its plan scans, by the names the reader keeps them under
+    /// ([`Engine::scanned`]): what its figures say of tables is of these.
+    /// Held until it has ended: a table that a question holds is not let
+    /// go of ([`kept::Registry::let_go`]), and a plan that runs finds the
+    /// table's store for as long as the table is held
+    /// ([`provider::Registered`]). Let go of before the question is told to
+    /// have ended, which is when tables are let go of.
+    tables: Vec<(String, Arc<LogsTable>)>,
     /// Dropped with this, which is when the question has ended, however
     /// it ended: the reader then lets go of what it does not keep between
     /// questions ([`settle::Ended`]).
     #[allow(dead_code)]
     ended: settle::Ended,
-    /// The reader's sums before it.
+    /// The reader's sums before it, and what had been counted of each table
+    /// its plan scans when it was first found to ([`Begun::scans`]).
     before: Value,
     /// When it began: before anything was done for it, [`Engine::begin`]
     /// included.
@@ -777,9 +981,6 @@ struct Begun {
     planned: Duration,
     /// How often it was begun again for a table that had moved on.
     again: u64,
-    /// The tables its plan scans, by the names the reader keeps them under
-    /// ([`Engine::scanned`]): what its figures say of tables is of these.
-    scanned: Vec<String>,
     /// Whether its asker may be told what the whole reader did meanwhile:
     /// one whose token is for every workspace, or a reader without tokens.
     whole: bool,
@@ -793,6 +994,28 @@ struct Begun {
     /// The question, as its scans and its reads of the store know it:
     /// what was read for it, and whether it was a long one.
     question: Option<Arc<lanes::Question>>,
+    /// How it was asked of the reader's peers in parts, where it was
+    /// ([`asking`]).
+    divided: Option<Arc<asking::Divided>>,
+    /// It was asked of the peers in parts, a part was lost, and it was
+    /// asked again of this reader alone.
+    alone: bool,
+}
+
+impl Begun {
+    /// Its plan scans `tables`, and nothing of them has been read for it
+    /// but their versions, which no figure of a question counts: they are
+    /// held from here on, and its figures of them counted from here. Of a
+    /// question begun again they stay counted from the first time.
+    fn scans(&mut self, tables: &[(String, Arc<LogsTable>)]) {
+        for (name, table) in tables {
+            if self.before["tables"].get(name).is_none() {
+                table.indexes.work.take_longest();
+                self.before["tables"][name] = Engine::counted(table);
+            }
+        }
+        self.tables = tables.to_vec();
+    }
 }
 
 /// What an answer's `stats` say in place of the figures left out of them
@@ -806,6 +1029,10 @@ pub struct Rows {
     pub schema: arrow::datatypes::SchemaRef,
     /// Let go once the answer has ended, been cut or failed.
     stream: Option<datafusion::execution::SendableRecordBatchStream>,
+    /// What the stream gave first, where that was waited for before the
+    /// answer was begun (a question asked in parts,
+    /// [`Engine::rows_within`]): given before anything more is read.
+    first: Option<Option<datafusion::error::Result<RecordBatch>>>,
     /// The question as it is watched: its rows are read as its work.
     watched: Arc<given_up::Question>,
     /// The rows it may still give, when there is a most.
@@ -826,9 +1053,29 @@ pub struct Rows {
     failed: Option<Unanswered>,
     /// Told why there is no answer when it is known, before that wait.
     told: Option<Told>,
+    /// What the question is counted to hold beside its plan
+    /// ([`Rows::asks_beside`]). Let go of before what it held is waited for.
+    beside: Option<datafusion::execution::memory_pool::MemoryReservation>,
 }
 
 impl Rows {
+    /// The question is to hold `bytes` beside what its plan holds, for what
+    /// its caller makes of its rows until that is sent: in all, whatever
+    /// was said before. `Err`: it may hold no more.
+    pub(crate) fn asks_beside(&mut self, bytes: usize) -> Result<(), Unanswered> {
+        self.beside().try_resize(bytes).map_err(Unanswered::of)
+    }
+
+    /// It holds so much beside, which is there: counted, and not asked for.
+    pub(crate) fn holds_beside(&mut self, bytes: usize) {
+        self.beside().resize(bytes);
+    }
+
+    fn beside(&mut self) -> &mut datafusion::execution::memory_pool::MemoryReservation {
+        let pool = &self.mine.env().memory_pool;
+        self.beside.get_or_insert_with(|| datafusion::execution::memory_pool::MemoryConsumer::new("what is made of the rows until it is sent").register(pool))
+    }
+
     /// The next rows of the answer, never none of them. `None` once it has
     /// ended or been cut at the most rows it might give; after a failure
     /// too, which is given once.
@@ -842,12 +1089,14 @@ impl Rows {
                 return self.failed.take().map(Err);
             }
             let stream = self.stream.as_mut()?;
-            let next = match self.until {
+            let next = match (self.first.take(), self.until) {
+                // What was read before the answer was begun.
+                (Some(first), _) => Ok(first),
                 // Rows that are ready are given without the clock being
                 // looked at by the wait for them: so it is looked at here.
-                Some((at, limit)) if tokio::time::Instant::now() >= at => Err(Unanswered::Time(limit)),
-                Some((at, limit)) => tokio::time::timeout_at(at, self.watched.or_over(async { Ok(stream.next().await) })).await.unwrap_or(Err(Unanswered::Time(limit))),
-                None => self.watched.or_over(async { Ok(stream.next().await) }).await,
+                (None, Some((at, limit))) if tokio::time::Instant::now() >= at => Err(Unanswered::Time(limit)),
+                (None, Some((at, limit))) => tokio::time::timeout_at(at, self.watched.or_over(async { Ok(stream.next().await) })).await.unwrap_or(Err(Unanswered::Time(limit))),
+                (None, None) => self.watched.or_over(async { Ok(stream.next().await) }).await,
             };
             let batch = match next.and_then(|next| next.transpose().map_err(Unanswered::of)) {
                 Ok(Some(batch)) => batch,
@@ -897,7 +1146,7 @@ impl Rows {
     /// question whose time is over, which is told so at once. Once that
     /// wait has run to its end it is not begun again, whoever asks.
     pub async fn given_up(&mut self) {
-        self.stream = None;
+        (self.stream, self.beside) = (None, None);
         self.mine.back(self.until.map(|(at, _)| at)).await;
     }
 }
@@ -1007,6 +1256,7 @@ async fn gathered(stream: datafusion::execution::SendableRecordBatchStream, with
             (stream, truncated) = (None, true);
         }
         have += batch.num_rows();
+        forms::as_text_may(&batch, true)?;
         // Rows whose texts alone are too many bytes are not begun with: the
         // writer makes a row whole before it gives any of it. A look at the
         // batch's own memory says of nearly every batch that it is none. But
@@ -1029,6 +1279,11 @@ async fn gathered(stream: datafusion::execution::SendableRecordBatchStream, with
 impl Answer {
     pub fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// Its rows as they were written, in one piece.
+    pub(crate) fn rows_written(&self) -> Vec<u8> {
+        self.written.concat()
     }
 
     /// The reply the HTTP endpoint gives.
@@ -1103,11 +1358,21 @@ pub struct Engine {
     /// What gives questions up as the process comes near the most memory it
     /// may hold, whatever was counted ([`given_up`]).
     watch: Arc<given_up::Watch>,
+    /// Those that wait for memory that others hold ([`turns`]).
+    turns: turns::Turns,
+    /// What a step asks before it makes much ([`asked`]).
+    left: Arc<asked::Left>,
     /// The room the scans have for the row groups they are reading, where
     /// it is bounded.
     scan_room: Option<Arc<parquet_io::ScanRoom>>,
+    /// What the versions kept for parts of questions hold, over all tables.
+    versions_for_parts: Arc<provider::KeptForParts>,
     /// Its long questions and the others ([`lanes`]).
     lanes: Arc<lanes::Lanes>,
+    /// The readers it asks for the parts of its questions, once it is told
+    /// of them ([`Engine::asks_parts`]): until then, and for a reader that
+    /// never is, every question is its own.
+    asks: std::sync::OnceLock<Arc<asking::Asks>>,
     /// For a test of the plan's check by itself: a question's words are
     /// taken to name no workspace.
     #[cfg(test)]
@@ -1134,6 +1399,9 @@ pub struct Engine {
     /// gives them back without waiting any longer.
     #[cfg(test)]
     pub(crate) held_no_longer: Arc<tokio::sync::Notify>,
+    /// For a test of what a table's store is made with.
+    #[cfg(test)]
+    pub(crate) maker: Arc<Maker>,
 }
 
 /// What a reader makes a table with: its settings, what its tables share,
@@ -1142,12 +1410,20 @@ pub(crate) struct Maker {
     options: Options,
     reads: Arc<Reads>,
     slices: Option<Arc<Slices>>,
+    /// The dictionary blocks its tables keep, all of them together.
+    dictionaries: Arc<index::DictionaryBlocks>,
     store_options: StoreOptions,
     env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
     /// The room its tables' scans share for the row groups they read.
     room: Option<Arc<parquet_io::ScanRoom>>,
+    /// And the room for the versions of them that are kept for parts of
+    /// questions.
+    versions_for_parts: Arc<provider::KeptForParts>,
     /// How many tables it has made: each has a store address of its own.
     made: std::sync::atomic::AtomicUsize,
+    /// The store of the first table found in each bucket, whose client the
+    /// others there are read with ([`Maker::store_in`]).
+    buckets: std::sync::Mutex<std::collections::HashMap<String, Store>>,
 }
 
 impl Maker {
@@ -1157,16 +1433,40 @@ impl Maker {
         Store::open_with(&spec, &self.options.region, &self.store_options)?.with_context(|| format!("{location} is not a table location"))
     }
 
+    /// The store of the table at `location` that `catalog` keeps as `name`:
+    /// with the client of the other tables of its bucket that were found
+    /// so. With one of its own each table would hold a client's memory and
+    /// begin with connections of its own, the first question about it
+    /// waiting for them, and a reader finds many tables and lets go of many.
+    pub(crate) fn store_in(&self, location: &str, catalog: &Arc<siglake::catalog::Catalog>, name: &siglake::catalog::TableName) -> Result<Store> {
+        let store = match location.parse()? {
+            SinkSpec::S3 { bucket, prefix } => self.of_bucket(location, format!("s3://{bucket}"), prefix)?,
+            SinkSpec::Gcs { bucket, prefix } => self.of_bucket(location, format!("gs://{bucket}"), prefix)?,
+            SinkSpec::Null | SinkSpec::Local(_) => self.store(location)?,
+        };
+        Ok(store.in_catalog(catalog.clone(), name.clone()))
+    }
+
+    fn of_bucket(&self, location: &str, bucket: String, prefix: String) -> Result<Store> {
+        let mut buckets = self.buckets.lock().expect("the buckets' stores");
+        if let Some(first) = buckets.get(&bucket) {
+            return Ok(Store { url: format!("{bucket}/{prefix}"), prefix, ..first.clone() });
+        }
+        let store = self.store(location)?;
+        buckets.insert(bucket, store.clone());
+        Ok(store)
+    }
+
     /// The table of `shape` in `store`. Nothing of it is read yet.
     pub(crate) fn make(&self, store: Store, shape: siglake::batch::Shape) -> Result<Arc<LogsTable>> {
         let (options, reads, slices) = (&self.options, &self.reads, &self.slices);
         let i = self.made.fetch_add(1, Relaxed);
         let second_after = (options.second_request_ms > 0).then(|| std::time::Duration::from_millis(options.second_request_ms));
         let counted: Arc<dyn ObjectStore> = Arc::new(Counted::new(store.store.clone(), reads.clone()).with_second_after(second_after).with_second_share(options.second_request_share).with_second_sooner(options.second_request_percent).with_pace(Some(options.store_bytes_a_second), options.store_burst_bytes).with_at_once(options.gets_at_once));
-        let plain = store.clone();
+        let (plain, store_at) = (store.clone(), store.url.clone());
         let store = Store { store: counted.clone(), ..store };
         let url = ObjectStoreUrl::parse(format!("siglake://table{i}"))?;
-        self.env.register_object_store(url.as_ref(), counted);
+        let registered = Registered::of(self.env.object_store_registry.clone(), url.clone(), counted);
         let table = Arc::new(LogsTable::new(
             store,
             plain,
@@ -1188,7 +1488,8 @@ impl Maker {
                     Some(false) => index::Open::Whole,
                     None => index::Open::FirstPast(options.index_first_past_bytes),
                 })
-                .keeping_dictionary_blocks(if options.keep_data { options.dictionary_cache_bytes } else { 0 })
+                .at(&store_at)
+                .sharing_dictionary_blocks(self.dictionaries.clone())
                 .keeping_slices(slices.clone())
                 .counting(self.env.memory_pool.clone()),
             ),
@@ -1199,8 +1500,8 @@ impl Maker {
                 footers.keeping_slices(slices.clone()).keeping_ranges_up_to(options.storage_cache_range_bytes)
             }),
             Arc::new(pack::Packs::new().keeping_slices(slices.clone())),
-            ScanOptions { room: self.room.clone(), predicate_cache: options.predicate_cache_bytes, term_packs: options.term_packs && options.own_terms, tallies: options.tallies, index_tails: options.index_tails, partitions: options.scan_partitions, batch_text: options.batch_text_bytes, best_groups: options.best_groups, lookups: options.lookups, file_list: options.file_list, severity: options.severity_index, row_group_times: options.row_group_times, page_times: options.page_times, read_times: options.read_times, read_times_from: options.read_times_from_bytes, first_list: options.first_list, footers_ahead: options.footers_ahead, minute_ranges: options.minute_ranges },
-        ));
+            ScanOptions { room: self.room.clone(), predicate_cache: options.predicate_cache_bytes, term_packs: options.term_packs && options.own_terms, tallies: options.tallies, index_tails: options.index_tails, partitions: options.scan_partitions, batch_text: options.batch_text_bytes, best_groups: options.best_groups, lookups: options.lookups, file_list: options.file_list, severity: options.severity_index, row_group_times: options.row_group_times, page_times: options.page_times, read_times: options.read_times, read_times_from: options.read_times_from_bytes, first_list: options.first_list, footers_ahead: options.footers_ahead, minute_ranges: options.minute_ranges, versions_for_parts: self.versions_for_parts.clone() },
+        ).registered(registered));
         Ok(table)
     }
 }
@@ -1216,9 +1517,11 @@ impl Drop for Engine {
 }
 
 impl Engine {
-    /// The tables it has now, each with its name.
+    /// The tables it has now, each with its name: held, as a question holds
+    /// those it reads. What goes through all of them holds none
+    /// ([`Registry::all`]).
     pub(crate) fn tables(&self) -> Vec<(String, Arc<LogsTable>)> {
-        self.registry.all()
+        self.registry.all().iter().map(|kept| (kept.name.clone(), kept.table.clone())).collect()
     }
 
     /// An engine over `tables`, each a name and a location (`s3://bucket/prefix`,
@@ -1242,6 +1545,10 @@ impl Engine {
         let own = config.options().catalog.default_catalog.clone();
         config = config.with_default_catalog_and_schema(own, siglake::server::DEFAULT_WORKSPACE);
         config.set_extension(Arc::new(chains::Room::of_seconds(options.max_planning_seconds)));
+        config.set_extension(Arc::new(made_first::Parts::of(options.max_filter_parts)));
+        config.set_extension(Arc::new(still_asked::Turns::of(options.target_partitions)));
+        let left = asked::Left::of(options.memory_full_bytes, options.longest_value_bytes, options.batch_text_bytes, siglake::metrics::rss_bytes, || _ = siglake::heap::collect(siglake::heap::Give::All));
+        config.set_extension(left.clone());
         config.options_mut().execution.parquet.pushdown_filters = true;
         // The table deals its row groups to the streams itself, more streams
         // than cores: DataFusion would gather them into one stream a core.
@@ -1269,24 +1576,36 @@ impl Engine {
             // As `SessionContext::new_with_config_rt` makes it, with rules of
             // the reader's own. Those that put a question's conditions into
             // its scans say them in a few words where they are long
-            // ([`written::SaidShort`]). After DataFusion's, one that tells each scan
+            // ([`written::SaidShort`]), and the one that takes a `limit` down
+            // is kept from columns that are made first
+            // ([`made_first::Limits`]). The one that takes columns out of a
+            // plan's lower steps leaves a plan it would break as it was
+            // ([`unbroken`]). None goes on for a question that is given up
+            // ([`still_asked`]). After DataFusion's, one that names the
+            // files of the scans of many ([`later`]), one that tells each scan
             // which maps of attributes it reads by key alone
             // ([`short::ByKey`]), and one by which a sort that keeps a few
             // rows is handed them as they are found ([`soon::KeptSoon`]).
-            // Then the last a plan is made by: joins give their thread
-            // back, and what hands on rows it holds is counted ([`paced`]).
+            // Then joins give their thread back, and what hands on rows it
+            // holds is counted ([`paced`]); and the last a plan is made by
+            // has a scan name the file it could not read ([`named`]).
             let state = datafusion::execution::SessionStateBuilder::new()
                 .with_config(config)
                 .with_runtime_env(env.build_arc()?)
-                .with_physical_optimizer_rules(written::SaidShort::of(PhysicalOptimizer::new().rules))
-                .with_default_features();
+                .with_analyzer_rules(still_asked::analyzing(datafusion::optimizer::Analyzer::new().rules))
+                .with_optimizer_rules(still_asked::optimizing(united::Said::behind(made_first::Limits::of(asked::StillAsked::between(datafusion::optimizer::Optimizer::new().rules)))))
+                .with_physical_optimizer_rules(still_asked::arranging(unbroken::Unbroken::of(written::SaidShort::of(PhysicalOptimizer::new().rules))))
+                .with_type_planner(Arc::new(udf::JsonIsText))
+                .with_default_features()
+                // What comes after it goes by what is beside each file of a scan.
+                .with_physical_optimizer_rule(Arc::new(later::Named));
             // Not by a reader told to read no copies: no scan is then told
             // what it reads by key, and every map is read from the map.
             let state = match options.short_copies && siglake::batch::short_copies_made() {
                 true => state.with_physical_optimizer_rule(Arc::new(short::ByKey)),
                 false => state,
             };
-            let state = state.with_physical_optimizer_rule(Arc::new(soon::KeptSoon)).with_physical_optimizer_rule(Arc::new(bound::SaidOfTheTimes)).with_physical_optimizer_rule(Arc::new(paced::PacedJoins)).build();
+            let state = state.with_physical_optimizer_rule(Arc::new(soon::KeptSoon)).with_physical_optimizer_rule(Arc::new(bound::SaidOfTheTimes)).with_physical_optimizer_rule(Arc::new(paced::PacedJoins)).with_physical_optimizer_rule(Arc::new(named::NamedFiles)).build();
             SessionContext::new_with_state(state)
         };
         for function in udf::all() {
@@ -1297,6 +1616,7 @@ impl Engine {
             let mut ctx = ctx.clone();
             ctx.register_function_rewrite(Arc::new(udf::AttributeMaps))?;
         }
+        reckoned::register(&ctx, &left)?;
         let io = match options.io_threads {
             0 => None,
             threads => Some(tokio::runtime::Builder::new_multi_thread().worker_threads(threads).thread_name("siglake-io").enable_all().build()?),
@@ -1311,8 +1631,9 @@ impl Engine {
         crate::store::ranges_at_once(options.ranges_at_once);
         let scan_room = (options.scans_memory_bytes > 0).then(|| parquet_io::ScanRoom::watching(options.scans_memory_bytes, options.memory_high_bytes, siglake::metrics::rss_bytes));
         let lanes = lanes::Lanes::new(options.lanes.clone())?;
-        let maker = Arc::new(Maker { options: options.clone(), reads: reads.clone(), slices: slices.clone(), store_options, env: ctx.runtime_env(), room: scan_room.clone(), made: Default::default() });
-        let registry = Arc::new(Registry::default());
+        let versions_for_parts = Arc::new(provider::KeptForParts::of(options.versions_for_parts_bytes));
+        let maker = Arc::new(Maker { versions_for_parts: versions_for_parts.clone(), options: options.clone(), reads: reads.clone(), slices: slices.clone(), dictionaries: index::DictionaryBlocks::of(if options.keep_data { options.dictionary_cache_bytes } else { 0 }), store_options, env: ctx.runtime_env(), room: scan_room.clone(), made: Default::default(), buckets: Default::default() });
+        let registry = Arc::new(Registry::keeping(options.tables_kept, options.tables_kept_bytes));
         for (name, location) in tables {
             // A table the reader is started with is of the default
             // workspace and named by one word. A name with a dot in it
@@ -1363,8 +1684,11 @@ impl Engine {
             let (registry, slices) = (registry.clone(), slices.clone());
             given_up::Watch::new(if options.memory_watch { options.memory_full_bytes } else { 0 }, Duration::from_millis(options.memory_ahead_ms), siglake::metrics::rss_bytes, move |kept| {
                 if kept {
-                    for (_, table) in &registry.all() {
+                    for table in registry.all().iter().map(|kept| &kept.table) {
                         drop((table.packs.forget(), table.indexes.retain(|_| false), table.footers.retain(|_| false)));
+                    }
+                    for kept in &registry.all() {
+                        registry.touch(kept);
                     }
                     slices.iter().for_each(|slices| slices.let_go());
                 }
@@ -1372,7 +1696,12 @@ impl Engine {
             })
         };
         let settling = settle::Settling::of(registry.clone(), options.keep_data, options.metadata_cache_bytes, giving::Giving::new());
-        Ok(Engine { lanes, scan_room, watch, best_groups: options.best_groups, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, settling, tables_read: Default::default(), io, held, gone: Arc::new(held::Gone::past(options.memory_full_bytes)), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] slow_to_begin: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default() })
+        let turns = {
+            let counted = held.clone();
+            let has = turns::Has { most: turns::Holds { counted: held.limit() as u64, taken: options.memory_full_bytes }, held: Box::new(move || turns::Holds { counted: datafusion::execution::memory_pool::MemoryPool::reserved(counted.as_ref()) as u64, taken: siglake::metrics::rss_bytes() }) };
+            turns::Turns::of(options.memory_waiting, Duration::from_millis(options.memory_wait_ms), has)
+        };
+        Ok(Engine { lanes, asks: Default::default(), versions_for_parts, scan_room, turns, watch, best_groups: options.best_groups, left, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, settling, tables_read: Default::default(), io, held, gone: Arc::new(held::Gone::past(options.memory_full_bytes)), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] slow_to_begin: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default(), #[cfg(test)] maker })
     }
 
     /// See that each table's store can be reached, [`LogsTable::reach`],
@@ -1404,14 +1733,22 @@ impl Engine {
                 tokio::time::sleep(every).await;
                 let all = tables.all();
                 let moved = Engine::moved(&all).await;
-                for ((name, table), moved) in all.iter().zip(moved) {
+                for (kept, moved) in all.iter().zip(moved) {
+                    let (name, table) = (&kept.name, &kept.table);
+                    // What a table keeps of other versions, for parts of
+                    // questions, is let go by its age here.
+                    table.let_go_of_told();
                     let looked = match moved {
                         Ok(true) => table.follow().await,
                         Ok(false) => Ok(None),
                         Err(err) => Err(err),
                     };
                     match looked {
-                        Ok(_) => {
+                        Ok(newer) => {
+                            // It may hold more files than when it was last measured.
+                            if newer.is_some() {
+                                tables.touch(kept);
+                            }
                             if unseen.remove(name.as_str()).is_some() {
                                 eprintln!("table {name}: looked for a newer version again");
                             }
@@ -1423,6 +1760,12 @@ impl Engine {
                             }
                         }
                     }
+                }
+                // One that was let go of is not remembered for not having
+                // been seen.
+                if !unseen.is_empty() {
+                    let names: std::collections::HashSet<&str> = all.iter().map(|kept| kept.name.as_str()).collect();
+                    unseen.retain(|name, _| names.contains(name.as_str()));
                 }
             }
         })
@@ -1436,11 +1779,11 @@ impl Engine {
     /// the one held has not moved, and is not looked at. Where the catalog
     /// could not be asked, each of its tables is told what it said, and
     /// none of them is asked after one by one.
-    pub(crate) async fn moved(tables: &[(String, Arc<LogsTable>)]) -> Vec<anyhow::Result<bool>> {
+    pub(crate) async fn moved(tables: &[Arc<kept::Kept>]) -> Vec<anyhow::Result<bool>> {
         use std::collections::{HashMap, HashSet};
         let mut catalogs: Vec<(Arc<siglake::catalog::Catalog>, HashSet<String>)> = Vec::new();
-        for (_, table) in tables {
-            let Some((_, pointer)) = table.followed() else { continue };
+        for kept in tables {
+            let Some((_, pointer)) = kept.table.followed() else { continue };
             let at = catalogs.iter().position(|(catalog, _)| Arc::ptr_eq(catalog, &pointer.catalog)).unwrap_or_else(|| {
                 catalogs.push((pointer.catalog.clone(), HashSet::new()));
                 catalogs.len() - 1
@@ -1459,8 +1802,8 @@ impl Engine {
         }
         tables
             .iter()
-            .map(|(_, table)| {
-                let Some((held, pointer)) = table.followed() else { return Ok(true) };
+            .map(|kept| {
+                let Some((held, pointer)) = kept.table.followed() else { return Ok(true) };
                 let Some(at) = catalogs.iter().position(|(catalog, _)| Arc::ptr_eq(catalog, &pointer.catalog)) else { return Ok(true) };
                 match &newest[at] {
                     // One the catalog no longer has says so itself.
@@ -1475,7 +1818,7 @@ impl Engine {
     /// counted when asked for, which copies the footers: not for every question.
     pub fn held(&self) -> Value {
         let mut tables = serde_json::Map::new();
-        for (name, table) in &self.tables() {
+        for (name, table) in self.registry.all().iter().map(|kept| (&kept.name, &kept.table)) {
             let (directories, directory_bytes) = table.indexes.held();
             let (in_runs, list_bytes) = table.indexes.held_parts();
             let [stored, groups, blocks, first_term_bytes, listed, listed_term_bytes] = table.indexes.shape();
@@ -1486,7 +1829,7 @@ impl Engine {
                 json!({
                     "directories": directories, "directory_bytes": directory_bytes, "directory_bytes_stored": stored, "directories_in_runs": in_runs, "list_bytes": list_bytes,
                     "index_row_groups": groups, "blocks": blocks, "first_term_bytes": first_term_bytes, "listed_terms": listed, "listed_term_bytes": listed_term_bytes,
-                    "footers": table.footers.held(), "footer_bytes": footer_bytes, "footer_bytes_without_pages": footer_bytes_without_pages,
+                    "footers": table.footers.held().0, "footer_bytes": footer_bytes, "footer_bytes_without_pages": footer_bytes_without_pages,
                     "footers_packed": footers_packed, "footer_packed_bytes": footer_packed_bytes,
                     "row_groups": row_groups, "column_chunks": column_chunks, "pages": pages,
                 }),
@@ -1509,69 +1852,139 @@ impl Engine {
         let _ = self.reads.home.set(runtime);
     }
 
+    /// The reader is told which readers are its peers: from here on a
+    /// question that gains by it is asked of them in parts ([`asking`]).
+    /// Told once: a second telling changes nothing.
+    pub fn asks_parts(&self, asks: Arc<asking::Asks>) {
+        let _ = self.asks.set(asks);
+    }
+
+    /// The bytes the versions of all tables hold that are kept for parts of
+    /// other readers' questions ([`Options::versions_for_parts_bytes`]).
+    pub(crate) fn versions_for_parts(&self) -> u64 {
+        self.versions_for_parts.held()
+    }
+
+    /// Whether the reader was told peers to ask ([`Engine::asks_parts`]).
+    pub(crate) fn asks_peers(&self) -> bool {
+        self.asks.get().is_some()
+    }
+
+    /// How many peers a question asked now would be asked of, and how many
+    /// lookups of the peers' name gave no answer: noughts for a reader that
+    /// asks nobody.
+    pub(crate) fn peers_counted(&self) -> (usize, u64) {
+        self.asks.get().map_or((0, 0), |asks| asks.counted())
+    }
+
+    /// What the reader has asked of its peers since it started: the
+    /// questions it asked in parts, the parts of those that it asked of
+    /// peers, those of them it ran in the peer's place, and those that
+    /// were lost ([`asking::Asks::asked`]). Noughts for a reader that
+    /// asks nobody.
+    pub(crate) fn parts_asked(&self) -> [u64; 4] {
+        self.asks.get().map_or([0; 4], |asks| asks.asked())
+    }
+
+    /// The parts that its peers did not give, by what each lacked, as
+    /// `/metrics` names that ([`asking::Lacks`]).
+    pub(crate) fn parts_not_given(&self) -> [(&'static str, u64); asking::Lacks::ALL.len()] {
+        let counted = self.asks.get().map_or([0; asking::Lacks::ALL.len()], |asks| asks.not_given());
+        std::array::from_fn(|nth| (asking::Lacks::ALL[nth].name(), counted[nth]))
+    }
+
     /// What the process has done so far.
     pub fn totals(&self) -> Value {
-        let (gets, bytes) = self.reads.snapshot();
         let mut tables = serde_json::Map::new();
-        for (name, table) in &self.tables() {
+        for kept in &self.registry.all() {
+            let table = &kept.table;
             let (index_files, directory_bytes) = table.indexes.held();
-            let (work, index, packs) = (&table.work, &table.indexes.work, &table.packs.work);
-            tables.insert(
-                name.clone(),
-                json!({
-                    "snapshot": table.snapshot().map(|(version, rows, files)| json!({"metadata_version": version, "rows": rows, "files": files})),
-                    "scans": work.scans.load(Relaxed),
-                    "files_in_range": work.files_in_range.load(Relaxed),
-                    "files_asked": work.files_asked.load(Relaxed),
-                    "files_by_minute": work.files_by_minute.load(Relaxed),
-                    "files_to_read": work.files_to_read.load(Relaxed),
-                    "row_groups_to_read": work.row_groups_to_read.load(Relaxed),
-                    "rows_from_index": work.rows_from_index.load(Relaxed),
-                    "rows_to_read": work.rows_to_read.load(Relaxed),
-                    "bytes_to_read": work.bytes_to_read.load(Relaxed),
-                    "bytes_to_read_at_most": work.bytes_to_read_at_most.load(Relaxed),
-                    "row_groups_out_of_reach": work.row_groups_out_of_reach.load(Relaxed),
-                    "row_groups_read_for_times": work.row_groups_read_for_times.load(Relaxed),
-                    "rows_read_for_times": work.rows_read_for_times.load(Relaxed),
-                    "row_groups_out_of_range": work.row_groups_out_of_range.load(Relaxed),
-                    "row_groups_in_range": work.row_groups_in_range.load(Relaxed),
-                    "lookups_us": work.lookups_ns.load(Relaxed) / 1000,
-                    "footers_us": work.footers_ns.load(Relaxed) / 1000,
-                    "versions_followed": work.versions_followed.load(Relaxed),
-                    "index_files_opened": index.opened.load(Relaxed),
-                    "index_files_opened_first": index.opened_first.load(Relaxed),
-                    "index_first_levels_read_in_two": index.first_more.load(Relaxed),
-                    "index_open_us": index.open_ns.load(Relaxed) / 1000,
-                    "index_lookups": index.lookups.load(Relaxed),
-                    "dictionary_blocks": index.dictionary_blocks.load(Relaxed),
-                    "dictionary_blocks_kept": index.dictionary_blocks_kept.load(Relaxed),
-                    "postings_blocks": index.postings_blocks.load(Relaxed),
-                    "postings_rows": index.rows.load(Relaxed),
-                    "index_directories_held": index_files,
-                    "index_directory_bytes": directory_bytes,
-                    "pack_answered": packs.answered.load(Relaxed),
-                    "pack_passed": packs.passed.load(Relaxed),
-                    "pack_directories_read": packs.directories.load(Relaxed),
-                    "pack_terms": packs.terms.load(Relaxed),
-                    "pack_directory_us": packs.directory_ns.load(Relaxed) / 1000,
-                    "pack_read_us": packs.read_ns.load(Relaxed) / 1000,
-                    "tally_answered": packs.tallied.load(Relaxed),
-                    "tally_passed": packs.tally_passed.load(Relaxed),
-                    "tallies_read": packs.tallies.load(Relaxed),
-                    "tally_us": packs.tally_ns.load(Relaxed) / 1000,
-                    "pack_terms_us": packs.terms_ns.load(Relaxed) / 1000,
-                    "footers_read": table.footers.read.load(Relaxed),
-                    "footers_held": table.footers.held(),
-                    "footer_bytes": table.footers.asked().iter().map(|held| (held.2 + held.3) as u64).sum::<u64>(),
-                    "footers_unpacked": table.footers.unpacked.load(Relaxed),
-                    "footer_pack_us": table.footers.pack_ns.load(Relaxed) / 1000,
-                    "footer_unpack_us": table.footers.unpack_ns.load(Relaxed) / 1000,
-                    "scan_reads": table.footers.scan_reads.load(Relaxed),
-                    "scan_read_us": table.footers.scan_read_ns.load(Relaxed) / 1000,
-                }),
-            );
+            let (footers_held, footer_bytes) = table.footers.held();
+            let mut said = Engine::counted(table);
+            for (key, value) in [
+                ("snapshot", json!(table.snapshot().map(|(version, rows, files)| json!({"metadata_version": version, "rows": rows, "files": files})))),
+                ("index_directories_held", json!(index_files)),
+                ("index_directory_bytes", json!(directory_bytes)),
+                ("footers_held", json!(footers_held)),
+                ("footer_bytes", json!(footer_bytes)),
+            ] {
+                said[key] = value;
+            }
+            tables.insert(kept.name.clone(), said);
         }
-        let mut totals = json!({"uptime_s": self.started.elapsed().as_secs_f64(), "gets": gets, "bytes": bytes, "get_wait_us": self.reads.wait_ns.load(Relaxed) / 1000, "tables": tables});
+        let mut totals = self.sums();
+        totals["tables"] = Value::Object(tables);
+        totals
+    }
+
+    /// What has been counted on `table` since the reader has it. A
+    /// question's figures are of these, of the tables it scans and of no
+    /// other: a reader may have thousands, and what a question costs is not
+    /// to go by how many.
+    fn counted(table: &LogsTable) -> Value {
+        let (work, index, packs) = (&table.work, &table.indexes.work, &table.packs.work);
+        json!({
+            "scans": work.scans.load(Relaxed),
+            "files_in_range": work.files_in_range.load(Relaxed),
+            "files_asked": work.files_asked.load(Relaxed),
+            "files_by_minute": work.files_by_minute.load(Relaxed),
+            "files_to_read": work.files_to_read.load(Relaxed),
+            "row_groups_to_read": work.row_groups_to_read.load(Relaxed),
+            "rows_from_index": work.rows_from_index.load(Relaxed),
+            "rows_to_read": work.rows_to_read.load(Relaxed),
+            "bytes_to_read": work.bytes_to_read.load(Relaxed),
+            "bytes_to_read_at_most": work.bytes_to_read_at_most.load(Relaxed),
+            "row_groups_out_of_reach": work.row_groups_out_of_reach.load(Relaxed),
+            "row_groups_read_for_times": work.row_groups_read_for_times.load(Relaxed),
+            "rows_read_for_times": work.rows_read_for_times.load(Relaxed),
+            "row_groups_out_of_range": work.row_groups_out_of_range.load(Relaxed),
+            "row_groups_in_range": work.row_groups_in_range.load(Relaxed),
+            "lookups_us": work.lookups_ns.load(Relaxed) / 1000,
+            "footers_us": work.footers_ns.load(Relaxed) / 1000,
+            "versions_followed": work.versions_followed.load(Relaxed),
+            "versions_read_for_parts": work.versions_read_for_parts.load(Relaxed),
+            "parts_refused_at_reads": work.parts_refused_at_reads.load(Relaxed),
+            "parts_refused_at_versions_left": work.parts_refused_at_versions_left.load(Relaxed),
+            "index_files_opened": index.opened.load(Relaxed),
+            "index_files_opened_first": index.opened_first.load(Relaxed),
+            "index_first_levels_read_in_two": index.first_more.load(Relaxed),
+            "index_open_us": index.open_ns.load(Relaxed) / 1000,
+            "index_lookups": index.lookups.load(Relaxed),
+            "dictionary_blocks": index.dictionary_blocks.load(Relaxed),
+            "dictionary_blocks_kept": index.dictionary_blocks_kept.load(Relaxed),
+            "postings_blocks": index.postings_blocks.load(Relaxed),
+            "postings_rows": index.rows.load(Relaxed),
+            "pack_answered": packs.answered.load(Relaxed),
+            "pack_passed": packs.passed.load(Relaxed),
+            "pack_directories_read": packs.directories.load(Relaxed),
+            "pack_terms": packs.terms.load(Relaxed),
+            "pack_directory_us": packs.directory_ns.load(Relaxed) / 1000,
+            "pack_read_us": packs.read_ns.load(Relaxed) / 1000,
+            "tally_answered": packs.tallied.load(Relaxed),
+            "tally_passed": packs.tally_passed.load(Relaxed),
+            "tallies_read": packs.tallies.load(Relaxed),
+            "tally_us": packs.tally_ns.load(Relaxed) / 1000,
+            "pack_terms_us": packs.terms_ns.load(Relaxed) / 1000,
+            "footers_read": table.footers.read.load(Relaxed),
+            "footers_unpacked": table.footers.unpacked.load(Relaxed),
+            "footer_pack_us": table.footers.pack_ns.load(Relaxed) / 1000,
+            "footer_unpack_us": table.footers.unpack_ns.load(Relaxed) / 1000,
+            "scan_reads": table.footers.scan_reads.load(Relaxed),
+            "scan_read_us": table.footers.scan_read_ns.load(Relaxed) / 1000,
+        })
+    }
+
+    /// What has been counted on each of `tables`, in the place
+    /// [`Engine::totals`] has it.
+    fn counted_of(tables: &[(String, Arc<LogsTable>)]) -> Value {
+        json!({"tables": tables.iter().map(|(name, table)| (name.clone(), Engine::counted(table))).collect::<serde_json::Map<String, Value>>()})
+    }
+
+    /// What the process has done so far whatever the table: the same work
+    /// however many tables it has.
+    fn sums(&self) -> Value {
+        let (gets, bytes) = self.reads.snapshot();
+        let mut totals = json!({"uptime_s": self.started.elapsed().as_secs_f64(), "gets": gets, "bytes": bytes, "get_wait_us": self.reads.wait_ns.load(Relaxed) / 1000, "tables": {}});
         totals["body_wait_us"] = json!(self.reads.body_ns.load(Relaxed) / 1000);
         totals["pace_wait_us"] = json!(self.reads.pace_ns.load(Relaxed) / 1000);
         totals["pace_late_us"] = json!(self.reads.pace_late_ns.load(Relaxed) / 1000);
@@ -1583,6 +1996,13 @@ impl Engine {
             totals[format!("gets_over_{limit}ms")] = json!(count.load(Relaxed));
             totals[format!("bodies_over_{limit}ms")] = json!(body.load(Relaxed));
         }
+        let (most, found, let_go) = self.registry.kept();
+        totals["tables_kept_most"] = json!(most);
+        totals["tables_kept"] = json!(found);
+        totals["tables_let_go"] = json!(let_go);
+        let (held, most) = self.registry.kept_bytes();
+        totals["tables_kept_bytes"] = json!(held);
+        totals["tables_kept_most_bytes"] = json!(most);
         totals["kept_reads"] = json!(self.reads.kept_reads.load(Relaxed));
         totals["kept_bytes"] = json!(self.reads.kept_bytes.load(Relaxed));
         if let Some(slices) = &self.slices {
@@ -1678,6 +2098,23 @@ impl Engine {
         Ok(listed)
     }
 
+    /// The table a question names `name`, and how long it keeps its rows by
+    /// its own word, as its newest version says. It is found, held to `may`
+    /// and said not to be there as in `DESCRIBE` of it, and of its files
+    /// nothing is read.
+    pub async fn described(&self, name: &str, may: Option<&[String]>) -> Result<(Listed, siglake::iceberg::Retention), Unanswered> {
+        let named = siglake_client::ask::quoted(name);
+        let sql = format!("DESCRIBE {named}");
+        let of = |err| self.unasked(&sql, err);
+        self.load_named(&sql).await.map_err(Unanswered::failed)?;
+        self.asked(&sql, may).await.map_err(of)?;
+        let provider = self.ctx.table_provider(datafusion::common::TableReference::parse_str(&named)).await.map_err(of)?;
+        let Some(table) = provider.downcast_ref::<LogsTable>() else { return Err(Unanswered::Table(anyhow::anyhow!("{name:?} is no table of the reader's"))) };
+        let retention = table.retention().await.map_err(Unanswered::failed)?;
+        let workspace = self.registry.workspace_of(table).unwrap_or_default();
+        Ok((Listed { name: name.to_string(), table: name.rsplit('.').next().unwrap_or(name).to_string(), workspace }, retention))
+    }
+
     /// The workspaces whose tables a question names: the namespace of each
     /// table named as `namespace.table`, and the default workspace for one
     /// named alone, which is a table the reader was started with or, with
@@ -1702,7 +2139,7 @@ impl Engine {
         let made = called_for_rows(&statement, state.config_options().sql_parser.enable_ident_normalization, &functions)?;
         let named = state.resolve_table_references(&statement)?;
         let of_a_workspace = named.iter().filter(|table| !made.contains(*table));
-        let mut workspaces: Vec<String> = of_a_workspace.map(|table| table.schema().unwrap_or(siglake::server::DEFAULT_WORKSPACE).to_string()).collect();
+        let mut workspaces: Vec<String> = of_a_workspace.map(|table| workspace_named(table).to_string()).collect();
         workspaces.sort();
         workspaces.dedup();
         Ok(workspaces)
@@ -1736,15 +2173,17 @@ impl Engine {
     /// `public.logs` a table of the workspace `public`, where 1.0.0 took
     /// DataFusion's `public` for the reader's own tables); the plan is
     /// looked at so that it does not rest on that. What is no table of the
-    /// reader's is rows a function makes, and of no workspace.
-    async fn reads_within(&self, sql: &str, plan: &datafusion::logical_expr::LogicalPlan, may: &[String]) -> datafusion::error::Result<bool> {
+    /// reader's is of no workspace where it is known to read none
+    /// ([`reads_no_table`]), and is refused where it is not known.
+    async fn reads_within(&self, sql: impl Into<Words<'_>>, plan: &datafusion::logical_expr::LogicalPlan, may: &[String]) -> datafusion::error::Result<bool> {
         use datafusion::catalog::TableProvider;
         use datafusion::common::tree_node::TreeNodeRecursion;
         use datafusion::logical_expr::{LogicalPlan, Show, ShowKind};
         use datafusion::sql::parser::Statement;
         use datafusion::sql::sqlparser::ast::Statement as Sql;
-        let allowed = |provider: &Arc<dyn TableProvider>| match provider.downcast_ref::<LogsTable>() {
-            None => true,
+        let sql = sql.into();
+        let allowed = |provider: &Arc<dyn TableProvider>| match table_read(provider.as_ref()) {
+            None => reads_no_table(provider.as_ref()),
             // One the reader does not know as its own is of no workspace
             // that may be asked of.
             Some(table) => self.registry.workspace_of(table).is_some_and(|workspace| may.iter().any(|named| named == "*" || *named == workspace)),
@@ -1766,7 +2205,9 @@ impl Engine {
             // they are of, which is made once more here.
             LogicalPlan::Show(Show { kind: ShowKind::Describe { .. }, .. }) => {
                 let state = self.ctx.state();
-                let Statement::Statement(statement) = chains::read(&state, sql)? else { return Ok(false) };
+                let mut statement = chains::read(&state, sql.text)?;
+                values::put(&mut statement, sql, chains::dialect_of(&state).as_ref())?;
+                let Statement::Statement(statement) = statement else { return Ok(false) };
                 let Sql::Explain { statement: described, .. } = *statement else { return Ok(false) };
                 scans_allowed(&state.statement_to_plan(Statement::Statement(described)).await?)
             }
@@ -1779,46 +2220,66 @@ impl Engine {
     /// a table of a workspace that is not among `may`, when that is given:
     /// the plan decides what is read, and not the words it was made of.
     /// Nothing has been read of a table's rows or indexes by then.
-    async fn asked(&self, sql: &str, may: Option<&[String]>) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
-        let state = self.ctx.state();
-        let statement = chains::read(&state, sql)?;
+    async fn asked(&self, sql: impl Into<Words<'_>>, may: Option<&[String]>) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
+        let (state, sql) = (self.ctx.state(), sql.into());
+        let mut statement = chains::read(&state, sql.text)?;
         // Refused by what is read of it, before a plan is made: a statement
         // that does not read, and EXPLAIN of one that is no question (of
         // SHOW, of DESCRIBE, of another EXPLAIN), whose plan has no scan of
         // the table it names for a token to be held to.
         chains::asks(&statement)?;
+        // From here on the question is the one with its values written out:
+        // what is measured of it is measured with them.
+        values::put(&mut statement, sql, chains::dialect_of(&state).as_ref())?;
         let functions = |name: &str| state.table_functions().contains_key(name);
         let options = state.config_options();
         let lowered = options.sql_parser.enable_ident_normalization;
-        let room = chains::Room::of(&state);
-        let mut columns = std::collections::HashMap::new();
-        let another = |name: &str| {
-            let name = name.to_ascii_lowercase();
-            let own = state.scalar_functions().get(&name).map(|function| function.name()).or_else(|| state.higher_order_functions().get(&name).map(|function| function.name()));
-            own.is_some_and(|own| own != name)
-        };
-        if chains::measured(&statement, room, lowered, &columns, &another)? > chains::KNOWN_PAST {
-            for table in state.resolve_table_references(&statement)? {
-                if let Ok(known) = self.ctx.table_provider(table.clone()).await {
-                    let most = columns.entry(table.table().to_string()).or_default();
-                    *most = known.schema().fields().len().max(*most);
-                }
-            }
-            chains::measured(&statement, room, lowered, &columns, &another)?;
-        }
+        self.measured(&state, &statement, chains::Room::of(&state)).await?;
         // While it is planned, the names it only calls for rows are known
         // to the schemas the planner asks for them.
         let called = only_called_for_rows(&statement, lowered, &functions, &options.catalog.default_catalog, &options.catalog.default_schema);
         ONLY_CALLED.scope(called, self.framed(sql, state, statement, may)).await
     }
 
+    /// Refuse `statement` where a plan of it is more than `room` has for it,
+    /// as it is written and by the columns of the tables it names
+    /// ([`chains::measured`]).
+    async fn measured(&self, state: &datafusion::execution::session_state::SessionState, statement: &datafusion::sql::parser::Statement, room: chains::Room) -> datafusion::error::Result<()> {
+        let lowered = state.config_options().sql_parser.enable_ident_normalization;
+        let mut columns = std::collections::HashMap::new();
+        let another = |name: &str| {
+            let name = name.to_ascii_lowercase();
+            let own = state.scalar_functions().get(&name).map(|function| function.name()).or_else(|| state.higher_order_functions().get(&name).map(|function| function.name()));
+            own.is_some_and(|own| own != name)
+        };
+        if chains::measured(statement, room, lowered, &columns, &another)? > chains::KNOWN_PAST {
+            for table in state.resolve_table_references(statement)? {
+                if let Ok(known) = self.ctx.table_provider(table.clone()).await {
+                    let most = columns.entry(table.table().to_string()).or_default();
+                    *most = known.schema().fields().len().max(*most);
+                }
+            }
+            chains::measured(statement, room, lowered, &columns, &another)?;
+        }
+        Ok(())
+    }
+
     /// [`Engine::asked`], with the names the statement only calls for rows
     /// known to this task.
-    async fn framed(&self, sql: &str, state: datafusion::execution::session_state::SessionState, statement: datafusion::sql::parser::Statement, may: Option<&[String]>) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
+    async fn framed(&self, sql: Words<'_>, state: datafusion::execution::session_state::SessionState, statement: datafusion::sql::parser::Statement, may: Option<&[String]>) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
         let reads = datafusion::execution::context::SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
+        if matches!(statement, datafusion::sql::parser::Statement::Explain(_)) {
+            whose::here().iter().for_each(|watched| watched.explains());
+        }
         let plan = state.statement_to_plan(statement).await?;
-        reads.verify_plan(&plan)?;
-        written::held(&plan, chains::Room::of(&state))?;
+        let (plan, size) = made_first::planned(plan, chains::Room::of(&state), made_first::Parts::told(&state))?;
+        if size > still_asked::LONG {
+            held::takes_long();
+        }
+        {
+            let _turn = still_asked::turn(&state).await;
+            still_asked::aside(|| reads.verify_plan(&plan))?;
+        }
         let frame = datafusion::dataframe::DataFrame::new(state, plan);
         #[cfg(test)]
         let may = may.filter(|_| !self.plan_unread.load(std::sync::atomic::Ordering::Relaxed));
@@ -1843,6 +2304,18 @@ impl Engine {
             Some(batch) => self.ctx.read_batch(batch),
             None => Ok(frame),
         }
+    }
+
+    /// Of the tables found in the catalog: the most that are kept (0:
+    /// every one), how many there are now, and how many were let go of.
+    pub fn tables_kept(&self) -> (usize, usize, u64) {
+        self.registry.kept()
+    }
+
+    /// What those hold of themselves ([`Options::tables_kept_bytes`]), and
+    /// the most they may (0: any number).
+    pub fn tables_kept_bytes(&self) -> (u64, u64) {
+        self.registry.kept_bytes()
     }
 
     /// The bytes the questions under way hold for what they work with,
@@ -1888,6 +2361,18 @@ impl Engine {
         self.watch.counted()
     }
 
+    /// How many questions wait for memory that others hold, how many have
+    /// waited, and how often one was begun again ([`turns`]).
+    pub fn waits_for_memory(&self) -> (usize, u64, u64) {
+        self.turns.counted()
+    }
+
+    /// How many times a step was refused what it was about to make
+    /// ([`asked`]).
+    pub fn steps_refused(&self) -> u64 {
+        self.left.refused()
+    }
+
     /// What the scans hold of the row groups they are reading, and how
     /// they have waited. `None` where their room is not bounded
     /// ([`Options::scans_memory_bytes`]).
@@ -1920,7 +2405,32 @@ impl Engine {
     /// may wait for and may not get ([`Unanswered::Busy`]); and its plan is
     /// made again for a long question's partitions, where those are fewer.
     /// With the plan, what it is run with.
-    async fn planned_for(&self, frame: datafusion::dataframe::DataFrame, question: &Arc<lanes::Question>, mine: &held::Mine) -> Result<(Arc<dyn datafusion::physical_plan::ExecutionPlan>, Arc<datafusion::execution::TaskContext>), Unanswered> {
+    ///
+    /// With `asking`, and in a reader that was told of its peers, the
+    /// question is asked of them in parts where it gains by that
+    /// ([`Engine::divided`]): the plan is then of the parts put together,
+    /// and how the question was divided is given with it. Without, and
+    /// wherever the question is left to this reader, the plan is the
+    /// reader's own as it was before there were peers.
+    async fn planned_for(
+        &self,
+        frame: datafusion::dataframe::DataFrame,
+        question: &Arc<lanes::Question>,
+        mine: &held::Mine,
+        asking: Option<&asking::Asking<'_>>,
+    ) -> Result<(Arc<dyn datafusion::physical_plan::ExecutionPlan>, Arc<datafusion::execution::TaskContext>, Option<Arc<asking::Divided>>), Unanswered> {
+        if let (Some(asks), Some(asking)) = (self.asks.get(), asking) {
+            match self.divided(asks, asking, &frame, question, mine).await {
+                Ok(Some(divided)) => return Ok(divided),
+                Ok(None) => {}
+                // What stands in the way of a part is no fault of the
+                // question's, and nothing its asker asked for: the
+                // question is this reader's own. So it is where it has no
+                // room in parts ([`asking::asked_again`]).
+                Err(Unanswered::Part(_) | Unanswered::Memory(_)) => {}
+                Err(why) => return Err(why),
+            }
+        }
         let settings = &self.lanes.settings;
         let again = (settings.on() && (settings.partitions > 0 || settings.scan_streams > 0)).then(|| frame.clone());
         // What the plan's steps hold is counted to the question.
@@ -1929,9 +2439,9 @@ impl Engine {
         let plan = self.made_for(question, lanes::QUESTION.scope(question.clone(), plan_of(frame, true))).await.map_err(Unanswered::of)?;
         // A question that became long while its plan was made, by what the
         // indexes read for it, keeps the plan it has.
-        let Some(why) = self.lanes.class(question, lanes::Shape::of(&plan)) else { return Ok((plan, task)) };
+        let Some(why) = self.lanes.class(question, lanes::Shape::of(&plan)) else { return Ok((plan, task, None)) };
         self.lanes.seat(question, why).await.map_err(|full| Unanswered::Busy(anyhow::Error::new(full)))?;
-        let Some(frame) = again else { return Ok((plan, task)) };
+        let Some(frame) = again else { return Ok((plan, task, None)) };
         let (mut state, logical) = frame.into_parts();
         // What the first plan is counted to hold goes back before the second
         // is made, and not after.
@@ -1940,17 +2450,208 @@ impl Engine {
             state.config_mut().options_mut().execution.target_partitions = settings.partitions;
         }
         // What the question has counted of its plan until here is the
-        // first plan's, and so is what the reader has counted of its
-        // tables: what is said of this question's plan is counted from
+        // first plan's, and so is what has been counted of the tables it
+        // scans: what is said of this question's plan is counted from
         // here, and so said once ([`Engine::stats`]).
-        question.planned_again_from(self.totals());
+        question.planned_again_from(Engine::counted_of(&self.scanned(&logical)));
         // Where rows' times were read to make the first plan ([`bound`]),
         // they are read again to make this one: the tables keep nothing of
         // a plan between two makings of it, as they keep nothing of what
         // the indexes were asked. Both readings are the question's, at the
         // scans' room and at the store's pace, and are counted to it whole.
         let plan = self.made_for(question, lanes::QUESTION.scope(question.clone(), plan_in(&mut state, &logical, true))).await.map_err(Unanswered::of)?;
-        Ok((plan, Arc::new(datafusion::execution::TaskContext::from(&state).with_runtime(mine.env()))))
+        Ok((plan, Arc::new(datafusion::execution::TaskContext::from(&state).with_runtime(mine.env())), None))
+    }
+
+    /// The plan of the question `frame` asks, asked of the reader's peers
+    /// in parts ([`asking`]): the parts put together, with what the plan is
+    /// run with and how the question was divided. `None` where the
+    /// question is this reader's own, and nothing was asked of anybody:
+    /// what it is tells so before any plan is made ([`shared::alone`]), it
+    /// reads another table than one of the reader's, it is forecast to
+    /// read less than the reader's floor, no peer is at hand, or it is long
+    /// to plan ([`asking::PLANNED_BY_EACH`]). And where the plan of its part
+    /// has no place to cut, which the peers that were asked meanwhile find
+    /// of theirs, or is cut where the parts cost more than one reader's plan
+    /// ([`shared::Cut::alone`]). A question that the table's list answers is
+    /// answered by its whole plan here, and is not divided either
+    /// ([`shared::answered_whole`]).
+    ///
+    /// The order is the order of what each step costs. The peers are
+    /// asked before this reader plans its own part: a question that the
+    /// indexes answer is all planning. Its own part is part 0, planned and
+    /// classed as a part sent to it would be ([`Engine::part_planned_for`]):
+    /// by the whole question as its part forecasts it, with a place among
+    /// the long questions where it is one, and planned again for their
+    /// partitions. Then every peer's reply is waited for to begin, and
+    /// each part is held to this reader's own, its terms and the words of
+    /// its cut ([`shared::Gathering`]). A part that did not come so is
+    /// planned here, at the same version and the same instant, and its
+    /// peer left out for a while, unless what stood in the way is the
+    /// question's own ([`asking::NoPart`]). Only then is there a plan of
+    /// the answer.
+    async fn divided(
+        &self,
+        asks: &Arc<asking::Asks>,
+        asking: &asking::Asking<'_>,
+        frame: &datafusion::dataframe::DataFrame,
+        question: &Arc<lanes::Question>,
+        mine: &held::Mine,
+    ) -> Result<Option<(Arc<dyn datafusion::physical_plan::ExecutionPlan>, Arc<datafusion::execution::TaskContext>, Option<Arc<asking::Divided>>)>, Unanswered> {
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        use datafusion::execution::TaskContext;
+        use datafusion::logical_expr::LogicalPlan;
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+        use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+        let (state, logical) = frame.clone().into_parts();
+        if shared::alone(&logical).map_err(Unanswered::of)?.is_some() {
+            return Ok(None);
+        }
+        let scanned = self.scanned(&logical);
+        let [(_, table)] = scanned.as_slice() else { return Ok(None) };
+        // Every reader plans the whole question for its part, and what a
+        // plan takes to be made nothing counts: one that is long to plan
+        // is this reader's own, which refuses it where it is more than a
+        // reader plans. It is told from its words where they show it, so
+        // that its plan is not arranged once more for this.
+        let few = chains::Room::of(&state).no_more_than(asking::PLANNED_BY_EACH);
+        let mut statement = chains::read(&state, asking.words.text).map_err(Unanswered::of)?;
+        values::put(&mut statement, asking.words, chains::dialect_of(&state).as_ref()).map_err(Unanswered::of)?;
+        if self.measured(&state, &statement, few).await.is_err() || written::held(&logical, few, f64::INFINITY).is_err() {
+            return Ok(None);
+        }
+        // What its scan would be left with, as the plan's own rules leave
+        // it: from that and the table's list, the most it could read.
+        let arranged = state.optimize(&logical).map_err(Unanswered::of)?;
+        if written::arranged(&arranged, few).is_err() || shared::alone_as_arranged(&arranged).map_err(Unanswered::of)?.is_some() {
+            return Ok(None);
+        }
+        let mut filters = Vec::new();
+        arranged.apply(|node| {
+            if let LogicalPlan::TableScan(scan) = node {
+                filters.extend(scan.filters.iter().cloned());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .map_err(Unanswered::of)?;
+        if table.bytes_within(&filters).await.map_err(Unanswered::of)? < asks.floor() {
+            return Ok(None);
+        }
+        let peers = asks.at_hand();
+        if peers.is_empty() {
+            return Ok(None);
+        }
+        let run_with = |state: &datafusion::execution::SessionState| Arc::new(TaskContext::from(state).with_runtime(mine.env()));
+        question.planned_again();
+        if let Some(whole) = self.made_for(question, lanes::QUESTION.scope(question.clone(), shared::answered_whole(&state, &logical))).await.map_err(Unanswered::of)? {
+            // It reads nothing, and is long by nothing.
+            self.lanes.class(question, lanes::Shape::of(&whole));
+            return Ok(Some((whole, run_with(&state), None)));
+        }
+        // The instant every part's `now()` is, in whole nanoseconds, which
+        // is how it is said to the peers: this reader's part is planned
+        // at what they are told and not a fraction beside it.
+        let asked_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| i64::try_from(since.as_nanos()).unwrap_or(i64::MAX));
+        let asked = std::time::UNIX_EPOCH + Duration::from_nanos(asked_ns as u64);
+        let versions = std::collections::BTreeMap::from([table.asked_at().await.map_err(Unanswered::of)?]);
+        let of = peers.len() + 1;
+        let room = mine.env().memory_pool.clone();
+        // Every peer at once, each for a part of its own, counted from 1.
+        // Let go of, an asking ends, and the peer's work with it: so does
+        // every return from here on that is not the plan of the parts.
+        let sent: Vec<asking::Asked> = peers.iter().enumerate().map(|(nth, peer)| asks.ask(peer, asking, nth + 1, of, asked_ns, &versions, &room)).collect();
+        // This reader's own part, as a part sent to it is planned.
+        let settings = &self.lanes.settings;
+        let own = |part: usize, state: datafusion::execution::SessionState| self.made_for(question, lanes::QUESTION.scope(question.clone(), shared::made(part, of, asked, versions.clone(), state, &logical)));
+        // Counted alone: a whole plan that did not answer is not read.
+        question.planned_again();
+        let Some(mut made) = own(0, state.clone()).await.map_err(Unanswered::of)? else { return Ok(None) };
+        // Where the question told nothing of its cost in parts, the cut of
+        // its plan does: rows that would all cross to this reader, or a
+        // few rows of the table, are this reader's own to find.
+        if made.cut.alone().is_some() {
+            return Ok(None);
+        }
+        let mut plain = state;
+        if let Some(why) = self.lanes.class_among(question, lanes::Shape::of(made.cut.below()), of) {
+            self.lanes.seat(question, why).await.map_err(|full| Unanswered::Busy(anyhow::Error::new(full)))?;
+            if settings.partitions > 0 || settings.scan_streams > 0 {
+                if settings.partitions > 0 {
+                    plain.config_mut().options_mut().execution.target_partitions = settings.partitions;
+                }
+                // As in [`Engine::planned_for`]: what is said of the
+                // question's plan is counted from here, and so said once.
+                // What the first plan is counted to hold goes back before
+                // the second is made.
+                drop(made);
+                question.planned_again_from(Engine::counted_of(&scanned));
+                let Some(again) = own(0, plain.clone()).await.map_err(Unanswered::of)? else { return Ok(None) };
+                made = again;
+            }
+        }
+        let (task, streams) = (run_with(&made.state), made.state.config().target_partitions());
+        let (columns, order, terms) = (made.cut.below().schema(), made.cut.order().cloned(), made.share.terms());
+        let at_their_ends = made.cut.keeps_a_few();
+        let mut gathering = shared::Gathering::of(&made.share, made.cut);
+        let reads = gathering.reads().to_string();
+        let divided = Arc::new(asking::Divided::of(of, gathering.kind(), at_their_ends));
+        asks.in_parts(of);
+        let best_groups = self.best_groups;
+        let mut sent = sent.into_iter();
+        while let Some(asked_of) = sent.next() {
+            let (part, peer) = (asked_of.part, asked_of.peer.clone());
+            // The part run by this reader, where the peer's is lost when
+            // the answer is being worked out and none of it was handed
+            // on: planned then, as this reader's own part was, held to
+            // the same terms and the same cut, and run as one stream.
+            let here: asking::Here = {
+                let (plain, logical, versions, question, terms, reads) = (plain.clone(), logical.clone(), versions.clone(), question.clone(), terms.clone(), reads.clone());
+                Arc::new(move |task: Arc<TaskContext>| -> std::pin::Pin<Box<dyn std::future::Future<Output = datafusion::error::Result<datafusion::execution::SendableRecordBatchStream>> + Send>> {
+                    let (plain, logical, versions, question, terms, reads) = (plain.clone(), logical.clone(), versions.clone(), question.clone(), terms.clone(), reads.clone());
+                    Box::pin(async move {
+                        let planning = lanes::QUESTION.scope(question.clone(), shared::made(part, of, asked, versions, plain, &logical));
+                        let made = parquet_io::PLANNED_FOR.scope(question.share().clone(), planning).await?.ok_or_else(|| shared::refused("this reader finds no place to cut the plan of a part it runs in a peer's place"))?;
+                        if made.share.terms() != terms || made.cut.reads() != reads {
+                            return Err(shared::refused("a part this reader runs in a peer's place is planned on other terms than its own part was, or cut elsewhere"));
+                        }
+                        let gives = made.cut.given(streams)?;
+                        let gives: Arc<dyn ExecutionPlan> = if gives.output_partitioning().partition_count() > 1 { Arc::new(CoalescePartitionsExec::new(gives)) } else { gives };
+                        // As the rows of any plan are read ([`Engine::rows_of`]).
+                        let (gives, task) = provider::few_at_once(gives, task, best_groups)?;
+                        gives.execute(0, task)
+                    })
+                })
+            };
+            let theirs = match asked_of.begun().await {
+                Ok(coming) => asking::PartExec::new(coming, columns.clone(), order.as_ref(), here, divided.clone())
+                    .and_then(|theirs| {
+                        let (terms, reads) = (theirs.terms.clone(), theirs.cut.clone());
+                        gathering.take(part, &terms, &reads, Arc::new(theirs))
+                    })
+                    .map_err(|refused| asking::NoPart::of(asking::Lacks::Version, refused.to_string())),
+                Err(why) => Err(why),
+            };
+            // Refused, busy, away, of another build, on other terms or
+            // cut elsewhere: the part is this reader's, planned now.
+            if let Err(why) = theirs {
+                if why.no_room {
+                    // What the others hold is back before the question is
+                    // begun again of this reader alone.
+                    drop(gathering);
+                    for other in sent {
+                        other.let_go().await;
+                    }
+                    return Err(Unanswered::Memory(anyhow::Error::msg(why.why)));
+                }
+                asks.gave_none(&peer, &why);
+                asks.runs_here(&divided);
+                let Some(ours) = own(part, plain.clone()).await.map_err(Unanswered::of)? else { return Ok(None) };
+                let gives = ours.cut.given(streams).map_err(Unanswered::of)?;
+                gathering.take(part, &ours.share.terms(), ours.cut.reads(), gives).map_err(Unanswered::of)?;
+            }
+        }
+        let plan = gathering.over().map_err(Unanswered::of)?;
+        Ok(Some((plan, task, Some(divided))))
     }
 
     /// The plan `making` makes for `question`, with the reading the plan
@@ -2003,16 +2704,64 @@ impl Engine {
         Ok(plan)
     }
 
+    /// The plan of the part `sent` of the question `frame` asks, made for
+    /// `question` as [`Engine::planned_for`] makes a whole question's, with
+    /// what the reply says of the part beside its columns. Two things are
+    /// not as there. The plan is made in the session the part is told to
+    /// ([`shared::Sent::planned`]), at the instant the question was asked,
+    /// and is held there to what planning may take as any question's is.
+    /// And the part is classed by the whole question, as its own plan
+    /// forecasts that ([`lanes::Lanes::class_among`]): the part of a long
+    /// question has a place among those of the long parts, or is told at
+    /// once that there is none ([`Unanswered::Busy`]), and its plan is made again
+    /// for a long question's partitions, each time of a share of its own.
+    async fn part_planned_for(
+        &self,
+        frame: datafusion::dataframe::DataFrame,
+        sent: &shared::Sent,
+        question: &Arc<lanes::Question>,
+        mine: &held::Mine,
+    ) -> Result<(Arc<dyn datafusion::physical_plan::ExecutionPlan>, Arc<datafusion::execution::TaskContext>, std::collections::HashMap<String, String>), Unanswered> {
+        let settings = &self.lanes.settings;
+        let (state, asked) = frame.into_parts();
+        let again = (settings.on() && (settings.partitions > 0 || settings.scan_streams > 0)).then(|| state.clone());
+        let handed = |planned: shared::Planned| (planned.gives, Arc::new(planned.task.with_runtime(mine.env())), planned.said);
+        question.is_a_part();
+        question.planned_again();
+        let planned = self.made_for(question, lanes::QUESTION.scope(question.clone(), sent.planned(state, &asked))).await.map_err(Unanswered::of)?;
+        let Some(why) = self.lanes.class_among(question, lanes::Shape::of(&planned.gives), sent.parts()) else { return Ok(handed(planned)) };
+        self.lanes.seat(question, why).await.map_err(|full| Unanswered::Busy(anyhow::Error::new(full)))?;
+        let Some(mut state) = again else { return Ok(handed(planned)) };
+        // As in [`Engine::planned_for`]: what the first plan is counted to
+        // hold goes back before the second is made.
+        drop(planned);
+        if settings.partitions > 0 {
+            state.config_mut().options_mut().execution.target_partitions = settings.partitions;
+        }
+        // As in [`Engine::planned_for`]: what is said of the part's plan is
+        // counted from here, and so said once.
+        question.planned_again_from(Engine::counted_of(&self.scanned(&asked)));
+        let planned = self.made_for(question, lanes::QUESTION.scope(question.clone(), sent.planned(state, &asked))).await.map_err(Unanswered::of)?;
+        Ok(handed(planned))
+    }
+
     /// The rows of `plan`, which is `question`'s: read on the long
     /// questions' threads where it is a long one and they have their own.
+    /// Those are the reader's own askers' as its other threads are: the
+    /// rows of a part of another reader's question (`of_a_part`) are read
+    /// where the part is answered ([`home`]), long or not.
     /// When they are let go of, the reading the plan's scans are of is
     /// marked as gone, and has no turn from then on at the scans' room or
     /// at a table's pace ([`parquet_io::Reading`]).
-    fn rows_of(&self, plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>, context: Arc<datafusion::execution::TaskContext>, question: &lanes::Question) -> datafusion::error::Result<datafusion::execution::SendableRecordBatchStream> {
+    fn rows_of(&self, plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>, context: Arc<datafusion::execution::TaskContext>, question: &lanes::Question, of_a_part: bool) -> datafusion::error::Result<datafusion::execution::SendableRecordBatchStream> {
         // The reading of the plan just made, which is this one.
         let reading = question.share().reading();
+        if let Some(watched) = whose::here() {
+            watched.runs().map_err(|why| datafusion::error::DataFusionError::External(Box::new(why)))?;
+        }
         let (plan, context) = provider::few_at_once(plan, context, self.best_groups)?;
-        let rows = match self.lanes.threads().filter(|_| question.is_long()) {
+        let plan = figures::in_turns(plan)?;
+        let rows = match self.lanes.threads().filter(|_| question.is_long() && !of_a_part) {
             Some(threads) => lanes::Lanes::stream_on(threads, plan, context),
             None => match datafusion::physical_plan::execute_stream(plan, context) {
                 Ok(rows) => rows,
@@ -2044,23 +2793,21 @@ impl Engine {
         // for it.
         let functions = |name: &str| state.table_functions().contains_key(name);
         let called = called_for_rows(&statement, state.config_options().sql_parser.enable_ident_normalization, &functions).unwrap_or_default();
-        let named: Vec<_> = named.into_iter().filter(|table| !called.contains(table)).collect();
         // As the tables are kept: a name alone for one the reader was told,
         // `namespace.table` for one found in a catalog.
-        let named: Vec<String> = named
+        let named = named
             .iter()
+            .filter(|table| !called.contains(*table))
             .flat_map(|table| match table.schema() {
                 // Named with the default workspace, it is the table the
                 // reader was started with if there is one of the name.
                 Some(namespace) if namespace == siglake::server::DEFAULT_WORKSPACE => vec![format!("{namespace}.{}", table.table()), table.table().to_string()],
                 Some(namespace) => vec![format!("{namespace}.{}", table.table())],
                 None => vec![table.table().to_string()],
-            })
-            .collect();
-        for (name, table) in &self.tables() {
-            if named.contains(name) {
-                table.load().await?;
-            }
+            });
+        for table in named.flat_map(|name| self.registry.called(&name)) {
+            // Other questions wait for the one that reads it.
+            home::at_home(async move { table.load().await }).await??;
         }
         Ok(())
     }
@@ -2076,13 +2823,14 @@ impl Engine {
     /// asker's doing is not said to be. Given `may`, a plan that reads of
     /// a workspace not among them is refused as the question would be
     /// ([`Within::workspaces`]).
-    pub async fn explained(&self, sql: &str, may: Option<&[String]>) -> Result<String, Unanswered> {
+    pub async fn explained(&self, sql: impl Into<Words<'_>>, may: Option<&[String]>) -> Result<String, Unanswered> {
         let (question, mine) = (self.watch.begin(), self.mine());
         question.counts(&mine.own());
-        question.or_over(self.plan_told(sql, may)).await
+        let sql = sql.into();
+        question.or_over(self.plan_told(sql, may)).await.map_err(|why| why.asked_with(sql))
     }
 
-    async fn plan_told(&self, sql: &str, may: Option<&[String]>) -> Result<String, Unanswered> {
+    async fn plan_told(&self, sql: Words<'_>, may: Option<&[String]>) -> Result<String, Unanswered> {
         #[cfg(test)]
         self.fault();
         // Making a plan reads of the files' metadata as a question does,
@@ -2090,8 +2838,9 @@ impl Engine {
         // the plan is made, and what it took past the allowance is let go
         // of when it has been made or given up ([`settle`]).
         let _ended = self.settling.begin();
-        self.load_named(sql).await.map_err(Unanswered::failed)?;
-        let frame = self.asked(sql, may).await.map_err(|err| self.unasked(sql, err))?;
+        self.load_named(sql.text).await.map_err(Unanswered::failed)?;
+        let frame = self.asked(sql, may).await.map_err(|err| self.unasked(sql.text, err))?;
+        let _held = self.scanned(frame.logical_plan());
         // What the scans were planned to read, before any row is: the files,
         // row groups and rows the tables' lists, indexes and footers left,
         // and the bytes the columns asked for take in them, as they are
@@ -2153,24 +2902,67 @@ impl Engine {
 
     /// The answer to `sql` within what a question may take, or why there is none.
     pub async fn run_within(&self, sql: &str, within: Within) -> Result<Answer, Unanswered> {
-        self.run_known(sql, within, &|_| ()).await
+        self.run_known(Put::Sql(sql.into()), within, &|_| ()).await
+    }
+
+    /// The answer to what is `asked` of a table's attributes within what a
+    /// question may take, as it is sent, or why there is none.
+    pub async fn attributes_within(&self, asked: &Arc<attributes::Asked>, within: Within) -> Result<String, Unanswered> {
+        let most = within.bytes;
+        let answer = self.run_known(Put::Attributes(asked), within, &|_| ()).await?;
+        attributes::told(asked, &answer, most)
     }
 
     /// [`Engine::run_within`], with `told` told why there is no answer the
     /// moment it is known, where the reply then waits ([`Told`]).
-    pub(crate) async fn run_known(&self, sql: &str, within: Within, told: &(dyn Fn(&Unanswered) + Send + Sync)) -> Result<Answer, Unanswered> {
+    pub(crate) async fn run_known(&self, put: impl Into<Put<'_>>, within: Within, told: &(dyn Fn(&Unanswered) + Send + Sync)) -> Result<Answer, Unanswered> {
         #[cfg(test)]
         self.fault();
-        let until = within.time.and_then(|limit| tokio::time::Instant::now().checked_add(limit));
+        let put = put.into();
+        let asked = tokio::time::Instant::now();
+        let until = within.time.and_then(|limit| asked.checked_add(limit));
         let mut mine = self.mine();
-        let question = self.watch.begin();
-        question.counts(&mine.own());
-        let answer = question.or_over(self.answer(sql, &within, &mut mine));
-        let answer = match within.time {
-            // Letting the question go ends the reading for it; what it has
-            // asked of a file's index by then is answered and kept or let go.
-            Some(limit) => tokio::time::timeout(limit, answer).await.unwrap_or(Err(Unanswered::Time(limit))),
-            None => answer.await,
+        // When it was refused first, and how often it was begun again since.
+        let (mut first, mut again, mut wanted) = (None, 0, turns::Holds::default());
+        // The question as it was last begun: watched until its asker is told
+        // and what it held is back, below, and not counted back by the watch
+        // before that ([`given_up`]).
+        let mut last = None;
+        let answer = loop {
+            let (question, began) = (self.watch.begin(), asked.elapsed());
+            question.counts(&mine.own());
+            let answer = question.or_over(self.answer(put, &within, &mut mine));
+            let mut answer = match (until, within.time) {
+                // Letting the question go ends the reading for it; what it has
+                // asked of a file's index by then is answered and kept or let go.
+                (Some(until), Some(limit)) => tokio::time::timeout_at(until, answer).await.unwrap_or(Err(Unanswered::Time(limit))),
+                _ => answer.await,
+            };
+            if let (Ok(answer), 1..) = (&mut answer, again) {
+                answer.stats["waited_for_memory_ms"] = json!(began.as_secs_f64() * 1e3);
+            }
+            let Err(Unanswered::Memory(why)) = answer else {
+                last = Some(question);
+                break answer;
+            };
+            // Refused, while others hold much: they are waited for, and it is
+            // begun again ([`turns`]).
+            let had = turns::Holds { counted: mine.own().most() as u64, taken: question.had() }.at_least(wanted);
+            let others = turns::Holds { counted: (self.questions_memory() as u64).saturating_sub(mine.own().held() as u64), taken: self.watch.others(Some(&question)) };
+            let said = why.to_string();
+            let for_others = (mine.own().was_refused() || held::is_of_all(&said)) && !said.starts_with(TOO_MUCH_TEXT);
+            if !for_others || first.is_none() && !self.turns.is_much(others) {
+                last = Some(question);
+                break Err(Unanswered::Memory(why));
+            }
+            let first = *first.get_or_insert_with(tokio::time::Instant::now);
+            mine.back(until).await;
+            drop(question);
+            let next = self.mine();
+            if !self.turns.wait_for(had, first, until, &next.own(), &|| self.watch.others(None)).await {
+                break Err(Unanswered::Memory(turns::waited(why, first.elapsed(), again)));
+            }
+            (mine, again, wanted) = (next, again + 1, had.and_more());
         };
         // A question refused or failed, for whatever reason but its time:
         // the reading for it is let go of, and what it held is given back
@@ -2185,13 +2977,18 @@ impl Engine {
         // time is over, as it always was, and an answer is not kept from
         // its asker: what those hold still is on its way back, and nothing
         // waits for it ([`held::Gone`]).
-        let answer = answer.map_err(|why| why.to_its_asker(within.of_every_workspace()));
+        let answer = answer.map_err(|why| match (put, why) {
+            (Put::Attributes(_), Unanswered::Size(most)) => attributes::too_long("what was found", most),
+            (Put::Sql(words), why) => why.to_its_asker(within.of_every_workspace()).asked_with(words),
+            (_, why) => why.to_its_asker(within.of_every_workspace()),
+        });
         if let Err(why) = &answer {
             if !matches!(why, Unanswered::Time(_)) {
                 told(why);
                 mine.back(until).await;
             }
         }
+        drop(last);
         answer
     }
 
@@ -2248,13 +3045,10 @@ impl Engine {
             std::thread::sleep(slow);
         }
         let ended = self.settling.begin();
-        for (_, table) in &self.tables() {
-            table.indexes.work.take_longest();
-        }
         self.reads.take_longest_gap();
         let whole = within.of_every_workspace();
-        let before = self.totals();
-        Begun { ended, before, started, beginning: started.elapsed(), loaded: Duration::ZERO, framed: Duration::ZERO, planned: Duration::ZERO, again: 0, scanned: Vec::new(), whole, share: Arc::default(), to_read: Vec::new(), question: None }
+        let before = self.sums();
+        Begun { tables: Vec::new(), ended, before, started, beginning: started.elapsed(), loaded: Duration::ZERO, framed: Duration::ZERO, planned: Duration::ZERO, again: 0, whole, share: Arc::default(), to_read: Vec::new(), question: None, divided: None, alone: false }
     }
 
     /// The reader's tables that `plan` scans, wherever in it and in a
@@ -2262,16 +3056,14 @@ impl Engine {
     /// under: the walk [`Engine::reads_within`] holds a token to.
     fn scanned(&self, plan: &datafusion::logical_expr::LogicalPlan) -> Vec<(String, Arc<LogsTable>)> {
         use datafusion::common::tree_node::TreeNodeRecursion;
-        let tables = self.tables();
         let mut scanned: Vec<(String, Arc<LogsTable>)> = Vec::new();
         let _ = plan.apply_with_subqueries(|node| {
             if let datafusion::logical_expr::LogicalPlan::TableScan(scan) = node {
                 if let Ok(provider) = datafusion::datasource::source_as_provider(&scan.source) {
-                    if let Some(table) = provider.downcast_ref::<LogsTable>() {
-                        if let Some(kept) = tables.iter().find(|(_, kept)| std::ptr::eq(Arc::as_ptr(kept), table)) {
-                            if !scanned.iter().any(|(name, _)| *name == kept.0) {
-                                scanned.push(kept.clone());
-                            }
+                    if let Some(kept) = table_read(provider.as_ref()).and_then(|table| self.registry.of_these(table)) {
+                        self.registry.touch(&kept);
+                        if !scanned.iter().any(|(_, table)| Arc::ptr_eq(table, &kept.table)) {
+                            scanned.push((kept.name.clone(), kept.table.clone()));
                         }
                     }
                 }
@@ -2281,11 +3073,55 @@ impl Engine {
         scanned
     }
 
-    async fn answer(&self, sql: &str, within: &Within, mine: &mut held::Mine) -> Result<Answer, Unanswered> {
+    /// What is `put`, as DataFusion holds it.
+    async fn frame_of(&self, put: Put<'_>, may: Option<&[String]>) -> Result<datafusion::dataframe::DataFrame, Unanswered> {
+        match put {
+            Put::Sql(sql) => self.asked(sql, may).await.map_err(|err| self.unasked(sql.text, err)),
+            Put::Attributes(asked) => self.asked_of_attributes(asked, may).await.map_err(Unanswered::of),
+        }
+    }
+
+    /// The plan of what is asked of a table's attributes. It is held to
+    /// the workspaces `may` names as the plan of a question in SQL is:
+    /// before the table is looked for, by the name it is asked under, and
+    /// by the plan once it is made.
+    async fn asked_of_attributes(&self, asked: &Arc<attributes::Asked>, may: Option<&[String]>) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
+        use datafusion::error::DataFusionError;
+        let not_for = || DataFusionError::External(Box::new(NotFor));
+        let named = asked.reference();
+        if may.is_some_and(|may| !may.iter().any(|workspace| workspace == "*" || workspace == workspace_named(&named))) {
+            return Err(not_for());
+        }
+        let table = self.ctx.table_provider(named.clone()).await.map_err(|err| match err.find_root() {
+            // In the words a question in SQL is told so.
+            DataFusionError::Plan(_) => DataFusionError::Plan(format!("table '{named}' not found")),
+            _ => err,
+        })?;
+        // The reader's schemas give no table but its own.
+        let Ok(table) = (table as Arc<dyn std::any::Any + Send + Sync>).downcast::<LogsTable>() else {
+            return Err(DataFusionError::Internal(format!("{} is no table of records", asked.table)));
+        };
+        let plan = attributes::plan(table, asked.clone())?;
+        // It is held to what a question's plan may be, as any is, small as it is.
+        let state = self.ctx.state();
+        written::held(&plan, chains::Room::of(&state), f64::INFINITY)?;
+        if let Some(may) = may {
+            if !self.reads_within("", &plan, may).await? {
+                return Err(not_for());
+            }
+        }
+        Ok(datafusion::dataframe::DataFrame::new(state, plan))
+    }
+
+    async fn answer(&self, put: Put<'_>, within: &Within, mine: &mut held::Mine) -> Result<Answer, Unanswered> {
         let may = within.workspaces.as_deref();
         let mut begun = self.begin(within);
         let started = begun.started;
-        self.load_named(sql).await.map_err(Unanswered::failed)?;
+        // A look at attributes reads its table as its plan is made: nothing
+        // of the plan rests on what the table's indexes hold.
+        if let Put::Sql(sql) = put {
+            self.load_named(sql.text).await.map_err(Unanswered::failed)?;
+        }
         begun.loaded = started.elapsed();
         // What this question holds of the scans' room, whichever of its scans holds it.
         let share = begun.share.clone();
@@ -2293,22 +3129,50 @@ impl Engine {
         // the moment it lets go of the work ([`held::reads_for`]).
         held::reads_for(&share, self.scan_room.as_ref());
         let question = self.lanes.question_of(share.clone());
+        // When the question is given up, for the parts of it that are
+        // asked of the reader's peers ([`asking`]); and whether it was
+        // asked again of this reader alone, a part having been lost.
+        let until = within.time.and_then(|limit| tokio::time::Instant::now().checked_add(limit));
+        let mut alone = false;
+        let mut divided;
         let (columns, (written, rows, truncated)) = loop {
             // A plan made again is counted alone: what the one before it
             // was planned to read is not read.
             share.plans_again();
+            divided = None;
+            whose::here().iter().for_each(|watched| watched.plans());
             let mut scanned = Vec::new();
             let answer = async {
-                let frame = Engine::of_question(self.asked(sql, may).await.map_err(|err| self.unasked(sql, err))?, mine);
+                let frame = Engine::of_question(self.frame_of(put, may).await?, mine);
                 scanned = self.scanned(frame.logical_plan());
+                begun.scans(&scanned);
                 let framed = started.elapsed();
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
-                let (plan, context) = parquet_io::PLANNED_FOR.scope(share.clone(), self.planned_for(frame, &question, mine)).await?;
+                // What is asked of a table's attributes has no words in SQL that a peer
+                // could be asked a part of: it is answered by this reader alone.
+                let asking = match put {
+                    Put::Sql(sql) if !alone => Some(asking::Asking { words: sql, workspaces: within.workspaces.as_deref(), until }),
+                    _ => None,
+                };
+                let (plan, context, parts) = parquet_io::PLANNED_FOR.scope(share.clone(), self.planned_for(frame, &question, mine, asking.as_ref())).await?;
+                divided = parts;
                 let planned = started.elapsed();
-                let gathered = gathered(self.rows_of(plan, context, &question).map_err(Unanswered::of)?, within, started).await?;
+                let gathered = gathered(self.rows_of(plan, context, &question, false).map_err(Unanswered::of)?, within, started).await?;
                 Ok::<_, Unanswered>((columns, gathered, framed, planned))
             }
             .await;
+            // A part of it was lost when some of the part had been worked
+            // into the answer ([`asking::Lost`]), or there was no room for
+            // the parts together ([`asking::asked_again`]). Nothing of the
+            // answer was given, so the question is asked of this reader
+            // alone, once: with a count of its own of what it holds, when
+            // what the reading that is not kept held is back.
+            if divided.is_some() && matches!(answer, Err(Unanswered::Peer(_) | Unanswered::Memory(_))) {
+                (alone, begun.alone) = (true, true);
+                mine.back_before_again().await;
+                *mine = self.mine();
+                continue;
+            }
             // A table read for the first time may have been read a commit
             // behind, see [`LogsTable::settle`]: then the newest version is
             // held by now, and the answer, or the failure, is not kept.
@@ -2323,7 +3187,6 @@ impl Engine {
                 let (columns, gathered, framed, planned) = answer?;
                 (begun.framed, begun.planned) = (framed, planned);
                 begun.to_read = scanned.iter().map(|(_, table)| share.planned(Some(table.planned_as()))).collect();
-                begun.scanned = scanned.into_iter().map(|(name, _)| name).collect();
                 break (columns, gathered);
             }
             begun.again += 1;
@@ -2341,6 +3204,7 @@ impl Engine {
             *mine = self.mine();
         };
         begun.question = Some(question);
+        begun.divided = divided;
         Ok(Answer { written, rows, columns, truncated, stats: self.stats(&begun) })
     }
 
@@ -2355,7 +3219,27 @@ impl Engine {
 
     /// [`Engine::rows_within`], with `told` told why there is no answer the
     /// moment it is known, here and as the rows are read ([`Told`]).
-    pub(crate) async fn rows_known(&self, sql: &str, within: Within, told: Option<Told>) -> Result<Rows, Unanswered> {
+    pub(crate) async fn rows_known(&self, sql: impl Into<Words<'_>>, within: Within, told: Option<Told>) -> Result<Rows, Unanswered> {
+        self.rows_begun(sql.into(), within, told, None).await
+    }
+
+    /// The part `sent` of the question `sql`, a batch at a time: what the
+    /// part gives where the question's plan is cut, for the reader that
+    /// asked for it to put with the other parts ([`shared`]). It is a
+    /// question here as any is: within what one may take and of the
+    /// workspaces its asker may read (`within`), with a count of its own of
+    /// what it holds, and with its place among the questions answered at
+    /// once, which whoever calls this gave it. [`Rows::schema`] says beside
+    /// the columns the terms the part was planned on and the words of its
+    /// cut. Refused, and not failed, where this reader does not answer the
+    /// part as it was asked ([`Unanswered::Part`]).
+    pub(crate) async fn part_known(&self, sql: impl Into<Words<'_>>, within: Within, sent: shared::Sent, told: Option<Told>) -> Result<Rows, Unanswered> {
+        self.rows_begun(sql.into(), within, told, Some(sent)).await
+    }
+
+    /// [`Engine::rows_known`], or [`Engine::part_known`] where the question
+    /// is asked for a `part` of it.
+    async fn rows_begun(&self, sql: Words<'_>, within: Within, told: Option<Told>, part: Option<shared::Sent>) -> Result<Rows, Unanswered> {
         let until = within.time.map(|limit| (tokio::time::Instant::now() + limit, limit));
         let whole = within.of_every_workspace();
         let mut mine = self.mine();
@@ -2364,22 +3248,47 @@ impl Engine {
         let begin = watched.or_over(async {
             let mut begun = self.begin(&within);
             let started = begun.started;
-            self.load_named(sql).await.map_err(Unanswered::failed)?;
+            // A part asked by a reader of another build is refused before
+            // any table is read for it.
+            if let Some(sent) = &part {
+                sent.of_this_build().map_err(Unanswered::of)?;
+            }
+            self.load_named(sql.text).await.map_err(Unanswered::failed)?;
             begun.loaded = started.elapsed();
             // What this question holds of the scans' room, whichever of its scans holds it.
             let share = begun.share.clone();
             // As in [`Engine::answer`].
             held::reads_for(&share, self.scan_room.as_ref());
             let question = self.lanes.question_of(share.clone());
-            let (columns, plan, context) = loop {
+            // Asked again of this reader alone, a part of it having been
+            // lost ([`asking`]).
+            let mut alone = false;
+            let (columns, schema, stream, first) = loop {
                 // As in [`Engine::answer`].
                 share.plans_again();
-                let frame = Engine::of_question(self.asked(sql, within.workspaces.as_deref()).await.map_err(|err| self.unasked(sql, err))?, &mine);
+                whose::here().iter().for_each(|watched| watched.plans());
+                let frame = Engine::of_question(self.asked(sql, within.workspaces.as_deref()).await.map_err(|err| self.unasked(sql.text, err))?, &mine);
                 let scanned = self.scanned(frame.logical_plan());
-                begun.scanned = scanned.iter().map(|(name, _)| name.clone()).collect();
+                begun.scans(&scanned);
                 begun.framed = started.elapsed();
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
-                let (plan, context) = parquet_io::PLANNED_FOR.scope(share.clone(), self.planned_for(frame, &question, &mine)).await?;
+                let planned = async {
+                    match &part {
+                        // A part of another reader's question is this
+                        // reader's alone. It is planned of a share of its
+                        // own each time its plan is made, and says what
+                        // it was planned on.
+                        Some(sent) => self.part_planned_for(frame, sent, &question, &mine).await.map(|(plan, context, said)| (plan, context, Some(said), None)),
+                        // A question of its own may be asked of its peers
+                        // in parts, with what its request bore and the
+                        // time it has left.
+                        None => {
+                            let asking = (!alone).then(|| asking::Asking { words: sql, workspaces: within.workspaces.as_deref(), until: until.map(|(at, _)| at) });
+                            self.planned_for(frame, &question, &mine, asking.as_ref()).await.map(|(plan, context, divided)| (plan, context, None, divided))
+                        }
+                    }
+                };
+                let (plan, context, said, divided) = parquet_io::PLANNED_FOR.scope(share.clone(), planned).await?;
                 begun.planned = started.elapsed();
                 begun.to_read = scanned.iter().map(|(_, table)| share.planned(Some(table.planned_as()))).collect();
                 // The look for a later version of a table read for the
@@ -2387,36 +3296,72 @@ impl Engine {
                 // given cannot be taken back. Of the tables the plan
                 // scans, as in [`Engine::answer`].
                 let mut moved = false;
-                for (_, table) in &scanned {
-                    moved |= table.settle().await.map_err(Unanswered::failed)?;
+                for (_, table) in scanned {
+                    moved |= home::at_home(async move { table.settle().await }).await.map_err(|gone| Unanswered::failed(gone.into()))?.map_err(Unanswered::failed)?;
                 }
-                if !moved {
-                    break (columns, plan, context);
+                if moved {
+                    begun.again += 1;
+                    // With a count of its own, once what the reading
+                    // before held is back, as in [`Engine::answer`]. The
+                    // plan made before is let go of first, and with it
+                    // what was asked of the peers for it. A plan that is
+                    // made and not run registers no step, so the wait is
+                    // for what its making read and nothing else; were
+                    // anything to register a step when a plan is made
+                    // and keep it while the plan lives, every beginning
+                    // again would wait here for as long as a wait may be.
+                    drop((plan, context));
+                    mine.back_before_again().await;
+                    mine = self.mine();
+                    continue;
                 }
-                begun.again += 1;
-                // With a count of its own, once what the reading before
-                // held is back, as in [`Engine::answer`]. The plan made
-                // before is let go of first: what its scans hold to say
-                // what they are to read is counted to the question while
-                // the plan lives, and would be waited for here for as long
-                // as a wait may be.
-                drop((plan, context));
-                mine.back_before_again().await;
-                mine = self.mine();
+                let mut stream = self.rows_of(plan, context, &question, part.is_some()).map_err(Unanswered::of)?;
+                // The first rows of a question asked in parts are waited
+                // for here, where the question can still be begun again:
+                // a part lost when some of it had been worked into the
+                // answer is the question's failure ([`asking::Lost`]),
+                // and until a row is given, a failure nobody was told of.
+                // The question is then asked of this reader alone, once.
+                // An aggregate gives its first rows when every part has
+                // been read to its end, so for one every loss is met
+                // here. After a row was given the loss is told.
+                let first = match divided.is_some() {
+                    true => {
+                        use futures::StreamExt;
+                        match stream.next().await {
+                            Some(Err(why)) if asking::asked_again(&why) => {
+                                drop(stream);
+                                alone = true;
+                                begun.alone = true;
+                                mine.back_before_again().await;
+                                mine = self.mine();
+                                continue;
+                            }
+                            first => Some(first),
+                        }
+                    }
+                    false => None,
+                };
+                begun.divided = divided;
+                // What a part says of itself is said beside its columns.
+                let schema = match said {
+                    Some(said) => Arc::new(stream.schema().as_ref().clone().with_metadata(said)),
+                    None => stream.schema(),
+                };
+                break (columns, schema, stream, first);
             };
-            let stream = self.rows_of(plan, context, &question).map_err(Unanswered::of)?;
             begun.question = Some(question);
-            Ok((columns, stream, begun))
+            Ok((columns, schema, stream, first, begun))
         });
         let begun = match until {
             Some((at, limit)) => tokio::time::timeout_at(at, begin).await.unwrap_or(Err(Unanswered::Time(limit))),
             None => begin.await,
         };
         match begun {
-            Ok((columns, stream, begun)) => Ok(Rows { columns, schema: stream.schema(), stream: Some(stream), watched, left: within.rows, until, truncated: false, rows: 0, begun, mine, failed: None, told }),
+            Ok((columns, schema, stream, first, begun)) => Ok(Rows { columns, schema, stream: Some(stream), first, watched, left: within.rows, until, truncated: false, rows: 0, begun, mine, failed: None, told, beside: None }),
             // As a question answered whole is told ([`Engine::run_within`]).
             Err(why) => {
-                let why = why.to_its_asker(whole);
+                let why = why.to_its_asker(whole).asked_with(sql);
                 if !matches!(why, Unanswered::Time(_)) {
                     if let Some(told) = &told {
                         told(&why);
@@ -2430,10 +3375,14 @@ impl Engine {
 
     /// What answering a question took, from what was counted when it began.
     fn stats(&self, begun: &Begun) -> Value {
-        let Begun { before, started, beginning, loaded, framed, planned, again, scanned, whole, to_read, question, .. } = begun;
+        let Begun { tables, before, started, beginning, loaded, framed, planned, again, whole, to_read, question, divided, alone, .. } = begun;
         let (beginning, loaded, framed, planned, again) = (*beginning, *loaded, *framed, *planned, *again);
         let elapsed = started.elapsed();
-        let after = self.totals();
+        let after = {
+            let mut after = self.sums();
+            after["tables"] = Engine::counted_of(tables)["tables"].take();
+            after
+        };
 
         // What changed while the query ran. With one query at a time, that is
         // what the query did; with others beside it, theirs is in it as
@@ -2475,19 +3424,42 @@ impl Engine {
         // What this question's own scans were planned to read and what
         // was read of the store for it, which no other question's work is
         // counted in; and whether it was a long one, and why.
+        //
+        // Of a question asked of the reader's peers in parts, both are
+        // sums: this reader's own, which has its part and the parts it
+        // ran in a peer's place, and what each peer's part said it took
+        // when its reply ended ([`asking::Divided::took`]). Each part
+        // plans for itself, so the sums are what the parts planned and
+        // not always what this reader would have alone: what a scan
+        // weighs over all its files, as whether a round more of asking
+        // the indexes is worth what it saves, a part weighs over its own.
+        let (theirs, read_by_them) = divided.as_ref().map_or(([0; 5], 0), |divided| divided.took());
         if let Some(question) = question {
-            let ([files, row_groups, rows, bytes, most], shape) = (question.planned(), question.shape());
+            let (own, shape) = (question.planned(), question.shape());
+            let [files, row_groups, rows, bytes, most]: [u64; 5] = std::array::from_fn(|nth| own[nth] + theirs[nth]);
             stats.insert("planned".into(), json!({"files": files, "row_groups": row_groups, "rows": rows, "bytes": bytes, "bytes_at_most": most, "keeps_few": shape.few, "grouped": shape.grouped}));
-            stats.insert("read_bytes".into(), json!(question.bytes_read()));
+            stats.insert("read_bytes".into(), json!(question.bytes_read() + read_by_them));
             if let Some(why) = question.long_by() {
                 stats.insert("long_by".into(), json!(why.name()));
             }
         }
+        // How the question was asked of the reader's peers in parts: how
+        // many, where its plan was cut, how many of them this reader ran
+        // in a peer's place, and how many of the peers' parts are in the
+        // sums above: those whose replies had ended when the answer was
+        // done. And whether it was asked again of this reader alone for a
+        // part that was lost.
+        if let Some(divided) = divided {
+            stats.insert("parts".into(), divided.said());
+        }
+        if *alone {
+            stats.insert("asked_again_alone".into(), json!(true));
+        }
         // Whether the files of every table the question scanned came from
         // its file list: of a question that scanned none there is nothing
         // to say, and the key is left out.
-        if !scanned.is_empty() {
-            stats.insert("file_list".into(), json!(self.tables().iter().filter(|(name, _)| scanned.contains(name)).all(|(_, table)| table.listed() == Some(true))));
+        if !tables.is_empty() {
+            stats.insert("file_list".into(), json!(tables.iter().all(|(_, table)| table.listed() == Some(true))));
         }
         // What the whole reader asked of the store meanwhile, and its slowest
         // lookups: these count every asker's questions, of whatever
@@ -2522,9 +3494,10 @@ impl Engine {
                     stats.insert(key, value);
                 }
             }
-            // The slowest file's lookup, and the slowest of each of its parts.
+            // The slowest file's lookup, and the slowest of each of its
+            // parts, of the tables it scanned.
             let mut longest = [0u64; index::PARTS.len()];
-            for (_, table) in &self.tables() {
+            for (_, table) in tables {
                 for (longest, took) in longest.iter_mut().zip(table.indexes.work.take_longest()) {
                     *longest = (*longest).max(took);
                 }
@@ -2550,11 +3523,14 @@ impl Engine {
         // in those, and a question begun again is counted once. The other
         // keys are what was counted on the table while the question ran,
         // other questions' with it.
-        let alone = *whole && self.tables().len() == 1;
-        for (name, own) in scanned.iter().zip(to_read.iter().chain(std::iter::repeat(&[0u64; 5]))) {
+        // Of a question asked in parts they are the sums that `planned`
+        // has: such a question scans one table, and each of its parts
+        // that table.
+        let alone = *whole && self.registry.len() == 1;
+        for ((name, _), own) in tables.iter().zip(to_read.iter().chain(std::iter::repeat(&[0u64; 5]))) {
             for key in ["files_in_range", "files_asked", "files_by_minute", "files_to_read", "row_groups_to_read", "rows_from_index", "rows_to_read", "bytes_to_read", "bytes_to_read_at_most", "row_groups_out_of_reach", "row_groups_read_for_times", "rows_read_for_times", "row_groups_out_of_range", "row_groups_in_range", "lookups_us", "footers_us", "index_files_opened", "index_open_us", "dictionary_blocks", "dictionary_blocks_kept", "postings_blocks", "postings_rows", "footers_read", "scan_reads", "scan_read_us", "pack_answered", "pack_passed", "pack_terms", "pack_directory_us", "pack_read_us", "pack_terms_us", "tally_answered", "tally_passed", "tallies_read", "tally_us"] {
                 let value = match ["files_to_read", "row_groups_to_read", "rows_to_read", "bytes_to_read", "bytes_to_read_at_most"].iter().position(|planned| *planned == key) {
-                    Some(nth) => json!(own[nth]),
+                    Some(nth) => json!(own[nth] + theirs[nth]),
                     None if OF_THE_PLAN.contains(&key) => of_the_plan(&["tables", name, key]),
                     None => delta(&["tables", name, key]),
                 };
@@ -2598,6 +3574,214 @@ mod tests {
             let said = Unanswered::of(why);
             assert!(matches!(said, Unanswered::Question(_)), "{own}: {said:?}");
         }
+    }
+
+    /// A question refused for what others hold gives back what it has, waits,
+    /// and is begun again when they have let go of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_question_refused_for_what_others_hold_waits_and_is_answered_once_they_let_go_of_it() {
+        use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+        const SQL: &str = "select count(*) as n from (select value % 400000 as k, count(*) as c from range(0, 800000) group by 1)";
+        const HELD: usize = 60 << 20;
+        let of = |memory_waiting, memory_wait_ms| {
+            let options = Options { questions_memory_bytes: 64 << 20, memory_waiting, memory_wait_ms, target_partitions: 2, ..Options::default() };
+            Arc::new(Engine::with_catalog(&[], &options, None).unwrap())
+        };
+        let another = |engine: &Engine| -> (held::Mine, MemoryReservation) {
+            let mine = engine.mine();
+            let holds = MemoryConsumer::new("another question").register(&mine.env().memory_pool);
+            holds.grow(HELD);
+            (mine, holds)
+        };
+        let refused = |answer: Result<Answer, Unanswered>| match answer {
+            Err(Unanswered::Memory(why)) => why.to_string(),
+            other => panic!("{:?}", other.map(|answer| answer.stats)),
+        };
+        // Told that none may wait, it is refused as it was.
+        let engine = of(0, 60_000);
+        let held = another(&engine);
+        let said = refused(engine.run_within(SQL, Within::default()).await);
+        assert!(!said.contains("had waited") && engine.waits_for_memory() == (0, 0, 0), "{said}");
+        drop(held);
+        // One that waited as long as it may is told so.
+        let engine = of(1, 200);
+        let held = another(&engine);
+        let said = refused(engine.run_within(SQL, Within::default()).await);
+        assert!(said.contains("after the question had waited 2") && engine.waits_for_memory() == (0, 1, 0), "{said}");
+        drop(held);
+        // So is each, whatever step of it was refused and in what words.
+        let engine = of(1, 1);
+        let held = another(&engine);
+        let sorted = "select max(r) as r from (select row_number() over (order by value % 1000, value) as r from range(0, 4000000))";
+        let joined = "select count(*) as n from range(0, 4000000) a join range(0, 4000000) b on a.value = b.value";
+        for sql in [SQL, sorted, joined, SQL, sorted, joined] {
+            let said = refused(engine.run_within(sql, Within::default()).await);
+            assert!(said.contains("after the question had waited"), "{sql}: {said}");
+        }
+        drop(held);
+        // It holds nothing as it waits, and is answered when there is room. It
+        // stands in no line before a task of it that is slow to end has.
+        let engine = of(1, 60_000);
+        let held = another(&engine);
+        *engine.held_after.lock().unwrap() = Some((1 << 20, Duration::from_secs(3600)));
+        let asked = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.run_within(SQL, Within::default()).await }
+        });
+        while (engine.memory_waited().replies, engine.waits_for_memory().0) == (0, 0) && !asked.is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!((engine.memory_waited().replies, engine.waits_for_memory().0), (1, 0));
+        *engine.held_after.lock().unwrap() = None;
+        engine.held_no_longer.notify_one();
+        while engine.waits_for_memory().0 == 0 {
+            if asked.is_finished() {
+                panic!("it did not wait: {:?}, {:?}", asked.await.unwrap().map(|answer| answer.stats), engine.waits_for_memory());
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(engine.questions_memory(), HELD);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!asked.is_finished());
+        drop(held);
+        let answer = asked.await.unwrap().unwrap_or_else(|why| panic!("{why:?}"));
+        assert!(answer.stats["waited_for_memory_ms"].as_f64().is_some_and(|ms| ms >= 50.0), "{}", answer.stats);
+        assert_eq!(engine.waits_for_memory(), (0, 1, 1));
+        // One that did not wait says nothing of it.
+        let answer = engine.run_within(SQL, Within::default()).await.unwrap_or_else(|why| panic!("{why:?}"));
+        assert!(answer.stats["waited_for_memory_ms"].is_null());
+    }
+
+    /// A rule of the planning that counts how often it is called, and refuses
+    /// the question it is called for where told to.
+    #[derive(Debug)]
+    struct Last(Arc<std::sync::atomic::AtomicU64>, bool);
+
+    impl datafusion::optimizer::OptimizerRule for Last {
+        fn name(&self) -> &str {
+            "last"
+        }
+
+        fn rewrite(&self, plan: datafusion::logical_expr::LogicalPlan, _config: &dyn datafusion::optimizer::OptimizerConfig) -> datafusion::error::Result<datafusion::common::tree_node::Transformed<datafusion::logical_expr::LogicalPlan>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(question) = whose::here().filter(|_| self.1) {
+                question.refuse(asked::Refused::Memory("refused by the last rule".into()));
+            }
+            Ok(datafusion::common::tree_node::Transformed::no(plan))
+        }
+    }
+
+    /// A question that is refused as its plan is made ends there: no rule of
+    /// the planning after the one that refused it is called.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_refused_as_it_is_planned_is_planned_no_further() {
+        let engine = Engine::with_catalog(&[], &Options { memory_full_bytes: 1 << 30, memory_watch: false, ..Options::default() }, None).unwrap();
+        let called = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        engine.ctx.add_optimizer_rule(Arc::new(Last(called.clone(), false)));
+        let calls = || called.load(std::sync::atomic::Ordering::SeqCst);
+        engine.run("select value from range(0, 3)").await.unwrap();
+        assert!(calls() > 0);
+        let before = calls();
+        // 20 MB of text, which its plan holds many times over.
+        let Err(Unanswered::Memory(why)) = engine.run_within("select length(repeat('x', 20000000)) as n from range(0, 3)", Within::default()).await else { panic!("answered") };
+        assert!(why.to_string().starts_with("the plan of the question, with the texts that repeat makes in it, was to make "), "{why}");
+        assert_eq!(calls(), before, "{why}");
+    }
+
+    /// One refused by the last rule of its planning, after which none asks
+    /// whether it still is, is not run: a function that counts the batches it
+    /// is called for is called for none. (The rules are gone through once
+    /// here: where they are gone through again, it is refused there.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_refused_after_its_plan_is_made_is_not_run() {
+        let called = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = {
+            let called = called.clone();
+            move |values: &[datafusion::logical_expr::ColumnarValue]| -> datafusion::error::Result<datafusion::logical_expr::ColumnarValue> {
+                called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(values[0].clone())
+            }
+        };
+        let int = arrow::datatypes::DataType::Int64;
+        let counted = datafusion::logical_expr::create_udf("counted", vec![int.clone()], int, datafusion::logical_expr::Volatility::Volatile, Arc::new(counted));
+        let sql = "select counted(value) as v from range(0, 3)";
+        let calls = || called.load(std::sync::atomic::Ordering::SeqCst);
+        let once = || {
+            let engine = Engine::with_catalog(&[], &Options { memory_watch: false, ..Options::default() }, None).unwrap();
+            engine.ctx.register_udf(counted.clone());
+            engine.ctx.state_ref().write().config_mut().options_mut().optimizer.max_passes = 1;
+            engine
+        };
+        once().run(sql).await.unwrap();
+        assert!(calls() > 0);
+        let before = calls();
+        let engine = once();
+        engine.ctx.add_optimizer_rule(Arc::new(Last(Arc::default(), true)));
+        match engine.run_within(sql, Within::default()).await {
+            Err(Unanswered::Memory(why)) => assert!(why.to_string().contains("refused by the last rule"), "{why}"),
+            other => panic!("{:?}", other.map(|answer| answer.stats)),
+        }
+        assert_eq!(calls(), before);
+    }
+
+    /// A question that is refused is watched until its asker is told and what
+    /// it held is back: until then the watch does not count what it held as
+    /// back, though no task of it is left.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_refused_is_watched_until_its_asker_is_told() {
+        let engine = Engine::with_catalog(&[], &Options { memory_full_bytes: 1 << 30, ..Options::default() }, None).unwrap();
+        let watched = std::sync::Mutex::new(None);
+        let said = engine.run_known(Put::Sql("select length(repeat('x', 20000000)) as n from range(0, 3)".into()), Within::default(), &|_| *watched.lock().unwrap() = Some(engine.watch.under_way().len())).await;
+        assert!(matches!(said, Err(Unanswered::Memory(_))), "{:?}", said.map(|answer| answer.stats));
+        assert_eq!(*watched.lock().unwrap(), Some(1));
+        assert!(engine.watch.under_way().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a question that is refused a second time waits for itself: known in 1.0.3, to be turned on with the mend, due in 1.0.4"]
+    async fn a_question_refused_again_waits_for_as_much_as_before_and_not_for_itself() {
+        use datafusion::execution::memory_pool::MemoryConsumer;
+        // There is no room for all it needs at any time.
+        const SQL: &str = "select count(*) as n from range(0, 8000000) a join range(0, 8000000) b on a.value = b.value";
+        let options = Options { questions_memory_bytes: 64 << 20, memory_waiting: 1, memory_wait_ms: 60_000, target_partitions: 2, ..Options::default() };
+        let engine = Arc::new(Engine::with_catalog(&[], &options, None).unwrap());
+        let others_hold = |mib: usize| {
+            let mine = engine.mine();
+            let holds = MemoryConsumer::new("another question").register(&mine.env().memory_pool);
+            holds.grow(mib << 20);
+            (mine, holds)
+        };
+        let some = others_hold(30);
+        *engine.slow_to_begin.lock().unwrap() = Some(Duration::from_millis(300));
+        let asked = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.run_within(SQL, Within::default()).await }
+        });
+        let until = |counted: (usize, u64, u64)| {
+            let (engine, asked) = (engine.clone(), &asked);
+            async move {
+                let began = Instant::now();
+                while engine.waits_for_memory() != counted {
+                    assert!(!asked.is_finished() && began.elapsed() < Duration::from_secs(10), "{:?} and not {counted:?}", engine.waits_for_memory());
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        };
+        until((1, 1, 0)).await;
+        drop(some);
+        until((0, 1, 1)).await;
+        // As it begins others take nearly all: it is refused with little had.
+        let most = others_hold(62);
+        until((1, 2, 1)).await;
+        // It is not begun for as much as it had this time.
+        let some = others_hold(30);
+        drop(most);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(engine.waits_for_memory(), (1, 2, 1));
+        // Nobody holds anything now: it is begun again.
+        drop(some);
+        until((0, 2, 2)).await;
+        asked.abort();
     }
 
     /// Whatever holds a text, and however often: an answer is of no fewer

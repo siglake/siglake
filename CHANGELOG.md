@@ -1,5 +1,1120 @@
 # Changelog
 
+## 1.0.3, not yet released
+
+### Moving from 1.0.2
+
+- **A reader plans for three seconds and no longer for ten**, unless it is
+  told: `--max-planning-seconds` is 3. At 10 one question of 700 bytes could
+  end a reader of 8 GiB ("What a question may take" in
+  [docs/sql-endpoint.md](docs/sql-endpoint.md#what-a-question-may-take)). Each
+  bound that goes by that setting is three tenths of what it was, so questions
+  near one are refused (400) that 1.0.2 answered: a sum of more than some
+  1,730 columns, a list of more than 19,300 values that rows are filtered by,
+  more than 450 joins, with those of a `with` counted wherever it is named,
+  and more than 3,000 sets of columns to group by. The words of a refusal name
+  the setting, and the page has a table of the most that pass at each. Chains
+  of `with`s that clean a column one upon another are not among them: many
+  more steps of those are answered than before, and so are long chains of `or`
+  and `and`, below.
+- **Rows are sorted and parted by fewer keys at once**, at
+  `--max-planning-seconds 10` too: some 4,300 attributes at 3 and 7,900 at 10
+  to sort by, and 350 and 640 for the `partition by` of a window. 1.0.2 let
+  through a sort by 14,400, which was planned for 30 s, and a window parted by
+  1,000, which took 24 s.
+- **A long sum, or a text put together of many, is refused sooner** beside
+  another column that is selected or grouped by, and where a condition holds
+  something equal to a value: some 760 terms pass at 3 and 1,140 at 10 (`select
+  a + b + ... as k, body from logs`), and 430 and 650 of them with `where
+  log_attributes['k'] = 'x'`. Of `coalesce`s of an attribute it is 340 and 510,
+  190 and 290, and 45 and 62 where a window parts its rows by them. 1.0.2 let
+  through a sum of 1,998, which took 14 s to plan, and a window over 80
+  attributes, which took 13: twice as many take six to sixteen times as long
+  there. By itself such a sum is bounded as said above.
+- **A filter on a column that many `with`s made may fail where 1.0.2 answered
+  it**, if a value of the column cannot be made in a row that the filter would
+  have passed by: a `cast` of a text that is no number, or of a number too
+  large for its type. It is worked out for every row now where it is long, and
+  then asked. The words are those of any such value (400); `try_cast` makes a
+  null of it, and `--max-filter-parts 0` plans such a question as 1.0.2 did.
+  Of 307,430 made-up questions of one to eight `with`s four failed so.
+- **Move what runs a table's upkeep first**, the compactor or the server
+  that keeps the table, then the writers; readers at any time. Until it is
+  moved, its looks delete by lists of files without a sum, which one changed
+  bit can make name another file; moved, it writes them again with a sum at
+  its first look ("Upkeep deletes nothing by a list of files that has no
+  sum", below, and [Moving to 1.0.3](docs/running.md#moving-to-103)).
+- **A reader keeps 4,096 of the tables it finds through the catalog**, unless
+  told (`--tables-kept`), and no more of them than one part in 32 of its
+  memory holds (`--tables-kept-mib`): past that those asked about longest ago
+  are let go of, where 1.0.2 kept every one, and the next question about one
+  pays what a first question pays. What a reader with a catalog gives its
+  questions is less by as much: 2,840 MiB of 8 GiB where it was 2,968. What
+  is kept of the gathered manifests read for them is not counted, so tables
+  few and of many files may hold more than the setting ("And a most for what
+  they take", below). With both settings 0 every table is kept, as before.
+- **A question that makes much in one step may be refused where 1.0.2
+  answered it**, before it makes it: one value of more than a fifth of the
+  reader's memory as the asker's (400, `--longest-value-mib`), and more than
+  some 48 MB of constants on a reader of 8 GiB, or some 24 on one with
+  `--peers`, for memory (507), as `length(repeat('x', 1500000000))` is; so may
+  one text or list of more than some 760 MB of a row, and `string_agg` or
+  `array_agg` of more than about 1 GiB of texts on one of 8 GiB ("A step that
+  is about to make more than the reader has memory for", below).
+- **A server that writes the events table of siglake 0.5 is not moved as it
+  is** (`--shape events`): this release neither reads nor writes one. Let the
+  old release store what is in its log: stop it, and see that `--wal-dir` holds
+  no segment. Then give the new one a location for a table of logs and a log of
+  its own ("The events table of siglake 0.5", below).
+- **An ingest server told nothing is held to less**: what it holds in memory
+  to three quarters of what the process may use, less 16 MiB for each worker,
+  and to half of it at the least (`--ingest-memory-mb`), and its log to half of
+  what the log's disk has for it at the start, where it was half of the disk's
+  size (`--max-uncommitted-mb`). With memory to spare the first costs rows: 13
+  in 100 fewer a second of one table with eight workers in 16 GiB. Where other
+  data shares the log's disk, the second may answer 429 sooner while commits
+  cannot be made ("What an ingest server holds is counted in one place" and
+  "Told nothing, a server's log is bounded", below).
+- **What an ingest server's merges set aside is on the disk of its log**, and
+  no longer in the system's place for temporary files, unless `--scratch-dir`
+  says where. A small log's disk under many workers has no room for it, and
+  merges then hold it in memory: name a `--scratch-dir` on another disk there
+  ("A server with a log puts what its merges set aside on the disk of its
+  log", below).
+
+### New
+
+- **The readers of a deployment answer a question together.** A reader
+  that is told its peers asks them for parts of a question that reads a
+  gibibyte or more: each reads a part of the table's rows, and the reader
+  that was asked puts the parts together. Aggregates are asked so, and
+  sorts that keep a few rows by anything but the table's time; the latest
+  rows, rows that would all cross to one reader, aggregates that keep
+  every value they are given (two distinct counts, `median`, `array_agg`),
+  and questions of two tables stay the asked reader's. The answer is the
+  one a reader gives alone. A reader answers parts with threads and in
+  places of their own (`--parts-threads`, `--parts-at-once`), so that
+  whatever its peers ask of it, its own askers have all of theirs. A part
+  that a peer refuses, or that is lost before its rows were taken, is run
+  by the reader that asked, and so is that of a peer of which nothing
+  comes for three seconds (`--peers-silent-seconds`), which is asked for
+  no other until it says that it is there; a question whose part is lost
+  later, or that has no room for its parts together, is answered again by
+  that reader alone, and fails only where rows of its answer were sent
+  already. What a question may take holds for each part where it is
+  answered, and a question reckoned at more than a tenth of a second to
+  plan is asked of one reader. What those rules do not hold back is met by
+  every reader that is asked, where without peers one is.
+
+  Off unless set: a secret every reader is started with (`--peer-secret`,
+  `SIGLAKE_PEER_SECRET_FILE`) and the others' addresses (`--peers`) or a
+  name that answers them all (`--peers-name`, a headless Service:
+  `deploy/k8s/components/peers`), with `--parts-from-mib` for the size
+  from which a question is asked in parts. The secret is never sent, nor
+  is a token: two readers show each other that they have the secret before
+  anything of a question is said, and seal what they say then. A proof is
+  good for half a minute and a request is let in once, and what requests hold
+  before they are known to be a peer's is bounded before any of it is read
+  (`--peer-requests-mib`, 64 unless told). Whoever has the secret may read
+  every table of the readers. A reader asks only readers of its own release,
+  so a deployment is upgraded with every question answered.
+
+  A question of nearly as many groups as rows, a count of distinct long
+  texts, is slower in parts than in one reader. An answer's `stats` say
+  `parts`, and `planned` and `read_bytes` are then the sum of its parts;
+  `/metrics` counts the questions asked in parts, their parts, those run
+  in a peer's place and why, and those lost, and on the reader that
+  answers them the parts among its questions. Tried with up to five
+  readers on one machine, and not yet on several: no published figure is
+  of a question asked in parts ("A question answered by several readers"
+  in docs/running.md).
+
+  **What is still open:**
+
+  - Three small readers gain next to nothing by parts as they are set: a peer
+    answers them with half its threads, so that its own askers lose nothing,
+    and the rows are dealt evenly whatever each reader gives. As many threads
+    for parts as for a reader's own askers give the time back, and cost a
+    crowd of short questions most of its answers. To deal the rows by the
+    threads that each reader gives is likely to be the better mend.
+  - An aggregate's steps hold more than is counted to its question, in parts
+    as in one reader: near twice as much in a grouping of 125 million rows
+    by `trace_id`. The aggregates that keep every value they are given hold
+    the most so, and ended readers: they are asked of one reader.
+  - Whoever stands between two readers, or answers for the peers' name and
+    reaches one of them, can still cost time, though they change no answer
+    and end no reader. They can let the true pieces of a reply by slowly,
+    each a little before its peer counts as silent: questions of less than a
+    second took 17 to 20 so, and a long one may take until its own time is
+    over. And they can begin requests in a peer's place, and hold the room
+    that the peers' own need, so that the reader that asks runs the parts
+    itself. On a network where others can hear what goes between the readers,
+    one of two is required, and either keeps away the second: TLS to every
+    reader with its certificate checked, or a network that encrypts what goes
+    between the pods or the machines. A rule of who may reach a reader does
+    not, since the readers answer each other on the port that everybody asks
+    them on.
+  - `deploy/k8s/components/peers` brings neither: the readers ask each other
+    by plain http on the port they answer everybody on, which no
+    NetworkPolicy tells apart. It says what one has to let in. It has not
+    been applied to a cluster.
+
+- **A reader tells which attributes a table has, and which values stand
+  under one**, without a question in SQL over the rows: `POST
+  /api/v1/attributes` and `POST /api/v1/attributes/values`. A menu or a
+  completion of a front end was filled by a question in SQL that reads
+  every row of its range (`select distinct
+  unnest(map_keys(log_attributes)) from acme.logs`). These read the
+  dictionaries the data files keep of each column, the files' indexes and
+  the rows of a few row groups. What is asked is of a table and a range of
+  time, and may be of those that begin with or contain a text, up to a
+  `limit`. A key comes with what it is a key of (the record, its resource,
+  its scope), the type its values were sent as and the column that holds
+  it; the table's own columns that a menu lists (`service_name`,
+  `span_name`, `metric_name` and eleven more) are listed and asked of as
+  keys are.
+
+  On a machine of 16 cores, asked again and again (and, in brackets, read
+  for the first time). The keys in SQL are by the statement above, which
+  reads one map of a table's twelve; of all twelve they took 4.6 s and
+  44 s:
+
+  | | this | in SQL |
+  |---|---|---|
+  | every key of a day of 100 million log records, on a local disk | 5 ms (45 ms) | 2.4 s (3.5 to 4.2 s) |
+  | every key of a billion log records in an object store | 20 ms (0.6 to 1.4 s) | 10 s (10 s) |
+  | the values under one key there, of the latest 16 row groups of 1,983 | 166 ms (0.3 s) | 7.6 s (7.6 s), of all |
+  | the same of every row group, asked for with `row_groups` | 7.8 s (7.9 s) | 7.6 s (7.6 s) |
+  | the 1,000 first of a key's very many values there, of every row group | 21 s (20 s) | 1.0 s (1.2 s) for any 1,000 |
+  | the 1,000 first values of a column of the table's own there | 192 ms (0.5 s) | 23 ms (0.2 s) for any 1,000 |
+
+  So the keys are this address's to tell, and the values under one of the
+  latest row groups. A column's values over a whole table, which SQL has
+  from the indexes, any thousand of a key's very many, and a list of keys
+  that are themselves millions are quicker in SQL.
+
+  A list that may lack something says so: `complete` is false, and
+  `incomplete` says by what, for a program to read. Asking to have more
+  looked at (`row_groups`) is a field of the same request. The keys, and
+  the values of the table's own columns, are whole as a rule; the values
+  under a key are those of the rows of the latest 16 row groups that hold
+  it, and of more where those are small, up to a million rows or 64 MiB of
+  attributes, and before those what the indexes list, which leave out a
+  value that fewer than 16 rows of a row group hold. A list is of whole row
+  groups, so one for a short range may hold what only a row outside of it
+  has, long before it in a table of few rows: `first_time` and `last_time`
+  say what time the list is from. Attributes of a span's events and links
+  and of exemplars are not told. Files written by every release are asked
+  ("Which attributes a table has" in docs/sql-endpoint.md).
+- **An agent's tool for the same, `find_attributes`**, of `siglake mcp` and
+  of a reader's `/mcp`, beside the four there were. Of a reader before
+  this release it fails, and says what to ask in SQL instead.
+
+- **Values are sent beside the SQL.** A question names them `$1`, `$2`, and
+  a fourth key of the request has them in that order: `"values": ["cart",
+  20]`. A program that made a question of what a person typed had to quote
+  it into the SQL, and a value that was quoted wrong was SQL. A value sent
+  so is never read as SQL, whatever it holds. The question is planned,
+  answered by the indexes and held to every bound as the same question
+  with its values written out. `POST /api/v1/explain` takes them, and
+  `siglake sql` and `siglake explain` with `--value` and `--values`. Too
+  few, too many, and one that cannot stand where it is named are refused
+  (400) by its name ("Values beside the SQL" in docs/sql-endpoint.md). Name
+  the answer's columns with `as`: one made of a value is named after it
+  otherwise.
+- **Digests in SQL**: `md5`, `sha224`, `sha256`, `sha384` and `sha512`, and
+  `digest(text, 'blake3')`, which takes `blake2b`, `blake2s` and each of
+  the others by name. Of text or of binary, a column or a constant, and of
+  a `trace_id` or a `span_id` once it is cast to `bytea` ("Digests" in
+  docs/sql-endpoint.md).
+- **A reader tells how long a table keeps its rows**: `GET
+  /api/v1/tables/acme.logs` has it as `retention_seconds`, and `siglake
+  describe` says it beside a table drawn on a terminal. Until now only
+  `siglake retention` told it, which needs the store the tables are in.
+  The reader does not set it. The request has a question's place for as
+  long as it takes, ten seconds at the most, and is counted as one.
+
+- **A most for the tables a reader keeps**, `--tables-kept`, 4,096 unless
+  told. Of the tables a reader found through the catalog, those asked about
+  longest ago are let go of past that number, each when no question holds
+  it; the tables it was started with are not counted and not let go of. Its
+  log says when that first happens. A question about one that was let go of
+  finds it in the catalog again, at the version it has by then, and pays
+  what the first question about any table pays: with the table in an object
+  store, 46 ms for a `count(*)` that takes 0.35 ms of a table that is held,
+  72 to 77 ms for one row, and on a local disk half a millisecond. While the
+  catalog cannot be asked it is read as it was when it was let go of, as a
+  table that was kept is. `siglake_query_tables_kept`, `_tables_kept_limit`
+  and `_tables_let_go` count them, as `/stats` does. 0: any number.
+- **And a most for what they take**, `--tables-kept-mib`, one part in 32 of
+  the memory the reader may use unless told, 256 MiB of 8 GiB: a table of
+  many files takes more than one of few. What is counted is what a table
+  holds of itself, its list of files and the directories and tallies of its
+  term packs with it, and not what `--metadata-cache-mb` counts already.
+  4,096 tables of 40 files count as 310 MiB and were measured to take 306.
+  Past it tables are let go of as past `--tables-kept`, but never the
+  sixteen asked about last. It is taken off what a reader with a catalog
+  gives its questions: 2,840 MiB of 8 GiB where it was 2,968.
+  `siglake_query_tables_kept_bytes` and `_tables_kept_bytes_limit` say both.
+  Not counted is what the reader keeps of the files named in the gathered
+  manifests it has read, some 250 bytes a file: of a table of 200 files in
+  one gathered manifest, 248 bytes a file, where 161 a file were counted of
+  it. So where tables are few and of many files they may hold up to about
+  one and a half times the setting beyond it, some 390 MiB at 8 GiB.
+  With both settings 0 every table is kept, as before.
+
+### Changed
+
+- **A token of some workspaces is refused a plan that reads what the reader
+  does not know.** What a question reads is looked at by name and again in
+  its plan. A source of rows in the plan that was neither a table of the
+  reader's nor one that reads nothing of anyone's was let through; it is
+  refused now (403). No question was found that has one: what SQL can name
+  beside the reader's tables is `generate_series` and `range`, `VALUES`
+  and a question's own parts, which are answered as before.
+
+- **The index of a merge of many files is made in less time, and that of
+  hundreds of files of rows rich in words of their own in a quarter to a
+  twelfth of it: its next term comes from a heap of its sources.** A merge
+  makes its file's index from its sources' indexes, term by term in their
+  order, each term with its rows in every source that has it. For each
+  term it looked at every source three times over: for the least term any
+  of them was at, for what is long of that term and is asked of the store
+  before any of it is waited for, and for the term's rows. So the index's
+  part of a merge took time by its terms times its sources, and a table of
+  many small files paid it most. The sources' row groups are now kept in a
+  heap by the term each is at. The row groups that hold the next term hang
+  together from its top, and are found there with a look at no others but
+  those next below them, but for the stretches said below. Two terms are
+  told apart in the heap by their first sixteen bytes and their length
+  where those say it, as two words are. The attributes of one map begin
+  with sixteen bytes or more of its name, so two of them are read to be
+  told apart, as the walk read them; and so are two values of one column
+  wherever sixteen bytes do not reach to where they differ.
+
+  The index's part of a merge alone, which is one thread's work, by the
+  clock, before and now. Of made-up rows of 64 words each that no other
+  row has:
+
+  | files | rows a file | a word | before | now | for a term, before | now |
+  |---|---|---|---|---|---|---|
+  | 300 | 1,000 | sixteen hex digits | 27.2 s | 5.1 s | 1.42 µs | 0.27 µs |
+  | 300 | 1,000 | thirty-two | 30.1 s | 7.6 s | 1.57 µs | 0.40 µs |
+  | 738 | 500 | sixteen | 84.0 s | 6.8 s | 3.55 µs | 0.29 µs |
+  | 738 | 500 | thirty-two | 88.6 s | 9.9 s | 3.75 µs | 0.42 µs |
+
+  And of logs, the files of one worker as ingest writes them, 556,000 rows
+  a file of Hippodrome's records and 524,000 of the hard corpus's, in ms:
+
+  | files | Hippodrome's, before | now | the hard corpus's, before | now |
+  |---|---|---|---|---|
+  | 2 | 121.5 | 122.8 | 197.8 | 198.0 |
+  | 4 | 244.5 | 246.8 | 370.2 | 372.0 |
+  | 8 | 517.4 | 497.3 | 738.2 | 716.7 |
+  | 12 | 818.6 | 743.4 | 1,140.1 | 1,065.4 |
+  | 18 | 1,306.2 | 1,114.3 | 1,761.1 | 1,571.9 |
+  | 32 | 2,596.6 | 1,960.7 | 3,383.0 | 2,749.4 |
+
+  Each figure of logs is the mean of six merges, the program before and
+  the program now by turns; of the made-up rows it is one merge before and
+  the mean of two now. The thread's processor time is within 1 % of the
+  clock's from eight files up, as it is for the made-up rows, and up to
+  3 % under it for two and four. A merge behind ingest takes ten to twelve
+  commits' files, or those of fewer commits once they hold ten million
+  rows, which is about eighteen of these files: its index takes 7 to 9 %
+  less time for twelve of them and 11 to 15 % less for eighteen. Of such a
+  merge's terms 97 to 98 % are in one file alone and under 1 % in every
+  file.
+
+  A merge of fewer than eight row groups looks at every one of them for
+  every term, as it did: so few are walked in less time than a heap of them
+  is kept, by 1.5 to 2.7 % for two files. A merge of a few old files into
+  one of forty million rows is such a merge, and takes what it took, to
+  within 1 %. And where three in four of the row groups that are not past
+  their last term hold one term after another, a heap's merge looks at
+  every row group for the next as well, those past their last term with
+  the others, and reads each term whole, until a term comes that fewer
+  hold. What is left of a merge once one row group alone has terms is
+  found so too: every row group is looked at for each of those terms,
+  once where the walk looked three times.
+
+  Files of metric data points are the nearest to that of the tables
+  measured: they hold the same series' attribute values, few terms with
+  very many rows each. Of one worker's files of the hard metrics as ingest
+  writes them, 530,000 points a file, 6 to 24 % of the terms of eight to 32
+  files are in every one of them and a term is in 4.4 to 7.3 of them; of
+  merged files of ten million points, 4 to 18 % and 3.1 to 4.2. A walk and a
+  heap take the same time for the index's part of a merge of either, to
+  within 1 % at every number of files from eight to 32: its time is its
+  rows'. By what the programs say of their own merges, the index of 33
+  files of nine million made-up points took 0.251 s before and 0.254 now.
+  What the heap costs at the most is where every source holds every term
+  and a term has a row or so in each: the index of files made up so took
+  0.9 % longer than before with 8 of them and 2.0 % with 32.
+
+  The merged index is the same byte for byte, and the store is asked for
+  the same bytes in the same order: nothing of a file or of a question
+  changes.
+
+- **The newest rows in an order that is settled are found without reading
+  the others.** `order by timestamp desc, span_id limit 100` read every
+  row the conditions left, where `order by timestamp desc limit 100` reads
+  those of a few row groups. Both now do. The newest 100 of a billion rows
+  in an object store, asked again and again of a reader with 16
+  processors, take 75 to 100 ms where they took 260 to 270, and about 70
+  by the time alone. Three kinds of list are slower by what it takes to
+  look at the newest first, as a list by the time alone is: one whose
+  conditions leave some thousands of rows (24 ms for 19), one of few
+  columns or of rows spread over every file, which are read as quickly
+  whole (8.4 ms for 6.3, 26 for 24), and one whose conditions no row holds
+  (13.5 ms for 9.8; asked first of a reader just started, about 200 ms for
+  110, and 8 requests to the store more). `--no-newest-first` is the way
+  back, for lists by the time alone with them.
+- **`map_keys(log_attributes)` reads the keys of a map and not its
+  values**, where a question takes nothing else of the map: in a join by
+  an equality too, and not above a window of an aggregate, an `unnest` of
+  another column or a join by no equality.
+
+- **A page of a data file that carries a checksum is held to it**: a
+  question that reads one whose bytes are others fails, where it could be
+  answered from them. No writer of this program gives its files any yet, so
+  nothing is compared of them and no question takes longer.
+
+- **A column that a filter would write out long is made first and then asked**
+  (`--max-filter-parts`, 1,000 parts unless told). `with`s that clean a column
+  one upon another (`case when a = '' then null else a end`,
+  `coalesce(nullif(a, 'x'), 'none')`, a `case` of twenty `when`s) and are then
+  filtered, joined or ordered by it, or asked for its `max`, were written out
+  by that filter at two to twenty times the length for each step, for every
+  file anew. Ten such steps ended a reader of 8 GiB, and of a `case` of twenty
+  `when`s two were all that 1.0.2 let through. 498 steps of the first are
+  answered now in 0.3 s, 223 of the second in 0.1 s and 212 of the third in
+  0.5 s. What it costs is that the files' own figures, and reading the other
+  columns only where the first holds, are of no use to what is asked of such a
+  column.
+- **A question over many files is planned sooner.** 1.0.2 took some microsecond
+  longer than 1.0.1 for each file in a question's range (`max(body)` over 4,096
+  files 12.2 ms where it took 7.8), for what a question says of the bytes it is
+  planned to read, and for what is held of its files being listed at the end of
+  the one before. The bytes are said from what is found once in each file, and
+  files whose footers are held are gone through many to a task. The same takes
+  3.1 ms, the newest ten rows 4.6 where 1.0.2 took 14.9 and 1.0.1 10.5, and a
+  count of the rows with a word 5.7 where they took 8.0 and 6.3. A question
+  over few of a table's files is planned in the time of those few, as before.
+- **Steps that double are planned quickly.** Six and eight steps of `case when
+  a > 1 then a + 1 else a end` over a table of two files, asked for the least,
+  took 26 and 348 ms to plan in 1.0.2 and 21 and 277 in 1.0.1. They take 1.6
+  and 2.0 ms.
+- **A long `or`, or `and`, is planned in halves.** Twice as many terms took
+  four times as long: 1,000 of `coalesce(log_attributes['k'], '') = 'x'` took
+  2.2 s to plan and 1,000 of `coalesce(log_attributes['k'],
+  resource_attributes['k']) = 'x'` 3.5, and 1,996 of either were refused. 1,000
+  take 0.2 and 0.3 s now and 1,996 take 0.6 and 0.8 s, and 1,996 of
+  `coalesce(severity_text, '') = 'x'` 0.1 where they took 4.5. Some 2,000 terms
+  are the most of any, for how deep they stand and no longer for what they
+  take. A list, `a in ('x', 'y')`, takes less than 0.1 s and is still the
+  better way to ask.
+- **The making of a plan is given up when nobody waits for it**: when the
+  question's time is over, its asker has gone or it is given up for memory. It
+  went on to its end before, on a thread that answers questions, and as many
+  such as a reader has threads had it answer nobody. It now ends between two
+  of its steps, and what takes more than about a tenth of a second to plan is
+  planned beside those threads. One step is still not ended: of nine questions
+  made to plan for one second to hours with every bound lifted, three were in
+  one that was at work 40 s after they were given up. Others were answered
+  meanwhile, in 0.14 s at the most.
+- **A question that reads a large table in many places holds less**, and is
+  planned sooner. What is read, a row group at a time, was in a plan three
+  times as it was made, some 2 kB for each row group of each scan, and is there
+  once: a `union all` of 400 `select`s over a table of 20,409 row groups takes
+  6.3 GiB and 10 s to plan with every bound lifted, where it took 16.4 GiB and
+  17 s. As a question ran, each took up to 7 kB more, for figures that only
+  `explain analyze` shows. They are held for 256 at a time: 400 `select`s over
+  a table of 4,000 row groups held 14.7 GiB and hold 3.8, in 12 s where they
+  took 19 s. `explain verbose` shows a stand-in for the files of a scan of more
+  than 256 until `RowGroupsNamed`.
+
+- **A step that is about to make more than the reader has memory for is
+  refused before it makes it.** Until now what a step makes in one go was
+  counted, if it was, once it was there, and one question ended a reader of 8
+  GiB with every other question it was answering. Three ways were named in
+  1.0.2's "Not in it yet"; each ended such a reader in every run or nearly,
+  and 1.0.0 and 1.0.1 as well. By default each of the three is refused now, in
+  ten askings of ten, and the reader answers the next question:
+  - *A function told to make much*, or that makes many times what it is given:
+    `repeat`, `lpad`, `rpad`, `range`, `generate_series`, `array_repeat`,
+    `array_resize`, `make_array`, `concat`, `concat_ws`, `overlay`,
+    `array_concat`, `array_append`, `array_prepend`, `array_to_string`,
+    `encode`, `replace`, `regexp_replace` and `translate`. How much it will be
+    is reckoned from what the function is given, and of a constant from how
+    often a plan was seen to hold one; of one in a branch of a `case`, for the
+    rows that take that branch, unless a condition of the `case` calls one of
+    these. `a || b` is reckoned so only in a question that also calls one of
+    these or writes out a text of 64 KiB or more. One value of
+    more than a fifth of the reader's memory is refused as the asker's (400;
+    `--longest-value-mib`), and what the reader has not left at that moment is
+    refused for memory (507). Of 546 questions made to take much, 320 ended a
+    reader of 8 GiB of 1.0.2, each asked once and alone. Asked three times over,
+    one of them ended it now, once: it is the first under "Not in it yet".
+  - *Very many made columns*: `select severity_number + 0 as c0,
+    severity_number + 1 as c1, ...` of 5,000 such. A step that makes much of
+    each row is given fewer rows at a time, as many as it makes 32 MiB of
+    (`--batch-text-mib`), and fewer on many threads. Nothing is copied for it.
+  - *Texts gathered* by `string_agg` and `array_agg`, in a grouping or over a
+    window: a table joined with itself by a column of one value, with the other
+    side's texts gathered. What each batch adds is asked for before it is
+    gathered, and with it what handing it all on will take.
+
+  What it costs:
+  - A question that makes more than some 48 MB of constants, on a reader of 8
+    GiB, is refused (507), where up to 1.7 GB were answered with 6.4 GiB held:
+    `length(repeat('x', 1500000000))`. A plan was seen to hold one 160 times
+    over where an aggregate by a key is of it, and 5 to 12 times in a condition
+    or a column, and where it stands is not known as it is made. So they may
+    come to a 160th of what the reader has left of `--memory-full-mib`. On a
+    reader with `--peers` it is half of that, some 24 MB of 8 GiB, for a
+    question of one table that could be asked in parts, whether or not a peer
+    is then asked: it is planned twice there, and what each plan makes is
+    counted. A question of two tables or of none is planned once, and has room
+    for as much as without `--peers`. In `explain` what is past the first MiB
+    of them stands as it was written.
+  - Rows of which a step makes so much that it is given few of them at a time
+    are made on fewer threads at once where the reader has not ten times that
+    left; and a step that makes one text or list of more than some 760 MB of a
+    row is refused, as in `select count(*) from (select unnest(range(0,
+    200000000)))`, which was answered in 30 s with 7.4 GiB held.
+  - `string_agg` and `array_agg` are refused once what they hold, and what it
+    takes to hand it on, are more than the reader has. On one of 8 GiB with
+    nothing else to do up to 1 GiB of texts gathered take as long as they did,
+    and 1.5 GiB 0.55 to 0.8 s for 0.3 to 0.5, for the parts of the grouping wait
+    for each other's room there. From about there on some are refused that were
+    answered: 1.2 GiB of a table's texts in three groups 3 times of 100 (on an
+    earlier build of these changes; the later ones do not touch how texts are
+    gathered). Of 2 GiB more are, and all from 2.5 GiB on. 1.0.2 answered `array_agg` of 2 GiB,
+    and was ended by `string_agg` of 2 GiB and by most that gathered more.
+  - A question that makes a long text of each of very many rows and keeps a
+    number of it, as `max(length(repeat(body, 200000)))` over every row, ended
+    the reader in 2 s. It is given a few rows at a time now, holds 0.9 GiB, and
+    goes on to its time limit (504, `--max-seconds`), for what it asks is
+    terabytes of copying.
+  - Of 36 questions over 200,000 rows, each asked 41 times of either release and
+    in both orders, 29 took as long as they did to within 4 in 100, and two were
+    faster by 13. The length of a `repeat` and three distinct counts took 4 to 7
+    in 100 longer (0.1 to 1.1 ms), and a window by trace id 3 to 5. A text of 2
+    MB that is written in the question and cut anew for each row (`left('...',
+    severity_number)`) took 0.46 s for 0.26.
+  - A long text written out in a branch of a `case` is counted beside every
+    row, whether its branch is taken or not, and the rows are given a few at a
+    time: `max(length(case when severity_number > 100 then repeat('x', 1000000)
+    else body end))`, whose branch no row takes, took 0.14 s for 0.024. A call
+    there, as `repeat(body, 100000)`, is reckoned for the rows that take it.
+    To find them each condition before it is worked out of the rows in hand,
+    and again as the rows are made: some three times over. With
+    `regexp_count(body, '[aeiou][^aeiou]+[aeiou]') > 0` as the condition of
+    `repeat(body, 100)`, over 40,000 texts of 14.5 KB, the question took 2.4 s,
+    where with the call reckoned for every row it took 1.2; 1.0.2 was ended by
+    it.
+  - `replace` of one letter by more than one looks once more at each byte of
+    the texts: `count(*)` of rows `where replace(body, 'a', 'bb') like '%bbc%'`
+    over 40,000 texts of 14.5 KB took 0.98 s for 0.90. Where what is put in is
+    no longer than what it is put for, and of `regexp_replace` where it is no
+    longer than the least the pattern finds, nothing is looked at; other forms
+    of either are looked at row by row.
+
+  How much room is asked for the copies of a long text, ten times what a step
+  makes of its rows and 160 times a constant, was set in a second try. What it
+  was to hold was written down before either: none of 17 questions of long texts
+  to end a reader of 8 GiB in ten askings each, neither of two in thirty, and
+  none of the 546 in three. With 3 and 12 times, four of the 17 ended it, two of
+  them every time. With 10 and 160 none of the 17 did in 170 askings; one of the
+  two did in 2 of 30, and the same one once among the 546, which misses the
+  mark and is named below. Of 27 more questions, written after the numbers were
+  set, 18 ended 1.0.2 both times they were asked, and one ended this once in 135
+  askings.
+
+  A refusal says what "was to make" how many MiB, and
+  `siglake_query_memory_steps_refused` at `/metrics` counts them. `0` for
+  `--memory-full-mib` turns all of it off but for the longest value.
+
+- **Counts of different values, groupings by a column of tens of millions of
+  them, and windows over as many partitions no longer end a reader.** Asked
+  alone, the first of these ended one of 8 GiB in 28 of 30 runs and the others
+  in every one. 1.0.2 has them all. 1.0.1 has the first two, and was not asked
+  the others:
+  - `select severity_text, count(distinct body), count(distinct trace_id) from
+    logs where ... group by 1` over 31 of 125 million rows is answered now in 57
+    of 60 askings, in 3 s with 7 GiB held, and refused (507) in the others. Over
+    44 million and more it is refused.
+  - `select count(distinct trace_id), count(distinct span_id) from logs` over
+    all 125 million is answered, in 6.4 s with 5 GiB held.
+  - `select count(distinct span_id) from logs` over as many, all different, is
+    refused; it is answered over 112 million, as it was.
+  - `count(*) over (partition by span_id)` over 24 million is refused; it is
+    answered over 19 million, as it was.
+
+  What a grouping hands on from one of its steps to the next, the table it finds
+  its groups by, and the rows a window keeps are asked for now before they are
+  made, and the parts of one grouping take turns where there is not room for all
+  of them at once. Different ids and texts are held in a set of our own, of 31
+  to 62 bytes for an id of 16, where it was some 150. `array_agg(distinct ...)`
+  of two columns over 25 million rows, answered in two of three runs before with
+  7.5 GiB held, is refused. Two distinct counts of 200,000 texts, all different
+  and with no group, take 4 to 5 in 100 longer (1.4 ms), and of ids 12 to 15 in
+  100 less.
+
+- **A question refused for the memory that others hold can wait for it**, where
+  the reader is told how many may (`--memory-waiting`; 0, and so none, unless
+  given). It gives back what it has, holds nothing while it waits, and is begun
+  again in its turn, for `--memory-wait-ms` at the most (10 seconds). Together
+  with `--memory-high-mib` at the value of `--memory-full-mib` it had a reader
+  of 8 GiB on 16 threads give 1.6 to 98 times the heavy answers it gave under
+  five of six loads, none of the sixth as before, and 1.6 to 8 times the short
+  ones beside them. It is no default: on 4 GiB and 8 threads more than 1 of 100
+  short questions were refused with it in four of the six, which was the bound.
+  It is to be tried, and not recommended: a question that is begun again and
+  refused a second time waits until `--memory-wait-ms` is over and is then
+  refused, even when nothing else holds memory. These figures were measured with
+  that fault in, and it is not known whether they change once it is mended.
+  "What a reader holds" in docs/running.md has every figure, for which readers
+  the two are to be tried, and what they cost.
+- **A server with a log puts what its merges set aside on the disk of its
+  log.** A merge puts parts of an index by on a scratch disk
+  (`--scratch-dir`), and in every release until now a server not told where
+  put them in the system's place for temporary files. Where that is held in
+  memory, as `/tmp` is on many systems and in many containers, it is memory
+  the container is charged for, and the server counted none of it: one of four
+  workers in 3 GiB, sent long stack traces as fast as it took them (two tables
+  of logs and one of traces), was ended after 64.5 s. Now `siglake ingest`
+  with a log puts them in `merge-scratch` in the log's directory (`--wal-dir`)
+  unless told otherwise. The same load went on for its three minutes twice, at
+  2,304 and 2,337 MiB, and so did three tables of logs, traces and metrics of
+  mixed kinds, at 2,308 MiB both times. What a merge puts by there is counted
+  as memory all the same, as where it is held in memory. Folds put by there
+  too: up to 8 GiB, or half of that disk where that is less
+  (`--merge-fold-room-mib`). What merges and folds put by on the log's disk
+  leaves the log the room it may still come to, and for its segments in no
+  batch yet what the server holds of requests before they wait (the MiB it
+  says for `--max-segments`) or a sixteenth of what the disk had for the log
+  at the start, whichever is more, and what the workers' open batches may hold
+  (`--batch-mb` for each): a log that cannot be written ends the server. A
+  merge that would need more there holds it in memory, counted in the new
+  `siglake_merges_put_by_in_memory`, and a fold takes three quarters of what
+  is left at the most, or waits. The room is less by all the log may still
+  come to, so it is merges of large indexes that are held in memory, and long
+  before the log is full: on a log's disk of 16 GiB the first was after about
+  a minute, when some 1,100 MiB of the log's 7,559 were behind rows not yet
+  committed. Those take the process past its target: in 4 GiB, its log on a
+  disk of 4 GiB, the load below held 3,683 to 3,837 MiB for a target of 2,944,
+  three times of three, and every row was there once. On a log's disk of 16
+  GiB, five tables sent rows of 2,400 bytes as fast as they were taken, their
+  late rows folded, and one table's commits refused for 300 s: the log came to
+  its bound, the disk to 8,243 MiB used at the most of the 15,120 it had, 22
+  merges held in memory what they would have put by, the process 12,387 MiB at
+  the most for a target of 12,160, and every row was there once. A
+  `--max-uncommitted-mb` at or past what that disk has free leaves them no
+  room there at all; what it is told nothing is in the next entry. A small
+  disk under many workers leaves them none either: what is kept for the
+  batches is the most they may hold, `--batch-mb` for each worker (told
+  nothing, 512 MiB, or a seventh of the memory for each worker where that is
+  less). With the defaults merges and folds have no room where the log's disk
+  had no more for it at the start than twice the batches and the requests
+  together: for sixteen workers in 48 GiB 7,008 and 1,536 MiB, so 17,088 MiB;
+  and with three processors or more, of 3.5 GiB of memory or more each, 1,216
+  MiB for each processor. Every merge that puts parts by then holds them in
+  memory, and every fold waits, for as long as the server runs, unless other
+  data makes way on that disk. With those sixteen workers and the log on an
+  empty disk of 16 GiB, the same five tables, one table's commits refused for
+  60 s, had 41 merges of 41 held in memory, the process 33,452 MiB at the most
+  for a target of 36,608; with nothing kept for the batches and half of the
+  disk's size for the log it was 4 of 35, and 30,726 MiB; every row was there
+  once both times. On the disk of 4 GiB above the batches of eight workers are
+  584 MiB, and 20 merges were held in memory each time, where with nothing
+  kept for them it was 4 (one run). What gives merges and folds room is
+  `--scratch-dir` on another disk, or a log's disk with room to spare.
+  **Open:** the log behind open batches is not counted, so the most it could
+  be is kept in its place. The compactor, and a server without a log, put them
+  where they did; `--scratch-dir none` holds them in memory.
+- **Told nothing, a server's log is bounded by half of what its disk has for
+  it at the start, not by half of the disk's size.** In 1.0.2 and before,
+  `--max-uncommitted-mb` told nothing was half of the size of the log's disk,
+  whatever else was on it. Where other data fills that disk past half, that is
+  more than is free: while commits were refused the log could fill the disk
+  before any request was answered 429, and a log that cannot be written ends
+  the server. On a disk of 16 GiB filled to 74% by other data (4,148 MiB free,
+  the bound 7,977 MiB), three tables sent rows as fast as they were taken and
+  one table's commits were refused: the log filled the disk 20 s into the
+  refusal and the server ended. Now the bound told nothing is half of what is
+  free on the log's disk when the server starts and of what the log's
+  directory holds already (but for what merges put by in it), and the line at
+  the start says the three figures ("may have 2074 MiB of the log behind them:
+  half of the 4148 MiB its disk has for it, 4148 free and 0 of the log's
+  own"). On the same disk and load the log came to that bound and requests
+  were answered 429, at least 1,372 MiB of the disk stayed free, the server
+  lived and every row was there once. What merges and folds leave the log on
+  its disk keeps a sixteenth of that same figure, not of the size: on a disk
+  of 256 GiB filled to 74% by other data, the load of five tables above held 2
+  merges in memory where half of the size held 94, the first after about six
+  minutes with some 11 GiB of the log behind rows not yet committed, and a
+  thousand million rows of a hard log corpus none where half of the size held
+  45; every row was there each time. On the 16 GiB disk 23 merges were held in
+  memory. This changes the bound of a server whose log shares its disk with
+  other data; on a disk of its own it is a little less than it was, by what
+  the file system keeps for itself (7,559 MiB on a disk of 16 GiB, where half
+  of the size is 7,977). **So while commits cannot be made a server that is
+  told nothing may answer 429 sooner than 1.0.2 did.** That release took rows
+  until half of the disk's size was behind rows not yet committed, where the
+  disk had as much free: on a disk of 1,000 GB with 550 free at the start and
+  nothing in the log, 500 GB, and now it is 275. To go on for longer through
+  an outage, tell `--max-uncommitted-mb` more, but less than the log's disk
+  will have free; merges and folds have that much less room beside the log.
+  The figure is taken at the start and does not follow what other data does
+  afterwards: where that may grow, give the log a disk of its own, or tell
+  `--max-uncommitted-mb` under half of what will be free. Neither by itself
+  keeps merges from holding in memory what they would have put by: that takes
+  a `--scratch-dir` on another disk, or a log's disk with room to spare (the
+  entry before). A bound that is told stays as told.
+- **A server that is told to stop says what it waits for, and begins no
+  merge.** A stop waits for the merge a table has under way, which takes
+  seconds and for rows whose words are mostly their own minutes, and in
+  every release until now nothing in the log said so: a server that was
+  told to stop and did not was taken for one that hangs. The table's
+  committer also planned once more after its last commit, so a stop could
+  begin the merge it then waited for. Now none is begun from the moment the
+  server is told; what it would have taken is planned again when the table is
+  next open. A stop that takes more than two seconds says what it waits for,
+  then and every ten seconds, a table that waits for its merges says so by
+  name and when they have ended, and the log ends with how long the stop
+  took ("Stopping and starting again" in docs/running.md).
+
+### Fixed
+
+- An answer of rows without columns (`select from logs limit 3`) that was
+  asked for as an Arrow stream failed at its first rows, so that what was
+  sent ended short. It is whole. As a Parquet file it is refused as before,
+  in words that say why.
+
+- **A reader that is asked about many workspaces stays as quick.** Every
+  question read the counters of every table its reader knew, as it began and
+  as it ended, and a reader knew every table it was ever asked about. A
+  question now counts what it does on the tables it reads and on no other,
+  and tables asked about long ago are let go of (`--tables-kept`, above).
+  One asker, each workspace's three tables asked about once, on 16 cores:
+
+  | workspaces asked about | `select 1` | one row of a small table | memory held |
+  |---|---|---|---|
+  | 1 | 0.14 ms | 0.34 ms | 82 MiB |
+  | 16,380, before | 851 ms | 987 ms | 4.0 GiB, 14.5 GiB at the most |
+  | 16,380 | 0.16 ms | 0.40 ms | 407 MiB |
+  | 16,380, all of them kept | 0.15 ms | 0.37 ms | 3.1 GiB |
+
+  A table held is some 81 KiB with three rows in it, so 4,096 of them are
+  some 325 MiB. The memory of the tables a question reads is still its own
+  matter: a list of a million files is held whole for as long as its table
+  is. 1.0.0, 1.0.1 and 1.0.2 have the fault.
+- **`--dictionary-cache-mb` is of all tables together, as it says.** Each
+  table a reader read kept that much for itself (256 MiB unless told), so a
+  reader of many could hold many times what it was told, and counted it once
+  in what it leaves for questions. So in every release that reads more than
+  one table. What is counted of a block is now what it takes in memory, with
+  what it is known by, and not its bytes alone: of the small blocks of small
+  files a reader held twice what it was told. And the blocks of a table that
+  is let go of go with it.
+- **The first question about a table found through the catalog waits for no
+  connection of its own.** The tables of a bucket share a client of the
+  store: a first `count(*)` took 46 to 47 ms where it took 54 to 55, and the
+  first row of a table 92 ms where it took 101.
+- **Upkeep deletes nothing by a list of files that has no sum, and nothing
+  that the store does not bear out.** Beside a version of a table lies the
+  list of its files, and beside each gathered manifest the list of what it
+  names. Up to 1.0.2 such a list was stored without a sum of what it says.
+  **One changed bit in one can name another file, and upkeep of 1.0.0, 1.0.1
+  and 1.0.2 then deletes the file that is no longer named, the only copy of
+  its rows; the next commit writes the mistake on into the table's next
+  list.** Not every bit does it, and an object store keeps sums of its own,
+  which a disk may not. What a reader made of such a list was seen too: a
+  file's smallest time was another, the file was passed over, and a count
+  over an hour came short with 200 and no word.
+  - The lists now end with a sum, four bytes, which every release of this
+    program compares. A list that fails its sum is as one that is not there,
+    and the manifests are read. It is said in the log and counted
+    (`siglake_query_file_lists_passed_over` of a reader,
+    `siglake_file_lists_passed_over` of a server or a compactor), and so is
+    a list that does not count the rows it says, where it failed the
+    question (500).
+  - A list without a sum is not taken at its word where files are deleted or
+    the next list is written: upkeep, a writer and a merge read the table's
+    manifests as well, once, and write the list again with a sum. A
+    manifest has no sum either, so where the two do not say the same the
+    files they differ in are looked at in the store, their sizes and their
+    own footers, and the one that is right is gone by. Where that does not
+    tell, the list is gone by as before, none is written with a sum, no
+    manifest is gathered with others, and nothing is deleted for want of a
+    name that the manifest says. A reader still goes by a list without a sum.
+  - Before upkeep deletes anything of a table it holds the versions it goes
+    by against a listing of the store: every data file, index and manifest
+    that one names is there, at its size, and named once. Where that is not
+    so, or a name leads outside the table's own place, the table is damaged:
+    upkeep deletes nothing of it and ends with the name, at every look until
+    it is seen to, and such a name is gathered into no new list. So a
+    changed bit of a manifest, of the list of them or of a version's
+    metadata, none of which has a sum, costs no data file either.
+  - Settled commits are listed again in fewer manifests by what their own
+    manifests say. One that says other files of itself than the table's list
+    does, or other sizes, rows or times of them, is damaged: up to 1.0.2 its
+    word went into the table's next list, and upkeep deleted the file that
+    was no longer named; or the count of rows did not come out, and no
+    commit of the table was gathered from then on. It is now left out and
+    the others are gathered. The log names it and what it says, and it is
+    counted with the lists passed over. Questions go by the list as before.
+    What to do is under "A damaged manifest" in docs/running.md.
+  - **What to do**: move what runs a table's upkeep to this release first,
+    the compactor or the server that keeps it. The lists are then written
+    again at its first look, ten minutes after its start unless told
+    otherwise. For a table that no program keeps, run `siglake file-list` or
+    `siglake upkeep` on it once. Until then nothing deletes by its lists but
+    an upkeep of an earlier release. Writers and readers may be moved in any
+    order ([Moving to 1.0.3](docs/running.md#moving-to-103)).
+- **A table whose newest metadata file is lost is not gone on from as if its
+  last commit had not been.** Of a table without a catalog, a server, a merge
+  and upkeep took the version before for the newest, though the table's hint
+  and its newest list named a later one: the next commit took the lost
+  version's name, its rows were out of the table with no word, and upkeep
+  deleted their files a day later. All of them now refuse the table and say
+  which file is missing. Rows that a running server has taken stay in its
+  log until the file is back. Where it is lost for good, `siglake file-list
+  --go-on-from <version>` goes on from the version it is told, with the table's
+  `--shape` and `--partition` where the words name them. A table in a catalog
+  never had the fault. So in every release.
+- **A merge no longer makes a file whose index says it holds no column.** What
+  an index holds is said at its file's end, in words no checksum is of. With
+  one bit of them changed in one of the files a merge takes, the merge ended
+  well, and the file it made was good for no question that goes by a column:
+  each was refused over the whole table from then on. Of the bits of those
+  words 886 in one small file did that, in 1.0.1 and 1.0.2 alike. The merge
+  is now refused before it writes anything, by the damaged index's name. A
+  server and a compactor go on with their other merges and try that one again
+  at longer and longer waits (`siglake_merge_failures`); the files stay as
+  they are, and a question the damaged one can answer is answered. Whatever
+  else a merge finds wrong with an index is said with its name too, where
+  only `siglake pack` did.
+- **A stored file is not believed about how much it holds.** Room was made
+  by the lengths and counts a file gives, before what follows was held to a
+  checksum, and by some that have none. Ten bytes in the place of a term
+  pack's tally asked for 3 GB, and one that said it had more sets than its
+  bytes can name for 512 GiB. The last bytes of a pack say where its
+  directory is: a changed bit there could have the whole pack read, or end
+  the question that asked for it in a panic (500; the reader went on, and
+  answered what needs no pack). A count is now held to the bytes that are
+  there, a length to what they can unpack to, and a place to where such a
+  thing lies, in a word index, the keys of a file, a term pack and its
+  tally, a list of files, and the header of a page of long texts. What does
+  not fit is refused as damaged, an index and a pack by the file's name.
+  Nothing that a release of this program wrote is. A tally whose sets would
+  take more than 128 MiB is made of fewer words, which takes a
+  `--tally-bytes` many times what a pack comes with. A question that a
+  damaged pack would answer is refused until the pack is made again
+  (`siglake pack`) or taken away (`siglake pack --remove`), as before.
+- **A question that fails by a damaged file says which.** A page that could
+  not be read was told as "Data corruption detected" or "Page CRC checksum
+  mismatch", and an index whose footer was not whole as "blob offset", with
+  no word of which of the table's files it was in. The answer (500) now
+  names it, and so does the reader's log, where nothing was said of a
+  question that failed: what failed one by no fault of its own is there in
+  the words its asker was told, once a minute at the most for the same
+  words.
+- **A zero in an attribute that is a double is found whichever sign it is
+  asked for with.** `0.0 = -0.0` is true, and an index lists the two apart:
+  where it answered (a resource's and a scope's attributes unless told
+  otherwise, every attribute of a data point, and a row's own with
+  `attributes` in `--index`), `['ratio'] = 0.0`, `= -0.0`, `= 0`, `in (0.0,
+  1.5)` and `between 0.0 and 0.0` found only the rows whose zero was written
+  with the sign asked for, with no word that others were left out. Both are
+  asked of the index now, which still answers by itself. Tables need not be
+  written again. 1.0.1 and 1.0.2 have the fault. Yash Verma found the fault and
+  sent its first mend.
+- **A question at fault is told so where it was told that the reader had
+  failed** (400 in the place of 500): `between` whose sides cannot be
+  compared, a stride of `array_slice` past what it takes, `nth_value(x, 0)`,
+  `min` and `max` of a map, a query in the place of a value in a row of
+  `values`, an answer in JSON with a map whose keys are no text, which is
+  given as before as an Arrow stream, CSV or Parquet, and times of a zone
+  that does not exist, as `from_unixtime(n, 'Europe/Pariss')` makes them,
+  in JSON or CSV. The words name the fault and mostly what to write instead.
+- **Questions that are in order are answered** where they were told that the
+  reader had failed: `map_entries` of a table's column of attributes; `lpad`
+  and `rpad` by a length below nothing, which is no text at all;
+  `levenshtein` of two texts of which one is `LargeUtf8`; and
+  `cast(cast(n as JSON) as bigint)` where rows are grouped or counted.
+  `cast(x as JSON)` is text, and an Arrow stream no longer says that it is
+  JSON.
+- **`lpad` and `rpad` no longer end the reader by a length of a column that
+  is past all measure.** `select count(lpad(body, severity_number *
+  1000000000000000, body)) from logs` ended it, over three rows as over a
+  million, since the room of all rows was asked for before any was looked at.
+  A length past 2,147,483,647 is the question's fault (400), before room is
+  asked for. Rows that come to more than 2 GiB together are taken a few at a
+  time and answered, as in `select count(lpad('x', 1000000 + value)) from
+  range(0, 5000)`; made in a `where`, a `having` or an `order by` they are not
+  taken so, and are refused for memory (507), before room is asked for. It is
+  bytes that are counted, whatever characters the text is padded with. Of a
+  text or a filling that is null, nothing is made and no length refused. So in
+  every release. Rows that come to less ask for what they make before they make
+  it, as the other calls that make much do ("A step that is about to make more
+  than the reader has memory for", above).
+
+- **`select severity_number / 4 as k, count(*) as n from logs where
+  severity_number / 4 = 4 group by 1` is answered.** Where rows were filtered
+  by an expression being equal to a value that stands in it, and then grouped
+  or sorted by the same, the question was refused with 400
+  (`SanityCheckPlan`), in every release.
+- **Rows sorted by what a condition holds equal to a value are not refused.**
+  `select coalesce(log_attributes['a'], log_attributes['b']) as k,
+  timestamp_ns as n from logs where ... and coalesce(log_attributes['a'],
+  log_attributes['b']) = 'x' order by k, n` could be refused with 400
+  (`SanityCheckPlan`), by what else its `where` asked, and was in every
+  release. So was a `group by` of two expressions that are each held equal to
+  a value, where the value of one stands in the other
+  (`severity_number % 7 = 5 and severity_number % 5 = 2`).
+- **A union of a table's column and one that a `coalesce` of an attribute
+  makes is grouped and made distinct.** `select x, count(*) as n from (select
+  service_name as x from logs union all select coalesce(log_attributes['k'],
+  'none') from logs) group by x` was refused with 500 in every release, for a
+  note that the one's column carries beside its type and the other's does not.
+
+- **A text laid out beside many rows no longer fails a question with 500.** A
+  constant of 100 MB beside 30 rows, as in `string_agg(repeat('x', 100000000),
+  '')`, or a text of 200 MB made of each of 20, came to more than the 2 GiB that
+  one column of a batch holds, and the question failed as by a fault of the
+  reader's. Such rows are taken a few at a time now, and the question is
+  answered. Where that cannot be, it is refused for memory (507): a list of 3 GB
+  in one row, or a text that long made of each row in a `where`. 1.0.2 has it.
+- **With `--spare-threads` an ordinary question is no longer forgotten until its
+  time is over.** A thread that was told to be spare went to sleep with what had
+  given way on it, and nothing else woke that. With 64 spare threads on a full
+  machine 23 of 81 questions waited so, and now none of 262. The setting stays
+  off unless it is given. 1.0.2 has it.
+- **A table whose files the store refuses no longer holds up the server's
+  other tables.** Files that a store refuses are tried until it takes them.
+  In every release until now they kept the places of the uploads, the
+  table's workers waited behind them with rows in hand, its requests filled
+  the memory for requests, and the clock that closes a thread's log segments
+  waited for its full queue. Two tables sent 40,000 records a second each
+  beside one that was sent as many as the server took came to 4,800 a second
+  each within a minute of the third's files being refused. Where a store pushed
+  back for one table's prefix alone (503), its uploads also had the turns the
+  bucket's uploads take then, for as long as each try goes on, and the others
+  had no file stored for half a minute at a time.
+  Now a table of which the store has taken nothing for five seconds is told
+  apart: its requests are answered 429 once files of a quarter of
+  `--max-uploads-mb` wait for the store (`--refused-uploads-mb`; 0 never to),
+  its uploads have turns of their own, and no table's log segments wait for
+  another's. From the first file of it that the store refuses, its workers
+  leave the last quarter of that room to the others. When the store takes
+  files again, all that was taken is committed, once ("When the store fails"
+  in docs/running.md). New in `/metrics`: `siglake_tables_refused_by_store`
+  and `siglake_refused_store`. **Open:** several tables refused at once still
+  take some of the others' pace. With ten tables of twelve refused for 90 s,
+  four workers in 8 GiB, the other two, sent 40,000 records a second each,
+  were answered 36,324 and 36,368 a second, never more than 5 s without new
+  rows; with five of seven, refused for 60 s, 37,949 and 38,082. A larger
+  room holds it, for memory: with `--max-uploads-mb 3072`, ten of twelve
+  refused, the two were answered 39,787 a second each, and the server held
+  7,538 MiB at the most, for 6,752 by default; five of seven, 39,877 each,
+  and 7,599 MiB for 6,306. And one
+  refused table sent rows that do not compress may still stall the others:
+  with eight workers in 8 GiB, once in four runs, the other two had no new
+  row for 50 s; told `--ingest-memory-mb 4096`, half of the memory, they went
+  on at their pace twice of two.
+- **What an ingest server holds is counted in one place, and its batches end
+  sooner where that is as much as it may hold.** In every release until now the
+  requests that wait, each table's batches, the files on their way to the store
+  and the merges were each held to a number of its own, and nothing held them
+  together. In a container of 3 GiB a server of one worker was ended by the
+  kernel 2 s after logs, traces and metrics were sent to it at full pace
+  together, and after 49 s of one busy table with twenty quiet ones beside it.
+  Now `--ingest-memory-mb` counts them together: three quarters of the memory
+  the process may use, less 16 MiB for each worker, unless told, and 0 for no
+  such bound. Where they come to more, a batch ends sooner, one waits for
+  another to be written, no more workers join for a table that has one, no file
+  is kept in memory for its merge, and a merge waits for up to ten seconds
+  for room, and then goes ahead: the number is a target, which the batches
+  give way to, and not a bound on the process. Told 2,288 MiB in 8 GiB, a
+  server of one worker sent rows of letters held 3.3 to 4.3 GiB of its own.
+  The allocator's own is counted with it, and given back while memory is
+  short; so is what merges put by where `--scratch-dir` is in memory, as `/tmp` is on
+  many systems, which a container is charged for and nothing counted. Both
+  loads go on for as long as they are sent (two minutes here), with one, two,
+  four and sixteen workers in the 3 GiB, and every row is there once ("An
+  ingest server in a small container" in docs/running.md). **Open:** loads
+  that a server in 3 GiB is still ended by at the default: rows of 900 letters
+  at random, which do not compress, with one, two, four and sixteen workers,
+  within a second; text of base64 with two workers, once of two; and 200
+  tables sent a request a second each, as 1.0.2 is, also in 6 GiB. And the
+  log such a load leaves may end the server again at each start, as it ends
+  1.0.2: what a start reads back is in no count. Of three such logs, of
+  twelve and of 200 tables, two ended a server started on them in the same
+  3 GiB, after 0.49 and 1.24 s, and the third came up, once, 36 MiB under
+  its limit; in 4 GiB each came up, every row there once after 10.1 to
+  10.9 s, at 3,424 to 3,559 MiB ("What a start holds" in docs/running.md).
+  `--ingest-memory-mb 1536` (half of the memory) holds all but the last with
+  one, two and four workers, and 1024 (a third) the letters with sixteen, at
+  some cost to ordinary rows: 115,919, 153,274 and 152,874 rows a second of
+  logs, traces and metrics with two workers, for 153,893, 264,211 and 273,486,
+  and 172,079 of one busy table, for 188,010. Very many tables are spread over
+  servers (`--max-tables`): 60 went on in 3 GiB, 100 did not. And the bound
+  costs where there is memory to spare: eight workers in 16 GiB took one
+  table at 1,166,051 to 1,183,095 rows a second, where 1.0.2 took 1,346,816
+  to 1,367,381 (13 in 100 less); told `--ingest-memory-mb 0`, 1,347,296.
+  And 0 gives up the bound for all: each part of ingest is held only to its
+  own, as in 1.0.2, and in 3 GiB two workers told 0 were ended after 3.3 s
+  by logs, traces and metrics sent together, and after 95.5 s by one busy
+  table beside twenty quiet ones (1.0.2 after 1.0 and 47.5 s). New in
+  `/metrics`:
+  `siglake_memory_short`, `siglake_batches_held_bytes`,
+  `siglake_batches_cut_by_memory`, `siglake_batches_waiting`,
+  `siglake_batches_waited_ns`, `siglake_merge_need_bytes` and
+  `siglake_memory_given_back`.
+- **A merge, and a fold of late rows, says once what its sources say once.**
+  1.0.2 ends a row group of a batch's file where the different values of a
+  resource's or a scope's attributes fill a dictionary, and so says a long
+  value of each of many pods once in it. A merge put such row groups together
+  again until they were as many rows as a row group may be, and what came
+  after the first 8 MiB was written in every row, in this and every release
+  before: a million rows of 10,000 pods with 8,000 bytes each were 39.4 bytes
+  of file a row as they were taken and 88.8 once merged. Now a merge ends a
+  row group where the next of its sources' would have it keep more than that,
+  so a merged file has no more row groups than its sources had, and a fold
+  writes its files as a batch's are ("A request that is more than one file" in
+  docs/running.md). What reads many rows of such a file takes 0.4 to 0.7 of
+  the time, or as much; a busy reader asked for one pod's latest rows answers
+  2,033 questions a second for 3,224, since there are more row groups to look
+  in. A merge makes no file of more than 1,024 small row groups, and names one
+  of 512 or more full so that no merge takes it again, counting a row group
+  put together of several that it may end early as one more for each time
+  twice the strings its sources keep once come to what a row group keeps, and
+  no more than it is made of: sources that all say the same long strings make
+  one row group, and are counted as a few while the strings they share are
+  few. Where they share much the count is too high, and a file is named full
+  sooner than it need be: 600 sources that each kept the same 4 MB of strings,
+  as the batches of a steady fleet may, were counted as 578 row groups at the
+  most, made 12, and their file was named full and is merged no further. No
+  row is lost; such a table is left with more files, which a reader opens
+  each, than merges would make of it. 30 million rows of 50,000 pods with
+  16,000 bytes each, merged until nothing more was taken (`siglake merge
+  --target-rows 40000000`), were three files of 741, 956 and 235 small row
+  groups, and of 722, 973 and 56 again, the first two of each named full;
+  1.0.2 made one file of 112 and of 111 row groups, 130.7 and 125.5 bytes a
+  row for 31.7 and 30.1. A reader asked by sixteen at once counts one pod's
+  rows in such files 733 and 830 times a second, for 1,906 and 2,175 of
+  1.0.2's file, and answers every column of the latest 100 rows 593 and 405
+  times a second for 1 and 2. A file merged by an earlier release stays as it
+  is.
+- **A name that a request says once is held once until it is in the file.** In
+  the tables of logs, traces and metrics a batch kept a resource's and a
+  scope's attributes once, and copied into every row the service's name, the
+  scope's name and version, the addresses of their schemas and a metric's
+  description and unit: a scope's name of 126 KiB over 1,048,576 log records,
+  two megabytes sent, was 501 files of one commit and 50 s of a worker. These
+  are kept once now, as the attributes are (`--repeated-maps`, on by default),
+  and a row group ends where their different values fill a dictionary as it
+  does for those. That request is one file now, after 5 s of a processor, and
+  the server holds 0.4 GiB for 0.9; ordinary ones cost what they did, and read
+  as they did. A metric's name is still written in every row. **Open:** where
+  the rows of such a request have no time of their own, so that each has the
+  time the server took it at, all of them are the latest, and the question a
+  view of logs opens with, every column of the latest 100 rows, reads the one
+  row group they are on one thread: 16.07 s, for 0.04 s of the 502 files
+  1.0.2 made of them. 1.0.2 takes as long (16.28 s) where the 126 KiB are an
+  attribute of the resource, and so does this release (15.93 s). A reader's
+  `--max-seconds` bounds it: told 4, it answered 504 after 4.06 s. Rows with
+  a time each take 0.07 s.
+
+### Removed
+
+- **The events table of siglake 0.5** (`--shape events`), which 1.0.0, 1.0.1
+  and 1.0.2 could write and 1.0.2 said was deprecated: one table of logs with no
+  column of its own for a field. No reader of 1.0 has answered a question about
+  one; other programs that read Iceberg tables do, and go on to. A server, a
+  merge, a compactor, upkeep or a reader that is told to open one says that it
+  is an events table and that this release neither reads nor writes one, and
+  changes nothing of it or of its log. **If a server of yours writes one, then
+  before you upgrade it** let the old release store what is in its log: stop
+  it, and see that `--wal-dir` holds no segment. Then give the new one a
+  location for a table of logs and a log of its own. The rows that are there
+  stay in the old table, which nothing copies into the new one: read them with
+  another Iceberg reader, and keep the programs of 1.0.2 where its files are
+  still to be merged or dropped. It kept a few things that a table of logs does
+  not: how many attributes a sender says it dropped, a trace or span id of a
+  wrong length, whether a value was bytes or was there at all (a table of logs
+  has it as text), and where a record's time was taken from ("A request that is
+  more than one file" in docs/running.md).
+
+### Not in it yet
+
+- **A checksum of what a data file holds.** Parquet has a place for one in
+  the header of each page, and this program's writers leave it empty. A
+  changed bit in the store is mostly refused, as text that does not unpack,
+  but it can be another text or number, answered with 200 and no word: with
+  one bit of a page changed at a time, one time in four that anything was
+  noticed or changed. The same bit in a file's footer, which says the
+  smallest and largest value of a group of rows, was seen to change an
+  answer once in 2,500. An object store keeps sums of its own and gives back
+  what was put there; a disk may not. So in every release.
+- **A lost newest version whose hint had fallen behind.** Two writers at once
+  can leave the hint a version or two short, and then only the name of the
+  lost version's list says that there was one. Upkeep looks at that too and
+  refuses the table; a server, and a reader without a catalog, go on from
+  the version before.
+- **A sum of what a manifest and a version's metadata say.** A changed bit of
+  one deletes nothing any more (above), but it can still leave rows out of an
+  answer, or have the next commit begin from what it says, with no word.
+
+- **A bound on what plans hold.** A plan holds some 1 kB for each row group of
+  each scan in it, and what several hold together is not counted. The mark of
+  the reader's memory refuses what is too much (507): 200 `select`s in one
+  question over a table of 20,409 row groups, by a reader of 8 GiB.
+- **The scans of one question do not share what they know of a table**: each
+  names every row group for itself.
+- **An end to one step of planning.** One that has no end keeps a processor
+  and what it holds until the reader ends. None is known that is let through
+  at 3.
+- What is long to plan and not counted so: a `distinct` of 16,000 columns takes
+  6 s, and 8,000 aggregates with a filter each 3.4 s. A long expression that is
+  all a `select` asks for may take a third more than the setting says: a text
+  put together of 992 attributes takes 3.9 s at 3.
+
+- **A bound on all that questions take.** What can still end a reader is in
+  "What a question may take" in docs/sql-endpoint.md. Of what 1.0.2's list has
+  under this head, the first two entries are refused now but for these, which
+  1.0.2 has as well (the releases before it were not asked them):
+  - A grouping, a `union` or a distinct count by a long text that is made of
+    each row, as `count(distinct repeat(body || 'x', 100000))`: asked alone it
+    ended a reader of 8 GiB in 4 of 88 runs, and 1.0.2 in 23 of 31. Every thread
+    has a batch in hand when the question is refused, and ends that first.
+  - Steps that do not say what they are about to make: a sort, a join, `unnest`,
+    and `array_agg(distinct ...)` over a window. No question of these was found
+    that ends a reader of 8 GiB asked alone.
+  - Many questions at once that each take much as they begin. 24 askers of
+    `count(distinct body)` over 37 GB of texts ended a reader of 8 GiB in 10 of
+    41 runs of 45 s, and two such askers, with fifteen light ones beside, in 1
+    of 10 runs of a minute, where 1.0.2 was ended in 3 of 6; and 48 askers of
+    the different ones of 600 values of 3 MB in 3 of 35, where 1.0.2 was ended
+    by those in 5 of 5. Four askers of a table of 128,000 rows joined with
+    itself eight times ended one in 3 of 3 runs, within 0.7 s, where one asker
+    is answered in 0.5 s with 3.2 GiB held: that is what the joins hold as they
+    run. A reader of 4 GiB on 8 threads was ended by the first in 2 of 3 runs of
+    a minute, and by 26 mixed heavy questions in 1 of 3; 1.0.2 was not asked at
+    that size. Fewer questions at once (`--max-questions`) or a lower
+    `--memory-full-mib` is what there is against all of it.
+  - What a question that was given up still holds is counted as on its way back
+    for up to 0.4 s, and no other is given up for it meanwhile.
+  - A long text that is made of each row in a `where`, a `having` or an `order
+    by` is made of a whole batch, and is refused for memory (507) where fewer
+    rows would have fitted.
+- **With `--memory-waiting` a question refused a second time waits in vain**, as
+  is said above: the room it was given the first time is counted as taken still.
+  The setting is new and is off unless it is given.
+
 ## 1.0.2, 25 December 2026
 
 ### Moving from 1.0.1

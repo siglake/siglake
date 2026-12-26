@@ -19,13 +19,87 @@ Authorization: Bearer <token>        only where the reader has tokens
 | key | | |
 |---|---|---|
 | `query` | text, required | one SQL statement |
+| `values` | a list of texts, numbers, `true`, `false` and `null` | what the statement names as `$1`, `$2` and so on: [below](#values-beside-the-sql) |
 | `max_rows` | whole number, 0 or more | the most rows of the answer; the rest are left out and the answer says so |
 | `timeout_ms` | whole number above 0 | give the question up after this long |
 
 `max_rows` and `timeout_ms` take less than the reader gives, never more: a
 value above the reader's own is the reader's own. A key that is not one of
-the three is refused, and not passed over: a limit misspelt would be no
+the four is refused, and not passed over: a limit misspelt would be no
 limit.
+
+### Values beside the SQL
+
+A question that a program makes of what a person typed is best sent in two
+parts, the SQL and the values, with each value named where it belongs:
+
+```json
+{"query": "select timestamp, body from acme.logs where service_name = $1 and word_terms(body, $2) and timestamp >= $3 order by timestamp desc limit $4",
+ "values": ["cart", "o'neil", "2026-12-24T07:00:00Z", 100]}
+```
+
+`$1` is the first of the list. One may be named more than once, and in any
+order. A value is never read as SQL: the statement is parsed with the
+places empty, and the values are put into what was parsed. So a value may
+hold a quote, a semicolon, a comment, `$1` or a zero byte, and is compared
+and returned as it was sent, with nothing to escape.
+
+To everything after that, the question is the one with its values written
+out as literals. It is answered by the same indexes, a function that takes
+a literal takes a value, the plan (`/api/v1/explain`) shows it in its
+place, and the bounds on a question ([below](#what-a-question-may-take))
+count what it holds. Its length counts too, each time it is named: a
+question that would be longer written out than one may be
+(`--max-question-bytes`) is refused (413).
+
+| sent as | is in SQL |
+|---|---|
+| a text | a quoted text |
+| a whole number | `BIGINT`, and above 9,223,372,036,854,775,807 an unsigned number of 64 bits |
+| a number with a fraction or an exponent, and a whole one of more than 64 bits | `DOUBLE`, up to the largest there is (1.8e308) |
+| `true`, `false`, `null` | the same |
+
+**A time** has no kind of its own in JSON. Send it as text, as RFC 3339
+has it (`2026-12-24T07:00:00Z`): compared with a column of times it is a
+time, as a quoted text is. Where nothing says that it is one, say so:
+`timestamp $1`, or `cast($1 as timestamp)`. So with an interval:
+`interval $1` with `"5 minutes"`, and by itself where a window's reach is
+said, `range between $1 preceding and current row`. Of a column that is a
+whole number of nanoseconds (`timestamp_ns`) a whole number is sent, and a
+program whose numbers are floats keeps 53 bits of it, which a time in
+nanoseconds does not fit: send it as text there and write
+`cast($1 as bigint)`.
+
+**Name the columns of the answer** with `as` where a value is in what they
+are made of. A column without a name has the expression's, and the value is
+in it as a literal is: `select lower($1)` with `"cart"` is the column
+`lower(Utf8("cart"))`, of another name for each value and as long as the
+value is.
+
+What is refused, each with 400 and words that say which value it is:
+
+- **Too few and too many** (kind `question`). `$3` with two values sent,
+  and a value that the question does not name. Within quotes `'$1'` is
+  text and names nothing.
+- **A list or an object** (kind `request`). Name each value by itself:
+  `service_name in ($1, $2, $3)`.
+- **What JSON has no value for** (kind `request`): a number larger than a
+  double holds (`1e400`), `NaN`, half of a letter that is said in two
+  (`"\ud800"`), a line's end within a text that is not written `\n`.
+- **A value that cannot be what it is put for** (kind `question`): a text
+  after `limit`, a word compared with a number. The words are the engine's,
+  and after them what kind each value was. The engine's say the value back,
+  whole and however long it is, as they do one written into the SQL: a
+  program that keeps the refusals it is told keeps what a person typed.
+- **A place where SQL takes no value** (kind `question`): the name of a
+  table, of a column or of a type, an alias, and a value alone as what to
+  `order by` or `group by`, in a window, a `rollup` or a list of several as
+  well, where a number is the place of a column. An expression that has a
+  value in it is taken there: `group by date_bin($1, timestamp)`.
+- **Another way to name one** (kind `question`): `?`, `:1`, `$name`.
+
+`siglake sql` and `siglake explain` send them with `--value` and `--values`
+([cli.md](cli.md#asking)).
 
 `POST /api/v1/explain` takes the same body and replies with the plan as
 text. It reads no row, but for the one kind of question said below.
@@ -143,6 +217,21 @@ questions and is never one itself.
   workspace: on a reader with tokens they are said to a token that may
   ask of every workspace (`"ask": ["*"]`), and anyone else has
   `left_out` in their place, which says so.
+  Where the reader asked its peers for parts of the question
+  ([running.md](running.md#a-question-answered-by-several-readers)),
+  `parts` says of how many it was, where its plan was cut, how many of
+  them the reader ran in a peer's place and how many of the peers' parts
+  are in its sums (`{"of": 4, "cut": "states", "run_here": 0, "summed":
+  3}`). What is counted to the question, `planned`, `read_bytes` and the
+  five figures of its plan above, is then the sum of its parts: the
+  reader's own and what each peer's part said it took (a file that
+  several parts read stretches of is among the files of each; and each
+  part plans for itself, so the sum may be a row group more than the
+  reader alone would plan). The table's other figures and the reader's
+  own sums are of the reader that was asked.
+  `"asked_again_alone": true` is a question answered by the reader alone
+  after a part of it was lost, or when there was no room for its parts
+  together.
 
 The reader holds a whole answer in memory before it sends it, which is why
 there is a most to its rows.
@@ -311,239 +400,255 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 | bytes of the body | `--max-question-bytes` | 1 MiB | 413, kind `size` |
 | operators over one another in one expression, as it is written and with its columns written out | nothing | 2,000 | 400, kind `question` |
 | `select`s, joins, listed tables, windows and set operations over one another | nothing | 500 | 400, kind `question` |
-| parts of the question as it is planned, which is what planning it takes | `--max-planning-seconds` | 15,000,000, for 10 s | 400, kind `question` |
-| joins it runs, each wherever the `with` it is in is named | `--max-planning-seconds` | 1,500 | 400, kind `question` |
-| fields within the structs, lists and maps it makes | `--max-planning-seconds` | 3,000,000, and 300,000 in what it still asks for at its end | 400, kind `question` |
-| times a text or a list holds what its column does (`a \|\| a` twice) | `--max-planning-seconds` | 4,000 | 400, kind `question` |
-| sets of columns its rows are grouped by (a `cube` of n columns is 2 to the power of n) | `--max-planning-seconds` | 10,000 | 400, kind `question` |
+| parts of the question as it is planned, which is what planning it takes | `--max-planning-seconds` | 4,500,000, for 3 s | 400, kind `question` |
+| joins it runs, each wherever the `with` it is in is named | `--max-planning-seconds` | 450 | 400, kind `question` |
+| fields within the structs, lists and maps it makes | `--max-planning-seconds` | 900,000, and 90,000 in what it still asks for at its end | 400, kind `question` |
+| times a text or a list holds what its column does (`a \|\| a` twice) | `--max-planning-seconds` | 1,200 | 400, kind `question` |
+| sets of columns its rows are grouped by (a `cube` of n columns is 2 to the power of n) | `--max-planning-seconds` | 3,000 | 400, kind `question` |
 | `with`s, and those that stand in one another | nothing | 5,000, and 16 | 400, kind `question` |
 | aggregates with no `group by` and windows with no `partition by`, over one another | nothing | 120 | 400, kind `question` |
 | levels of a type that is given as text (`arrow_cast`) | nothing | 1,000 | 400, kind `question` |
-| time, to the last row | `--max-seconds`, `timeout_ms` | 300 s | 504, kind `time`; the reading for it ends, the making of its plan does not |
+| time, to the last row | `--max-seconds`, `timeout_ms` | 300 s | 504, kind `time`; the reading for it ends, and the making of its plan between two of its steps |
 | rows of an answer sent whole | `--max-rows`, `max_rows` | 100,000 | the answer is cut and says `truncated` |
 | bytes of the rows of an answer sent whole | `--max-answer-bytes` | 512 MiB | 507, kind `memory` |
 | questions answered at once | `--max-questions` | four for each thread the reader answers with | 503, kind `busy`, `Retry-After: 1` |
 | questions of one workspace answered at once | `questions_at_once` in the file of limits (`--limits`) | no most | 429, kind `busy`, `Retry-After: 1` |
 | long questions answered at once | `--long-questions`, where `--long-mib` or `--long-rows` says what a long question is | no most, and no question is long | 503, kind `long`, `Retry-After` of 3 to 8 seconds, after waiting `--long-wait-ms` for a place |
+| bytes of one value that a function is asked to make (`repeat`, `range`) | `--longest-value-mib` | a fifth of the reader's memory | 400, kind `question` |
+| memory a step is about to make, where it can tell | `--memory-full-mib` | what the reader holds less than that | 507, kind `memory`, before it is made |
 | memory the questions under way hold together | `--questions-memory-mib` | half of the reader's memory beside what it keeps | 507, kind `memory` |
 | memory the reader holds, whatever is counted | `--memory-full-mib` | fifteen sixteenths of the reader's memory | 507, kind `memory`, for a question that asks for more past it, and for the one that holds the most |
+| questions that wait for memory that others hold | `--memory-waiting`, `--memory-wait-ms` | none, 10 seconds | 507, kind `memory`, as if it had not waited: with how long it had. To be tried, not recommended: one refused a second time waits until `--memory-wait-ms` is over, even when nothing else holds memory ([running](running.md#what-a-reader-holds)) |
 
 0 for any of the reader's own means no most.
 
 - **A long chain** (`a = 1 or a = 2 or ...`, `1 + 1 + ...`, one `union all`
-  after another, a `with` that asks the one before it) is a plan as deep as
-  the chain is long, and is refused where it is longer than the table says,
-  before a plan is made of it or before that is optimized. An `or` of
-  comparisons is one operator over another for each of its terms, whatever
-  they compare (`a`, `t.a`, `m['k']`): some 1,990 terms are the most of that
-  and of most others. Ask for one value of many with a list, `a in (1, 2, 3)`,
-  which is flat, and for pairs of them with a list of pairs, `(a, b) in ((1,
-  2), (3, 4))`: of `(a = 1 and b = 2) or (a = 3 and b = 4) or ...` some 1,790
-  are the most, and 1,460 where both are asked of attributes. A list that rows
-  are filtered by may have some 35,300 values, or 24,900 where it is asked of
-  an attribute (`log_attributes['k']`) or of what a `select` under it made:
-  each is looked for among those before it. `a in (select * from (values (1),
-  (2), ...))` looks for none and has no such bound, nor has `not in`, or a
-  list asked of what the word index answers by itself (`service_name in
-  (...)`). The number of columns of a `select` has none either. The `when`s of
-  a `case` are flat too, but for those that ask boolean columns and nothing
-  else, with `not`, `and` or `or` among them or without, in a `case` that says
-  `true` or `false` (`case when a then true when b then true end`): it may be
-  planned as a chain of `and` and `or`, and 2,000 such `when`s are its most.
-  Those that compare (`a = 1`, `a > b`, `a is null`) are not counted, but
-  where they say only what the first `when` says too, or a column beside the
-  `case`: what is said twice is made a column.
+  after another, a `with` that asks the one before it) is a plan as deep as the
+  chain is long, and is refused where it is longer than the table says, before
+  a plan is made of it or before that is optimized. Some 2,000 terms are the
+  most of an `or` or an `and`, whatever they compare (`a`, `t.a`, `m['k']`),
+  and of pairs of them (`(a = 1 and b = 2) or (a = 3 and b = 4) or ...`): they
+  are planned in halves, in under a second. Of `+` or `||`, twice as many terms
+  take four times as long, and beside another column that is selected or
+  grouped by (`select a + b + ... as k, body`) six to eight times: some 1,700
+  are the most of one by itself, 760 beside another, and 430 where the rows are
+  also held to something being equal to a value (`where c = 'x'` of a column
+  that a `with` makes, `log_attributes['k'] = 'x'`). Ask for one value of many
+  with a list, `a in (1, 2, 3)`, which is flat, and for pairs of them with a
+  list of pairs, `(a, b) in ((1, 2), (3, 4))`. A list that rows are filtered by
+  may have some 19,300 values, or 13,600 where it is asked of an attribute
+  (`log_attributes['k']`): each is looked for among those before it. `a in
+  (select * from (values (1), (2), ...))` looks for none and has no such bound,
+  nor has `not in`, or a list asked of what the word index answers by itself
+  (`service_name in (...)`). The number of columns of a `select` has none
+  either. The `when`s of a `case` are flat too, but for those that ask boolean
+  columns and nothing else, with `not`, `and` or `or` among them or without, in
+  a `case` that says `true` or `false` (`case when a then true when b then true
+  end`): it may be planned as a chain of `and` and `or`, and 2,000 such `when`s
+  are its most. Those that compare (`a = 1`, `a > b`, `a is null`) are not
+  counted, but where they say only what the first `when` says too, or a column
+  beside the `case`: what is said twice is made a column.
 - **A large question** is one that is short as it is asked and long as it is
   planned. A `with` is planned where it is written, whether anything names it
   or not, and again wherever it is named. And a column that is filtered by is
-  planned as what it stands for: of `with b as (select a + a as x from t), c
-  as (select x + x as x from b)`, `where x = 8` is planned as `a + a + a + a
-  = 8`, and each such `with` doubles it. So is what a join is made by, what
-  an `order by` with a `limit` orders by, and a `min` or `max` of everything;
-  what is only selected, summed, grouped or made distinct is not. `x between
-  1 and 2`, `x in (1, 2, 3)` of no more than three values, `coalesce(x, 0)`,
-  `date_part` and `x > all([...])` say their first argument twice or more,
-  and a `case` that tests a column and gives it says it twice. The last
-  argument of a `coalesce` is said once; but a `case` that stands in the
-  `else` or the `then` of another is made twice for each it stands in, where
-  they ask different columns, and a `coalesce` is made a `case`. So a chain of
-  what to fall back on is best written as one, `coalesce(a, b, c)` or `case
-  when ... when ... else ... end`, which may be as long as a question is. The
-  reader counts the parts of all that before it makes a plan of the question,
-  and again before it writes any of it out: each operator, column and value
-  once for every level it stands under, and what else planning goes over
-  (columns through joins and unions, a filter in each branch of a `union`) at
-  what it takes beside that. The words of a refusal say which was too much and
-  what to ask instead. What passes, of `with`s one upon another, and what the
-  most that passes took, on sixteen threads of an AWS m9gd over a table of 44
-  files where it reads one:
+  planned as what it stands for: of `with b as (select a + a as x from t), c as
+  (select x + x as x from b)`, `where x = 8` is planned as `a + a + a + a = 8`,
+  and each such `with` doubles it. So is what a join is made by, what an `order
+  by` with a `limit` orders by, and a `min` or `max` of everything; what is
+  only selected, summed, grouped or made distinct is not. `x between 1 and 2`,
+  `x in (1, 2, 3)` of no more than three values, `coalesce(x, 0)`, `date_part`
+  and `x > all([...])` say their first argument twice or more, and a `case`
+  that tests a column and gives it says it twice. Such a filter is made anew,
+  whole, for each file that is read, on every thread at once, and gone through
+  for each group of its rows: ten `with`s that each clean the column of the one
+  before, in 700 bytes, ended a reader of 8 GiB.
 
-  | each `with` | asked of the last | passes | and took |
+  **So a column that would make a filter long is made first.** Where what a
+  question asks the files by would come to more than 1,000 parts when it is
+  written out (`--max-filter-parts`), the longest of its columns are worked out
+  for each row in the `with` that makes them, and asked then. That is how the
+  question reads, and it is quicker: 59,000 parts take longer for a row than
+  ten steps do. A column that is only selected is made first too where its type
+  takes long to tell, as of `cast(cast(a as varchar) in ('1', '2') as int)`
+  made of itself some eight times. Few questions meet it: of 4,500 made at
+  random as people write them, 21 did, and none of those took a quarter longer
+  for it. For those that do, three things are otherwise:
+  - *Every row is read for what is asked of that column.* What the files know
+    of their own values, and reading the other columns only where the first one
+    holds, is of no use to it. It would seldom have been of any, and what is
+    asked of other columns goes to the files as ever, from the same `where`.
+    Over a table of 118 MiB a rare value looked for in such a column held 48
+    MiB, and none before.
+  - *A value that cannot be made fails the question* (400) in any row that the
+    column is worked out for, and so in one that a `where` over it would have
+    passed by: a `cast` of a text that is no number, or of a number too large
+    for its type. `try_cast` makes a null of it. Of 307,430 questions made up
+    as people and agents write them, of one to eight `with`s, four failed so
+    that are answered otherwise, by a `cast` of 9.2e18 to `bigint` and by the
+    `abs` of the least `bigint` there is; and of 120,139 with every column made
+    first (`--max-filter-parts 1`) 235.
+  - `explain` shows `made_first(...)` about it. It is no function that a
+    question may call.
+
+  How large a question comes to be is reckoned before a plan is made of it,
+  and again before any of it is written out: each operator, column and value
+  once for every level it stands under, what else planning goes over (columns
+  through joins and unions, a filter in each branch of a `union`) at what it
+  takes beside that, and what a column that is made first has under it. The
+  words of a refusal say which was too much and what to ask instead. What
+  passes of `with`s one upon another, unless the reader is told otherwise and
+  at `--max-planning-seconds 10`, and what the most that passes took of one
+  asker, on sixteen threads of an AWS m9gd over a table of 44 files:
+
+  | each `with` | passes at 3 | at 10 | the most of 3 took |
   |---|---|---|---|
-  | `a + a as a`, of a table's column | under a `where` | 16 | 1.6 s, 0.4 GiB |
-  | the same | in a `max`, or an `order by` with a `limit` | 18 | 2.2 s, 1.1 GiB |
-  | `cast(a between a - 1 and a + 1 as int) as a` | in a `max` | 8 | 1.5 s, 1.1 GiB |
-  | `case when a = '' then null else a end as a`, of a table's column | under a `where` | 7 | 0.1 s |
-  | the same | in a `max`, or an `order by` with a `limit` | 15 | 6.7 s, 0.9 GiB |
-  | the same, with `a` in two branches or in two `when`s; in both | under a `where` | 6; 5 | 0.1 s, 0.1 GiB |
-  | the same, with `a` in two branches; in two `when`s; in both | in a `max` | 9 or 10; 10; 8 | 5.6 s, 1.2 GiB; 6.8 s, 1.1 GiB; 4.7 s, 1.0 GiB |
-  | `coalesce(nullif(a, 'x'), 'none') as a`, of a table's column | under a `where` | 7 | 0.1 s |
-  | a `case`, of an attribute (`log_attributes['k']`) | under a `where` | 15 | 4.3 s, 0.9 GiB |
-  | the same, with `a` in two `when`s and in two branches; in two `when`s | under a `where` | 7; 9 | 0.6 s; 1.0 s, 0.3 GiB |
-  | `coalesce(nullif(a, 'x'), 'none') as a`, of an attribute | under a `where` | 9 | 2.7 s, 0.1 GiB |
-  | `coalesce(a, b) as a`, of two attributes | under a `where` | 14 | 3.2 s, 0.7 GiB |
-  | `coalesce(nullif(trim(a), ''), b) as a`, of two attributes | under a `where` | 9 | 2.0 s, 0.1 GiB |
-  | `cast(cast(a as varchar) in ('1', '2') as int) as a` | in an `order by` with a `limit`, a `max` or a `count(distinct a)` | 11 | 6.3 s, 0.1 GiB |
-  | the one before united with itself | `count(*)` | 15 | 3.2 s, 0.7 GiB |
-  | the one before joined with itself (1,023 joins) | anything | 10 | 0.5 s, 0.4 GiB |
-  | a share of a total, `a / (select sum(a) from ...)` | anything | 13 | 8.6 s, 1.0 GiB |
-  | a struct of one column twice | `count(*)`; the struct | 16; 14 | 0.1 s; 2.5 s |
-  | a `with` that stands in the one before | anything | 16 | 0.1 s |
-  | a value of the one before, `(select a from ...)`, in its list or its filter | anything | 21 or 22 | 8 s |
+  | `a + a as a` | 498 | 498 | 0.2 s |
+  | `case when a = '' then null else a end as a`, of a column or of an attribute (`log_attributes['k']`) | 498 | 498 | 0.3 s |
+  | the same with `a` in two `when`s and in two branches | 468 | 498 | 0.4 s |
+  | a `case` of twenty `when`s, `case when a = 'x' then 'y' when ... else a end` | 212 | 388 | 0.5 s |
+  | `cast(a between a - 1 and a + 1 as int) as a` | 332 | 498 | 0.1 s |
+  | `coalesce(nullif(a, 'x'), 'none') as a` | 223 | 412 | 0.1 s |
+  | `coalesce(a, b) as a`, of two attributes | 342 | 498 | 0.1 s |
+  | `coalesce(nullif(trim(a), ''), b) as a`, of two attributes | 201 | 369 | 0.1 s |
+  | `cast(cast(a as varchar) in ('1', '2') as int) as a` | 147 | 308 | 0.1 s |
+  | the one before united with itself | 13 | 15 | 0.7 s |
+  | the one before joined with itself (255 joins, and 1,023) | 8 | 10 | 0.1 s |
+  | a share of a total, `a / (select sum(a) from ...)` | 11 | 13 | 2.4 s |
+  | a value of the one before, `(select a from ...)` | 20 | 22 | 2.6 s |
+  | a `with` that stands in the one before | 16 | 16 | 0.1 s |
 
-  And in one expression: of `coalesce(a, coalesce(b, ...))` and `case when ...
-  else case when ... end end`, of different columns, 19 in one another pass;
-  of `coalesce(coalesce(a, b), c)`, each the first argument of the next, 13
-  that are selected and 12 under a `where`; of `coalesce(nullif(..., ''),
-  'x')` 9; of `x = any (select ...)` and `x >= all (select ...)`, each of
-  which is planned as two selects with all of `x` in both, 10; and of
-  `map(['a'], [...])['a']` 20.
+  500 steps over one another are the most of any question, so 498 is as many as
+  there may be. It is the same whether the last is asked by a `where`, for a
+  `max`, by a list, in an `order by` with a `limit` or joined with itself. At
+  10 the 13 shares of a total took 11 s and 5 GiB.
 
-  **A column that is cleaned and then filtered by** is what an ordinary
-  question meets first. Where a filter compares what is made of one column of
-  the table with a value (`where a = 'x'`, `a in (...)`, `a like ...`,
-  `starts_with(a, 'x')`), or rows are joined by it, fewer steps pass than of
-  anything else. How many goes by how often each says the column, in a `when`
-  and in a `then` alike:
+  And in one expression, where no `with` stands between: of `coalesce(a,
+  coalesce(b, ...))` and `case when ... else case when ... end end`, of
+  different columns, 17 in one another pass; of `coalesce(coalesce(a, b), c)`,
+  each the first argument of the next, 15 that are selected and 14 under a
+  `where`; of `coalesce(nullif(..., ''), 'x')` 6; of `x = any (select ...)` and
+  `x >= all (select ...)`, each of which is planned as two selects with all of
+  `x` in both, 9; and of `map(['a'], [...])['a']` 18. At 10 it is one or two
+  more of each.
 
-  | each `with` cleans `a` by a `case` of | then compared in a `where` | joined with itself | a list of 20 values | a `max`, or an `order by` with a `limit` |
-  |---|---|---|---|---|
-  | one `when`, and `else a` | 7 | 7 | 6 | 15 |
-  | two | 6 | 5 | 5 | 10 |
-  | three | 5 | 4 | 4 | 8 |
-  | five | 4 | 4 | 3 | 6 |
-  | ten | 3 | 3 | 2 | 5 |
-  | twenty | 2 | 2 | 2 | 4 |
-  | one, `then trim(a)`, and `else a` | 6 | 5 | 5 | 9 |
-  | `case a when 'x' then 'y' when ... else a end`, of three | 7 | 6 | 5 | 15 |
-  | the same, of twenty | 6 | 5 | 5 | 14 |
-
-  So a `case` that maps twenty names to others passes twice, one upon another,
-  and three times it is refused. Write the rules as one `case` of more `when`s,
-  which may be thousands; or as `case a when 'x' then 'y' ...` in place of
-  `case when a = 'x' then 'y' ...`, which says the column once for all of them;
-  or join a small table of the names; or filter by the column as the table has
-  it. Of `case`s in one another with no `with` between them some 13 pass. A
-  `min` or a `max` of everything, and an `order by` with a `limit`, ask the
-  files for their rows by a filter too, once there are some to go by, and let
-  more steps pass. Such a filter is made anew, whole, for each file that is
-  read, on every thread at once: each step more takes two to four times the
-  time and the memory. What is only selected, summed or grouped is in no
-  filter: 20 such steps take 0.02 s.
+  A chain of what to fall back on is best written as one, `coalesce(a, b, c)`
+  or `case when ... when ... else ... end`, which may be as long as a question
+  is.
 
   **A step that asks the one before it for a value**, `100.0 * count(*) /
   (select a from step1)`, is planned twice as often for each such step: a
-  funnel of 21 takes 8 s. Join the step before instead (`cross join step1`),
-  which takes 0.2 s for 50 steps, or put the steps under one another with
-  `union all` and take the one before with `lag(a) over (order by step)`, which
-  takes 0.03 s for 100.
+  funnel of 20 takes 2.6 s and is the most. Join the step before instead
+  (`cross join step1`), which takes 0.2 s for 50 steps, or put the steps under
+  one another with `union all` and take the one before with `lag(a) over (order
+  by step)`, which takes 0.03 s for 100.
 
   A funnel of 55 steps, each joined to the one before it and each counted, is
-  answered, and a `cube` of 13 columns: its 8,192 sets are each a group of
-  their own for every row, in each of the reader's threads, and one of 14 over
-  200,000 rows held 4.5 GiB of a reader of 16 threads, one of 16 all of 8 GiB.
-  Sets that are written out hold every column of all of them: 800 sets of one
-  column each, all different, are the most. Filter and clean a column once, in
-  the first `with` that reads the table, and none of these is met. Of some
+  answered, and a `cube` of 11 columns, or 13 at 10: its sets are each a group
+  of their own for every row, in each of the reader's threads. One of 14 over
+  200,000 rows held 4.5 GiB of a reader of 16 threads, and one of 16 all of 8
+  GiB. Sets that are written out hold every column of all of them: 800 sets of
+  one column each, all different, are the most. Filter and clean a column once,
+  in the first `with` that reads the table, and none of these is met. Of some
   4,800 questions of this documentation, the tests and the benchmarks the
   largest comes to 3,029 parts.
 - **A long expression that rows are sorted or grouped by** (`order by a + b +
-  a + ...`, `partition by`, `group by`, `distinct on`, a join's `on`) is
-  planned in no time where it is the first key and nothing is known of the
-  columns beside it, as of a table's. It is gone through again and again, for
-  each of its operators, where something is: where two columns are the same
-  one or one is made of another (`select a, a + 1 as b`), where one it names
-  has one value (`where a = 7`), and where two it names each lead an order, as
-  the numbers a window gives the rows do. Then some 140 columns added up are
-  the most there may be of an `order by` or a `partition by`, 120 where each
-  is multiplied or cast, 160 of what a window orders by and 270 of a `group
-  by`. After another key (`order by b, a + b + ...`) it is gone through so
-  too, whatever is known: some 280 columns added up are the most of a sort
-  there, 235 where a key comes after it, 320 of what a window orders by and
-  215 of a `partition by`; and fewer where each is cast. And it is gone
-  through once more for each step that rows in that order are taken through:
-  where a window numbers them by such a sum, `where n = 1` over it lets some
-  380 columns pass, a join as many, and a `select` that makes a column of
-  another 540. Rows may be put in the order of some 8,200 attributes or other
-  functions, one after another. A row told from others by all its columns put
-  into one text (`row_number() over (partition by service_name, coalesce(cast(a as
-  varchar), '') || '-' || ... order by timestamp_ns desc)`) has some 85 of
-  them. Make such an expression a column in a `select` of its own, with none
-  of the columns it is made of beside it:
+  ...`, `partition by`, `group by`, `distinct on`, a join's `on`) is planned in
+  no time where it is the first key and nothing is known of the columns beside
+  it, as of a table's. It is gone through again and again, for each of its
+  operators, where something is: where two columns are the same one or one is
+  made of another (`select a, a + 1 as b`), where one it names has one value
+  (`where a = 7`), and where two it names each lead an order, as the numbers a
+  window gives the rows do. Then some 100 columns added up are the most there
+  may be of an `order by` or a `partition by`, fewer where each is multiplied
+  or cast, 118 of what a window orders by and 190 of a `group by`. After
+  another key (`order by b, a + b + ...`) it is gone through so too, whatever
+  is known: some 198 columns added up are the most of a sort there, 166 where a
+  key comes after it, 238 of what a window orders by and 153 of a `partition
+  by`; and fewer where each is cast. And it is gone through once more for each
+  step that rows in that order are taken through: where a window numbers them
+  by such a sum, `where n = 1` over it lets some 245 columns pass, a join 264,
+  and 336 a `select` that makes a column of another. A row told from others by
+  all its columns put into one text (`row_number() over (partition by
+  service_name, coalesce(cast(a as varchar), '') || '-' || ... order by
+  timestamp_ns desc)`) has some 67 of them. Make such an expression a column in
+  a `select` of its own, with none of the columns it is made of beside it:
   `select x from (select a + b + ... as x from t) order by x`.
-- **Planning** is not ended when the question's time is over, though its asker
-  is told then, and holds one processor and its memory to its end. So a
-  question is refused before it is planned where that would take long, by what
-  the reader reckons of it: at `--max-planning-seconds 10`, which is what it
-  does unless it is told, most of what comes near a bound takes two to nine
-  seconds on an m9gd.4xlarge and holds a GiB or less, with the allocator's huge
-  pages off as the Kubernetes manifest has them (`MIMALLOC_ALLOW_THP=0`).
-  Looking at a question takes some 0.01 ms.
+- **Many keys** are each looked for among all the others, so twice as many
+  take four times as long. Rows may be put in the order of some 4,300
+  attributes, or 2,400 of what else a function or an operator gives; a window
+  may order them by some 2,000, and a join match them by 500 to 900. What a
+  window parts them by costs most: some 350 keys are the most of a `partition
+  by`, which take three seconds. A `group by` takes thousands. One `select` or
+  `distinct` of 16,000 columns is let through and takes 4 to 6 s.
+- **Planning** takes a processor, and memory that is not counted to the
+  question (`--questions-memory-mib`). So a question is refused before it is
+  planned where that would take long, by what the reader reckons of it: at
+  `--max-planning-seconds 3`, which is what it does unless it is told, most of
+  what comes near a bound takes up to three seconds on an m9gd.4xlarge and
+  holds half a GiB or less, with the allocator's huge pages off as the
+  Kubernetes manifest has them (`MIMALLOC_ALLOW_THP=0`), and at 10 two to nine
+  seconds and a GiB. Looking at a question takes some 0.01 ms, and up to 0.05
+  ms with what is done to plan it.
 
   **It is a reckoning by how a question is written, and no clock and no
-  meter.** It is light on some that name a column several times in each of many
-  steps, and more files take longer and hold more. Over 44 files, nine steps of
-  `coalesce(nullif(a, 1), a)`, counted where `a > 7 as f` is true, took 26 s.
+  meter.** Some questions take twice what is reckoned: 16,000 columns made
+  distinct took 6.3 s where 3 are allowed, 16,000 of which the first few rows
+  are asked 3.7, 8,000 aggregates with a `filter` each 3.4, and a text put
+  together of 992 attributes, with nothing beside it, 3.9. And of the files of
+  a table nothing is reckoned, of which more take longer and hold more (below).
 
-  **One question can end a reader, and no setting closes that.** It names its
-  column several times in each of many `with`s, by a `case`, or by a `coalesce`
-  or a `nullif`, which are planned as one, takes a second column along, and asks the last for `max(a), max(b)` or for `order by
-  b, a limit 5`: the filter that these ask the files by is made anew for each,
-  on every thread at once. What one asker held, in GiB, of a reader of 8, over
-  64 files on 16 threads, by the most steps that pass at each
-  `--max-planning-seconds` (* over 44 files):
+  **Leave it at 3 where you do not know all who ask.** It was 10 before 1.0.3,
+  and then one question of a few hundred bytes could end a reader of 8 GiB: a
+  `case`, a `coalesce` or a `nullif` that names its column several times in
+  each of some ten `with`s, asked for the `max` of two columns or for the first
+  few in order. Those columns are made first now. Of 29 such spellings, each in
+  as many `with`s as pass and asked in four ways, none held more than 0.2 GiB
+  at 3, nor four at once 0.25; and at 10 none of 179 held half a GiB, in 5,728
+  questions of which the slowest took 6.5 s. These are the spellings that were
+  run, and another may count for less. With `--max-filter-parts 0` no column is
+  made first, and what was so at 10 is so again.
 
-  | each step of `a` | at 10 | at 5 and 4 | at 3 and 2 | at 1 |
-  |---|---|---|---|---|
-  | `case when a > 1 then a + 1 else a end` | 10: ended | 9: 3.1 to 3.9 | 9: 3.1 to 3.9 | 8: 0.8 to 1.1 |
-  | `case when a > 1 then a else a end` | 10: 7.1 to 8.0 | 10: 7.1 to 8.0 (9 at 4) | 9: 1.1 to 1.4* | 8: 0.4 to 0.6* |
-  | `case when a > 1 then a + 1 when a <= 1 then a end` | 8: ended | 8: ended | 7: 1.4 to 1.9 | 7: 1.4 to 1.9 |
-  | `case when a > 5 then a + 1 when a < 0 then a - 1 else a end` | 7: ended | 7: ended | 6: 1.4 to 2.0 | 6: 1.4 to 2.0 |
-  | `case when a > 5 then a + 1 when a < 0 then a - 1 when a <= 5 then a end` | 6: 3.5 to 5.3 | 6: 3.5 to 5.3 | 6: 3.5 to 5.3 | 5: 0.5 to 0.7 |
-  | `coalesce(case when a > 1 then a + 1 end, a)` | 7: ended | 6: 3.9 to 4.2 | 6: 3.9 to 4.2 | 5: 0.4 to 0.6* |
-  | `coalesce(nullif(a, 1), a)` | 10: ended | 9: 3.5 to 6.2 | 9: 3.5 to 6.2 (8 at 2: 1.1 to 1.6) | 8: 1.1 to 1.6 |
+  Beside chains of `with`s, 3 refuses some long lists and sums that 10 answers
+  in a few seconds. The most that pass of each:
 
-  1.0.1 was ended by eight steps of the first, seven of the third and seven or
-  eight of the last. Up to
-  47,000 mentions of the column in all, those of one step multiplied by
-  themselves for each step, all were answered, and from 59,000 on most ended
-  the reader: that is what was seen, and no rule. These are the spellings that
-  were run, and another may count for less.
+  | | at 3 | at 10 |
+  |---|---|---|
+  | columns added up in one expression that is selected; beside another column; and with `where log_attributes['k'] = 'x'` | 1,729; 764; 432 | 1,998; 1,143; 647 |
+  | `coalesce`s of an attribute put together in one text, beside another column; with the same `where`; and in the `partition by` of a window there | 340; 192; 45 | 510; 288; 62 |
+  | values of a list that rows are filtered by; of an attribute | 19,364; 13,693 | 35,355; 24,999 |
+  | joins, each wherever the `with` it is in is named | 450 | 498 one upon another, 1,500 in all |
+  | sets of columns to group by | 3,000 | 10,000 |
+  | keys of an `order by`: attributes; other functions | 4,304; 2,448 | 7,872; 4,512 |
+  | keys of a `partition by` | 352 | 644 |
+  | columns in one text that tells a row from others | 67 | 91 |
 
-  **Start a reader whose askers you do not all know with
-  `--max-planning-seconds 3`.** At 3 none of 28 spellings of this kind ended a
-  reader of 8 GiB when one asked alone, at the most steps that pass, and none
-  of the seven above when four asked at once. Four at once can take all of it:
-  of 60 such tries eight filled it and had askers told 507, all four of them in
-  some. More at once were not tried. It refuses other questions too. Of each row that was
-  tried of the two tables above, one or two steps fewer pass, or as many: five
-  of a `case` of two `when`s under a `where`, for six, and 14 and 16 of `a +
-  a`, for 16 and 18. A list that rows are filtered by may have 19,300 values,
-  and a row be told from others by 66 columns in one text. Of 17,262 questions
-  made up as people and agents write them, 12,374 of them of one to eight
-  `with`s with `case`s, 3 refused none, 2 one and 1 two.
+  What plans hold together is not counted either, so many askers of what comes
+  near a bound may hold more than there is, by what they hold as they run too:
+  of a table joined with itself eight times over in `with`s (255 joins), one is
+  answered in half a second and holds 3.2 GiB, and four at once end a reader of
+  8 GiB. Let fewer ask at once (`--max-questions`), and have a reader whose
+  askers are not trusted answer nobody else.
 
-  What a plan holds is not counted to its question either
-  (`--questions-memory-mib`), so many askers of what comes near a bound may
-  hold more together than there is. Let fewer ask at once (`--max-questions`),
-  and have a reader whose askers are not trusted answer nobody else.
+  **A plan is given up when nobody waits for it**: when its question's time is
+  over, its asker has gone, or it is the one that holds the most as the
+  reader's memory runs full. That is between two of its steps, which is soon
+  for most: of nine questions that would have planned for one second to hours,
+  with every bound lifted and 0.6 s allowed, four gave their processor back
+  within 0.3 s and two within 7 s. The other three were in one step that was
+  still at work 40 s later, and one of those held 9.6 GiB. One step is not
+  ended, whatever it takes, and has a processor and what it holds to its end
+  ([questions left at work](running.md#questions-left-at-work)). Others are
+  answered meanwhile.
 
-  **A plan also holds some 2 kB for each row group of each scan in it**, which
-  none of these bounds counts: a question that reads a table of 5,000 row
-  groups in 500 places (a `union all` of 500 `select`s, or as many subqueries)
-  holds 5 GiB before a row is read, and what refuses it is the mark of the
-  reader's memory (507). Rows are not in that either: a funnel of 40 steps over
-  200,000 rows held 3.2 GiB, as in 1.0.1.
+  **A plan also holds some 1 kB for each row group of each scan in it**, which
+  none of these bounds counts: a question that reads a table of 20,000 row
+  groups in 100 places (a `union all` of 100 `select`s, or as many subqueries)
+  holds 1.4 GiB before a row is read, and takes 2.5 s to plan. What refuses
+  more of them is the mark of the reader's memory (507), at some 150 of a
+  reader of 8 GiB. Before 1.0.3 it was 2 kB, and up to 7 more as the question
+  ran, for figures of each row group that a scan now holds for 256 of them at a
+  time. Rows are not in that either: a funnel of 40 steps over 200,000 rows
+  held 3.2 GiB, as in 1.0.1.
 - **An answer sent whole** is held whole, twice over while the reply is made
   of it, so it has a most in bytes as in rows. What is counted is the text of
   `rows` as it is sent, what lists, structs and maps hold among it. The text
@@ -554,14 +659,10 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   may be does not look for a cut. The default is 5 KiB for each of 100,000
   rows, and is as long a text as JavaScript holds in Chrome or in Node. Three
   things it does not bound:
-  - *The rows on their way.* They are made a batch at a time, of up to 8,192
-    rows, and counted after. That is little of a table's rows, and where they
-    are long fewer are read at a time (`--batch-text-mib`). Of a function
-    that makes each of megabytes it is not: ten columns of `repeat('x',
-    200000)` had a reader hold 15.8 GB before the first batch was counted and
-    the question refused. Nor of what a question makes of its own constants,
-    which is worked out while it is planned: a list of 3,000 times one text
-    of a million letters took 12.6 GB. Either ends a reader that has less.
+  - *The rows on their way.* They are made a batch at a time and counted
+    after. A batch is of up to 8,192 rows, and of fewer where they are long
+    or much is made of each (`--batch-text-mib`): of ten columns of
+    `repeat('x', 200000)` some ten rows.
   - *An answer sent as its rows are read* (`application/x-ndjson`, an Arrow
     stream, CSV, a Parquet file). It may be of any length, and the reader
     holds about four batches of it for as long as its asker is slow to take
@@ -876,10 +977,10 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   Unless told, the most is half of the memory the reader may count on
   beside what it keeps between questions (`--storage-cache-mb`,
   `--dictionary-cache-mb` and `--metadata-cache-mb`: 2,256 MiB unless
-  told), and never under a quarter of it. What it may count on is the
+  told; and `--tables-kept-mib` where it finds tables in a catalog), and never under a quarter of it. What it may count on is the
   machine's memory, or the limit of the container it runs in, which is
   what Kubernetes gives it: a reader given 8 GiB lets its questions hold
-  2,968 MiB. The rest is for what is being read, for the answers being
+  2,968 MiB, or 2,840 with a catalog. The rest is for what is being read, for the answers being
   sent and for what the allocator holds beyond what is in use. With no most (0) a question that needs more than the
   machine has ends the reader. The reader says at `/metrics` the most its
   questions may hold and the most they have held since it started, which
@@ -887,30 +988,29 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 - **What can still end a reader.** Some steps take memory that nothing counts,
   and the giving up of the question that holds the most is the last line and
   no bound: the reader looks every few milliseconds, a step cannot be stopped
-  in the middle, and what a question held takes a moment to come back. A
-  reader that is given a limit by its container can be ended by these, in
-  1.0.0 and 1.0.1 as well:
-  - a call that makes one huge value, or a long one for each row, in most
-    places where a question can put it: `range` and `generate_series` of some
-    2^31 numbers, and `unnest` over one; `repeat`, `lpad` and `rpad` to 2 GB
-    or by a column; `array_repeat`, `array_resize`, `make_array`,
-    `array_concat` and `array_to_string` of such; `concat`, `||`, `concat_ws`,
-    `replace`, `regexp_replace` and `encode` over a `repeat`. `select range(0,
-    2147483647)` and `select max(length(repeat(body, 200000))) from logs` each
-    end one of 8 GiB within four seconds;
-  - another step that takes gigabytes in one go: `a.b || c.b` of texts of 60
-    KB over a cross join, a gigabyte on each thread, ends one of 8 GiB, and
-    `array_agg` or `string_agg` of more long texts than the reader has memory
-    for can end one;
-  - distinct counts of tens of millions of short values: `count(distinct
-    trace_id)` and `count(distinct span_id)` by `severity_text` over 125
-    million rows end one of 8 GiB, and no `--memory-full-mib` that was tried
-    (5632 to 7168) kept it from that;
-  - what is made while a question is planned, which can be marked as given up
-    and is not stopped by it: calls of a function in one another through many
-    `with`s;
-  - many questions at once that take much as they begin: 48 that each count
-    the different ones of 600 values of 3 MB end one of 8 GiB;
+  in the middle, and what a question held takes a moment to come back. The
+  steps that can tell what they are about to make ask for it first
+  ([what a reader holds](running.md#what-a-reader-holds)): the functions that
+  make as much as they are told or many times what they are given, a step that
+  makes many columns or long ones, `string_agg` and `array_agg`, over a window
+  as well, distinct counts, the table that a grouping finds its groups by, and
+  the rows that a window keeps. In 1.0.2 each of these ended a reader of 8 GiB.
+  A reader that is given a limit by its container can still be ended by these:
+  - a grouping, a `union` or a distinct count by a long text that is made of
+    each row, as `count(distinct repeat(body || 'x', 100000))`: asked alone it
+    ended one of 8 GiB in 4 of 88 runs;
+  - a step that makes gigabytes in one go and does not say so. A sort, a join,
+    `unnest`, and `array_agg(distinct ...)` over a window do not. No question
+    of that kind was found that ends a reader of 8 GiB when it is asked alone,
+    but some came to within 0.3 GiB of what it has before they were given up;
+  - what is made in one step while a question is planned: the making of a
+    plan is given up between two of its steps, and a step goes on to its end;
+  - many questions at once that take much as they begin: 24 askers of
+    `count(distinct body)` over 37 GB of texts ended one of 8 GiB in 10 of 41
+    runs of 45 s, 48 that each count the different ones of 600 values of 3 MB
+    in 3 of 35, and four of a table of 128,000 rows joined with itself eight
+    times in 3 of 3. One of 4 GiB on 8 threads was ended by the first in 2 of 3
+    runs of a minute, and by 26 mixed heavy questions in 1 of 3;
   - several questions at once for whole rows of a table that an earlier
     release wrote, with rows of megabytes close together: four over 480 rows
     of 8 MB among 1.8 million end one of 8 GiB, two are mostly refused, and
@@ -980,6 +1080,8 @@ change.
 | 503 | `long` | the question is a long one by its plan, and the reader is answering as many of those as it does at once (`--long-questions`); ask again after the seconds `Retry-After` says, 3 to 8 |
 | 503 | `catalog` | the catalog could not be reached to find or read a table the question names; ask again (`Retry-After: 1`). Tables the reader has read are answered for meanwhile, from the last version it saw |
 | 503 | `store` | a read from the store failed, after as many tries as the store's client makes; nothing is wrong with the question: ask again (`Retry-After: 1`) |
+| 503 | `peer` | a reader that answered a part of the question was lost when some of the part had been taken, and rows of the answer had been sent: said in the last line of an answer sent as lines of JSON, with the reader and the part. Ask again. An answer sent whole does not fail so: the reader answers it again by itself |
+| 403, 409 | `part` | asked at `/peer`, where the readers of one deployment ask each other for parts of a question: no part of this API ([running.md](running.md#what-readers-say-to-each-other)) |
 | 504 | `time` | the question ran as long as it may |
 | 507 | `memory` | the question needs more than questions may hold; or its answer, asked for whole, is of more bytes than the reader holds of one (`--max-answer-bytes`): ask for fewer rows or columns. The words say which, but where a step that would have written rows to disk was refused more memory: they may be that step's own then (`Resources exhausted: Memory Exhausted while SpillPool (DiskManager is disabled)`), and mean that the questions together, or the reader, hold as much as they may. Go by the kind |
 | 500 | `failed` | the reader itself failed |
@@ -1062,12 +1164,11 @@ select sum(span_attributes_int['db.response.returned_rows']) from acme.traces
 select count(*) from acme.traces where resource_attributes_bool['k8s.node.spot'] = true
 ```
 
-A zero of a `_double` map is found by its sign where the index answers
-the condition, which is a fault of 1.0.2 as of 1.0.1: `= 0.0` gives the
-rows that hold `0.0` and not those that hold `-0.0`, though the two are
-equal in SQL and though the same condition gives both where the rows are
-read for it. `in (0.0, -0.0)` gives both. The changelog's entry for 1.0.2
-says, under "Not in it yet", where the index answers and what was run.
+A zero of a `_double` map is found whichever sign it is asked for with:
+`= 0.0` gives the rows that hold `0.0` and those that hold `-0.0`, which
+are equal in SQL, where the index answers the condition as where the rows
+are read for it. In 1.0.1 and 1.0.2 the index gave only the rows whose
+zero had the sign asked for, and `in (0.0, -0.0)` gives both there.
 
 A row that was sent no value of a type has no map of that type: its
 `span_attributes_bool` is null, and so is every key asked of it. That is
@@ -1102,6 +1203,59 @@ A table made by a release before values kept their types (`0.1.0-test.5`
 and earlier) is read as it is: its numbers and booleans are text in the map
 of the set's name, the three maps beside it are null, and `attribute()`
 reads it like any other.
+
+**The keys a row has** are `map_keys(log_attributes)`, a list, and the
+values are not read for it where a question takes nothing else of that map:
+
+```sql
+select key, count(*) from (select unnest(map_keys(log_attributes)) as key from acme.logs) group by 1 order by 2 desc
+```
+
+Three steps of a plan hide from the scan what is read above them, and the
+map is read whole there: a window of an aggregate (`count(*) over (...)`),
+an `unnest` of another column, and a join by no equality. Take the keys in a
+subquery beneath such a step.
+
+`map_values(log_attributes)` is the list of the values, and
+`map_entries(log_attributes)` that of both, `{"key": ..., "value": ...}`
+for each entry. Each is null where the row has no such map.
+
+**The newest rows**, or the oldest, are found without reading the others:
+`order by timestamp desc limit 100`, by `timestamp_ns` as well, with
+conditions an index or the time answers. Rows of one time come in no order
+of their own, and may come in another the next time. A second column to
+order by settles it: `order by timestamp_ns desc, span_id`. Every row that
+may be at the time of the last one kept is read for it, and that column of
+it, so most lists take longer so than by the time alone. What it saves is
+the reading of the other rows the conditions leave. Of a table of a billion
+rows, with no condition or by a word that millions of them hold, such a
+list takes a quarter to two thirds of the time that reading them all takes.
+It saves next to nothing where the conditions leave half the rows of a
+table of some millions, and nothing where neither an index nor the time
+answers a condition, for every row is looked through then. Three kinds of
+list are slower by some milliseconds, since the newest are looked at first
+and the others after them: one whose conditions leave a third of the rows,
+in every file (of 8 million rows 26 ms for 24 with the body, and 8 for 6
+with the time alone), one whose conditions leave some thousands of rows (23
+ms for 19), and one whose conditions no row holds (14 ms for 10).
+
+**Digests.** `md5(body)` gives text, 32 hexadecimal digits. `sha224`,
+`sha256`, `sha384` and `sha512` give binary, which JSON and CSV show as
+lowercase hex; `encode(sha256(body), 'hex')` is text in SQL too, to
+compare or to group by. `digest(body, 'blake3')` takes the algorithm by
+name: any of these, `blake2b`, `blake2s` or `blake3`. Each takes text or
+binary, and gives null for null. An id of a table (`trace_id`, `span_id`)
+is binary of a fixed length, which they take when it is cast:
+`md5(cast(trace_id as bytea))`. So two rows with one text are told
+without the text, and a value that is not to be shown is shown as its
+digest:
+
+```sql
+select md5(body) as message, count(*) from acme.logs group by 1 order by 2 desc limit 20
+```
+
+A digest hides no value that can be guessed: whoever has a list of names
+can work out the digest of each.
 
 **Long values.** A map is one column of a data file, its values one after
 another: to read the name of the model a span called is to read the
@@ -1204,7 +1358,33 @@ as a question does, and the list is of the workspaces the token may ask of:
 401 with no token the file names, and an empty list for a token that may
 only send. The catalog is asked each time, so a table made a moment ago is
 there, and no table is read for the list; while the catalog is away the
-answer is 503 with the kind `catalog`. `information_schema` and every
+answer is 503 with the kind `catalog`.
+
+`GET /api/v1/tables/acme.logs` is of one table, and says how long it keeps
+its rows:
+
+```json
+{"name": "acme.logs", "workspace": "acme", "table": "logs", "retention_seconds": 2592000}
+```
+
+`retention_seconds` is the table's own word, as `siglake retention` prints
+it: a number of seconds, 0 for ever, and `null` where the table says
+nothing. One that says nothing keeps its rows as long as the program that
+keeps the table is told (`--retention-secs`), which a reader does not know.
+What is dropped is whole files, each once its newest row is past that time,
+so rows older than it are found
+([running.md](running.md#how-long-rows-are-kept)). A table that is not
+there is 404 with the kind `table`, and with tokens the request is held to
+the table's workspace as a question is. A byte of the name that a path has
+a use for is said by its number: `/api/v1/tables/a%2Fb` is of the table
+`a/b`. The table's metadata is read for it at each request. So the request
+has a place among the questions answered at once, the reader's
+(`--max-questions`, 503) and its workspace's (429), and is counted as one.
+It is given up sooner than a question: after ten seconds, or
+`--max-seconds` where that is less (504). The reader tells how long rows
+are kept and does not set it: `siglake retention` does.
+
+`information_schema` and every
 `SHOW` statement (`SHOW TABLES`, `SHOW COLUMNS`, `SHOW ALL`) are off, 400
 with the kind `question`: they would say every table to anyone. `DESCRIBE`
 is asked of a table or of a question, and of a workspace as any question
@@ -1233,6 +1413,209 @@ other: `public.logs` is the `logs` of a workspace named `public`, or a
 table that is not there. (In 1.0.0 `public.logs` was the `logs` the reader
 was started with, by DataFusion's own name for where a session's tables
 are, and `default.logs` only ever the catalog's.)
+
+## Which attributes a table has
+
+What a front end fills its menus with, and what an agent asks of a table
+it does not know: which keys there are, and which values stand under one.
+SQL answers both by reading the rows
+(`select distinct unnest(map_keys(log_attributes)) from acme.logs`), and
+its cost is the range's. These two addresses read what the files say of
+themselves, and little of the rows.
+
+```
+POST /api/v1/attributes
+{"table": "acme.logs", "from": "2026-01-31T12:00:00Z", "to": "2026-01-31T13:00:00Z", "prefix": "http."}
+
+{"keys": [
+   {"key": "http.route", "of": "record", "type": "string", "column": "log_attributes"},
+   {"key": "http.status_code", "of": "record", "type": "int", "column": "log_attributes_int"}],
+ "truncated": false, "complete": true, "incomplete": [],
+ "first_time": "2026-01-31T11:57:12.409130Z", "last_time": "2026-01-31T13:01:40.118Z", "stats": {...}}
+
+POST /api/v1/attributes/values
+{"table": "acme.logs", "key": "http.status_code", "from": "2026-01-31T12:00:00Z"}
+
+{"values": [{"value": 200, "type": "int"}, {"value": 404, "type": "int"}],
+ "truncated": false, "complete": true, "incomplete": [],
+ "first_time": "2026-01-31T11:57:12.409130Z", "last_time": "2026-01-31T18:20:05.992100Z", "stats": {...}}
+```
+
+| field | | |
+|---|---|---|
+| `table` | text, required | as a question in SQL names it: `acme.logs`, which is the name `/api/v1/tables` gives, and `"acme"."logs"` or `ACME.Logs` is the same table |
+| `from`, `to` | a time | from the first, up to but not at the second. A whole number of nanoseconds since 1970, as `timestamp_ns` is, or that as text, or text as `timestamp` is written. Without `from`, from the first row there is; without `to`, to the last. The latest is read first, up to the bounds below |
+| `prefix`, `contains` | text, 256 bytes at most | only the keys, or the values, that begin with the one and contain the other, letter for letter. A number or a boolean is compared as the answer writes it: `1e+21`, `0.5`, `true` |
+| `limit` | 1 to 10,000 | the most that are given: 1,000 where it is not said |
+| `row_groups` | 0 to 65,536 | how far to look (below) |
+| `timeout_ms` | whole number above 0 | as a question in SQL has it |
+| `key` | text, 256 bytes at most | of values: the key they stand under. Required there |
+| `of` | `record`, `resource`, `scope` or `column` | of values: what the key is a key of. Whichever, where it is not said |
+| `type` | `string`, `int`, `double` or `bool` | of values: the type they were sent as. Whichever, where it is not said |
+
+A field that is not known is refused, and so is a number past its most.
+So are the values of a column (`"of": "column"`) that is not among the
+fourteen below, or that the table has not: 400, with the names of those it
+has.
+
+**A key** comes with what it is a key of: the record itself (a log record,
+a span or a data point), its resource or its scope; with the type its
+values were sent as; and with the column that holds it, so that
+`column['key']` is how a question in SQL reads it. A key sent as two types
+is listed twice, and one that stands in two places is too. Beside the
+attributes stand the table's own columns that a menu lists, with `of`
+`column`, whatever the rows hold: `service_name`, `scope_name` and
+`scope_version` of every table; `severity_text`, `severity_number` and
+`event_name` of logs; `span_name`, `span_kind`, `status_code` and
+`status_message` of spans; `metric_name`, `metric_type`, `metric_unit` and
+`aggregation_temporality` of data points. In a question in SQL they are
+named alone. A column has a value in every row: the empty text is one, for
+the rows that were sent none. The attributes of a span's events and links
+and of a data point's exemplars are not listed: they are in no map of the
+table's.
+
+**A value** is an object, `{"value": ..., "type": ...}`: a string, a
+number or a boolean of JSON (`NaN`, `inf` and `-inf` are strings, being no
+numbers of JSON's). A program that reads JSON's numbers as doubles reads a
+whole number past 2^53 wrong, here as in rows.
+
+**The order** is that of the text's bytes. Keys are listed by name, then by
+what they are of (`record`, `resource`, `scope`, `column`), then by type.
+Of values the strings are first, then the whole numbers from the least,
+the decimals, and `false` before `true`. `limit` keeps the first of the
+list as it would be whole, `prefix` and `contains` having been looked at
+before; `truncated` says that there were more. So the next of a long list
+are found by a longer `prefix`.
+
+**What may be missing is said.** `complete` is false whenever anything of
+the range could be missing from the list, and `incomplete` has a line for
+each thing that made it so:
+
+| `why` | what it says |
+|---|---|
+| `limit` | there are more than the `limit` asked for |
+| `rows` | of values: the rows of `row_groups` row groups were read, the latest of the `of_row_groups` that hold the key |
+| `index` | of values: for `row_groups` of the others the files' indexes were asked, and an index does not list a value that few rows hold |
+| `range` | `row_groups` row groups were looked at, of `files` files, and the range has `of_files` files and more row groups |
+| `dictionary` | of keys: in `row_groups` row groups there are so many different keys that the file does not list them all in one place |
+| `long` | about `left_out` different keys or values, of those `prefix` and `contains` ask for, are longer than `bytes` (256) bytes, and left out |
+
+`complete_since` is there when a time bounds what is missing: nothing from
+that time to the range's end is missing, but for what `limit` and `long`
+say. A front end may show that time, or send it back as `from`. The same
+question of a table that has not changed has the same list.
+
+**A list is of whole row groups**, and so may hold a key or a value that
+only a row outside of the range has: never one that no row has. A data file
+keeps its rows in row groups, of 1,048,576 rows at the most unless ingest
+was told otherwise, and a row group is looked at when any of its rows may be
+in the range. How far outside of it the others are is the table's: seconds
+or minutes where many rows arrive, and a month in a table of one row an
+hour, whose keys of the last hour are then those of the month.
+`first_time` and `last_time` say it: the times of the first and of the last
+row of the row groups the list is from, as their `timestamp` is written.
+Those are, of the keys and of a column's values, all that were looked at;
+of the values under a key, the ones that hold it and whose rows or index
+were read. An index answers for more than was asked of it where a merge
+wrote it: a merge that copies row groups as they are writes one part of the
+index over as many of them as have 1,048,576 rows together. The values
+listed are then those of all of these, and so are the two times. They are
+left out where the list is from none. A question in SQL with the same range
+in its `where` is of the range's rows alone.
+
+**How far it looks.** The keys, and the values of the table's own columns,
+are read from the dictionary each row group's part of a column begins with,
+which holds every key once in a few hundred bytes: those of the latest
+4,096 row groups of the range. The values under a key have no such list.
+Of those row groups the rows are read of the latest 16 that hold the key,
+and of more where those are small, since the newest rows of a table are in
+many small files until a merge has taken them: until 1,048,576 rows are
+read, or 64 MiB as they are unpacked. (Log records whose attributes take 64
+bytes come to both at once, and of those that take 280 some 240,000 are
+read.) Of rows that are long it is fewer than 16 row groups, once they have
+come to 256 MiB as they are stored. What is read, and counted, is the map
+the key is in, or the file's copy of the map's short values ("Long values",
+above) where the key has no long one. A `prefix` makes the list shorter, and
+not the reading of rows: which row groups hold a value that begins so is not
+known before they are read. For the row groups before those the files'
+indexes are asked, where they hold the attribute ([`--index`](running.md#settings-that-matter)): the
+resource's and the scope's in a table of logs or of spans made with the
+default list, and every attribute's in one of metrics. The latest are asked
+first, up to 64 MiB of them. **An index lists a value only if at least 16
+rows of a row group hold it** (or as many as `siglake ingest
+--attribute-term-rows` said when the file was written), and only if it is
+256 bytes or shorter. So where the index alone was asked a value of a few
+rows is not in the list, and `incomplete` says `index`.
+
+`row_groups` asks for more, or for less: for keys, how many row groups'
+dictionaries to read; for values, the rows of how many row groups that hold
+the key, however many bytes those are. With 65,536, the most, it is every
+row of a table of no more row groups than that, and the answer is complete
+if nothing is too long and `limit` is not met; of a larger table the latest
+65,536 are looked at, `range` says so, and a list of all of it is SQL's to
+make, or that of several ranges. With 0 no row is read: the values are
+those the indexes list, and the keys the table's own columns.
+
+**What it holds.** What is kept of the dictionaries, of the indexes and of
+the rows is counted to the memory the reader's questions share
+(`--questions-memory-mib`), and so is what says which row groups are looked
+at and which rows are to be read, as it is of a question in SQL. A look that
+finds no room for it is refused (507). It is told by all the row groups of
+the files that are opened, which are as many of the latest files as the
+reader looks up at once, 256: of a table of 66,000 row groups in six files a
+look at the keys held 14 MiB at its most, 11 of them counted, whether it was
+of 4,096 row groups or of 65,536. One at the values under a key holds what
+the same question in SQL does to say what it reads: with 65,536 row groups to
+read some 410 MiB, of which 64 were counted, and SQL some 460, of which 61
+were. A look that finds no room for what it is to read is told what makes
+that less. A shorter range (`from`, `to`) does. Fewer `row_groups` may be
+enough where more files than those 256 had to be opened to come to as many,
+or where it was the list of the row groups whose rows are read that found no
+room. A look that is refused by a step of its plan as it runs, such as a sum
+over its rows (`AggregateStream`), is told nothing of what helps: there too a
+shorter range or fewer `row_groups` may be enough.
+
+What was found is counted once, as it stands in the rows, and is told as
+JSON, which is held more than once until the reply is sent. So how much a
+look holds then is told by how long its keys or values are in JSON. Two
+looks at the keys, each of 10,000 keys of 250 bytes in every one of the
+twelve maps, were both counted as 33 MiB. One held 102 MiB: its keys were of
+plain letters, a byte each in JSON. The other held 374 MiB: nearly every
+byte of its keys was a control character, which JSON writes in six
+(`\u0001`). What holds this is `--max-answer-bytes`, which counts the JSON:
+29 MiB of the one and 166 of the other, so a look held two to four times
+what is counted there. In three runs of five 64 looks at once at such keys
+ended a reader of 8 GiB whose caches had been filled, at the default
+settings; with 64 MiB for `--max-answer-bytes`, in four runs of four, every
+one was refused (507) and the reader went on. The files' footers are counted
+to no question of either kind. Those of the table of 66,000 row groups took
+0.9 GiB, and `--metadata-cache-mb` says how much of them is kept between
+questions.
+
+**Where SQL is quicker.** The keys are found sooner here, and in a small
+part of the time where the range is long. So are the values under a key
+over a long range, where a look at the latest row groups is enough. Not so
+everywhere: of very many different keys the first 10,000 in order took 150
+ms here and 112 ms in SQL (5.2 million, in as many records), and any
+10,000 took SQL 94 ms; the values of one of the table's own columns
+over all of a table are SQL's to give out of the indexes (`select distinct
+service_name from acme.logs`, 23 ms where this took 192 in a table of a
+billion records), and a key of very many values, of which any thousand will
+do, is asked in SQL with a `limit` and no order, which ends at the first
+thousand it meets (1.0 s there, and 21 s here with every row group asked
+for, since these are the first in their order).
+
+**A question like any other.** It bears a token as a question in SQL does
+and is refused alike (403 for a table of a workspace the token is not for,
+whether it is there or not), it takes one of the places the reader and the
+workspace have for questions, and it is held to the same
+[bounds](#what-a-question-may-take): the bytes of its body, the size of its
+plan, the time it may run, the memory questions may hold and the reader
+itself, and the bytes of an answer sent whole (of a look, both what it found
+and the reply that tells it). A refusal has the same
+[kinds](#when-there-is-no-answer). The most it lists is its `limit`,
+whatever the reader's `--max-rows`. `stats` is what it cost, as of an
+answer in SQL. The answer is JSON whatever `Accept` says, and comes whole.
 
 ## Values in rows
 
@@ -1323,7 +1706,7 @@ which release it is.
 |---|---|
 | `GET /readyz` | 200 once each table's version and list of files are read, and with a catalog once it has answered; 503 until then. It stays 200 when the catalog goes away later, and is 503 whenever `/healthz` is |
 | `GET /healthz` | 200, and 503 once so many questions whose askers are gone are still at work that the reader is to be started again ([questions left at work](running.md#questions-left-at-work)) |
-| `GET /metrics` | for Prometheus, under `siglake_query_`. Three of its series name each table the reader has read (`siglake_query_table_version`, `_rows` and `_files`, with the table as a label), whatever workspace it is of: with tokens those three are said only to a token that may ask of every workspace, and left out for anyone else, with one comment line that says so. Everything else is said to anyone |
+| `GET /metrics` | for Prometheus, under `siglake_query_`. Three of its series name each table the reader keeps (`siglake_query_table_version`, `_rows` and `_files`, with the table as a label), whatever workspace it is of: those of a table that was let go of (`--tables-kept`) are gone, and are there again from when it is next asked about. They say what the table holds and count nothing, so none begins from nothing then; what is counted is counted of the reader and goes on whichever tables are let go of. As for who is told them: with tokens those three are said only to a token that may ask of every workspace, and left out for anyone else, with one comment line that says so. Everything else is said to anyone |
 | `GET /api/v1/version` | which release answers, as JSON: `{"program": "siglake-query", "version": "1.0.2", "commit": "..."}`. `version` is the release's own number, the one `--version` and `siglake_query_build_info` say: a build made of the source before a release is numbered says the release before it. `commit` is `null` in a build that was not told which commit it is of (`SIGLAKE_COMMIT`) |
 
 What the reader says of itself at length names its tables and what each
@@ -1350,7 +1733,7 @@ go by are not among them.
 
 | | |
 |---|---|
-| `GET /stats` | what the process has read so far, as JSON, a table at a time and in all |
+| `GET /stats` | what the process has read so far, as JSON, in all and a table at a time, of the tables it keeps: one that was let go of (`--tables-kept`) and is asked about again counts from nothing |
 | `GET /held` | what is held of the tables' files |
 | `GET /heap` | the places that hold the most of the heap, for a reader started with `SIGLAKE_HEAP_SITES` |
 | `GET /heap/allocator` | the allocator's own account of its pages |
@@ -1369,6 +1752,10 @@ answered or not), `questions_failed`, `questions_out_of_time`,
 `questions_out_of_memory`, `questions_refused` (told to come back, or
 refused for its token once its plan was made, and not counted as ended),
 `question_seconds` (a histogram),
+`parts_for_peers` and `parts_refused` (the parts of other readers'
+questions among those that ended and among those refused, where readers
+answer a question together: [running.md](running.md#what-a-reader-says-of-it)
+has these and what a reader counts of its own asking),
 `questions_memory_bytes` (held now), `questions_memory_limit_bytes` (the
 most they may hold, 0 for none) and `questions_memory_peak_bytes` (the most
 they have held since the reader started). Of what is held now,

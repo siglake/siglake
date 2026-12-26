@@ -383,9 +383,9 @@ impl Packs {
         // The table says how long the end is, and then that is what is read.
         let tail_start = size.saturating_sub(if pack.tail > 0 { pack.tail } else { TAIL_BYTES });
         let tail = store.get_range(key, tail_start..size).await.with_context(|| format!("read the end of {key}"))?;
-        let trailer = PackTrailer::parse(&tail)?;
-        let dir = trailer.directory();
-        ensure!(dir.end <= size - PACK_TRAILER_LEN as u64, "the directory of {key} is outside the pack");
+        let damaged = |why: anyhow::Error| anyhow::anyhow!("the end of the term pack {key} is damaged: {why:#}");
+        let trailer = PackTrailer::parse(&tail).map_err(damaged)?;
+        let dir = trailer.directory_within(size).map_err(damaged)?;
         let directory = if dir.start >= tail_start {
             PackDirectory::parse(&tail[(dir.start - tail_start) as usize..(dir.end - tail_start) as usize], &trailer)
         } else {
@@ -395,7 +395,7 @@ impl Packs {
             whole.extend_from_slice(&tail[..(dir.end - tail_start) as usize]);
             PackDirectory::parse(&whole, &trailer)
         }
-        .with_context(|| format!("the directory of {key}"))?;
+        .map_err(damaged)?;
         let directory = Arc::new(directory);
         self.work.directories.fetch_add(1, Relaxed);
         self.work.directory_ns.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
@@ -691,6 +691,81 @@ mod tests {
         (key, file.len() as u64, file)
     }
 
+    /// The last bytes of a pack say where its directory is and how long, and
+    /// no sum covers them. With any bit of them changed the pack is refused
+    /// by its name, and where it is the place that is another, nothing is
+    /// read by it.
+    #[tokio::test]
+    async fn a_pack_whose_end_says_its_directory_is_elsewhere_is_refused() {
+        use crate::store::{Counted, Reads};
+        let store = Arc::new(InMemory::new());
+        let mut sources = Vec::new();
+        for f in 0..2 {
+            let (bodies, values) = rows(f, 5000);
+            let (_, _, bytes) = put_index(&store, &format!("index/f{f}.puffin"), true, &bodies, &values).await;
+            sources.push(siglake::pack::source_of(&format!("index/f{f}.puffin"), &bytes).unwrap().unwrap());
+        }
+        let packed = siglake::pack::build(&sources).unwrap();
+        let reads = Arc::new(Reads::default());
+        let counted = Counted::new(store.clone(), reads.clone());
+        // Less is read at first than the directory takes, and more.
+        for tail in [PACK_TRAILER_LEN as u64 + 9, packed.tail, packed.tail + 100] {
+            let mut pack = PackAt { key: Path::from("index/pack.ktp"), size: packed.bytes.len() as u64, tail, tally: None, least: 0 };
+            store.put(&pack.key, PutPayload::from(packed.bytes.clone())).await.unwrap();
+            assert_eq!(Packs::new().directory(&counted, &pack).await.unwrap().files.len(), 2);
+            let trailer = packed.bytes.len() - PACK_TRAILER_LEN;
+            let mut lying: Vec<(usize, Vec<u8>)> = (0..PACK_TRAILER_LEN * 8)
+                .map(|bit| {
+                    let mut lying = packed.bytes.clone();
+                    lying[trailer + bit / 8] ^= 1 << (bit % 8);
+                    (bit / 8, lying)
+                })
+                .collect();
+            // And one that begins with the pack.
+            lying.push((0, [&packed.bytes[..trailer], &[0; 8], &packed.bytes[trailer + 8..]].concat()));
+            for (n, (at, lying)) in lying.into_iter().enumerate() {
+                pack.key = Path::from(format!("index/lying{n}.ktp"));
+                store.put(&pack.key, PutPayload::from(lying)).await.unwrap();
+                let before = reads.gets.load(Relaxed);
+                let why = Packs::new().directory(&counted, &pack).await.map(|_| ()).expect_err("a pack whose trailer was changed").to_string();
+                assert!(why.starts_with(&format!("the end of the term pack {} is damaged: ", pack.key)), "byte {at} of the trailer: {why}");
+                assert!(at >= 12 || reads.gets.load(Relaxed) - before == 1, "byte {at} of the trailer: read by it");
+            }
+        }
+    }
+
+    /// So with an index file, whose index has such a trailer: with a bit of
+    /// it changed the file is refused by its name, and nothing is read by a
+    /// place that is another.
+    #[tokio::test]
+    async fn an_index_whose_end_says_its_directory_is_elsewhere_is_refused() {
+        use crate::store::{Counted, Reads};
+        use siglake::seg2::TRAILER_LEN;
+        let store = Arc::new(InMemory::new());
+        let reads = Arc::new(Reads::default());
+        let counted = Counted::new(store.clone(), reads.clone());
+        let (bodies, values) = rows(0, 5000);
+        for positions in [true, false] {
+            let (key, size, file) = put_index(&store, "index/f.puffin", positions, &bodies, &values).await;
+            let (_, index) = siglake::index::puffin_blob(&file).unwrap();
+            let trailer = index.as_ptr() as usize - file.as_ptr() as usize + index.len() - TRAILER_LEN;
+            // What is read first holds the directory, and less than it.
+            for tail in [size, (file.len() - trailer + 9) as u64] {
+                assert!(Indexes::new(tail).open(&counted, &key, size).await.is_ok());
+                for bit in 0..TRAILER_LEN * 8 {
+                    let mut lying = file.to_vec();
+                    lying[trailer + bit / 8] ^= 1 << (bit % 8);
+                    let key = Path::from(format!("index/lying{bit}.puffin"));
+                    store.put(&key, PutPayload::from(lying)).await.unwrap();
+                    let before = reads.gets.load(Relaxed);
+                    let why = Indexes::new(tail).open(&counted, &key, size).await.map(|_| ()).expect_err(&format!("bit {bit} of the trailer")).to_string();
+                    assert!(why.contains(key.as_ref()), "bit {bit} of the trailer: {why}");
+                    assert!(bit >= 128 || reads.gets.load(Relaxed) - before == 1, "bit {bit} of the trailer: read by it");
+                }
+            }
+        }
+    }
+
     /// Every question a pack answers for gets from each file, through the
     /// pack, the answer the file's own index gives; with the index files
     /// out of the store, so that nothing can have been read of them.
@@ -878,6 +953,134 @@ mod tests {
             drop(gone);
             assert_eq!((Arc::strong_count(&kept), Arc::strong_count(&tally)), (1, 1));
         }
+    }
+
+    /// An index file and a term pack damaged in the store: cut short, or
+    /// with a bit changed. A question asked of a file by its index, by
+    /// the pack's tally or through the pack is then refused, or answered
+    /// as the whole ones answer it: never otherwise, and never with a
+    /// panic. The damage is the plan the formats' own tests go by
+    /// (`src/damaged.rs`), an eighth of it and every place named.
+    ///
+    /// Which guard refuses a copy is not told apart here. Most changed bits
+    /// are met as a section is unpacked or its parts are counted, so this
+    /// passes with any one of the formats' checksums taken out, and with
+    /// five of them. Those are held by the core's own tests, one a format
+    /// (`.._cut_short_or_changed_..`). What this holds is the reader's own
+    /// part: where it reads, which a damaged copy says of itself, and that
+    /// what it cannot read is a refusal on each of the four ways.
+    ///
+    /// Left out:
+    /// a bit changed in the pack's trailer. Some of its bits, where it says
+    /// its directory is, are met with a panic and not a refusal today, and
+    /// the test that holds them belongs to the mend of that.
+    #[tokio::test]
+    async fn a_damaged_index_file_or_pack_ends_in_no_panic_and_no_other_answer() {
+        use futures::FutureExt as _;
+        let leaf = |function: &str, argument: &str| Node::Leaf(Text::parse(function, argument).unwrap());
+        let value = |column: &str, value: &str| Node::Value { column: column.to_string(), value: value.to_string() };
+        let store = InMemory::new();
+        let (mut files, mut sources, mut stored) = (Vec::new(), Vec::new(), Vec::new());
+        for (f, n) in [2500usize, 2000].iter().enumerate() {
+            let (bodies, values) = rows(f, *n);
+            let name = format!("index/f{f}.puffin");
+            let (key, size, bytes) = put_index(&store, &name, true, &bodies, &values).await;
+            sources.push(siglake::pack::source_of(&name, &bytes).unwrap().expect("an index that lists its terms"));
+            files.push((key, size));
+            stored.push(bytes);
+        }
+        let packed = siglake::pack::build(&sources).unwrap();
+        let pack = PackAt { key: Path::from("index/pack.ktp"), size: packed.bytes.len() as u64, tail: packed.tail, tally: packed.tally.as_ref().map(|tally| tally.place.clone()), least: 0 };
+        let packed = Bytes::from(packed.bytes);
+        store.put(&pack.key, PutPayload::from(packed.clone())).await.unwrap();
+        let questions = [value("severity_text", "ERROR"), leaf("word_phrase", "connection refused"), leaf("word_terms", "failed order")];
+
+        /// What each file answers each question, four ways: by its index,
+        /// by the pack's tally, and through the pack for the rows and for
+        /// their number, where the pack answers. Read by a reader that has
+        /// kept nothing, or the first thing refused.
+        async fn asked(store: &InMemory, files: &[(Path, u64)], pack: &PackAt, questions: &[Node]) -> anyhow::Result<Vec<Option<Matched>>> {
+            let (indexes, packs) = (Indexes::new(4096), Packs::new());
+            let mut out = Vec::new();
+            for node in questions {
+                let tallied = packs.tallied(store, std::slice::from_ref(pack), |path: &str| Path::from(path), node, &[]).await?;
+                let mut over = Vec::new();
+                for need_rows in [true, false] {
+                    over.push((need_rows, packs.prepare(store, std::slice::from_ref(pack), |path: &str| Path::from(path), true, node, &[], need_rows).await?));
+                }
+                for (key, size) in files {
+                    out.push(Some(indexes.ask(store, key, *size, node, true).await?));
+                    out.push(match &tallied {
+                        Some(tallied) => Some(Matched::Count(tallied.of(key).context("the tally says nothing of a file")?.0)),
+                        None => None,
+                    });
+                    for (need_rows, over) in &over {
+                        out.push(match over {
+                            Some(over) => {
+                                let through = over.of(key).context("the pack holds nothing of a file")?;
+                                Some(indexes.ask_over(store, key, *size, node, *need_rows, Some(&through)).await?)
+                            }
+                            None => None,
+                        });
+                    }
+                }
+            }
+            Ok(out)
+        }
+
+        let whole = asked(&store, &files, &pack, &questions).await.unwrap();
+        // The value is answered each way, the phrase by the index and
+        // through the pack, the two words by the index alone: and the ways
+        // say one number of each file.
+        let ways: Vec<Vec<bool>> = whole.chunks(4).step_by(files.len()).map(|of_file| of_file.iter().map(Option::is_some).collect()).collect();
+        assert_eq!(ways, [[true, true, true, true], [true, false, true, true], [true, false, false, false]]);
+        for of_file in whole.chunks(4) {
+            let numbers: Vec<u64> = of_file.iter().flatten().map(Matched::count).collect();
+            assert!(numbers[0] > 0 && numbers.iter().all(|number| *number == numbers[0]), "{numbers:?}");
+        }
+        // The places of each format's own fields: the index's trailer in
+        // its file; in the pack, what it says the files hold of the value
+        // asked for, which is where its rows are placed and counted. The
+        // pack's trailer is cut short and its bits are not changed.
+        let (blob, index) = siglake::index::puffin_blob(&stored[0]).unwrap();
+        let index_ends = blob["offset"].as_u64().unwrap() as usize + index.len();
+        let in_index: Vec<usize> = (index_ends - siglake::seg2::TRAILER_LEN..index_ends).collect();
+        let trailer = PackTrailer::parse(&packed).unwrap();
+        let directory = PackDirectory::parse(&packed[trailer.directory().start as usize..trailer.directory().end as usize], &trailer).unwrap();
+        let of_value = directory.term(&field_term("severity_text", b"ERROR")).expect("a value of every file").header();
+        let in_pack: Vec<usize> = (of_value.start as usize..of_value.end as usize).collect();
+        let trailer_at = packed.len() - PACK_TRAILER_LEN;
+        // Refused: of the copies cut short, and of those with a bit changed.
+        let (mut refused, mut read, mut stopped, mut otherwise) = ([0, 0], 0, Vec::new(), Vec::new());
+        for (what, key, bytes, named, unheld) in [("an index file", &files[0].0, &stored[0], &in_index, usize::MAX), ("the pack", &pack.key, &packed, &in_pack, trailer_at)] {
+            let plan = crate::damaged::plan(bytes.len(), named, 30);
+            let tried = |n: usize, damage: crate::damaged::Damage| (n % 8 == 0 || named.contains(&damage.place())) && !matches!(damage, crate::damaged::Damage::Bit(place, _) if place >= unheld);
+            for (_, damage) in plan.iter().enumerate().filter(|(n, damage)| tried(*n, **damage)) {
+                store.put(key, PutPayload::from(damage.of(bytes))).await.unwrap();
+                match std::panic::AssertUnwindSafe(asked(&store, &files, &pack, &questions)).catch_unwind().await {
+                    Err(_) => stopped.push(format!("{what} with {damage:?}")),
+                    Ok(Err(_)) => refused[usize::from(matches!(damage, crate::damaged::Damage::Bit(..)))] += 1,
+                    Ok(Ok(answers)) => {
+                        read += 1;
+                        for (slot, (answer, whole)) in answers.iter().zip(&whole).enumerate() {
+                            if answer.is_some() && answer != whole {
+                                otherwise.push(format!("{what} with {damage:?}: answer {slot} is of {:?} rows, and of the whole one of {:?}", answer.as_ref().map(Matched::count), whole.as_ref().map(Matched::count)));
+                            }
+                        }
+                    }
+                }
+            }
+            store.put(key, PutPayload::from(bytes.clone())).await.unwrap();
+        }
+        assert!(
+            stopped.is_empty() && otherwise.is_empty() && refused[0] > 200 && refused[1] > 150,
+            "{refused:?} refused, {read} answered; {} ended in a panic: {:?}; {} answers were not the whole one's: {:?}",
+            stopped.len(),
+            &stopped[..stopped.len().min(40)],
+            otherwise.len(),
+            &otherwise[..otherwise.len().min(12)]
+        );
+        assert_eq!(asked(&store, &files, &pack, &questions).await.unwrap(), whole);
     }
 
     #[tokio::test]

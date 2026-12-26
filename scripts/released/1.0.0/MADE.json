@@ -1,0 +1,1386 @@
+{
+ "version": "1.0.0",
+ "programs": {
+  "siglake": "siglake 1.0.0",
+  "siglake-query": "siglake-query 1.0.0"
+ },
+ "made": "2026-12-22T09:09Z",
+ "at": "/tmp/siglake-released/1.0.0",
+ "the compactor counted": {
+  "merges": 1,
+  "merge_commits": 1,
+  "upkeep_runs": 11,
+  "upkeep_objects": 46
+ },
+ "logs": {
+  "rows": 260,
+  "answers": [
+   [
+    "select count(*) from logs",
+    [
+     [
+      260
+     ]
+    ]
+   ],
+   [
+    "select count(distinct log_attributes['id']) from logs",
+    [
+     [
+      260
+     ]
+    ]
+   ],
+   [
+    "select service_name, count(*) from logs group by service_name order by service_name",
+    [
+     [
+      "cart",
+      47
+     ],
+     [
+      "checkout",
+      39
+     ],
+     [
+      "gateway",
+      40
+     ],
+     [
+      "ledger",
+      39
+     ],
+     [
+      "mail",
+      48
+     ],
+     [
+      "search",
+      47
+     ]
+    ]
+   ],
+   [
+    "select count(*) from logs where severity_number >= 17",
+    [
+     [
+      52
+     ]
+    ]
+   ],
+   [
+    "select count(*) from logs where severity_text = 'WARN' and service_name = 'ledger'",
+    [
+     [
+      9
+     ]
+    ]
+   ],
+   [
+    "select count(*) from logs where word_terms(body, 'refused connection')",
+    [
+     [
+      8
+     ]
+    ]
+   ],
+   [
+    "select count(*) from logs where word_phrase(body, 'session expired')",
+    [
+     [
+      7
+     ]
+    ]
+   ],
+   [
+    "select count(*) from logs where word_any(body, 'drained rebuilt')",
+    [
+     [
+      84
+     ]
+    ]
+   ],
+   [
+    "select count(*) from logs where log_attributes['kind'] = 'k3'",
+    [
+     [
+      52
+     ]
+    ]
+   ],
+   [
+    "select sum(log_attributes_int['n']) from logs",
+    [
+     [
+      42070
+     ]
+    ]
+   ],
+   [
+    "select count(*) from logs where timestamp_ns >= 1797411563065000000 and timestamp_ns < 1797411563315000000",
+    [
+     [
+      130
+     ]
+    ]
+   ],
+   [
+    "select min(timestamp_ns), max(timestamp_ns) from logs",
+    [
+     [
+      1797411563000000000,
+      1797584363239000000
+     ]
+    ]
+   ],
+   [
+    "select count(*) from logs where trace_id = X'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'",
+    [
+     [
+      0
+     ]
+    ]
+   ],
+   [
+    "select log_attributes['id'], span_id from logs where trace_id = X'0c1d24df1924fa33207acfe47bc15efe' order by 1",
+    [
+     [
+      "r00112",
+      "7f1f627f4c154e81"
+     ],
+     [
+      "r00113",
+      "36c42d557b3e8e84"
+     ],
+     [
+      "r00114",
+      "9d52fb736106b7d2"
+     ],
+     [
+      "r00115",
+      "34614a2befaa802b"
+     ],
+     [
+      "r00116",
+      "db4fb9cc85c8bc11"
+     ],
+     [
+      "r00117",
+      "bca9e7f0e6edb7d0"
+     ],
+     [
+      "r00118",
+      "ed66e673ad69d582"
+     ]
+    ]
+   ],
+   [
+    "select log_attributes['id'], span_id from logs where trace_id = X'864eadd4e8a1d56308113f23dd0199bb' order by 1",
+    [
+     [
+      "r00280",
+      "38b2ed1de00cad60"
+     ],
+     [
+      "r00281",
+      "5677e04e33700e44"
+     ],
+     [
+      "r00282",
+      "f9341b507bd1041c"
+     ],
+     [
+      "r00283",
+      "9501ea5a0426676f"
+     ],
+     [
+      "r00284",
+      "dbbb7e2b304a0f11"
+     ],
+     [
+      "r00285",
+      "4fafb7bfb7faff76"
+     ],
+     [
+      "r00286",
+      "79e4f7e140172daf"
+     ]
+    ]
+   ],
+   [
+    "select log_attributes['id'], span_id from logs where trace_id = X'ff6a024677e9d94c5c9f2d67d5995e89' order by 1",
+    [
+     [
+      "r00049",
+      "5d907368c3376e73"
+     ],
+     [
+      "r00050",
+      "3495e3ae00f81bb8"
+     ],
+     [
+      "r00051",
+      "78479be649e40641"
+     ],
+     [
+      "r00052",
+      "c7ead7ddd15dfd80"
+     ],
+     [
+      "r00053",
+      "e9a4b84cc120aad2"
+     ],
+     [
+      "r00054",
+      "427adbd960a89f5c"
+     ],
+     [
+      "r00055",
+      "69c1684491c9bcdd"
+     ]
+    ]
+   ],
+   [
+    "select body, service_name, severity_number, severity_text, timestamp_ns, trace_id, log_attributes['kind'] from logs where log_attributes['id'] = 'r00000'",
+    [
+     [
+      "connection refused for order 00000 größe überschritten",
+      "cart",
+      5,
+      "DEBUG",
+      1797411563000000000,
+      "9e8aa1f0bae94116763c8c4964c3d03c",
+      "k0"
+     ]
+    ]
+   ],
+   [
+    "select body, service_name, severity_number, severity_text, timestamp_ns, trace_id, log_attributes['kind'] from logs where log_attributes['id'] = 'r00097'",
+    [
+     [
+      "payment drained for order 00097 東京 支払い 完了",
+      "checkout",
+      13,
+      "WARN",
+      1797411563097000000,
+      "4d86257aac70b8ca79f9d073a851fc9a",
+      "k2"
+     ]
+    ]
+   ],
+   [
+    "select body, service_name, severity_number, severity_text, timestamp_ns, trace_id, log_attributes['kind'] from logs where log_attributes['id'] = 'r00194'",
+    [
+     [
+      "session expired for order 00194 заказ отменён",
+      "ledger",
+      5,
+      "DEBUG",
+      1797584363194000000,
+      "74629c3a4b9c354051d9fe372efabe1e",
+      "k4"
+     ]
+    ]
+   ],
+   [
+    "select body, service_name, severity_number, severity_text, timestamp_ns, trace_id, log_attributes['kind'] from logs where log_attributes['id'] = 'r00291'",
+    [
+     [
+      "index refused for order 00291 naïve café",
+      "gateway",
+      17,
+      "ERROR",
+      1797411563291000000,
+      "67572a0bb152db11e5237b0ec1654f87",
+      "k1"
+     ]
+    ]
+   ],
+   [
+    "select body, service_name, severity_number, severity_text, timestamp_ns, trace_id, log_attributes['kind'] from logs where log_attributes['id'] = 'r00319'",
+    [
+     [
+      "payment balanced for order 00319",
+      "mail",
+      5,
+      "DEBUG",
+      1797411563319000000,
+      "3abca95254135f3c9dcfc459d4805529",
+      "k4"
+     ]
+    ]
+   ]
+  ],
+  "rows_with_log": 300,
+  "answers_with_log": [
+   [
+    "select count(*) from logs",
+    [
+     [
+      300
+     ]
+    ]
+   ],
+   [
+    "select count(distinct log_attributes['id']) from logs",
+    [
+     [
+      300
+     ]
+    ]
+   ],
+   [
+    "select service_name, count(*) from logs group by service_name order by service_name",
+    [
+     [
+      "cart",
+      54
+     ],
+     [
+      "checkout",
+      45
+     ],
+     [
+      "gateway",
+      46
+     ],
+     [
+      "ledger",
+      46
+     ],
+     [
+      "mail",
+      55
+     ],
+     [
+      "search",
+      54
+     ]
+    ]
+   ],
+   [
+    "select count(*) from logs where severity_number >= 17",
+    [
+     [
+      60
+     ]
+    ]
+   ],
+   [
+    "select count(*) from logs where severity_text = 'WARN' and service_name = 'ledger'",
+    [
+     [
+      9
+     ]
+    ]
+   ],
+   [
+    "select count(*) from logs where word_terms(body, 'refused connection')",
+    [
+     [
+      9
+     ]
+    ]
+   ],
+   [
+    "select count(*) from logs where word_phrase(body, 'session expired')",
+    [
+     [
+      8
+     ]
+    ]
+   ],
+   [
+    "select count(*) from logs where word_any(body, 'drained rebuilt')",
+    [
+     [
+      96
+     ]
+    ]
+   ],
+   [
+    "select count(*) from logs where log_attributes['kind'] = 'k3'",
+    [
+     [
+      60
+     ]
+    ]
+   ],
+   [
+    "select sum(log_attributes_int['n']) from logs",
+    [
+     [
+      55650
+     ]
+    ]
+   ],
+   [
+    "select count(*) from logs where timestamp_ns >= 1797411563075000000 and timestamp_ns < 1797411563345000000",
+    [
+     [
+      150
+     ]
+    ]
+   ],
+   [
+    "select min(timestamp_ns), max(timestamp_ns) from logs",
+    [
+     [
+      1797411563000000000,
+      1797584363239000000
+     ]
+    ]
+   ],
+   [
+    "select count(*) from logs where trace_id = X'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'",
+    [
+     [
+      0
+     ]
+    ]
+   ],
+   [
+    "select log_attributes['id'], span_id from logs where trace_id = X'0c1d24df1924fa33207acfe47bc15efe' order by 1",
+    [
+     [
+      "r00112",
+      "7f1f627f4c154e81"
+     ],
+     [
+      "r00113",
+      "36c42d557b3e8e84"
+     ],
+     [
+      "r00114",
+      "9d52fb736106b7d2"
+     ],
+     [
+      "r00115",
+      "34614a2befaa802b"
+     ],
+     [
+      "r00116",
+      "db4fb9cc85c8bc11"
+     ],
+     [
+      "r00117",
+      "bca9e7f0e6edb7d0"
+     ],
+     [
+      "r00118",
+      "ed66e673ad69d582"
+     ]
+    ]
+   ],
+   [
+    "select log_attributes['id'], span_id from logs where trace_id = X'87a629bb3e04368610d328954da4fab1' order by 1",
+    [
+     [
+      "r00119",
+      "fbbfa07aedc9d7fe"
+     ]
+    ]
+   ],
+   [
+    "select log_attributes['id'], span_id from logs where trace_id = X'ff6a024677e9d94c5c9f2d67d5995e89' order by 1",
+    [
+     [
+      "r00049",
+      "5d907368c3376e73"
+     ],
+     [
+      "r00050",
+      "3495e3ae00f81bb8"
+     ],
+     [
+      "r00051",
+      "78479be649e40641"
+     ],
+     [
+      "r00052",
+      "c7ead7ddd15dfd80"
+     ],
+     [
+      "r00053",
+      "e9a4b84cc120aad2"
+     ],
+     [
+      "r00054",
+      "427adbd960a89f5c"
+     ],
+     [
+      "r00055",
+      "69c1684491c9bcdd"
+     ]
+    ]
+   ],
+   [
+    "select body, service_name, severity_number, severity_text, timestamp_ns, trace_id, log_attributes['kind'] from logs where log_attributes['id'] = 'r00000'",
+    [
+     [
+      "connection refused for order 00000 größe überschritten",
+      "cart",
+      5,
+      "DEBUG",
+      1797411563000000000,
+      "9e8aa1f0bae94116763c8c4964c3d03c",
+      "k0"
+     ]
+    ]
+   ],
+   [
+    "select body, service_name, severity_number, severity_text, timestamp_ns, trace_id, log_attributes['kind'] from logs where log_attributes['id'] = 'r00097'",
+    [
+     [
+      "payment drained for order 00097 東京 支払い 完了",
+      "checkout",
+      13,
+      "WARN",
+      1797411563097000000,
+      "4d86257aac70b8ca79f9d073a851fc9a",
+      "k2"
+     ]
+    ]
+   ],
+   [
+    "select body, service_name, severity_number, severity_text, timestamp_ns, trace_id, log_attributes['kind'] from logs where log_attributes['id'] = 'r00194'",
+    [
+     [
+      "session expired for order 00194 заказ отменён",
+      "ledger",
+      5,
+      "DEBUG",
+      1797584363194000000,
+      "74629c3a4b9c354051d9fe372efabe1e",
+      "k4"
+     ]
+    ]
+   ],
+   [
+    "select body, service_name, severity_number, severity_text, timestamp_ns, trace_id, log_attributes['kind'] from logs where log_attributes['id'] = 'r00291'",
+    [
+     [
+      "index refused for order 00291 naïve café",
+      "gateway",
+      17,
+      "ERROR",
+      1797411563291000000,
+      "67572a0bb152db11e5237b0ec1654f87",
+      "k1"
+     ]
+    ]
+   ],
+   [
+    "select body, service_name, severity_number, severity_text, timestamp_ns, trace_id, log_attributes['kind'] from logs where log_attributes['id'] = 'r00359'",
+    [
+     [
+      "ledger balanced for order 00359",
+      "ledger",
+      5,
+      "DEBUG",
+      1797411563359000000,
+      "e50cbe44774b7bd5ecb5a2d83f98665c",
+      "k4"
+     ]
+    ]
+   ]
+  ]
+ },
+ "spans": {
+  "rows": 156,
+  "answers": [
+   [
+    "select count(*) from spans",
+    [
+     [
+      156
+     ]
+    ]
+   ],
+   [
+    "select service_name, count(*) from spans group by service_name order by service_name",
+    [
+     [
+      "ad-1",
+      17
+     ],
+     [
+      "catalog-1",
+      7
+     ],
+     [
+      "checkout",
+      14
+     ],
+     [
+      "currency",
+      2
+     ],
+     [
+      "currency-1",
+      12
+     ],
+     [
+      "frontend",
+      35
+     ],
+     [
+      "frontend-1",
+      2
+     ],
+     [
+      "gateway",
+      11
+     ],
+     [
+      "inventory",
+      2
+     ],
+     [
+      "inventory-1",
+      21
+     ],
+     [
+      "notification-1",
+      5
+     ],
+     [
+      "orders",
+      1
+     ],
+     [
+      "payment",
+      1
+     ],
+     [
+      "pricing",
+      2
+     ],
+     [
+      "quote",
+      4
+     ],
+     [
+      "search-1",
+      10
+     ],
+     [
+      "shipping-1",
+      8
+     ],
+     [
+      "user",
+      2
+     ]
+    ]
+   ],
+   [
+    "select span_name, count(*) from spans group by span_name order by span_name",
+    [
+     [
+      "GET /api/v1/items",
+      2
+     ],
+     [
+      "GET /api/v1/orders",
+      3
+     ],
+     [
+      "GET /api/v1/orders/{id}",
+      6
+     ],
+     [
+      "GET /api/v1/payments",
+      7
+     ],
+     [
+      "GET /api/v1/payments/{id}",
+      3
+     ],
+     [
+      "GET /api/v1/quotes",
+      3
+     ],
+     [
+      "GET /api/v1/quotes/{id}",
+      7
+     ],
+     [
+      "GET /api/v1/reviews",
+      4
+     ],
+     [
+      "GET /api/v1/reviews/{id}",
+      1
+     ],
+     [
+      "GET /api/v1/sessions",
+      2
+     ],
+     [
+      "GET /api/v1/sessions/{id}",
+      1
+     ],
+     [
+      "INSERT carts",
+      1
+     ],
+     [
+      "INSERT invoices",
+      1
+     ],
+     [
+      "INSERT items",
+      1
+     ],
+     [
+      "INSERT offers",
+      1
+     ],
+     [
+      "INSERT orders",
+      1
+     ],
+     [
+      "INSERT products",
+      1
+     ],
+     [
+      "POST",
+      41
+     ],
+     [
+      "POST /api/v1/invoices",
+      4
+     ],
+     [
+      "POST /api/v1/shipments",
+      8
+     ],
+     [
+      "POST /api/v1/shipments/{id}",
+      2
+     ],
+     [
+      "POST /api/v1/users",
+      1
+     ],
+     [
+      "POST /api/v1/users/{id}",
+      1
+     ],
+     [
+      "PUT /api/v1/carts",
+      2
+     ],
+     [
+      "PUT /api/v1/carts/{id}",
+      3
+     ],
+     [
+      "PUT /api/v1/offers/{id}",
+      1
+     ],
+     [
+      "PUT /api/v1/products",
+      2
+     ],
+     [
+      "PUT /api/v1/products/{id}",
+      2
+     ],
+     [
+      "SELECT carts",
+      1
+     ],
+     [
+      "SELECT items",
+      2
+     ],
+     [
+      "SELECT orders",
+      1
+     ],
+     [
+      "SELECT payments",
+      3
+     ],
+     [
+      "SELECT products",
+      3
+     ],
+     [
+      "SELECT sessions",
+      1
+     ],
+     [
+      "SELECT shipments",
+      1
+     ],
+     [
+      "SELECT users",
+      2
+     ],
+     [
+      "UPDATE carts",
+      1
+     ],
+     [
+      "UPDATE invoices",
+      1
+     ],
+     [
+      "UPDATE offers",
+      1
+     ],
+     [
+      "UPDATE users",
+      1
+     ],
+     [
+      "ad-1.price",
+      1
+     ],
+     [
+      "checkout.rank",
+      1
+     ],
+     [
+      "currency-1.validate",
+      1
+     ],
+     [
+      "frontend.authorize",
+      2
+     ],
+     [
+      "frontend.price",
+      3
+     ],
+     [
+      "frontend.rank",
+      2
+     ],
+     [
+      "frontend.render",
+      1
+     ],
+     [
+      "frontend.serialize",
+      2
+     ],
+     [
+      "frontend.validate",
+      2
+     ],
+     [
+      "gateway.serialize",
+      2
+     ],
+     [
+      "inventory-1.authorize",
+      1
+     ],
+     [
+      "inventory-1.price",
+      1
+     ],
+     [
+      "inventory-1.rank",
+      1
+     ],
+     [
+      "inventory-1.render",
+      1
+     ],
+     [
+      "inventory-1.validate",
+      1
+     ],
+     [
+      "notification-1.dedupe",
+      1
+     ],
+     [
+      "search-1.price",
+      1
+     ],
+     [
+      "search-1.serialize",
+      1
+     ],
+     [
+      "shipping-1.rank",
+      1
+     ]
+    ]
+   ],
+   [
+    "select status_code, count(*) from spans group by status_code order by status_code",
+    [
+     [
+      0,
+      156
+     ]
+    ]
+   ],
+   [
+    "select count(*) from spans where word_terms(span_name, 'orders')",
+    [
+     [
+      11
+     ]
+    ]
+   ],
+   [
+    "select min(timestamp_ns), max(timestamp_ns), sum(duration_ns) from spans",
+    [
+     [
+      1758585600000100155,
+      1758587340011540834,
+      3011901538
+     ]
+    ]
+   ],
+   [
+    "select count(*), sum(cardinality(events)) from spans where cardinality(events) > 0",
+    [
+     [
+      6,
+      6
+     ]
+    ]
+   ],
+   [
+    "select count(*) from spans where trace_id = X'00000000000000000000000000000001'",
+    [
+     [
+      0
+     ]
+    ]
+   ],
+   [
+    "select span_name, service_name, timestamp_ns, duration_ns, status_code from spans where trace_id = X'69064b3eed8fc0fa11aa7f78151fba4a' order by timestamp_ns, span_name",
+    [
+     [
+      "GET /api/v1/quotes/{id}",
+      "checkout",
+      1758586056000421109,
+      31075355,
+      0
+     ],
+     [
+      "POST",
+      "checkout",
+      1758586056008189947,
+      8960026,
+      0
+     ],
+     [
+      "POST /api/v1/shipments/{id}",
+      "shipping-1",
+      1758586056008637948,
+      8064024,
+      0
+     ],
+     [
+      "POST",
+      "shipping-1",
+      1758586056009309950,
+      519816,
+      0
+     ],
+     [
+      "PUT /api/v1/products/{id}",
+      "inventory-1",
+      1758586056009335940,
+      467836,
+      0
+     ],
+     [
+      "inventory-1.rank",
+      "inventory-1",
+      1758586056009394419,
+      43238,
+      0
+     ],
+     [
+      "POST",
+      "inventory-1",
+      1758586056009511378,
+      86428,
+      0
+     ],
+     [
+      "PUT /api/v1/carts/{id}",
+      "ad-1",
+      1758586056009515699,
+      77786,
+      0
+     ],
+     [
+      "inventory-1.render",
+      "inventory-1",
+      1758586056009628337,
+      53602,
+      0
+     ],
+     [
+      "POST",
+      "shipping-1",
+      1758586056010653954,
+      536885,
+      0
+     ],
+     [
+      "POST /api/v1/shipments",
+      "ad-1",
+      1758586056010680798,
+      483197,
+      0
+     ],
+     [
+      "SELECT shipments",
+      "ad-1",
+      1758586056010761330,
+      113816,
+      0
+     ],
+     [
+      "UPDATE users",
+      "ad-1",
+      1758586056010922395,
+      72277,
+      0
+     ],
+     [
+      "POST",
+      "shipping-1",
+      1758586056011997958,
+      1151911,
+      0
+     ],
+     [
+      "PUT /api/v1/carts/{id}",
+      "ad-1",
+      1758586056012055553,
+      1036721,
+      0
+     ],
+     [
+      "ad-1.price",
+      "ad-1",
+      1758586056012228339,
+      138156,
+      0
+     ],
+     [
+      "SELECT payments",
+      "ad-1",
+      1758586056012573912,
+      164405,
+      0
+     ],
+     [
+      "POST",
+      "shipping-1",
+      1758586056013341962,
+      663003,
+      0
+     ],
+     [
+      "POST /api/v1/invoices",
+      "inventory-1",
+      1758586056013375112,
+      596703,
+      0
+     ],
+     [
+      "POST",
+      "shipping-1",
+      1758586056014685966,
+      1007991,
+      0
+     ],
+     [
+      "GET /api/v1/reviews",
+      "inventory-1",
+      1758586056014736365,
+      907193,
+      0
+     ],
+     [
+      "POST",
+      "inventory-1",
+      1758586056014963163,
+      356352,
+      0
+     ],
+     [
+      "GET /api/v1/reviews/{id}",
+      "catalog-1",
+      1758586056014980980,
+      320718,
+      0
+     ],
+     [
+      "SELECT sessions",
+      "catalog-1",
+      1758586056015034433,
+      55273,
+      0
+     ],
+     [
+      "POST",
+      "catalog-1",
+      1758586056015141339,
+      83145,
+      0
+     ],
+     [
+      "GET /api/v1/orders",
+      "notification-1",
+      1758586056015145496,
+      74831,
+      0
+     ]
+    ]
+   ]
+  ]
+ },
+ "points": {
+  "rows": 180,
+  "answers": [
+   [
+    "select count(*) from points",
+    [
+     [
+      180
+     ]
+    ]
+   ],
+   [
+    "select metric_type, count(*) from points group by metric_type order by metric_type",
+    [
+     [
+      "exponential_histogram",
+      15
+     ],
+     [
+      "gauge",
+      45
+     ],
+     [
+      "histogram",
+      60
+     ],
+     [
+      "sum",
+      55
+     ],
+     [
+      "summary",
+      5
+     ]
+    ]
+   ],
+   [
+    "select metric_name, count(*) from points group by metric_name order by metric_name",
+    [
+     [
+      "app.bytes.sent",
+      5
+     ],
+     [
+      "app.queue.depth",
+      10
+     ],
+     [
+      "app.requests.processed",
+      30
+     ],
+     [
+      "gc.pause.seconds",
+      5
+     ],
+     [
+      "http.client.request.duration",
+      10
+     ],
+     [
+      "http.server.active_requests",
+      10
+     ],
+     [
+      "http.server.request.duration",
+      50
+     ],
+     [
+      "jvm.cpu.recent_utilization",
+      5
+     ],
+     [
+      "jvm.memory.used",
+      30
+     ],
+     [
+      "jvm.thread.count",
+      10
+     ],
+     [
+      "rpc.server.duration",
+      15
+     ]
+    ]
+   ],
+   [
+    "select service_name, count(*) from points group by service_name order by service_name",
+    [
+     [
+      "checkout",
+      72
+     ],
+     [
+      "currency",
+      36
+     ],
+     [
+      "fraud-detection-1",
+      36
+     ],
+     [
+      "gateway",
+      36
+     ]
+    ]
+   ],
+   [
+    "select metric_name, min(value_int), max(value_int) from points group by metric_name order by metric_name",
+    [
+     [
+      "app.bytes.sent",
+      null,
+      null
+     ],
+     [
+      "app.queue.depth",
+      4,
+      494
+     ],
+     [
+      "app.requests.processed",
+      1,
+      49
+     ],
+     [
+      "gc.pause.seconds",
+      null,
+      null
+     ],
+     [
+      "http.client.request.duration",
+      null,
+      null
+     ],
+     [
+      "http.server.active_requests",
+      25,
+      48
+     ],
+     [
+      "http.server.request.duration",
+      null,
+      null
+     ],
+     [
+      "jvm.cpu.recent_utilization",
+      null,
+      null
+     ],
+     [
+      "jvm.memory.used",
+      66355788,
+      403128106
+     ],
+     [
+      "jvm.thread.count",
+      27,
+      47
+     ],
+     [
+      "rpc.server.duration",
+      null,
+      null
+     ]
+    ]
+   ],
+   [
+    "select count(*), sum(count) from points where count is not null",
+    [
+     [
+      80,
+      429
+     ]
+    ]
+   ],
+   [
+    "select min(timestamp_ns), max(timestamp_ns) from points",
+    [
+     [
+      1758585600037968100,
+      1758585600163267410
+     ]
+    ]
+   ],
+   [
+    "select count(*) from points where metric_name = 'no.such.metric'",
+    [
+     [
+      0
+     ]
+    ]
+   ]
+  ]
+ },
+ "how": [
+  "siglake serve --listen 127.0.0.1:35353 --sink file:///tmp/siglake-released/1.0.0/logs --wal-dir /tmp/siglake-released/1.0.0/wal --merge=false --writer server --ingest-threads 2 --workers 2 --max-batch-age-secs 0.5 --commit-interval-secs 0.5 --max-segment-age-secs 0.2 --partition day --order time   # server-1",
+  "# to server-1: 1 request(s) of OTLP/HTTP JSON, the log records 0 to 29 of scripts/end_to_end.py, of the day 2026-12-16",
+  "# to server-1: 1 request(s) of OTLP/HTTP JSON, the log records 30 to 59 of scripts/end_to_end.py, of the day 2026-12-16",
+  "# to server-1: 1 request(s) of OTLP/HTTP JSON, the log records 60 to 89 of scripts/end_to_end.py, of the day 2026-12-16",
+  "# to server-1: 1 request(s) of OTLP/HTTP JSON, the log records 90 to 119 of scripts/end_to_end.py, of the day 2026-12-16",
+  "# to server-1: 1 request(s) of OTLP/HTTP JSON, the log records 120 to 149 of scripts/end_to_end.py, of the day 2026-12-02",
+  "# to server-1: 1 request(s) of OTLP/HTTP JSON, the log records 150 to 179 of scripts/end_to_end.py, of the day 2026-12-02",
+  "# to server-1: 1 request(s) of OTLP/HTTP JSON, the log records 180 to 209 of scripts/end_to_end.py, of the day 2026-12-18",
+  "# to server-1: 1 request(s) of OTLP/HTTP JSON, the log records 210 to 239 of scripts/end_to_end.py, of the day 2026-12-18",
+  "# server-1: told to end (SIGTERM)",
+  "siglake upkeep --table file:///tmp/siglake-released/1.0.0/logs --partition day --retention-secs 1123200 --keep-secs 0",
+  "siglake compact --table file:///tmp/siglake-released/1.0.0/logs --partition day --take all --quiet-secs 1 --name compactor --listen 127.0.0.1:38699 --merge-factor 4 --look-secs 0.5 --lease-secs 4 --upkeep-keep-secs 3 --upkeep-interval-secs 1 --jobs 1 --old-jobs 1 --threads 2",
+  "# compactor: told to end (SIGTERM)",
+  "siglake serve --listen 127.0.0.1:38865 --sink file:///tmp/siglake-released/1.0.0/logs --wal-dir /tmp/siglake-released/1.0.0/wal --merge=false --writer server --ingest-threads 2 --workers 2 --max-batch-age-secs 0.5 --commit-interval-secs 0.5 --max-segment-age-secs 0.2 --partition day --order time   # server-2",
+  "# to server-2: 1 request(s) of OTLP/HTTP JSON, the log records 240 to 269 of scripts/end_to_end.py, of the day 2026-12-16",
+  "# to server-2: 1 request(s) of OTLP/HTTP JSON, the log records 270 to 299 of scripts/end_to_end.py, of the day 2026-12-16",
+  "# server-2: told to end (SIGTERM)",
+  "siglake serve --listen 127.0.0.1:45033 --sink file:///tmp/siglake-released/1.0.0/logs --wal-dir /tmp/siglake-released/1.0.0/wal --merge=false --writer server --ingest-threads 2 --workers 2 --max-batch-age-secs 0.5 --commit-interval-secs 0.5 --max-segment-age-secs 3600 --partition day --order time   # server-3",
+  "# to server-3: 1 request(s) of OTLP/HTTP JSON, the log records 300 to 319 of scripts/end_to_end.py, of the day 2026-12-16",
+  "# the log is copied as it is now, before the commit",
+  "# server-3: told to end (SIGTERM)",
+  "siglake serve --listen 127.0.0.1:60021 --sink file:///tmp/siglake-released/1.0.0/logs --wal-dir /tmp/siglake-released/1.0.0/wal --merge=false --writer server --ingest-threads 2 --workers 2 --max-batch-age-secs 0.5 --commit-interval-secs 0.5 --max-segment-age-secs 3600 --partition day --order time   # server-4",
+  "# to server-4: 2 request(s) of OTLP/HTTP JSON, the log records 320 to 359 of scripts/end_to_end.py, of the day 2026-12-16",
+  "# server-4: killed (SIGKILL)",
+  "# put back into the log, as it was before the commit: shard-01/1797930585003-00000000.wal",
+  "siglake-query serve --table logs=file:///tmp/siglake-released/1.0.0/logs --listen 127.0.0.1:0 --follow-ms 200",
+  "# the table and the log are copied here as they are now: logs, wal",
+  "siglake serve --listen 127.0.0.1:48247 --sink file:///tmp/siglake-released/1.0.0/logs --wal-dir /tmp/siglake-released/1.0.0/wal --merge=false --writer server --ingest-threads 2 --workers 2 --max-batch-age-secs 0.5 --commit-interval-secs 0.5 --max-segment-age-secs 0.2 --partition day --order time   # server-5",
+  "# server-5: told to end (SIGTERM)",
+  "siglake gen-traces --out <scratch>/spans.zstd.otlp --spans 150 --encoding zstd",
+  "siglake serve --listen 127.0.0.1:44871 --sink file:///tmp/siglake-released/1.0.0/spans --wal-dir <scratch>/wal-spans --merge=false --writer server --ingest-threads 2 --workers 2 --shape traces --max-batch-age-secs 0.5 --commit-interval-secs 0.5 --max-segment-age-secs 0.2   # server-of-spans",
+  "siglake loadgen --label released --target 127.0.0.1:44871 --payloads <scratch>/spans.zstd.otlp --shape traces --connections 1 --out <scratch>/spans-sent.jsonl",
+  "# server-of-spans: told to end (SIGTERM)",
+  "siglake-query serve --traces-table spans=file:///tmp/siglake-released/1.0.0/spans --listen 127.0.0.1:0 --follow-ms 200",
+  "siglake gen-metrics --out <scratch>/points.zstd.otlp --points 150 --encoding zstd",
+  "siglake serve --listen 127.0.0.1:47079 --sink file:///tmp/siglake-released/1.0.0/points --wal-dir <scratch>/wal-points --merge=false --writer server --ingest-threads 2 --workers 2 --shape metrics --max-batch-age-secs 0.5 --commit-interval-secs 0.5 --max-segment-age-secs 0.2   # server-of-points",
+  "siglake loadgen --label released --target 127.0.0.1:47079 --payloads <scratch>/points.zstd.otlp --shape metrics --connections 1 --out <scratch>/points-sent.jsonl",
+  "# server-of-points: told to end (SIGTERM)",
+  "siglake-query serve --metrics-table points=file:///tmp/siglake-released/1.0.0/points --listen 127.0.0.1:0 --follow-ms 200"
+ ]
+}

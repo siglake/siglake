@@ -10,7 +10,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::batch::{LogBatchBuilder, MapCol, MapTemplate, Shape, StrCol};
+use crate::batch::{LogBatchBuilder, MapCol, MapTemplate, Saying, Shape, StrCol};
 use crate::pb::{PbResult, Reader, Value};
 use crate::room::{Counted, Place, Room, COLUMN_BYTES};
 
@@ -60,7 +60,6 @@ pub(crate) fn now_ns() -> i64 {
 /// The decoder and the column buffers for the table being written.
 pub enum Rows {
     Otel(Decoder, LogBatchBuilder),
-    Events(crate::events::EventsDecoder, crate::events::EventsBatchBuilder),
     Traces(crate::spans::SpanDecoder, crate::spans::SpanBatchBuilder),
     Metrics(crate::points::PointDecoder, crate::points::PointBatchBuilder),
 }
@@ -69,9 +68,6 @@ impl Rows {
     pub fn new(shape: crate::batch::Shape) -> Rows {
         match shape {
             crate::batch::Shape::Otel => Rows::Otel(Decoder::new(), LogBatchBuilder::new()),
-            crate::batch::Shape::Events => {
-                Rows::Events(crate::events::EventsDecoder::new(), crate::events::EventsBatchBuilder::new())
-            }
             crate::batch::Shape::Traces => Rows::Traces(crate::spans::SpanDecoder::new(), crate::spans::SpanBatchBuilder::new()),
             crate::batch::Shape::Metrics => Rows::Metrics(crate::points::PointDecoder::new(), crate::points::PointBatchBuilder::new()),
         }
@@ -100,7 +96,6 @@ impl Rows {
         let mut room = Room::new(self.shape(), *place, most);
         let rows = match self {
             Rows::Otel(decoder, batch) => decoder.decode_from(payload, &mut room, batch),
-            Rows::Events(decoder, batch) => decoder.decode_from(payload, &mut room, batch),
             Rows::Traces(decoder, batch) => decoder.decode_from(payload, &mut room, batch),
             Rows::Metrics(decoder, batch) => decoder.decode_from(payload, &mut room, batch),
         };
@@ -111,7 +106,6 @@ impl Rows {
     fn shape(&self) -> Shape {
         match self {
             Rows::Otel(..) => Shape::Otel,
-            Rows::Events(..) => Shape::Events,
             Rows::Traces(..) => Shape::Traces,
             Rows::Metrics(..) => Shape::Metrics,
         }
@@ -120,7 +114,6 @@ impl Rows {
     pub fn rows(&self) -> usize {
         match self {
             Rows::Otel(_, batch) => batch.rows(),
-            Rows::Events(_, batch) => batch.rows(),
             Rows::Traces(_, batch) => batch.rows(),
             Rows::Metrics(_, batch) => batch.rows(),
         }
@@ -130,7 +123,6 @@ impl Rows {
     pub fn raw_bytes(&self) -> usize {
         match self {
             Rows::Otel(_, batch) => batch.raw_bytes,
-            Rows::Events(_, batch) => batch.raw_bytes,
             Rows::Traces(_, batch) => batch.raw_bytes,
             Rows::Metrics(_, batch) => batch.raw_bytes,
         }
@@ -141,19 +133,16 @@ impl Rows {
     pub fn bytes(&self) -> usize {
         match self {
             Rows::Otel(_, batch) => batch.bytes(),
-            Rows::Events(_, batch) => batch.bytes(),
             Rows::Traces(_, batch) => batch.bytes(),
             Rows::Metrics(_, batch) => batch.bytes(),
         }
     }
 
     /// What the maps of the rows held count for beside their bytes where a
-    /// request is measured ([`crate::batch::MapCol::beside`]). The events
-    /// table has none.
+    /// request is measured ([`crate::batch::MapCol::beside`]).
     pub(crate) fn beside(&self) -> usize {
         match self {
             Rows::Otel(_, batch) => batch.beside(),
-            Rows::Events(..) => 0,
             Rows::Traces(_, batch) => batch.beside(),
             Rows::Metrics(_, batch) => batch.beside(),
         }
@@ -165,7 +154,6 @@ impl Rows {
     pub fn note_sources(&mut self) {
         match self {
             Rows::Otel(_, batch) => batch.note_sources(),
-            Rows::Events(..) => {}
             Rows::Traces(_, batch) => batch.note_sources(),
             Rows::Metrics(_, batch) => batch.note_sources(),
         }
@@ -174,7 +162,6 @@ impl Rows {
     pub fn finish(&mut self) -> (arrow::array::RecordBatch, crate::batch::BatchInfo) {
         match self {
             Rows::Otel(_, batch) => batch.finish(),
-            Rows::Events(_, batch) => batch.finish(),
             Rows::Traces(_, batch) => batch.finish(),
             Rows::Metrics(_, batch) => batch.finish(),
         }
@@ -186,11 +173,11 @@ impl Rows {
 pub struct Decoder {
     res: Templates,
     scope: MapTemplate,
-    service: Vec<u8>,
-    res_schema_url: Vec<u8>,
-    scope_schema_url: Vec<u8>,
-    scope_name: Vec<u8>,
-    scope_version: Vec<u8>,
+    service: Saying,
+    res_schema_url: Saying,
+    scope_schema_url: Saying,
+    scope_name: Saying,
+    scope_version: Saying,
     scratch: Vec<u8>,
 }
 
@@ -257,11 +244,8 @@ impl Decoder {
         }
         room.under(0, resource.len() + schema_url.len());
         self.res.load(resource, 1, &mut self.scratch);
-        self.service.clear();
-        if let Some(v) = self.res.service() {
-            self.service.extend_from_slice(v);
-        }
-        set_utf8(&mut self.res_schema_url, schema_url);
+        self.service.set(self.res.service().unwrap_or_default());
+        self.res_schema_url.set(schema_url);
 
         let (mut r, mut at) = room.from(1, rl);
         while let Some((f, v)) = r.next_or_end() {
@@ -298,9 +282,9 @@ impl Decoder {
         }
         room.under(1, scope.len() + schema_url.len());
         load_template(&mut self.scope, scope, 3, &mut self.scratch);
-        set_utf8(&mut self.scope_name, name);
-        set_utf8(&mut self.scope_version, version);
-        set_utf8(&mut self.scope_schema_url, schema_url);
+        self.scope_name.set(name);
+        self.scope_version.set(version);
+        self.scope_schema_url.set(schema_url);
 
         let (mut r, mut at) = room.from(2, sl);
         while let Some((f, v)) = r.next_or_end() {
@@ -359,15 +343,15 @@ impl Decoder {
         out.flags.push(flags as i32);
         out.sev_text.push(sev_text);
         out.sev_num.push(sev_num);
-        out.service.push_valid(&self.service);
+        out.service.say(&self.service);
         push_any_as_string(&mut out.body, body, &mut self.scratch);
-        out.res_schema_url.push_valid(&self.res_schema_url);
+        out.res_schema_url.say(&self.res_schema_url);
         let resource = self.res.current();
         out.res_attrs.push_template(resource);
         out.res_typed.push_template(resource);
-        out.scope_schema_url.push_valid(&self.scope_schema_url);
-        out.scope_name.push_valid(&self.scope_name);
-        out.scope_version.push_valid(&self.scope_version);
+        out.scope_schema_url.say(&self.scope_schema_url);
+        out.scope_name.say(&self.scope_name);
+        out.scope_version.say(&self.scope_version);
         out.scope_attrs.push_template(&self.scope);
         out.scope_typed.push_template(&self.scope);
         out.event_name.push(event_name);

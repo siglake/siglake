@@ -1,0 +1,1 @@
+{"why": "two requests of one batch, each sound alone, ended the server together", "request": {"signal": "logs", "kind": "once", "said": [[1, ["resource", "attributes", "value", "string_value"], 1]], "size": 5242880, "rows": 500, "times": 2}}

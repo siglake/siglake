@@ -17,16 +17,18 @@ pub mod compact;
 pub mod convert;
 pub mod descriptors;
 pub mod engine;
-pub mod events;
 pub mod fold;
 pub mod faults;
 pub mod heap;
+pub mod held;
 pub mod iceberg;
 pub mod index;
 pub mod keys;
 pub mod limits;
 pub mod indexbench;
 pub mod loadgen;
+#[cfg(test)]
+mod damaged;
 #[cfg(test)]
 mod malformed;
 pub mod merge;

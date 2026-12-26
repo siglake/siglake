@@ -34,15 +34,11 @@ else:
     metadata = f"{location}/metadata/v{version}.metadata.json"
 out["metadata_version"] = version
 
-# siglake 0.5's events table keeps the service name in `source`.
-names = [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM iceberg_scan('{metadata}')").fetchall()]
-events = "raw" in names
-out["shape"] = "events" if events else "otel"
-service = "source" if events else "service_name"
+out["shape"] = "otel"
 
 t = time.time()
 rows, ts_min, ts_max, services = con.execute(
-    f"SELECT count(*), min(timestamp), max(timestamp), count(DISTINCT {service}) FROM iceberg_scan('{metadata}')"
+    f"SELECT count(*), min(timestamp), max(timestamp), count(DISTINCT service_name) FROM iceberg_scan('{metadata}')"
 ).fetchone()
 out["duckdb"] = {
     "rows": rows,
@@ -54,25 +50,11 @@ out["duckdb"] = {
 # Files the snapshot holds: an entry of status DELETED is one a merge replaced.
 files = con.execute(f"SELECT count(*) FROM iceberg_metadata('{metadata}') WHERE status <> 'DELETED'").fetchone()[0]
 out["duckdb"]["data_files"] = files
-if events:
-    sample = con.execute(
-        f"SELECT host, source, sourcetype, \"index\", raw, attributes FROM iceberg_scan('{metadata}') LIMIT 1"
-    ).fetchone()
-    out["sample"] = {"host": sample[0], "source": sample[1], "sourcetype": sample[2], "index": sample[3],
-                     "raw": sample[4][:80], "attributes": (sample[5] or "")[:200]}
-    # Every attributes value must be a JSON object or null.
-    out["duckdb"]["attributes_not_json"] = con.execute(
-        f"SELECT count(*) FROM iceberg_scan('{metadata}') WHERE attributes IS NOT NULL AND NOT json_valid(attributes)"
-    ).fetchone()[0]
-    out["duckdb"]["attributes_null"] = con.execute(
-        f"SELECT count(*) FROM iceberg_scan('{metadata}') WHERE attributes IS NULL"
-    ).fetchone()[0]
-else:
-    sample = con.execute(
-        f"SELECT severity_text, service_name, body, resource_attributes, log_attributes FROM iceberg_scan('{metadata}') LIMIT 1"
-    ).fetchone()
-    out["sample"] = {"severity_text": sample[0], "service_name": sample[1], "body": sample[2][:80],
-                     "resource_attribute_count": len(sample[3]), "log_attribute_count": len(sample[4])}
+sample = con.execute(
+    f"SELECT severity_text, service_name, body, resource_attributes, log_attributes FROM iceberg_scan('{metadata}') LIMIT 1"
+).fetchone()
+out["sample"] = {"severity_text": sample[0], "service_name": sample[1], "body": sample[2][:80],
+                 "resource_attribute_count": len(sample[3]), "log_attribute_count": len(sample[4])}
 
 try:
     from pyiceberg.table import StaticTable
@@ -94,6 +76,5 @@ except Exception as err:  # noqa: BLE001 - report whatever the reader said
 out["ok"] = (
     "error" not in out["pyiceberg"]
     and (expected is None or (rows == expected and out["pyiceberg"]["planned_rows"] == expected))
-    and not out["duckdb"].get("attributes_not_json", 0)
 )
 print(json.dumps(out))

@@ -302,7 +302,16 @@ unsafe extern "C" {
     /// with `mi_free` (`mimalloc-stats.h`).
     fn mi_stats_get_json(buf_size: usize, buf: *mut libc::c_char) -> *mut libc::c_char;
     fn mi_free(block: *mut libc::c_void);
+    /// One of the allocator's settings by its number, and that setting set
+    /// (`mimalloc.h`): a number, read where it is used.
+    fn mi_option_get(option: libc::c_int) -> libc::c_long;
+    fn mi_option_set(option: libc::c_int, value: libc::c_long);
 }
+
+/// `mi_option_purge_delay` in `mimalloc.h`: how many milliseconds what is
+/// free waits before it is given back, a second unless
+/// `MIMALLOC_PURGE_DELAY` says otherwise.
+const PURGE_DELAY: libc::c_int = 15;
 
 /// The allocator's own counters, as it gives them: what it has reserved,
 /// committed and given back, its pages and how many of them no thread owns.
@@ -386,6 +395,39 @@ pub fn collect(give: Give) -> (u64, u64) {
         mi_collect(give == Give::All);
     }
     (before, committed_bytes())
+}
+
+/// What `MIMALLOC_PURGE_DELAY` or the allocator itself says that what is
+/// free waits, while [`give_back_at_once`] has it wait for nothing.
+static WAITS: AtomicI64 = AtomicI64::new(-1);
+
+/// Have the allocator give back what is freed at once, where it keeps it a
+/// second otherwise; or as it was. A program that frees gigabytes a second,
+/// as an ingest server does under load, holds in that second as much again
+/// as what it uses: 1.4 GiB beside 2.7 on one of three tables. Giving back
+/// at once costs it a tenth of its pace, for pages had anew, so it is for
+/// while memory is short. What waits already is given back first. Nothing
+/// where the allocator was told to give back at once, or never to.
+///
+/// By one caller at a time.
+pub fn give_back_at_once(at_once: bool) {
+    if at_once {
+        let waits = unsafe { mi_option_get(PURGE_DELAY) } as i64;
+        if waits <= 0 {
+            return;
+        }
+        WAITS.store(waits, Relaxed);
+        // Told to wait for nothing it looks no more at what waits: so that
+        // is asked for before, and again for what came to it meanwhile.
+        collect(Give::All);
+        collect(Give::All);
+        unsafe { mi_option_set(PURGE_DELAY, 0) };
+    } else {
+        let waits = WAITS.swap(-1, Relaxed);
+        if waits > 0 {
+            unsafe { mi_option_set(PURGE_DELAY, waits as libc::c_long) };
+        }
+    }
 }
 
 /// The bytes the allocator says it has given back to the system since the
@@ -615,6 +657,35 @@ mod tests {
         assert!(sites(8).lines().next().unwrap().contains(": 0 bytes in 0 blocks"), "{}", sites(8));
         SITES_FROM.store(usize::MAX, Relaxed);
         ON.store(false, Relaxed);
+    }
+
+    #[test]
+    fn what_is_freed_is_given_back_at_once_while_it_is_to_be() {
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        nothing_waits();
+        assert_eq!(unsafe { mi_option_get(PURGE_DELAY) }, 1000, "the number of the setting is another's, or MIMALLOC_PURGE_DELAY is set");
+        const LEAST: u64 = 200 << 20;
+        // As it is, what is freed waits.
+        let before = given_back_quietly();
+        freed_whole();
+        let waits = given_back_quietly() - before;
+        assert!(waits < LEAST, "{waits} bytes were given back as they were freed");
+        // Told to, it gives that back, and from then on all as it is freed.
+        give_back_at_once(true);
+        let before_more = given_back_quietly();
+        assert!(before_more - before >= LEAST, "{} bytes were given back of those that waited", before_more - before);
+        freed_whole();
+        let at_once = given_back_quietly() - before_more;
+        assert!(at_once >= LEAST, "{at_once} bytes were given back as they were freed");
+        // And then as it was.
+        give_back_at_once(false);
+        assert_eq!(unsafe { mi_option_get(PURGE_DELAY) }, 1000);
+        // One told to by its environment is left as it is.
+        unsafe { mi_option_set(PURGE_DELAY, 0) };
+        give_back_at_once(true);
+        give_back_at_once(false);
+        assert_eq!(unsafe { mi_option_get(PURGE_DELAY) }, 0);
+        unsafe { mi_option_set(PURGE_DELAY, 1000) };
     }
 
     #[test]

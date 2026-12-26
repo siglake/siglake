@@ -609,10 +609,27 @@ fn writer_loop(rx: flume::Receiver<Msg>, durable: watch::Sender<u64>, sync: WalS
     Ok(())
 }
 
-/// The size of the disk the log in `wal_dir` is on, where it can be told:
-/// what the log may hold of rows not yet committed is a share of it.
-pub fn disk_bytes(wal_dir: &Path) -> Option<u64> {
-    disk(wal_dir).map(|(bytes, _)| bytes)
+/// What the disk of the log in `wal_dir` has for it, where that can be
+/// told: what is free there, and what the log's directory holds already
+/// (the space its files take, but for what merges put by there). What the
+/// log may hold of rows not yet committed is a share of the two together,
+/// so that it comes to its bound before its disk is full, whatever else is
+/// on the disk.
+pub fn at_start(wal_dir: &Path) -> Option<(u64, u64)> {
+    fn held(dir: &Path, skip: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+        entries
+            .flatten()
+            .map(|entry| match entry.file_type() {
+                Ok(kind) if kind.is_dir() && entry.path() != skip => held(&entry.path(), skip),
+                Ok(kind) if kind.is_file() => entry.metadata().map_or(0, |meta| meta.blocks() * 512),
+                _ => 0,
+            })
+            .sum()
+    }
+    let (_, free) = disk(wal_dir)?;
+    Some((free, held(wal_dir, &wal_dir.join(crate::merge::SCRATCH_IN_LOG))))
 }
 
 /// The size of the disk `dir` is on, and what is free of it.
@@ -2217,7 +2234,7 @@ fn recover(wal_dir: &Path, shape: crate::batch::Shape, committed: &HashSet<Segme
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// [`through`], where a server logs nothing longer than is written down.
@@ -3221,6 +3238,16 @@ mod tests {
         /// Nothing to initialise and nothing to drop: read from within the
         /// allocator.
         static ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// The most bytes asked for at one time.
+        static LARGEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The most bytes this thread asks the allocator for at one time in
+    /// `call`, with what that gives back.
+    pub(crate) fn largest<T>(call: impl FnOnce() -> T) -> (T, usize) {
+        LARGEST.with(|largest| largest.set(0));
+        let out = call();
+        (out, LARGEST.with(|largest| largest.get()))
     }
 
     /// How often this thread has asked the allocator for memory.
@@ -3233,16 +3260,19 @@ mod tests {
     unsafe impl std::alloc::GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
             let _ = ASKED.try_with(|asked| asked.set(asked.get() + 1));
+            let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(layout.size())));
             unsafe { std::alloc::System.alloc(layout) }
         }
 
         unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
             let _ = ASKED.try_with(|asked| asked.set(asked.get() + 1));
+            let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(layout.size())));
             unsafe { std::alloc::System.alloc_zeroed(layout) }
         }
 
         unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
             let _ = ASKED.try_with(|asked| asked.set(asked.get() + 1));
+            let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(new_size)));
             unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
         }
 
@@ -4074,11 +4104,20 @@ mod tests {
             let read = through(bytes, 4096, Most::WRITTEN_DOWN);
             assert_eq!((read.ends, read.torn, read.amiss, read.damaged.len()), (bytes.len(), None, None, 0));
         }
-        // Bytes set aside after it are still none of the file's.
+        // Bytes set aside after it are still none of the file's: all of them
+        // where the file system sets blocks aside without writing them, as
+        // ext4 and xfs do, and where it writes the block the file's end lies
+        // in and sets aside the blocks after it, as btrfs and an overlay on
+        // it do, those of the blocks after it. Both are asked of it.
         put(&files[0].0, 1);
         set_aside(&path, 5000).unwrap();
+        let written = written_until(&File::open(&path).unwrap(), 4097 + 5000).unwrap();
+        if ["ext4", "xfs"].iter().any(|kind| file_system_of(&dir).starts_with(kind)) {
+            assert_eq!(written, 4096);
+        }
+        assert!(written == 4096 || (4097..4097 + 5000).contains(&written), "written until {written}");
         let read = read_back(&path, shape, &stopping(&path)).unwrap();
-        assert_eq!((rows(&read), read.unwritten, read.torn, read.damage.is_none()), (Some(3), 5000, 0, true));
+        assert_eq!((rows(&read), read.unwritten, read.torn, read.damage.is_none()), (Some(3), 4097 + 5000 - written.max(4097), 0, true));
         // One found after bytes that are none is whole in the same way.
         let after = [&fa[..], &scrambled(40)[..], &filling(4097 - fa.len() - 40)[..]].concat();
         put(&after, 1);
@@ -4288,5 +4327,30 @@ mod tests {
         }
         assert_eq!(left_in(&dir).unwrap().0.len(), 1);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// What the log's disk has for it at the start is what is free there
+    /// and what its directory holds, its segments and its other files, but
+    /// not what merges put by in it: not the disk's size.
+    #[test]
+    fn what_the_logs_disk_has_for_it_is_what_is_free_and_its_own() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("siglake-at-start-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(dir.join("shard-0")).unwrap();
+        std::fs::create_dir_all(dir.join(crate::merge::SCRATCH_IN_LOG)).unwrap();
+        std::fs::write(dir.join("shard-0").join("00000001.wal"), vec![7u8; 3 << 20]).unwrap();
+        std::fs::write(dir.join("name"), b"a log").unwrap();
+        std::fs::write(dir.join(crate::merge::SCRATCH_IN_LOG).join("part"), vec![7u8; 1 << 20]).unwrap();
+        let own: u64 = [dir.join("shard-0").join("00000001.wal"), dir.join("name")].iter().map(|file| std::fs::metadata(file).unwrap().blocks() * 512).sum();
+        assert!(own >= 3 << 20, "{own}");
+        let (free, held) = at_start(&dir).unwrap();
+        assert_eq!(held, own);
+        // What is free is less than the disk by at least what is on it,
+        // and other tests may write meanwhile.
+        let (size, _) = disk(&dir).unwrap();
+        assert!(free + own <= size, "{free} free and {own} held of {size}");
+        let (_, now) = disk(&dir).unwrap();
+        assert!(free.abs_diff(now) < 256 << 20, "{free} then {now}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

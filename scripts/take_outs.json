@@ -1,0 +1,2517 @@
+[
+  {
+    "name": "a-command-that-failed-is-said-to-have-passed",
+    "file": "scripts/in_time.py",
+    "by": "run: scripts/in_time_check.py",
+    "old": [
+      "            return child.returncode if child.returncode >= 0 else 128 - child.returncode",
+      ""
+    ],
+    "new": [
+      "            return 0",
+      ""
+    ]
+  },
+  {
+    "name": "what-is-written-to-one-stream-comes-out-of-the-other",
+    "file": "scripts/in_time.py",
+    "by": "run: scripts/in_time_check.py",
+    "old": "    for pipe, to in ((child.stdout, sys.stdout.buffer), (child.stderr, sys.stderr.buffer)):",
+    "new": "    for pipe, to in ((child.stdout, sys.stdout.buffer), (child.stderr, sys.stdout.buffer)):"
+  },
+  {
+    "name": "no-test-is-taken-to-hang",
+    "file": "scripts/in_time.py",
+    "by": "run: scripts/in_time_check.py",
+    "old": [
+      "        over = sorted(name for name, at in running.items() if now >= at)",
+      ""
+    ],
+    "new": [
+      "        over = []",
+      ""
+    ]
+  },
+  {
+    "name": "only-the-command-itself-is-ended",
+    "file": "scripts/in_time.py",
+    "by": "run: scripts/in_time_check.py",
+    "old": [
+      "                os.killpg(child.pid, sig)",
+      ""
+    ],
+    "new": [
+      "                os.kill(child.pid, sig)",
+      ""
+    ]
+  },
+  {
+    "name": "a-test-that-ended-is-still-counted-as-running",
+    "file": "scripts/in_time.py",
+    "by": "run: scripts/in_time_check.py",
+    "old": [
+      "                running.pop(ended.group(1).decode(errors='replace'), None)",
+      ""
+    ],
+    "new": [
+      "                pass",
+      ""
+    ]
+  },
+  {
+    "name": "the-tests-of-one-program-are-counted-into-the-next",
+    "file": "scripts/in_time.py",
+    "by": "run: scripts/in_time_check.py",
+    "old": [
+      "            running.clear()",
+      ""
+    ],
+    "new": [
+      "            pass",
+      ""
+    ]
+  },
+  {
+    "name": "a-test-with-a-space-in-its-name-never-ends",
+    "file": "scripts/in_time.py",
+    "by": "run: scripts/in_time_check.py",
+    "old": "ENDED = re.compile(rb'^test (.+?)( - should panic| - compile fail| - compile)? \\.\\.\\. \\S')",
+    "new": "ENDED = re.compile(rb'^test (\\S+) \\.\\.\\. \\S')"
+  },
+  {
+    "name": "the-whole-command-has-no-limit",
+    "file": "scripts/in_time.py",
+    "by": "run: scripts/in_time_check.py",
+    "old": [
+      "        if over or now - began >= asked.secs:",
+      ""
+    ],
+    "new": [
+      "        if over:",
+      ""
+    ]
+  },
+  {
+    "name": "what-was-ended-is-not-named",
+    "file": "scripts/in_time.py",
+    "by": "run: scripts/in_time_check.py",
+    "old": [
+      "            if left:",
+      "                say('ended with it, what it had started:')",
+      "                for row in left:",
+      "                    say(f'    {row}')",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-program-left-running-is-read-from-for-ever",
+    "file": "scripts/in_time.py",
+    "by": "run: scripts/in_time_check.py",
+    "old": [
+      "            while read(0.1) and time.monotonic() < until:",
+      ""
+    ],
+    "new": [
+      "            while read(0.1):",
+      ""
+    ]
+  },
+  {
+    "name": "a-program-left-running-is-not-ended",
+    "file": "scripts/in_time.py",
+    "by": "run: scripts/in_time_check.py",
+    "old": [
+      "                    say(f'    {row}')",
+      "                end()",
+      ""
+    ],
+    "new": [
+      "                    say(f'    {row}')",
+      ""
+    ]
+  },
+  {
+    "name": "told-to-end-it-goes-on",
+    "file": "scripts/in_time.py",
+    "by": "run: scripts/in_time_check.py",
+    "old": [
+      "        if told:",
+      ""
+    ],
+    "new": [
+      "        if False:",
+      ""
+    ]
+  },
+  {
+    "name": "a-writer-takes-a-short-list",
+    "file": "src/iceberg.rs",
+    "by": "core: a_manifest_list_or_a_manifest",
+    "old": [
+      "        state.lists_its_rows(&state.manifests, &store.url)?;",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "upkeep-takes-a-short-list",
+    "file": "src/iceberg.rs",
+    "by": "core: a_manifest_list_or_a_manifest",
+    "old": [
+      "    let manifests = decode_manifest_list(&bytes)?;",
+      "    state.lists_its_rows(&manifests, &store.url)?;",
+      ""
+    ],
+    "new": [
+      "    let manifests = decode_manifest_list(&bytes)?;",
+      ""
+    ]
+  },
+  {
+    "name": "a-manifests-files-are-read-from-a-short-one",
+    "file": "src/iceberg.rs",
+    "by": "core: a_manifest_list_or_a_manifest",
+    "old": [
+      "    Ok(manifest.whole(&bytes).and_then(|()| decode_manifest(&bytes, shape)).and_then(|files| manifest.counts(&files).map(|()| files)))",
+      ""
+    ],
+    "new": [
+      "    // The count goes with the length: a short manifest lists too few files, and the count alone refuses it.",
+      "    Ok(decode_manifest(&bytes, shape))",
+      ""
+    ]
+  },
+  {
+    "name": "a-short-manifest-is-gathered-from",
+    "file": "src/iceberg.rs",
+    "by": "core: a_manifest_list_or_a_manifest a_manifest_with_any_bit_changed",
+    "old": [
+      "    if entries.len() != says.len() {",
+      "        bail!(\"it lists {} files, and the table's list says {}\", entries.len(), says.len());",
+      "    }",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "upkeep-reads-a-short-manifest",
+    "file": "src/iceberg.rs",
+    "by": "core: a_manifest_list_or_a_manifest",
+    "old": [
+      "                manifest.whole(&bytes)?;",
+      "                let files = decode_manifest(&bytes, shape)?;",
+      "                manifest.counts(&files)?;",
+      ""
+    ],
+    "new": [
+      "                // The count goes with the length: a short manifest lists too few files, and the count alone refuses it.",
+      "                let files = decode_manifest(&bytes, shape)?;",
+      ""
+    ]
+  },
+  {
+    "name": "upkeep-believes-a-file-list-whatever-its-rows",
+    "file": "src/iceberg.rs",
+    "by": "core: a_manifest_list_or_a_manifest",
+    "old": [
+      " && listed == list.rows && listed == state.total(\"total-records\") {",
+      ""
+    ],
+    "new": [
+      " && listed <= u64::MAX {",
+      ""
+    ]
+  },
+  {
+    "name": "a-file-list-is-held-to-the-snapshot-alone",
+    "file": "src/iceberg.rs",
+    "by": "core: a_manifest_list_or_a_manifest",
+    "old": [
+      " && listed == list.rows && listed == state.total(\"total-records\") {",
+      ""
+    ],
+    "new": [
+      " && listed == state.total(\"total-records\") {",
+      ""
+    ]
+  },
+  {
+    "name": "a-file-list-is-held-to-itself-alone",
+    "file": "src/iceberg.rs",
+    "by": "core: a_manifest_list_or_a_manifest",
+    "old": [
+      " && listed == list.rows && listed == state.total(\"total-records\") {",
+      ""
+    ],
+    "new": [
+      " && listed == list.rows {",
+      ""
+    ]
+  },
+  {
+    "name": "upkeep-believes-no-file-list",
+    "file": "src/iceberg.rs",
+    "by": "core: a_manifest_list_or_a_manifest",
+    "old": [
+      " && listed == list.rows && listed == state.total(\"total-records\") {",
+      ""
+    ],
+    "new": [
+      " && listed == list.rows && listed == state.total(\"total-records\") && version == u64::MAX {",
+      ""
+    ]
+  },
+  {
+    "name": "a-list-that-counts-more-rows-is-taken",
+    "file": "src/iceberg.rs",
+    "by": "core: a_manifest_list_or_a_manifest",
+    "old": [
+      "        if u64::try_from(listed).ok() != Some(says) {",
+      ""
+    ],
+    "new": [
+      "        if u64::try_from(listed).ok() < Some(says) {",
+      ""
+    ]
+  },
+  {
+    "name": "a-manifest-longer-than-its-list-says-is-read",
+    "file": "src/iceberg.rs",
+    "by": "core: a_manifest_list_or_a_manifest",
+    "old": [
+      "    match bytes.len() as i64 == length {",
+      ""
+    ],
+    "new": [
+      "    match bytes.len() as i64 >= length {",
+      ""
+    ]
+  },
+  {
+    "name": "a-list-counts-only-the-rows-it-added",
+    "file": "src/iceberg.rs",
+    "by": "core: a_manifest_list_or_a_manifest",
+    "old": "let (listed, says) = (manifests.iter().map(|m| m.added_rows + m.existing_rows).sum::<i64>(),",
+    "new": "let (listed, says) = (manifests.iter().map(|m| m.added_rows).sum::<i64>(),"
+  },
+  {
+    "name": "upkeep-reads-the-manifest-list-beside-a-file-list-it-believes",
+    "file": "src/iceberg.rs",
+    "by": "core: a_manifest_list_or_a_manifest",
+    "old": [
+      "    if let Some(bytes) = get(store, &file_list_key(store, version)).await? {",
+      "        refs.unsummed = !has_sum(&bytes);",
+      ""
+    ],
+    "new": [
+      "    if let Some(bytes) = get(store, &store.key(&list_path)).await? {",
+      "        state.lists_its_rows(&decode_manifest_list(&bytes)?, &store.url)?;",
+      "    }",
+      "    if let Some(bytes) = get(store, &file_list_key(store, version)).await? {",
+      "        refs.unsummed = !has_sum(&bytes);",
+      ""
+    ]
+  },
+  {
+    "name": "no-look-after-a-put",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "    if held.stands(store).await? {",
+      "        return Ok(Put::Landed);",
+      "    }",
+      "    LOST_AFTER_PUT"
+    ],
+    "new": [
+      "    if !store.url.is_empty() {",
+      "        return Ok(Put::Landed);",
+      "    }",
+      "    LOST_AFTER_PUT"
+    ]
+  },
+  {
+    "name": "that-it-is-there-is-enough",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": ".await?.is_some_and(|bytes| self.is(&bytes)))",
+    "new": ".await?.is_some())"
+  },
+  {
+    "name": "a-walk-is-believed",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "        if self.state.stands(&self.store).await? {",
+      "            self.known.set(begun);"
+    ],
+    "new": [
+      "        if later.is_some() || self.state.stands(&self.store).await? {",
+      "            self.known.set(begun);"
+    ]
+  },
+  {
+    "name": "no-way-back-after-a-put",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "        let later = self.later(true).await?;",
+      "        if later.is_none() {",
+      "            tokio::time::sleep(TriedAgain::EVERY).await;",
+      "        }",
+      "        Ok(Some(later.unwrap_or_else(|| self.state.clone())))"
+    ],
+    "new": "        Self::load_latest(&self.store, Some(version)).await"
+  },
+  {
+    "name": "a-look-for-others-commits-is-not-sure",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "        let latest = self.later(true).await?;",
+      "        let later = latest.is_some();"
+    ],
+    "new": [
+      "        let latest = self.later(false).await?;",
+      "        let later = latest.is_some();"
+    ]
+  },
+  {
+    "name": "keep-as-does-not-look-first",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "        // The newest version says who has it, whoever wrote that version.",
+      "        if let Some(latest) = self.later(true).await? {"
+    ],
+    "new": [
+      "        // The newest version says who has it, whoever wrote that version.",
+      "        if let Some(latest) = self.later(false).await? {"
+    ]
+  },
+  {
+    "name": "a-taken-name-is-not-read",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "    if !put_new(store, key, body.clone()).await? && get(store, key).await?.as_deref() != Some(&body[..]) {",
+    "new": "    if !put_new(store, key, body.clone()).await? {"
+  },
+  {
+    "name": "the-newest-is-taken-away",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "        if names.last() == Some(&version) {",
+      "            return Ok(Put::Landed);",
+      "        }",
+      "        let behind"
+    ],
+    "new": [
+      "        if names.is_empty() {",
+      "            return Ok(Put::Landed);",
+      "        }",
+      "        let behind"
+    ]
+  },
+  {
+    "name": "its-own-is-left-at-the-freed-name",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "    match store.store.delete(key).await {",
+      "        Ok(()) | Err(object_store::Error::NotFound { .. }) => {}"
+    ],
+    "new": [
+      "    match store.store.head(key).await.map(drop) {",
+      "        Ok(()) | Err(object_store::Error::NotFound { .. }) => {}"
+    ]
+  },
+  {
+    "name": "the-looks-are-not-counted",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "        self.0.fetch_add(1, Relaxed);",
+      "        let (now, said) = (now_ms() as u64, self.1.load(Relaxed));"
+    ],
+    "new": "        let (now, said) = (now_ms() as u64, self.1.load(Relaxed));"
+  },
+  {
+    "name": "the-counts-are-not-among-the-figures",
+    "file": "src/metrics.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "                [snapshot.looks_lost_after_put, snapshot.looks_lost_after_walk, snapshot.versions_taken_back, snapshot.versions_listed] = crate::iceberg::looks_counted();",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "retire-begins-at-the-lowest-name",
+    "file": "src/upkeep.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "    let oldest = versions[apart];",
+    "new": "    let oldest = versions[0];"
+  },
+  {
+    "name": "a-version-that-is-not-the-forerunner-is-retired",
+    "file": "src/upkeep.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "        if store.pointer.is_none() && !forerunner {",
+    "new": "        if store.pointer.is_some() && !forerunner {"
+  },
+  {
+    "name": "the-forerunner-is-told-by-the-clocks",
+    "file": "src/upkeep.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "|ms| ms == this.written_ms",
+    "new": "|_| this.written_ms <= next.written_ms"
+  },
+  {
+    "name": "a-version-that-names-no-forerunner-follows-any",
+    "file": "src/upkeep.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "map_or(this.written_ms <= next.written_ms, ",
+    "new": "map_or(true, "
+  },
+  {
+    "name": "the-gauge-is-not-set",
+    "file": "src/upkeep.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "        metrics.upkeep_versions_apart.store(apart.values().sum(), Relaxed);",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "the-forerunners-line-goes-with-the-old-ones",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "        let mut old = superseded(log, updated).into_iter();",
+    "new": "        let mut old = superseded(log, updated.min(i64::MIN)).into_iter();"
+  },
+  {
+    "name": "a-catalogs-walk-is-held-against-the-store",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "        if self.store.pointer.is_some() || (later.is_none() && !sure) {",
+      "            return Ok(later);"
+    ],
+    "new": [
+      "        if later.is_none() && !sure {",
+      "            return Ok(later);"
+    ]
+  },
+  {
+    "name": "what-another-built-on-is-taken-back",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "is_none_or(|(from, written)| from == written)",
+    "new": "is_none_or(|(from, written)| from != written)"
+  },
+  {
+    "name": "any-version-at-the-next-name-holds-the-put",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "is_none_or(|(from, written)| from == written)",
+    "new": "is_none_or(|(from, written)| from == written || from != written)"
+  },
+  {
+    "name": "a-version-retired-in-its-turn-is-made-again",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "                continue;",
+      "            }",
+      "            above",
+      ""
+    ],
+    "new": [
+      "                continue;",
+      "            }",
+      "            above && false",
+      ""
+    ]
+  },
+  {
+    "name": "a-next-name-gone-at-its-read-is-not-listed-again",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "                None if names.contains(&(version + 1)) => continue,",
+    "new": "                None if names.contains(&(version + 1)) => false,"
+  },
+  {
+    "name": "files-nobody-names-are-looked-for-among-versions-apart",
+    "file": "src/upkeep.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "    if report.versions_apart > 0 && cfg.orphans_after.is_some() {",
+    "new": "    if report.versions_apart > 0 && cfg.orphans_after.is_none() {"
+  },
+  {
+    "name": "a-catalogs-versions-are-held-to-the-forerunners-line",
+    "file": "src/upkeep.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "        if store.pointer.is_none() && !forerunner {",
+    "new": "        if !forerunner {"
+  },
+  {
+    "name": "a-put-behind-is-taken-for-landed",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "landed: put == Put::Landed, behind: put == Put::Behind,",
+    "new": "landed: put != Put::Not, behind: false,"
+  },
+  {
+    "name": "the-record-does-not-say-yes",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "let ours = latest.has_snapshot(snapshot_id) || recorded.unwrap_or(landed.behind);",
+    "new": "let ours = latest.has_snapshot(snapshot_id) || (recorded.is_none() && landed.behind);"
+  },
+  {
+    "name": "the-record-does-not-say-no",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "let ours = latest.has_snapshot(snapshot_id) || recorded.unwrap_or(landed.behind);",
+    "new": "let ours = latest.has_snapshot(snapshot_id) || recorded == Some(true) || landed.behind;"
+  },
+  {
+    "name": "a-commit-without-a-record-is-made-again-where-it-is-behind",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "let ours = latest.has_snapshot(snapshot_id) || recorded.unwrap_or(landed.behind);",
+    "new": "let ours = latest.has_snapshot(snapshot_id) || recorded.unwrap_or(false);"
+  },
+  {
+    "name": "a-merge-behind-is-tried-again",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "let ours = latest.has_snapshot(snapshot_id) || landed.behind;",
+    "new": "let ours = latest.has_snapshot(snapshot_id);"
+  },
+  {
+    "name": "gone-with-none-above-is-believed-made",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "            let above = names.last() > Some(&version);",
+    "new": "            let above = !names.contains(&version);"
+  },
+  {
+    "name": "one-listing-is-believed-that-none-is-above",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "            if !above && listing < 2 {",
+    "new": "            if !above && listing > 2 {"
+  },
+  {
+    "name": "the-listing-is-believed-for-the-next-name",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "            match get(store, &Table::metadata_key(store, version + 1)).await? {",
+      "                Some(next) => {"
+    ],
+    "new": [
+      "            match if names.contains(&(version + 1)) { get(store, &Table::metadata_key(store, version + 1)).await? } else { None } {",
+      "                Some(next) => {"
+    ]
+  },
+  {
+    "name": "a-next-version-that-says-no-time-is-not-made-from-this-one",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "is_none_or(|(from, written)| from == written)",
+    "new": "is_some_and(|(from, written)| from == written)"
+  },
+  {
+    "name": "a-quiet-handle-does-not-look-first",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "        let quiet = QUIET.as_millis() as i64;",
+      ""
+    ],
+    "new": [
+      "        let quiet = QUIET.as_millis() as i64 * 1000;",
+      ""
+    ]
+  },
+  {
+    "name": "every-commit-looks-first",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "        let quiet = QUIET.as_millis() as i64;",
+      ""
+    ],
+    "new": [
+      "        let quiet = 0i64;",
+      ""
+    ]
+  },
+  {
+    "name": "the-clock-that-runs-with-the-program-is-not-asked",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "running - self.0.load(Relaxed) >= quiet || !(0..quiet).contains(&(day - self.1.load(Relaxed)))",
+    "new": "running - self.0.load(Relaxed) >= quiet * 100_000 || !(0..quiet).contains(&(day - self.1.load(Relaxed)))"
+  },
+  {
+    "name": "the-clock-of-the-day-is-not-asked",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "running - self.0.load(Relaxed) >= quiet || !(0..quiet).contains(&(day - self.1.load(Relaxed)))",
+    "new": "running - self.0.load(Relaxed) >= quiet || !(i64::MIN..i64::MAX).contains(&(day - self.1.load(Relaxed)))"
+  },
+  {
+    "name": "a-clock-of-the-day-gone-back-is-not-quiet",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "running - self.0.load(Relaxed) >= quiet || !(0..quiet).contains(&(day - self.1.load(Relaxed)))",
+    "new": "running - self.0.load(Relaxed) >= quiet || day - self.1.load(Relaxed) >= quiet"
+  },
+  {
+    "name": "a-look-does-not-set-the-clock-that-runs",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "        self.0.store(running, Relaxed);",
+      "        self.1.store(day, Relaxed);",
+      ""
+    ],
+    "new": [
+      "        let _ = running;",
+      "        self.1.store(day, Relaxed);",
+      ""
+    ]
+  },
+  {
+    "name": "a-look-does-not-set-the-clock-of-the-day",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "        self.0.store(running, Relaxed);",
+      "        self.1.store(day, Relaxed);",
+      ""
+    ],
+    "new": [
+      "        self.0.store(running, Relaxed);",
+      "        let _ = day;",
+      ""
+    ]
+  },
+  {
+    "name": "a-handle-told-never-to-look-looks-first",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "        if self.blind || self.store.pointer.is_some() || !self.known.quiet() {",
+    "new": "        if self.store.pointer.is_some() || !self.known.quiet() {"
+  },
+  {
+    "name": "a-catalogs-table-looks-first",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "        if self.blind || self.store.pointer.is_some() || !self.known.quiet() {",
+    "new": "        if self.blind || !self.known.quiet() {"
+  },
+  {
+    "name": "rows-do-not-look-first",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "        if self.look_first().await || self.looks == 0 || self.blind {",
+    "new": "        if self.looks == 0 || self.blind {"
+  },
+  {
+    "name": "an-expiry-does-not-look-first",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "        if drop_superseded(&mut self.state.doc.clone(), cutoff_ms) == 0 {",
+      "            return Ok(None);",
+      "        }",
+      "        self.look_first().await;",
+      ""
+    ],
+    "new": [
+      "        if drop_superseded(&mut self.state.doc.clone(), cutoff_ms) == 0 {",
+      "            return Ok(None);",
+      "        }",
+      ""
+    ]
+  },
+  {
+    "name": "a-property-does-not-look-first",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "        if change(&self.state.doc)?.is_empty() {",
+      "            return Ok(None);",
+      "        }",
+      "        self.look_first().await;",
+      ""
+    ],
+    "new": [
+      "        if change(&self.state.doc)?.is_empty() {",
+      "            return Ok(None);",
+      "        }",
+      ""
+    ]
+  },
+  {
+    "name": "an-expiry-with-nothing-to-take-out-looks-first",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "        if drop_superseded(&mut self.state.doc.clone(), cutoff_ms) == 0 {",
+      "            return Ok(None);",
+      "        }",
+      "        self.look_first().await;",
+      ""
+    ],
+    "new": [
+      "        self.look_first().await;",
+      ""
+    ]
+  },
+  {
+    "name": "a-property-that-is-set-already-looks-first",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "        if change(&self.state.doc)?.is_empty() {",
+      "            return Ok(None);",
+      "        }",
+      "        self.look_first().await;",
+      ""
+    ],
+    "new": [
+      "        self.look_first().await;",
+      ""
+    ]
+  },
+  {
+    "name": "a-handle-that-opens-a-table-is-not-known",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "",
+      "                let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now())"
+    ],
+    "new": [
+      "",
+      "                let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at((since_start() - 3_600_000, now_ms()))"
+    ]
+  },
+  {
+    "name": "a-handle-that-makes-a-table-is-not-known",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "",
+      "                    let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now())"
+    ],
+    "new": [
+      "",
+      "                    let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at((since_start() - 3_600_000, now_ms()))"
+    ]
+  },
+  {
+    "name": "rows-that-landed-are-not-known",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "                self.known.set(begun);",
+      "                for (listed, live) in &written {"
+    ],
+    "new": "                for (listed, live) in &written {"
+  },
+  {
+    "name": "merged-files-that-landed-are-not-known",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "                self.known.set(begun);",
+      "                for (entry, _, live) in &put {"
+    ],
+    "new": "                for (entry, _, live) in &put {"
+  },
+  {
+    "name": "an-expiry-that-landed-is-not-known",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "            if drop_superseded(&mut doc, cutoff_ms) == 0 {",
+      "                return Ok(None);",
+      "            }",
+      "            let timestamp = now_ms().max(base.i64_field(\"last-updated-ms\") + 1);",
+      "            doc[\"last-updated-ms\"] = json!(timestamp);",
+      "            push_bounded(",
+      "                &mut doc[\"metadata-log\"],",
+      "                json!({",
+      "                    \"timestamp-ms\": base.i64_field(\"last-updated-ms\"),",
+      "                    \"metadata-file\": base.metadata_url(&self.store),",
+      "                }),",
+      "                KEEP_METADATA_LOG,",
+      "            );",
+      "            let version = base.version + 1;",
+      "            let snapshot_id = base.current_snapshot().and_then(|s| s.get(\"snapshot-id\")?.as_i64()).unwrap_or(-1);",
+      "            let body = doc.to_string().into_bytes();",
+      "            let metadata_bytes = body.len() as u64;",
+      "            let begun = Known::now();",
+      "            let mut again = TriedAgain::default();",
+      "            let landed = loop {",
+      "                match put_version(&self.store, Some(base), version, body.clone()).await {",
+      "                    Ok(landed) => break landed,",
+      "                    Err(err) => {",
+      "                        again.say(format_args!(\"commit of metadata version {version}\"), &err);",
+      "                        tokio::time::sleep(TriedAgain::EVERY).await;",
+      "                    }",
+      "                }",
+      "            };",
+      "            let outcome = CommitOutcome { version, snapshot_id, conflicts, metadata_bytes, ..Default::default() };",
+      "            if landed.landed {",
+      "                let (manifests, aggregates) = (base.manifests.clone(), base.aggregates.clone());",
+      "                self.state = TableState { version, doc, manifests, aggregates, location: landed.location };",
+      "                self.known.set(begun);",
+      ""
+    ],
+    "new": [
+      "            if drop_superseded(&mut doc, cutoff_ms) == 0 {",
+      "                return Ok(None);",
+      "            }",
+      "            let timestamp = now_ms().max(base.i64_field(\"last-updated-ms\") + 1);",
+      "            doc[\"last-updated-ms\"] = json!(timestamp);",
+      "            push_bounded(",
+      "                &mut doc[\"metadata-log\"],",
+      "                json!({",
+      "                    \"timestamp-ms\": base.i64_field(\"last-updated-ms\"),",
+      "                    \"metadata-file\": base.metadata_url(&self.store),",
+      "                }),",
+      "                KEEP_METADATA_LOG,",
+      "            );",
+      "            let version = base.version + 1;",
+      "            let snapshot_id = base.current_snapshot().and_then(|s| s.get(\"snapshot-id\")?.as_i64()).unwrap_or(-1);",
+      "            let body = doc.to_string().into_bytes();",
+      "            let metadata_bytes = body.len() as u64;",
+      "            let begun = Known::now();",
+      "            let mut again = TriedAgain::default();",
+      "            let landed = loop {",
+      "                match put_version(&self.store, Some(base), version, body.clone()).await {",
+      "                    Ok(landed) => break landed,",
+      "                    Err(err) => {",
+      "                        again.say(format_args!(\"commit of metadata version {version}\"), &err);",
+      "                        tokio::time::sleep(TriedAgain::EVERY).await;",
+      "                    }",
+      "                }",
+      "            };",
+      "            let outcome = CommitOutcome { version, snapshot_id, conflicts, metadata_bytes, ..Default::default() };",
+      "            if landed.landed {",
+      "                let (manifests, aggregates) = (base.manifests.clone(), base.aggregates.clone());",
+      "                self.state = TableState { version, doc, manifests, aggregates, location: landed.location };",
+      ""
+    ]
+  },
+  {
+    "name": "a-property-that-landed-is-not-known",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "            let changes = change(&base.doc)?;",
+      "            if changes.is_empty() {",
+      "                return Ok(None);",
+      "            }",
+      "            let mut doc = base.doc.clone();",
+      "            if !doc[\"properties\"].is_object() {",
+      "                doc[\"properties\"] = json!({});",
+      "            }",
+      "            let properties = doc[\"properties\"].as_object_mut().expect(\"an object\");",
+      "            for (name, value) in changes {",
+      "                match value {",
+      "                    Some(value) => properties.insert(name, json!(value)),",
+      "                    None => properties.remove(&name),",
+      "                };",
+      "            }",
+      "            let timestamp = now_ms().max(base.i64_field(\"last-updated-ms\") + 1);",
+      "            doc[\"last-updated-ms\"] = json!(timestamp);",
+      "            push_bounded(",
+      "                &mut doc[\"metadata-log\"],",
+      "                json!({",
+      "                    \"timestamp-ms\": base.i64_field(\"last-updated-ms\"),",
+      "                    \"metadata-file\": base.metadata_url(&self.store),",
+      "                }),",
+      "                KEEP_METADATA_LOG,",
+      "            );",
+      "            let version = base.version + 1;",
+      "            let snapshot_id = base.current_snapshot().and_then(|s| s.get(\"snapshot-id\")?.as_i64()).unwrap_or(-1);",
+      "            let body = doc.to_string().into_bytes();",
+      "            let metadata_bytes = body.len() as u64;",
+      "            let begun = Known::now();",
+      "            let mut again = TriedAgain::default();",
+      "            let landed = loop {",
+      "                match put_version(&self.store, Some(base), version, body.clone()).await {",
+      "                    Ok(landed) => break landed,",
+      "                    Err(err) => {",
+      "                        again.say(format_args!(\"commit of metadata version {version}\"), &err);",
+      "                        tokio::time::sleep(TriedAgain::EVERY).await;",
+      "                    }",
+      "                }",
+      "            };",
+      "            let outcome = CommitOutcome { version, snapshot_id, conflicts, metadata_bytes, ..Default::default() };",
+      "            if landed.landed {",
+      "                let (manifests, aggregates) = (base.manifests.clone(), base.aggregates.clone());",
+      "                self.state = TableState { version, doc, manifests, aggregates, location: landed.location };",
+      "                self.known.set(begun);",
+      ""
+    ],
+    "new": [
+      "            let changes = change(&base.doc)?;",
+      "            if changes.is_empty() {",
+      "                return Ok(None);",
+      "            }",
+      "            let mut doc = base.doc.clone();",
+      "            if !doc[\"properties\"].is_object() {",
+      "                doc[\"properties\"] = json!({});",
+      "            }",
+      "            let properties = doc[\"properties\"].as_object_mut().expect(\"an object\");",
+      "            for (name, value) in changes {",
+      "                match value {",
+      "                    Some(value) => properties.insert(name, json!(value)),",
+      "                    None => properties.remove(&name),",
+      "                };",
+      "            }",
+      "            let timestamp = now_ms().max(base.i64_field(\"last-updated-ms\") + 1);",
+      "            doc[\"last-updated-ms\"] = json!(timestamp);",
+      "            push_bounded(",
+      "                &mut doc[\"metadata-log\"],",
+      "                json!({",
+      "                    \"timestamp-ms\": base.i64_field(\"last-updated-ms\"),",
+      "                    \"metadata-file\": base.metadata_url(&self.store),",
+      "                }),",
+      "                KEEP_METADATA_LOG,",
+      "            );",
+      "            let version = base.version + 1;",
+      "            let snapshot_id = base.current_snapshot().and_then(|s| s.get(\"snapshot-id\")?.as_i64()).unwrap_or(-1);",
+      "            let body = doc.to_string().into_bytes();",
+      "            let metadata_bytes = body.len() as u64;",
+      "            let begun = Known::now();",
+      "            let mut again = TriedAgain::default();",
+      "            let landed = loop {",
+      "                match put_version(&self.store, Some(base), version, body.clone()).await {",
+      "                    Ok(landed) => break landed,",
+      "                    Err(err) => {",
+      "                        again.say(format_args!(\"commit of metadata version {version}\"), &err);",
+      "                        tokio::time::sleep(TriedAgain::EVERY).await;",
+      "                    }",
+      "                }",
+      "            };",
+      "            let outcome = CommitOutcome { version, snapshot_id, conflicts, metadata_bytes, ..Default::default() };",
+      "            if landed.landed {",
+      "                let (manifests, aggregates) = (base.manifests.clone(), base.aggregates.clone());",
+      "                self.state = TableState { version, doc, manifests, aggregates, location: landed.location };",
+      ""
+    ]
+  },
+  {
+    "name": "a-look-that-found-its-version-standing-is-not-known",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "        if self.state.stands(&self.store).await? {",
+      "            self.known.set(begun);",
+      ""
+    ],
+    "new": [
+      "        if self.state.stands(&self.store).await? {",
+      ""
+    ]
+  },
+  {
+    "name": "a-look-that-listed-is-not-known",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": [
+      "            Some(newest) => {",
+      "                self.known.set(begun);",
+      ""
+    ],
+    "new": [
+      "            Some(newest) => {",
+      ""
+    ]
+  },
+  {
+    "name": "a-commit-the-record-disowns-is-made-again",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "            if let (true, Some((log, _))) = (landed.behind, log) {",
+    "new": "            if let (true, false, Some((log, _))) = (landed.behind, true, log) {"
+  },
+  {
+    "name": "any-record-of-the-log-is-this-commits",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "[format!(\"{LOG_PROPERTY}{log}\").as_str()].as_str() == Some(record));",
+    "new": "[format!(\"{LOG_PROPERTY}{log}\").as_str()].as_str().is_some_and(|_| !record.is_empty()));"
+  },
+  {
+    "name": "a-logs-record-is-kept-by-the-tables-time",
+    "file": "src/iceberg.rs",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "old": "                let oldest = now_ms() - LOG_RECORD_KEEP_MS;",
+    "new": "                let oldest = timestamp - LOG_RECORD_KEEP_MS;"
+  },
+  {
+    "name": "expiry-takes-anothers-version-for-its-own",
+    "file": "src/iceberg.rs",
+    "by": "core: a_commit_of_no_rows_that_meets_anothers_commit_loses_neither",
+    "old": [
+      "            // Our own put landed and only its response was lost, when the",
+      "            // version is the document we sent.",
+      "            let ours = latest.version == version && latest.doc == doc;",
+      ""
+    ],
+    "new": [
+      "            // Our own put landed and only its response was lost, when the",
+      "            // version is the document we sent.",
+      "            let ours = latest.version == version;",
+      ""
+    ]
+  },
+  {
+    "name": "property-change-takes-anothers-version-for-its-own",
+    "file": "src/iceberg.rs",
+    "by": "core: a_commit_of_no_rows_that_meets_anothers_commit_loses_neither",
+    "old": [
+      "            let ours = latest.version == version && latest.doc == doc;",
+      "            self.state = latest;",
+      "            if ours {",
+      "                let (file_list_ns, file_list_bytes) = self.publish().await;",
+      "                return Ok(Some(CommitOutcome { file_list_ns, file_list_bytes, ..outcome }));",
+      "            }",
+      "            conflicts += 1;",
+      "            self.looks = LOOKS_AFTER_ANOTHER;",
+      ""
+    ],
+    "new": [
+      "            let ours = latest.version == version;",
+      "            self.state = latest;",
+      "            if ours {",
+      "                let (file_list_ns, file_list_bytes) = self.publish().await;",
+      "                return Ok(Some(CommitOutcome { file_list_ns, file_list_bytes, ..outcome }));",
+      "            }",
+      "            conflicts += 1;",
+      "            self.looks = LOOKS_AFTER_ANOTHER;",
+      ""
+    ]
+  },
+  {
+    "name": "under-a-catalog-a-commit-that-lost-is-taken-for-landed",
+    "file": "src/iceberg.rs",
+    "by": "core: a_commit_of_no_rows_that_meets_anothers_commit_loses_neither",
+    "old": [
+      "        return Ok(Try { landed: false, behind: false, location: None });",
+      "    }",
+      "    let relative = crate::catalog::metadata_name(version);",
+      ""
+    ],
+    "new": [
+      "        return Ok(Try { landed: true, behind: false, location: None });",
+      "    }",
+      "    let relative = crate::catalog::metadata_name(version);",
+      ""
+    ]
+  },
+  {
+    "name": "keys-table-checksum-not-held",
+    "file": "src/keys.rs",
+    "by": "core: cut_short",
+    "old": [
+      "        ensure!(crc32fast::hash(body) == u32::from_le_bytes(crc.try_into().expect(\"four bytes\")), \"a table of keys does not match its checksum\");",
+      ""
+    ],
+    "new": [
+      "        let _ = crc;",
+      ""
+    ]
+  },
+  {
+    "name": "keys-bucket-checksum-not-held-where-one-is-found",
+    "file": "src/keys.rs",
+    "by": "core: cut_short",
+    "old": [
+      "        let (body, crc) = bucket.split_at(bucket.len() - 4);",
+      "        ensure!(crc32fast::hash(body) == u32::from_le_bytes(crc.try_into().expect(\"four bytes\")), \"a bucket of keys does not match its checksum\");",
+      ""
+    ],
+    "new": [
+      "        let (body, crc) = bucket.split_at(bucket.len() - 4);",
+      "        let _ = crc;",
+      ""
+    ]
+  },
+  {
+    "name": "keys-bucket-checksum-not-held-where-all-are-walked",
+    "file": "src/keys.rs",
+    "by": "core: cut_short",
+    "old": [
+      "            let (body, crc) = self.body.split_at(length - 4);",
+      "            ensure!(crc32fast::hash(body) == u32::from_le_bytes(crc.try_into().expect(\"four bytes\")), \"a bucket of keys does not match its checksum\");",
+      ""
+    ],
+    "new": [
+      "            let (body, crc) = self.body.split_at(length - 4);",
+      "            let _ = crc;",
+      ""
+    ]
+  },
+  {
+    "name": "tally-checksum-not-held",
+    "file": "src/tally.rs",
+    "by": "core: cut_short",
+    "old": [
+      "        ensure!(raw.len() == raw_len && crc32fast::hash(&raw) == crc, \"a tally does not match its checksum\");",
+      ""
+    ],
+    "new": [
+      "        ensure!(raw.len() == raw_len, \"a tally does not match its checksum\");",
+      "        let _ = crc;",
+      ""
+    ]
+  },
+  {
+    "name": "index-section-checksum-not-held",
+    "file": "src/seg2.rs",
+    "by": "core: cut_short",
+    "old": [
+      "        ensure!(raw.len() == self.raw_len as usize && crc32fast::hash(&raw) == self.crc, \"an index section does not match its checksum\");",
+      ""
+    ],
+    "new": [
+      "        ensure!(raw.len() == self.raw_len as usize, \"an index section does not match its checksum\");",
+      ""
+    ]
+  },
+  {
+    "name": "index-directory-checksum-not-held",
+    "file": "src/seg2.rs",
+    "by": "core: damage_is_reported",
+    "old": [
+      "    pub fn parse(bytes: &[u8], trailer: &Trailer) -> Result<Directory> {",
+      "        ensure!(bytes.len() as u64 == trailer.dir_len && crc32fast::hash(bytes) == trailer.dir_crc, \"the index directory does not match its checksum\");",
+      ""
+    ],
+    "new": [
+      "    pub fn parse(bytes: &[u8], trailer: &Trailer) -> Result<Directory> {",
+      "        ensure!(bytes.len() as u64 == trailer.dir_len, \"the index directory does not match its checksum\");",
+      ""
+    ]
+  },
+  {
+    "name": "postings-checksum-not-held",
+    "file": "src/seg2.rs",
+    "by": "core: cut_short",
+    "old": [
+      "                ensure!(raw.len() == *raw_len as usize && crc32fast::hash(&raw) == *crc, \"a term's postings do not match their checksum\");",
+      ""
+    ],
+    "new": [
+      "                ensure!(raw.len() == *raw_len as usize, \"a term's postings do not match their checksum\");",
+      "                let _ = crc;",
+      ""
+    ]
+  },
+  {
+    "name": "positions-checksum-not-held",
+    "file": "src/seg2.rs",
+    "by": "core: cut_short",
+    "old": [
+      "                ensure!(raw.len() == *raw_len as usize && crc32fast::hash(&raw) == *crc, \"a term's positions do not match their checksum\");",
+      ""
+    ],
+    "new": [
+      "                ensure!(raw.len() == *raw_len as usize, \"a term's positions do not match their checksum\");",
+      "                let _ = crc;",
+      ""
+    ]
+  },
+  {
+    "name": "a-merge-carries-over-differences-it-has-not-counted",
+    "file": "src/seg2.rs",
+    "by": "core: differences_carried_over",
+    "old": [
+      "        ensure!(ends as u64 == u64::from(self.rows) - 1, \"index: postings do not hold the rows their term has\");",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "pack-directory-checksum-not-held",
+    "file": "src/pack.rs",
+    "by": "core: cut_short",
+    "old": [
+      "        ensure!(raw.len() == trailer.dir_len as usize && crc32fast::hash(&raw) == trailer.dir_crc, \"a pack directory does not match its checksum\");",
+      ""
+    ],
+    "new": [
+      "        ensure!(raw.len() == trailer.dir_len as usize, \"a pack directory does not match its checksum\");",
+      ""
+    ]
+  },
+  {
+    "name": "manifest-block-cut-short-is-read",
+    "file": "src/avro.rs",
+    "by": "core: cut_short",
+    "old": [
+      "        blocks.push((count, d.raw(size)?));",
+      ""
+    ],
+    "new": [
+      "        let Ok(block) = d.raw(size) else { break };",
+      "        blocks.push((count, block));",
+      ""
+    ]
+  },
+  {
+    "name": "nothing-is-damaged",
+    "file": "src/damaged.rs",
+    "by": "core: cut_short",
+    "old": [
+      "                copy[at] ^= bit;",
+      ""
+    ],
+    "new": [
+      "                copy[at] ^= bit & 0;",
+      ""
+    ]
+  },
+  {
+    "name": "a-merge-by-the-heap-does-not-name-a-damaged-index",
+    "file": "src/merge.rs",
+    "by": "core: a_merge_by_the_heap_that_meets_a_damaged_index_says_which",
+    "old": [
+      "            take().with_context(|| segment.read())?;",
+      "        }",
+      "        by_term.settle(&segments);"
+    ],
+    "new": [
+      "            take()?;",
+      "        }",
+      "        by_term.settle(&segments);"
+    ]
+  },
+  {
+    "name": "an-unreadable-list-of-an-earlier-version-is-not-counted",
+    "file": "src/iceberg.rs",
+    "by": "core: a_list_that_cannot_be_read_is_counted_of_an_earlier_version_as_of_the_newest",
+    "old": [
+      "            let list = sound(store, format_args!(\"the file list of version {version}\"), FileList::decode(&bytes));",
+      "            match list {",
+      "                Some(list) if readable(list.format) && list.version == version => {",
+      "                    if let Some(snapshot) = list.checked_as(store, shape, false).await? {"
+    ],
+    "new": [
+      "            let list = FileList::decode(&bytes).ok();",
+      "            match list {",
+      "                Some(list) if readable(list.format) && list.version == version => {",
+      "                    if let Some(snapshot) = list.checked_as(store, shape, false).await? {"
+    ]
+  },
+  {
+    "name": "the-logs-own-files-are-not-in-its-bound",
+    "file": "src/server.rs",
+    "by": "core: server::tests::a_servers_log_and_its_room_are_bounded_by_what_its_disk_has_for_it",
+    "old": "            let most = (((free + held) / 2) >> 20).max(1) as usize;\n",
+    "new": "            let most = ((free / 2) >> 20).max(1) as usize;\n"
+  },
+  {
+    "name": "the-logs-disk-is-asked-its-size-and-not-what-is-free",
+    "file": "src/wal.rs",
+    "by": "core: wal::tests::what_the_logs_disk_has_for_it_is_what_is_free_and_its_own",
+    "old": "    let (_, free) = disk(wal_dir)?;\n    Some((free, held(",
+    "new": "    let (free, _) = disk(wal_dir)?;\n    Some((free, held("
+  },
+  {
+    "name": "a-servers-log-is-bounded-by-its-disks-size",
+    "file": "src/server.rs",
+    "by": "core: server::tests::a_servers_log_and_its_room_are_bounded_by_what_its_disk_has_for_it",
+    "old": "    let start = args.wal().and_then(|dir| crate::wal::at_start(dir));\n",
+    "new": "    let start = args.wal().and_then(|dir| crate::wal::disk(dir)).map(|(size, _)| (size, 0));\n"
+  },
+  {
+    "name": "the-log-keeps-no-sixteenth",
+    "file": "src/merge.rs",
+    "by": "core: merge::tests::the_log_keeps_a_sixteenth_of_what_its_disk_had_for_it_at_the_start",
+    "old": "reserve.unplaced.max(reserve.start / 16)",
+    "new": "reserve.unplaced"
+  },
+  {
+    "name": "a-server-says-nothing-of-its-disk-at-the-start",
+    "file": "src/server.rs",
+    "by": "core: server::tests::a_servers_log_and_its_room_are_bounded_by_what_its_disk_has_for_it",
+    "old": "        start: start.map_or(0, |(free, held)| free + held),\n",
+    "new": "        start: 0,\n"
+  },
+  {
+    "name": "the-log-keeps-nothing-for-open-batches",
+    "file": "src/merge.rs",
+    "by": "core: merge::tests::the_log_keeps_room_for_what_its_workers_open_batches_may_hold",
+    "old": " + reserve.batches).saturating_sub(given)",
+    "new": ").saturating_sub(given)"
+  },
+  {
+    "name": "a-server-says-nothing-of-its-batches",
+    "file": "src/server.rs",
+    "by": "core: server::tests::a_servers_log_and_its_room_are_bounded_by_what_its_disk_has_for_it",
+    "old": "        batches: ((batch_mb * args.engine.workers) as u64) << 20,\n",
+    "new": "        batches: {\n            let _ = batch_mb;\n            0\n        },\n"
+  },
+  {
+    "name": "a-bound-that-was-told-is-not-kept",
+    "file": "src/server.rs",
+    "by": "core: server::tests::a_servers_log_and_its_room_are_bounded_by_what_its_disk_has_for_it",
+    "old": "        (None, Some((free, held))) => {\n",
+    "new": "        (_, Some((free, held))) => {\n"
+  },
+  {
+    "name": "the-logs-bound-is-not-said",
+    "file": "src/server.rs",
+    "by": "core: server::tests::a_servers_log_and_its_room_are_bounded_by_what_its_disk_has_for_it",
+    "old": "    say(said);\n    args.wal()?;\n",
+    "new": "    let _ = (&mut say, said);\n    args.wal()?;\n"
+  },
+  {
+    "name": "what-is-put-by-takes-all-that-is-free-beside-the-log",
+    "file": "src/merge.rs",
+    "by": "core: merge::tests::what_is_put_by_beside_the_log_leaves_the_log_its_room",
+    "old": "    free.saturating_sub(reserve.most.saturating_sub(now) + reserve.unplaced.max(reserve.start / 16) + reserve.batches).saturating_sub(given)\n",
+    "new": "    let _ = (reserve, now, given);\n    free\n"
+  },
+  {
+    "name": "a-merge-never-puts-by-in-memory-beside-the-log",
+    "file": "src/merge.rs",
+    "by": "core: merge::tests::what_is_put_by_beside_the_log_leaves_the_log_its_room merge::tests::two_merges_do_not_both_take_the_room_beside_the_log_that_one_may",
+    "old": "        (Some(room), Some((_, metrics))) if room < bytes => {",
+    "new": "        (Some(room), Some((_, metrics))) if false && room < bytes => {"
+  },
+  {
+    "name": "the-log-keeps-a-sixteenth-whatever-its-requests",
+    "file": "src/merge.rs",
+    "by": "core: merge::tests::the_log_keeps_room_for_its_segments_in_no_batch_by_what_the_server_holds_of_requests",
+    "old": "reserve.unplaced.max(reserve.start / 16)",
+    "new": "reserve.start / 16"
+  },
+  {
+    "name": "two-merges-look-at-the-room-at-once",
+    "file": "src/merge.rs",
+    "by": "core: merge::tests::two_merges_do_not_both_take_the_room_beside_the_log_that_one_may",
+    "old": "    let _taking = taking();\n    let room = room_to_put_by(dir);",
+    "new": "    let room = room_to_put_by(dir);"
+  },
+  {
+    "name": "a-folds-room-is-all-that-is-free",
+    "file": "src/fold.rs",
+    "by": "core: fold::tests::a_fold_beside_the_log_takes_of_what_the_log_leaves_and_is_given_it",
+    "old": "        dir.and_then(crate::merge::room_to_put_by).unwrap_or(u64::MAX)\n",
+    "new": "        dir.and_then(crate::wal::disk).map_or(u64::MAX, |(_, free)| free)\n"
+  },
+  {
+    "name": "what-a-fold-is-given-is-not-counted",
+    "file": "src/fold.rs",
+    "by": "core: fold::tests::a_fold_beside_the_log_takes_of_what_the_log_leaves_and_is_given_it",
+    "old": "    Ok((put_by, dir.map(|dir| crate::merge::PutBy::given(dir, put_by))))\n",
+    "new": "    Ok((put_by, None))\n"
+  },
+  {
+    "name": "two-folds-look-at-the-room-at-once",
+    "file": "src/fold.rs",
+    "by": "core: fold::tests::two_folds_take_no_more_of_the_room_beside_the_log_than_there_is",
+    "old": "    let _taking = crate::merge::taking();\n    let free = room.free_in(dir);\n",
+    "new": "    let free = room.free_in(dir);\n"
+  },
+  {
+    "name": "a-long-start-says-nothing",
+    "file": "src/server.rs",
+    "by": "core: server::tests::a_start_says_how_far_it_is_while_it_reads_logs_back",
+    "old": "    while let Some(done) = opened().filter(|done| *done < all) {",
+    "new": "    while let Some(done) = opened().filter(|done| *done < all && false) {"
+  },
+  {
+    "name": "a-servers-sixteenth-leaves-its-own-files-out",
+    "file": "src/server.rs",
+    "by": "core: server::tests::a_servers_log_and_its_room_are_bounded_by_what_its_disk_has_for_it",
+    "old": "        start: start.map_or(0, |(free, held)| free + held),\n",
+    "new": "        start: start.map_or(0, |(free, _)| free),\n"
+  },
+  {
+    "name": "merges-are-not-told-what-to-leave-the-log",
+    "file": "src/server.rs",
+    "by": "core: server::tests::a_start_tells_merges_and_folds_what_to_leave_its_log",
+    "old": "        crate::merge::set_beside_log(dir, reserve, metrics.clone());\n",
+    "new": "        let _ = (dir, reserve);\n"
+  },
+  {
+    "name": "a-server-told-no-batch-counts-a-little-one",
+    "file": "src/server.rs",
+    "by": "core: server::tests::a_server_told_no_batch_mb_keeps_room_for_the_batches_its_memory_gives",
+    "old": "    let batch_mb = args.engine.batch_mb.unwrap_or_else(|| crate::engine::batch_mb_for(args.engine.workers, crate::metrics::memory_bytes()));\n",
+    "new": "    let batch_mb = args.engine.batch_mb.unwrap_or(1);\n"
+  },
+  {
+    "name": "a-written-batch-is-counted-after-the-next-looks",
+    "file": "src/held.rs",
+    "by": "core: held::tests::two_written_at_once_have_room_for_both",
+    "old": "        self.is(rows, more, self.joined);\n        drop(now);\n",
+    "new": "        drop(now);\n        self.is(rows, more, self.joined);\n"
+  },
+  {
+    "name": "merges-and-uploads-are-not-in-the-count",
+    "file": "src/engine.rs",
+    "by": "core: engine::tests::the_parts_of_ingest_are_in_the_servers_count",
+    "old": "        files + asked.need() + (u64::from(on_their_way.on_their_way()) << 20)",
+    "new": "        let _ = (&asked, &on_their_way); files"
+  },
+  {
+    "name": "files-kept-for-merges-are-not-in-the-count",
+    "file": "src/engine.rs",
+    "by": "core: engine::tests::the_parts_of_ingest_are_in_the_servers_count",
+    "old": "        files + asked.need() + (u64::from(on_their_way.on_their_way()) << 20)",
+    "new": "        let _ = files; asked.need() + (u64::from(on_their_way.on_their_way()) << 20)"
+  },
+  {
+    "name": "requests-are-not-in-the-count",
+    "file": "src/server.rs",
+    "by": "core: server::tests::a_servers_count_has_its_requests_and_holds_its_workers",
+    "old": "    engine.held().requests(move || ((budget - held.available_permits().min(budget)) * PERMIT_BYTES) as u64);\n",
+    "new": "    let _ = held;\n"
+  },
+  {
+    "name": "the-process-is-not-looked-at",
+    "file": "src/engine.rs",
+    "by": "core: engine::tests::the_parts_of_ingest_are_in_the_servers_count",
+    "old": "    held.watched()\n",
+    "new": "    held\n"
+  },
+  {
+    "name": "the-workers-are-given-no-count",
+    "file": "src/engine.rs",
+    "by": "core: server::tests::a_servers_count_has_its_requests_and_holds_its_workers",
+    "old": "                held: Some(held.clone()),\n",
+    "new": "                held: None,\n"
+  },
+  {
+    "name": "a-batch-is-written-past-the-others",
+    "file": "src/pipeline.rs",
+    "by": "core: pipeline::tests::a_batch_being_written_is_waited_for_by_the_others",
+    "old": "        let mut writing = holds.writes();\n",
+    "new": "        let mut writing = holds.writes();\n        writing.aside();\n"
+  },
+  {
+    "name": "a-batch-in-parts-goes-on-without-its-turn",
+    "file": "src/pipeline.rs",
+    "by": "core: pipeline::tests::a_worker_that_waits_for_a_commit_or_the_store_holds_up_no_other_batch",
+    "old": "        writing.back();\n        if more {",
+    "new": "        if more {"
+  },
+  {
+    "name": "a-worker-goes-on-from-the-store-without-its-turn",
+    "file": "src/pipeline.rs",
+    "by": "core: pipeline::tests::a_worker_that_waits_for_a_commit_or_the_store_holds_up_no_other_batch",
+    "old": "            if !parts.is_empty() {\n                writing.back();\n            }\n",
+    "new": ""
+  },
+  {
+    "name": "a-worker-far-past-goes-on-taking-rows",
+    "file": "src/pipeline.rs",
+    "by": "core: pipeline::tests::a_worker_takes_no_more_rows_while_the_process_is_far_past_and_another_is_written",
+    "old": "                    holds.rests();\n",
+    "new": ""
+  },
+  {
+    "name": "a-written-batch-stays-counted",
+    "file": "src/held.rs",
+    "by": "core: held::tests::counts_come_back_to_nought_and_none_waits_for_ever",
+    "old": "    fn drop(&mut self) {\n        self.done();\n",
+    "new": "    fn drop(&mut self) {\n        self.aside();\n"
+  },
+  {
+    "name": "the-batches-have-no-least-part",
+    "file": "src/held.rs",
+    "by": "core: held::tests::a_batch_ends_where_there_is_no_room_to_write_it_and_it_has_its_share",
+    "old": "most => most.saturating_sub(self.others()).max(most / LEAST),",
+    "new": "most => most.saturating_sub(self.others()).max(0 / LEAST),"
+  },
+  {
+    "name": "a-refused-table-keeps-its-room-at-first",
+    "file": "src/sink.rs",
+    "by": "core: sink::tests::a_table_leaves_the_others_their_room_from_the_first_refusal_of_its_files",
+    "old": "    fn failed(&self, why: &anyhow::Error) {\n        self.held_back.send_if_modified(|held_back| !std::mem::replace(held_back, true));\n",
+    "new": "    fn failed(&self, why: &anyhow::Error) {\n"
+  },
+  {
+    "name": "a-table-taken-again-has-less-room-for-good",
+    "file": "src/sink.rs",
+    "by": "core: sink::tests::a_table_has_all_the_room_again_once_the_store_takes_one_of_its_files",
+    "old": "        self.held_back.send_if_modified(std::mem::take);\n        if self.is.send_if_modified(std::mem::take) {",
+    "new": "        if self.is.send_if_modified(std::mem::take) {"
+  },
+  {
+    "name": "a-merge-is-named-by-its-plan-and-not-by-its-most",
+    "file": "src/merge.rs",
+    "by": "core: merge::tests::a_merge_counts_the_row_groups_that_it_may_write",
+    "old": "    let small = Layout::small_at_most(footers, together);\n",
+    "new": "    let small = Layout::of(footers, together).small;\n"
+  },
+  {
+    "name": "a-merge-is-divided-by-its-plan-and-not-by-its-most",
+    "file": "src/merge.rs",
+    "by": "core: merge::tests::a_merge_counts_the_row_groups_that_it_may_write",
+    "old": "            most = Layout::small_at_most(&footers[begins..at], together);\n",
+    "new": "            most = Layout::of(&footers[begins..at], together).small;\n"
+  },
+  {
+    "name": "a-merges-index-is-counted-as-on-the-disk",
+    "file": "src/merge.rs",
+    "by": "core: merge::tests::old_merges_at_once_follow_the_idle_processors",
+    "old": "        sent + ahead + all / 2\n",
+    "new": "        sent + ahead + if self.scratch.is_some_and(|dir| !in_memory(dir)) { 0 } else { all / 2 }\n"
+  },
+  {
+    "name": "strings-that-sources-share-are-counted-in-each",
+    "file": "src/merge.rs",
+    "by": "core: merge::tests::a_merge_of_sources_that_say_the_same_long_strings_is_one_row_group_and_not_full",
+    "old": "        all.map(|bytes| (bytes.saturating_mul(2) / most.max(1)) as usize).sum()\n",
+    "new": "        let _ = (all.count(), most);\n        usize::MAX\n"
+  },
+  {
+    "name": "a-sources-strings-are-counted-in-one-row-group",
+    "file": "src/merge.rs",
+    "by": "core: merge::tests::a_merge_of_sources_that_say_the_same_long_strings_is_one_row_group_and_not_full",
+    "old": "        all.map(|bytes| (bytes.saturating_mul(2) / most.max(1)) as usize).sum()\n",
+    "new": "        all.map(|bytes| (bytes / most.max(1)) as usize).sum()\n"
+  },
+  {
+    "name": "a-zero-is-asked-of-the-index-with-the-sign-it-was-given-alone",
+    "file": "query/src/provider.rs",
+    "by": "reader: zero_of_either_sign_in_a_typed_double_attribute_matches_both",
+    "old": "                    ScalarValue::Float64(Some(number)) if *number == 0.0 => return Some(Node::Or([0.0, -0.0].map(|zero| attribute(map, key, double_text(zero))).into())),\n",
+    "new": ""
+  },
+  {
+    "name": "a-phrase-goes-on-from-its-first-starts-and-not-those-that-hold",
+    "file": "query/src/index.rs",
+    "by": "reader: an_index_with_positions_answers_as_the_rows_do",
+    "old": "                        starts[kept] = start;\n                        kept += 1;\n",
+    "new": "                        kept += 1;\n"
+  },
+  {
+    "name": "a-table-is-gone-on-from-whatever-kind-it-is-told-as",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_told_as_another_kind_is_not_gone_on_from_and_keeps_its_lists",
+    "old": "        if (shape, partition) != (options.shape, options.partition) {\n",
+    "new": "        if false && (shape, partition) != (options.shape, options.partition) {\n"
+  },
+  {
+    "name": "an-events-table-is-gone-on-from",
+    "file": "src/iceberg.rs",
+    "by": "core: an_events_table_is_refused_in_plain_words_and_left_as_it_is",
+    "old": "        let (shape, partition) = kind_at(store, version).await?;\n",
+    "new": "        let (shape, partition) = kind_at(store, version).await.unwrap_or((options.shape, options.partition));\n"
+  },
+  {
+    "name": "whoever-goes-on-from-a-version-is-not-told-the-tables-kind",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_told_as_another_kind_is_not_gone_on_from_and_keeps_its_lists",
+    "old": "let (shape, partition) = kind_at(store, *newest).await.unwrap_or((Shape::Otel, Partition::None));",
+    "new": "let (shape, partition) = (Shape::Otel, Partition::None);"
+  },
+  {
+    "name": "a-merge-asks-for-no-room-beside-the-log",
+    "file": "src/merge.rs",
+    "by": "core: a_merge_as_it_is_run_asks_for_the_room_beside_the_log",
+    "old": "                let (scratch, _given) = put_by_for(scratch, index_bytes);\n",
+    "new": "                let _ = (index_bytes, put_by_for);\n"
+  },
+  {
+    "name": "by-key-out",
+    "file": "query/src/provider.rs",
+    "by": "reader: spans_asked_for_by_trace",
+    "old": "            Some(keyed) => (by_key(inside, keyed), by_key(cut, keyed)),",
+    "new": "            Some(_) => (inside, cut),"
+  },
+  {
+    "name": "no-rows-by-key",
+    "file": "query/src/provider.rs",
+    "by": "reader: spans_asked_for_by_trace",
+    "old": "        Ok(found.into_iter().flatten().collect())",
+    "new": [
+      "        let _ = found;",
+      "        Ok(HashMap::new())"
+    ]
+  },
+  {
+    "name": "terms-rows-not-met",
+    "file": "query/src/provider.rs",
+    "by": "reader: spans_asked_for_by_trace",
+    "old": "                    Some(Matched::Rows(chosen)) => rows.and(chosen),",
+    "new": "                    Some(Matched::Rows(_)) => {}"
+  },
+  {
+    "name": "second-condition-not-met",
+    "file": "query/src/provider.rs",
+    "by": "reader: spans_asked_for_by_trace",
+    "old": "                            Some(rows) => rows.and(&held),",
+    "new": "                            Some(_) => {}"
+  },
+  {
+    "name": "keys-name-no-rows",
+    "file": "query/src/provider.rs",
+    "by": "reader: spans_asked_for_by_trace",
+    "old": "                    anyhow::Ok(rows.map(|rows| (data, rows)))",
+    "new": "                    anyhow::Ok(rows.map(|rows| (data, Bitmap::empty(rows.rows()))))"
+  },
+  {
+    "name": "files-of-no-rows-kept",
+    "file": "query/src/provider.rs",
+    "by": "reader: spans_asked_for_by_trace",
+    "old": [
+      "            inside.retain(may_hold);",
+      "            cut.retain(may_hold);"
+    ],
+    "new": "            let _ = may_hold;"
+  },
+  {
+    "name": "an-index-directory-outside-its-index-is-read",
+    "file": "query/src/index.rs",
+    "by": "reader: a_damaged_index_file_or_pack_ends",
+    "old": [
+      "        let dir = trailer.directory_within(length).map_err(damaged)?;",
+      ""
+    ],
+    "new": [
+      "        let dir = trailer.directory();",
+      ""
+    ]
+  },
+  {
+    "name": "nothing-is-damaged-for-the-reader",
+    "file": "src/damaged.rs",
+    "by": "reader: a_damaged_index_file_or_pack_ends",
+    "old": [
+      "                copy[at] ^= bit;",
+      ""
+    ],
+    "new": [
+      "                copy[at] ^= bit & 0;",
+      ""
+    ]
+  },
+  {
+    "name": "a-table-let-go-of-keeps-its-gathered-manifests",
+    "file": "query/src/provider.rs",
+    "by": "reader: a_table_let_go_of_leaves_nothing_kept_of_its_gathered_manifests",
+    "old": "        siglake::iceberg::forget_gathered_at(named.iter().map(String::as_str), |_| false);",
+    "new": "        siglake::iceberg::forget_gathered_at(named.iter().map(String::as_str), |_| true);"
+  },
+  {
+    "name": "a-table-not-read-as-last-seen-is-told-as-failed",
+    "file": "query/src/kept.rs",
+    "by": "reader: a_table_let_go_of_that_cannot_be_read_as_last_seen_is_told_as_the_catalog_away",
+    "old": [
+      "                eprintln!(\"the table {name} cannot be read as it was last seen, at {metadata}: {why:#}\");",
+      "                Err(away)"
+    ],
+    "new": [
+      "                eprintln!(\"the table {name} cannot be read as it was last seen, at {metadata}: {why:#}\");",
+      "                Err(why)"
+    ]
+  },
+  {
+    "name": "a-table-read-as-last-seen-tells-no-index-files",
+    "file": "query/src/provider.rs",
+    "by": "reader: a_table_read_as_it_was_last_seen_is_held_as_one_the_catalog_names",
+    "old": [
+      "        // indexes' directories told, and kept for no part beside itself.",
+      "        self.indexes.tell_tails(loaded.tails());"
+    ],
+    "new": [
+      "        // indexes' directories told, and kept for no part beside itself."
+    ]
+  },
+  {
+    "name": "a-table-read-as-last-seen-is-not-held-for-parts",
+    "file": "query/src/provider.rs",
+    "by": "reader: a_table_read_as_it_was_last_seen_is_held_as_one_the_catalog_names",
+    "old": [
+      "        told.held = Some(loaded.version);",
+      "        *self.loaded.write().expect(\"the table's version\") = Some(loaded);"
+    ],
+    "new": [
+      "        told.held = None;",
+      "        *self.loaded.write().expect(\"the table's version\") = Some(loaded);"
+    ]
+  },
+  {
+    "name": "a-question-refused-as-it-is-planned-is-planned-on",
+    "file": "query/src/asked.rs",
+    "by": "reader: the_making_of_a_plan_goes_no_further_once_its_question_is_refused_or_given_up a_question_refused_as_it_is_planned_is_planned_no_further",
+    "old": "        let Some(question) = crate::whose::here() else { return Ok(Transformed::no(plan)) };\n        match question.refused() {\n            Some(why) => Err(DataFusionError::External(Box::new(why.clone()))),\n            None if question.is_over() => Err(DataFusionError::External(Box::new(crate::held::LetGo))),\n            None => Ok(Transformed::no(plan)),\n        }\n",
+    "new": "        Ok(Transformed::no(plan))\n"
+  },
+  {
+    "name": "the-allocator-is-not-asked-for-what-was-freed",
+    "file": "query/src/asked.rs",
+    "by": "reader: what_is_about_to_be_made_is_refused_where_the_reader_would_be_past_its_mark_with_it",
+    "old": "        if left().is_err() && given",
+    "new": "        if false && left().is_err() && given"
+  },
+  {
+    "name": "what-others-were-promised-is-not-counted-in-a-look",
+    "file": "query/src/asked.rs",
+    "by": "reader: steps_that_take_turns_are_refused_only_where_there_is_no_room_for_one_alone what_is_about_to_be_made_is_refused_where_the_reader_would_be_past_its_mark_with_it a_part_asks_for_all_it_holds_at_its_end_though_its_turn_is_not_over",
+    "old": "        let promised = self.left.promised.fetch_add(bytes, SeqCst).saturating_add(bytes);",
+    "new": "        let promised = if true { self.left.promised.fetch_add(bytes, SeqCst); bytes } else { self.left.promised.fetch_add(bytes, SeqCst).saturating_add(bytes) };"
+  },
+  {
+    "name": "little-asks-are-not-added-up",
+    "file": "query/src/asked.rs",
+    "by": "reader: what_is_about_to_be_made_is_refused_where_the_reader_would_be_past_its_mark_with_it a_window_is_asked_for_the_rows_it_keeps_and_for_an_array_of_each_partition",
+    "old": "        if self.bytes < self.looked + LEAST {",
+    "new": "        if false && self.bytes < self.looked + LEAST || true && bytes < LEAST {"
+  },
+  {
+    "name": "a-function-makes-what-it-is-told-without-asking",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: a_plan_that_is_told_has_no_long_constants_written_out what_is_told_to_make_more_than_there_is_is_refused_before_it_makes_any",
+    "old": "    let Made { bytes, beside, longest } = made;\n",
+    "new": "    let Made { bytes, beside, longest } = made;\n    if true { return Ok(Asked::Made(None)); }\n"
+  },
+  {
+    "name": "a-constant-refused-as-it-is-planned-fails-there",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: a_question_is_refused_as_it_is_planned_for_what_its_plan_would_hold",
+    "old": "        Some(question) => {\n            question.refuse(why);\n            Ok(Asked::Nothing(ScalarValue::try_from(of)?))\n        }\n        None => Err(DataFusionError::External(Box::new(why))),\n    };\n    if let Some(why) = too_long",
+    "new": "        Some(question) if false => {\n            question.refuse(why);\n            Ok(Asked::Nothing(ScalarValue::try_from(of)?))\n        }\n        _ => Err(DataFusionError::External(Box::new(why))),\n    };\n    if let Some(why) = too_long"
+  },
+  {
+    "name": "a-call-written-shorter-is-not-reckoned",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: what_is_told_to_make_more_than_there_is_is_refused_before_it_makes_any",
+    "old": "            ExprSimplifyResult::Simplified(expr) => ",
+    "new": "            ExprSimplifyResult::Simplified(expr) if true => ExprSimplifyResult::Simplified(expr),\n            ExprSimplifyResult::Simplified(expr) => "
+  },
+  {
+    "name": "texts-put-together-beside-a-long-one-do-not-ask",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: two_texts_put_together_are_named_as_they_were_and_ask_only_beside_long_ones",
+    "old": "        if !(joins && long) {",
+    "new": "        if !(joins && long) || true {"
+  },
+  {
+    "name": "texts-put-together-that-ask-lose-their-names",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: two_texts_put_together_are_named_as_they_were_and_ask_only_beside_long_ones",
+    "old": "                Ok(asks.update_data(|expr| name.restore(expr)))",
+    "new": "                if true { return Ok(asks); }\n                Ok(asks.update_data(|expr| name.restore(expr)))"
+  },
+  {
+    "name": "a-value-past-the-longest-is-not-refused",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: a_question_is_refused_as_it_is_planned_for_what_its_plan_would_hold what_is_told_to_make_more_than_there_is_is_refused_before_it_makes_any",
+    "old": "    (left.longest() > 0 && longest > left.longest())\n",
+    "new": "    (false && left.longest() > 0 && longest > left.longest())\n"
+  },
+  {
+    "name": "a-type-of-a-huge-fixed-width-is-not-refused",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: what_is_told_to_make_more_than_there_is_is_refused_before_it_makes_any",
+    "old": "            bytes if bytes > LONGEST_FIXED => ",
+    "new": "            bytes if bytes > LONGEST_FIXED && false => "
+  },
+  {
+    "name": "a-constant-is-reckoned-once-and-not-as-the-plan-holds-it",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: a_question_is_refused_as_it_is_planned_for_what_its_plan_would_hold",
+    "old": "question.planned(bytes, texts()).saturating_mul(PLANNED)",
+    "new": "question.planned(bytes, texts()).saturating_mul(if true { 1 } else { PLANNED })"
+  },
+  {
+    "name": "a-step-that-makes-much-of-each-row-is-given-every-row",
+    "file": "query/src/made.rs",
+    "by": "reader: a_step_that_makes_much_of_each_row_is_given_as_many_as_make_a_batch what_a_grouping_gathers_is_asked_for_before_it_is_held_and_until_it_is_handed_on",
+    "old": "        if let Some(makes) = few {",
+    "new": "        if let Some(makes) = few.filter(|_| false) {"
+  },
+  {
+    "name": "what-a-grouping-gathers-is-not-asked-for",
+    "file": "query/src/made.rs",
+    "by": "reader: a_window_is_asked_for_the_rows_it_keeps_and_for_an_array_of_each_partition what_a_grouping_gathers_is_asked_for_before_it_is_held_and_until_it_is_handed_on",
+    "old": "        if let Some((makes, times, held)) = all {",
+    "new": "        if let Some((makes, times, held)) = all.filter(|_| false) {"
+  },
+  {
+    "name": "a-step-given-few-rows-asks-for-nothing",
+    "file": "query/src/made.rs",
+    "by": "reader: a_step_given_few_rows_has_room_for_the_copies_of_what_it_makes_and_its_parts_take_turns a_step_that_makes_much_of_each_row_is_given_as_many_as_make_a_batch",
+    "old": "                let room = room.map_err(|why| makes.asks_too_much(&few, &left)",
+    "new": "                let room = if true { left.room(STEP, 0) } else { room };\n                let room = room.map_err(|why| makes.asks_too_much(&few, &left)"
+  },
+  {
+    "name": "a-step-refused-for-its-rows-does-not-say-which",
+    "file": "query/src/made.rs",
+    "by": "reader: a_step_that_makes_much_of_each_row_is_given_as_many_as_make_a_batch",
+    "old": "                let room = room.map_err(|why| makes.asks_too_much(&few, &left)",
+    "new": "                let room = room.map_err(|why| makes.asks_too_much(&few, &left).filter(|_| false)"
+  },
+  {
+    "name": "a-step-given-few-rows-asks-for-one-copy",
+    "file": "query/src/made.rs",
+    "by": "reader: a_step_given_few_rows_has_room_for_the_copies_of_what_it_makes_and_its_parts_take_turns a_step_that_makes_much_of_each_row_is_given_as_many_as_make_a_batch",
+    "old": "made.0.saturating_mul(COPIES)).await",
+    "new": "made.0.saturating_mul(if true { 1 } else { COPIES })).await"
+  },
+  {
+    "name": "the-parts-of-a-step-given-few-rows-do-not-take-turns",
+    "file": "query/src/made.rs",
+    "by": "reader: its_parts_take_turns",
+    "old": "(Makes::OfEach(_), true) => left.room_in_turn(STEP, made.0.saturating_mul(COPIES)).await,\n                    _ => left.room(STEP, made.0),",
+    "new": "(Makes::OfEach(_), true) if false => left.room_in_turn(STEP, made.0.saturating_mul(COPIES)).await,\n                    _ => left.room(STEP, if true { made.0.saturating_mul(COPIES) } else { made.0 }),"
+  },
+  {
+    "name": "a-merge-lays-a-long-constant-beside-its-rows",
+    "file": "query/src/made.rs",
+    "by": "reader: a_long_constant_is_not_laid_beside_the_rows_that_a_merge_compares",
+    "old": "        if let Some(merge) = step.downcast_ref::<SortPreservingMergeExec>() {",
+    "new": "        if let Some(merge) = step.downcast_ref::<SortPreservingMergeExec>().filter(|_| false) {"
+  },
+  {
+    "name": "a-grouping-lets-go-of-its-room-before-it-hands-on",
+    "file": "query/src/made.rs",
+    "by": "reader: what_a_grouping_gathers_is_asked_for_before_it_is_held_and_until_it_is_handed_on",
+    "old": "        let groups = self.grouping.execute(partition, context)?;",
+    "new": "        let groups = self.grouping.execute(partition, context)?; if true { drop(held); return Ok(groups); }"
+  },
+  {
+    "name": "a-window-does-not-ask-for-the-rows-it-keeps",
+    "file": "query/src/made.rs",
+    "by": "reader: a_window_is_asked_for_the_rows_it_keeps_and_for_an_array_of_each_partition what_a_grouping_gathers_is_asked_for_before_it_is_held_and_until_it_is_handed_on",
+    "old": "        match windows_of(&step)? {",
+    "new": "        match windows_of(&step)?.filter(|_| false) {"
+  },
+  {
+    "name": "a-call-that-makes-more-is-not-counted-in-a-row",
+    "file": "query/src/made.rs",
+    "by": "reader: a_step_given_few_rows_has_room_for_the_copies_of_what_it_makes_and_its_parts_take_turns a_step_that_makes_much_of_each_row_is_given_as_many_as_make_a_batch",
+    "old": "        None if crate::reckoned::makes_more(expr).is_some() => {",
+    "new": "        None if crate::reckoned::makes_more(expr).is_some() && false => {"
+  },
+  {
+    "name": "a-step-is-given-rows-without-a-look-at-them",
+    "file": "query/src/made.rs",
+    "by": "reader: a_step_given_few_rows_has_room_for_the_copies_of_what_it_makes_and_its_parts_take_turns a_step_that_makes_much_of_each_row_is_given_as_many_as_make_a_batch",
+    "old": "                    made = makes.of(&batch.slice(0, rows), &so_far, Look::Some)?;\n                }\n                // By halves: the long rows may lie together.\n                while made.0 > most && rows > 1 {\n                    rows = rows.div_ceil(2);\n                    made = makes.of(&batch.slice(0, rows), &so_far, Look::Some)?;",
+    "new": "                    made = makes.of(&batch.slice(0, rows), &so_far, if true { Look::No } else { Look::Some })?;\n                }\n                // By halves: the long rows may lie together.\n                while made.0 > most && rows > 1 {\n                    rows = rows.div_ceil(2);\n                    made = makes.of(&batch.slice(0, rows), &so_far, if true { Look::No } else { Look::Some })?;"
+  },
+  {
+    "name": "a-step-forgets-what-its-rows-made-so-far",
+    "file": "query/src/made.rs",
+    "by": "reader: what_a_grouping_gathers_is_asked_for_before_it_is_held_and_until_it_is_handed_on",
+    "old": "            so_far = made.1;",
+    "new": "            if false { so_far = made.1; }"
+  },
+  {
+    "name": "a-spare-thread-sleeps-with-what-gave-way-on-it",
+    "file": "query/src/server/at_work.rs",
+    "by": "reader: a_task_that_gave_way_on_a_thread_goes_on_while_the_thread_sleeps",
+    "old": "            tokio::task::block_in_place(|| {});\n",
+    "new": "            if false { tokio::task::block_in_place(|| {}); }\n"
+  },
+  {
+    "name": "a-spare-thread-wakes-no-other-before-it-sleeps",
+    "file": "query/src/server/at_work.rs",
+    "by": "reader: a_task_that_gave_way_on_a_thread_goes_on_while_the_thread_sleeps",
+    "old": "            tokio::spawn(async {});\n            tokio::spawn(async {});\n",
+    "new": "            if false { tokio::spawn(async {});\n            tokio::spawn(async {}); }\n"
+  },
+  {
+    "name": "a-distinct-count-grows-its-table-without-asking",
+    "file": "query/src/distinct.rs",
+    "by": "reader: the_table_is_asked_for_as_well_as_the_values_and_one_id_is_another_in_each_group",
+    "old": "            let _room = self.left.room(\"a distinct count\", places as u64 * 8)?;",
+    "new": "            let _room = if true { self.left.room(\"x\", 0)? } else { self.left.room(\"a distinct count\", places as u64 * 8)? };"
+  },
+  {
+    "name": "one-value-of-two-groups-is-counted-once",
+    "file": "query/src/distinct.rs",
+    "by": "reader: one_id_is_another",
+    "old": "&& self.groups[number] == group &&",
+    "new": "&& (self.groups[number] == group || true) &&"
+  },
+  {
+    "name": "a-distinct-count-handed-on-loses-the-rest",
+    "file": "query/src/distinct.rs",
+    "by": "reader: groups_are_handed_on_a_part_at_a_time_and_taken_from_either",
+    "old": "                rest.found(group, value, rest.hash(group, value))?;",
+    "new": "                if false { rest.found(group, value, rest.hash(group, value))?; }"
+  },
+  {
+    "name": "a-null-is-counted-as-a-value",
+    "file": "query/src/distinct.rs",
+    "by": "reader: groups_are_handed_on_a_part_at_a_time_and_taken_from_either values_are_counted_as_they_were",
+    "old": "        if self.nulls.is_some_and(|nulls| nulls.is_null(row)) {",
+    "new": "        if self.nulls.is_some_and(|nulls| nulls.is_null(row)) && false {"
+  },
+  {
+    "name": "a-table-past-what-a-column-holds-is-made",
+    "file": "query/src/distinct.rs",
+    "by": "reader: a_table_that_is_too_large_for_a_column_or_of_another_type_is_refused_and_not_made",
+    "old": "                ends.push(i32::try_from(end).map_err(|_| past(end))?);",
+    "new": "                ends.push(if true { end as i32 } else { i32::try_from(end).map_err(|_| past(end))? });"
+  },
+  {
+    "name": "a-table-of-numbers-is-never-asked-for",
+    "file": "query/src/distinct.rs",
+    "by": "reader: a_table_of_numbers_is_asked_for_where_it_grows_and_not_where_they_are_there what_a_grouping_hands_on_is_counted_until_the_next_has_it",
+    "old": "        if self.most <= holds || table_for(self.most, bytes) < LEAST {",
+    "new": "        if self.most <= holds || table_for(self.most, bytes) < LEAST || true {"
+  },
+  {
+    "name": "values-already-there-are-not-counted-before-a-refusal",
+    "file": "query/src/distinct.rs",
+    "by": "reader: a_table_of_numbers_is_asked_for_where_it_grows_and_not_where_they_are_there",
+    "old": "            self.most = there(&mut self.set)? + more;\n",
+    "new": "            if false { self.most = there(&mut self.set)? + more; }\n"
+  },
+  {
+    "name": "what-a-grouping-hands-on-is-not-held-to-the-pool",
+    "file": "query/src/handed.rs",
+    "by": "reader: what_a_grouping_hands_on_is_counted_until_the_next_has_it",
+    "old": "        if pool.reserved().saturating_add(bytes + copy) > most {",
+    "new": "        if false && pool.reserved().saturating_add(bytes + copy) > most {"
+  },
+  {
+    "name": "what-was-handed-on-is-counted-until-the-end",
+    "file": "query/src/handed.rs",
+    "by": "reader: what_was_taken_is_not_counted_with_the_next",
+    "old": "            count.done(std::mem::take(&mut last));",
+    "new": "            if false { count.done(std::mem::take(&mut last)); }"
+  },
+  {
+    "name": "what-was-taken-is-counted-still",
+    "file": "query/src/handed.rs",
+    "by": "reader: what_was_taken_is_not_counted_with_the_next",
+    "old": "                room.lock().unwrap_or_else(PoisonError::into_inner).less(bytes as u64);",
+    "new": "                if false { room.lock().unwrap_or_else(PoisonError::into_inner).less(bytes as u64); }"
+  },
+  {
+    "name": "a-grouping-grows-its-table-without-asking",
+    "file": "query/src/grown.rs",
+    "by": "reader: a_grouping_whose_table_the_reader_has_no_room_for_is_refused_before_that_grows a_part_asks_for_all_it_holds_at_its_end_though_its_turn_is_not_over",
+    "old": "        let (more, times) = if rows.is_some() { (part.may_make(), 2) } else { (held, 1) };",
+    "new": "        let (more, times) = if true { (0, 0) } else if rows.is_some() { (part.may_make(), 2) } else { (held, 1) };"
+  },
+  {
+    "name": "a-part-that-hands-on-keeps-its-turn",
+    "file": "query/src/grown.rs",
+    "by": "reader: the_parts_of_a_grouping_take_turns_where_there_is_no_room_for_all_at_once",
+    "old": "                run.has(partition, None);\n                rows\n",
+    "new": "                if false { run.has(partition, None); }\n                rows\n"
+  },
+  {
+    "name": "a-table-is-asked-for-whatever-the-rows-since-it-grew",
+    "file": "query/src/grown.rs",
+    "by": "reader: a_table_is_asked_for_only_where_the_rows_since_it_grew_may_fill_it",
+    "old": "filter(|(at, by)| at + by / of_each <= rows)",
+    "new": "filter(|(at, by)| true || at + by / of_each <= rows)"
+  },
+  {
+    "name": "a-grouping-begun-again-remembers-how-it-grew",
+    "file": "query/src/grown.rs",
+    "by": "reader: a_table_is_asked_for_only_where_the_rows_since_it_grew_may_fill_it",
+    "old": "        self.grew.lock().unwrap_or_else(PoisonError::into_inner).clear();",
+    "new": "        if false { self.grew.lock().unwrap_or_else(PoisonError::into_inner).clear(); }"
+  },
+  {
+    "name": "a-step-counted-here-is-said-to-be-another",
+    "file": "query/src/made.rs",
+    "by": "reader: values_are_counted_as_they_were",
+    "old": "            _ => return Ok(if counted_here { Transformed::yes(step) }",
+    "new": "            _ => return Ok(if counted_here && false { Transformed::yes(step) }"
+  },
+  {
+    "name": "a-distinct-gathering-is-taken-for-one-that-keeps-every-value",
+    "file": "query/src/made.rs",
+    "by": "reader: what_a_grouping_hands_on_is_counted_until_the_next_has_it a_grouping_that_holds_values_is_told_by_what_it_holds_and_takes_few_lists_at_a_time",
+    "old": "    !aggregate.is_distinct() && [\"array_agg\"",
+    "new": "    (!aggregate.is_distinct() || true) && [\"array_agg\""
+  },
+  {
+    "name": "a-window-does-not-ask-for-its-arrays",
+    "file": "query/src/made.rs",
+    "by": "reader: a_window_is_asked_for_the_rows_it_keeps_and_for_an_array_of_each_partition",
+    "old": "        made += partitions.len() as f64 * self.arrays * ARRAY;",
+    "new": "        if false { made += partitions.len() as f64 * self.arrays * ARRAY; }"
+  },
+  {
+    "name": "steps-alike-do-not-wait-for-each-other",
+    "file": "query/src/asked.rs",
+    "by": "reader: steps_that_take_turns_are_refused_only_where_there_is_no_room_for_one_alone the_parts_of_a_grouping_take_turns_where_there_is_no_room_for_all_at_once",
+    "old": "                Err(_) if others > 0 && began.elapsed() < IN_TURN => {",
+    "new": "                Err(_) if others > 0 && began.elapsed() < IN_TURN && false => {"
+  },
+  {
+    "name": "a-question-begun-again-waits-holding-what-it-had",
+    "file": "query/src/lib.rs",
+    "by": "reader: a_question_refused_for_what_others",
+    "old": "            mine.back(until).await;\n            drop(question);\n            let next",
+    "new": "            if false { mine.back(until).await; }\n            drop(question);\n            let next"
+  },
+  {
+    "name": "a-question-refused-alone-waits",
+    "file": "query/src/lib.rs",
+    "by": "reader: a_question_refused_for_what_others_hold_waits_and_is_answered_once_they_let_go_of_it",
+    "old": "first.is_none() && !self.turns.is_much(others) {",
+    "new": "first.is_none() && !self.turns.is_much(others) || true {"
+  },
+  {
+    "name": "a-question-refused-by-its-own-count-does-not-wait",
+    "file": "query/src/lib.rs",
+    "by": "reader: a_question_refused_for_what_others",
+    "old": "(mine.own().was_refused() || held::is_of_all(&said))",
+    "new": "(mine.own().was_refused() && false || held::is_of_all(&said))"
+  },
+  {
+    "name": "what-a-question-begun-again-takes-is-not-counted",
+    "file": "query/src/turns.rs",
+    "by": "reader: a_question_waits_for_as_much_as_it_had_and_a_quarter_more_and_in_its_turn",
+    "old": "        let (counted, taken) = (held.counted + to_take(|wants| wants.counted), held.taken + to_take(|wants| wants.taken));",
+    "new": "        let (counted, taken) = if true { (held.counted, held.taken) } else { (held.counted + to_take(|wants| wants.counted), held.taken + to_take(|wants| wants.taken)) };"
+  },
+  {
+    "name": "a-question-is-begun-again-out-of-its-turn",
+    "file": "query/src/turns.rs",
+    "by": "reader: a_question_waits_for_as_much_as_it_had_and_a_quarter_more_and_in_its_turn",
+    "old": "                if line.waiting.front() == Some(&place.1) || self.is_little(had) {",
+    "new": "                if line.waiting.front() == Some(&place.1) || true || self.is_little(had) {"
+  },
+  {
+    "name": "a-question-of-little-waits-its-turn",
+    "file": "query/src/turns.rs",
+    "by": "reader: a_question_waits_for_as_much_as_it_had_and_a_quarter_more_and_in_its_turn",
+    "old": "                if line.waiting.front() == Some(&place.1) || self.is_little(had) {",
+    "new": "                if line.waiting.front() == Some(&place.1) || false && self.is_little(had) {"
+  },
+  {
+    "name": "a-part-at-its-end-keeps-its-turn",
+    "file": "query/src/grown.rs",
+    "by": "reader: a_part_asks_for_all_it_holds_at_its_end_though_its_turn_is_not_over",
+    "old": "        if rows.is_some() && turn.left > 0 && turn.held == held {",
+    "new": "        if (rows.is_some() || true) && turn.left > 0 && turn.held == held {"
+  },
+  {
+    "name": "a-part-asks-only-for-its-own-question",
+    "file": "query/src/grown.rs",
+    "by": "reader: a_part_asks_where_there_is_room_for_its_question_and_not_for_what_all_of_them_hold",
+    "old": ".max(self.seen.pool.reserved() as u64);",
+    "new": ".max(if true { 0 } else { self.seen.pool.reserved() as u64 });"
+  },
+  {
+    "name": "an-explained-plan-works-out-its-long-constants",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: a_plan_that_is_told_has_no_long_constants_written_out",
+    "old": "question.is_explained() && question.planned",
+    "new": "question.is_explained() && false && question.planned"
+  },
+  {
+    "name": "a-call-in-a-branch-is-reckoned-for-every-row",
+    "file": "query/src/made.rs",
+    "by": "reader: a_call_in_a_branch_of_a_case_is_reckoned_for_the_rows_that_take_it",
+    "old": "        for (case, branch) in &self.branches {",
+    "new": "        for (case, branch) in self.branches.iter().filter(|_| false) {"
+  },
+  {
+    "name": "what-cannot-grow-is-looked-at-row-by-row",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: what_cannot_grow_is_reckoned_without_a_look_at_each_row",
+    "old": "    if let Some(made) = unlooked(name, args, rows) {",
+    "new": "    if let Some(made) = unlooked(name, args, rows).filter(|_| false) {"
+  },
+  {
+    "name": "a-question-refused-after-it-is-planned-is-run",
+    "file": "query/src/lib.rs",
+    "by": "reader: a_question_refused_after_its_plan_is_made_is_not_run",
+    "old": "            watched.runs().map_err(|why| datafusion::error::DataFusionError::External(Box::new(why)))?;",
+    "new": "            let _ = watched.runs();"
+  },
+  {
+    "name": "nothing-looks-between-the-rules-a-plan-is-made-by",
+    "file": "query/src/lib.rs",
+    "by": "reader: a_question_refused_as_it_is_planned_is_planned_no_further",
+    "old": "made_first::Limits::of(asked::StillAsked::between(datafusion::optimizer::Optimizer::new().rules))",
+    "new": "made_first::Limits::of(datafusion::optimizer::Optimizer::new().rules)"
+  },
+  {
+    "name": "a-refused-question-is-let-go-of-before-its-asker-is-told",
+    "file": "query/src/lib.rs",
+    "by": "reader: a_question_refused_is_watched_until_its_asker_is_told",
+    "old": "                last = Some(question);\n                break answer;\n            };\n            // Refused, while others hold much: they are waited for, and it is\n            // begun again ([`turns`]).\n            let had = turns::Holds { counted: mine.own().most() as u64, taken: question.had() }.at_least(wanted);\n            let others = turns::Holds { counted: (self.questions_memory() as u64).saturating_sub(mine.own().held() as u64), taken: self.watch.others(Some(&question)) };\n            let said = why.to_string();\n            let for_others = (mine.own().was_refused() || held::is_of_all(&said)) && !said.starts_with(TOO_MUCH_TEXT);\n            if !for_others || first.is_none() && !self.turns.is_much(others) {\n                last = Some(question);\n                break Err(Unanswered::Memory(why));",
+    "new": "                last = Some(question).filter(|_| false);\n                break answer;\n            };\n            // Refused, while others hold much: they are waited for, and it is\n            // begun again ([`turns`]).\n            let had = turns::Holds { counted: mine.own().most() as u64, taken: question.had() }.at_least(wanted);\n            let others = turns::Holds { counted: (self.questions_memory() as u64).saturating_sub(mine.own().held() as u64), taken: self.watch.others(Some(&question)) };\n            let said = why.to_string();\n            let for_others = (mine.own().was_refused() || held::is_of_all(&said)) && !said.starts_with(TOO_MUCH_TEXT);\n            if !for_others || first.is_none() && !self.turns.is_much(others) {\n                last = Some(question).filter(|_| false);\n                break Err(Unanswered::Memory(why));"
+  },
+  {
+    "name": "a-null-text-or-filling-padded-is-reckoned-as-if-padded",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: a_text_is_padded_or_refused_as_the_function_has_it",
+    "old": "each_row(rows, [&wholes(length), &there(text), &fill], |[length, _, _]| if length > i32::MAX as u64 { 0 } else { length.saturating_mul(wide) })",
+    "new": "{ let _ = (there(text), &fill); each_row(rows, [&wholes(length)], |[length]| if length > i32::MAX as u64 { 0 } else { length.saturating_mul(wide) }) }"
+  },
+  {
+    "name": "a-padded-length-past-what-a-text-may-have-is-reckoned",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: a_text_is_padded_or_refused_as_the_function_has_it",
+    "old": "each_row(rows, [&wholes(length), &there(text), &fill], |[length, _, _]| if length > i32::MAX as u64 { 0 } else { length.saturating_mul(wide) })",
+    "new": "each_row(rows, [&wholes(length), &there(text), &fill], |[length, _, _]| length.saturating_mul(wide))"
+  },
+  {
+    "name": "a-padded-text-of-more-bytes-than-one-may-have-is-the-askers-fault",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: a_text_is_padded_or_refused_as_the_function_has_it a_text_padded_past_what_there_is_room_for_is_refused",
+    "old": "if is_narrow(of) && longest > i32::MAX as u64 && !PADS.contains(&name) {",
+    "new": "if is_narrow(of) && longest > i32::MAX as u64 && !PADS.contains(&\"\") {"
+  },
+  {
+    "name": "a-condition-that-makes-much-is-worked-out-for-a-branch",
+    "file": "query/src/made.rs",
+    "by": "reader: a_case_whose_condition_makes_much_is_not_worked_out_for_its_branches",
+    "old": "    if case.expr().is_some_and(reckoned) || case.when_then_expr().iter().any(|(when, _)| reckoned(when)) {",
+    "new": "    if false && (case.expr().is_some_and(reckoned) || case.when_then_expr().iter().any(|(when, _)| reckoned(when))) {"
+  },
+  {
+    "name": "a-step-given-few-rows-keeps-its-thread",
+    "file": "query/src/made.rs",
+    "by": "reader: a_step_given_few_rows_gives_up_its_thread_between_them",
+    "old": "                tokio::task::coop::consume_budget().await;\n",
+    "new": ""
+  },
+  {
+    "name": "a-filling-that-is-empty-is-counted-as-a-letter",
+    "file": "query/src/reckoned.rs",
+    "by": "reader: a_text_padded_with_nothing_is_answered_whatever_length_is_asked_for",
+    "old": "|fill| if empty(fill) { Of::One(None) } else { there(fill) }",
+    "new": "|fill| if empty(fill) { Of::One(Some(0)) } else { there(fill) }"
+  },
+  {
+    "name": "a-step-refused-its-memory-over-parts-is-asked-again-only-where-the-answer-is-whole",
+    "file": "query/src/asking.rs",
+    "by": "reader: a_question_with_no_memory_to_put_its_parts_together_is_asked_again_alone_in_every_form",
+    "old": "causes().any(|cause| cause.is::<Lost>() || no_room(cause))",
+    "new": "causes().any(|cause| cause.is::<Lost>() || no_room(cause) && false)"
+  },
+  {
+    "name": "a-question-asked-again-whole-is-planned-as-one-that-is-run",
+    "file": "query/src/lib.rs",
+    "by": "reader: the_plan_of_a_question_asked_again_is_counted_anew",
+    "old": "            divided = None;\n            whose::here().iter().for_each(|watched| watched.plans());\n",
+    "new": "            divided = None;\n"
+  },
+  {
+    "name": "a-question-asked-again-as-its-rows-are-sent-is-planned-as-one-that-is-run",
+    "file": "query/src/lib.rs",
+    "by": "reader: the_plan_of_a_question_asked_again_is_counted_anew",
+    "old": "                whose::here().iter().for_each(|watched| watched.plans());\n                let frame",
+    "new": "                let frame"
+  },
+  {
+    "name": "no-replay",
+    "file": "src/server.rs",
+    "by": "end-to-end: killed told workspace",
+    "old": [
+      "    if left.is_empty() {",
+      "        return Ok(());",
+      "    }",
+      "    // One at a time, each when the workers have room for it.",
+      ""
+    ],
+    "new": [
+      "    if left.len() < usize::MAX {",
+      "        return Ok(());",
+      "    }",
+      "    // One at a time, each when the workers have room for it.",
+      ""
+    ]
+  },
+  {
+    "name": "requests-in-the-log-not-remembered",
+    "file": "src/server.rs",
+    "by": "end-to-end: killed told amid",
+    "old": [
+      "        if let Some(seen) = seen {",
+      "            seen.read_back(&segment.keys);",
+      "        }",
+      ""
+    ],
+    "new": [
+      "        let _ = seen;",
+      ""
+    ]
+  },
+  {
+    "name": "kept-requests-not-loaded",
+    "file": "src/server.rs",
+    "by": "end-to-end: killed told amid",
+    "old": [
+      "    if let Some(seen) = seen {",
+      "        seen.load(dir);",
+      "    }",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "no-seal-by-age",
+    "file": "src/server.rs",
+    "by": "end-to-end: taken told",
+    "old": [
+      "                    ticker_shard.seal_if_old().await;",
+      ""
+    ],
+    "new": [
+      "                    let _ = &ticker_shard;",
+      ""
+    ]
+  },
+  {
+    "name": "no-seal-when-told",
+    "file": "src/server.rs",
+    "by": "end-to-end: told taken",
+    "old": [
+      "            ticker.abort();",
+      "            shard.seal_now().await;",
+      ""
+    ],
+    "new": [
+      "            ticker.abort();",
+      ""
+    ]
+  },
+  {
+    "name": "log-not-held",
+    "file": "src/server.rs",
+    "by": "end-to-end: held taken",
+    "old": [
+      "        Some(dir) => crate::wal::hold_dir(dir)?,",
+      ""
+    ],
+    "new": [
+      "        Some(_) => None::<crate::wal::Held>,",
+      ""
+    ]
+  },
+  {
+    "name": "committed-read-back",
+    "file": "src/wal.rs",
+    "by": "end-to-end: amid killed",
+    "old": [
+      "        let committed = segment_name(path).is_some_and(|name| committed.contains(&name));",
+      ""
+    ],
+    "new": [
+      "        let committed = false && segment_name(path).is_some_and(|name| committed.contains(&name));",
+      ""
+    ]
+  },
+  {
+    "name": "committed-requests-not-kept",
+    "file": "src/wal.rs",
+    "by": "end-to-end: amid killed",
+    "old": [
+      "request_of(&data, &frame, shape, most, &mut held).is_ok() {",
+      "                    keys.extend(frame.key);",
+      ""
+    ],
+    "new": [
+      "request_of(&data, &frame, shape, most, &mut held).is_ok() {",
+      "                    let _ = frame.key;",
+      ""
+    ]
+  },
+  {
+    "name": "reader-does-not-follow",
+    "file": "query/src/main.rs",
+    "by": "end-to-end: taken held",
+    "old": [
+      "                if follow_ms > 0 {",
+      ""
+    ],
+    "new": [
+      "                if follow_ms > u64::MAX - 1 {",
+      ""
+    ]
+  },
+  {
+    "name": "merge-leaves-a-file-out",
+    "file": "src/iceberg.rs",
+    "by": "end-to-end: merged",
+    "old": [
+      "        self.swap(replaced, added, false).await",
+      ""
+    ],
+    "new": [
+      "        self.swap(replaced, &added[..added.len().saturating_sub(1)], false).await",
+      ""
+    ]
+  },
+  {
+    "name": "upkeep-deletes-what-the-next-version-names",
+    "file": "src/upkeep.rs",
+    "by": "end-to-end: merged",
+    "old": [
+      "            if next.objects.contains_key(&path) || moved.contains_key(&path) {",
+      ""
+    ],
+    "new": [
+      "            if moved.contains_key(&path) {",
+      ""
+    ]
+  },
+  {
+    "name": "two-keepers",
+    "file": "src/iceberg.rs",
+    "by": "end-to-end: merged",
+    "old": [
+      "                Some((holder, until)) if holder != writer && until > now => Vec::new(),",
+      ""
+    ],
+    "new": [
+      "                Some((holder, until)) if holder != writer && until > now && lease_ms < 0 => Vec::new(),",
+      ""
+    ]
+  },
+  {
+    "name": "a-keepers-name-never-runs-out",
+    "file": "src/iceberg.rs",
+    "by": "end-to-end: merged",
+    "old": [
+      "                Some((holder, until)) if holder != writer && until > now => Vec::new(),",
+      ""
+    ],
+    "new": [
+      "                Some((holder, until)) if holder != writer && until > now - 86_400_000 => Vec::new(),",
+      ""
+    ]
+  },
+  {
+    "name": "compactor-does-not-tidy",
+    "file": "src/compact.rs",
+    "by": "end-to-end: merged",
+    "old": [
+      "                tidy(&mut table, cfg, &merger, &metrics, &mut look_over, &mut looked_over).await;",
+      ""
+    ],
+    "new": [
+      "                let _ = (cfg, &mut look_over, &mut looked_over);",
+      ""
+    ]
+  },
+  {
+    "name": "a-key-is-hashed-otherwise",
+    "file": "src/keys.rs",
+    "by": "end-to-end: released",
+    "old": [
+      "    let mut hash = 0x9e37_79b9_7f4a_7c15 ^ value.len() as u64;",
+      ""
+    ],
+    "new": [
+      "    let mut hash = 0x9e37_79b9_7f4a_7c16 ^ value.len() as u64;",
+      ""
+    ]
+  },
+  {
+    "name": "the-name-of-a-log-is-kept-in-another-file",
+    "file": "src/wal.rs",
+    "by": "end-to-end: released",
+    "old": [
+      "    let path = wal_dir.join(\"log-name\");",
+      ""
+    ],
+    "new": [
+      "    let path = wal_dir.join(\"log.name\");",
+      ""
+    ]
+  },
+  {
+    "name": "aggregates-of-another-format",
+    "file": "src/aggregates.rs",
+    "by": "end-to-end: released",
+    "old": "pub const FORMAT: &str = \"siglake-aggregates-v1\";",
+    "new": "pub const FORMAT: &str = \"siglake-aggregates-v2\";"
+  },
+  {
+    "name": "a-table-of-keys-of-another-mark",
+    "file": "src/keys.rs",
+    "by": "end-to-end: released",
+    "old": "const MAGIC: &[u8; 4] = b\"KEYT\";",
+    "new": "const MAGIC: &[u8; 4] = b\"KEYU\";"
+  },
+  {
+    "name": "a-file-list-of-another-format",
+    "file": "src/iceberg.rs",
+    "by": "end-to-end: released",
+    "old": "const FILE_LIST_FORMAT: u32 = 2;",
+    "new": "const FILE_LIST_FORMAT: u32 = 3;"
+  },
+  {
+    "name": "a-tally-holds-another-terms-rows",
+    "file": "src/tally.rs",
+    "by": "end-to-end: merged",
+    "old": [
+      "    for (bit, term) in terms.iter().enumerate() {",
+      ""
+    ],
+    "new": [
+      "    for (bit, term) in terms.iter().rev().enumerate() {",
+      ""
+    ]
+  },
+  {
+    "name": "a-pack-is-stored-and-not-named",
+    "file": "src/pack.rs",
+    "by": "end-to-end: merged",
+    "old": [
+      "    let outcome = table.set_term_packs(&[named]).await?;",
+      ""
+    ],
+    "new": [
+      "    let outcome = table.set_term_packs(&[]).await?;",
+      ""
+    ]
+  },
+  {
+    "name": "a-tally-counts-the-sets-not-chosen",
+    "file": "query/src/pack.rs",
+    "by": "end-to-end: merged",
+    "old": "for (set, held) in sets.iter().filter(|(set, _)| chosen[*set as usize]) {",
+    "new": "for (set, held) in sets.iter().filter(|(set, _)| !chosen[*set as usize]) {"
+  },
+  {
+    "name": "a-tally-counts-sets-not-rows-under-a-value",
+    "file": "query/src/pack.rs",
+    "by": "end-to-end: merged",
+    "old": "*counts.entry(of).or_default() += u64::from(*held);",
+    "new": "*counts.entry(of).or_default() += u64::from(*held).min(1);"
+  },
+  {
+    "name": "a-catalogs-table-is-never-seen-to-move",
+    "file": "query/src/lib.rs",
+    "by": "end-to-end: workspace",
+    "old": "Ok(newest) => Ok(newest.get(&pointer.table).is_none_or(|version| *version > held)),",
+    "new": "Ok(newest) => Ok(newest.get(&pointer.table).is_none_or(|version| *version > held.saturating_add(1_000_000))),"
+  },
+  {
+    "name": "a-word-function-says-the-opposite-of-a-rows-text",
+    "file": "query/src/udf.rs",
+    "by": "end-to-end: taken",
+    "old": "rows.map(|row| Some(row.is_some_and(|row| text.matches(row.as_bytes())))).collect()",
+    "new": "rows.map(|row| Some(row.is_some_and(|row| !text.matches(row.as_bytes())))).collect()"
+  }
+]

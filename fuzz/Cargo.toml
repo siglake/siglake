@@ -1,0 +1,48 @@
+[package]
+name = "siglake-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Built on its own: neither program carries any of it.
+[workspace]
+
+[features]
+reader = ["dep:siglake-query", "dep:datafusion", "dep:tokio"]
+
+[dependencies]
+arrow = { version = "60", default-features = false }
+bytes = "1"
+crc32fast = "1"
+datafusion = { version = "56", default-features = false, features = ["parquet", "sql", "datetime_expressions", "regex_expressions", "string_expressions", "unicode_expressions", "nested_expressions"], optional = true }
+libfuzzer-sys = "=0.4.13"
+serde_json = "1"
+siglake = { path = ".." }
+siglake-query = { path = "../query", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+zstd = "0.13"
+
+# As the programs are built, but for one thing: a panic goes to libFuzzer, which keeps the input.
+[profile.release]
+debug = "line-tables-only"
+
+[lib]
+name = "siglake_fuzz"
+doctest = false
+
+[[bin]]
+name = "decoders"
+path = "src/bin/decoders.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "functions"
+path = "src/bin/functions.rs"
+test = false
+doc = false
+required-features = ["reader"]

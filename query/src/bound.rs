@@ -107,7 +107,8 @@ use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 /// What was read when a question was planned to find the rows a scan
 /// reads: beside each row group of that scan. A row group so marked whose
 /// times were read is cut to its rows at or past `bound`, and holds one.
-/// Under a sort by the time to the nanosecond the scan is given row
+/// Under a sort that tells rows of one time apart, by the time to the
+/// nanosecond or by another column after it, the scan is given row
 /// groups beside those, marked the same and counted here, of which it
 /// reads rows short of the bound too, under the sort's own word: the ones
 /// left unread, their pages that reach the bound, and the ones given as
@@ -126,12 +127,12 @@ pub(crate) struct TimesRead {
     pub bound: i64,
     pub unit_ns: i64,
     pub latest: bool,
-    /// Under a sort by the time to the nanosecond: row groups that reach
+    /// Under a sort that tells rows of one time apart: row groups that reach
     /// the bound and go no further, given to the scan with their times
     /// unread, and row groups read that hold more rows at the bound or
     /// past it than the sort keeps, some of those at it not held, given to
-    /// the scan as they were read. Under a sort by the table's time both
-    /// are 0.
+    /// the scan as they were read. Under a sort by the table's time alone
+    /// both are 0.
     pub unread_at_bound: u64,
     pub whole_at_bound: u64,
 }
@@ -1142,7 +1143,7 @@ mod tests {
     }
 
     /// No times are read where the footers' bound is not gone by either: a
-    /// sort by the time and then by something else, and a question with a
+    /// sort by something else and then by the time, and a question with a
     /// comparison each row is read for, alone and beside one an index
     /// answers and an attribute the files' keys name. The plan of each is,
     /// word for word, the one a reader told not to read the times makes.
@@ -1151,7 +1152,7 @@ mod tests {
         let (_dir, at) = logs("unknown", 50, spread).await;
         let (reads, reads_none) = (always(), Options { read_times: false, ..Options::default() });
         let asked = [
-            "select timestamp_ns from logs order by timestamp_ns desc, body limit 5",
+            "select timestamp_ns from logs order by service_name, timestamp_ns desc limit 5",
             "select timestamp_ns from logs where service_name = 'svc-1' and log_attributes['model'] = 'm1' and log_attributes['prompt'] like '%a%' order by timestamp_ns desc limit 5",
             "select timestamp_ns from logs where log_attributes['prompt'] like '%a%' order by timestamp_ns desc limit 5",
         ];
@@ -1419,7 +1420,8 @@ mod tests {
     /// found by their times from what is beside its row groups. Then the
     /// line is put over the scans ([`SaidOfTheTimes`]). Then what holds
     /// rows is paced ([`crate::paced`]), which wraps joins, sorts and
-    /// aggregates and passes the line by. What reads a plan once it is
+    /// aggregates and passes the line by, and each scan is made to name a
+    /// file it cannot read ([`crate::named`]). What reads a plan once it is
     /// made knows the line: whether the question keeps a few
     /// ([`crate::lanes`]) and where it is cut for its parts
     /// ([`crate::shared`]).
@@ -1429,9 +1431,9 @@ mod tests {
         let engine = Engine::with_catalog(&[("logs".to_string(), at)], &always(), None).unwrap();
         let state = engine.ctx.state();
         let names: Vec<&str> = state.physical_optimizers().iter().map(|rule| rule.name()).collect();
-        let ours = [crate::soon::KeptSoon.name(), SaidOfTheTimes.name(), crate::paced::PacedJoins.name()];
+        let ours = [crate::soon::KeptSoon.name(), SaidOfTheTimes.name(), crate::paced::PacedJoins.name(), crate::named::NamedFiles.name()];
         assert!(names.ends_with(&ours), "{names:?}");
-        assert_eq!(ours.map(|name| names.iter().filter(|rule| **rule == name).count()), [1, 1, 1], "{names:?}");
+        assert_eq!(ours.map(|name| names.iter().filter(|rule| **rule == name).count()), [1, 1, 1, 1], "{names:?}");
     }
 
     /// A question let go of while the times are read for it reads no more.
@@ -1806,7 +1808,7 @@ mod tests {
         assert_eq!(lines(&text), [line.as_str()], "{text}");
         let mut beside: Vec<(i64, i64)> = Vec::new();
         plan.apply(|node| {
-            if let Some((config, _)) = node.downcast_ref::<DataSourceExec>().and_then(|scan| scan.downcast_to_file_source::<ParquetSource>()) {
+            if let Some((config, _)) = node.downcast_ref::<DataSourceExec>().and_then(crate::named::parquet) {
                 let times = |file: &datafusion::datasource::listing::PartitionedFile| file.extension::<crate::provider::Times>().map(|times| (times.first, times.last));
                 beside.extend(config.file_groups.iter().flat_map(FileGroup::iter).map(|file| times(file).expect("a row group's times beside it")));
             }
@@ -1840,7 +1842,7 @@ mod tests {
                 .scope(question.share().clone(), async {
                     let mine = engine.mine();
                     let frame = engine.ctx.sql(sql).await.unwrap();
-                    let (plan, _) = engine.planned_for(frame, &question, &mine).await.unwrap_or_else(|err| panic!("{err}"));
+                    let (plan, ..) = engine.planned_for(frame, &question, &mine, None).await.unwrap_or_else(|err| panic!("{err}"));
                     let text = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
                     (question.long_by(), text, question.bytes_read(), question.planned()[4])
                 })
@@ -2038,7 +2040,7 @@ mod tests {
             let question = engine.lanes.question();
             let mine = engine.mine();
             let frame = Engine::of_question(engine.asked("select timestamp_ns from logs order by timestamp_ns desc limit 5", None).await.unwrap(), &mine);
-            let mut planned = Box::pin(crate::parquet_io::PLANNED_FOR.scope(question.share().clone(), engine.planned_for(frame, &question, &mine)));
+            let mut planned = Box::pin(crate::parquet_io::PLANNED_FOR.scope(question.share().clone(), engine.planned_for(frame, &question, &mine, None)));
             let mut turns = 0;
             while room.free_and_waiting().1 < 4 {
                 assert!(futures::poll!(planned.as_mut()).is_pending(), "a plan made with no room to read the times in");

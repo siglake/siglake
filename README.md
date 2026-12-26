@@ -141,8 +141,8 @@ the Collector calls these exporters `otlp_http` and `otlp_grpc`, and takes
 will be removed.
 
 On Kubernetes, `deploy/k8s` is a kustomize base with components for several
-tables, tokens and autoscaling by each program's own measure, and an overlay
-for AWS. [docs/running.md](docs/running.md) covers it, along with what each
+tables, tokens, autoscaling by each program's own measure and readers that
+answer a question together, and an overlay for AWS. [docs/running.md](docs/running.md) covers it, along with what each
 program needs, every setting that matters and what it costs, memory, tokens,
 retention, and what happens when the catalog or the store is away.
 
@@ -189,12 +189,13 @@ macOS.
 Everything an agent needs is over HTTP on the reader, and nothing it can
 send changes data. An agent whose host speaks the Model Context Protocol
 is given the reader by `siglake mcp`, or by the reader's own address
-(`POST /mcp`): four tools that only read, with limits on rows, bytes and
+(`POST /mcp`): five tools that only read, with limits on rows, bytes and
 time ([docs/mcp.md](docs/mcp.md)).
 
 1. **Find the tables.** `GET /api/v1/tables` lists what may be asked:
    `{"tables": [{"name": "acme.logs", "workspace": "acme", "table": "logs"}, ...]}`.
-   `information_schema` and `SHOW` are off.
+   `information_schema` and `SHOW` are off. `GET /api/v1/tables/acme.logs`
+   says of one how long it keeps its rows (`retention_seconds`).
 2. **Read a table's columns.** `{"query": "describe acme.logs"}` answers a
    row a column, with its type as SQL meets it (`Utf8`, `Int64`,
    `Map(Utf8, Int64)`). Every
@@ -209,14 +210,19 @@ time ([docs/mcp.md](docs/mcp.md)).
 3. **Bound every question.** Give a time range
    (`timestamp > now() - interval '15 minutes'`), a `limit`, and in the
    request `"max_rows"` and `"timeout_ms"`. An answer cut short says
-   `"truncated": true`.
+   `"truncated": true`. Send a value that somebody typed beside the SQL
+   and not in it: `service_name = $1` and `"values": ["cart"]`.
 4. **Search text with the word functions**, not `LIKE`:
    `word_terms(body, 'failed order')`, `word_any`, `word_prefix`,
    `word_pattern`, `word_phrase`. They are answered from the index; `LIKE`
    reads every row in range.
 5. **Read attribute values by their type.** A number sent as a number is in
    `span_attributes_int['http.response.status_code']`, not in
-   `span_attributes[...]`. When the type is unknown,
+   `span_attributes[...]`. `POST /api/v1/attributes` with
+   `{"table": "acme.traces", "prefix": "http."}` lists the keys there are,
+   each with its type and its column, for a small part of what finding them
+   in the rows takes, and `/api/v1/attributes/values` with a `key` the
+   values under it in the latest rows. When the type is unknown,
    `attribute(span_attributes, 'http.response.status_code')` reads the key
    from whichever map holds it, as text.
 6. **Check cost before a large question.** `POST /api/v1/explain` takes the
@@ -262,7 +268,7 @@ Measured and supported today:
 - Rows leave a table by retention only. There is no delete by query yet.
 
 Not in 1.0, from 0.x: a live tail, which was planned for 1.0.2 and is
-not in it, and further out the events table and the SigNoz integration,
+not in it, and further out the SigNoz integration,
 reading the write-ahead log from outside, Elasticsearch bulk ingest, the
 Jaeger API, managed indexes, SQL jobs and the audit table, OIDC, bulk
 import of Parquet, the operator and the Helm chart. The MCP server and
@@ -302,6 +308,7 @@ and each step under [For agents](#for-agents).
 | `docs/` | running it, the two endpoints' contracts, the client and the MCP server, the benchmarks |
 | `bench/` | the benchmarks' questions and the published figures they are set beside |
 | `scripts/` | the checks and measurements the docs name, as they were run |
+| `fuzz/` | what looks for a request, a question or a stored file that breaks a server or a reader, and the cases it found |
 
 ## Releases
 
