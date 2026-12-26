@@ -5524,6 +5524,9 @@ mod tests {
         assert_eq!(class(typed("_int").in_list(vec![lit(500i64), lit(503i64)], false)), Class::Text { node: Node::Or(vec![of("_int", "500"), of("_int", "503")]), exact: true });
         assert_eq!(class(typed("_double").eq(lit(0.25f64))), Class::Text { node: of("_double", "0.25"), exact: true });
         assert_eq!(class(typed("_double").eq(lit(2f64))), Class::Text { node: of("_double", "2.0"), exact: true });
+        for zero in [0.0f64, -0.0f64] {
+            assert_eq!(class(typed("_double").eq(lit(zero))), Class::Text { node: Node::Or(vec![of("_double", "0.0"), of("_double", "-0.0")]), exact: true });
+        }
         assert_eq!(class(typed("_bool").eq(lit(true))), Class::Text { node: of("_bool", "true"), exact: true });
         // An entry of a map of booleans by itself, which is what is left of
         // `= true` once it is simplified, and under a NOT, of `= false`.
@@ -5563,6 +5566,84 @@ mod tests {
         // And with another filter the whole is checked.
         assert!(matches!(class(read().eq(lit("500")).and(column(col::SERVICE_NAME).eq(lit("cart")))), Class::Text { exact: false, .. }));
         assert!(!asked_of_the_index(any(&["scope_attributes"], "build").eq(lit("abc"))) && !asked_of_the_index(read().not_eq(lit("500"))));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn zero_of_either_sign_in_a_typed_double_attribute_matches_both() {
+        use crate::short::tests::{made_as, put_with};
+        use crate::{Engine, Options};
+        use siglake::batch::LogBatchBuilder;
+        use siglake::iceberg::TableOptions;
+        use siglake::index::Attributes;
+        use siglake::parquet_out::ParquetOptions;
+
+        let dir = std::env::temp_dir().join(format!("siglake-neg-zero-double-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (logs, store, mut table) = made_as(&dir, "logs", TableOptions { shape: Shape::Otel, fields: true, attributes: Attributes::All, ..TableOptions::default() }).await;
+
+        let mut b = LogBatchBuilder::new();
+        for i in 0..48 {
+            let value = match i % 3 {
+                0 => 0.0,
+                1 => -0.0,
+                _ => 1.5,
+            };
+            b.log_typed.doubles.push(b"ratio", value);
+            if i < 2 {
+                b.log_typed.doubles.push(b"once", if i == 0 { 0.0 } else { -0.0 });
+            }
+            b.log_typed.end_row();
+            b.push_timestamp(1_700_000_000_000_000_000 + i as i64 * 1_000_000_000);
+            b.observed_ns.push(0);
+            b.trace_id.push(&[1; 16]);
+            b.span_id.push(&[]);
+            b.flags.push(0);
+            b.sev_text.push(b"INFO");
+            b.sev_num.push(9);
+            b.service.push(b"svc");
+            b.body.push(format!("row-{i:02}").as_bytes());
+            b.res_schema_url.push(b"");
+            b.res_attrs.end_row();
+            b.scope_schema_url.push(b"");
+            b.scope_name.push(b"");
+            b.scope_version.push(b"");
+            b.scope_attrs.end_row();
+            b.log_attrs.end_row();
+            b.event_name.push(b"");
+        }
+        let batch = b.finish().0;
+        put_with(&store, &mut table, "logs0", &batch, Shape::Otel, false, &ParquetOptions::default(), "time-buckets,group-counts,seg3,positions,fields,minutes,attributes").await;
+
+        let engine = Engine::with_catalog(&[("logs".to_string(), logs)], &Options::default(), None).unwrap();
+        async fn bodies(engine: &Engine, sql: &str) -> Vec<String> {
+            let answer = engine.run(sql).await.unwrap_or_else(|err| panic!("{sql}: {err:#}"));
+            let reply: serde_json::Value = serde_json::from_str(&answer.to_json().unwrap()).unwrap();
+            let mut got: Vec<String> = reply["rows"].as_array().unwrap().iter().map(|row| row["body"].as_str().unwrap().to_string()).collect();
+            got.sort();
+            got
+        }
+        let expected_zero: Vec<String> = (0..48).filter(|i| i % 3 != 2).map(|i| format!("row-{i:02}")).collect();
+
+        for sql in [
+            "select body from logs where log_attributes_double['ratio'] = 0.0",
+            "select body from logs where log_attributes_double['ratio'] = -0.0",
+            "select body from logs where log_attributes_double['ratio'] = 0",
+        ] {
+            let plan = engine.explained(sql, None).await.unwrap();
+            assert!(!plan.contains("FilterExec"), "{sql}\n{plan}");
+            assert_eq!(bodies(&engine, sql).await, expected_zero, "{sql}");
+        }
+        for sql in [
+            "select body from logs where log_attributes_double['once'] = 0.0",
+            "select body from logs where log_attributes_double['once'] = -0.0",
+        ] {
+            assert_eq!(bodies(&engine, sql).await, ["row-00", "row-01"], "{sql}");
+        }
+        let count: serde_json::Value = serde_json::from_str(&engine.run("select count(*) as n from logs where log_attributes_double['ratio'] = 0.0").await.unwrap().to_json().unwrap()).unwrap();
+        assert_eq!(count["rows"][0]["n"], 32);
+
+        assert_eq!(bodies(&engine, "select body from logs where log_attributes_double['ratio'] in (0.0, 1.5)").await.len(), 48);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
