@@ -2084,8 +2084,10 @@ pub(crate) mod tests {
         // What is found is a few hundred bytes; what says which of 3,000 row groups to read is not,
         // of keys, of values, and of the values under a key that none of them holds: nor is it where
         // ten of the file's row groups are looked at, which are told among all of them. In a range
-        // of ten the same are answered.
-        let engine = engine_of(Options { questions_memory_bytes: 256 << 10, target_partitions: 1, ..Options::default() });
+        // of ten the same are answered. To say 3,000 takes 576,000 bytes at one time. The ten of the range
+        // are read in a stream each, which hands on a sketch of 16 KiB for whose copy there is to be room as
+        // well: with what else the look holds that is under 400 KB, however the streams take turns.
+        let engine = engine_of(Options { questions_memory_bytes: 512 << 10, target_partitions: 1, ..Options::default() });
         for of in [json!({"table": "logs"}), json!({"table": "logs", "key": "k"}), json!({"table": "logs", "key": "of no row"})] {
             let told = engine.attributes_within(&look(of.clone()), Within::default()).await;
             let refused = |told: &Result<String, crate::Unanswered>| matches!(told, Err(crate::Unanswered::Memory(why)) if format!("{why:#}").contains("what a look at attributes is to read") && format!("{why:#}").contains(LESS_BY_TIME));

@@ -3734,7 +3734,12 @@ mod tests {
         let said = engine.run_known(Put::Sql("select length(repeat('x', 20000000)) as n from range(0, 3)".into()), Within::default(), &|_| *watched.lock().unwrap() = Some(engine.watch.under_way().len())).await;
         assert!(matches!(said, Err(Unanswered::Memory(_))), "{:?}", said.map(|answer| answer.stats));
         assert_eq!(*watched.lock().unwrap(), Some(1));
-        assert!(engine.watch.under_way().is_empty());
+        // The watch holds the questions it looks at for as long as a look takes.
+        let until = Instant::now() + Duration::from_secs(20);
+        while !engine.watch.under_way().is_empty() {
+            assert!(Instant::now() < until, "watched for ever");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

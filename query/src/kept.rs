@@ -1499,9 +1499,15 @@ pub(crate) mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
             assert_eq!(engine.registry.gone_through.load(Relaxed), through, "keep_data {} and {} bytes", options.keep_data, options.metadata_cache_bytes);
-            // And what it keeps is what it was told to, of every table.
+            // And what it keeps is what it was told to, of every table. A footer asked for ahead of the
+            // scan that wants it may land when its question has ended, and is held until the next one has.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
             for (name, table) in engine.tables() {
-                assert_eq!(table.footers.held().0 + table.indexes.held().0 == 0, keeps_none, "{name}");
+                while (table.footers.held().0 + table.indexes.held().0 == 0) != keeps_none {
+                    assert!(keeps_none && std::time::Instant::now() < until, "{name}");
+                    engine.run("select 1").await.unwrap();
+                    has(&engine).await;
+                }
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -1655,10 +1661,19 @@ pub(crate) mod tests {
                 assert_eq!(engine.run(&format!("select max(body) from {name} where word_terms(body, '000007')")).await.unwrap().rows(), 1);
             }
             assert_eq!(has(&engine).await, names[30 - kept..], "room for {tables}");
-            // What those let go of held of the other allowance is given back too.
-            let metadata: u64 = engine.registry.all().iter().map(|kept| kept.table.metadata_bytes()).sum();
-            assert!(metadata > 0 && engine.registry.metadata_bytes() == metadata);
-            assert_eq!(engine.tables_kept_bytes(), (held(&engine), tables * each));
+            // What those let go of held of the other allowance is given back too. What lands when its question
+            // has ended, as the packed form of a footer may, is counted when the next one has.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let metadata: u64 = engine.registry.all().iter().map(|kept| kept.table.metadata_bytes()).sum();
+                let (counted, holds) = ((engine.registry.metadata_bytes(), engine.tables_kept_bytes()), (metadata, (held(&engine), tables * each)));
+                if metadata > 0 && counted == holds {
+                    break;
+                }
+                assert!(std::time::Instant::now() < until, "counted {counted:?}, and they hold {holds:?}");
+                engine.run("select 1").await.unwrap();
+                has(&engine).await;
+            }
             assert_eq!(engine.tables_kept(), (4096, kept, 30 - kept as u64));
             each = held(&engine).div_ceil(kept as u64);
             assert!(each > 1 << 10);
