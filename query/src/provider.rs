@@ -8494,4 +8494,752 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
+
+    /// Queries with `Exact`, `Inexact`, and `Unsupported` pushdown answered
+    /// through [`LogsTable`] (and its optimizer rules `CountByValues`,
+    /// `CountByMinute`, `NewestFirst`, and `short::ByKey`) must produce the
+    /// same rows as plain row-by-row DataFusion execution over an unindexed
+    /// `MemTable` holding the same batches.
+    mod against_memtable {
+        use arrow::array::{Array, RecordBatch};
+        use datafusion::datasource::MemTable;
+        use datafusion::execution::FunctionRegistry;
+        use datafusion::execution::SessionStateBuilder;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use siglake::batch::{LogBatchBuilder, Shape, LONG_VALUE};
+        use siglake::iceberg::TableOptions;
+        use siglake::index::Attributes;
+        use siglake::parquet_out::ParquetOptions;
+
+        use super::super::*;
+        use crate::short::tests::{made_as, noise, put_with};
+        use crate::{gathered, Engine, Options, Within};
+
+        const BASE_NS: i64 = 1_700_000_040_000_000_000;
+        const FULL_INDEX: &str = "time-buckets,group-counts,seg3,positions,fields,minutes,attributes";
+        const WORDS_ONLY_INDEX: &str = "time-buckets,group-counts,seg3,minutes";
+
+        fn scratch(what: &str) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!("siglake-diff-{what}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            dir
+        }
+
+        /// A plain DataFusion context with Siglake's scalar UDFs and attribute
+        /// map rewrite, without [`LogsTable`] optimizer rules or index pruning.
+        fn mem_context(tables: &[(&str, Shape, &[RecordBatch])]) -> SessionContext {
+            let mut config = SessionConfig::new().with_target_partitions(4).with_information_schema(false);
+            let own = config.options().catalog.default_catalog.clone();
+            config = config.with_default_catalog_and_schema(own, siglake::server::DEFAULT_WORKSPACE);
+            config.options_mut().execution.parquet.schema_force_view_types = false;
+            let state = SessionStateBuilder::new()
+                .with_config(config)
+                .with_type_planner(Arc::new(crate::udf::JsonIsText))
+                .with_default_features()
+                .build();
+            let ctx = SessionContext::new_with_state(state);
+            for function in crate::udf::all() {
+                ctx.register_udf(function);
+            }
+            {
+                let mut reg = ctx.clone();
+                reg.register_function_rewrite(Arc::new(crate::udf::AttributeMaps)).unwrap();
+            }
+            for &(name, shape, batches) in tables {
+                let schema = read_schema(shape);
+                let typed: Vec<RecordBatch> = batches
+                    .iter()
+                    .map(|batch| {
+                        let padded = siglake::batch::with_typed(batch, &schema).unwrap();
+                        let columns: Vec<arrow::array::ArrayRef> = padded
+                            .columns()
+                            .iter()
+                            .zip(schema.fields())
+                            .map(|(col, field)| {
+                                if col.data_type() == field.data_type() {
+                                    return col.clone();
+                                }
+                                if let (DataType::Map(..), DataType::Map(entries, ordered)) = (col.data_type(), field.data_type()) {
+                                    let map = col.as_map();
+                                    let DataType::Struct(parts) = entries.data_type() else { unreachable!() };
+                                    let keys = arrow::compute::cast(map.keys(), parts[0].data_type()).unwrap();
+                                    let entries_array = arrow::array::StructArray::try_new(parts.clone(), vec![keys, map.values().clone()], None).unwrap();
+                                    return Arc::new(arrow::array::MapArray::try_new(entries.clone(), map.offsets().clone(), entries_array, map.nulls().cloned(), *ordered).unwrap());
+                                }
+                                arrow::compute::cast(col, field.data_type()).unwrap()
+                            })
+                            .collect();
+                        RecordBatch::try_new(schema.clone(), columns).unwrap()
+                    })
+                    .collect();
+                let mem = MemTable::try_new(schema, vec![typed]).unwrap();
+                ctx.register_table(name, Arc::new(mem)).unwrap();
+            }
+            ctx
+        }
+
+        async fn engine_rows(engine: &Engine, sql: &str) -> Vec<serde_json::Value> {
+            let answer = engine.run(sql).await.unwrap_or_else(|err| panic!("engine failed for {sql}: {err:#}"));
+            assert!(!answer.truncated, "engine truncated result for {sql}");
+            let reply: serde_json::Value = serde_json::from_str(&answer.to_json().unwrap()).unwrap();
+            reply["rows"].as_array().unwrap().clone()
+        }
+
+        async fn mem_rows(ctx: &SessionContext, sql: &str) -> Vec<serde_json::Value> {
+            let frame = ctx.sql(sql).await.unwrap_or_else(|err| panic!("mem sql failed for {sql}: {err:#}"));
+            let stream = frame.execute_stream().await.unwrap_or_else(|err| panic!("mem exec failed for {sql}: {err:#}"));
+            let (written, _, truncated) = gathered(stream, &Within::default(), Instant::now()).await.unwrap_or_else(|err| panic!("mem gather failed for {sql}: {err:?}"));
+            assert!(!truncated, "mem truncated result for {sql}");
+            serde_json::from_slice(&written.concat()).unwrap()
+        }
+
+        fn canonical(mut rows: Vec<serde_json::Value>) -> Vec<String> {
+            rows.sort_by_cached_key(|row| serde_json::to_string(row).unwrap());
+            rows.into_iter().map(|row| serde_json::to_string(&row).unwrap()).collect()
+        }
+
+        async fn mismatch(engine: &Engine, mem: &SessionContext, sql: &str, ordered: bool) -> Option<String> {
+            let got = engine_rows(engine, sql).await;
+            let expected = mem_rows(mem, sql).await;
+            if ordered {
+                (got != expected).then(|| format!("ordered mismatch for {sql}:\n  engine: {got:?}\n  mem:    {expected:?}"))
+            } else {
+                let (left, right) = (canonical(got), canonical(expected));
+                (left != right).then(|| format!("set mismatch for {sql}:\n  engine: {left:?}\n  mem:    {right:?}"))
+            }
+        }
+
+        async fn assert_all_match(engine: &Engine, mem: &SessionContext, queries: &[String], ordered: bool) {
+            let mut mismatches = Vec::new();
+            for sql in queries {
+                if let Some(why) = mismatch(engine, mem, sql, ordered).await {
+                    mismatches.push(why);
+                }
+            }
+            assert!(mismatches.is_empty(), "{} differential mismatches:\n{}", mismatches.len(), mismatches.join("\n"));
+        }
+
+        /// One synthetic log row with optional typed, missing, rare, empty,
+        /// long, and multi-type attributes.
+        struct RowSpec<'a> {
+            ts_ns: i64,
+            sev_num: i32,
+            sev_text: &'a str,
+            service: &'a str,
+            scope: &'a str,
+            body: &'a str,
+            model: &'a str,
+            hot: Option<bool>,
+            kind: Option<&'a str>,
+            rare: Option<&'a str>,
+            overlong: Option<&'a str>,
+            empty_key: Option<&'a str>,
+            blank_val: bool,
+            prompt: bool,
+            pod: Option<&'a str>,
+            build: Option<&'a str>,
+            dup_str: Option<&'a str>,
+            dup_int: Option<i64>,
+            code: Option<i64>,
+            ratio: Option<f64>,
+            once_zero: Option<f64>,
+            ok: Option<bool>,
+        }
+
+        fn push_row(b: &mut LogBatchBuilder, row: RowSpec<'_>, id: usize) {
+            b.push_timestamp(row.ts_ns);
+            b.observed_ns.push(row.ts_ns + 7);
+            b.trace_id.push(&[(id % 250) as u8 + 1; 16]);
+            b.span_id.push(&[(id % 250) as u8 + 1; 8]);
+            b.flags.push(1);
+            b.sev_text.push(row.sev_text.as_bytes());
+            b.sev_num.push(row.sev_num);
+            b.service.push(row.service.as_bytes());
+            b.body.push(row.body.as_bytes());
+            b.res_schema_url.push(b"");
+            if let Some(pod) = row.pod {
+                b.res_attrs.keys().push(b"k8s.pod.name");
+                b.res_attrs.values().push(pod.as_bytes());
+            }
+            b.res_attrs.end_row();
+            b.res_typed.end_row();
+            b.scope_schema_url.push(b"");
+            b.scope_name.push(row.scope.as_bytes());
+            b.scope_version.push(b"1.0");
+            if let Some(build) = row.build {
+                b.scope_attrs.keys().push(b"build");
+                b.scope_attrs.values().push(build.as_bytes());
+            }
+            b.scope_attrs.end_row();
+            b.scope_typed.end_row();
+            b.log_attrs.keys().push(b"model");
+            b.log_attrs.values().push(row.model.as_bytes());
+            if row.hot.is_some() {
+                b.log_attrs.keys().push(b"hot");
+                b.log_attrs.values().push(b"yes");
+            }
+            if let Some(kind) = row.kind {
+                b.log_attrs.keys().push(b"kind");
+                b.log_attrs.values().push(kind.as_bytes());
+            }
+            if let Some(rare) = row.rare {
+                b.log_attrs.keys().push(b"rare");
+                b.log_attrs.values().push(rare.as_bytes());
+            }
+            if let Some(overlong) = row.overlong {
+                b.log_attrs.keys().push(b"overlong");
+                b.log_attrs.values().push(overlong.as_bytes());
+            }
+            if let Some(empty_key) = row.empty_key {
+                b.log_attrs.keys().push(b"");
+                b.log_attrs.values().push(empty_key.as_bytes());
+            }
+            if row.blank_val {
+                b.log_attrs.keys().push(b"blank");
+                b.log_attrs.values().push(b"");
+            }
+            if row.prompt {
+                b.log_attrs.keys().push(b"prompt");
+                b.log_attrs.values().push(noise(id, 2_400).as_bytes());
+            }
+            if let Some(dup_str) = row.dup_str {
+                b.log_attrs.keys().push(b"dup");
+                b.log_attrs.values().push(dup_str.as_bytes());
+            }
+            b.log_attrs.end_row();
+            if let Some(even) = row.hot {
+                b.log_typed.ints.push(b"hot_int", 500);
+                b.log_typed.doubles.push(b"hot_zero", if even { 0.0 } else { -0.0 });
+                b.log_typed.bools.push(b"hot_ok", even);
+            }
+            if let Some(dup_int) = row.dup_int {
+                b.log_typed.ints.push(b"dup", dup_int);
+            }
+            if let Some(code) = row.code {
+                b.log_typed.ints.push(b"code", code);
+            }
+            if let Some(ratio) = row.ratio {
+                b.log_typed.doubles.push(b"ratio", ratio);
+            }
+            if let Some(once_zero) = row.once_zero {
+                b.log_typed.doubles.push(b"once_zero", once_zero);
+            }
+            if let Some(ok) = row.ok {
+                b.log_typed.bools.push(b"ok", ok);
+            }
+            b.log_typed.end_row();
+            b.event_name.push(b"");
+        }
+
+        fn build_logs_batches() -> (Vec<(RecordBatch, bool)>, String, String) {
+            let long_svc = format!("svc-{}", "x".repeat(FIELD_VALUE_MAX + 5));
+            let long_attr = format!("longattr-{}", "a".repeat(LONG_VALUE + 40));
+            let bodies = [
+                "error failed to place order timeout",
+                "failed to failed to place order",
+                "failed to failed to stop",
+                "ordered Zürich cache error",
+                "to go",
+                "Error",
+                "",
+                "   ",
+            ];
+            let sevs = [
+                (-1, "TRACE"),
+                (0, "TRACE"),
+                (1, "DEBUG"),
+                (5, "INFO"),
+                (9, "INFO"),
+                (13, "WARN"),
+                (21, "ERROR"),
+                (22, "FATAL"),
+                (23, "FATAL"),
+                (24, "FATAL"),
+                (25, ""),
+                (30, "WARN"),
+            ];
+
+            let mut files = Vec::new();
+            // File 0: minute 0..1 with sub-microsecond remainders, typed attrs, +0.0 once_zero, and short copies.
+            let mut b0 = LogBatchBuilder::new();
+            for i in 0..48 {
+                let offset_ns = match i % 4 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 500,
+                    _ => 999,
+                };
+                let (sev_num, sev_text) = sevs[i % sevs.len()];
+                let body = match bodies[i % bodies.len()] {
+                    "" => String::new(),
+                    "   " => "   ".to_string(),
+                    text => format!("r{i:03} {text}"),
+                };
+                push_row(
+                    &mut b0,
+                    RowSpec {
+                        ts_ns: BASE_NS + (i as i64) * 1_500_000_000 + offset_ns,
+                        sev_num,
+                        sev_text,
+                        service: match i % 4 {
+                            0 => "svc-0",
+                            1 => "svc-1",
+                            2 => "svc-2",
+                            _ => "",
+                        },
+                        scope: if i % 2 == 0 { "s0" } else { "s1" },
+                        body: &body,
+                        model: if i % 3 == 0 { "m0" } else if i % 3 == 1 { "m1" } else { "" },
+                        hot: (i < 36).then_some(i % 2 == 0),
+                        kind: (i % 3 == 0).then_some("a"),
+                        rare: None,
+                        overlong: None,
+                        empty_key: None,
+                        blank_val: i % 10 == 0,
+                        prompt: true,
+                        pod: (i % 2 == 0).then_some("pod-0"),
+                        build: (i % 3 == 0).then_some("b0"),
+                        dup_str: None,
+                        dup_int: None,
+                        code: match i % 5 {
+                            0 => Some(500),
+                            1 => Some(-3),
+                            2 => Some(0),
+                            3 => Some(503),
+                            _ => None,
+                        },
+                        ratio: match i % 6 {
+                            0 => Some(0.0),
+                            1 => Some(-0.0),
+                            2 => Some(0.25),
+                            3 => Some(1.5),
+                            4 => Some(f64::NAN),
+                            _ => None,
+                        },
+                        once_zero: (i == 0).then_some(0.0),
+                        ok: match i % 3 {
+                            0 => Some(true),
+                            1 => Some(false),
+                            _ => None,
+                        },
+                    },
+                    i,
+                );
+            }
+            files.push((b0.finish().0, true));
+
+            // File 1: overlaps f0..f2 (minute 0..2), -0.0 once_zero, rare/overlong/empty keys, long_svc, multi-type dup.
+            let mut b1 = LogBatchBuilder::new();
+            for j in 0..48 {
+                let i = 48 + j;
+                let (sev_num, sev_text) = sevs[j % sevs.len()];
+                let body = format!("r{i:03} {}", bodies[(j + 1) % bodies.len()]);
+                push_row(
+                    &mut b1,
+                    RowSpec {
+                        ts_ns: BASE_NS + 25_000_000_000 + (j as i64) * 2_000_000_000 + (j as i64 % 3) * 500,
+                        sev_num,
+                        sev_text,
+                        service: if j == 7 { &long_svc } else { ["svc-0", "svc-1", "svc-2"][j % 3] },
+                        scope: if j % 2 == 0 { "s0" } else { "s1" },
+                        body: &body,
+                        model: if j % 2 == 0 { "m1" } else { "m2" },
+                        hot: None,
+                        kind: (j % 4 == 0).then_some("a"),
+                        rare: (j == 3 || j == 29).then_some("only-twice"),
+                        overlong: (j == 11 || j == 37).then_some(long_attr.as_str()),
+                        empty_key: (j == 5).then_some("empty-key"),
+                        blank_val: j == 6,
+                        prompt: false,
+                        pod: (j % 3 == 0).then_some("pod-1"),
+                        build: (j % 2 == 0).then_some("b1"),
+                        dup_str: (j % 4 == 0 || j % 4 == 1).then_some("7"),
+                        dup_int: match j % 4 {
+                            0 => Some(9),
+                            2 => Some(7),
+                            _ => None,
+                        },
+                        code: (j % 2 == 0).then_some(500),
+                        ratio: match j % 4 {
+                            0 => Some(-0.0),
+                            1 => Some(0.0),
+                            2 => Some(2.0),
+                            _ => None,
+                        },
+                        once_zero: (j == 1).then_some(-0.0),
+                        ok: match j % 4 {
+                            0 => Some(false),
+                            1 => Some(true),
+                            _ => None,
+                        },
+                    },
+                    i,
+                );
+            }
+            files.push((b1.finish().0, false));
+
+            // File 2: minute 2..3 WITHOUT any typed maps written into the Parquet file.
+            let mut b2 = LogBatchBuilder::new();
+            for j in 0..32 {
+                let i = 96 + j;
+                let (sev_num, sev_text) = sevs[j % sevs.len()];
+                let body = format!("r{i:03} answered {}", bodies[(j + 2) % bodies.len()]);
+                push_row(
+                    &mut b2,
+                    RowSpec {
+                        ts_ns: BASE_NS + 120_000_000_000 + (j as i64) * 2_500_000_000,
+                        sev_num,
+                        sev_text,
+                        service: ["svc-0", "svc-1", "svc-2"][j % 3],
+                        scope: "s0",
+                        body: &body,
+                        model: ["m0", "m1", "m2"][j % 3],
+                        hot: None,
+                        kind: (j % 2 == 0).then_some("b"),
+                        rare: None,
+                        overlong: None,
+                        empty_key: None,
+                        blank_val: false,
+                        prompt: false,
+                        pod: (j % 2 == 0).then_some("pod-0"),
+                        build: None,
+                        dup_str: (j == 0).then_some("7"),
+                        dup_int: None,
+                        code: None,
+                        ratio: None,
+                        once_zero: None,
+                        ok: None,
+                    },
+                    i,
+                );
+            }
+            files.push((b2.finish().0, false));
+
+            // File 3: minute 1..3 including identical microsecond tie-breakers at the tail.
+            let mut b3 = LogBatchBuilder::new();
+            for j in 0..32 {
+                let i = 128 + j;
+                let ts_ns = match j {
+                    30 => BASE_NS + 225_000_000_000,
+                    31 => BASE_NS + 225_000_000_500,
+                    _ => BASE_NS + 75_000_000_000 + (j as i64) * 4_500_000_000 + (j as i64 % 2) * 999,
+                };
+                let (sev_num, sev_text) = sevs[j % sevs.len()];
+                let body = format!("r{i:03} answered {}", bodies[j % bodies.len()]);
+                push_row(
+                    &mut b3,
+                    RowSpec {
+                        ts_ns,
+                        sev_num,
+                        sev_text,
+                        service: ["svc-0", "svc-1", "svc-2"][j % 3],
+                        scope: "s1",
+                        body: &body,
+                        model: if j % 2 == 0 { "m0" } else { "m1" },
+                        hot: None,
+                        kind: None,
+                        rare: None,
+                        overlong: None,
+                        empty_key: None,
+                        blank_val: false,
+                        prompt: false,
+                        pod: None,
+                        build: Some("b0"),
+                        dup_str: None,
+                        dup_int: Some(500),
+                        code: Some(200),
+                        ratio: Some(0.25),
+                        once_zero: None,
+                        ok: Some(j % 2 == 0),
+                    },
+                    i,
+                );
+            }
+            files.push((b3.finish().0, false));
+            (files, long_svc, long_attr)
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn logs_pushdown_matches_memtable() {
+            let dir = scratch("logs");
+            let (logs, store, mut table) = made_as(&dir, "logs", TableOptions { shape: Shape::Otel, positions: true, fields: true, minutes: true, attributes: Attributes::All, ..TableOptions::default() }).await;
+            let (files, long_svc, long_attr) = build_logs_batches();
+            let f0_how = ParquetOptions { row_group_rows: 48, map_page_rows: 4, ..ParquetOptions::default() };
+            let how = ParquetOptions { row_group_rows: 12, map_page_rows: 4, ..ParquetOptions::default() };
+            let mut batches = Vec::with_capacity(files.len());
+            for (n, (batch, copies)) in files.into_iter().enumerate() {
+                let opts = if n == 0 { &f0_how } else { &how };
+                put_with(&store, &mut table, &format!("f{n}"), &batch, Shape::Otel, copies, opts, FULL_INDEX).await;
+                batches.push(batch);
+            }
+
+            let engine = Engine::with_catalog(&[("logs".to_string(), logs.clone())], &Options::default(), None).unwrap();
+            let plain_copies = Engine::with_catalog(&[("logs".to_string(), logs)], &Options { short_copies: false, ..Options::default() }, None).unwrap();
+            let mem = mem_context(&[("logs", Shape::Otel, &batches)]);
+
+            let t_mid_0 = BASE_NS + 30_000_000_000; // rem == 0
+            let t_mid_1 = BASE_NS + 210_000_000_000; // rem == 0
+            let t_us_end = BASE_NS + 1_500_000_999; // rem == 999
+            let t_sub_us = BASE_NS + 500; // inside microsecond
+
+            // Representative Exact pushdown queries without key-bucket fallbacks must
+            // elide DataFusion FilterExec (and Parquet row predicates unless cutting a
+            // boundary row group by time).
+            for exact_sql in [
+                "select body from logs where word_terms(body, 'error failed')",
+                "select body from logs where word_phrase(body, 'failed to place order')",
+                "select body from logs where service_name = 'svc-1'",
+                "select body from logs where severity_number >= 22",
+                "select body from logs where log_attributes['hot'] = 'yes'",
+                "select body from logs where log_attributes_int['hot_int'] = 500",
+                "select body from logs where log_attributes_double['hot_zero'] = 0.0",
+                "select body from logs where log_attributes_double['hot_zero'] = -0.0",
+                "select body from logs where log_attributes_bool['hot_ok']",
+                "select body from logs where NOT log_attributes_bool['hot_ok']",
+            ] {
+                let plan = engine.explained(exact_sql, None).await.unwrap();
+                assert!(!plan.contains("FilterExec") && !plan.contains("predicate="), "{exact_sql}\n{plan}");
+            }
+            let cut_plan = engine.explained(&format!("select body from logs where timestamp >= to_timestamp_nanos({t_mid_0}) and timestamp < to_timestamp_nanos({t_mid_1})"), None).await.unwrap();
+            assert!(!cut_plan.contains("FilterExec"), "{cut_plan}");
+            let count_plan = engine.explained("select count(*) from logs where word_terms(body, 'error')", None).await.unwrap();
+            assert!(!count_plan.contains("DataSourceExec") && !count_plan.contains("FilterExec"), "{count_plan}");
+            let by_values_plan = engine.explained("select service_name, count(*) from logs where word_terms(body, 'error') group by service_name", None).await.unwrap();
+            assert!(by_values_plan.contains("CountsExec") && !by_values_plan.contains("DataSourceExec"), "{by_values_plan}");
+            let by_minute_plan = engine.explained("select date_trunc('minute', timestamp), count(*) from logs where word_terms(body, 'answered') group by 1", None).await.unwrap();
+            assert!(by_minute_plan.contains("CountsExec") && !by_minute_plan.contains("DataSourceExec"), "{by_minute_plan}");
+
+            let mut unordered: Vec<String> = [
+                // Text search & boolean pushdowns (with positions index).
+                "select timestamp_ns, body from logs where word_terms(body, 'error failed')",
+                "select timestamp_ns, body from logs where word_terms(body, 'to')",
+                "select timestamp_ns, body from logs where word_any(body, 'error timeout missing')",
+                "select timestamp_ns, body from logs where word_prefix(body, 'ord')",
+                "select timestamp_ns, body from logs where word_pattern(body, 'o?der*')",
+                "select timestamp_ns, body from logs where word_pattern(body, '*dered')",
+                "select timestamp_ns, body from logs where word_phrase(body, 'failed to place order')",
+                "select timestamp_ns, body from logs where word_phrase(body, 'failed to stop')",
+                "select timestamp_ns, body from logs where NOT word_terms(body, 'error')",
+                "select timestamp_ns, body from logs where NOT word_phrase(body, 'failed to place order')",
+                "select timestamp_ns, body from logs where NOT (word_terms(body, 'error') and word_terms(body, 'cache'))",
+                "select timestamp_ns, body from logs where NOT (word_terms(body, 'error') or word_prefix(body, 'ord'))",
+                "select timestamp_ns, body from logs where word_terms(body, 'nonexistentwordxyz')",
+                // Field & severity index pushdowns, boundaries, and unindexed fallbacks.
+                "select timestamp_ns, body from logs where service_name = 'svc-1'",
+                "select timestamp_ns, body from logs where 'svc-1' = service_name",
+                "select timestamp_ns, body from logs where service_name = ''",
+                "select timestamp_ns, body from logs where service_name <> 'svc-1'",
+                "select timestamp_ns, body from logs where service_name in ('svc-0', 'svc-2')",
+                "select timestamp_ns, body from logs where service_name not in ('svc-1')",
+                "select timestamp_ns, body from logs where scope_name = 's0'",
+                "select timestamp_ns, body from logs where severity_number = 9",
+                "select timestamp_ns, body from logs where severity_number <> 9",
+                "select timestamp_ns, body from logs where severity_number < 1",
+                "select timestamp_ns, body from logs where severity_number <= 0",
+                "select timestamp_ns, body from logs where severity_number >= 22",
+                "select timestamp_ns, body from logs where 22 <= severity_number",
+                "select timestamp_ns, body from logs where severity_number > 23",
+                "select timestamp_ns, body from logs where severity_number >= 30",
+                "select timestamp_ns, body from logs where severity_number = -1",
+                "select timestamp_ns, body from logs where NOT (service_name = 'svc-1' and severity_number = 9)",
+                "select timestamp_ns, body from logs where word_terms(body, 'error') and service_name = 'svc-0' and severity_number >= 22",
+                // Attributes: string, typed (_int/_double/_bool), short_copies, missing-key NOT/ne, rare/empty, multi-type attribute().
+                "select timestamp_ns, body from logs where log_attributes['hot'] = 'yes'",
+                "select timestamp_ns, body from logs where log_attributes_int['hot_int'] = 500",
+                "select timestamp_ns, body from logs where log_attributes_double['hot_zero'] = 0.0",
+                "select timestamp_ns, body from logs where log_attributes_double['hot_zero'] = -0.0",
+                "select timestamp_ns, body from logs where log_attributes_bool['hot_ok']",
+                "select timestamp_ns, body from logs where NOT log_attributes_bool['hot_ok']",
+                "select timestamp_ns, body from logs where service_name = 'svc-0' and log_attributes_bool['hot_ok']",
+                "select timestamp_ns, body from logs where NOT (log_attributes_bool['hot_ok'] and service_name = 'svc-0')",
+                "select timestamp_ns, body from logs where word_terms(body, 'error') or scope_name = 's0'",
+                "select timestamp_ns, body from logs where log_attributes['hot'] = 'yes' or severity_number >= 30",
+                "select timestamp_ns, body from logs where NOT (word_terms(body, 'error') or NOT word_terms(body, 'cache'))",
+                "select timestamp_ns, body from logs where log_attributes['kind'] is null",
+                "select timestamp_ns, body from logs where log_attributes['kind'] is not null",
+                "select timestamp_ns, body from logs where log_attributes_bool['hot_ok'] is null",
+                "select timestamp_ns, body, log_attributes['model'] as model from logs where word_terms(body, 'error')",
+                "select timestamp_ns, body, log_attributes['tool'] as tool from logs where log_attributes['model'] = 'm1'",
+                "select timestamp_ns, body from logs where log_attributes['model'] = 'm1'",
+                "select timestamp_ns, body from logs where 'm1' = log_attributes['model']",
+                "select timestamp_ns, body from logs where log_attributes['model'] in ('m0', 'm2')",
+                "select timestamp_ns, body from logs where log_attributes['kind'] = 'a'",
+                "select timestamp_ns, body from logs where log_attributes['kind'] <> 'a'",
+                "select timestamp_ns, body from logs where NOT (log_attributes['kind'] = 'a')",
+                "select timestamp_ns, body from logs where log_attributes['kind'] not in ('a')",
+                "select timestamp_ns, body from logs where log_attributes['rare'] = 'only-twice'",
+                "select timestamp_ns, body from logs where log_attributes[''] = 'empty-key'",
+                "select timestamp_ns, body from logs where log_attributes['blank'] = ''",
+                "select timestamp_ns, body from logs where resource_attributes['k8s.pod.name'] = 'pod-0'",
+                "select timestamp_ns, body from logs where scope_attributes['build'] = 'b0'",
+                "select timestamp_ns, body from logs where log_attributes_int['code'] = 500",
+                "select timestamp_ns, body from logs where log_attributes_int['code'] = -3",
+                "select timestamp_ns, body from logs where 500 = log_attributes_int['code']",
+                "select timestamp_ns, body from logs where log_attributes_int['code'] in (500, -3)",
+                "select timestamp_ns, body from logs where log_attributes_int['code'] <> 500",
+                "select timestamp_ns, body from logs where log_attributes_int['code'] >= 500",
+                "select timestamp_ns, body from logs where NOT (log_attributes_int['code'] = 500)",
+                "select timestamp_ns, body from logs where log_attributes_double['ratio'] = 0.0",
+                "select timestamp_ns, body from logs where log_attributes_double['ratio'] = -0.0",
+                "select timestamp_ns, body from logs where log_attributes_double['ratio'] = 0",
+                "select timestamp_ns, body from logs where log_attributes_double['ratio'] <> 0.0",
+                "select timestamp_ns, body from logs where log_attributes_double['ratio'] = 0.25",
+                "select timestamp_ns, body from logs where log_attributes_double['ratio'] in (0.0, 1.5)",
+                "select timestamp_ns, body from logs where log_attributes_double['ratio'] between 0.0 and 0.0",
+                "select timestamp_ns, body from logs where log_attributes_double['once_zero'] = 0.0",
+                "select timestamp_ns, body from logs where log_attributes_double['once_zero'] = -0.0",
+                "select timestamp_ns, body from logs where log_attributes_bool['ok'] = true",
+                "select timestamp_ns, body from logs where log_attributes_bool['ok'] = false",
+                "select timestamp_ns, body from logs where log_attributes_bool['ok']",
+                "select timestamp_ns, body from logs where NOT log_attributes_bool['ok']",
+                "select timestamp_ns, body from logs where attribute(log_attributes, 'dup') = '7'",
+                "select timestamp_ns, body from logs where attribute(log_attributes, 'dup') = '9'",
+                "select timestamp_ns, body from logs where attribute(log_attributes, 'ratio') = '0.25'",
+                "select timestamp_ns, body from logs where attribute(log_attributes, 'ok') = 'true'",
+                "select timestamp_ns, body from logs where log_attributes['model'] = 'm1' and service_name = 'svc-0' and NOT word_terms(body, 'timeout')",
+                // Aggregations: count(*), CountByValues, CountByMinute.
+                "select count(*) as n from logs where word_terms(body, 'error')",
+                "select count(*) as n from logs where log_attributes['hot'] = 'yes'",
+                "select count(*) as n from logs where log_attributes_bool['hot_ok']",
+                "select count(*) as n from logs where NOT log_attributes_bool['hot_ok']",
+                "select count(*) as n from logs",
+                "select count(*) as n from logs where log_attributes['rare'] = 'only-twice'",
+                "select service_name, count(*) as n from logs where word_terms(body, 'error') group by service_name",
+                "select service_name, severity_text, count(*) as n from logs where log_attributes['model'] = 'm1' group by 1, 2",
+                "select date_trunc('minute', timestamp) as m, count(*) as n from logs where word_terms(body, 'answered') group by 1",
+                "select date_trunc('hour', timestamp) as h, count(*) as n from logs where service_name = 'svc-0' group by 1",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+            unordered.extend([
+                format!("select timestamp_ns, body from logs where service_name = '{long_svc}'"),
+                format!("select timestamp_ns, body from logs where log_attributes['overlong'] = '{long_attr}'"),
+                // Timestamp & nanosecond bounds (exact boundaries, by_minute cut, sub-us inexact).
+                format!("select timestamp_ns, body from logs where timestamp >= to_timestamp_nanos({t_mid_0}) and timestamp < to_timestamp_nanos({t_mid_1})"),
+                format!("select timestamp_ns, body from logs where to_timestamp_nanos({t_mid_0}) <= timestamp"),
+                format!("select timestamp_ns, body from logs where timestamp = to_timestamp_nanos({BASE_NS})"),
+                format!("select timestamp_ns, body from logs where timestamp <> to_timestamp_nanos({BASE_NS})"),
+                format!("select timestamp_ns, body from logs where timestamp_ns >= {t_mid_0} and timestamp_ns <= {t_us_end}"),
+                format!("select timestamp_ns, body from logs where timestamp_ns > {t_us_end} and timestamp_ns < {t_mid_1}"),
+                format!("select timestamp_ns, body from logs where timestamp_ns >= {t_sub_us}"),
+                format!("select timestamp_ns, body from logs where timestamp_ns < {t_sub_us}"),
+                format!("select timestamp_ns, body from logs where timestamp_ns = {t_sub_us}"),
+                format!("select timestamp_ns, body from logs where timestamp >= to_timestamp_nanos({t_mid_0}) and word_terms(body, 'error') and severity_number = 13"),
+                format!("select count(*) as n from logs where timestamp >= to_timestamp_nanos({t_mid_0}) and timestamp < to_timestamp_nanos({t_mid_1}) and service_name = 'svc-1'"),
+                format!("select count(distinct service_name) as n from logs where timestamp >= to_timestamp_nanos({t_mid_0})"),
+            ]);
+            assert_all_match(&engine, &mem, &unordered, false).await;
+            assert_all_match(
+                &plain_copies,
+                &mem,
+                &[
+                    "select timestamp_ns, body from logs where log_attributes['model'] = 'm1'".to_string(),
+                    "select timestamp_ns, body from logs where log_attributes['rare'] = 'only-twice'".to_string(),
+                    "select timestamp_ns, body from logs where log_attributes['model'] = 'm1' and log_attributes_int['code'] = 500".to_string(),
+                ],
+                false,
+            )
+            .await;
+
+            // NewestFirst + time-tie & nanosecond-bound limit pushdowns (order-sensitive).
+            let cut_bound = BASE_NS + 225_000_000_250;
+            let ordered = [
+                "select timestamp_ns, body from logs where word_terms(body, 'answered') order by timestamp desc, timestamp_ns desc, body desc limit 7".to_string(),
+                "select timestamp_ns, body from logs where log_attributes['model'] = 'm1' order by timestamp asc, timestamp_ns asc, body asc limit 5".to_string(),
+                "select timestamp_ns, body from logs where service_name = 'svc-0' order by timestamp desc, body desc limit 3".to_string(),
+                format!("select timestamp_ns, body from logs where timestamp_ns < {cut_bound} and service_name = 'svc-1' order by timestamp_ns desc, body desc limit 4"),
+            ];
+            assert_all_match(&engine, &mem, &ordered, true).await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// When indexes hold only longer body words and minutes (without
+        /// `positions`, `fields`, or `attributes`), widened text filters and
+        /// unindexed predicates fall back cleanly and match `MemTable`.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn words_only_index_pushdown_matches_memtable() {
+            let dir = scratch("words-only");
+            let (logs, store, mut table) = made_as(&dir, "logs", TableOptions { shape: Shape::Otel, positions: false, ..TableOptions::default() }).await;
+            let (files, _, _) = build_logs_batches();
+            let how = ParquetOptions { row_group_rows: 16, map_page_rows: 4, ..ParquetOptions::default() };
+            let mut batches = Vec::with_capacity(files.len());
+            for (n, (batch, _)) in files.into_iter().enumerate() {
+                put_with(&store, &mut table, &format!("w{n}"), &batch, Shape::Otel, false, &how, WORDS_ONLY_INDEX).await;
+                batches.push(batch);
+            }
+
+            let engine = Engine::with_catalog(&[("logs".to_string(), logs)], &Options::default(), None).unwrap();
+            let mem = mem_context(&[("logs", Shape::Otel, &batches)]);
+
+            for inexact_sql in [
+                "select body from logs where word_terms(body, 'to')",
+                "select body from logs where word_phrase(body, 'failed to place order')",
+                "select body from logs where NOT word_phrase(body, 'failed to place order')",
+                "select body from logs where service_name = 'svc-1'",
+            ] {
+                let plan = engine.explained(inexact_sql, None).await.unwrap();
+                assert!(plan.contains("FilterExec") || plan.contains("predicate="), "{inexact_sql}\n{plan}");
+            }
+            let queries: Vec<String> = [
+                "select timestamp_ns, body from logs where word_terms(body, 'error')",
+                "select timestamp_ns, body from logs where word_terms(body, 'to')",
+                "select timestamp_ns, body from logs where word_terms(body, 'go to') and word_terms(body, 'error')",
+                "select timestamp_ns, body from logs where word_phrase(body, 'failed to place order')",
+                "select timestamp_ns, body from logs where NOT word_phrase(body, 'failed to place order')",
+                "select timestamp_ns, body from logs where word_terms(body, 'error') and service_name = 'svc-1'",
+                "select timestamp_ns, body from logs where severity_number >= 22",
+                "select timestamp_ns, body from logs where log_attributes['model'] = 'm1'",
+                "select timestamp_ns, body from logs where log_attributes_bool['ok']",
+                "select count(*) as n from logs where word_terms(body, 'error')",
+                "select service_name, count(*) as n from logs where word_terms(body, 'error') group by 1",
+                "select date_trunc('minute', timestamp) as m, count(*) as n from logs where word_terms(body, 'error') group by 1",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+            assert_all_match(&engine, &mem, &queries, false).await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Spans with trace-keyed and unkeyed files match `MemTable` across
+        /// `Class::Key`, `Exact`, and `Inexact` predicates.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn traces_pushdown_matches_memtable() {
+            let dir = scratch("traces");
+            let (spans, store, mut table) = made_as(&dir, "spans", TableOptions { shape: Shape::Traces, positions: true, fields: true, minutes: true, attributes: Attributes::All, ..TableOptions::default() }).await;
+            let all = siglake::spangen::generated(1_200, 7);
+            let f0 = all.slice(0, 650);
+            let f1 = all.slice(650, all.num_rows() - 650);
+            let how = ParquetOptions { row_group_rows: 150, ..ParquetOptions::default() };
+            put_with(&store, &mut table, "spans0", &f0, Shape::Traces, false, &how, &format!("{FULL_INDEX},keys")).await;
+            put_with(&store, &mut table, "spans1", &f1, Shape::Traces, false, &how, "time-buckets,group-counts,seg3,positions,fields,minutes").await;
+
+            let traces_col = arrow::compute::cast(all.column_by_name(col::TRACE_ID).unwrap(), &DataType::Binary).unwrap();
+            let traces = traces_col.as_binary::<i32>();
+            let t0 = traces.value(0);
+            let t1 = traces.value(700);
+            let hex_lit = |bytes: &[u8]| format!("X'{}'", bytes.iter().map(|b| format!("{b:02X}")).collect::<String>());
+            let service_col = arrow::compute::cast(all.column_by_name(col::SERVICE_NAME).unwrap(), &DataType::Utf8).unwrap();
+            let service = service_col.as_string::<i32>().value(0).to_string();
+
+            let engine = Engine::with_catalog(&[("spans".to_string(), spans)], &Options { traces_tables: vec!["spans".to_string()], ..Options::default() }, None).unwrap();
+            let mem = mem_context(&[("spans", Shape::Traces, &[f0, f1])]);
+
+            let (x0, x1) = (hex_lit(t0), hex_lit(t1));
+            let queries = [
+                format!("select timestamp_ns, encode(span_id, 'hex') as span_id from spans where trace_id = {x0}"),
+                format!("select timestamp_ns, encode(span_id, 'hex') as span_id from spans where {x1} = trace_id"),
+                format!("select timestamp_ns, encode(span_id, 'hex') as span_id from spans where trace_id in ({x0}, {x1})"),
+                format!("select timestamp_ns, encode(span_id, 'hex') as span_id from spans where cast(trace_id as bytea) = {x0} and service_name = '{service}'"),
+                format!("select timestamp_ns, encode(span_id, 'hex') as span_id from spans where trace_id <> {x0}"),
+                format!("select count(*) as n from spans where trace_id in ({x0}, {x1})"),
+                format!("select count(*) as n from spans where service_name = '{service}'"),
+            ];
+            assert_all_match(&engine, &mem, &queries, false).await;
+            let ordered = [format!("select timestamp_ns, encode(span_id, 'hex') as span_id from spans where service_name = '{service}' order by timestamp desc, timestamp_ns desc, span_id desc limit 5")];
+            assert_all_match(&engine, &mem, &ordered, true).await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
