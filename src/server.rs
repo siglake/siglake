@@ -3399,6 +3399,29 @@ fn uncommitted_bound(told: Option<usize>, start: Option<(u64, u64)>) -> (Option<
     }
 }
 
+/// How much of the log may be behind rows not yet committed: told nothing,
+/// half of what the log's disk has for it now ([`uncommitted_bound`]), set in
+/// `args` and said. And, where there is a log, what it may come to on its
+/// disk, which what merges and folds put by there leaves it: what its rows
+/// not yet committed may have behind them, what its requests in no batch yet
+/// and its workers' open batches may come to, as `begin` holds them, and what
+/// its disk had for it, of which a sixteenth is kept.
+fn bound_the_log(args: &mut ServeArgs, mut say: impl FnMut(String)) -> Option<crate::merge::Reserve> {
+    let start = args.wal().and_then(|dir| crate::wal::at_start(dir));
+    let (most, said) = uncommitted_bound(args.engine.max_uncommitted_mb, start);
+    args.engine.max_uncommitted_mb = most;
+    say(said);
+    args.wal()?;
+    let requests = requests_budget_mib(args.ingest_threads.max(1), args.engine.workers, args.segment_mb, args.max_segments, crate::metrics::memory_and_whence().0);
+    let batch_mb = args.engine.batch_mb.unwrap_or_else(|| crate::engine::batch_mb_for(args.engine.workers, crate::metrics::memory_bytes()));
+    Some(crate::merge::Reserve {
+        most: (args.engine.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB) as u64) << 20,
+        start: start.map_or(0, |(free, held)| free + held),
+        unplaced: (requests as u64) << 20,
+        batches: ((batch_mb * args.engine.workers) as u64) << 20,
+    })
+}
+
 pub fn run_serve(mut args: ServeArgs) -> Result<()> {
     // Before anything of the log is read or deleted, and until the last
     // commit of this run has let go of what it covers: this server alone
@@ -3409,24 +3432,10 @@ pub fn run_serve(mut args: ServeArgs) -> Result<()> {
     };
     // How much of the log may be behind rows not yet committed, where
     // nobody said: half of what its disk has for it now.
-    let start = args.wal().and_then(|dir| crate::wal::at_start(dir));
-    let (most, said) = uncommitted_bound(args.engine.max_uncommitted_mb, start);
-    args.engine.max_uncommitted_mb = most;
-    eprintln!("{said}");
+    let reserve = bound_the_log(&mut args, |line| eprintln!("{line}"));
     let metrics = Arc::new(Metrics::default());
-    // What merges and folds put by on the log's disk leaves the log its room:
-    // what its rows not yet committed may have behind them, and what its
-    // requests in no batch yet and its workers' open batches may come to, as
-    // `begin` holds them.
-    if let Some(dir) = args.wal() {
-        let requests = requests_budget_mib(args.ingest_threads.max(1), args.engine.workers, args.segment_mb, args.max_segments, crate::metrics::memory_and_whence().0);
-        let batch_mb = args.engine.batch_mb.unwrap_or_else(|| crate::engine::batch_mb_for(args.engine.workers, crate::metrics::memory_bytes()));
-        let reserve = crate::merge::Reserve {
-            most: (args.engine.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB) as u64) << 20,
-            start: start.map_or(0, |(free, held)| free + held),
-            unplaced: (requests as u64) << 20,
-            batches: ((batch_mb * args.engine.workers) as u64) << 20,
-        };
+    // What merges and folds put by on the log's disk leaves the log its room.
+    if let (Some(dir), Some(reserve)) = (args.wal(), reserve) {
         crate::merge::set_beside_log(dir, reserve, metrics.clone());
     }
     let (engine, tables, shards) = begin(&args, &metrics)?;
@@ -6851,6 +6860,49 @@ mod tests {
         assert_eq!(uncommitted_bound(None, None).0, None);
         // A full disk still has a MiB.
         assert_eq!(uncommitted_bound(None, Some((0, 0))).0, Some(1));
+    }
+
+    /// A server's log is bounded by half of what its disk has for it now,
+    /// what is free there and what the log holds, and the line at the start
+    /// says so; a bound that is told stays as told. Told or not, what merges
+    /// leave the log on its disk keeps a sixteenth of that same figure, and
+    /// what the workers' open batches may hold.
+    #[test]
+    fn a_servers_log_and_its_room_are_bounded_by_what_its_disk_has_for_it() {
+        use clap::Parser;
+        const MIB: u64 = 1 << 20;
+        let dir = std::env::temp_dir().join(format!("siglake-bound-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(dir.join("shard-0")).unwrap();
+        std::fs::write(dir.join("shard-0").join("00000001.wal"), vec![7u8; 64 << 20]).unwrap();
+        let (wal, (free, held)) = (dir.to_str().unwrap(), crate::wal::at_start(&dir).unwrap());
+        assert!(held >= 64 * MIB, "{held}");
+        // What other tests write meanwhile may change what is free, by a
+        // little; the disk's size is more by all else that is on it.
+        let now = |start: u64| start.abs_diff(free + held) < 256 * MIB;
+        let requests = |asked: &ServeArgs| (requests_budget_mib(asked.ingest_threads.max(1), asked.engine.workers, asked.segment_mb, asked.max_segments, crate::metrics::memory_and_whence().0) as u64) * MIB;
+        // Told nothing.
+        let mut asked = Asked::parse_from(["serve", "--wal-dir", wal, "--workers", "3", "--batch-mb", "40"]);
+        let mut said = Vec::new();
+        let reserve = bound_the_log(&mut asked.serve, |line| said.push(line)).unwrap();
+        assert!(now(reserve.start), "{reserve:?}: {free} free and {held} held");
+        let most = ((reserve.start / 2) >> 20) as usize;
+        assert_eq!(asked.serve.engine.max_uncommitted_mb, Some(most));
+        assert_eq!(said, [format!("rows stored and not yet committed may have {most} MiB of the log behind them: half of the {} MiB its disk has for it, {} free and {} of the log's own (--max-uncommitted-mb)", reserve.start >> 20, (reserve.start - held) >> 20, held >> 20)]);
+        assert_eq!((reserve.most, reserve.unplaced, reserve.batches), (most as u64 * MIB, requests(&asked.serve), 3 * 40 * MIB));
+        // Told.
+        let mut asked = Asked::parse_from(["serve", "--wal-dir", wal, "--workers", "2", "--batch-mb", "24", "--max-uncommitted-mb", "4000"]);
+        let mut said = Vec::new();
+        let reserve = bound_the_log(&mut asked.serve, |line| said.push(line)).unwrap();
+        assert_eq!(asked.serve.engine.max_uncommitted_mb, Some(4000));
+        assert_eq!(said, ["rows stored and not yet committed may have 4000 MiB of the log behind them"]);
+        assert!(now(reserve.start), "{reserve:?}: {free} free and {held} held");
+        assert_eq!((reserve.most, reserve.unplaced, reserve.batches), (4000 * MIB, requests(&asked.serve), 2 * 24 * MIB));
+        // No log: nothing beside it, and the engine's own bound.
+        let mut asked = Asked::parse_from(["serve", "--no-wal"]);
+        let mut said = Vec::new();
+        assert!(bound_the_log(&mut asked.serve, |line| said.push(line)).is_none());
+        assert_eq!((asked.serve.engine.max_uncommitted_mb, said), (None, vec![format!("rows stored and not yet committed may have {} MiB of the log behind them", crate::sink::Waiting::MIB)]));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The requests that wait are in the count of the server's, and its
