@@ -53,8 +53,9 @@
     nothing else to do up to 1 GiB of texts gathered take as long as they did,
     and 1.5 GiB 0.55 to 0.8 s for 0.3 to 0.5, for the parts of the grouping wait
     for each other's room there. From about there on some are refused that were
-    answered: 1.2 GiB of a table's texts in three groups 3 times of 100. Of 2
-    GiB more are, and all from 2.5 GiB on. 1.0.2 answered `array_agg` of 2 GiB,
+    answered: 1.2 GiB of a table's texts in three groups 3 times of 100 (on an
+    earlier build of these changes; the later ones do not touch how texts are
+    gathered). Of 2 GiB more are, and all from 2.5 GiB on. 1.0.2 answered `array_agg` of 2 GiB,
     and was ended by `string_agg` of 2 GiB and by most that gathered more.
   - A question that makes a long text of each of very many rows and keeps a
     number of it, as `max(length(repeat(body, 200000)))` over every row, ended
@@ -173,7 +174,7 @@
   - Many questions at once that each take much as they begin. 24 askers of
     `count(distinct body)` over 37 GB of texts ended a reader of 8 GiB in 10 of
     41 runs of 45 s, and two such askers, with fifteen light ones beside, in 1
-    of 10 runs of a minute, where 1.0.2 was ended in 4 of 6; and 48 askers of
+    of 10 runs of a minute, where 1.0.2 was ended in 3 of 6; and 48 askers of
     the different ones of 600 values of 3 MB in 3 of 35, where 1.0.2 was ended
     by those in 5 of 5. Four askers of a table of 128,000 rows joined with
     itself eight times ended one in 3 of 3 runs, within 0.7 s, where one asker
