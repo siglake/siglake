@@ -711,7 +711,7 @@ async fn compact_table(
             index,
             parquet: crate::parquet_out::ParquetOptions {
                 record_map_pages: index.attributes_of() != crate::index::Attributes::Resource,
-                order: crate::parquet_out::RowOrder::unsaid(shape),
+                order: crate::parquet_out::RowOrder::UNSAID,
                 ..Default::default()
             },
             day_rows: args.fold_day_rows,

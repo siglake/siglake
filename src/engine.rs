@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use clap::Args;
 
 use crate::batch::{Partition, Shape};
@@ -81,10 +81,19 @@ pub struct EngineArgs {
     /// one worker in 3 GiB, 438 with three in 9).
     #[arg(long)]
     pub batch_mb: Option<usize>,
+    /// The MiB that a server's requests, batches, files on their way and
+    /// merges may hold together before its batches end sooner and wait for
+    /// one another to be written: unless told, three quarters of the memory
+    /// the process may use less 16 MiB for each worker. While what is held is
+    /// less this changes nothing. 0 for no such bound.
+    #[arg(long)]
+    pub ingest_memory_mb: Option<usize>,
     /// The most different terms the text of one row group of a file may
     /// hold (a file is one row group unless --row-group-rows is under the
-    /// rows of a batch): a file is ended where its rows hold as many, and
-    /// the batch's rows after them begin another, in the same commit. A
+    /// rows of a batch, or long values of its resources or scopes end one
+    /// sooner: --dictionary-page-mib): a file is ended where its rows hold as
+    /// many, and the batch's rows after them begin another, in the same
+    /// commit. A
     /// worker builds a file's index of terms in a table of them, which
     /// rows whose words are mostly their own (ids, addresses, encoded
     /// bytes) fill by the row, and this holds that table to a quarter of a
@@ -126,8 +135,7 @@ pub struct EngineArgs {
     /// identifiers, time) or service-scope-severity (service name, scope
     /// name, severity number, severity text, time).
     ///
-    /// The default is service-severity-body; and time for `--shape events`,
-    /// which has no column for a service. It puts the rows of one service and
+    /// The default is service-severity-body. It puts the rows of one service and
     /// severity together, and within them the rows whose text begins alike,
     /// in time order: rows written from one pattern hold the same words, so
     /// the rows of a common word are a few long runs. The index is a third
@@ -161,10 +169,11 @@ pub struct EngineArgs {
     /// that row group's values written each in full.
     #[arg(long, default_value_t = ParquetOptions::default().dictionary_page_bytes >> 20)]
     pub dictionary_page_mib: usize,
-    /// Carry the maps of a resource and of a scope from the decoder to the
-    /// file with each of their strings kept once, the rows holding numbers:
-    /// rows of one resource repeat its map, and neither the strings are
-    /// copied for each nor looked up again when the file is written. On
+    /// Carry what a resource and a scope say, their attributes, names and
+    /// versions, and a metric's description and unit, from the decoder to the
+    /// file with each string kept once, the rows holding numbers: the rows of
+    /// one resource repeat it, and the strings are neither copied for each nor
+    /// looked up again when the file is written. On
     /// unless `--repeated-maps=false`; and always for the rest of a request
     /// that is more than one batch holds.
     #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, overrides_with = "repeated_maps")]
@@ -216,6 +225,16 @@ pub struct EngineArgs {
     /// larger than this goes by itself.
     #[arg(long, default_value_t = crate::metrics::an_eighth_at_most(4 << 10, crate::metrics::memory_bytes()) as usize)]
     pub max_uploads_mb: usize,
+    /// The MiB of files on their way to the store, of all the tables
+    /// together, past which the requests for a table are answered 429 while
+    /// the store takes none of that table's files: a quarter of
+    /// --max-uploads-mb unless told. A file the store refuses is held and
+    /// tried until it is taken; this is what keeps such a table from taking
+    /// the room of the others, whose files the store takes. 0: its requests
+    /// are taken for as long as there is room for any, and the other tables
+    /// then wait with it.
+    #[arg(long)]
+    pub refused_uploads_mb: Option<usize>,
     /// Threads for object-store and catalog I/O.
     #[arg(long, default_value_t = 4)]
     pub io_threads: usize,
@@ -224,11 +243,10 @@ pub struct EngineArgs {
     pub commit_interval_secs: f64,
     /// The table written. `otel`: logs, a column per OTLP field, attributes
     /// as maps. `traces`: a row per span. `metrics`: a row per data point.
-    /// `events`: siglake 0.5's events table, kept for comparing with it.
     #[arg(long, default_value = "otel")]
     pub shape: Shape,
     /// How the table's files are divided: `none`, or `day` for one UTC day
-    /// of `timestamp` per file, as siglake 0.5's events table is.
+    /// of `timestamp` per file.
     #[arg(long, default_value = "none")]
     pub partition: Partition,
     /// Write a batch's late rows, those of other days than nearly all of the
@@ -376,8 +394,10 @@ pub struct EngineArgs {
     /// then the requests, so that the log's disk is not filled. Of the
     /// files that wait, no more than --merge-keep-mb are kept in memory
     /// for their merges. A server that writes several tables has this
-    /// much for all of them together. Told nothing: half of the disk the
-    /// log is on, and 65536 with no log.
+    /// much for all of them together. Told nothing: half of what the log's
+    /// disk has for it when the server starts, what is free there and what
+    /// the log's directory holds already, not of the disk's size; it does not
+    /// follow what other data does on the disk afterwards. 65536 with no log.
     #[arg(long)]
     pub max_uncommitted_mb: Option<usize>,
     /// After this many seconds with no rows committed, the commits the
@@ -447,9 +467,6 @@ pub const MERGE_QUIET_SECS: f64 = 30.0;
 
 pub const DEFAULT_INDEX: &str = "time-buckets,group-counts,seg3,positions,fields,minutes,keys,any-script";
 
-/// The same of a table of `--shape events`, which has no column for a field.
-pub const DEFAULT_EVENTS_INDEX: &str = "time-buckets,group-counts,seg3,positions,keys,any-script";
-
 impl EngineArgs {
     /// What the server's merges are planned by, as these settings say.
     pub(crate) fn merge_policy(&self) -> Policy {
@@ -498,7 +515,6 @@ impl EngineArgs {
             let list = match self.shape {
                 Shape::Metrics => format!("{DEFAULT_INDEX},attributes"),
                 Shape::Otel | Shape::Traces => format!("{DEFAULT_INDEX},resource-attributes"),
-                Shape::Events => DEFAULT_EVENTS_INDEX.to_string(),
             };
             list.parse().expect("the default list of indexes parses")
         })
@@ -509,7 +525,7 @@ impl EngineArgs {
         if self.no_sort {
             RowOrder::Arrival
         } else {
-            self.order.unwrap_or(RowOrder::unsaid(self.shape))
+            self.order.unwrap_or(RowOrder::UNSAID)
         }
     }
 
@@ -554,6 +570,7 @@ pub struct Engine {
     pub store: Option<Store>,
     /// The runtime merges behind ingest run on, when there are any.
     merge_rt: Option<Arc<Threads>>,
+    held: Arc<crate::held::Held>,
     #[cfg(test)]
     pub(crate) places: crate::merger::Places,
 }
@@ -611,6 +628,7 @@ impl Drop for Threads {
 #[derive(Clone)]
 pub struct Shared {
     busy: Arc<crate::pipeline::Busy>,
+    held: Arc<crate::held::Held>,
     merge_places: crate::merger::Places,
     waiting: Arc<crate::sink::Waiting>,
     io: Arc<Threads>,
@@ -626,13 +644,35 @@ fn merge_places(args: &EngineArgs) -> crate::merger::Places {
     }
 }
 
+/// What the tables of a server share of what waits for the store and for
+/// their commits.
+fn waiting(args: &EngineArgs) -> Arc<crate::sink::Waiting> {
+    crate::sink::Waiting::new(args.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB), args.merge_keep_mb << 20, args.max_uploads_mb).refusing_at(args.refused_uploads_mb)
+}
+
+/// What the ingest side of a server may hold (`--ingest-memory-mb`), and
+/// what the parts of it that the engine knows of do.
+fn held(args: &EngineArgs, metrics: &Arc<Metrics>, places: &crate::merger::Places, waiting: &Arc<crate::sink::Waiting>) -> Arc<crate::held::Held> {
+    let most = args.ingest_memory_mb.map_or_else(|| crate::held::allowance(crate::metrics::memory_bytes(), args.workers), |mib| (mib as u64) << 20);
+    let (kept, asked, on_their_way) = (metrics.clone(), places.clone(), waiting.clone());
+    let held = crate::held::Held::new(most, metrics.clone(), move || {
+        let files = [&kept.merge_held_bytes, &kept.uncommitted_kept_bytes].map(|gauge| gauge.load(std::sync::atomic::Ordering::Relaxed)).iter().sum::<u64>();
+        files + asked.need() + (u64::from(on_their_way.on_their_way()) << 20)
+    });
+    places.held_to(&held);
+    waiting.held_to(&held);
+    held.watched()
+}
+
 impl Shared {
     /// For a server whose tables are all written as `args` say.
-    pub fn new(args: &EngineArgs) -> Result<Shared> {
+    pub fn new(args: &EngineArgs, metrics: &Arc<Metrics>) -> Result<Shared> {
+        let (merge_places, waiting) = (merge_places(args), waiting(args));
         Ok(Shared {
             busy: crate::pipeline::Busy::new(args.workers),
-            merge_places: merge_places(args),
-            waiting: crate::sink::Waiting::new(args.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB), args.merge_keep_mb << 20, args.max_uploads_mb),
+            held: held(args, metrics, &merge_places, &waiting),
+            merge_places,
+            waiting,
             io: Threads::new(args.io_threads, "io")?,
             merge: Threads::new(args.merge_threads, "merge")?,
         })
@@ -669,13 +709,6 @@ impl Engine {
         let index = args.index_set();
         // Said here and not of the first file: its rows are acknowledged by
         // then, and the server ends of it at every start.
-        if args.shape == Shape::Events {
-            ensure!(
-                !(index.fields || index.minutes || index.attributes),
-                "--index {index}: a table of --shape events has no column for each field, and cannot have the indexes fields, minutes, attributes and resource-attributes. Leave them out, or leave out --index for {DEFAULT_EVENTS_INDEX}"
-            );
-            ensure!(matches!(args.row_order(), RowOrder::Time | RowOrder::Arrival), "--order: a table of --shape events has no column for a service. Its rows are in order of time or arrival");
-        }
         let io = match shared {
             Some(shared) => shared.io.clone(),
             None => Threads::new(args.io_threads, "io")?,
@@ -696,6 +729,13 @@ impl Engine {
             metrics.merge_quiet_ms.store((args.merge_quiet_secs.max(0.0) * 1e3) as u64, std::sync::atomic::Ordering::Relaxed);
         }
 
+        let places = shared.map_or_else(|| merge_places(args), |shared| shared.merge_places.clone());
+        #[cfg(test)]
+        if PLACE_HELD.get() {
+            places.hold();
+        }
+        let waiting = shared.map_or_else(|| waiting(args), |shared| shared.waiting.clone());
+        let held = shared.map_or_else(|| held(args, &metrics, &places, &waiting), |shared| shared.held.clone());
         let (done_tx, done_rx) = flume::unbounded();
         let uploader = Arc::new(Uploader::new(
             io.runtime().handle().clone(),
@@ -703,16 +743,8 @@ impl Engine {
             &UploadOptions { max_in_flight: args.max_uploads, index_attach: args.index_attach, keep: merge_rt.is_some() && args.merge_keep_mb > 0, ..Default::default() },
             metrics.clone(),
             done_tx,
-            shared.map_or_else(
-                || crate::sink::Waiting::new(args.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB), args.merge_keep_mb << 20, args.max_uploads_mb),
-                |shared| shared.waiting.clone(),
-            ),
+            waiting,
         ));
-        let places = shared.map_or_else(|| merge_places(args), |shared| shared.merge_places.clone());
-        #[cfg(test)]
-        if PLACE_HELD.get() {
-            places.hold();
-        }
         let committer = spawn_committer(
             io.runtime().handle(),
             CommitConfig {
@@ -772,6 +804,7 @@ impl Engine {
                 late_files: args.late_files,
                 repeated_maps: args.repeated_maps,
                 busy: shared.map(|shared| shared.busy.clone()),
+                held: Some(held.clone()),
                 leave: crate::pipeline::LEAVE,
                 column_bytes: crate::room::BATCH_BYTES,
                 mended,
@@ -786,6 +819,7 @@ impl Engine {
             committer,
             store,
             merge_rt,
+            held,
             #[cfg(test)]
             places,
         })
@@ -793,6 +827,11 @@ impl Engine {
 
     pub fn sender(&self) -> SegmentSender {
         self.pipeline.sender()
+    }
+
+    /// The memory that the tables of the server are held to together.
+    pub(crate) fn held(&self) -> &Arc<crate::held::Held> {
+        &self.held
     }
 
     /// The log segments this server's last commit before this start put in
@@ -859,54 +898,43 @@ mod tests {
     use super::*;
     use std::sync::atomic::Ordering::Relaxed;
 
-    /// The events table has no column for each field, and an index of those is
-    /// refused before a server listens: a worker met it with its first file,
-    /// whose rows were acknowledged, and ended the server at every start.
+    /// What the parts of ingest hold beside the batches is in the count of
+    /// the server's: the files kept for merges, what the merges at work need
+    /// and the files on their way to the store. And what the process holds
+    /// is looked at.
     #[test]
-    fn an_events_table_is_written_by_default_and_refuses_what_it_cannot_index() {
+    fn the_parts_of_ingest_are_in_the_servers_count() {
         #[derive(clap::Parser)]
         struct Program {
             #[command(flatten)]
             engine: EngineArgs,
         }
-        // With the list the table there was made with, before.
-        let began_on = |list: Option<&str>, rows: u64, more: &[&str]| {
-            let dir = std::env::temp_dir().join(format!("siglake-engine-events-{}", uuid::Uuid::now_v7().simple()));
-            let (sink, metrics) = (format!("file://{}", dir.display()), Arc::new(Metrics::default()));
-            let args = <Program as clap::Parser>::try_parse_from(["siglake", "--shape", "events", "--sink", &sink, "--merge=false"].into_iter().chain(more.iter().copied())).unwrap().engine;
-            if let Some(list) = list {
-                let made = EngineArgs { index: Some(list.parse().unwrap()), ..args.clone() };
-                let rt = tokio::runtime::Runtime::new().unwrap();
-                let mut table = rt.block_on(crate::iceberg::Table::open_or_create(made.table_store().unwrap().unwrap(), made.table_options())).unwrap();
-                if rows > 0 {
-                    let file = crate::iceberg::DataFile { path: format!("{sink}/data/a.parquet"), size: 1_000, rows, min_ts_ns: 0, max_ts_ns: 1, sorted: false, day: None, stats: None, index: None, index_blob: None };
-                    rt.block_on(table.append(&[file], None)).unwrap();
-                }
-            }
-            let engine = Engine::start(&args, metrics.clone()).map_err(|err| format!("{err:#}"))?;
-            let payload = crate::room::tests::request(Shape::Events, 10, 3, &[]);
-            let segment = crate::pipeline::Segment { from: Vec::new(), keys: Vec::new(), bytes: payload.len(), records: 3, payloads: vec![payload.into()], created: std::time::Instant::now(), wal_path: None, logged: 0, permit: None, synced: None };
-            assert!(engine.sender().send(segment));
-            engine.shutdown().map_err(|err| format!("{err:#}"))?;
-            std::fs::remove_dir_all(&dir).ok();
-            Ok::<_, String>(metrics.rows_committed.load(Relaxed))
-        };
-        let began = |more: &[&str]| began_on(None, 0, more);
-        assert_eq!(began(&[]), Ok(3));
-        // Such a table without a row is there where 1.0.1 was told no list. One
-        // with rows is as its files are.
-        for more in [&[][..], &["--index", "none"]] {
-            assert_eq!(began_on(Some(DEFAULT_INDEX), 0, more), Ok(3));
-            assert!(began_on(Some(DEFAULT_INDEX), 7, more).unwrap_err().contains("in its indexes"));
+        let args = |mib: &str| <Program as clap::Parser>::try_parse_from(["siglake", "--ingest-memory-mb", mib, "--max-uploads-mb", "4096"]).unwrap().engine;
+        let metrics = Arc::new(Metrics::default());
+        let shared = Shared::new(&args("100000"), &metrics).unwrap();
+        assert_eq!(shared.held.said_for_tests(), 0);
+        for (gauge, bytes) in [(&metrics.merge_held_bytes, 3 << 20), (&metrics.uncommitted_kept_bytes, 5 << 20)] {
+            gauge.store(bytes, Relaxed);
+            assert_eq!(shared.held.said_for_tests(), bytes);
+            gauge.store(0, Relaxed);
         }
-        assert!(began_on(Some("seg3,any-script"), 0, &[]).unwrap_err().contains("positions in its indexes"));
-        for word in ["fields", "minutes", "attributes", "resource-attributes"] {
-            let said = began(&["--index", &format!("seg3,{word}")]).unwrap_err();
-            assert!(said.contains(word) && said.contains("--shape events") && said.contains(DEFAULT_EVENTS_INDEX), "{said}");
+        let need = shared.merge_places.needs_for_tests(&metrics, 7 << 20);
+        assert_eq!(shared.held.said_for_tests(), 7 << 20);
+        drop(need);
+        let on_their_way = shared.waiting.on_their_way_for_tests(11);
+        assert_eq!(shared.held.said_for_tests(), 11 << 20);
+        drop(on_their_way);
+        assert_eq!(shared.held.said_for_tests(), 0);
+        drop(shared);
+        // One that may hold a MiB is short of it at once.
+        let metrics = Arc::new(Metrics::default());
+        let shared = Shared::new(&args("1"), &metrics).unwrap();
+        let began = std::time::Instant::now();
+        while metrics.memory_short.load(Relaxed) == 0 && began.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(began(&["--order", "arrival"]), Ok(3));
-        let said = began(&["--order", "service-severity-body"]).unwrap_err();
-        assert!(said.contains("--order") && said.contains("--shape events"), "{said}");
+        drop(shared);
+        assert_eq!(metrics.memory_short.load(Relaxed), 1);
     }
 
     #[test]

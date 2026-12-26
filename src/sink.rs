@@ -1549,6 +1549,12 @@ pub struct Waiting {
     /// there are.
     under_way: Arc<Semaphore>,
     most_under_way: u32,
+    /// How many of those may be taken before a table whose files the store
+    /// refuses is told no more ([`Refused::no_more`]); none where it never
+    /// is.
+    refused: Option<u32>,
+    /// The count of all that the server holds, once it is made.
+    room: crate::merger::Room,
 }
 
 impl Waiting {
@@ -1558,7 +1564,36 @@ impl Waiting {
 
     pub fn new(log_mib: usize, keep_bytes: u64, under_way_mib: usize) -> Arc<Waiting> {
         let [most, most_under_way] = [log_mib, under_way_mib].map(|mib| mib.clamp(1, u32::MAX as usize >> 4) as u32);
-        Arc::new(Waiting { log: Arc::new(Semaphore::new(most as usize)), most, keep_bytes, under_way: Arc::new(Semaphore::new(most_under_way as usize)), most_under_way })
+        Arc::new(Waiting { log: Arc::new(Semaphore::new(most as usize)), most, keep_bytes, under_way: Arc::new(Semaphore::new(most_under_way as usize)), most_under_way, refused: Some(most_under_way / 4), room: Default::default() })
+    }
+
+    /// The same, with `mib` of files on their way as what a table whose
+    /// files the store refuses is told no more at: a quarter of the room
+    /// for them where nobody said, and never at 0.
+    pub fn refusing_at(self: Arc<Waiting>, mib: Option<usize>) -> Arc<Waiting> {
+        let mut waiting = Arc::into_inner(self).expect("nobody else has it yet");
+        if let Some(mib) = mib {
+            waiting.refused = (mib > 0).then(|| mib.min(waiting.most_under_way as usize) as u32);
+        }
+        Arc::new(waiting)
+    }
+
+    /// Files are kept for their merges where `held` has room for them, from
+    /// now on.
+    pub(crate) fn held_to(&self, held: &Arc<crate::held::Held>) {
+        let _ = self.room.set(Arc::downgrade(held));
+    }
+
+    /// So many MiB of files on their way, for as long as what this gives is
+    /// kept: for a test.
+    #[cfg(test)]
+    pub(crate) fn on_their_way_for_tests(&self, mib: u32) -> OwnedSemaphorePermit {
+        self.under_way.clone().try_acquire_many_owned(mib).expect("the room")
+    }
+
+    /// The MiB of the files on their way to the store now, of every table.
+    pub(crate) fn on_their_way(&self) -> u32 {
+        self.most_under_way - (self.under_way.available_permits() as u32).min(self.most_under_way)
     }
 
     /// Room for a file of `bytes` on its way to the store. They are bounded
@@ -1566,9 +1601,13 @@ impl Waiting {
     /// that say nine megabytes each is 175 MiB, and as many of those as that
     /// lets be under way are more than a small server has. A file larger than
     /// all the room goes when nothing else does.
-    async fn way(&self, bytes: usize) -> OwnedSemaphorePermit {
-        let permits = bytes.div_ceil(1 << 20).clamp(1, self.most_under_way as usize) as u32;
+    async fn way(&self, permits: u32) -> OwnedSemaphorePermit {
         self.under_way.clone().acquire_many_owned(permits).await.expect("the room is there for as long as the server runs")
+    }
+
+    /// The permits for a file of `bytes` ([`Waiting::way`]).
+    fn permits(&self, bytes: usize) -> u32 {
+        bytes.div_ceil(1 << 20).clamp(1, self.most_under_way as usize) as u32
     }
 
     /// How many bytes of the log may be behind what waits.
@@ -1586,10 +1625,11 @@ impl Waiting {
     /// counts as a MiB at the least, for what a waiting file holds in
     /// memory however small it is, and as no more than all there is, so
     /// that one greater than that is written when nothing else waits.
-    fn place(&self, logged: u64, rt: &Handle, metrics: &Arc<Metrics>) -> Place {
+    /// `waits` is called where there is no place at once.
+    fn place(&self, logged: u64, rt: &Handle, metrics: &Arc<Metrics>, waits: &mut dyn FnMut()) -> Place {
         let permits = logged.div_ceil(1 << 20).clamp(1, u64::from(self.most)) as u32;
         let wait = Instant::now();
-        let permit = rt.block_on(self.log.clone().acquire_many_owned(permits)).expect("the places are there for as long as the server runs");
+        let permit = rt.block_on(or_waits(self.log.clone().acquire_many_owned(permits), waits)).expect("the places are there for as long as the server runs");
         metrics.uncommitted_wait_ns.fetch_add(wait.elapsed().as_nanos() as u64, Relaxed);
         metrics.uncommitted_batches.fetch_add(1, Relaxed);
         metrics.uncommitted_log_bytes.fetch_add(logged, Relaxed);
@@ -1597,14 +1637,210 @@ impl Waiting {
     }
 
     /// Count `bytes` of a file that waits for its commit as kept in
-    /// memory, unless that would be more than may be: the file then waits
-    /// without them, and its merge reads them from the store.
+    /// memory, unless that would be more than may be, or the server holds as
+    /// much as it may of all: the file then waits without them, and its merge
+    /// reads them from the store.
     fn keeps(&self, bytes: u64, metrics: &Arc<Metrics>) -> Option<KeptWaiting> {
+        if !crate::merger::is_room(&self.room) {
+            return None;
+        }
         if metrics.uncommitted_kept_bytes.fetch_add(bytes, Relaxed) + bytes > self.keep_bytes {
             metrics.uncommitted_kept_bytes.fetch_sub(bytes, Relaxed);
             return None;
         }
         Some(KeptWaiting { metrics: metrics.clone(), bytes })
+    }
+}
+
+/// What `comes` to, with `waits` called where that is not there at once.
+async fn or_waits<T>(comes: impl std::future::Future<Output = T>, waits: &mut dyn FnMut()) -> T {
+    tokio::pin!(comes);
+    tokio::select! {
+        biased;
+        it = &mut comes => return it,
+        _ = std::future::ready(()) => waits(),
+    }
+    comes.await
+}
+
+/// How long a store has taken none of a table's files, while it refuses
+/// those it is sent, before the table is one whose files it refuses: a
+/// store that has too much for a moment refuses some and takes others.
+const REFUSED_AFTER: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(5) };
+/// And how long where it says nothing at all: a long file takes a while,
+/// and one of several more. Less where a worker of the table waits for one
+/// of them to be taken: it has as many on their way as may be, and the
+/// store has had all of them for as long.
+const UNANSWERED_AFTER: Duration = Duration::from_secs(30);
+const WAITED_FOR_AFTER: Duration = if cfg!(test) { Duration::from_millis(600) } else { Duration::from_secs(10) };
+
+/// Whether the store takes one table's files, for the server's other tables
+/// to be told apart from it.
+///
+/// A file the store refuses is tried until it is taken, and is in memory
+/// meanwhile. So a table whose files are all refused (its place in the store
+/// has a policy of its own, or is gone) holds more with every batch, and
+/// what it holds of is the server's: the room for files on their way, and
+/// once a worker of it waits there, the room for requests, which its queued
+/// segments fill. The other tables' requests then waited behind it, though
+/// the store took everything of theirs: with two workers and 8 GiB they came
+/// to a tenth of their pace after a gibibyte of requests to the table that
+/// was refused.
+///
+/// So such a table is held to a part of the room. Past [`Waiting::refused`]
+/// its senders are told to send again ([`Refused::no_more`]), before
+/// anything of a request is taken. What it had taken by then is still
+/// written into files and waits, all but the last quarter of the room, which
+/// its workers leave to the others ([`Uploader::submit`]). They leave it from
+/// the first refusal of one of its files, before the table is known to be
+/// refused: ten tables of twelve whose store refused them had filled all the
+/// room in that time, and the other two had no new row for 55 s.
+pub struct Refused {
+    /// The table, as the log names it.
+    table: String,
+    metrics: Arc<Metrics>,
+    waiting: Arc<Waiting>,
+    /// How many of its files are on their way, and since when the store has
+    /// taken none: since the last it took, or since the first of these was
+    /// sent.
+    since: Mutex<(usize, tokio::time::Instant)>,
+    /// Whether the store refuses them.
+    is: tokio::sync::watch::Sender<bool>,
+    /// Whether they leave the others the last quarter of the room: from the
+    /// first that the store refuses until it takes one.
+    held_back: tokio::sync::watch::Sender<bool>,
+    /// Whether the log says that the table's senders are told no more.
+    said: std::sync::atomic::AtomicBool,
+}
+
+impl Refused {
+    pub(crate) fn new(table: String, metrics: Arc<Metrics>, waiting: Arc<Waiting>) -> Arc<Refused> {
+        Arc::new(Refused { table, metrics, waiting, since: Mutex::new((0, tokio::time::Instant::now())), is: tokio::sync::watch::Sender::new(false), held_back: tokio::sync::watch::Sender::new(false), said: Default::default() })
+    }
+
+    fn since(&self) -> std::sync::MutexGuard<'_, (usize, tokio::time::Instant)> {
+        self.since.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether the store refuses the table's files now.
+    pub fn is(&self) -> bool {
+        *self.is.borrow()
+    }
+
+    /// A file of the table is on its way.
+    fn sent(&self) {
+        let mut since = self.since();
+        if since.0 == 0 {
+            since.1 = tokio::time::Instant::now();
+        }
+        since.0 += 1;
+    }
+
+    /// The store has taken one.
+    fn taken(&self) {
+        let mut since = self.since();
+        *since = (since.0.saturating_sub(1), tokio::time::Instant::now());
+        self.held_back.send_if_modified(std::mem::take);
+        if self.is.send_if_modified(std::mem::take) {
+            self.metrics.tables_refused_by_store.fetch_sub(1, Relaxed);
+            eprintln!(
+                "the store takes the files of {} again{}",
+                self.table,
+                if self.said.swap(false, Relaxed) { ", and the server its requests" } else { "" }
+            );
+        }
+    }
+
+    /// The store has refused one.
+    fn failed(&self, why: &anyhow::Error) {
+        self.held_back.send_if_modified(|held_back| !std::mem::replace(held_back, true));
+        self.not_taken(REFUSED_AFTER, || format!("The last try: {why:#}"));
+    }
+
+    /// It has not answered for one.
+    fn unanswered(&self) {
+        self.not_taken(UNANSWERED_AFTER, || "It has not answered the last try".to_string());
+    }
+
+    /// A worker of the table waits for one to be taken.
+    fn waited_for(&self) {
+        self.not_taken(WAITED_FOR_AFTER, || "It has answered none of them".to_string());
+    }
+
+    /// The table is one whose files the store refuses if it has taken none
+    /// for `after`.
+    fn not_taken(&self, after: Duration, why: impl FnOnce() -> String) {
+        let since = self.since();
+        let long = since.1.elapsed();
+        if since.0 == 0 || long < after {
+            return;
+        }
+        self.held_back.send_if_modified(|held_back| !std::mem::replace(held_back, true));
+        if self.is.send_if_modified(|is| !std::mem::replace(is, true)) {
+            self.metrics.tables_refused_by_store.fetch_add(1, Relaxed);
+            let then = match self.waiting.refused {
+                Some(mib) => format!("Past {mib} MiB of files that wait for the store, those of every table together, its requests are answered 429 (--refused-uploads-mb)"),
+                None => "Its requests are taken for as long as there is room for them (--refused-uploads-mb 0)".to_string(),
+            };
+            eprintln!(
+                "the store has taken no file of {} for {:.0} s, and {} wait: they are tried until it takes them. {then}. {}",
+                self.table,
+                long.as_secs_f64(),
+                since.0,
+                why()
+            );
+        }
+    }
+
+    /// As a store that refuses the table's files leaves it, for a test of what
+    /// is made of that: `mib` of files wait, for as long as what this gives
+    /// is kept.
+    #[cfg(test)]
+    pub(crate) fn refused_for_tests(&self, mib: u32) -> OwnedSemaphorePermit {
+        self.sent();
+        std::thread::sleep(REFUSED_AFTER + Duration::from_millis(1));
+        self.failed(&anyhow::anyhow!("403"));
+        self.waiting.under_way.clone().try_acquire_many_owned(mib).expect("the room")
+    }
+
+    /// As a store that has refused one file of the table leaves it, and no
+    /// more yet: for a test.
+    #[cfg(test)]
+    pub(crate) fn refused_once_for_tests(&self) {
+        self.sent();
+        self.failed(&anyhow::anyhow!("403"));
+    }
+
+    /// And as one that has taken them.
+    #[cfg(test)]
+    pub(crate) fn taken_for_tests(&self) {
+        self.taken();
+    }
+
+    /// Whether the table's senders are to be told to send again: the store
+    /// refuses its files, and as much waits for the store as may while it
+    /// does. Asked of a request only on a server that has such a table.
+    pub fn no_more(&self) -> bool {
+        let Some(most) = self.waiting.refused else { return false };
+        if !self.is() || self.waiting.on_their_way() < most {
+            return false;
+        }
+        if !self.said.swap(true, Relaxed) {
+            eprintln!("requests for {} are answered 429: the store takes none of its files, and {} MiB of files wait (--refused-uploads-mb {most})", self.table, self.waiting.on_their_way());
+        }
+        true
+    }
+
+    /// Waits until a file of `permits` MiB of the table may go for the room
+    /// there is: at once, but where the store has refused the table's files
+    /// ([`Refused::held_back`]) and no more than the last quarter would be
+    /// left. That is the other tables'.
+    async fn leaves_room(&self, permits: u32) {
+        let mut is = self.held_back.subscribe();
+        let most = self.waiting.most_under_way - self.waiting.most_under_way / 4;
+        while *is.borrow_and_update() && self.waiting.on_their_way() + permits > most && self.since().0 > 0 {
+            let _ = tokio::time::timeout(Duration::from_millis(100), is.changed()).await;
+        }
     }
 }
 
@@ -1648,6 +1884,7 @@ pub struct Uploader {
     index_attach: IndexAttach,
     keep: bool,
     waiting: Arc<Waiting>,
+    refused: Arc<Refused>,
     /// For tests: the files each job's batch was written as, as its
     /// [`BatchTokens`] counted them when the job was handed over.
     #[cfg(test)]
@@ -1684,6 +1921,8 @@ impl Uploader {
         waiting: Arc<Waiting>,
     ) -> Self {
         metrics.uncommitted_log_limit_bytes.store(waiting.most_bytes(), Relaxed);
+        let table = store.as_ref().map_or("a table that is not stored".to_string(), |store| format!("the table at {}", store.url));
+        let refused = Refused::new(table, metrics.clone(), waiting.clone());
         Uploader {
             rt,
             store,
@@ -1696,6 +1935,7 @@ impl Uploader {
             index_attach: opts.index_attach,
             keep: opts.keep,
             waiting,
+            refused,
             #[cfg(test)]
             handed: std::sync::Mutex::new(Vec::new()),
         }
@@ -1704,22 +1944,77 @@ impl Uploader {
     /// A place among what waits for its commit, for a batch with `logged`
     /// bytes of the log behind it, before its files are queued. Called
     /// from worker threads; blocks while as much waits as may ([`Waiting`]).
-    pub fn place(&self, logged: u64) -> Place {
-        self.waiting.place(logged, &self.rt, &self.metrics)
+    /// `waits` is called where it is to.
+    pub fn place(&self, logged: u64, waits: &mut dyn FnMut()) -> Place {
+        self.waiting.place(logged, &self.rt, &self.metrics, waits)
     }
 
     pub fn store(&self) -> Option<&Store> {
         self.store.as_ref()
     }
 
+    /// Whether the store takes the table's files.
+    pub fn refused(&self) -> &Arc<Refused> {
+        &self.refused
+    }
+
+    /// The room for a file of the table's on its way to the store. Where
+    /// the store refuses the table's files its worker may wait here for as
+    /// long as that lasts, and `aside` is called as it begins to and as it
+    /// ends, for it to be counted out of the server's workers meanwhile.
+    async fn room(&self, bytes: usize, aside: &dyn Fn(bool)) -> OwnedSemaphorePermit {
+        let permits = self.waiting.permits(bytes);
+        let mut is = self.refused.held_back.subscribe();
+        loop {
+            if *is.borrow_and_update() {
+                aside(true);
+                self.refused.leaves_room(permits).await;
+                aside(false);
+            }
+            // A table found refused while a file of it waits for its turn
+            // at the room gives that turn up: those behind it go on.
+            let way = self.waiting.way(permits);
+            tokio::pin!(way);
+            loop {
+                tokio::select! {
+                    biased;
+                    permit = &mut way => return permit,
+                    _ = is.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => self.refused.waited_for(),
+                }
+            }
+        }
+    }
+
+    /// A file's place among those the table is sending ([`OnItsWay`]):
+    /// waited for, but not of a table whose files the store refuses. A store
+    /// that answers nothing leaves the places taken for minutes, and the
+    /// file waits for one by itself then, not with its worker.
+    async fn place_to_send(&self) -> Option<OwnedSemaphorePermit> {
+        let mut is = self.refused.is.subscribe();
+        let slot = self.slots.clone().acquire_owned();
+        tokio::pin!(slot);
+        loop {
+            let refused = *is.borrow_and_update();
+            tokio::select! {
+                biased;
+                slot = &mut slot => return Some(slot.expect("upload semaphore closed")),
+                _ = std::future::ready(()), if refused => return None,
+                _ = is.changed() => {}
+                _ = tokio::time::sleep(Duration::from_secs(1)) => self.refused.waited_for(),
+            }
+        }
+    }
+
     /// Queue a file for upload. Called from worker threads; blocks while the
-    /// upload queue is full.
-    pub fn submit(&self, job: FileJob) {
+    /// upload queue is full, and calls `waits` where it is. `aside` is as
+    /// [`Uploader::room`] says.
+    pub fn submit(&self, job: FileJob, aside: &dyn Fn(bool), waits: &mut dyn FnMut()) {
         #[cfg(test)]
         self.handed.lock().expect("the files handed over").push(job.tokens.files());
         let wait = Instant::now();
         let bytes = job.bytes.len() + job.sidecar.as_ref().map_or(0, |(_, bytes)| bytes.len());
-        let permit = self.rt.block_on(async { (self.slots.clone().acquire_owned().await.expect("upload semaphore closed"), self.waiting.way(bytes).await) });
+        let (slot, permit) = self.rt.block_on(or_waits(async { (self.place_to_send().await, self.room(bytes, aside).await) }, waits));
         self.metrics.upload_wait_ns.fetch_add(wait.elapsed().as_nanos() as u64, Relaxed);
 
         let store = self.store.clone();
@@ -1727,7 +2022,9 @@ impl Uploader {
         let done = self.done.clone();
         let (threshold, part_bytes, part_concurrency) = (self.multipart_threshold, self.part_bytes, self.part_concurrency);
         let (keep, waiting) = (self.keep, self.waiting.clone());
+        let mut to = OnItsWay { slots: self.slots.clone(), slot, refused: self.refused.clone() };
         metrics.uploads_in_flight.fetch_add(1, Relaxed);
+        self.refused.sent();
         // With the index listed in the table's statistics, its bytes go to
         // the committer instead of into an object of their own.
         let mut job = job;
@@ -1742,15 +2039,16 @@ impl Uploader {
                 // The index first, so a data file is never visible without it.
                 let objects = job.sidecar.iter().map(|(path, bytes)| (path.as_str(), bytes)).chain([(job.relative_path.as_str(), &job.bytes)]);
                 for (path, bytes) in objects {
-                    put_until_stored(store, &store.key(path), bytes, threshold, part_bytes, part_concurrency, &metrics).await;
+                    put_until_stored(store, &store.key(path), bytes, threshold, part_bytes, part_concurrency, &metrics, &mut to).await;
                 }
             }
+            to.refused.taken();
             metrics.upload_ns.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
             metrics.files_uploaded.fetch_add(1, Relaxed);
             metrics.rows_uploaded.fetch_add(job.rows, Relaxed);
             metrics.bytes_uploaded.fetch_add(size, Relaxed);
             metrics.uploads_in_flight.fetch_sub(1, Relaxed);
-            drop(permit);
+            drop((permit, to));
             // Kept for its merge while there is room among what waits
             // for a commit: a commit that cannot be made is not to fill the
             // server's memory with the files that wait for it.
@@ -2185,22 +2483,58 @@ pub(crate) async fn put_multipart(store: &Store, key: &StorePath, bytes: Bytes, 
 /// The client has already sent again what failed for a moment; what it
 /// gave up on is tried again here, later each time, and in its turn among
 /// the uploads to the store while the store pushes back ([`Pace`]).
-async fn put_until_stored(store: &Store, key: &StorePath, bytes: &Bytes, threshold: usize, part_bytes: usize, part_concurrency: usize, metrics: &Metrics) {
-    let pace = Pace::of(store);
+#[allow(clippy::too_many_arguments)]
+async fn put_until_stored(store: &Store, key: &StorePath, bytes: &Bytes, threshold: usize, part_bytes: usize, part_concurrency: usize, metrics: &Metrics, to: &mut OnItsWay) {
+    let pace = TablePace::of(store);
     let mut attempt = 0u32;
     loop {
-        let tried = pace.tried(|| async {
+        // One that waits its turn, the store pushing back, is not among
+        // those being sent, and has none of their places.
+        let (slot, slots) = (to.slot.take().filter(|_| !pace.pushes_back()), to.slots.clone());
+        let tried = pace.tried(|| async move {
+            let slot = match slot {
+                Some(slot) => slot,
+                None => slots.acquire_owned().await.expect("upload semaphore closed"),
+            };
             match bytes.len() > threshold {
-                true => put_multipart(store, key, bytes.clone(), part_bytes, part_concurrency).await,
-                false => Ok(store.store.put(key, PutPayload::from(bytes.clone())).await.map(|_| ())?),
+                true => put_multipart(store, key, bytes.clone(), part_bytes, part_concurrency).await?,
+                false => drop(store.store.put(key, PutPayload::from(bytes.clone())).await?),
             }
+            Ok(slot)
         });
-        let Err(err) = tried.await else { break };
+        tokio::pin!(tried);
+        let went = loop {
+            tokio::select! {
+                biased;
+                went = &mut tried => break went,
+                _ = tokio::time::sleep(UNANSWERED_AFTER) => to.refused.unanswered(),
+            }
+        };
+        let err = match went {
+            Ok(slot) => {
+                to.slot = Some(slot);
+                break;
+            }
+            Err(err) => err,
+        };
         attempt += 1;
         metrics.upload_retries.fetch_add(1, Relaxed);
         eprintln!("upload {key} failed (attempt {attempt}): {err:#}");
+        to.refused.failed(&err);
         tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt.min(25)))).await;
     }
+}
+
+/// One file on its way to the store: its place among those the table has
+/// there at once ([`UploadOptions::max_in_flight`]), which it has while it
+/// is being sent and not while it waits to be tried again. A store that
+/// refuses a table's files would else have every place, and the table's
+/// workers wait behind them with their rows in hand; what bounds the files
+/// that wait is the room for them ([`Waiting::way`]).
+struct OnItsWay {
+    slots: Arc<Semaphore>,
+    slot: Option<OwnedSemaphorePermit>,
+    refused: Arc<Refused>,
 }
 
 /// What the uploads to one store share of its pushing back.
@@ -2235,6 +2569,9 @@ async fn put_until_stored(store: &Store, key: &StorePath, bytes: &Bytes, thresho
 /// such object, no permission, a condition not met) says nothing of how
 /// much the store will take: an object refused so at every try would else
 /// keep every upload to its bucket in turns.
+///
+/// And one table that is pushed back alone holds up no other
+/// ([`TablePace`]).
 ///
 /// One is kept for as long as an upload holds it: what it knew of a store
 /// goes with the last upload to that store, and the next begins as to a
@@ -2363,21 +2700,34 @@ impl Pace {
         pace
     }
 
+    /// Whether the uploads take turns now.
+    fn pushes_back(&self) -> bool {
+        self.pushed.load(Relaxed) > 0
+    }
+
     /// A try the store pushed back has just ended.
     fn pushed_back(&self) {
         *self.last.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tokio::time::Instant::now());
     }
 
     /// One try of an upload: at once while the store takes what it is
-    /// sent, and in its turn while it pushes back.
-    pub(crate) async fn tried<T, Tried: std::future::Future<Output = Result<T>>>(&self, go: impl FnOnce() -> Tried) -> Result<T> {
+    /// sent, and in its turn while it pushes back. The turn is let go of
+    /// after `most`, for the next to be tried beside a try that takes
+    /// longer. Where `leaves` is there before the turn is, or before the
+    /// wait in it is over, nothing has been tried and `go` is given back.
+    async fn tried_unless<T, Tried: std::future::Future<Output = Result<T>>, Go: FnOnce() -> Tried>(&self, leaves: impl std::future::Future<Output = ()>, most: Duration, go: Go) -> std::result::Result<Result<T>, Go> {
+        tokio::pin!(leaves);
         let turn = match self.pushed.load(Relaxed) {
             0 => None,
-            _ => Some(self.turn.lock().await),
+            _ => tokio::select! {
+                biased;
+                _ = &mut leaves => return Err(go),
+                turn = self.turn.lock() => Some(turn),
+            },
         };
         // Whoever had the turn before may have got through.
         let pushed = self.pushed.load(Relaxed);
-        let Some(_turn) = turn.filter(|_| pushed > 0) else {
+        let Some(turn) = turn.filter(|_| pushed > 0) else {
             let went = go().await;
             if went.as_ref().is_err_and(pushes_back) {
                 self.pushed_back();
@@ -2385,24 +2735,144 @@ impl Pace {
                     eprintln!("{} pushes back: uploads to it are tried one at a time, until one that is tried so goes through", self.of);
                 }
             }
-            return went;
+            return Ok(went);
         };
         // So long after the last try it pushed back, and at once where
         // that is over: a store that pushed back an hour ago, with
         // nothing sent to it since, is not waited for now.
         let last = *self.last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(last) = last {
-            tokio::time::sleep_until(last + pause_after(pushed)).await;
+            tokio::select! {
+                biased;
+                _ = &mut leaves => return Err(go),
+                _ = tokio::time::sleep_until(last + pause_after(pushed)) => {}
+            }
         }
-        let went = go().await;
+        let going = go();
+        tokio::pin!(going);
+        let went = tokio::select! {
+            biased;
+            went = &mut going => went,
+            _ = tokio::time::sleep(most) => {
+                drop(turn);
+                going.await
+            }
+        };
         match &went {
             Ok(_) => {
-                self.pushed.store(0, Relaxed);
-                eprintln!("uploads to {} go through again", self.of);
+                if self.pushed.swap(0, Relaxed) > 0 {
+                    eprintln!("uploads to {} go through again", self.of);
+                }
             }
             Err(err) if pushes_back(err) => {
                 self.pushed_back();
                 self.pushed.store(pushed.saturating_add(1), Relaxed);
+            }
+            Err(_) => {}
+        }
+        Ok(went)
+    }
+
+    /// The same for whom nothing makes leave.
+    #[cfg(test)]
+    pub(crate) async fn tried<T, Tried: std::future::Future<Output = Result<T>>>(&self, go: impl FnOnce() -> Tried) -> Result<T> {
+        let Ok(went) = self.tried_unless(std::future::pending(), Duration::MAX, go).await else { unreachable!("nothing made it leave") };
+        went
+    }
+}
+
+/// How long a table's uploads have failed for the store's pushing back,
+/// with none stored in between, before they take turns of their own.
+const APART_AFTER: Duration = Duration::from_secs(5);
+/// How long an upload in its bucket's turns has its turn to itself.
+const TURN_AT_MOST: Duration = Duration::from_secs(2);
+
+/// One table's part in the turns of its bucket ([`Pace`]).
+///
+/// A store may push back for one table alone: S3 limits requests by the
+/// beginning of their names, and a table is a beginning of its own. Its
+/// uploads fail in every turn they have, and each has the turn for as long
+/// as the store's client goes on by itself, which is seconds. Those of the
+/// server's other tables, which the store would take, waited behind them:
+/// with one table's prefix answered 503 the others had no file stored for 35
+/// s at a time. So a table whose uploads have only failed for
+/// [`APART_AFTER`] takes turns of its own, one try at a time, and is out of
+/// the bucket's until one of them goes through. While a whole bucket pushes
+/// back that is one try at a time for each table that has files for it. And
+/// one try holds up the bucket's next for [`TURN_AT_MOST`].
+pub(crate) struct TablePace {
+    of: String,
+    bucket: Arc<Pace>,
+    own: Arc<Pace>,
+    /// Since when its tries have only failed, if the last one did.
+    since: Mutex<Option<tokio::time::Instant>>,
+    apart: tokio::sync::watch::Sender<bool>,
+}
+
+/// Those in use, as [`PACES`] are kept.
+static TABLES: Mutex<Vec<std::sync::Weak<TablePace>>> = Mutex::new(Vec::new());
+
+impl TablePace {
+    /// The one of all the uploads of the table `store` is of.
+    pub(crate) fn of(store: &Store) -> Arc<TablePace> {
+        let mut tables = TABLES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        tables.retain(|table| table.strong_count() > 0);
+        if let Some(table) = tables.iter().filter_map(std::sync::Weak::upgrade).find(|table| table.of == store.url) {
+            return table;
+        }
+        let own = Arc::new(Pace { of: format!("the table at {}", store.url), pushed: Default::default(), last: Default::default(), turn: Default::default() });
+        let table = Arc::new(TablePace { of: store.url.clone(), bucket: Pace::of(store), own, since: Mutex::new(None), apart: tokio::sync::watch::Sender::new(false) });
+        tables.push(Arc::downgrade(&table));
+        table
+    }
+
+    /// Whether the table's uploads take turns now.
+    fn pushes_back(&self) -> bool {
+        match *self.apart.borrow() {
+            true => self.own.pushes_back(),
+            false => self.bucket.pushes_back(),
+        }
+    }
+
+    /// One try of an upload of the table's: at once while the store takes
+    /// what it is sent, and in its turn while it pushes back.
+    pub(crate) async fn tried<T, Tried: std::future::Future<Output = Result<T>>>(&self, go: impl FnOnce() -> Tried) -> Result<T> {
+        let begun = std::sync::OnceLock::new();
+        let mut go = || {
+            let _ = begun.set(tokio::time::Instant::now());
+            go()
+        };
+        let mut apart = self.apart.subscribe();
+        let went = loop {
+            let by_itself = *apart.borrow_and_update();
+            let tried = match by_itself {
+                true => self.own.tried_unless(std::future::pending(), Duration::MAX, go).await,
+                false => {
+                    let leaves = async {
+                        // Its sender is this table's, and there.
+                        let _ = apart.changed().await;
+                    };
+                    self.bucket.tried_unless(leaves, TURN_AT_MOST, go).await
+                }
+            };
+            match tried {
+                Ok(went) => break went,
+                Err(back) => go = back,
+            }
+        };
+        let mut since = self.since.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &went {
+            Ok(_) => {
+                *since = None;
+                self.apart.send_if_modified(std::mem::take);
+            }
+            Err(err) if pushes_back(err) => {
+                let from = *since.get_or_insert(*begun.get().expect("it was tried"));
+                if from.elapsed() >= APART_AFTER && self.apart.send_if_modified(|apart| !std::mem::replace(apart, true)) {
+                    self.own.pushed_back();
+                    self.own.pushed.store(1, Relaxed);
+                    eprintln!("the store has pushed back every upload of {} for {:.0} s: they take turns of their own, and those of other tables do not wait for them", self.own.of, from.elapsed().as_secs_f64());
+                }
             }
             Err(_) => {}
         }
@@ -2441,7 +2911,7 @@ pub(crate) mod tests {
         wronged: AtomicU64,
         /// While this says so every object put whole is refused as by a
         /// store that has too much, and how many have been.
-        refusing: std::sync::atomic::AtomicBool,
+        pub(crate) refusing: std::sync::atomic::AtomicBool,
         refused: AtomicU64,
     }
 
@@ -2473,6 +2943,7 @@ pub(crate) mod tests {
                 return Err(object_store::Error::Generic { store: "sent", source: "Error performing PUT in 12ms - Server returned non-2xx status code: 400 Bad Request: InvalidArgument".into() });
             }
             if self.refusing.load(Relaxed) {
+                tokio::time::sleep(Duration::from_millis(self.slow_ms.load(Relaxed))).await;
                 // As long in the answering as lets the tries made together be under way together.
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 self.refused.fetch_add(1, Relaxed);
@@ -2581,6 +3052,60 @@ pub(crate) mod tests {
         }
     }
 
+    /// A file on its way that has no place yet, of a table with room.
+    fn on_its_way(metrics: &Arc<Metrics>) -> OnItsWay {
+        OnItsWay { slots: Arc::new(Semaphore::new(64)), slot: None, refused: Refused::new("a table".into(), metrics.clone(), Waiting::new(1, 0, 1)) }
+    }
+
+    /// One table's uploads are pushed back and those of another in the same
+    /// bucket are not. The first come to take turns of their own, and the
+    /// other table's wait no longer than one turn for them, and then not at
+    /// all; once a try of the first goes through its uploads are among the
+    /// bucket's again.
+    #[tokio::test(start_paused = true)]
+    async fn a_table_that_is_pushed_back_alone_holds_up_no_other_of_its_bucket() {
+        let ((theirs, sent), (other, _)) = (Sent::over(u64::MAX), Sent::over(u64::MAX));
+        let (theirs, other) = (Store { url: "s3://shared-turns/refused".into(), ..theirs }, Store { url: "s3://shared-turns/taken".into(), ..other });
+        let (metrics, bytes) = (Arc::new(Metrics::default()), Bytes::from(vec![7u8; 512]));
+        let (their_pace, other_pace) = (TablePace::of(&theirs), TablePace::of(&other));
+        assert!(Arc::ptr_eq(&their_pace.bucket, &other_pace.bucket) && Arc::ptr_eq(&their_pace, &TablePace::of(&theirs)));
+        sent.refusing.store(true, Relaxed);
+        // Six of the store's client's own tries are a while.
+        sent.slow_ms.store(6000, Relaxed);
+        let uploads: Vec<_> = (0..12)
+            .map(|upload| {
+                let (store, bytes, metrics) = (theirs.clone(), bytes.clone(), metrics.clone());
+                tokio::spawn(async move { put_until_stored(&store, &store.key(&format!("data/{upload}")), &bytes, usize::MAX, 1024, 2, &metrics, &mut on_its_way(&metrics)).await })
+            })
+            .collect();
+        let mut longest = Duration::ZERO;
+        for upload in 0..120 {
+            let began = tokio::time::Instant::now();
+            put_until_stored(&other, &other.key(&format!("data/{upload}")), &bytes, usize::MAX, 1024, 2, &metrics, &mut on_its_way(&metrics)).await;
+            longest = longest.max(began.elapsed());
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(longest <= TURN_AT_MOST + PUSHED_PAUSE * 2, "an upload of another table waited {longest:?}");
+        assert!(*their_pace.apart.borrow() && !*other_pace.apart.borrow());
+        // One at a time: the twelve that were under way together, and then
+        // one every six seconds and its pause.
+        let refused = sent.refused.load(Relaxed);
+        assert!((14..=22).contains(&refused), "{refused} tries of the table that is pushed back");
+        // One that comes now has a place among those being sent, and leaves
+        // it to another for as long as it waits for its turn.
+        let slots = Arc::new(Semaphore::new(1));
+        let mut to = OnItsWay { slots: slots.clone(), slot: slots.clone().try_acquire_owned().ok(), ..on_its_way(&metrics) };
+        let (store, late, theirs) = (theirs.clone(), bytes.clone(), metrics.clone());
+        let late = tokio::spawn(async move { put_until_stored(&store, &store.key("data/late"), &late, usize::MAX, 1024, 2, &theirs, &mut to).await });
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(slots.available_permits(), 1);
+        sent.refusing.store(false, Relaxed);
+        for upload in uploads.into_iter().chain([late]) {
+            upload.await.unwrap();
+        }
+        assert!(!*their_pace.apart.borrow() && !their_pace.pushes_back());
+    }
+
     /// While a store pushes back, the uploads to it take turns: after the
     /// tries it refused, one upload is tried at a time, later each time,
     /// until one goes through, and then the rest go on together. Twelve
@@ -2610,13 +3135,13 @@ pub(crate) mod tests {
         *sent.wrong.lock().unwrap() = Some(store.key("data/wrong"));
         let wrong = {
             let (store, bytes, metrics) = (store.clone(), bytes.clone(), metrics.clone());
-            tokio::spawn(async move { put_until_stored(&store, &store.key("data/wrong"), &bytes, usize::MAX, 1024, 2, &metrics).await })
+            tokio::spawn(async move { put_until_stored(&store, &store.key("data/wrong"), &bytes, usize::MAX, 1024, 2, &metrics, &mut on_its_way(&metrics)).await })
         };
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(sent.wronged.load(Relaxed) >= 3, "{}", sent.wronged.load(Relaxed));
         assert_eq!(pace.pushed.load(Relaxed), 0, "a request the store calls wrong put its bucket in turns");
         let began = tokio::time::Instant::now();
-        put_until_stored(&store, &store.key("data/right"), &bytes, usize::MAX, 1024, 2, &metrics).await;
+        put_until_stored(&store, &store.key("data/right"), &bytes, usize::MAX, 1024, 2, &metrics, &mut on_its_way(&metrics)).await;
         assert_eq!(began.elapsed(), Duration::ZERO);
         wrong.abort();
         let _ = wrong.await;
@@ -2629,7 +3154,7 @@ pub(crate) mod tests {
         let uploads: Vec<_> = (0..12)
             .map(|upload| {
                 let (store, bytes, metrics) = (store.clone(), bytes.clone(), metrics.clone());
-                tokio::spawn(async move { put_until_stored(&store, &store.key(&format!("data/{upload}")), &bytes, usize::MAX, 1024, 2, &metrics).await })
+                tokio::spawn(async move { put_until_stored(&store, &store.key(&format!("data/{upload}")), &bytes, usize::MAX, 1024, 2, &metrics, &mut on_its_way(&metrics)).await })
             })
             .collect();
         tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -4605,12 +5130,18 @@ pub(crate) mod tests {
         // them, the second by a byte more than a MiB, and a third, which
         // counts as a MiB though it has none, waits until one is committed.
         let waiting = Waiting::new(4, 1000, 8);
-        let (first, second) = (waiting.place(2 << 20, rt.handle(), &metrics), waiting.place((1 << 20) + 1, rt.handle(), &metrics));
+        let waits = Arc::new(AtomicU64::new(0));
+        let place = {
+            let (handle, metrics, waiting, waits) = (rt.handle().clone(), metrics.clone(), waiting.clone(), waits.clone());
+            move |logged| waiting.place(logged, &handle, &metrics, &mut || _ = waits.fetch_add(1, Relaxed))
+        };
+        let (first, second) = (place(2 << 20), place((1 << 20) + 1));
         assert_eq!((metrics.uncommitted_batches.load(Relaxed), metrics.uncommitted_log_bytes.load(Relaxed)), (2, (3 << 20) + 1));
-        let (handle, metrics_there, waiting_there) = (rt.handle().clone(), metrics.clone(), waiting.clone());
-        let third = std::thread::spawn(move || drop(waiting_there.place(0, &handle, &metrics_there)));
+        let there = place.clone();
+        let third = std::thread::spawn(move || drop(there(0)));
         std::thread::sleep(Duration::from_millis(100));
         assert!(!third.is_finished(), "a third batch had a place with the log's share taken");
+        assert_eq!(waits.load(Relaxed), 1, "only who waits says so");
         drop(first);
         third.join().unwrap();
         drop(second);
@@ -4618,16 +5149,206 @@ pub(crate) mod tests {
         assert!(metrics.uncommitted_wait_ns.load(Relaxed) >= 50_000_000);
         // One with more of the log behind it than may wait at all is
         // written when nothing else waits.
-        drop(waiting.place(1 << 40, rt.handle(), &metrics));
+        drop(place(1 << 40));
         assert_eq!(metrics.uncommitted_log_bytes.load(Relaxed), 0);
         // The bytes kept of files that wait are counted up to the most and
         // not past it, and taken off when a file waits no longer.
         let one = waiting.keeps(600, &metrics).expect("room for 600 of 1000");
         assert!(waiting.keeps(600, &metrics).is_none());
+        // Nor any where the server holds as much as it may of all.
+        let held = crate::held::Held::new(1, metrics.clone(), || 2);
+        let (full, none) = (Waiting::new(1, 1000, 1), Arc::new(Metrics::default()));
+        full.held_to(&held);
+        assert!(full.keeps(1, &none).is_none() && none.uncommitted_kept_bytes.load(Relaxed) == 0);
         let other = waiting.keeps(400, &metrics).expect("room for 400 more");
         assert_eq!(metrics.uncommitted_kept_bytes.load(Relaxed), 1000);
         drop((one, other));
         assert_eq!(metrics.uncommitted_kept_bytes.load(Relaxed), 0);
+    }
+
+    /// A table leaves the other tables the last quarter of the room from the
+    /// first refusal of one of its files, before it is known to be refused,
+    /// and has all of it again once the store takes one.
+    #[test]
+    fn a_table_leaves_the_others_their_room_from_the_first_refusal_of_its_files() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let metrics = Arc::new(Metrics::default());
+        let waiting = Waiting::new(1 << 10, 0, 16);
+        let (store, _) = Sent::over(u64::MAX);
+        let (done, stored) = flume::unbounded();
+        let uploader = Arc::new(Uploader::new(rt.handle().clone(), Some(store), &UploadOptions::default(), metrics.clone(), done, waiting.clone()));
+        let one = arrow::array::RecordBatch::try_from_iter([("a", Arc::new(arrow::array::Int64Array::from(vec![1])) as arrow::array::ArrayRef)]).unwrap();
+        let metadata = crate::parquet_out::encode(&one, &parquet::file::properties::WriterProperties::new(), 0, Vec::new()).unwrap().metadata;
+        let job = FileJob {
+            relative_path: "data/0.parquet".to_string(),
+            bytes: Bytes::from(vec![0u8; 1 << 20]),
+            sidecar: None,
+            summary: None,
+            metadata,
+            rows: 1,
+            min_ts_ns: 0,
+            max_ts_ns: 0,
+            day: None,
+            tokens: BatchTokens::new(Vec::new(), 1, None),
+        };
+        // Twelve MiB of the other tables' files are on their way, and the
+        // store has refused one of the table's.
+        let others = waiting.on_their_way_for_tests(12);
+        uploader.refused().refused_once_for_tests();
+        assert!(!uploader.refused().is());
+        let handed = {
+            let uploader = uploader.clone();
+            std::thread::spawn(move || uploader.submit(job, &|_| {}, &mut || {}))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        let waited = !handed.is_finished();
+        uploader.refused().taken_for_tests();
+        handed.join().unwrap();
+        assert_eq!(stored.recv_timeout(Duration::from_secs(60)).expect("the table's file").relative_path, "data/0.parquet");
+        assert!(waited, "the table's file took the last quarter of the room");
+        drop(others);
+    }
+
+    /// Once the store takes a file of a table that it refused one of, the
+    /// table's files have all the room again, while others of them are
+    /// still on their way.
+    #[test]
+    fn a_table_has_all_the_room_again_once_the_store_takes_one_of_its_files() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let metrics = Arc::new(Metrics::default());
+        let waiting = Waiting::new(1 << 10, 0, 16);
+        let (store, _) = Sent::over(u64::MAX);
+        let (done, stored) = flume::unbounded();
+        let uploader = Arc::new(Uploader::new(rt.handle().clone(), Some(store), &UploadOptions::default(), metrics.clone(), done, waiting.clone()));
+        let one = arrow::array::RecordBatch::try_from_iter([("a", Arc::new(arrow::array::Int64Array::from(vec![1])) as arrow::array::ArrayRef)]).unwrap();
+        let metadata = crate::parquet_out::encode(&one, &parquet::file::properties::WriterProperties::new(), 0, Vec::new()).unwrap().metadata;
+        let job = FileJob {
+            relative_path: "data/0.parquet".to_string(),
+            bytes: Bytes::from(vec![0u8; 1 << 20]),
+            sidecar: None,
+            summary: None,
+            metadata,
+            rows: 1,
+            min_ts_ns: 0,
+            max_ts_ns: 0,
+            day: None,
+            tokens: BatchTokens::new(Vec::new(), 1, None),
+        };
+        // Twelve MiB of the other tables' files are on their way; the store
+        // refused two of the table's, and then took one.
+        let others = waiting.on_their_way_for_tests(12);
+        uploader.refused().refused_once_for_tests();
+        uploader.refused().refused_once_for_tests();
+        uploader.refused().taken_for_tests();
+        let handed = {
+            let uploader = uploader.clone();
+            std::thread::spawn(move || uploader.submit(job, &|_| {}, &mut || {}))
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        let went = handed.is_finished();
+        // So that nothing is left waiting, whatever it did.
+        uploader.refused().taken_for_tests();
+        handed.join().unwrap();
+        assert_eq!(stored.recv_timeout(Duration::from_secs(60)).expect("the table's file").relative_path, "data/0.parquet");
+        assert!(went, "the table's file waited for the last quarter of the room");
+        drop(others);
+    }
+
+    /// A table whose files the store refuses has as many of them waiting as
+    /// come, not as many as are sent at once; past a part of the room for
+    /// them its senders are told no more, and its workers leave the last
+    /// quarter to the other tables, whose files go as they went. Once the
+    /// store takes one, all of them go and its senders are told so again.
+    #[test]
+    fn a_table_whose_files_the_store_refuses_leaves_the_others_their_room() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let metrics = Arc::new(Metrics::default());
+        // Sixteen MiB of files may be on their way: four before a table
+        // that is refused is told no more, and twelve of such tables.
+        let waiting = Waiting::new(1 << 10, 0, 16);
+        let options = UploadOptions { max_in_flight: 2, ..Default::default() };
+        let table = |store: &Store| {
+            let (done, stored) = flume::unbounded();
+            (Arc::new(Uploader::new(rt.handle().clone(), Some(store.clone()), &options, metrics.clone(), done, waiting.clone())), stored)
+        };
+        let ((refusing, sent), (taking, _)) = (Sent::over(u64::MAX), Sent::over(u64::MAX));
+        let ((refused, theirs), (other, others)) = (table(&refusing), table(&taking));
+        let one = arrow::array::RecordBatch::try_from_iter([("a", Arc::new(arrow::array::Int64Array::from(vec![1])) as arrow::array::ArrayRef)]).unwrap();
+        let metadata = crate::parquet_out::encode(&one, &parquet::file::properties::WriterProperties::new(), 0, Vec::new()).unwrap().metadata;
+        let job = |n: usize| FileJob {
+            relative_path: format!("data/{n}.parquet"),
+            bytes: Bytes::from(vec![n as u8; 1 << 20]),
+            sidecar: None,
+            summary: None,
+            metadata: metadata.clone(),
+            rows: 1,
+            min_ts_ns: 0,
+            max_ts_ns: 0,
+            day: None,
+            tokens: BatchTokens::new(Vec::new(), 1, None),
+        };
+        let (aside, waits) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
+        let hand = |uploader: &Arc<Uploader>, files: std::ops::Range<usize>| {
+            let (uploader, jobs, aside, waits) = (uploader.clone(), files.map(&job).collect::<Vec<_>>(), aside.clone(), waits.clone());
+            std::thread::spawn(move || jobs.into_iter().for_each(|job| uploader.submit(job, &|begins| aside.lock().unwrap().push(begins), &mut || _ = waits.fetch_add(1, Relaxed))))
+        };
+        let within = |what: &str, is: &dyn Fn() -> bool| {
+            let began = Instant::now();
+            while !is() {
+                assert!(began.elapsed() < Duration::from_secs(60), "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        sent.refusing.store(true, Relaxed);
+        // Three files, where two are sent at once: a worker waits for none.
+        let handed = hand(&refused, 0..3);
+        within("a worker waits behind files that are refused", &|| handed.is_finished());
+        within("the table is not known to be refused", &|| refused.refused().is());
+        assert_eq!((metrics.tables_refused_by_store.load(Relaxed), other.refused().is()), (1, false));
+        // As many wait as may.
+        assert!(!refused.refused().no_more());
+        hand(&refused, 3..4).join().unwrap();
+        assert!(refused.refused().no_more() && !other.refused().no_more());
+        // Twelve of its files have room, and its worker is out of the count
+        // of those that hold rows while the thirteenth waits, which it says
+        // of that one only.
+        let before = waits.load(Relaxed);
+        let handed = hand(&refused, 4..13);
+        within("twelve files do not have room", &|| waiting.on_their_way() == 12);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!handed.is_finished() && waiting.on_their_way() == 12);
+        assert_eq!((aside.lock().unwrap().last(), waits.load(Relaxed)), (Some(&true), before + 1));
+        // The other table's go all the while, larger than what is left by
+        // the end of them.
+        hand(&other, 0..40).join().unwrap();
+        for _ in 0..40 {
+            others.recv_timeout(Duration::from_secs(60)).expect("the other table's file");
+        }
+        assert!(theirs.is_empty() && !handed.is_finished());
+        // The store takes them: every one is stored, once.
+        sent.refusing.store(false, Relaxed);
+        let mut stored: Vec<String> = (0..13).map(|_| theirs.recv_timeout(Duration::from_secs(60)).expect("a file that was refused").relative_path).collect();
+        handed.join().unwrap();
+        stored.sort();
+        let mut all: Vec<String> = (0..13).map(|n| format!("data/{n}.parquet")).collect();
+        all.sort();
+        assert_eq!(stored, all);
+        assert!(!refused.refused().is() && !refused.refused().no_more() && aside.lock().unwrap().last() == Some(&false));
+        assert_eq!((metrics.tables_refused_by_store.load(Relaxed), metrics.uploads_in_flight.load(Relaxed), waiting.on_their_way()), (0, 0, 0));
+        // A store that answers nothing at all is known by the worker that
+        // waits for one of the files it has: its later ones wait by
+        // themselves, and the worker for none.
+        sent.slow_ms.store(3_600_000, Relaxed);
+        sent.refusing.store(true, Relaxed);
+        let handed = hand(&refused, 13..17);
+        within("a worker waits behind files that are not answered for", &|| handed.is_finished());
+        assert!(refused.refused().is() && refused.refused().no_more() && sent.refused.load(Relaxed) > 0 && theirs.is_empty());
+        // Told never to, it is never told no more, however much waits.
+        let never = Refused::new("a table".into(), metrics.clone(), Waiting::new(1, 0, 16).refusing_at(Some(0)));
+        never.is.send_replace(true);
+        let _all = never.waiting.under_way.clone().try_acquire_many_owned(16).unwrap();
+        assert!(!never.no_more());
+        assert_eq!([None, Some(5), Some(100)].map(|mib| Waiting::new(1, 0, 16).refusing_at(mib).refused), [Some(4), Some(5), Some(16)]);
     }
 
     /// Files go to the store as many at once as their bytes have room for: a
@@ -4636,7 +5357,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn files_on_their_way_to_the_store_are_bounded_by_their_bytes() {
         let waiting = Waiting::new(4, 1000, 8);
-        let soon = |bytes: usize| tokio::time::timeout(Duration::from_millis(50), waiting.way(bytes));
+        let soon = |bytes: usize| tokio::time::timeout(Duration::from_millis(50), waiting.way(waiting.permits(bytes)));
         let (long, small) = (soon(7 << 20).await.unwrap(), soon(10).await.unwrap());
         assert!(soon(10).await.is_err());
         drop(small);

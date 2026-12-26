@@ -18,8 +18,8 @@ def cases(which):
         yield dict(B, back=3, days=2)
         yield dict(B, back=3, days=2, where="a resource's schema")
     if which == "all":  # each field of each kind of row over a part of them, and two fields over all
-        for sig in ("logs", "traces", "events", "gauge", "histogram", "exponential", "summary"):
-            for where in SAID + (OF_A_METRIC if sig not in ("logs", "traces", "events") else ()):
+        for sig in ("logs", "traces", "gauge", "histogram", "exponential", "summary"):
+            for where in SAID + (OF_A_METRIC if sig not in ("logs", "traces") else ()):
                 yield dict(B, signal=sig, where=where)
             for where in ("a scope's name", "a resource's schema"):
                 yield dict(B, signal=sig, where=where, apart=False, rows=100_000, share=0.5)

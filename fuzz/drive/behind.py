@@ -31,7 +31,7 @@ def plain(sig, requests, rows, size, words=False):
     """Requests of ordinary rows, each under a scope and a resource of its own, zipped as a sender does. `words`: of a few hundred words, and not of letters drawn at random."""
     key = (sig, requests, rows, size, words)
     if key not in MADE:
-        text = ("body", {"string_value": b"%s"}) if sig in ("logs", "events") else None
+        text = ("body", {"string_value": b"%s"}) if sig == "logs" else None
         rng = random.Random(size)
         pool, out = b" ".join(b"%s=%d" % (rng.choice(WORDS), rng.randrange(10 ** rng.randrange(1, 7))) for _ in range(200_000)) if words else os.urandom(1 << 20).hex().encode(), []
         for k in range(requests):
@@ -64,7 +64,7 @@ def fields(sig):
 def cases():
     """The first length behind the first plain rows for every field of every kind, before any other pair of them."""
     for size, rows, before in [(*LONG[0], PLAIN[0]), (*LONG[1], PLAIN[0]), (*LONG[0], PLAIN[2]), (*LONG[2], PLAIN[0]), (*LONG[3], PLAIN[0]), (*LONG[0], PLAIN[1]), (*LONG[1], PLAIN[2]), (*LONG[0], PLAIN[3])]:
-        for sig in ("logs", "traces", "gauge", "events"):
+        for sig in ("logs", "traces", "gauge"):
             for said in sorted(fields(sig), key=lambda s: len(s[1])):  # the plainest first: a name, a version, an address
                 yield {"kind": "once", "signal": sig, "said": [[*said, 1]], "size": size, "rows": rows, "times": 1, "behind": list(before)}
 
@@ -92,7 +92,7 @@ def attempt(args, name, port, w):
         run = base.make(name)
         late = ["--max-batch-age-secs", "120"] if part == "killed" else []
         by = args.log_by or args.programs if part == "killed" else args.programs
-        make = lambda programs, flags: base.Server(programs, f"{name}-s", port, run, limit=args.limit, flags=["--commit-interval-secs", "0.2", *flags, *(r.EVENTS if sig == "events" else [])], shape=r.SIGNALS[sig][2])
+        make = lambda programs, flags: base.Server(programs, f"{name}-s", port, run, limit=args.limit, flags=["--commit-interval-secs", "0.2", *flags], shape=r.SIGNALS[sig][2])
         server, what = make(by, late), {}
         seen[part] = what
         if not server.start(30):

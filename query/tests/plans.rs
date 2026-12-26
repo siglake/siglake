@@ -64,8 +64,11 @@ async fn table_of(dir: &std::path::Path, files: usize, rows: usize, row_groups: 
             b.span_id.push(&[]);
             b.flags.push(0);
             b.sev_num.push(9);
-            for text in [&mut b.sev_text, &mut b.service, &mut b.body, &mut b.res_schema_url, &mut b.scope_schema_url, &mut b.scope_name, &mut b.scope_version, &mut b.event_name] {
+            for text in [&mut b.sev_text, &mut b.body, &mut b.event_name] {
                 text.push(b"");
+            }
+            for said in [&mut b.service, &mut b.res_schema_url, &mut b.scope_schema_url, &mut b.scope_name, &mut b.scope_version] {
+                said.push(b"");
             }
             for (key, value) in keys(i) {
                 b.log_attrs.keys().push(key.as_bytes());

@@ -204,8 +204,6 @@ def attempt(args, name, port, w):
     for part in ("left alone", "killed") + (("a log of another build",) if args.log_by else ()):
         run = base.make(name)
         flags = ["--merge-quiet-secs", str(args.quiet)] + ([] if w.get("defaults") else ["--merge-fold-day-rows", "0", *(["--merge-old-after-secs", "1"] if w.get("due") == "old" else ["--merge-target-rows", str(late_of(w))])])
-        if w["signal"] == "events":
-            flags += r.EVENTS
         if w.get("scratch", "disk") == "disk":
             os.makedirs(f"{run}/scratch")
             flags += ["--scratch-dir", f"{run}/scratch"]
@@ -308,16 +306,7 @@ def attempt(args, name, port, w):
             what["GiB held"], what["GiB put by"] = round(watch.held / base.GIB, 2), round(watch.scratch / base.GIB, 2)
             if watch.scratch > args.scratch_most * base.GIB:
                 faults.append("more put by than its bound")
-            if server.program.alive() and w["signal"] == "events":  # a table no reader takes: what the server finds in it when it starts
-                server.program.signal(15)
-                server.program.process.wait(120)
-                there = None
-                if server.start(120):
-                    with open(f"{run}/server.log", errors="replace") as f:
-                        there = int(re.findall(r"at metadata version \d+, (\d+) rows", f.read())[-1])
-                if there != total:
-                    faults.append(f"{there} rows of {total} ({part})")
-            elif server.program.alive():
+            if server.program.alive():
                 have, long = rows_by_day(args, f"{name}-r", port + 1, server.table, w)
                 what["long"] = long
                 if isinstance(have, str):

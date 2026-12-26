@@ -1376,6 +1376,11 @@ pub fn set_small_group_rows(rows: usize) {
 
 static SCRATCH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
 
+/// The directory in its log's (`--wal-dir`) that a server puts by in where
+/// nobody named one ([`set_scratch`]). Its files have no names: no start
+/// takes it for a part of the log.
+pub const SCRATCH_IN_LOG: &str = "merge-scratch";
+
 /// Name the directory this process's merges put by what they cannot send
 /// yet ([`Streaming::scratch`]), or say that there is none. Counts when it
 /// is said before the first merge; without it the directory is one in the
@@ -1387,6 +1392,191 @@ pub fn set_scratch(dir: Option<std::path::PathBuf>) {
 
 pub(crate) fn scratch() -> Option<&'static std::path::Path> {
     SCRATCH.get_or_init(|| usable(std::env::temp_dir().join("siglake-scratch"))).as_deref()
+}
+
+/// What a server's log may come to on its disk, which what merges and folds
+/// put by there leaves it ([`room_beside`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Reserve {
+    /// The most bytes its rows not yet committed may have behind them
+    /// (`--max-uncommitted-mb`), and the count of what they have now.
+    pub most: u64,
+    /// What the log's disk had for it when the server started: what was
+    /// free there and what the log held. A sixteenth of it is kept besides.
+    pub start: u64,
+    /// The most bytes of requests the server holds before they wait
+    /// (`--max-segments`, as the server says it): the log's segments that
+    /// are in no batch yet, and so in no count, come to no more.
+    pub unplaced: u64,
+    /// What the workers' open batches may hold (`--batch-mb` for each):
+    /// the log behind them, and behind a batch that waits for its place, is
+    /// in no count either.
+    pub batches: u64,
+}
+
+/// A server's log on the disk that merges and folds put by on, where they
+/// share one ([`set_beside_log`]).
+struct BesideLog {
+    /// The file system of the log's directory.
+    device: u64,
+    reserve: Reserve,
+    metrics: std::sync::Arc<crate::metrics::Metrics>,
+}
+
+static BESIDE_LOG: std::sync::Mutex<Option<BesideLog>> = std::sync::Mutex::new(None);
+
+/// For the tests: directories taken to be beside a log, each with what
+/// [`BESIDE_LOG`] says of it, so that no other test's are.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+pub(crate) static BESIDE_LOG_FOR: std::sync::Mutex<Vec<(std::path::PathBuf, Reserve, std::sync::Arc<crate::metrics::Metrics>)>> = std::sync::Mutex::new(Vec::new());
+
+/// For the tests that look at what is given beside a log, which is the
+/// process's: one at a time.
+#[cfg(test)]
+pub(crate) static BESIDE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// What the merges and folds under way have been given of the room to put
+/// by beside a log ([`PutBy`]).
+static PUT_BY_GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Held from a look at the room to put by beside the log until what was
+/// taken of it is given ([`taking`]).
+static TAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Held while a merge or a fold looks at the room beside the log and is
+/// given what it takes of it, so that two do not both take the same room.
+pub(crate) fn taking() -> std::sync::MutexGuard<'static, ()> {
+    TAKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// For the tests: directories whose merges and folds wait this long
+/// between their look at the room and the giving of it.
+#[cfg(test)]
+pub(crate) static PAUSE_AFTER_LOOK: std::sync::Mutex<Vec<(std::path::PathBuf, std::time::Duration)>> = std::sync::Mutex::new(Vec::new());
+
+/// For the tests: the wait a merge or a fold that looked at the room in
+/// `dir` makes before it is given its part, where one was said.
+#[cfg(test)]
+pub(crate) fn pause_after_look(dir: &std::path::Path) {
+    let pause = PAUSE_AFTER_LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(paused, _)| dir.starts_with(paused)).map(|(_, pause)| *pause);
+    if let Some(pause) = pause {
+        std::thread::sleep(pause);
+    }
+}
+
+/// Say that this process's log is in `log` and may come to what `reserve`
+/// says. What merges and folds put by on the same file system then leaves
+/// the log its room ([`room_to_put_by`]): a log that cannot be written to
+/// ends the server.
+pub fn set_beside_log(log: &std::path::Path, reserve: Reserve, metrics: std::sync::Arc<crate::metrics::Metrics>) {
+    if let Some(device) = device_of(log) {
+        *BESIDE_LOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(BesideLog { device, reserve, metrics });
+    }
+}
+
+/// For the tests: no log is beside what this process puts by any more, as
+/// before [`set_beside_log`].
+#[cfg(test)]
+pub(crate) fn no_log_beside() {
+    *BESIDE_LOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// The file system `dir` is on: that of the nearest directory above it that
+/// is there.
+fn device_of(dir: &std::path::Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    dir.ancestors().find_map(|dir| std::fs::metadata(dir).ok()).map(|meta| meta.dev())
+}
+
+/// Where `dir` is on the file system of the server's log: what the log may
+/// come to there, and the server's counts.
+pub(crate) fn beside_log(dir: &std::path::Path) -> Option<(Reserve, std::sync::Arc<crate::metrics::Metrics>)> {
+    #[cfg(test)]
+    if let Some((_, reserve, metrics)) = BESIDE_LOG_FOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(beside, ..)| dir.starts_with(beside)) {
+        return Some((*reserve, metrics.clone()));
+    }
+    let beside = BESIDE_LOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let log = beside.as_ref()?;
+    (device_of(dir) == Some(log.device)).then(|| (log.reserve, log.metrics.clone()))
+}
+
+/// The room a log that may come to `reserve` and has `now` bytes behind
+/// rows not yet committed leaves what is put by on its disk, `free` bytes
+/// of it free, where merges and folds under way were given `given` of it:
+/// what is free, less what the log may still come to, less what was given.
+/// The log may still come to its most less what it has; and, in no count,
+/// for its segments in no batch yet what the server holds of requests or a
+/// sixteenth of what the disk had for the log at the start, whichever is
+/// more, and what the workers' open batches hold.
+fn room_beside(reserve: Reserve, free: u64, now: u64, given: u64) -> u64 {
+    free.saturating_sub(reserve.most.saturating_sub(now) + reserve.unplaced.max(reserve.start / 16) + reserve.batches).saturating_sub(given)
+}
+
+/// What may be put by in `dir` now: where it is on the file system of the
+/// server's log, what [`room_beside`] leaves; elsewhere, what is free there.
+/// None where that cannot be told.
+pub(crate) fn room_to_put_by(dir: &std::path::Path) -> Option<u64> {
+    let (_, free) = crate::wal::disk(dir)?;
+    match beside_log(dir) {
+        Some((reserve, metrics)) => Some(room_beside(reserve, free, metrics.uncommitted_log_bytes.load(std::sync::atomic::Ordering::Relaxed), PUT_BY_GIVEN.load(std::sync::atomic::Ordering::Relaxed))),
+        None => Some(free),
+    }
+}
+
+/// Room given to a merge or a fold to put by in beside the log, until it
+/// ends.
+pub(crate) struct PutBy(u64);
+
+impl PutBy {
+    /// `bytes` of it, where `dir` is beside the log; none needed elsewhere.
+    pub(crate) fn given(dir: &std::path::Path, bytes: u64) -> PutBy {
+        match beside_log(dir) {
+            Some(_) => {
+                PUT_BY_GIVEN.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                PutBy(bytes)
+            }
+            None => PutBy(0),
+        }
+    }
+}
+
+#[cfg(test)]
+impl PutBy {
+    /// What it was given.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Drop for PutBy {
+    fn drop(&mut self) {
+        PUT_BY_GIVEN.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Where a merge whose index sections come to `bytes` at the most puts
+/// them by: in `scratch`, with room given for them there, where there is
+/// that room; or in memory where there is not, beside the log, counted.
+fn put_by_for(scratch: Option<&std::path::Path>, bytes: u64) -> (Option<&std::path::Path>, Option<PutBy>) {
+    let Some(dir) = scratch else { return (None, None) };
+    let _taking = taking();
+    let room = room_to_put_by(dir);
+    #[cfg(test)]
+    pause_after_look(dir);
+    match (room, beside_log(dir)) {
+        (Some(room), Some((_, metrics))) if room < bytes => {
+            if metrics.merges_put_by_in_memory.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                eprintln!(
+                    "a merge holds in memory what it would have put by in {}: the {} MiB it may need there are more than the disk has beside what the server's log may come to (siglake_merges_put_by_in_memory counts such merges; --scratch-dir on another disk leaves the log its own)",
+                    dir.display(),
+                    bytes >> 20
+                );
+            }
+            (None, None)
+        }
+        _ => (Some(dir), Some(PutBy::given(dir, bytes))),
+    }
 }
 
 /// `dir` if a file can be made in it. If not there is no such place, and
@@ -1576,11 +1766,14 @@ impl Streaming {
     /// sources': the parts of the merged one being filled, waiting and on
     /// their way; of each source all of a small one, and of a larger one
     /// what is at hand and on its way of its four sections, taken as a
-    /// quarter of the index each; and, with nowhere to put them by, the
-    /// sections of the merged index that wait their turn, which are under
-    /// half of it. The buckets of a source's keys are read the same way,
-    /// before its sections and in steps no longer than theirs, and the
-    /// merged file's keys are put by and let go before a section waits.
+    /// quarter of the index each; and the sections of the merged index that
+    /// wait their turn, which are under half of it, wherever they are put
+    /// by: counted as nothing where they were put by on a disk, they ended a
+    /// server of one worker in 3 GiB sent rows that do not compress, which
+    /// went on with them counted. The buckets of a source's keys are read
+    /// the same way, before its sections and in steps no longer than theirs,
+    /// and the merged file's keys are put by and let go before a section
+    /// waits.
     pub(crate) fn index_held_bytes(&self, sources: impl Iterator<Item = u64>) -> u64 {
         let (least, most) = self.index_step_bytes;
         let (mut ahead, mut all) = (0u64, 0u64);
@@ -1590,7 +1783,7 @@ impl Streaming {
             all += size;
         }
         let sent = if all > 0 { (self.index_uploads as u64 + 2) * self.index_upload_bytes as u64 } else { 0 };
-        sent + ahead + if self.scratch.is_some() { 0 } else { all / 2 }
+        sent + ahead + all / 2
     }
 }
 
@@ -2190,7 +2383,9 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
     let (data_key, index_key) = (store.key(&data_path), store.key(&index_path));
 
     let (starts, from): (Vec<(usize, usize)>, Vec<PartFrom>) = parts_of(store, &opened, how.part_bytes)?.into_iter().map(|part| ((part.source, part.group), part.from)).unzip();
-    // An index of every row, or none.
+    // An index of every row, or none. What of the merged one is put by is
+    // no more than the sources' indexes are.
+    let index_bytes: u64 = opened.iter().filter_map(|s| s.file.index.as_ref().map(|index| index.size)).sum();
     let indexes: Option<Vec<(Arc<str>, IndexAt, u64)>> = opened.iter_mut().map(|s| s.index.take().map(|index| (index_of(&s.file), index, s.file.rows))).collect();
     let (footers, paths): (Vec<ParquetMetaData>, Vec<String>) = opened.into_iter().map(|s| (s.footer, s.file.path)).unzip();
 
@@ -2215,6 +2410,9 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
         let sent = match indexes {
             Some(mut indexes) => {
                 let heads = indexes.iter_mut().map(|(named, at, rows)| Head::of(named, at, *rows, &of_store, &runtime, step)).collect::<Result<Vec<_>>>()?;
+                // Beside the server's log only where that leaves the log its
+                // room: held until the index is sent.
+                let (scratch, _given) = put_by_for(scratch, index_bytes);
                 Some(send_merged_index(heads, shape, Box::new(Stopping { to: Ending(PartSink::new(index_upload_bytes, index_tx, of_index)), stopped: index_stopped }), scratch)?)
             }
             None => None,
@@ -2418,8 +2616,8 @@ fn merged_index(heads: &[Head<'_>], shape: Shape) -> Result<(Vec<u8>, u64)> {
 /// directory for such, and memory where they have none.
 enum KeysTape {
     Held(crate::keys::Held),
-    Writing(std::io::BufWriter<std::fs::File>),
-    Reading(std::io::BufReader<std::fs::File>),
+    Writing(std::io::BufWriter<index::ScratchFile>),
+    Reading(std::io::BufReader<index::ScratchFile>),
     /// Between the two, and after a failure.
     Lost,
 }
@@ -3157,6 +3355,149 @@ fn write_none(column: &mut parquet::file::writer::SerializedColumnWriter<'_>, ro
     Ok(())
 }
 
+/// The columns whose strings a writer keeps once in each row group, however
+/// often the rows say them, and ends a row group for
+/// ([`crate::parquet_out::Groups::of`]): what a resource and a scope say, and
+/// what a metric does of its points ([`crate::batch::SaidCol`]).
+const KEPT: [&[&str]; 11] = [
+    &[crate::batch::col::RESOURCE_ATTRIBUTES, "key_value", "key"],
+    &[crate::batch::col::RESOURCE_ATTRIBUTES, "key_value", "value"],
+    &[crate::batch::col::SCOPE_ATTRIBUTES, "key_value", "key"],
+    &[crate::batch::col::SCOPE_ATTRIBUTES, "key_value", "value"],
+    &[crate::batch::col::SERVICE_NAME],
+    &[crate::batch::col::RESOURCE_SCHEMA_URL],
+    &[crate::batch::col::SCOPE_SCHEMA_URL],
+    &[crate::batch::col::SCOPE_NAME],
+    &[crate::batch::col::SCOPE_VERSION],
+    &[crate::points::col::METRIC_DESCRIPTION],
+    &[crate::points::col::METRIC_UNIT],
+];
+
+/// The most bytes of strings that a row group a merge puts together keeps
+/// once of a column: what a writer lets one keep where its rows say too
+/// little again within less.
+const LONGEST_KEPT: u64 = (8 << 20) * crate::parquet_out::LONGER as u64;
+
+/// Of a source's row group, each of [`KEPT`] that it does keep once: where it
+/// is among the columns, and its bytes unpacked, which its strings are no more
+/// than. Not one that says them in full, or each about once.
+fn kept_once(footer: &ParquetMetaData, group: usize) -> [Option<(usize, u64)>; KEPT.len()] {
+    let columns = footer.row_group(group).columns();
+    let mut kept = [None; KEPT.len()];
+    for (at, in_full) in room::held(footer, group, |column| KEPT.iter().any(|path| path[0] == column)) {
+        let Some(which) = KEPT.iter().position(|path| columns[at].column_path().parts() == *path) else { continue };
+        let unpacked = columns[at].uncompressed_size().max(0) as u64;
+        if in_full.is_some_and(|in_full| in_full >= crate::parquet_out::REPEATED as u64 * unpacked) {
+            kept[which] = Some((at, unpacked));
+        }
+    }
+    kept
+}
+
+/// What the row group being put together keeps once of each of [`KEPT`].
+///
+/// A dictionary past its limit is given up, and the strings after it are
+/// written each in its row. The writer ended its row groups before that
+/// ([`crate::parquet_out::Groups::of`]), and a merge that puts them together
+/// again undid it: 1,000 pods with 10,000 bytes of their own each were files
+/// of 9.5 MB and a merged one of 240. So it ends one where the next would
+/// have it keep more than one may: the strings that both have are kept once,
+/// and there are never more row groups than there were.
+#[derive(Default)]
+struct Once {
+    /// Whether each of the sources' row groups is of a row group that may
+    /// come to keep more than it may: of any other nothing is looked at.
+    looked: Vec<bool>,
+    /// For each row group looked at, by the last of the sources' row groups
+    /// it is put together of: how many times it may be ended at the most
+    /// ([`Once::ends_most`]).
+    ends: Vec<(usize, usize)>,
+    /// The most bytes a dictionary may be: what is let mostly, or more where
+    /// a source's is longer already.
+    most: u64,
+    /// The strings met, their bytes, and how many of those are of long ones.
+    met: [HashSet<u64>; KEPT.len()],
+    bytes: [u64; KEPT.len()],
+    long: [u64; KEPT.len()],
+}
+
+impl Once {
+    fn of(footers: &[&ParquetMetaData], layout: &Layout, most: usize) -> Once {
+        let kept = footers.iter().flat_map(|f| (0..f.num_row_groups()).map(|g| kept_once(f, g)));
+        let kept: Vec<_> = kept.zip(&layout.again).map(|(kept, again)| if *again { kept } else { [None; KEPT.len()] }).collect();
+        let longest = kept.iter().flatten().flatten().map(|&(_, bytes)| bytes).max().unwrap_or(0);
+        let mut once = Once { looked: vec![false; kept.len()], most: longest.max(most as u64), ..Once::default() };
+        let mut begins = 0;
+        for end in (0..kept.len()).filter(|&i| layout.ends[i]) {
+            let all = |column: usize| kept[begins..=end].iter().filter_map(|kept| kept[column]).map(|(_, bytes)| bytes).sum::<u64>();
+            let may = end > begins && (0..KEPT.len()).any(|column| all(column) >= once.most);
+            once.looked[begins..=end].fill(may);
+            if may {
+                once.ends.push((end, Once::ends_most((0..KEPT.len()).map(all), once.most).min(end - begins)));
+            }
+            begins = end + 1;
+        }
+        once
+    }
+
+    /// How many times a row group put together of sources whose columns
+    /// keep `all` bytes once, summed source by source, may be ended at the
+    /// most, where each is ended before a source whose strings new to it
+    /// come to `most` with its own ([`Once::ends_before`]). Those of each
+    /// end are of the sources since the end before it and of the one it
+    /// ends before, so a source's bytes are in two of them at the most:
+    /// a column is the cause of no more ends than twice its bytes are
+    /// `most`. Sources that keep the same strings keep them once in the
+    /// row group, and end it no more than they would alone; counted by
+    /// their bytes, as this does, they may be counted more.
+    fn ends_most(all: impl Iterator<Item = u64>, most: u64) -> usize {
+        all.map(|bytes| (bytes.saturating_mul(2) / most.max(1)) as usize).sum()
+    }
+
+    /// Takes in what the sources' `i`th row group keeps once, the `group`th
+    /// of its file. Says whether the one being put together is to end before
+    /// it, which then begins the next.
+    fn ends_before(&mut self, i: usize, footer: &ParquetMetaData, group: usize, window: &Window) -> Result<bool> {
+        if !self.looked.get(i).is_some_and(|looked| *looked) {
+            return Ok(false);
+        }
+        let mut ends = false;
+        let mut kept: [Vec<(u64, u64)>; KEPT.len()] = Default::default();
+        for (column, at) in kept_once(footer, group).into_iter().enumerate().filter_map(|(column, kept)| Some((column, kept?.0))) {
+            kept[column] = room::kept_once(Arc::new(window.view()), footer, group, at)?.iter().map(|string| (hash_of(string), string.len() as u64 + 4)).collect();
+            let more = |least: u64| kept[column].iter().filter(|(string, bytes)| *bytes >= least && !self.met[column].contains(string)).map(|(_, bytes)| bytes).sum::<u64>();
+            let (all, long) = (self.bytes[column] + more(0), self.long[column] + more(crate::parquet_out::LONG as u64));
+            // Names and ids, however many, are little when they are written
+            // in full, and pack well: they are, as a writer does.
+            ends |= self.bytes[column] > 0 && all >= self.most && long >= all / 2;
+        }
+        if ends {
+            self.ended();
+        }
+        for (column, strings) in kept.into_iter().enumerate() {
+            for (string, bytes) in strings {
+                if self.met[column].insert(string) {
+                    self.bytes[column] += bytes;
+                    self.long[column] += if bytes >= crate::parquet_out::LONG as u64 { bytes } else { 0 };
+                }
+            }
+        }
+        Ok(ends)
+    }
+
+    /// The row group ended.
+    fn ended(&mut self) {
+        (self.met, self.bytes, self.long) = Default::default();
+    }
+}
+
+fn hash_of(string: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write(string);
+    hasher.finish()
+}
+
 /// What a merge makes of its sources' row groups, in their order.
 struct Layout {
     /// Those written again: a small one beside a small one ([`Together`]).
@@ -3169,6 +3510,9 @@ struct Layout {
     /// The merged file's row groups of few rows and few stored bytes
     /// ([`Together::most`]).
     small: usize,
+    /// Whether the row group that each source's row group ends is one of
+    /// those.
+    small_at: Vec<bool>,
 }
 
 impl Layout {
@@ -3178,7 +3522,10 @@ impl Layout {
         let stored: Vec<u64> = footers.iter().flat_map(|f| f.row_groups()).map(|g| g.compressed_size().max(0) as u64).collect();
         // And what the widest column of each is once it is read.
         let held_read: Vec<u64> = footers.iter().flat_map(|f| (0..f.num_row_groups()).map(|g| room::widest_read(f, g).unwrap_or(u64::MAX))).collect();
-        let small = |i: usize| rows[i] < together.small_rows && stored[i] < together.small_bytes && held_read[i] <= together.held / 2;
+        // One that keeps once more than any row group is let is copied: put
+        // beside others it would keep more, or be written in full.
+        let long: Vec<bool> = footers.iter().flat_map(|f| (0..f.num_row_groups()).map(|g| kept_once(f, g).iter().flatten().any(|&(_, bytes)| bytes > LONGEST_KEPT))).collect();
+        let small = |i: usize| rows[i] < together.small_rows && stored[i] < together.small_bytes && held_read[i] <= together.held / 2 && !long[i];
         let again: Vec<bool> = (0..rows.len()).map(|i| small(i) && ((i > 0 && small(i - 1)) || (i + 1 < rows.len() && small(i + 1)))).collect();
         // The rows written again that follow each row group with none copied
         // between, and their stored bytes.
@@ -3186,7 +3533,7 @@ impl Layout {
         for i in (0..rows.len().saturating_sub(1)).rev() {
             left[i] = if again[i + 1] { (rows[i + 1] + left[i + 1].0, stored[i + 1] + left[i + 1].1) } else { (0, 0) };
         }
-        let mut layout = Layout { ends: vec![true; rows.len()], again, small: 0 };
+        let mut layout = Layout { ends: vec![true; rows.len()], again, small: 0, small_at: vec![false; rows.len()] };
         // The rows of the row group being put together, the stored bytes its
         // sources' had, and those of them that the rows read at one time may
         // lie in, once the next one's are beside them.
@@ -3211,12 +3558,31 @@ impl Layout {
                 layout.ends[i] = left_rows == 0 || wide || (full && !left_is_small);
             }
             if layout.ends[i] {
-                layout.small += usize::from(held < FEW_ROWS && held_bytes < SMALL_GROUP_BYTES);
+                layout.small_at[i] = held < FEW_ROWS && held_bytes < SMALL_GROUP_BYTES;
+                layout.small += usize::from(layout.small_at[i]);
                 (held, held_bytes) = (0, 0);
                 near.clear();
             }
         }
         layout
+    }
+
+    /// The small row groups a merge of `footers` may write at the most: the
+    /// layout's, where a row group put together of several that [`Once`] may
+    /// end counts as one more for each time it may be ended, each part
+    /// counted small ([`Once::ends_most`]). That is what the bound of
+    /// [`Together::most`] counts, before anything is written: counted as
+    /// the layout has them, files of more than the bound were made, and
+    /// none of them was named full. Counted as one for each of the sources'
+    /// row groups, a merge of sources that all say the same long strings,
+    /// which make one row group, was named full of them.
+    fn small_at_most(footers: &[&ParquetMetaData], together: Together) -> usize {
+        let layout = Layout::of(footers, together);
+        if !layout.again.contains(&true) {
+            return layout.small;
+        }
+        let once = Once::of(footers, &layout, crate::parquet_out::ParquetOptions::default().dictionary_page_bytes);
+        once.ends.iter().fold(layout.small, |small, &(end, ends)| small + ends + 1 - usize::from(layout.small_at[end]))
     }
 }
 
@@ -3252,7 +3618,7 @@ impl std::error::Error for Crowded {}
 /// by no merge again, or that source has: and then the source is none that a
 /// merge made, which would have been full, and what is made of it is one.
 fn is_full_of(footers: &[&ParquetMetaData], together: Together) -> Result<bool> {
-    let small = Layout::of(footers, together).small;
+    let small = Layout::small_at_most(footers, together);
     if small <= together.most || footers.len() == 1 {
         return Ok(small >= together.most / 2);
     }
@@ -3262,7 +3628,7 @@ fn is_full_of(footers: &[&ParquetMetaData], together: Together) -> Result<bool> 
     for (at, footer) in footers.iter().enumerate() {
         let more = own(footer);
         if at > begins && most + more > together.most {
-            most = Layout::of(&footers[begins..at], together).small;
+            most = Layout::small_at_most(&footers[begins..at], together);
             if most + more > together.most {
                 files.push(at - begins);
                 (begins, most) = (at, 0);
@@ -3280,6 +3646,17 @@ thread_local! {
     static READ_AT_ONCE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Ends the row group that was put together of several, written by `columns`.
+fn end_together<W: Write + Send>(writer: &mut SerializedFileWriter<W>, copies: &mut Copies, schema: &arrow::datatypes::Schema, mut columns: Vec<ArrowColumnWriter>) -> Result<()> {
+    copies.end(schema, &mut columns)?;
+    let mut row_group = writer.next_row_group()?;
+    for column in columns {
+        column.close()?.append_to_row_group(&mut row_group)?;
+    }
+    row_group.close()?;
+    Ok(())
+}
+
 /// Write to `out` one Parquet file holding the row groups of every source,
 /// in order, from the part of its file that `part` gives for a source's
 /// row group: their column chunks copied as they are, but for the small
@@ -3291,14 +3668,16 @@ thread_local! {
 fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&str], shape: Shape, together: Together, copying: Copying, part: &mut dyn FnMut(usize, usize) -> Result<Arc<Window>>) -> Result<(ParquetMetaData, u64)> {
     let first = *footers.first().context("nothing to merge")?;
     // Which of the row groups are written again, and which are put together.
-    let Layout { again, ends, .. } = Layout::of(footers, together);
+    let layout = Layout::of(footers, together);
+    let (again, ends) = (&layout.again, &layout.ends);
+    let mut once = Once::default();
     // The file's columns: its sources', and one for the copy of the short
     // attributes where a source has one, where the rows written again were
     // found to be due one ([`Copying::Given`]), and where the footers tell
     // it: never for the asking of a process told to make no copies.
     let with_copy = match copying {
         Copying::None => false,
-        Copying::Found => copy_told(footers, shape, &again),
+        Copying::Found => copy_told(footers, shape, again),
         Copying::Given => true,
     };
     let joined = Joined::of(footers, paths, shape, with_copy)?;
@@ -3320,6 +3699,11 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
             let mut properties = crate::parquet_out::writer_properties_builder(&options, shape)?;
             if let Some(column) = first.row_groups().first().and_then(|g| g.columns().first()) {
                 properties = properties.set_compression(column.compression());
+            }
+            // One is as long as a source's is, or as one mostly may be.
+            once = Once::of(footers, &layout, options.dictionary_page_bytes);
+            for path in KEPT {
+                properties = properties.set_column_dictionary_page_size_limit(parquet::schema::types::ColumnPath::from(path.iter().map(|part| part.to_string()).collect::<Vec<_>>()), once.most as usize);
             }
             properties.build()
         }
@@ -3346,6 +3730,13 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
             // group it is written to.
             let fits = room::fits_of(|| window.view(), footer, g);
             if again[i] {
+                // What the rows before it keep once and what it does may be
+                // more than one row group keeps.
+                if once.ends_before(i, footer, g, &window)? {
+                    if let (Some(columns), Some((_, schema))) = (open.take(), &encoders) {
+                        end_together(&mut writer, &mut copies, schema, columns)?;
+                    }
+                }
                 if readers[s].is_none() {
                     readers[s] = Some(ArrowReaderMetadata::try_new(Arc::new(ParquetMetaData::clone(footer)), ArrowReaderOptions::new()).with_context(|| format!("read the columns of {}", paths[s]))?);
                 }
@@ -3386,13 +3777,8 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
                 again_rows += group.num_rows() as u64;
                 long.push((writer.flushed_row_groups().len(), fits));
                 if ends[i] {
-                    let mut columns = open.take().context("no row group to end")?;
-                    copies.end(schema, &mut columns)?;
-                    let mut row_group = writer.next_row_group()?;
-                    for column in columns {
-                        column.close()?.append_to_row_group(&mut row_group)?;
-                    }
-                    row_group.close()?;
+                    end_together(&mut writer, &mut copies, schema, open.take().context("no row group to end")?)?;
+                    once.ended();
                 }
             } else {
                 long.push((writer.flushed_row_groups().len(), fits));
@@ -5115,31 +5501,6 @@ pub(crate) mod tests {
         RecordBatch::try_new(std::sync::Arc::new(Schema::new(fields)), columns).unwrap()
     }
 
-    /// `batch` with the strings of its resource's and its scope's maps kept
-    /// once each and an entry the numbers of its two, as a decoder that
-    /// notes sources hands them on.
-    fn strings_kept_once(batch: &RecordBatch) -> RecordBatch {
-        use arrow::array::{Array, ArrayRef, MapArray, StructArray};
-        use arrow::datatypes::{DataType, Field, Fields, Schema};
-        use std::sync::Arc;
-        let kept = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
-        let mut fields: Vec<Arc<Field>> = batch.schema().fields().iter().cloned().collect();
-        let mut columns = batch.columns().to_vec();
-        for name in [col::RESOURCE_ATTRIBUTES, col::SCOPE_ATTRIBUTES] {
-            let at = batch.schema().index_of(name).unwrap();
-            let map = batch.column(at).as_map();
-            let DataType::Map(entries, sorted) = map.data_type() else { unreachable!() };
-            let DataType::Struct(of) = entries.data_type() else { unreachable!() };
-            let of: Fields = of.iter().map(|field| Arc::new(field.as_ref().clone().with_data_type(kept.clone()))).collect();
-            let strings: Vec<ArrayRef> = [map.keys(), map.values()].into_iter().map(|array| arrow::compute::cast(array, &kept).unwrap()).collect();
-            let entries = Arc::new(entries.as_ref().clone().with_data_type(DataType::Struct(of.clone())));
-            let column = MapArray::new(entries, map.offsets().clone(), StructArray::new(of, strings, None), None, *sorted);
-            fields[at] = Arc::new(fields[at].as_ref().clone().with_data_type(column.data_type().clone()));
-            columns[at] = Arc::new(column);
-        }
-        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
-    }
-
     /// Checks that the index file of `batches`, each the rows of one file a
     /// worker wrote, finds every row of every attribute: under a term or
     /// under a key, by how many rows of its batch hold it. Returns how many
@@ -5210,7 +5571,7 @@ pub(crate) mod tests {
         assert!(terms_of(all.index.as_deref().unwrap()).contains_key(&term("log_attributes", "empty", "")));
         assert_eq!(index::Attributes::Resource.maps(Shape::Traces).len(), 2);
         assert_eq!(index::Attributes::All.maps(Shape::Metrics).len(), 3);
-        assert!(index::Attributes::None.maps(Shape::Otel).is_empty() && index::Attributes::All.maps(Shape::Events).is_empty());
+        assert!(index::Attributes::None.maps(Shape::Otel).is_empty());
     }
 
     #[test]
@@ -5237,7 +5598,7 @@ pub(crate) mod tests {
         // data is the same file.
         for repeating in [true, false] {
             let noted = sources_noted(&batches[0], repeating);
-            let files: Vec<Source> = [noted.clone(), strings_kept_once(&noted)].iter().map(|batch| source(batch, set)).collect();
+            let files: Vec<Source> = [noted.clone(), crate::parquet_out::said_once(&noted, 0).unwrap()].iter().map(|batch| source(batch, set)).collect();
             for noted in &files {
                 assert_eq!(check_attributes(noted.index.as_deref().unwrap(), &batches[..1], Shape::Otel), check_attributes(sources[0].index.as_deref().unwrap(), &batches[..1], Shape::Otel));
                 assert_eq!(noted.data.len(), sources[0].data.len());
@@ -6882,6 +7243,7 @@ pub(crate) mod tests {
     /// that are read at one time can be held.
     #[test]
     fn small_row_groups_are_put_together_as_far_as_their_rows_can_be_read() {
+        use crate::room::tests::{attribute, message, saying};
         let source = |whose: &[u8], long, rows| source(&crate::room::tests::said_by_resources(Shape::Otel, whose, long, rows), "");
         let read = |data: &Bytes, footer: &ParquetMetaData| -> usize {
             let at_once = (0..footer.num_row_groups()).map(|g| room::rows_at_once(footer, g, |_| true, room::READ_ROWS)).min().unwrap();
@@ -6906,14 +7268,49 @@ pub(crate) mod tests {
         assert_eq!(build_as(&sources, Shape::Otel, Together::default()).unwrap().again_rows, 800);
 
         // Each value is once in the row group, as its source has it, as far as
-        // a dictionary is let be (8 MiB), and in full from there on.
-        for (letters, most) in [(b"abcdefg".as_slice(), 8 << 20), (b"abcdefghij", 1_000 << 20)] {
+        // a dictionary is let be (8 MiB), and it ends there: at the eighth of
+        // a megabyte and what counts them, though not where the next has one
+        // that is there already.
+        for (letters, ends) in [(b"abcdefg".as_slice(), vec![700]), (b"abcdefghij", vec![700, 300]), (b"abcdefgabc", vec![1_000]), (b"abcdefgabh", vec![900, 100])] {
             let sources: Vec<Source> = letters.iter().map(|letter| source(&[*letter], 1 << 20, 100)).collect();
             let built = build_as(&sources, Shape::Otel, Together::default()).unwrap();
-            let rows = 100 * letters.len();
-            assert_eq!((groups(&built), read(&built.data, &built.metadata)), (vec![rows as i64], rows));
-            let unpacked = built.metadata.row_group(0).total_byte_size();
-            assert!(unpacked < most, "{unpacked} bytes");
+            assert_eq!((groups(&built), read(&built.data, &built.metadata), built.again_rows), (ends, 100 * letters.len(), 100 * letters.len() as u64));
+            for group in built.metadata.row_groups() {
+                assert!(group.total_byte_size() < 8 << 20, "{} bytes", group.total_byte_size());
+            }
+        }
+        // So is what else is said once for many rows, each in its column.
+        let word = |letter: u8| crate::room::tests::text(&[letter].repeat(1 << 20));
+        let says: [(&str, usize, &dyn Fn(u8) -> Vec<u8>); 4] = [
+            (col::SERVICE_NAME, 1, &|letter| message(&[(1, &message(&[(1, &attribute(b"service.name", &word(letter)))]))])),
+            (col::RESOURCE_SCHEMA_URL, 1, &|letter| message(&[(3, &[letter].repeat(1 << 20))])),
+            (col::SCOPE_NAME, 2, &|letter| message(&[(1, &word(letter))])),
+            (col::SCOPE_VERSION, 2, &|letter| message(&[(1, &message(&[(2, &[letter].repeat(1 << 20))]))])),
+        ];
+        for (column, whose, says) in says {
+            let sources: Vec<Source> = b"abcdefghij".map(|letter| {
+                let (said, mut around) = (says(letter), [&[][..]; 4]);
+                around[whose] = &said;
+                let mut rows = crate::otlp::Rows::new(Shape::Otel);
+                rows.note_sources();
+                rows.decode(&saying(Shape::Otel, &around, 100, &[]));
+                self::source(&rows.finish().0, "")
+            }).into();
+            let built = build_as(&sources, Shape::Otel, Together::default()).unwrap();
+            assert_eq!(groups(&built), [700, 300], "{column}");
+            assert!(built.data.len() < 1 << 20, "{column}: {} bytes", built.data.len());
+        }
+        // One that keeps more than any row group is let is copied, and a
+        // longer one than is mostly let has as long a one made beside it.
+        let props = |mib: usize| writer_properties(&ParquetOptions { dictionary_page_bytes: mib << 20, ..ParquetOptions::default() }, Shape::Otel).unwrap();
+        let keeping = |letters: std::ops::Range<u8>, mib| {
+            let batch = crate::room::tests::said_by_resources(Shape::Otel, &letters.collect::<Vec<u8>>(), 1 << 20, 10);
+            Source { data: encode(&batch, &props(mib), 0, Vec::new()).unwrap().bytes, ..self::source(&batch, "") }
+        };
+        for (first, made, again) in [(b'A'..b'A' + 33, vec![330, 40], 40), (b'A'..b'A' + 12, vec![120, 40], 160)] {
+            let sources = [keeping(first, 64), keeping(b'a'..b'a' + 2, 64), keeping(b'c'..b'c' + 2, 64)];
+            let built = build_as(&sources, Shape::Otel, Together::default()).unwrap();
+            assert_eq!((groups(&built), built.again_rows), (made, again));
         }
 
         // It is the rows read at one time that are looked at, and not the
@@ -6935,6 +7332,220 @@ pub(crate) mod tests {
             let whole: Vec<Arc<Window>> = few.iter().map(|source| Arc::new(Window::whole(source.data.clone()))).collect();
             let (_, again) = splice_into(Vec::new(), &footers, &["a", "b"], Shape::Otel, Together::default(), Copying::None, &mut |source, _| Ok(whole[source].clone())).unwrap();
             assert_eq!(again, if says { 200 } else { 0 });
+        }
+    }
+
+    /// A row group that a merge puts together ends for what it keeps once
+    /// where that is long strings, and not for names and ids.
+    #[test]
+    fn a_row_group_put_together_ends_for_the_long_strings_it_keeps_once() {
+        for (long, ends) in [(600, true), (400, false)] {
+            // 13 letters each, and 1,000 bytes a row group may keep.
+            let sources = [b"abcdefghijklm", b"nopqrstuvwxyz"].map(|letters| source(&crate::room::tests::said_by_resources(Shape::Otel, letters, long, 100), ""));
+            let footers = sources.each_ref().map(|source| footer_of(&source.data, "").unwrap());
+            let footers: Vec<&ParquetMetaData> = footers.iter().collect();
+            let layout = Layout::of(&footers, Together::default());
+            assert_eq!((&layout.again, &layout.ends), (&vec![true; 2], &vec![false, true]));
+            let mut once = Once::of(&footers, &layout, 1_000);
+            assert_eq!(once.looked, [true; 2]);
+            let mut before = |i: usize| once.ends_before(i, footers[i], 0, &Window::whole(sources[i].data.clone())).unwrap();
+            assert_eq!([before(0), before(1)], [false, ends], "{long}");
+            assert_eq!(once.bytes[1], (if ends { 13 } else { 26 }) * (long as u64 + 4));
+            // What has room for all of it is not looked at.
+            assert_eq!(Once::of(&footers, &layout, 1 << 20).looked, [false; 2]);
+        }
+    }
+
+    /// A merge counts the small row groups it may write: one put together of
+    /// several that keep long strings once may end before each of them
+    /// ([`Once`]), and the bound of a file and the name of a full one count
+    /// it as as many.
+    #[test]
+    fn a_merge_counts_the_row_groups_that_it_may_write() {
+        // Two strings of 4.2 MB a source, none of another's: together more
+        // than one row group keeps.
+        let sources: Vec<Source> = (0..4u8).map(|n| source(&crate::room::tests::said_by_resources(Shape::Otel, &[b'a' + 2 * n, b'b' + 2 * n], 4_200_000, 5), "")).collect();
+        let footers: Vec<ParquetMetaData> = sources.iter().map(|source| footer_of(&source.data, "").unwrap()).collect();
+        let footers: Vec<&ParquetMetaData> = footers.iter().collect();
+        let now = Together { most: 4, ..Together::default() };
+        assert_eq!((Layout::of(&footers, now).small, Layout::small_at_most(&footers, now)), (1, 4));
+        // As many are written, and the file is one that is full.
+        let built = build_as(&sources, Shape::Otel, now).unwrap();
+        assert_eq!(built.metadata.row_groups().iter().map(|g| g.num_rows()).collect::<Vec<_>>(), [10; 4]);
+        assert!(built.full);
+        // Past the bound the sources go to two files.
+        let fewer = Together { most: 3, ..now };
+        assert_eq!(is_full_of(&footers, fewer).map_err(|err| err.downcast::<Crowded>().unwrap().0), Err(vec![3, 1]));
+    }
+
+    /// What is put by on the disk of the server's log leaves the log the
+    /// room it may still come to, and a sixteenth of the disk besides; what
+    /// merges and folds under way were given of it is not given again.
+    #[test]
+    fn what_is_put_by_beside_the_log_leaves_the_log_its_room() {
+        let _alone = BESIDE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        use std::sync::atomic::Ordering::Relaxed;
+        const GIB: u64 = 1 << 30;
+        // 16 GiB had for the log at the start, 6 free: the log may come to 8
+        // and has 7; 1 is given.
+        let reserve = Reserve { most: 8 * GIB, start: 16 * GIB, ..Reserve::default() };
+        assert_eq!(room_beside(reserve, 6 * GIB, 7 * GIB, GIB), 3 * GIB);
+        // With the log as far from its most as there is free, nothing.
+        assert_eq!(room_beside(reserve, 6 * GIB, 3 * GIB, 0), 0);
+        assert_eq!(room_beside(reserve, 12 * GIB, 0, 0), 3 * GIB);
+        // A directory beside a log whose most is more than the disk has
+        // free: a merge holds in memory what it would have put by there,
+        // and is counted, once for each.
+        let dir = std::env::temp_dir().join(format!("siglake-beside-log-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, free) = crate::wal::disk(&dir).unwrap();
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        BESIDE_LOG_FOR.lock().unwrap().push((dir.clone(), Reserve { most: free + disk, start: disk, ..Reserve::default() }, metrics.clone()));
+        assert_eq!(room_to_put_by(&dir), Some(0));
+        for n in 1..=2 {
+            let (at, given) = put_by_for(Some(&dir), 1 << 20);
+            assert!(at.is_none() && given.is_none());
+            assert_eq!(metrics.merges_put_by_in_memory.load(Relaxed), n);
+        }
+        // Where the log has all it may have, the room is the free less a
+        // sixteenth, and what one merge is given is not the next's.
+        metrics.uncommitted_log_bytes.store(free + disk, Relaxed);
+        let room = room_to_put_by(&dir).unwrap();
+        assert!(room > 0, "{room} of {free}");
+        let (at, given) = put_by_for(Some(&dir), room / 2);
+        assert_eq!((at, PUT_BY_GIVEN.load(Relaxed)), (Some(dir.as_path()), room / 2));
+        drop(given);
+        assert_eq!(PUT_BY_GIVEN.load(Relaxed), 0);
+        assert_eq!(metrics.merges_put_by_in_memory.load(Relaxed), 2);
+        // A directory that is not beside the log has what is free.
+        let elsewhere = std::env::temp_dir().join(format!("siglake-beside-none-{}", uuid::Uuid::now_v7().simple()));
+        assert!(put_by_for(Some(&elsewhere), u64::MAX).0.is_some());
+        BESIDE_LOG_FOR.lock().unwrap().retain(|(beside, ..)| beside != &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The log's segments that are in no batch yet come to what the server
+    /// holds of requests before they wait (`--max-segments`), which may be
+    /// more than a sixteenth of its disk: the room keeps whichever is more.
+    #[test]
+    fn the_log_keeps_room_for_its_segments_in_no_batch_by_what_the_server_holds_of_requests() {
+        let _alone = BESIDE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        use std::sync::atomic::Ordering::Relaxed;
+        const MIB: u64 = 1 << 20;
+        // A disk of 16 GiB, 15,120 MiB free, the log's most 8,000 MiB and
+        // none of it had: with 1,280 MiB of requests before they wait, a
+        // sixteenth (1,024 MiB) is less.
+        let reserve = Reserve { most: 8_000 * MIB, start: 16_384 * MIB, unplaced: 1_280 * MIB, batches: 0 };
+        assert_eq!(room_beside(reserve, 15_120 * MIB, 0, 0), (15_120 - 8_000 - 1_280) * MIB);
+        // With 512 MiB of requests, the sixteenth is more.
+        assert_eq!(room_beside(Reserve { unplaced: 512 * MIB, ..reserve }, 15_120 * MIB, 0, 0), (15_120 - 8_000 - 1_024) * MIB);
+        // The same where the log is said to be beside a directory: the
+        // room there is less by what the requests are past a sixteenth.
+        let dir = std::env::temp_dir().join(format!("siglake-beside-unplaced-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, free) = crate::wal::disk(&dir).unwrap();
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let most = free / 4;
+        metrics.uncommitted_log_bytes.store(most, Relaxed);
+        BESIDE_LOG_FOR.lock().unwrap().push((dir.clone(), Reserve { most, start: disk, unplaced: disk / 8, batches: 0 }, metrics.clone()));
+        let room = room_to_put_by(&dir).unwrap();
+        // What is free may change between the two looks, by a little, and
+        // what other tests' merges are given makes the room less still.
+        let (_, free) = crate::wal::disk(&dir).unwrap();
+        let wanted = free.saturating_sub(disk / 8);
+        assert!(room <= wanted + 64 * MIB, "{room} for {wanted}: the requests' room was not kept");
+        BESIDE_LOG_FOR.lock().unwrap().retain(|(beside, ..)| beside != &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The sixteenth the room keeps is of what the log's disk had for it at
+    /// the start, not of the disk: on a disk that other data fills, a
+    /// sixteenth of the disk may be most of what is free.
+    #[test]
+    fn the_log_keeps_a_sixteenth_of_what_its_disk_had_for_it_at_the_start() {
+        let _alone = BESIDE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        const MIB: u64 = 1 << 20;
+        // 4,096 MiB free and nothing of the log's at the start: 256 kept.
+        let reserve = Reserve { start: 4_096 * MIB, ..Reserve::default() };
+        assert_eq!(room_beside(reserve, 4_096 * MIB, 0, 0), 3_840 * MIB);
+        // A directory beside a log that had a quarter of what is free at
+        // the start: the room is less by a sixteenth of that, not of the disk.
+        let dir = std::env::temp_dir().join(format!("siglake-beside-start-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, free) = crate::wal::disk(&dir).unwrap();
+        let start = free / 4;
+        assert!(disk / 16 > start / 16 + 256 * MIB, "{disk} {free}: the disk is too full for this test");
+        BESIDE_LOG_FOR.lock().unwrap().push((dir.clone(), Reserve { start, ..Reserve::default() }, Arc::new(crate::metrics::Metrics::default())));
+        let room = room_to_put_by(&dir).unwrap();
+        // What is free may change between the two looks, by a little.
+        let (_, free) = crate::wal::disk(&dir).unwrap();
+        let wanted = free - start / 16;
+        assert!(room + 64 * MIB >= wanted, "{room} for {wanted}: a sixteenth of the disk ({}) was kept", disk / 16);
+        BESIDE_LOG_FOR.lock().unwrap().retain(|(beside, ..)| beside != &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The log behind the workers' open batches, and behind a batch that
+    /// waits for its place, is in no count: the room keeps what the batches
+    /// may hold, besides the requests in no batch yet.
+    #[test]
+    fn the_log_keeps_room_for_what_its_workers_open_batches_may_hold() {
+        const MIB: u64 = 1 << 20;
+        let reserve = Reserve { batches: 2_336 * MIB, ..Reserve::default() };
+        assert_eq!(room_beside(reserve, 8_192 * MIB, 0, 0), (8_192 - 2_336) * MIB);
+        // As well as the requests, not whichever is more.
+        assert_eq!(room_beside(Reserve { unplaced: 1_280 * MIB, ..reserve }, 8_192 * MIB, 0, 0), (8_192 - 2_336 - 1_280) * MIB);
+    }
+
+    /// Two merges that look at the room beside the log at once do not both
+    /// take what only one of them may: the second looks once the first has
+    /// been given its part.
+    #[test]
+    fn two_merges_do_not_both_take_the_room_beside_the_log_that_one_may() {
+        let _alone = BESIDE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!("siglake-beside-two-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        BESIDE_LOG_FOR.lock().unwrap().push((dir.clone(), Reserve::default(), metrics.clone()));
+        PAUSE_AFTER_LOOK.lock().unwrap().push((dir.clone(), std::time::Duration::from_millis(300)));
+        let room = room_to_put_by(&dir).unwrap();
+        assert!(room > 1 << 20, "{room}");
+        let bytes = room / 10 * 6;
+        let on_disk: Vec<bool> = std::thread::scope(|scope| {
+            let takes: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let (at, given) = put_by_for(Some(&dir), bytes);
+                        // Held until both have taken theirs.
+                        std::thread::sleep(std::time::Duration::from_millis(700));
+                        drop(given);
+                        at.is_some()
+                    })
+                })
+                .collect();
+            takes.into_iter().map(|take| take.join().unwrap()).collect()
+        });
+        assert!(on_disk.iter().filter(|&&on| on).count() <= 1, "{on_disk:?}: both took {bytes} of {room}");
+        PAUSE_AFTER_LOOK.lock().unwrap().retain(|(paused, _)| paused != &dir);
+        BESIDE_LOG_FOR.lock().unwrap().retain(|(beside, ..)| beside != &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Sources that all say the same long strings keep them once in the row
+    /// group they are put together in, and end it at no source: a merge of
+    /// so many of them that their bytes, counted for each, would be a row
+    /// group each is one file of one row group, and is not named full.
+    #[test]
+    fn a_merge_of_sources_that_say_the_same_long_strings_is_one_row_group_and_not_full() {
+        for (n, counted) in [(520usize, 3usize), (1_100, 5)] {
+            let sources: Vec<Source> = (0..n).map(|_| source(&crate::room::tests::said_by_resources(Shape::Otel, b"ab", 8_200, 5), "")).collect();
+            let footers: Vec<ParquetMetaData> = sources.iter().map(|source| footer_of(&source.data, "").unwrap()).collect();
+            let footers: Vec<&ParquetMetaData> = footers.iter().collect();
+            let now = Together::default();
+            assert_eq!((Layout::of(&footers, now).small, Layout::small_at_most(&footers, now)), (1, counted), "{n}");
+            assert_eq!(is_full_of(&footers, now).map_err(|err| format!("{err:#}")), Ok(false), "{n}");
+            let built = build_as(&sources, Shape::Otel, now).unwrap();
+            assert_eq!((built.metadata.num_row_groups(), built.metadata.file_metadata().num_rows(), built.full), (1, 10 * n as i64, false), "{n}");
         }
     }
 
@@ -7146,13 +7757,19 @@ pub(crate) mod tests {
         let held = Streaming::default().held_bytes();
         assert_eq!(held, 160 << 20);
         let sent = 48 << 20;
-        assert_eq!(crate::merger::need_of(&task), held + sent + 20);
+        // And what waits its turn, wherever it is put by.
+        let waits = |all: u64| all / 2;
+        assert_eq!(crate::merger::need_of(&task), held + sent + 20 + waits(20));
         let task = Task { manifests: Vec::new(), outputs: vec![vec![file(100, Some(20)), file(50, None)], vec![file(7, Some(3))]], old: true, fold: false, bound: false };
-        assert_eq!(crate::merger::need_of(&task), 2 * (held + sent) + 23);
-        // With nowhere to put them by, the sections that wait are held.
+        assert_eq!(crate::merger::need_of(&task), 2 * (held + sent) + 23 + waits(20) + waits(3));
+        // With nowhere to put them by, the sections that wait are held, and
+        // where they are put by they are counted as much, on a disk too.
         let holding = Streaming { scratch: None, ..Streaming::default() };
         assert_eq!(holding.index_held_bytes([20 << 20, 5 << 20].into_iter()), sent + 12 * ((20 << 20) / 64) + 12 * (256 << 10) + (25 << 20) / 2);
-        assert_eq!(Streaming::default().index_held_bytes([700 << 20].into_iter()), sent + (48 << 20));
+        for dir in ["/", "/dev/shm"].map(std::path::Path::new) {
+            let put_by = Streaming { scratch: Some(dir), ..Streaming::default() };
+            assert_eq!(put_by.index_held_bytes([700 << 20].into_iter()), sent + (48 << 20) + (350 << 20), "{}", dir.display());
+        }
     }
 
     /// A merge that reads its sources from the store and finds their rows

@@ -66,16 +66,11 @@ if url:
     out["time_buckets"] = len(counted)
     out["time_bucket_hours"] = width // 3_600_000_000_000
 
-    schema = next(s for s in metadata["schemas"] if s["schema-id"] == metadata["current-schema-id"])
-    if any(f["name"] == "raw" for f in schema["fields"]):
-        # siglake 0.5's events table.
-        columns = {"host": "host", "source": "source", "sourcetype": "sourcetype", "index": '"index"'}
-    else:
-        columns = {
-            "service_name": "service_name",
-            "severity_text": "severity_text",
-            "host.name": "resource_attributes['host.name']",
-        }
+    columns = {
+        "service_name": "service_name",
+        "severity_text": "severity_text",
+        "host.name": "resource_attributes['host.name']",
+    }
     dropped = set(agg["dropped_group_columns"])
     ok, detail = True, {}
     for name, expr in columns.items():

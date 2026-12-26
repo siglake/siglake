@@ -33,7 +33,6 @@ SIGNALS = {
     "histogram": ("ExportMetricsServiceRequest", ["resource_metrics", "scope_metrics", "metrics", "histogram", "data_points"], "metrics", "/v1/metrics"),
     "exponential": ("ExportMetricsServiceRequest", ["resource_metrics", "scope_metrics", "metrics", "exponential_histogram", "data_points"], "metrics", "/v1/metrics"),
     "summary": ("ExportMetricsServiceRequest", ["resource_metrics", "scope_metrics", "metrics", "summary", "data_points"], "metrics", "/v1/metrics"),
-    "events": ("ExportLogsServiceRequest", ["resource_logs", "scope_logs", "log_records"], "events", "/v1/logs"),
 }
 MESSAGES = {}
 MOST_ROWS, MOST_BODY, MOST_PLAIN = 1 << 20, 10 << 20, 256 << 20
@@ -205,8 +204,6 @@ LONG = {  # the column that gives a value sent once back, where the documents na
 
 
 def longest(sig, level, path):
-    if sig == "events":
-        return None
     if path == ["schema_url"]:
         return "resource_schema_url" if level == 1 else "scope_schema_url" if level == 2 else None
     if level == 1 and path[0] == "resource" or level == 2 and path[0] == "scope":
@@ -374,8 +371,6 @@ def read_back(programs, name, port, table, case, want, limit, seen):
     sig, w = case.what["signal"], case.what
     faults = []
     kind = {"traces": "--traces-table", "metrics": "--metrics-table"}.get(SIGNALS[sig][2])
-    if sig == "events":
-        return []
     reader = base.Reader(programs, f"{name}-r", port, {} if kind else {"logs": table}, limit=limit, flags=[kind, f"logs={table}"] if kind else [], log=f"{base.ROOT}/{name}/reader.log")
 
     def ask(sql):
@@ -440,8 +435,6 @@ def plan(rng):
         at = levels(sig)
         own = SIGNALS[sig][1]
         first = 0 if sig in ("logs", "traces", "gauge") else 3
-        if sig == "events":
-            first = 1
         for level in range(1, len(at) - 1):
             if sig in ("histogram", "exponential", "summary") and level < 4:
                 continue
@@ -659,18 +652,12 @@ def smaller(args, what, fault, most=9):
     return what
 
 
-# A build before 1.0.2 has to be told what a table of events can have; one that knows it by itself is asked with its defaults.
-EVENTS = [] if os.environ.get("SIGLAKE_FUZZ_EVENTS") == "defaults" else ["--order", "time", "--index", "none"]
-
-
 def flags_of(sig, times=1):
-    return ["--commit-interval-secs", "0.1", "--max-batch-age-secs", "0.5"] + (["--merge-factor", "2"] if times > 1 else []) + (EVENTS if sig == "events" else [])
+    return ["--commit-interval-secs", "0.1", "--max-batch-age-secs", "0.5"] + (["--merge-factor", "2"] if times > 1 else [])
 
 
 def counted(programs, name, port, table, sig):
-    """The rows a reader finds. None for a table it does not read."""
-    if sig == "events":
-        return None
+    """The rows a reader finds."""
     kind = {"traces": "--traces-table", "metrics": "--metrics-table"}.get(SIGNALS[sig][2])
     reader = base.Reader(programs, name, port, {} if kind else {"logs": table}, limit="6G", flags=[kind, f"logs={table}"] if kind else [])
     a = reader.ask("select count(*) as n from logs", seconds=60, whole=True)

@@ -61,6 +61,25 @@
   some 760 MB of a row, and `string_agg` or `array_agg` of more than about 1
   GiB of texts on one of 8 GiB ("A step that is about to make more than the
   reader has memory for", below).
+- **A server that writes the events table of siglake 0.5 is not moved as it
+  is** (`--shape events`): this release neither reads nor writes one. Stop it
+  once its log is empty, and give the new one a location for a table of logs
+  and a log of its own ("The events table of siglake 0.5", below).
+- **An ingest server told nothing is held to less**: what it holds in memory
+  to three quarters of what the process may use, less 16 MiB for each worker
+  (`--ingest-memory-mb`), and its log to half of what the log's disk has for
+  it at the start, where it was half of the disk's size
+  (`--max-uncommitted-mb`). With memory to spare the first costs rows: 13 in
+  100 fewer a second of one table with eight workers in 16 GiB. Where other
+  data shares the log's disk, the second may answer 429 sooner while commits
+  cannot be made ("What an ingest server holds is counted in one place" and
+  "Told nothing, a server's log is bounded", below).
+- **What an ingest server's merges set aside is on the disk of its log**, and
+  no longer in the system's place for temporary files, unless `--scratch-dir`
+  says where. A small log's disk under many workers has no room for it, and
+  merges then hold it in memory: name a `--scratch-dir` on another disk there
+  ("A server with a log puts what its merges set aside on the disk of its
+  log", below).
 
 ### New
 
@@ -552,6 +571,114 @@
   that fault in, and it is not known whether they change once it is mended.
   "What a reader holds" in docs/running.md has every figure, for which readers
   the two are to be tried, and what they cost.
+- **A server with a log puts what its merges set aside on the disk of its
+  log.** A merge puts parts of an index by on a scratch disk
+  (`--scratch-dir`), and in every release until now a server not told where
+  put them in the system's place for temporary files. Where that is held in
+  memory, as `/tmp` is on many systems and in many containers, it is memory
+  the container is charged for, and the server counted none of it: one of four
+  workers in 3 GiB, sent long stack traces as fast as it took them (two tables
+  of logs and one of traces), was ended after 64.5 s. Now `siglake ingest`
+  with a log puts them in `merge-scratch` in the log's directory (`--wal-dir`)
+  unless told otherwise. The same load went on for its three minutes twice, at
+  2,304 and 2,337 MiB, and so did three tables of logs, traces and metrics of
+  mixed kinds, at 2,308 MiB both times. What a merge puts by there is counted
+  as memory all the same, as where it is held in memory. Folds put by there
+  too: up to 8 GiB, or half of that disk where that is less
+  (`--merge-fold-room-mib`). What merges and folds put by on the log's disk
+  leaves the log the room it may still come to, and for its segments in no
+  batch yet what the server holds of requests before they wait (the MiB it
+  says for `--max-segments`) or a sixteenth of what the disk had for the log
+  at the start, whichever is more, and what the workers' open batches may hold
+  (`--batch-mb` for each): a log that cannot be written ends the server. A
+  merge that would need more there holds it in memory, counted in the new
+  `siglake_merges_put_by_in_memory`, and a fold takes three quarters of what
+  is left at the most, or waits. The room is less by all the log may still
+  come to, so it is merges of large indexes that are held in memory, and long
+  before the log is full: on a log's disk of 16 GiB the first was after about
+  a minute, when some 1,100 MiB of the log's 7,559 were behind rows not yet
+  committed. Those take the process past its target: in 4 GiB, its log on a
+  disk of 4 GiB, the load below held 3,683 to 3,837 MiB for a target of 2,944,
+  three times of three, and every row was there once. On a log's disk of 16
+  GiB, five tables sent rows of 2,400 bytes as fast as they were taken, their
+  late rows folded, and one table's commits refused for 300 s: the log came to
+  its bound, the disk to 8,243 MiB used at the most of the 15,120 it had, 22
+  merges held in memory what they would have put by, the process 12,387 MiB at
+  the most for a target of 12,160, and every row was there once. A
+  `--max-uncommitted-mb` at or past what that disk has free leaves them no
+  room there at all; what it is told nothing is in the next entry. A small
+  disk under many workers leaves them none either: what is kept for the
+  batches is the most they may hold, `--batch-mb` for each worker (told
+  nothing, 512 MiB, or a seventh of the memory for each worker where that is
+  less). With the defaults merges and folds have no room where the log's disk
+  had no more for it at the start than twice the batches and the requests
+  together: for sixteen workers in 48 GiB 7,008 and 1,536 MiB, so 17,088 MiB;
+  and with three processors or more, of 3.5 GiB of memory or more each, 1,216
+  MiB for each processor. Every merge that puts parts by then holds them in
+  memory, and every fold waits, for as long as the server runs, unless other
+  data makes way on that disk. With those sixteen workers and the log on an
+  empty disk of 16 GiB, the same five tables, one table's commits refused for
+  60 s, had 41 merges of 41 held in memory, the process 33,452 MiB at the most
+  for a target of 36,608; with nothing kept for the batches and half of the
+  disk's size for the log it was 4 of 35, and 30,726 MiB; every row was there
+  once both times. On the disk of 4 GiB above the batches of eight workers are
+  584 MiB, and 20 merges were held in memory each time, where with nothing
+  kept for them it was 4 (one run). What gives merges and folds room is
+  `--scratch-dir` on another disk, or a log's disk with room to spare.
+  **Open:** the log behind open batches is not counted, so the most it could
+  be is kept in its place. The compactor, and a server without a log, put them
+  where they did; `--scratch-dir none` holds them in memory.
+- **Told nothing, a server's log is bounded by half of what its disk has for
+  it at the start, not by half of the disk's size.** In 1.0.2 and before,
+  `--max-uncommitted-mb` told nothing was half of the size of the log's disk,
+  whatever else was on it. Where other data fills that disk past half, that is
+  more than is free: while commits were refused the log could fill the disk
+  before any request was answered 429, and a log that cannot be written ends
+  the server. On a disk of 16 GiB filled to 74% by other data (4,148 MiB free,
+  the bound 7,977 MiB), three tables sent rows as fast as they were taken and
+  one table's commits were refused: the log filled the disk 20 s into the
+  refusal and the server ended. Now the bound told nothing is half of what is
+  free on the log's disk when the server starts and of what the log's
+  directory holds already (but for what merges put by in it), and the line at
+  the start says the three figures ("may have 2074 MiB of the log behind them:
+  half of the 4148 MiB its disk has for it, 4148 free and 0 of the log's
+  own"). On the same disk and load the log came to that bound and requests
+  were answered 429, at least 1,372 MiB of the disk stayed free, the server
+  lived and every row was there once. What merges and folds leave the log on
+  its disk keeps a sixteenth of that same figure, not of the size: on a disk
+  of 256 GiB filled to 74% by other data, the load of five tables above held 2
+  merges in memory where half of the size held 94, the first after about six
+  minutes with some 11 GiB of the log behind rows not yet committed, and a
+  thousand million rows of a hard log corpus none where half of the size held
+  45; every row was there each time. On the 16 GiB disk 23 merges were held in
+  memory. This changes the bound of a server whose log shares its disk with
+  other data; on a disk of its own it is a little less than it was, by what
+  the file system keeps for itself (7,559 MiB on a disk of 16 GiB, where half
+  of the size is 7,977). **So while commits cannot be made a server that is
+  told nothing may answer 429 sooner than 1.0.2 did.** That release took rows
+  until half of the disk's size was behind rows not yet committed, where the
+  disk had as much free: on a disk of 1,000 GB with 550 free at the start and
+  nothing in the log, 500 GB, and now it is 275. To go on for longer through
+  an outage, tell `--max-uncommitted-mb` more, but less than the log's disk
+  will have free; merges and folds have that much less room beside the log.
+  The figure is taken at the start and does not follow what other data does
+  afterwards: where that may grow, give the log a disk of its own, or tell
+  `--max-uncommitted-mb` under half of what will be free. Neither by itself
+  keeps merges from holding in memory what they would have put by: that takes
+  a `--scratch-dir` on another disk, or a log's disk with room to spare (the
+  entry before). A bound that is told stays as told.
+- **A server that is told to stop says what it waits for, and begins no
+  merge.** A stop waits for the merge a table has under way, which takes
+  seconds and for rows whose words are mostly their own minutes, and in
+  every release until now nothing in the log said so: a server that was
+  told to stop and did not was taken for one that hangs. The table's
+  committer also planned once more after its last commit, so a stop could
+  begin the merge it then waited for. Now none is begun from the moment the
+  server is told; what it would have taken is planned again when the table is
+  next open. A stop that takes more than two seconds says what it waits for,
+  then and every ten seconds, a table that waits for its merges says so by
+  name and when they have ended, and the log ends with how long the stop
+  took ("Stopping and starting again" in docs/running.md).
 
 ### Fixed
 
@@ -756,6 +883,160 @@
   given way on it, and nothing else woke that. With 64 spare threads on a full
   machine 23 of 81 questions waited so, and now none of 262. The setting stays
   off unless it is given. 1.0.2 has it.
+- **A table whose files the store refuses no longer holds up the server's
+  other tables.** Files that a store refuses are tried until it takes them.
+  In every release until now they kept the places of the uploads, the
+  table's workers waited behind them with rows in hand, its requests filled
+  the memory for requests, and the clock that closes a thread's log segments
+  waited for its full queue. Two tables sent 40,000 records a second each
+  beside one that was sent as many as the server took came to 4,800 a second
+  each within a minute of the third's files being refused. Where a store pushed
+  back for one table's prefix alone (503), its uploads also had the turns the
+  bucket's uploads take then, for as long as each try goes on, and the others
+  had no file stored for half a minute at a time.
+  Now a table of which the store has taken nothing for five seconds is told
+  apart: its requests are answered 429 once files of a quarter of
+  `--max-uploads-mb` wait for the store (`--refused-uploads-mb`; 0 never to),
+  its uploads have turns of their own, and no table's log segments wait for
+  another's. From the first file of it that the store refuses, its workers
+  leave the last quarter of that room to the others. When the store takes
+  files again, all that was taken is committed, once ("When the store fails"
+  in docs/running.md). New in `/metrics`: `siglake_tables_refused_by_store`
+  and `siglake_refused_store`. **Open:** several tables refused at once still
+  take some of the others' pace. With ten tables of twelve refused for 90 s,
+  four workers in 8 GiB, the other two, sent 40,000 records a second each,
+  were answered 36,324 and 36,368 a second, never more than 5 s without new
+  rows; with five of seven, refused for 60 s, 37,949 and 38,082. A larger
+  room holds it, for memory: with `--max-uploads-mb 3072`, ten of twelve
+  refused, the two were answered 39,787 a second each, and the server held
+  7,538 MiB at the most, for 6,752 by default; five of seven, 39,877 each,
+  and 7,599 MiB for 6,306. And one
+  refused table sent rows that do not compress may still stall the others:
+  with eight workers in 8 GiB, once in four runs, the other two had no new
+  row for 50 s; told `--ingest-memory-mb 4096`, half of the memory, they went
+  on at their pace twice of two.
+- **What an ingest server holds is counted in one place, and its batches end
+  sooner where that is as much as it may hold.** In every release until now the
+  requests that wait, each table's batches, the files on their way to the store
+  and the merges were each held to a number of its own, and nothing held them
+  together. In a container of 3 GiB a server of one worker was ended by the
+  kernel 2 s after logs, traces and metrics were sent to it at full pace
+  together, and after 49 s of one busy table with twenty quiet ones beside it.
+  Now `--ingest-memory-mb` counts them together: three quarters of the memory
+  the process may use, less 16 MiB for each worker, unless told, and 0 for no
+  such bound. Where they come to more, a batch ends sooner, one waits for
+  another to be written, no more workers join for a table that has one, no file
+  is kept in memory for its merge, and a merge waits for up to ten seconds
+  for room, and then goes ahead: the number is a target, which the batches
+  give way to, and not a bound on the process. Told 2,288 MiB in 8 GiB, a
+  server of one worker sent rows of letters held 3.3 to 4.3 GiB of its own.
+  The allocator's own is counted with it, and given back while memory is
+  short; so is what merges put by where `--scratch-dir` is in memory, as `/tmp` is on
+  many systems, which a container is charged for and nothing counted. Both
+  loads go on for as long as they are sent (two minutes here), with one, two,
+  four and sixteen workers in the 3 GiB, and every row is there once ("An
+  ingest server in a small container" in docs/running.md). **Open:** loads
+  that a server in 3 GiB is still ended by at the default: rows of 900 letters
+  at random, which do not compress, with one, two, four and sixteen workers,
+  within a second; text of base64 with two workers, once of two; and 200
+  tables sent a request a second each, as 1.0.2 is, also in 6 GiB. And the
+  log such a load leaves may end the server again at each start, as it ends
+  1.0.2: what a start reads back is in no count. Of three such logs, of
+  twelve and of 200 tables, two ended a server started on them in the same
+  3 GiB, after 0.49 and 1.24 s, and the third came up, once, 36 MiB under
+  its limit; in 4 GiB each came up, every row there once after 10.1 to
+  10.9 s, at 3,424 to 3,559 MiB ("What a start holds" in docs/running.md).
+  `--ingest-memory-mb 1536` (half of the memory) holds all but the last with
+  one, two and four workers, and 1024 (a third) the letters with sixteen, at
+  some cost to ordinary rows: 115,919, 153,274 and 152,874 rows a second of
+  logs, traces and metrics with two workers, for 153,893, 264,211 and 273,486,
+  and 172,079 of one busy table, for 188,010. Very many tables are spread over
+  servers (`--max-tables`): 60 went on in 3 GiB, 100 did not. And the bound
+  costs where there is memory to spare: eight workers in 16 GiB took one
+  table at 1,166,051 to 1,183,095 rows a second, where 1.0.2 took 1,346,816
+  to 1,367,381 (13 in 100 less); told `--ingest-memory-mb 0`, 1,347,296.
+  And 0 gives up the bound for all: each part of ingest is held only to its
+  own, as in 1.0.2, and in 3 GiB two workers told 0 were ended after 3.3 s
+  by logs, traces and metrics sent together, and after 95.5 s by one busy
+  table beside twenty quiet ones (1.0.2 after 1.0 and 47.5 s). New in
+  `/metrics`:
+  `siglake_memory_short`, `siglake_batches_held_bytes`,
+  `siglake_batches_cut_by_memory`, `siglake_batches_waiting`,
+  `siglake_batches_waited_ns`, `siglake_merge_need_bytes` and
+  `siglake_memory_given_back`.
+- **A merge, and a fold of late rows, says once what its sources say once.**
+  1.0.2 ends a row group of a batch's file where the different values of a
+  resource's or a scope's attributes fill a dictionary, and so says a long
+  value of each of many pods once in it. A merge put such row groups together
+  again until they were as many rows as a row group may be, and what came
+  after the first 8 MiB was written in every row, in this and every release
+  before: a million rows of 10,000 pods with 8,000 bytes each were 39.4 bytes
+  of file a row as they were taken and 88.8 once merged. Now a merge ends a
+  row group where the next of its sources' would have it keep more than that,
+  so a merged file has no more row groups than its sources had, and a fold
+  writes its files as a batch's are ("A request that is more than one file" in
+  docs/running.md). What reads many rows of such a file takes 0.4 to 0.7 of
+  the time, or as much; a busy reader asked for one pod's latest rows answers
+  2,033 questions a second for 3,224, since there are more row groups to look
+  in. A merge makes no file of more than 1,024 small row groups, and names one
+  of 512 or more full so that no merge takes it again, counting a row group
+  put together of several that it may end early as one more for each time
+  twice the strings its sources keep once come to what a row group keeps, and
+  no more than it is made of: sources that all say the same long strings make
+  one row group, and are counted as a few while the strings they share are
+  few. Where they share much the count is too high, and a file is named full
+  sooner than it need be: 600 sources that each kept the same 4 MB of strings,
+  as the batches of a steady fleet may, were counted as 578 row groups at the
+  most, made 12, and their file was named full and is merged no further. No
+  row is lost; such a table is left with more files, which a reader opens
+  each, than merges would make of it. 30 million rows of 50,000 pods with
+  16,000 bytes each, merged until nothing more was taken (`siglake merge
+  --target-rows 40000000`), were three files of 741, 956 and 235 small row
+  groups, and of 722, 973 and 56 again, the first two of each named full;
+  1.0.2 made one file of 112 and of 111 row groups, 130.7 and 125.5 bytes a
+  row for 31.7 and 30.1. A reader asked by sixteen at once counts one pod's
+  rows in such files 733 and 830 times a second, for 1,906 and 2,175 of
+  1.0.2's file, and answers every column of the latest 100 rows 593 and 405
+  times a second for 1 and 2. A file merged by an earlier release stays as it
+  is.
+- **A name that a request says once is held once until it is in the file.** In
+  the tables of logs, traces and metrics a batch kept a resource's and a
+  scope's attributes once, and copied into every row the service's name, the
+  scope's name and version, the addresses of their schemas and a metric's
+  description and unit: a scope's name of 126 KiB over 1,048,576 log records,
+  two megabytes sent, was 501 files of one commit and 50 s of a worker. These
+  are kept once now, as the attributes are (`--repeated-maps`, on by default),
+  and a row group ends where their different values fill a dictionary as it
+  does for those. That request is one file now, after 5 s of a processor, and
+  the server holds 0.4 GiB for 0.9; ordinary ones cost what they did, and read
+  as they did. A metric's name is still written in every row. **Open:** where
+  the rows of such a request have no time of their own, so that each has the
+  time the server took it at, all of them are the latest, and the question a
+  view of logs opens with, every column of the latest 100 rows, reads the one
+  row group they are on one thread: 16.07 s, for 0.04 s of the 502 files
+  1.0.2 made of them. 1.0.2 takes as long (16.28 s) where the 126 KiB are an
+  attribute of the resource, and so does this release (15.93 s). A reader's
+  `--max-seconds` bounds it: told 4, it answered 504 after 4.06 s. Rows with
+  a time each take 0.07 s.
+
+### Removed
+
+- **The events table of siglake 0.5** (`--shape events`), which 1.0.0, 1.0.1
+  and 1.0.2 could write and 1.0.2 said was deprecated: one table of logs with no
+  column of its own for a field. No reader of 1.0 has answered a question about
+  one; other programs that read Iceberg tables do, and go on to. A server, a
+  merge, a compactor, upkeep or a reader that is told to open one says that it
+  is an events table and that this release neither reads nor writes one, and
+  changes nothing of it or of its log. **If a server of yours writes one, then
+  before you upgrade it** stop the old release once its log is empty, and give
+  the new one a location for a table of logs and a log of its own. The rows that
+  are there stay in the old table, which nothing copies into the new one: read
+  them with another Iceberg reader, and keep the programs of 1.0.2 where its
+  files are still to be merged or dropped. It kept a few things that a table of
+  logs does not: how many attributes a sender says it dropped, a trace or span id
+  of a wrong length, whether a value was bytes or was there at all (a table of
+  logs has it as text), and where a record's time was taken from ("A request that
+  is more than one file" in docs/running.md).
 
 ### Not in it yet
 

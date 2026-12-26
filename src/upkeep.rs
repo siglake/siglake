@@ -1050,7 +1050,7 @@ mod tests {
             assert!(matches!(iceberg::read_snapshot_at(&store, Shape::Otel, 6, lists).await.unwrap(), ReadAt::Gone));
             assert!(matches!(iceberg::read_snapshot_at(&store, Shape::Otel, 0, lists).await.unwrap(), ReadAt::Gone));
         }
-        assert!(iceberg::read_snapshot_at(&store, Shape::Events, 3, true).await.is_err());
+        assert!(iceberg::read_snapshot_at(&store, Shape::Traces, 3, true).await.is_err());
 
         // A look within the grace period takes nothing: every version is
         // there, its list too, for as long as it is kept.

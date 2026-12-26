@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::{stream, FutureExt, StreamExt, TryStreamExt};
@@ -1419,6 +1419,7 @@ impl FileList {
     /// `newest` false, of an earlier one read beside it.
     async fn checked_as(mut self, store: &Store, shape: Shape, newest: bool) -> Result<Option<Snapshot>> {
         if self.shape != shape.to_string() {
+            ensure!(self.shape != "events", an_events_table(&format!("at {}", store.url)));
             bail!("the table at {} does not have the columns of the {shape} shape", store.url);
         }
         let gathered: Vec<String> = self.manifests.iter().filter(|manifest| manifest.apart.is_some()).map(|manifest| lengthen(store, &manifest.path)).collect();
@@ -1723,6 +1724,27 @@ fn before_types(columns: Vec<(i64, String)>) -> Vec<(i64, String)> {
     columns.into_iter().filter(|(_, name)| crate::batch::typed_base(name).is_none()).collect()
 }
 
+/// The columns of the events table: siglake 0.5 made it, and the releases
+/// to 1.0.2 wrote it as well (`--shape events`).
+const EVENTS_COLUMNS: [&str; 8] = ["timestamp", "host", "source", "sourcetype", "index", "raw", "timestamp_ns", "attributes"];
+
+/// What is said of a table that has not the columns of `shape` but those
+/// that are `stored`: nothing is read of it, and nothing written to it.
+fn not_of(shape: Shape, stored: &[(i64, String)], url: &str) -> String {
+    if are_events(stored) {
+        return an_events_table(&format!("at {url}"));
+    }
+    format!("the table at {url} does not have the columns of the {shape} shape")
+}
+
+fn are_events(stored: &[(i64, String)]) -> bool {
+    stored.iter().map(|(_, name)| name.as_str()).eq(EVENTS_COLUMNS)
+}
+
+fn an_events_table(named: &str) -> String {
+    format!("the table {named} is an events table, as siglake 0.5 made them: this release neither reads nor writes one, and leaves it as it is. siglake 1.0.2 is the last that writes them, a table of logs is what to use in its place, and any reader of Iceberg tables reads the one that is there")
+}
+
 /// Those of the schema a table's metadata says is its current one.
 fn columns_now(doc: &Value) -> Vec<(i64, String)> {
     let current = doc.get("current-schema-id").and_then(Value::as_i64).unwrap_or(0);
@@ -1744,15 +1766,16 @@ pub async fn kind_kept(store: &Store) -> Result<Option<(Shape, Partition)>> {
     let relative = inside(store, &at.location)?;
     let bytes = get(store, &store.key(&relative)).await?.with_context(|| format!("the catalog names {} for {}, which is not in the store", at.location, pointer.table))?;
     let doc: Value = serde_json::from_slice(&bytes).with_context(|| format!("parse {}", at.location))?;
-    kind_of(&doc, &[Shape::Otel, Shape::Traces, Shape::Metrics], &format!("{} at {}", pointer.table, store.url)).map(Some)
+    kind_of(&doc, &format!("{} at {}", pointer.table, store.url)).map(Some)
 }
 
-/// The kind of table a metadata document describes: which of `shapes` its
+/// The kind of table a metadata document describes: which shape's its
 /// columns are, and how its files are divided. `named` says which table in
 /// what is said when it is neither.
-fn kind_of(doc: &Value, shapes: &[Shape], named: &str) -> Result<(Shape, Partition)> {
+fn kind_of(doc: &Value, named: &str) -> Result<(Shape, Partition)> {
     let stored = columns_now(doc);
-    let Some(shape) = shapes.iter().copied().find(|shape| columns_are(*shape, &stored)) else {
+    let Some(shape) = [Shape::Otel, Shape::Traces, Shape::Metrics].into_iter().find(|shape| columns_are(*shape, &stored)) else {
+        ensure!(!are_events(&stored), an_events_table(named));
         bail!("the table {named} has the columns of no shape siglake knows");
     };
     let spec = doc.get("default-spec-id").and_then(Value::as_i64).unwrap_or(0);
@@ -1788,9 +1811,8 @@ async fn manifests_snapshot(store: &Store, shape: Shape, newest: Option<(u64, By
             None => return Ok(None),
         },
     };
-    if !columns_are(shape, &columns_now(&doc)) {
-        bail!("the table at {} does not have the columns of the {shape} shape", store.url);
-    }
+    let stored = columns_now(&doc);
+    ensure!(columns_are(shape, &stored), not_of(shape, &stored, &store.url));
     let (positions, fields) = (index_positions(&doc), index_fields(&doc));
     let packs: Vec<PackRef> = term_packs(&doc).into_iter().map(|pack| PackRef { path: lengthen(store, &pack.path), ..pack }).collect();
     let state = TableState { version, doc, manifests: Vec::new(), aggregates: None, location: None };
@@ -2324,7 +2346,7 @@ impl Table {
     /// there is none.
     pub async fn made_as(store: &Store) -> Result<Option<MadeAs>> {
         let Some(state) = Self::load_latest(store, None).await? else { return Ok(None) };
-        let (shape, partition) = kind_of(&state.doc, &[Shape::Otel, Shape::Events, Shape::Traces, Shape::Metrics], &format!("at {}", store.url))?;
+        let (shape, partition) = kind_of(&state.doc, &format!("at {}", store.url))?;
         let index = match state.doc["properties"][INDEX_LIST_PROPERTY].as_str() {
             Some(list) => Some(list.parse().with_context(|| format!("the table at {} says its indexes hold {list:?}", store.url))?),
             None => None,
@@ -2386,19 +2408,9 @@ impl Table {
             Partition::None => json!([]),
             Partition::Day => serde_json::from_str(DAY_PARTITION_SPEC).expect("the spec is JSON"),
         };
-        let (timestamp_id, timestamp_ns_id) = shape.timestamp_field_ids();
-        let sort_field = |source_id: i32, null_order: &str| {
-            json!({"transform": "identity", "source-id": source_id, "direction": "asc", "null-order": null_order})
-        };
-        let (sort_fields, mut properties) = match shape {
-            Shape::Otel | Shape::Traces | Shape::Metrics => (vec![sort_field(timestamp_id, "nulls-first")], json!({"write.format.default": "parquet", "created-by": "siglake"})),
-            // The order siglake 0.5 declares for its events table, and the
-            // schema version it stamps on one it creates.
-            Shape::Events => (
-                vec![sort_field(timestamp_id, "nulls-last"), sort_field(timestamp_ns_id, "nulls-last")],
-                json!({"write.format.default": "parquet", "created-by": "siglake", "siglake.schema_version.v1": "3"}),
-            ),
-        };
+        let (timestamp_id, _) = shape.timestamp_field_ids();
+        let sort_fields = json!([{"transform": "identity", "source-id": timestamp_id, "direction": "asc", "null-order": "nulls-first"}]);
+        let mut properties = json!({"write.format.default": "parquet", "created-by": "siglake"});
         if positions {
             properties[INDEX_POSITIONS_PROPERTY] = json!("true");
         }
@@ -2426,7 +2438,7 @@ impl Table {
                     if stored == before_types(fields(&schema_json(shape))) && stored.len() < fields(&schema_json(shape)).len() {
                         bail!("the table at {} was made before attribute values kept their types: it is read as it is, and nothing is added to it", store.url);
                     }
-                    bail!("the table at {} does not have the columns of the {shape} shape", store.url);
+                    bail!(not_of(shape, &stored, &store.url));
                 }
                 // Nor files divided one way to a table divided the other.
                 let default_spec = state.i64_field("default-spec-id");
@@ -2754,23 +2766,6 @@ impl Table {
             .set_properties(|doc| {
                 let said = doc["properties"][RETENTION_PROPERTY].as_str();
                 Ok(if said == value.as_deref() { Vec::new() } else { vec![(RETENTION_PROPERTY.to_string(), value.clone())] })
-            })
-            .await?;
-        Ok(outcome.is_some())
-    }
-
-    /// Say anew what the indexes hold of an events table that is to hold them
-    /// by field and has no snapshot yet. 1.0.0 and 1.0.1 made it so where they
-    /// were told no list, and ended at its first file. `false` for any other.
-    pub async fn index_anew(&mut self, index: crate::index::IndexSet) -> Result<bool> {
-        let outcome = self
-            .set_properties(|doc| {
-                let empty = doc["snapshots"].as_array().is_none_or(|snapshots| snapshots.is_empty());
-                if !empty || doc["properties"][INDEX_FIELDS_PROPERTY].is_null() {
-                    return Ok(Vec::new());
-                }
-                let positions = index.positions.then(|| "true".to_string());
-                Ok(vec![(INDEX_FIELDS_PROPERTY.to_string(), None), (INDEX_POSITIONS_PROPERTY.to_string(), positions), (INDEX_LIST_PROPERTY.to_string(), Some(index.to_string()))])
             })
             .await?;
         Ok(outcome.is_some())
@@ -4926,7 +4921,7 @@ fn no_conditional_write(err: &object_store::Error) -> bool {
 
 /// An unconditional put of a uniquely named file, retried until it lands.
 async fn put_retry(store: &Store, key: &StorePath, body: Vec<u8>) {
-    let (body, pace) = (Bytes::from(body), crate::sink::Pace::of(store));
+    let (body, pace) = (Bytes::from(body), crate::sink::TablePace::of(store));
     let mut attempt = 0u64;
     // In its turn among the uploads to the store, while it pushes back.
     while let Err(err) = pace.tried(|| async { Ok(store.store.put(key, PutPayload::from(body.clone())).await?) }).await {
@@ -4943,7 +4938,7 @@ async fn put_large_retry(store: &Store, key: &StorePath, body: Bytes) {
     if body.len() <= 2 * PART_BYTES {
         return put_retry(store, key, body.to_vec()).await;
     }
-    let (mut attempt, pace) = (0u64, crate::sink::Pace::of(store));
+    let (mut attempt, pace) = (0u64, crate::sink::TablePace::of(store));
     while let Err(err) = pace.tried(|| crate::sink::put_multipart(store, key, body.clone(), PART_BYTES, 16)).await {
         attempt += 1;
         eprintln!("put {key} failed (attempt {attempt}): {err:#}");
@@ -5259,31 +5254,6 @@ mod tests {
     }
 
     #[test]
-    fn the_events_schema_is_the_one_siglake_declares() {
-        let schema = schema_json(Shape::Events);
-        let fields: Vec<(i64, &str, bool, &str)> = schema["fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|f| (f["id"].as_i64().unwrap(), f["name"].as_str().unwrap(), f["required"].as_bool().unwrap(), f["type"].as_str().unwrap()))
-            .collect();
-        assert_eq!(
-            fields,
-            vec![
-                (1, "timestamp", true, "timestamptz"),
-                (2, "host", true, "string"),
-                (3, "source", true, "string"),
-                (4, "sourcetype", true, "string"),
-                (5, "index", true, "string"),
-                (6, "raw", true, "string"),
-                (7, "timestamp_ns", true, "long"),
-                (8, "attributes", false, "string"),
-            ]
-        );
-        assert_eq!(last_column_id(Shape::Events), 8);
-    }
-
-    #[test]
     fn schemas_are_valid_json() {
         for schema in [
             MANIFEST_ENTRY_SCHEMA,
@@ -5453,7 +5423,7 @@ mod tests {
             let day = (partition == Partition::Day).then_some(20_354);
             for files in [vec![file(3), file(2)], vec![indexed.clone(), DataFile { sorted: false, ..file(2) }]] {
                 let files: Vec<DataFile> = files.into_iter().map(|f| DataFile { day, ..f }).collect();
-                for shape in [Shape::Otel, Shape::Events, Shape::Traces] {
+                for shape in [Shape::Otel, Shape::Traces, Shape::Metrics] {
                     let bytes = encode_manifest(5, &files, shape, partition);
                     assert_eq!(decode_manifest(&bytes, shape).unwrap(), files.iter().map(live).collect::<Vec<_>>());
                 }
@@ -6230,7 +6200,7 @@ mod tests {
         let (first, looked) = read_snapshot_first(&store, Shape::Otel).await.unwrap().unwrap();
         assert!(!looked && first.listed);
         assert_eq!((first.version, first.rows, &first.files), (snapshot.version, snapshot.rows, &snapshot.files));
-        assert!(read_snapshot_first(&store, Shape::Events).await.is_err());
+        assert!(read_snapshot_first(&store, Shape::Traces).await.is_err());
         // One left behind by a hint that has moved on is not taken.
         let current = dir.join(CURRENT_LIST);
         std::fs::copy(dir.join("metadata/v2.files.json.zst"), &current).unwrap();
@@ -6250,7 +6220,7 @@ mod tests {
         assert_eq!(read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().version, 3);
         std::fs::remove_file(dir.join("metadata/version-hint.text")).unwrap();
         assert_eq!(read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().files.len(), 3);
-        assert!(read_snapshot(&store, Shape::Events).await.is_err());
+        assert!(read_snapshot(&store, Shape::Traces).await.is_err());
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -6336,7 +6306,7 @@ mod tests {
         assert!(d.put_file_list().await.unwrap() > 0);
         assert_eq!(std::fs::read(&list).unwrap(), stored);
         assert_eq!(both(true).await.files.len(), 2);
-        assert!(read_snapshot(&store, Shape::Events).await.is_err());
+        assert!(read_snapshot(&store, Shape::Traces).await.is_err());
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -7516,74 +7486,139 @@ mod tests {
     async fn a_table_keeps_the_shape_it_was_created_with() {
         let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
         let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
-        let events = TableOptions { shape: Shape::Events, ..Default::default() };
-        let mut table = Table::open_or_create(store.clone(), events).await.unwrap();
+        let spans = TableOptions { shape: Shape::Traces, ..Default::default() };
+        let mut table = Table::open_or_create(store.clone(), spans).await.unwrap();
         table.append(&[file(1)], None).await.unwrap();
 
         let doc: Value = serde_json::from_slice(&std::fs::read(dir.join("metadata/v2.metadata.json")).unwrap()).unwrap();
-        assert_eq!(doc["properties"]["siglake.schema_version.v1"], json!("3"));
         let order: Vec<i64> = doc["sort-orders"][1]["fields"].as_array().unwrap().iter().map(|f| f["source-id"].as_i64().unwrap()).collect();
-        assert_eq!(order, vec![1, 7]);
-        // The manifest's bounds are keyed by the events table's field ids.
+        assert_eq!(order, vec![1]);
+        // The manifest names the columns of its own shape.
         let manifest = std::fs::read_dir(dir.join("metadata")).unwrap().map(|e| e.unwrap().path()).find(|p| p.to_string_lossy().ends_with("-m0.avro")).unwrap();
         let bytes = std::fs::read(manifest).unwrap();
         let parsed = read_container(&bytes).unwrap();
-        assert!(parsed.meta_str("schema").unwrap().contains("\"name\":\"attributes\""));
+        assert!(parsed.meta_str("schema").unwrap().contains("\"name\":\"span_name\""));
 
-        assert_eq!(Table::open_or_create(store.clone(), events).await.unwrap().total_rows(), 10);
+        assert_eq!(Table::open_or_create(store.clone(), spans).await.unwrap().total_rows(), 10);
         let err = Table::open_or_create(store, TableOptions::default()).await.err().expect("the other shape is refused");
         assert!(err.to_string().contains("otel shape"), "{err}");
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// A small file of the events table, as a worker writes one.
-    fn events_file(rows: usize, first_ts_ns: i64) -> crate::parquet_out::EncodedFile {
-        use crate::parquet_out::{encode, writer_properties, ParquetOptions};
-        let mut b = crate::events::EventsBatchBuilder::new();
-        for i in 0..rows {
-            b.push_timestamp(first_ts_ns + i as i64 * 1_000);
-            b.host.push(format!("host-{}", i % 3).as_bytes());
-            b.source.push(b"checkout");
-            b.sourcetype.push(b"otel:logs");
-            b.index.push(b"main");
-            b.raw.push(format!("request {i} served").as_bytes());
-            if i % 4 == 0 {
-                b.end_attributes(false);
-            } else {
-                b.attributes_buf().extend_from_slice(b"{\"k\":1}");
-                b.end_attributes(true);
+    /// An events table, as siglake 0.5 made them and the releases to 1.0.2
+    /// wrote them, is refused by all that opens a table, by its columns
+    /// and by its file list, and nothing of it is changed: its columns are no
+    /// other shape's, and its rows read as another's would be wrong.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_events_table_is_refused_in_plain_words_and_left_as_it_is() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap().append(&[file(1)], None).await.unwrap();
+        // Its metadata and its lists as such a table has them.
+        let columns: Vec<Value> = EVENTS_COLUMNS.iter().zip(1..).map(|(name, id)| {
+            json!({"id": id, "name": name, "required": *name != "attributes", "type": match *name { "timestamp" => "timestamptz", "timestamp_ns" => "long", _ => "string" }})
+        }).collect();
+        for entry in std::fs::read_dir(dir.join("metadata")).unwrap() {
+            let path = entry.unwrap().path();
+            let (name, bytes) = (path.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&path).unwrap());
+            if name.ends_with(".metadata.json") {
+                let mut doc: Value = serde_json::from_slice(&bytes).unwrap();
+                doc["schemas"][0]["fields"] = json!(columns);
+                std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+            } else if name.ends_with(".files.json.zst") {
+                let mut list: Value = serde_json::from_slice(&zstd::stream::decode_all(&bytes[..]).unwrap()).unwrap();
+                assert_eq!(list["shape"], json!("otel"));
+                list["shape"] = json!("events");
+                std::fs::write(&path, zstd::bulk::compress(&serde_json::to_vec(&list).unwrap(), 3).unwrap()).unwrap();
             }
         }
-        let (batch, _) = b.finish();
-        encode(&batch, &writer_properties(&ParquetOptions::default(), Shape::Events).unwrap(), 0, Vec::new()).unwrap()
+        let all = || {
+            let mut all: Vec<(std::path::PathBuf, Vec<u8>)> = std::fs::read_dir(dir.join("metadata")).unwrap().map(|entry| entry.unwrap().path()).map(|path| (path.clone(), std::fs::read(path).unwrap())).collect();
+            all.sort();
+            all
+        };
+        let refused = |what: &str, said: Option<anyhow::Error>| {
+            let said = said.unwrap_or_else(|| panic!("{what}: an events table is taken")).to_string();
+            assert!(said.contains("is an events table") && said.contains("neither reads nor writes one") && said.contains(&store.url), "{what}: {said}");
+        };
+        // First as it is, then with its lists gone, by its metadata alone.
+        for lists in [true, false] {
+            let before = all();
+            assert!(before.len() >= 4, "{}", before.len());
+            refused("what it was made as", Table::made_as(&store).await.err());
+            for shape in [Shape::Otel, Shape::Traces, Shape::Metrics] {
+                let options = TableOptions { shape, ..Default::default() };
+                refused("a writer that opens it", Table::open(store.clone(), options).await.err());
+                refused("a writer that would make it", Table::open_or_create(store.clone(), options).await.err());
+                refused("a reader's first look", read_snapshot_first(&store, shape).await.err());
+                refused("a reader", read_snapshot(&store, shape).await.err());
+            }
+            assert!(before == all(), "with its lists {lists}: something of it was changed");
+            for path in before.iter().map(|(path, _)| path).filter(|path| path.to_string_lossy().ends_with(".files.json.zst")) {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        assert!("events".parse::<Shape>().unwrap_err().to_string().contains("no shape of this release"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A small file of log records, as a worker writes one: one in four is
+    /// of no trace.
+    fn small_file(rows: u64, first_ts_ns: i64) -> crate::parquet_out::EncodedFile {
+        use crate::parquet_out::{encode, writer_properties, ParquetOptions};
+        use crate::pb::{put_bytes, put_fixed64};
+        let mut records = crate::otlp::Rows::new(Shape::Otel);
+        for i in 0..rows {
+            let field = |field: u32, bytes: &[u8]| {
+                let mut out = Vec::new();
+                put_bytes(&mut out, field, bytes);
+                out
+            };
+            let mut record = Vec::new();
+            put_fixed64(&mut record, 1, first_ts_ns as u64 + i * 1_000);
+            record.extend(field(5, &field(1, format!("request {i} served").as_bytes())));
+            if i % 4 != 0 {
+                record.extend(field(9, &[i as u8; 16]));
+            }
+            let name = [field(1, b"service.name"), field(2, &field(1, format!("host-{}", i % 3).as_bytes()))].concat();
+            let request = field(1, &[field(1, &field(1, &name)), field(2, &field(2, &record))].concat());
+            assert_eq!(records.decode(&request), 1);
+        }
+        let (batch, _) = records.finish();
+        encode(&batch, &writer_properties(&ParquetOptions::default(), Shape::Otel).unwrap(), 0, Vec::new()).unwrap()
     }
 
     #[test]
     fn column_figures_come_from_the_footer() {
         let first = 1_758_585_600_000_000_000;
-        let stats = ColumnStats::from_footer(&events_file(8, first).metadata);
-        let ids = |entries: &[(i32, i64)]| entries.iter().map(|e| e.0).collect::<Vec<_>>();
-        assert_eq!(ids(&stats.sizes), (1..=8).collect::<Vec<_>>());
+        let stats = ColumnStats::from_footer(&small_file(8, first).metadata);
+        // Every column that is a value and no map or list, and the parts of
+        // those that are.
+        let of = |entries: &[(i32, i64)], id: i32| entries.iter().find(|e| e.0 == id).map(|e| e.1);
+        let ids: Vec<i32> = stats.sizes.iter().map(|e| e.0).collect();
+        assert!(ids.is_sorted() && [1, 2, 9, 10].iter().all(|id| ids.contains(id)), "{ids:?}");
         assert!(stats.sizes.iter().all(|&(_, bytes)| bytes > 0));
-        assert_eq!(stats.values, (1..=8).map(|id| (id, 8)).collect::<Vec<_>>());
-        // Two of the eight rows have no attributes; nothing else is null.
-        assert_eq!(stats.nulls, (1..=8).map(|id| (id, if id == 8 { 2 } else { 0 })).collect::<Vec<_>>());
+        // Two of the eight rows are of no trace; nothing else is null.
+        for (id, name, nulls) in [(1, "timestamp", 0), (2, "timestamp_ns", 0), (4, "trace_id", 2), (9, "service_name", 0), (10, "body", 0)] {
+            assert_eq!(schema_json(Shape::Otel)["fields"][id as usize - 1]["name"], json!(name));
+            assert_eq!((of(&stats.values, id), of(&stats.nulls, id)), (Some(8), Some(nulls)), "{name}");
+        }
         let bound = |bounds: &[(i32, Vec<u8>)], id: i32| bounds.iter().find(|b| b.0 == id).map(|b| b.1.clone());
-        assert_eq!(bound(&stats.lower, 7), Some(first.to_le_bytes().to_vec()));
-        assert_eq!(bound(&stats.upper, 7), Some((first + 7_000).to_le_bytes().to_vec()));
+        assert_eq!(bound(&stats.lower, 2), Some(first.to_le_bytes().to_vec()));
+        assert_eq!(bound(&stats.upper, 2), Some((first + 7_000).to_le_bytes().to_vec()));
         assert_eq!(bound(&stats.lower, 1), Some((first / 1000).to_le_bytes().to_vec()));
-        assert_eq!(bound(&stats.lower, 2), Some(b"host-0".to_vec()));
-        assert_eq!(bound(&stats.upper, 2), Some(b"host-2".to_vec()));
-        assert_eq!(bound(&stats.upper, 6), Some(b"request 7 served".to_vec()));
+        assert_eq!(bound(&stats.lower, 9), Some(b"host-0".to_vec()));
+        assert_eq!(bound(&stats.upper, 9), Some(b"host-2".to_vec()));
+        assert_eq!(bound(&stats.upper, 10), Some(b"request 7 served".to_vec()));
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_table_divided_by_day_records_each_files_day() {
         let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
         let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
-        let by_day = TableOptions { shape: Shape::Events, partition: Partition::Day, ..Default::default() };
+        let by_day = TableOptions { partition: Partition::Day, ..Default::default() };
         let mut table = Table::open_or_create(store.clone(), by_day).await.unwrap();
-        let stats = ColumnStats::from_footer(&events_file(8, 1_758_585_600_000_000_000).metadata);
+        let stats = ColumnStats::from_footer(&small_file(8, 1_758_585_600_000_000_000).metadata);
         let files: Vec<DataFile> = [20_354, 20_356].into_iter().map(|day| DataFile { day: Some(day), stats: Some(stats.clone()), ..file(1) }).collect();
         table.append(&files, None).await.unwrap();
 
@@ -7608,7 +7643,7 @@ mod tests {
         assert_eq!(d.opt_long().unwrap(), Some(20_354));
         assert_eq!((d.long().unwrap(), d.long().unwrap()), (10, 1001));
         assert!(d.is_some().unwrap());
-        assert_eq!(d.block_len().unwrap(), 8);
+        assert_eq!(d.block_len().unwrap(), stats.sizes.len());
         assert_eq!((d.int().unwrap(), d.long().unwrap()), stats.sizes[0]);
 
         // The manifest list says which days the manifest holds.

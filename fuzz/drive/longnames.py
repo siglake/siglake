@@ -33,7 +33,7 @@ KEYS = ("service.name", "host.name", "service.namespace", "service.instance.id",
 def places():
     """(kind of row, words, level, what the level says for a value)."""
     text = lambda v: {"string_value": v}
-    for sig in ("logs", "traces", "gauge", "events"):
+    for sig in ("logs", "traces", "gauge"):
         for key in KEYS:
             yield sig, f"the resource's {key}", 1, lambda v, key=key: {"resource": {"attributes": [{"key": key.encode(), "value": text(v)}]}}
         yield sig, "the scope's name", 2, lambda v: {"scope": {"name": v}}
@@ -87,7 +87,7 @@ def short(x):
 
 def ask(args, name, port, table, sig, want, how):
     """The counts by service, scope and hour, as a reader gives them against those sent: the faults."""
-    if sig == "events" or args.no_ask:
+    if args.no_ask:
         return []
     kind = {"traces": "--traces-table", "metrics": "--metrics-table"}.get(r.SIGNALS[sig][2])
     reader = base.Reader(args.programs, name, port, {} if kind else {"logs": table}, limit="6G", flags=[kind, f"logs={table}"] if kind else [])

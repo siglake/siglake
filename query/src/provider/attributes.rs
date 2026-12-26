@@ -1531,9 +1531,10 @@ pub(crate) mod tests {
             b.sev_text.push(if i % 2 == 0 { b"INFO" } else { b"WARN" });
             b.sev_num.push(9 + 4 * (i % 2) as i32);
             b.body.push(b"done");
-            for column in [&mut b.res_schema_url, &mut b.scope_schema_url, &mut b.scope_name, &mut b.scope_version, &mut b.event_name] {
+            for column in [&mut b.res_schema_url, &mut b.scope_schema_url, &mut b.scope_name, &mut b.scope_version] {
                 column.push(b"");
             }
+            b.event_name.push(b"");
             let of = of(i);
             b.service.push(of[1]["service.name"].as_str().unwrap_or("svc").as_bytes());
             for (attributes, (texts, typed)) in of.iter().zip([(&mut b.log_attrs, &mut b.log_typed), (&mut b.res_attrs, &mut b.res_typed), (&mut b.scope_attrs, &mut b.scope_typed)]) {

@@ -18,7 +18,7 @@ use siglake::{avro, batch::Partition};
 
 use crate::{put_number, within, Drawn};
 
-const SHAPES: [Shape; 4] = [Shape::Otel, Shape::Traces, Shape::Metrics, Shape::Events];
+const SHAPES: [Shape; 3] = [Shape::Otel, Shape::Traces, Shape::Metrics];
 
 /// Every column is what Arrow says a column is.
 fn valid(batch: &RecordBatch) {
@@ -48,7 +48,7 @@ fn same(one: &ArrayRef, other: &ArrayRef, since: i64) -> bool {
 /// counted, valid, and the same however they were cut.
 pub fn requests(data: &[u8]) {
     let mut d = Drawn(data);
-    let (shape, most) = (SHAPES[d.below(4)], 256usize << d.below(14));
+    let (shape, most) = (SHAPES[d.below(3)], 256usize << d.below(14));
     let body = d.0;
     let Ok(counted) = shape.count(body) else { return };
     if counted.rows > 1 << 14 || counted.repeated > 1 << 24 {
@@ -197,7 +197,7 @@ fn text(d: &mut Drawn) -> String {
 /// Manifests and lists of them: what was written is what is read, and any bytes for a record are read or refused.
 pub fn manifests(data: &[u8]) {
     let mut d = Drawn(data);
-    let (how, shape, by_day) = (d.below(4), SHAPES[d.below(4)], d.byte() & 1 == 1);
+    let (how, shape, by_day) = (d.below(4), SHAPES[d.below(3)], d.byte() & 1 == 1);
     let partition = if by_day { Partition::Day } else { Partition::None };
     let files: Vec<DataFile> = (0..1 + d.below(3))
         .map(|_| DataFile {

@@ -61,14 +61,14 @@ def seeds(corpus, targets):
             with open(f"{kept}/{target}/{name}", "rb") as f:
                 put(target, f"case-{name}", f.read())
     r.load()
-    which = {"logs": 0, "traces": 1, "events": 3}
+    which = {"logs": 0, "traces": 1}
     for sig in r.SIGNALS:
         root, path, _, _ = r.SIGNALS[sig]
         for i, leaf in enumerate(r.leaves(root) + r.numbers(root)):
             said = r.said_at(root, leaf, b"0123456789abcdef" if leaf[-1].endswith("_id") else b"a w1" if leaf in r.leaves(root) else 1)
             put("requests", f"{sig}-{i}", bytes([which.get(sig, 2), i % 14]) + r.encoded(root, said))
             try:
-                put("json", f"{sig}-{i}", bytes([{"logs": 0, "events": 0, "traces": 1}.get(sig, 2)]) + json.dumps(as_json(root, said)).encode())
+                put("json", f"{sig}-{i}", bytes([{"logs": 0, "traces": 1}.get(sig, 2)]) + json.dumps(as_json(root, said)).encode())
             except UnicodeDecodeError:
                 pass
         for n in (1, 3):

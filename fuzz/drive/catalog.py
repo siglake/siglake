@@ -302,13 +302,11 @@ class Case:
         within = ["unshare", "--user", "--map-root-user", "--mount", "bash", "-c", 'mount -t tmpfs -o size="$1" scratch "$2" && shift 2 && exec "$@"', "-", f"{w['room']}m", f"{self.run}/scratch"] if w["cut"] == "disk" else []
         if w.get("merge_mib"):
             flags += ["--merge-read-ahead-mib", str(w["merge_mib"])]
-        if w.get("shape") == "events":
-            flags += r.EVENTS
         env = {"SIGLAKE_CATALOG": f"{self.args.user}@127.0.0.1:{self.port + 2}/{self.db}"} if self.catalog else {}
         if w["cut"] == "untrue":
             self.rates(0, 0, 0)
             env.update(LD_PRELOAD=bad_store(), BADSTORE_UNDER=f"{self.run}/t/logs/", BADSTORE_RATES=f"{self.run}/rates")
-        s = base.Server(self.args.programs, f"{self.name}-s", self.port, self.run, limit=self.args.limit, workers=w["workers"], flags=late.known(self.args.programs, flags), within=within, shape=w.get("shape"), env=env or None)
+        s = base.Server(self.args.programs, f"{self.name}-s", self.port, self.run, limit=self.args.limit, workers=w["workers"], flags=late.known(self.args.programs, flags), within=within, env=env or None)
         s.quiet = 1
         return s
 
@@ -385,13 +383,6 @@ class Case:
         for x in files["amiss"]:
             self.faults.append("the newest version: " + re.sub(r"\S*[0-9a-f]{12,}\S*|\d+", "...", x) + f" ({when})")
             self.seen[when].setdefault("amiss", x)
-        if self.w.get("shape") == "events":  # a table no reader takes: its rows are as many as the manifests say
-            sure = sum(sum(c.values()) for s, c in self.sent.values() if s == 200)
-            most = sure + sum(sum(c.values()) for s, c in self.sent.values() if not isinstance(s, int))
-            if not (0 if log_waits else sure) <= files.get("rows", -1) <= most:
-                self.faults.append(f"the manifests have {'more' if files.get('rows', -1) > most else 'fewer'} rows than were acknowledged ({when})")
-                self.seen["how many"] = [files.get("rows"), sure, most]
-            return
         reader = base.Reader(self.args.programs, f"{self.name}-r", self.port + 1, {"logs": self.server.table}, limit="4G", env={"SIGLAKE_CATALOG": url} if self.catalog else None, log=f"{self.run}/reader.log")
         try:
             at = f"(cast(timestamp_ns as bigint) - {NOON - 40 * DAY})"
@@ -582,7 +573,6 @@ def main():
     p.add_argument("--label", default="catalog")
     p.add_argument("--only", choices=["landed", "before", "random", *HARMED])
     p.add_argument("--keep", action="store_true", help="keep the directory and the database of a case with a fault")
-    p.add_argument("--shape", choices=["events"])
     p.add_argument("--again")
     args = p.parse_args()
     where = re.fullmatch(r"(postgres://\w+)@127\.0\.0\.1:(\d+)", args.database)
@@ -612,7 +602,7 @@ def main():
             w = next(cases, None)
             if w is None:
                 break
-            todo.put(dict(w, shape=args.shape) if args.shape else w)
+            todo.put(w)
             out += 1
         if not out:
             break

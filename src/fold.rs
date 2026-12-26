@@ -51,7 +51,7 @@ use crate::batch::{col, Shape, DAY_NS, THIN_PREFIX};
 use crate::iceberg::{ColumnStats, DataFile, IndexFile};
 use crate::index::{self, IndexSet};
 use crate::merge::{fetch_footer, footer_of, in_memory, key_of, scratch, span_of, MergeSource, Merged, Window, FOOTER_READ};
-use crate::parquet_out::{encode, in_order, writer_properties_builder, ParquetOptions};
+use crate::parquet_out::{encode_in, in_order, said_once, writer_properties_builder, Groups, ParquetOptions};
 use crate::room::held;
 use crate::sink::{put_multipart, Store};
 
@@ -155,13 +155,15 @@ impl Room {
         Room::of(ROOM.min(disk.map_or(u64::MAX, |bytes| bytes / 2)).min(if in_memory { memory / 8 } else { u64::MAX }))
     }
 
-    /// What is free now where rows are put by, as far as can be told.
-    fn free(&self) -> u64 {
+    /// What is free now in `dir`, where rows are put by, as far as can be
+    /// told: on the disk of the server's log, what that leaves the log
+    /// ([`crate::merge::room_to_put_by`]).
+    fn free_in(&self, dir: Option<&std::path::Path>) -> u64 {
         #[cfg(test)]
         if self.free.load(Relaxed) < u64::MAX {
             return self.free.load(Relaxed);
         }
-        scratch().and_then(crate::wal::disk).map_or(u64::MAX, |(_, free)| free)
+        dir.and_then(crate::merge::room_to_put_by).unwrap_or(u64::MAX)
     }
 
     /// What the rows of one fold may be in full.
@@ -326,7 +328,7 @@ enum Put {
 /// A file of the scratch disk that takes no more than is left of what its
 /// fold may put by.
 struct Counted {
-    file: std::fs::File,
+    file: index::ScratchFile,
     taken: Taken,
 }
 
@@ -635,9 +637,12 @@ fn build(day: Option<i64>, spill: Spill, shape: Shape, how: &Fold, properties: &
         let ts = batch.column_by_name(col::TIMESTAMP_NS).context("timestamp_ns column")?.as_primitive::<Int64Type>().values();
         let (min_ts_ns, max_ts_ns) = ts.iter().fold((i64::MAX, i64::MIN), |(min, max), &t| (min.min(t), max.max(t)));
         let indexing = Instant::now();
-        let indexes = index::build(&batch, shape, &how.index, how.parquet.row_group_rows, buffers)?;
+        let said = said_once(&batch, how.parquet.dictionary_page_bytes)?;
+        let groups = Groups::of(&said, properties);
+        let (indexes, _) = index::build_within(&batch, shape, &how.index, &groups.ends, 0, buffers)?;
         let index_ns = indexing.elapsed().as_nanos() as u64;
-        let file = encode(&batch, properties, batch.num_rows() * 256, indexes.footer)?;
+        let file = encode_in(&said, &groups, batch.num_rows() * 256, indexes.footer, crate::batch::short_copies_made())?;
+        drop(said);
         let built = Built {
             thin: day.is_none(),
             data: file.bytes,
@@ -680,18 +685,32 @@ pub(crate) async fn fold_files(store: &Store, sources: Vec<MergeSource>, shape: 
     // What says where they are comes to little beside them, but of few.
     let wanted = (whole / 3).max((whole + whole / 32 + (1 << 20)).min(PART)).min(how.room.most);
     let _room = how.room.take(wanted).await?;
-    // Others fill the disk too: some of what is free is left to them.
-    let free = how.room.free();
-    let put_by = wanted.min(free / 4 * 3);
-    if put_by < wanted.min(PART / 4) {
-        return Err(Crowded { wanted: wanted.min(PART / 4), free }.into());
-    }
+    let (put_by, _given) = put_by_in(&how.room, wanted, scratch())?;
     let read_bytes = Sizes::default().read_bytes.min(put_by as usize / 8);
     let file_bytes = Sizes::file_bytes_for(crate::metrics::memory_bytes());
     match fold_as(store, &sources, &footers, shape, column_stats, how, Sizes { put_by, read_bytes, file_bytes, ..Sizes::default() }).await {
         Err(err) if err.is::<Past>() => Err(TooLong { in_full, stored, most: put_by, one: true }.into()),
         done => done,
     }
+}
+
+/// What a fold that wants `wanted` puts by in `dir`: three quarters of what
+/// is free there at the most, for others fill the disk too, and the room
+/// given to it until it ends where `dir` is beside the server's log; put off
+/// ([`Crowded`]) where that is less than a part worth having. Looked at and
+/// given at once, as a merge's ([`crate::merge::taking`]).
+fn put_by_in(room: &Room, wanted: u64, dir: Option<&std::path::Path>) -> Result<(u64, Option<crate::merge::PutBy>)> {
+    let _taking = crate::merge::taking();
+    let free = room.free_in(dir);
+    #[cfg(test)]
+    if let Some(dir) = dir {
+        crate::merge::pause_after_look(dir);
+    }
+    let put_by = wanted.min(free / 4 * 3);
+    if put_by < wanted.min(PART / 4) {
+        return Err(Crowded { wanted: wanted.min(PART / 4), free }.into());
+    }
+    Ok((put_by, dir.map(|dir| crate::merge::PutBy::given(dir, put_by))))
 }
 
 /// The footers of a fold's sources.
@@ -846,7 +865,7 @@ mod tests {
     use crate::iceberg::{LiveFile, Table, TableOptions};
     use crate::merge::Policy;
     use crate::merger::{MergeConfig, Merger};
-    use crate::parquet_out::{writer_properties, RowOrder};
+    use crate::parquet_out::{encode, writer_properties, RowOrder};
     use crate::sink::SinkSpec;
 
     const DAY0: i64 = 20_000;
@@ -1012,25 +1031,54 @@ mod tests {
         assert_eq!((rows.iter().sum::<usize>(), rows.iter().max()), (1_000, Some(&335)));
     }
 
-    /// And it is once in the files a fold makes of such, as far as a dictionary
-    /// is let be.
+    /// And it is once in the files a fold makes of such: past what a
+    /// dictionary may mostly be as well, and in as many row groups as that
+    /// takes, which are those of the index.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn what_the_sources_say_once_a_fold_says_once() {
+        use crate::room::tests::{attribute, message, saying, text};
         let (dir, store) = a_store();
+        // An index that has something of each row group by itself.
         let mut how = how();
-        how.parquet.dictionary_page_bytes = 100_000;
-        let mut sources = Vec::new();
-        for (n, letters) in [b"ab", b"cd"].into_iter().enumerate() {
-            let (file, ..) = stored_file(&store, &how, &format!("late-ab12-{n:02}-000000"), &crate::room::tests::said_by_resources(Shape::Otel, letters, 20_000, 100)).await;
-            let file = LiveFile { path: file.path, rows: file.rows, size: file.size, min_ts_ns: file.min_ts_ns, max_ts_ns: file.max_ts_ns, sorted: false, day: None, index: file.index };
-            sources.push(MergeSource { file, kept: None });
+        how.index.trigram = Some(index::Flavor::Fast);
+        // The rows of each of so many resources or scopes, with a text of
+        // their own.
+        let rows_of = |whose: &[u8], long: usize, rows: usize, by_scope: bool| {
+            let mut held = crate::otlp::Rows::new(Shape::Otel);
+            held.note_sources();
+            for letter in whose {
+                let says = text(&[*letter].repeat(long));
+                let (resource, scope) = match by_scope {
+                    true => (Vec::new(), message(&[(1, &says)])),
+                    false => (message(&[(1, &message(&[(1, &attribute(b"k", &says))]))]), Vec::new()),
+                };
+                held.decode(&saying(Shape::Otel, &[&[], &resource, &scope, &[]], rows, &message(&[(5, &text(&[*letter].repeat(5)))])));
+            }
+            held.finish().0
+        };
+        // 8 MB as they are read, of 80 kB; 16 of 160; and 18 of 16.
+        let cases: [(usize, [&[u8]; 2], usize, usize, &[i64]); 3] =
+            [(100_000, [b"ab", b"cd"], 20_000, 100, &[400]), (100_000, [b"abcd", b"efgh"], 20_000, 100, &[800]), (10_000, [b"abcd", b"efgh"], 2_000, 1_100, &[4_400, 4_400])];
+        for (case, ((limit, letters, long, each, groups), by_scope)) in cases.into_iter().flat_map(|case| [(case, false), (case, true)]).enumerate() {
+            how.parquet.dictionary_page_bytes = limit;
+            how.parquet.order = RowOrder::Arrival;
+            let mut sources = Vec::new();
+            for (n, letters) in letters.into_iter().enumerate() {
+                let (file, ..) = stored_file(&store, &how, &format!("late-ab{case}2-{n:02}-000000"), &rows_of(letters, long, each, by_scope)).await;
+                let file = LiveFile { path: file.path, rows: file.rows, size: file.size, min_ts_ns: file.min_ts_ns, max_ts_ns: file.max_ts_ns, sorted: false, day: None, index: file.index };
+                sources.push(MergeSource { file, kept: None });
+            }
+            let files = fold_files(&store, sources, Shape::Otel, true, &how).await.unwrap();
+            let data = stored(&store, &files[0].file.path).await;
+            let footer = footer_of(&data, "the fold's").unwrap();
+            assert_eq!((files.len(), footer.row_groups().iter().map(|group| group.num_rows()).collect::<Vec<_>>()), (1, groups.to_vec()));
+            let unpacked: i64 = footer.row_groups().iter().map(|group| group.total_byte_size()).sum();
+            assert!(unpacked < 400_000, "{unpacked} bytes");
+            let ends: Vec<usize> = groups.iter().scan(0, |end, rows| { *end += *rows as usize; Some(*end) }).collect();
+            let (built, _) = index::build_within(&read(&data), Shape::Otel, &how.index, &ends, 0, &mut index::Scratch::default()).unwrap();
+            assert!(built.footer.iter().any(|(key, _)| key == index::TRIGRAM_ROWGROUP_BLOOMS_KEY));
+            assert!(built.footer.iter().all(|(key, value)| footer.file_metadata().key_value_metadata().unwrap().iter().any(|said| said.key == *key && said.value.as_ref() == Some(value))));
         }
-        let files = fold_files(&store, sources, Shape::Otel, true, &how).await.unwrap();
-        let footer = footer_of(&stored(&store, &files[0].file.path).await, "the fold's").unwrap();
-        assert_eq!((files.len(), footer.file_metadata().num_rows()), (1, 400));
-        // Of 8 MB as they are read.
-        let unpacked: i64 = footer.row_groups().iter().map(|group| group.total_byte_size()).sum();
-        assert!(unpacked < 400_000, "{unpacked} bytes");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1238,6 +1286,62 @@ mod tests {
             rows += read(&stored(&store, &file.path).await).num_rows();
         }
         assert_eq!((rows, files.iter().all(|file| std::path::Path::new(file.path.trim_start_matches("file://")).exists())), (2_020, true));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Beside the server's log, a fold takes three quarters at the most of
+    /// what the log leaves there, not of what is free, and is given it until
+    /// it ends.
+    #[test]
+    fn a_fold_beside_the_log_takes_of_what_the_log_leaves_and_is_given_it() {
+        let _alone = crate::merge::BESIDE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!("siglake-fold-beside-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_, free) = crate::wal::disk(&dir).unwrap();
+        // The log may come to half of what is free, and has none of it.
+        crate::merge::BESIDE_LOG_FOR.lock().unwrap().push((dir.clone(), crate::merge::Reserve { most: free / 2, ..crate::merge::Reserve::default() }, Arc::new(crate::metrics::Metrics::default())));
+        let room = crate::merge::room_to_put_by(&dir).unwrap();
+        let (put_by, given) = put_by_in(&Room::of(ROOM), free, Some(&dir)).unwrap();
+        assert!(put_by <= room / 4 * 3 + (64 << 20), "{put_by} put by, of {room} that the log leaves and {free} free");
+        assert_eq!(given.as_ref().map(crate::merge::PutBy::bytes), Some(put_by));
+        drop(given);
+        crate::merge::BESIDE_LOG_FOR.lock().unwrap().retain(|(beside, ..)| beside != &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two folds that look at the room beside the log at once take no more
+    /// of it together than there is: the second looks once the first has
+    /// been given its part.
+    #[test]
+    fn two_folds_take_no_more_of_the_room_beside_the_log_than_there_is() {
+        let _alone = crate::merge::BESIDE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!("siglake-fold-two-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::merge::BESIDE_LOG_FOR.lock().unwrap().push((dir.clone(), crate::merge::Reserve::default(), Arc::new(crate::metrics::Metrics::default())));
+        crate::merge::PAUSE_AFTER_LOOK.lock().unwrap().push((dir.clone(), std::time::Duration::from_millis(300)));
+        let room = crate::merge::room_to_put_by(&dir).unwrap();
+        let wanted = room / 10 * 6;
+        let rooms = Room::of(ROOM);
+        let taken: Vec<u64> = std::thread::scope(|scope| {
+            let takes: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| match put_by_in(&rooms, wanted, Some(&dir)) {
+                        Ok((put_by, given)) => {
+                            // Held until both have taken theirs.
+                            std::thread::sleep(std::time::Duration::from_millis(700));
+                            drop(given);
+                            put_by
+                        }
+                        Err(_) => 0,
+                    })
+                })
+                .collect();
+            takes.into_iter().map(|take| take.join().unwrap()).collect()
+        });
+        // What other tests write meanwhile may change what is free, by a little.
+        assert!(taken.iter().sum::<u64>() <= room + (64 << 20), "{taken:?} taken of {room}");
+        crate::merge::PAUSE_AFTER_LOOK.lock().unwrap().retain(|(paused, _)| paused != &dir);
+        crate::merge::BESIDE_LOG_FOR.lock().unwrap().retain(|(beside, ..)| beside != &dir);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

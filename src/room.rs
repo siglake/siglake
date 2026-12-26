@@ -1,8 +1,8 @@
 //! How much of a request one batch of rows holds.
 //!
 //! What a request says once is written in every row under it: a resource's
-//! service name, a scope's name, a metric's unit, and in the events table
-//! the whole resource. So a request's rows are not bounded by its bytes:
+//! service name, a scope's name, a metric's unit. So a request's rows are
+//! not bounded by its bytes:
 //! two megabytes, a name of 4,096 bytes over a million empty records, are
 //! four gigabytes of one column. An Arrow column counts its bytes and its
 //! entries in 32 bits, and one filled past that is none: the ends of its
@@ -75,8 +75,8 @@ pub const MOST_REPEATED: u64 = 128 << 30;
 /// a 255th longer, which is 8 MiB of the longest.)
 pub const ROW_BYTES: usize = COLUMN_BYTES - (16 << 20);
 
-/// What a row adds to a column beside anything the request says of it: the
-/// names a row of the events table is written with, a metric's kind.
+/// What a row adds to a column beside anything the request says of it: a
+/// metric's kind.
 const EACH_ROW: usize = 1 << 10;
 
 /// What a request's framing says of its rows.
@@ -110,9 +110,7 @@ impl Counted {
 
 /// The bytes one byte of a request may be in the columns: of what stands
 /// around its rows, and of a row. Text is copied, and at the most written as
-/// JSON with six bytes for one (`\u0001`). The events table writes everything
-/// as JSON, and what plain JSON loses once more with its type beside it: an
-/// empty value of two bytes is 128 there, and a decimal of eleven some 700.
+/// JSON with six bytes for one (`\u0001`).
 /// An exemplar or a link that says nothing is two bytes of a row and up to
 /// [`ENTRY`] of its columns; and the count of a histogram's bucket may be one
 /// and is eight.
@@ -120,12 +118,8 @@ const fn grows(shape: Shape) -> (usize, usize) {
     match shape {
         Shape::Otel => (6, 6),
         Shape::Traces | Shape::Metrics => (6, ENTRY / 2 + 8),
-        Shape::Events => (EVENTS_GROW, EVENTS_GROW),
     }
 }
-
-/// The same in the events table, of either.
-pub(crate) const EVENTS_GROW: usize = 100;
 
 /// The most an exemplar, a link or an event of a span is in its columns
 /// beside its text and its attributes.
@@ -148,7 +142,7 @@ fn weighs(rows: &Rows) -> usize {
 /// The fields that lead from a request down to its rows.
 fn levels(shape: Shape) -> &'static [&'static [u32]] {
     match shape {
-        Shape::Otel | Shape::Events | Shape::Traces => &[&[1], &[2], &[2]],
+        Shape::Otel | Shape::Traces => &[&[1], &[2], &[2]],
         Shape::Metrics => &[&[1], &[2], &[2], &[5, 7, 9, 10, 11], &[1]],
     }
 }
@@ -172,7 +166,7 @@ fn row_adds(shape: Shape, row: &[u8], around: usize, least: usize) -> usize {
     while let Ok(Some((f, v))) = r.next() {
         let Value::Bytes(bytes) = v else { continue };
         match (shape, f) {
-            (Shape::Otel | Shape::Events, 5) => {
+            (Shape::Otel, 5) => {
                 let (mut last, mut r) = (None, Reader::new(bytes));
                 while let Ok(Some(field)) = r.next() {
                     last = Some(field);
@@ -188,7 +182,7 @@ fn row_adds(shape: Shape, row: &[u8], around: usize, least: usize) -> usize {
     }
     // The counts of a histogram's buckets are a byte each and eight.
     let own = match shape {
-        Shape::Otel | Shape::Events => (row.len() - text) * of_own.max(least) + 3 * text,
+        Shape::Otel => (row.len() - text) * of_own.max(least) + 3 * text,
         Shape::Traces | Shape::Metrics => row.len() * least.max(8) + entries * ENTRY,
     };
     around * of_around + own + EACH_ROW
@@ -235,9 +229,8 @@ pub fn plain(shape: Shape, counted: &Counted, most_of_one: usize) -> bool {
 ///
 /// So each part of a request is decoded once or twice, and this takes about
 /// as long as decoding the request without its repetitions. What is decoded
-/// is let go of before it is much, but for one part or one row that is, of
-/// which an events table writes no more than a column can hold: twice that,
-/// once put together and once in the column, and the part itself a few times
+/// is let go of before it is much, but for one part or one row that is: that,
+/// once put together and once in its columns, and the part itself a few times
 /// over, are the most there is at once.
 ///
 /// A sender's row may be as much as the server is told (`--max-row-mb`), and
@@ -268,7 +261,7 @@ impl std::fmt::Display for TooLarge {
         let row = match shape {
             Shape::Traces => "span",
             Shape::Metrics => "data point",
-            Shape::Otel | Shape::Events => "log record",
+            Shape::Otel => "log record",
         };
         let (metric, row_at) = if shape == Shape::Metrics { (format!(", metric {}", at[2]), at[4]) } else { (String::new(), at[2]) };
         write!(f, "{row} {row_at} of resource {}, scope {}{metric}, each counted from 1 in the request, is larger than a row may be here: it was sent as {sent} bytes, and its columns with what stands around it come to more than {} MiB (--max-row-mb). Nothing of the request was taken", at[0], at[1], most >> 20)
@@ -298,9 +291,6 @@ fn past(shape: Shape, payload: &[u8], most_repeated: u64, most_of_one: usize) ->
 /// column can hold: less than what [`ROW_BYTES`] leaves.
 const MEASURED_ROWS: usize = 4_096;
 const MEASURED_BYTES: usize = 64 << 10;
-
-/// A record with a number of severity and nothing else.
-const SAYS_LITTLE: &[u8] = &[2 << 3, 1];
 
 thread_local! {
     /// What is written of a column on this thread ([`most`]).
@@ -350,22 +340,17 @@ struct Around<'a> {
     /// The field it goes on by, down to the rows.
     down: u32,
     /// What its other fields add to the rows under it: asked at the first.
-    adds: Option<Adds<'a>>,
+    adds: Option<Adds>,
 }
 
 /// What a level says for all the rows under it, in the columns.
 #[derive(Default)]
-struct Adds<'a> {
+struct Adds {
     /// What each row repeats of it.
     each: usize,
     /// The most it is in one, and whether that was measured or reckoned.
     most: usize,
     measured: bool,
-    /// What a row may write once more of it, and that by each key: in the
-    /// events table, the attributes of a resource whose names a record's own
-    /// have.
-    twice: usize,
-    by_key: Option<ahash::AHashMap<&'a [u8], usize>>,
 }
 
 impl<'a> Look<'a> {
@@ -406,13 +391,13 @@ impl<'a> Look<'a> {
                 }
             }
         }
-        let sum = |of: fn(&Adds<'_>) -> usize| self.around.iter().filter_map(|around| around.adds.as_ref()).map(of).sum::<usize>();
+        let sum = |of: fn(&Adds) -> usize| self.around.iter().filter_map(|around| around.adds.as_ref()).map(of).sum::<usize>();
         self.repeated += sum(|adds| adds.each) as u64;
         if self.repeated > self.most_repeated {
             return false;
         }
         let own = row_adds(self.shape, row, 0, MAP_ENTRY / 2);
-        own + sum(|adds| adds.most + adds.twice) <= self.most_of_one || self.takes_large(row, own)
+        own + sum(|adds| adds.most) <= self.most_of_one || self.takes_large(row, own)
     }
 
     /// The same of a row that is more than a table takes, were it and what
@@ -429,7 +414,7 @@ impl<'a> Look<'a> {
         }
         for level in 0..self.around.len() {
             if self.around[level].adds.as_ref().is_some_and(|adds| !adds.measured) {
-                let (most, _) = self.added(level, &self.says(level), &[], false, 1);
+                let most = self.added(level, &self.says(level), &[], false, 1);
                 let adds = self.around[level].adds.as_mut().expect("asked before a row is");
                 (adds.most, adds.measured) = (most, true);
             }
@@ -438,21 +423,7 @@ impl<'a> Look<'a> {
         if most > self.most_of_one {
             return false;
         }
-        most += self.added(self.around.len(), &[], row, false, 1).0 + EACH_ROW;
-        for around in &mut self.around {
-            let Some(adds) = around.adds.as_mut().filter(|adds| adds.twice > 0 && most + adds.twice > self.most_of_one) else { continue };
-            let message = around.message;
-            let by_key = adds.by_key.get_or_insert_with(|| {
-                let (mut resource, mut r): (&[u8], _) = (&[], Reader::new(message));
-                while let Ok(Some((f, v))) = r.next() {
-                    if let (1, Value::Bytes(bytes)) = (f, v) {
-                        resource = bytes;
-                    }
-                }
-                crate::events::by_key(resource)
-            });
-            most += crate::events::hidden(row, by_key);
-        }
+        most += self.added(self.around.len(), &[], row, false, 1) + EACH_ROW;
         most <= self.most_of_one
     }
 
@@ -477,9 +448,6 @@ impl<'a> Look<'a> {
             2 => 3,
             _ => return 0,
         };
-        if self.shape == Shape::Events {
-            return 0;
-        }
         let (mut entries, mut r) = (0, Reader::new(self.around[level].message));
         while let Ok(Some((f, v))) = r.next() {
             if let (1, Value::Bytes(said)) = (f, v) {
@@ -493,7 +461,7 @@ impl<'a> Look<'a> {
         entries
     }
 
-    fn adds(&mut self, level: usize) -> Adds<'a> {
+    fn adds(&mut self, level: usize) -> Adds {
         let says = self.says(level);
         // Nothing stands around a request.
         if says.is_empty() || level == 0 {
@@ -503,23 +471,14 @@ impl<'a> Look<'a> {
         if says.len() > self.most_of_one {
             return Adds { most: says.len(), measured: true, ..Adds::default() };
         }
-        if self.shape == Shape::Events {
-            let (most, attributes) = self.added(level, &says, &[], true, 1);
-            let twice = if level == 1 { attributes } else { 0 };
-            return Adds { each: most + twice, most, measured: true, twice, by_key: None };
-        }
-        let (each, _) = self.added(level, &says, &[], true, 2);
-        Adds { each, most: says.len() * (MAP_ENTRY / 2), ..Adds::default() }
+        Adds { each: self.added(level, &says, &[], true, 2), most: says.len() * (MAP_ENTRY / 2), measured: false }
     }
 
     /// What the last of so many `times` a `row` adds to a batch, under what
-    /// `level` says and nothing else; and what of it is an event's
-    /// attributes. With what a resource says kept `once`, where it is short,
-    /// or not.
-    fn added(&mut self, level: usize, says: &[u8], row: &[u8], once: bool, times: usize) -> (usize, usize) {
-        // An event that says something of itself writes all that is said
-        // around it: what a scope is called is else in no column.
-        let mut request = if row.is_empty() && self.shape == Shape::Events { SAYS_LITTLE } else { row }.to_vec();
+    /// `level` says and nothing else. With what a resource says kept `once`,
+    /// where it is short, or not.
+    fn added(&mut self, level: usize, says: &[u8], row: &[u8], once: bool, times: usize) -> usize {
+        let mut request = row.to_vec();
         for above in (0..self.levels.len()).rev() {
             let says = if above == level { says } else { &[] };
             let mut out = Vec::with_capacity(says.len() + request.len() + 12);
@@ -527,10 +486,6 @@ impl<'a> Look<'a> {
             put_bytes(&mut out, self.around.get(above).map_or(self.levels[above][0], |around| around.down), &request);
             request = out;
         }
-        let held = |batch: &Rows| match batch {
-            Rows::Events(_, events) => (events.bytes(), events.attributes_bytes()),
-            _ => (weighs(batch), 0),
-        };
         let mut batch = self.batches[usize::from(once)].take().unwrap_or_else(|| {
             let mut batch = Rows::new(self.shape);
             if once {
@@ -538,19 +493,16 @@ impl<'a> Look<'a> {
             }
             batch
         });
-        if let Rows::Events(decoder, events) = &mut batch {
-            decoder.make_room(events, request.len());
-        }
-        let mut before = (0, 0);
+        let mut before = 0;
         for _ in 0..times {
-            before = held(&batch);
+            before = weighs(&batch);
             batch.decode_from(&request, &mut Place::default(), usize::MAX);
         }
-        let after = held(&batch);
-        if batch.rows() < MEASURED_ROWS && after.0 < MEASURED_BYTES {
+        let after = weighs(&batch);
+        if batch.rows() < MEASURED_ROWS && after < MEASURED_BYTES {
             self.batches[usize::from(once)] = Some(batch);
         }
-        (after.0 - before.0, after.1 - before.1)
+        after - before
     }
 }
 
@@ -573,8 +525,6 @@ struct Said {
     /// The most a row adds for it and for what stands around it: each byte
     /// at its most, or what the rows before it were found to add.
     most: usize,
-    /// What a row may write of it that the rows before it did not.
-    more: usize,
     /// The rows and the bytes the columns had when they last were asked
     /// under it, and the most a row was found to add for it and what stands
     /// around it.
@@ -649,25 +599,16 @@ impl Room {
         self.each = most + EACH_ROW;
     }
 
-    /// What was said by `whom` may add so many `bytes` to a row that it adds
-    /// to no other: how a row says something else of itself is then no
-    /// measure of the next.
-    #[inline]
-    pub(crate) fn may_add(&mut self, whom: usize, bytes: usize) {
-        self.around[whom].more = bytes;
-    }
-
     /// The columns have so many `rows` and `bytes`: what the rows put under
     /// each of those that stand around the next one added is the most that
     /// they repeat of it, since they are all under it. A byte may be six in
-    /// the columns or a hundred, and mostly is one: with 200 MB around them
+    /// the columns, and mostly is one: with 200 MB around them
     /// each row was let in as 1.2 GB, and was a file.
     fn found(&mut self, rows: usize, bytes: usize) {
-        let (mut more, mut above) = (0, 0);
+        let mut above = 0;
         for said in &mut self.around {
-            more += said.more;
             if let Some((had, held)) = said.then.filter(|&(had, _)| rows > had) {
-                let each = (bytes - held).div_ceil(rows - had) + more;
+                let each = (bytes - held).div_ceil(rows - had);
                 said.found = Some(said.found.map_or(each, |found| found.min(each)));
             }
             said.then = Some((rows, bytes));
@@ -932,6 +873,21 @@ pub(crate) fn fit_of(mut held: Vec<u64>, most: usize) -> usize {
     fit.count().max(1)
 }
 
+/// The strings that a column chunk keeps once each, those of its dictionary:
+/// none where it has none.
+pub(crate) fn kept_once<R: ChunkReader + 'static>(from: Arc<R>, footer: &ParquetMetaData, group: usize, at: usize) -> Result<Vec<bytes::Bytes>> {
+    let (rows, column) = (footer.row_group(group).num_rows().max(0) as usize, footer.row_group(group).column(at));
+    let Some(Page::DictionaryPage { buf, num_values, .. }) = SerializedPageReader::new(from, column, rows, None)?.get_next_page()? else { return Ok(Vec::new()) };
+    let mut left = &buf[..];
+    (0..num_values)
+        .map(|_| {
+            let bytes = in_full(&mut left)? as usize;
+            let end = buf.len() - left.len();
+            Ok(buf.slice(end - bytes..end))
+        })
+        .collect()
+}
+
 /// The bytes of strings each row of a column chunk holds once it is read.
 fn lengths<R: ChunkReader + 'static>(from: Arc<R>, footer: &ParquetMetaData, group: usize, at: usize) -> Result<Vec<u64>> {
     let (rows, column) = (footer.row_group(group).num_rows().max(0) as usize, footer.row_group(group).column(at));
@@ -1087,7 +1043,7 @@ pub(crate) mod tests {
     use crate::otlp::Rows;
     use crate::pb::{put_bytes, put_fixed64};
 
-    pub(crate) const SHAPES: [Shape; 4] = [Shape::Otel, Shape::Events, Shape::Traces, Shape::Metrics];
+    pub(crate) const SHAPES: [Shape; 3] = [Shape::Otel, Shape::Traces, Shape::Metrics];
 
     /// Whether a request is too large, whatever of it is.
     fn past(shape: Shape, payload: &[u8], most_repeated: u64, most_of_one: usize) -> bool {
@@ -1106,7 +1062,7 @@ pub(crate) mod tests {
             let value = attribute(b"k", &text(&b"a".repeat(MOST)));
             message(&[(attributes(shape), &value)])
         };
-        for (shape, named) in [(Shape::Otel, "log record 4 of resource 3, scope 1, "), (Shape::Events, "log record 4 of resource 3, scope 1, "), (Shape::Traces, "span 4 of resource 3, scope 1, "), (Shape::Metrics, "data point 1 of resource 3, scope 1, metric 2, ")] {
+        for (shape, named) in [(Shape::Otel, "log record 4 of resource 3, scope 1, "), (Shape::Traces, "span 4 of resource 3, scope 1, "), (Shape::Metrics, "data point 1 of resource 3, scope 1, metric 2, ")] {
             let row = long(shape);
             // Two resources of three rows each, and one with the row after three.
             let few = saying(shape, &[&[], &[], &[], &[]], 3, &[]);
@@ -1354,7 +1310,7 @@ pub(crate) mod tests {
     /// given for it: fields of the message it stands in.
     pub(crate) fn saying(shape: Shape, says: &[&[u8]; 4], rows: usize, row: &[u8]) -> Vec<u8> {
         let time = match shape {
-            Shape::Otel | Shape::Events => 1,
+            Shape::Otel => 1,
             Shape::Traces => 7,
             Shape::Metrics => 3,
         };
@@ -1393,7 +1349,7 @@ pub(crate) mod tests {
     /// The field of a row that holds its attributes.
     fn attributes(shape: Shape) -> u32 {
         match shape {
-            Shape::Otel | Shape::Events => 6,
+            Shape::Otel => 6,
             Shape::Traces => 9,
             Shape::Metrics => 7,
         }
@@ -1405,6 +1361,17 @@ pub(crate) mod tests {
 
     pub(crate) fn attribute(key: &[u8], value: &[u8]) -> Vec<u8> {
         message(&[(1, key), (2, value)])
+    }
+
+    /// A value that is some `long` bytes in the columns of its row and a sixth
+    /// of them as it is sent: a list of a text that JSON escapes.
+    pub(crate) fn escaped(long: usize) -> Vec<u8> {
+        message(&[(5, &message(&[(1, &text(&vec![1; long / 6]))]))])
+    }
+
+    /// So many rows with such an attribute each.
+    pub(crate) fn long_rows(shape: Shape, long: usize, rows: usize) -> Vec<u8> {
+        saying(shape, &[&[], &[], &[], &[]], rows, &message(&[(attributes(shape), &attribute(b"long", &escaped(long)))]))
     }
 
     /// `long` bytes and a little said once by a resource, a scope or a
@@ -1439,10 +1406,6 @@ pub(crate) mod tests {
             for (field, what) in [(1, "a metric's name"), (2, "a metric's description"), (3, "a metric's unit")] {
                 out.push(([Vec::new(), Vec::new(), Vec::new(), message(&[(field, &word)])], what));
             }
-        }
-        if shape == Shape::Events {
-            // What plain JSON loses, and is written with its type as well.
-            out.push(resource(many(1, &|_| message(&[(7, b"\x01\x02")])), "bytes of a resource"));
         }
         out
     }
@@ -1532,8 +1495,13 @@ pub(crate) mod tests {
                         first += piece.num_rows();
                     }
                 }
-                // All but what is kept once, and what events leave out.
-                assert!(in_pieces >= said.len() - 3, "{shape}, noted {noted}: {in_pieces} of {}", said.len());
+                // All but what is kept once.
+                let once = match shape {
+                    Shape::Otel | Shape::Traces if noted => 7,
+                    Shape::Metrics if noted => 9,
+                    _ => 3,
+                };
+                assert!(in_pieces >= said.len() - once, "{shape}, noted {noted}: {in_pieces} of {}", said.len());
             }
         }
     }
@@ -1641,7 +1609,7 @@ pub(crate) mod tests {
             out
         })]);
         // Lists of values, and one with a value that plain JSON cannot
-        // hold, for which the events table writes all of it twice.
+        // hold.
         let list = |field: u32, items: &[u8]| message(&[(field, items)]);
         let lossy = |items: Vec<u8>| [items, nan.clone()].concat();
         let values = [
@@ -1676,7 +1644,7 @@ pub(crate) mod tests {
                     // The same said by the resource.
                     let resource = message(&[(1, &attribute), (1, &attribute)]);
                     let under = message(&[(1, &message(&[(1, &resource), (2, &message(&[(2, b"")]))]))]);
-                    if shape == Shape::Otel || shape == Shape::Events {
+                    if shape == Shape::Otel {
                         let mut rows = Rows::new(shape);
                         assert_eq!(rows.decode(&under), 1);
                         let widest_here = rows.bytes();
@@ -1684,34 +1652,6 @@ pub(crate) mod tests {
                     }
                 }
             }
-        }
-    }
-
-    /// In the events table what a resource says is written beside a record's
-    /// own where that hides it, and what a scope is called only with a record
-    /// that has a context: the rows before such a one are no measure of it.
-    #[test]
-    fn rows_that_repeat_less_are_no_measure_of_one_that_repeats_more() {
-        const MOST: usize = 2_000_000;
-        let word = text(&b"w".repeat(20_000));
-        let (plain, mut seen) = (message(&[(2, &message(&[(5, &text(b"x"))]))]).repeat(20), Vec::new());
-        put_fixed64(&mut seen, 11, 1);
-        for (resource, scope, own) in [
-            (message(&[(1, &message(&[(1, &attribute(b"k", &word))]))]), vec![], message(&[(6, &attribute(b"k", &text(b"own")))])),
-            (vec![], message(&[(1, &word)]), seen),
-        ] {
-            let body = saying(Shape::Events, &[&[], &resource, &[scope, plain.clone()].concat(), &[]], 400, &own);
-            let (mut rows, mut place, mut put) = (Rows::new(Shape::Events), Place::default(), 0);
-            loop {
-                let (more, last) = rows.decode_from(&body, &mut place, MOST);
-                assert!(more > 0 && rows.bytes() <= MOST, "{more} rows of {} bytes", rows.bytes());
-                put += more;
-                rows.finish();
-                if last {
-                    break;
-                }
-            }
-            assert_eq!(put, 420);
         }
     }
 
@@ -1776,13 +1716,10 @@ pub(crate) mod tests {
     #[test]
     fn what_the_rows_of_a_request_repeat_is_measured_and_not_guessed() {
         const ROWS: usize = 400;
-        // An event with a word of its own says what its scope is called.
-        let mut seen = Vec::new();
-        put_fixed64(&mut seen, 11, 1);
-        for (shape, own) in SHAPES.map(|shape| (shape, &[][..])).into_iter().chain([(Shape::Events, &seen[..])]) {
+        for shape in SHAPES {
             for (says, what) in said_once(shape, 3_000) {
                 let what = format!("{shape}: {what}");
-                let body = saying(shape, &says.each_ref().map(|says| &says[..]), ROWS, own);
+                let body = saying(shape, &says.each_ref().map(|says| &says[..]), ROWS, &[]);
                 let (mut look, mut rows) = (Look::new(shape, u64::MAX, ROW_BYTES), Rows::new(shape));
                 rows.note_sources();
                 assert!(look.takes(&body), "{what}");
@@ -1790,10 +1727,10 @@ pub(crate) mod tests {
                 // What is kept once is no repetition, and is little here.
                 let (held, repeated) = (weighs(&rows), look.repeated as usize);
                 assert!(repeated + 4_000 + ROWS * 200 >= held, "{what}: {held} bytes are held, and {repeated} were measured");
-                assert!(repeated <= if shape == Shape::Events { 2 } else { 1 } * held + ROWS * 600, "{what}: {held} bytes are held, and {repeated} were measured");
+                assert!(repeated <= held + ROWS * 600, "{what}: {held} bytes are held, and {repeated} were measured");
                 // Between what a request may repeat and may not.
                 assert!(!past(shape, &body, repeated as u64, ROW_BYTES), "{what}");
-                assert!(past(shape, &body, repeated as u64 - 1, ROW_BYTES), "{what}");
+                assert!(repeated == 0 || past(shape, &body, repeated as u64 - 1, ROW_BYTES), "{what}");
             }
         }
         // A few hundred bytes in a row for what is kept once and short, and
@@ -1851,72 +1788,6 @@ pub(crate) mod tests {
             let body = saying(Shape::Otel, &says.each_ref().map(|says| &says[..]), 1, &[]);
             let mut look = Look::new(Shape::Otel, u64::MAX, 20_000);
             assert!(!look.takes(&body) && look.batches.iter().all(Option::is_none));
-        }
-    }
-
-    /// An events row of empty attributes, each two bytes and 38 of its
-    /// column, up to what a column holds and past that: known for what it
-    /// is, whether a resource, a scope or the record says them, and not
-    /// written further than a column goes.
-    #[test]
-    fn a_row_near_what_a_column_holds_is_measured_for_what_it_is() {
-        const HOLDS: usize = 8 << 20;
-        const TAKES: usize = HOLDS - (1 << 20);
-        let shape = Shape::Events;
-        for whose in ["resource", "scope", "record"] {
-            for empties in [90_000, 140_000, 190_000, 192_500, 193_500, 215_000, 220_000, 225_000, 400_000] {
-                let empty = |field: u32| message(&[(field, b"")]).repeat(empties);
-                let body = match whose {
-                    "resource" => saying(shape, &[&[], &message(&[(1, &empty(1))]), &[], &[]], 2, &[]),
-                    "scope" => saying(shape, &[&[], &[], &message(&[(1, &empty(3))]), &[]], 2, &[]),
-                    _ => saying(shape, &[&[]; 4], 2, &empty(6)),
-                };
-                let mut rows = Rows::new(shape);
-                assert_eq!(rows.decode(&body), 2);
-                let is = rows.bytes() / 2;
-                MOST.set(HOLDS);
-                // After one that leaves something in the batch.
-                let before = request(shape, 20_000, 1, &[]);
-                let (mut look, mut ended) = (Look::new(shape, u64::MAX, TAKES), Rows::new(shape));
-                let takes = look.takes(&before) && look.takes(&body);
-                ended.decode_from(&body, &mut Place::default(), 1);
-                MOST.set(COLUMN_BYTES);
-                assert_eq!(takes, is <= TAKES, "{whose}: a row of {is} bytes, where {TAKES} are taken");
-                if whose != "record" && takes {
-                    assert!(look.repeated as usize >= 2 * is, "{whose}: {is} bytes a row, and {} for two", look.repeated);
-                }
-                assert!(ended.bytes() <= HOLDS + 1_000 && ended.bytes() >= is.min(HOLDS), "{whose}: {} bytes made of {is}", ended.bytes());
-            }
-        }
-        // What is written already is put no further either.
-        let long = saying(shape, &[&[], &message(&[(1, &message(&[(1, &attribute(b"k", &text(&b"v".repeat(HOLDS - 1_000)))), (1, b"")]))]), &[], &[]], 1, &message(&[(6, &attribute(b"k", &text(&b"w".repeat(HOLDS - 1_000))))]));
-        MOST.set(HOLDS);
-        let mut ended = Rows::new(shape);
-        ended.decode_from(&long, &mut Place::default(), 1);
-        MOST.set(COLUMN_BYTES);
-        assert!((HOLDS..HOLDS + 1_000).contains(&ended.bytes()), "{} bytes made", ended.bytes());
-    }
-
-    /// A record writes once more what its own attributes hide of its
-    /// resource's, and no more than those: a row is told by them, and with
-    /// one that hides nothing is taken.
-    #[test]
-    fn what_a_record_hides_of_its_resource_is_what_its_row_is_measured_with() {
-        const MOST: usize = 1 << 20;
-        let long = attribute(b"long", &text(&b"v".repeat(600_000)));
-        let short = attribute(b"short", &text(b"v"));
-        let body = |own: &[u8], times| saying(Shape::Events, &[&[], &message(&[(1, &message(&[(1, &long), (1, &short)]))]), &[], &[]], times, &message(&[(6, own)]));
-        let takes = |own: &[u8]| !past(Shape::Events, &body(own, 3), u64::MAX, MOST);
-        assert!(takes(&attribute(b"another", &text(b"w"))) && takes(&short) && takes(&message(&[(1, b"long")])) && !takes(&attribute(b"long", &text(b"w"))));
-        assert!(!takes(&attribute(b"another", &text(&b"w".repeat(500_000)))));
-        // As long as the rows are.
-        for own in [&attribute(b"long", &text(b"w")), &short] {
-            let (mut rows, mut once) = (Rows::new(Shape::Events), Rows::new(Shape::Events));
-            rows.decode(&body(own, 1));
-            once.decode(&saying(Shape::Events, &[&[], &message(&[(1, &message(&[(1, &long), (1, &short)]))]), &[], &[]], 1, &message(&[(6, &attribute(b"other", &text(b"w")))])));
-            let resource = message(&[(1, &long), (1, &short)]);
-            let hidden = crate::events::hidden(&message(&[(6, own)]), &crate::events::by_key(&resource));
-            assert!((once.bytes() + hidden..once.bytes() + hidden + 200).contains(&rows.bytes()), "{} bytes, of which {hidden} hidden, and {}", rows.bytes(), once.bytes());
         }
     }
 
@@ -1987,9 +1858,6 @@ pub(crate) mod tests {
             rows.bytes()
         });
         assert!((MOST..MOST + 1_000).contains(&written(MOST)), "{}", written(MOST));
-        let empties = |n: usize| message(&[(5, &message(&[(5, &message(&[(1, b"")]).repeat(n))]))]);
-        let refused = |row: &[u8]| past(Shape::Events, &request(Shape::Events, 10, 1, row), u64::MAX, MOST);
-        assert!(!refused(&empties(7_000)) && refused(&empties(9_000)));
         let refused = |n: usize| past(Shape::Metrics, &request(Shape::Metrics, 10, 1, &message(&[(5, b"")]).repeat(n)), u64::MAX, MOST);
         assert!(!refused(16_000) && refused(20_000));
     }
@@ -2003,14 +1871,9 @@ pub(crate) mod tests {
                 assert!(plain(shape, &count(body), ROW_BYTES), "{shape}");
             }
             // A million rows under 100 KiB of a schema's address are a
-            // hundred gigabytes of them, which go to a hundred files. (The
-            // events table has a service's name in one column, and the
-            // others in two.)
+            // hundred gigabytes of them, which go to a hundred files.
             let large = |length| {
-                let body = match shape {
-                    Shape::Events => request(shape, length, 1 << 20, &[]),
-                    _ => saying(shape, &[&[], &message(&[(3, &b"n".repeat(length))]), &[], &[]], 1 << 20, &[]),
-                };
+                let body = saying(shape, &[&[], &message(&[(3, &b"n".repeat(length))]), &[], &[]], 1 << 20, &[]);
                 assert_eq!(count(&body).rows, 1 << 20);
                 assert!(!plain(shape, &count(&body), ROW_BYTES), "{shape}");
                 too_large(shape, &body, ROW_BYTES)
@@ -2018,9 +1881,8 @@ pub(crate) mod tests {
             assert!(!large(100 << 10), "{shape}");
             assert!(large(130 << 10), "{shape}");
             // And under an attribute, though a batch keeps it once: 50 MB
-            // over 20,000 rows were a terabyte, sent as 49 KB. An event may
-            // write one of its resource twice.
-            for (whose, length) in [(1, if shape == Shape::Events { 60 << 10 } else { 120 << 10 }), (1, 130 << 10), (2, 120 << 10), (2, 130 << 10)] {
+            // over 20,000 rows were a terabyte, sent as 49 KB.
+            for (whose, length) in [(1, 120 << 10), (1, 130 << 10), (2, 120 << 10), (2, 130 << 10)] {
                 let attribute = message(&[(if whose == 1 { 1 } else { 3 }, &attribute(b"k", &text(&b"v".repeat(length))))]);
                 let mut says: [&[u8]; 4] = [&[]; 4];
                 let said = message(&[(1, &attribute)]);
@@ -2029,26 +1891,12 @@ pub(crate) mod tests {
             }
             // Two thousand attributes that say nothing are 16 KB of a row
             // in a batch, and as long to write as 128.
-            if shape != Shape::Events {
-                let empty = |n: usize| too_large(shape, &saying(shape, &[&[], &message(&[(1, &message(&[(1, b"")]).repeat(n))]), &[], &[]], 1 << 20, &[]), ROW_BYTES);
-                assert!(!empty(2_000) && empty(2_100), "{shape}");
-            }
+            let empty = |n: usize| too_large(shape, &saying(shape, &[&[], &message(&[(1, &message(&[(1, b"")]).repeat(n))]), &[], &[]], 1 << 20, &[]), ROW_BYTES);
+            assert!(!empty(2_000) && empty(2_100), "{shape}");
             // The same of one resource among others.
             let body = [request(shape, 10, 10, &[]), request(shape, 200 << 10, 1 << 20, &[])].concat();
             assert!(!plain(shape, &count(&body), ROW_BYTES) && too_large(shape, &body, ROW_BYTES), "{shape}");
         }
-        // What is small as it is sent and large as events hold it: not
-        // plain, and refused by what it comes to.
-        let nan = message(&[(1, &{
-            let mut out = Vec::new();
-            put_fixed64(&mut out, 4, f64::NAN.to_bits());
-            out
-        })]);
-        let resource = message(&[(1, &attribute(b"k", &message(&[(5, &nan.repeat(16 << 10 >> 3))])))]);
-        let body = saying(Shape::Events, &[&[], &message(&[(1, &resource)]), &[], &[]], 1 << 20, &[]);
-        let counted = Shape::Events.count(&body).unwrap();
-        assert!(counted.repeated < MOST_REPEATED / 4 && !plain(Shape::Events, &counted, ROW_BYTES));
-        assert!(too_large(Shape::Events, &body, ROW_BYTES));
     }
 
     /// A list of 40,000 keys was looked through for each of them.
@@ -2057,7 +1905,7 @@ pub(crate) mod tests {
         let keys: Vec<u8> = (0..200_000).flat_map(|i| message(&[(1, &attribute(format!("k{i}").as_bytes(), &text(b"")))])).collect();
         let row = message(&[(6, &attribute(b"k", &message(&[(6, &keys)])))]);
         let began = std::time::Instant::now();
-        assert!(!past(Shape::Events, &request(Shape::Events, 10, 1, &row), u64::MAX, 5 << 20));
+        assert!(!past(Shape::Otel, &request(Shape::Otel, 10, 1, &row), u64::MAX, 5 << 20));
         assert!(began.elapsed().as_secs() < 20, "{:?}", began.elapsed());
     }
 }
