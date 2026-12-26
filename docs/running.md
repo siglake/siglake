@@ -114,13 +114,40 @@ prototype's repository, before the code moved here.
   the disk stayed free, the server lived, every row was there once, and 23
   merges held in memory what they would have put by. With half of the size
   (7,977 MiB) the log filled that disk 20 s into the refusal and the server
-  ended ("No space left on device"). Where merges are to hold nothing in
-  memory, or where other data on the log's disk may grow after the start, give
-  the log a disk of its own, or tell `--max-uncommitted-mb` under half of what
-  will be free, or put what merges put by on another disk (`--scratch-dir`).
-  The manifests in `deploy/k8s` give the server and the compactor
-  `--scratch-dir=/scratch`, an `emptyDir` on the node's own disk: what is put
-  by is then neither on the log's volume, nor in memory.
+  ended ("No space left on device"). So while commits cannot be made a server
+  that is told nothing may answer 429 sooner than 1.0.2 did, which took rows
+  until half of the disk's size was behind rows not yet committed, where the
+  disk had as much free: on a disk of 1,000 GB with 550 free at the start and
+  nothing in the log, 500 GB, and now it is 275. To go on for longer through
+  an outage, tell `--max-uncommitted-mb` more, but less than the log's disk
+  will have free; merges and folds have that much less room beside the log.
+  Where other data on that disk may grow after the start, give the log a disk
+  of its own, or tell `--max-uncommitted-mb` under half of what will be free.
+  Neither by itself keeps merges from holding in memory what they would have
+  put by, as the runs on disks of the log's own above show: that takes a
+  `--scratch-dir` on another disk, or a log's disk with room to spare. How
+  much is by the workers, since the most their batches may hold is kept for
+  the log: `--batch-mb` for each, which told nothing is 512 MiB, or a seventh
+  of the memory for each worker where that is less. With the defaults merges
+  and folds have no room at all where the log's disk had no more for it at the
+  start than twice the batches and the requests together, for as long as the
+  server runs, unless other data makes way there. For sixteen workers in 48
+  GiB those are 7,008 and 1,536 MiB, so 17,088 MiB; with three processors or
+  more, of 3.5 GiB of memory or more each, it is 1,216 MiB for each processor,
+  19 GiB for sixteen. Every merge that puts parts by then holds them in
+  memory, and every fold waits. With those sixteen workers in 48 GiB and the
+  log on an empty disk of 16 GiB, the same five tables, one table's commits
+  refused for 60 s, had 41 merges of 41 held in memory and the process 33,452
+  MiB at the most for a target of 36,608; with nothing kept for the batches
+  and half of the disk's size for the log it was 4 of 35, and 30,726 MiB;
+  every row was there once both times. In the runs on a disk of 4 GiB above,
+  the batches of eight workers are 584 MiB, which leaves merges some 480 MiB
+  in place of some 1,070: hence 20 merges in memory each time, and 4 in one
+  run with nothing kept for the batches. The log behind open batches is not
+  counted: the most it could be is kept in its place. The manifests in
+  `deploy/k8s` give the server and the compactor `--scratch-dir=/scratch`, an
+  `emptyDir` on the node's own disk: what is put by is then neither on the
+  log's volume, nor in memory.
 - **A Postgres database for the catalog** (`SIGLAKE_CATALOG`), when there is
   more than one table. It holds a row a table (the two tables Iceberg's JDBC
   catalog keeps, and one of siglake's own that says which program keeps each
@@ -3726,9 +3753,12 @@ under 1.5 million log records a second, and started again.
 **For an hour.** The same check with the database away for an hour under
 200,000 log records a second (82 MiB/s): the server took all 720 million
 rows at the rate they were sent, with a 99th-percentile latency of 5.2 ms,
-and committed none of them. At the end 30.4 GiB of its log waited, of the
-half of the log's disk that may. Its memory rose from 2.2 GiB to 6.5 GiB
-over the first ten minutes and was between 6.3 and 7.7 GiB from then on.
+and committed none of them. At the end 30.4 GiB of its log waited, under the
+most that may (`--max-uncommitted-mb`): told nothing, that takes a disk which
+has some 61 GiB for the log when the server starts, since the most is half of
+that, and with less there requests are answered 429 before the hour is over.
+Its memory rose from 2.2 GiB to 6.5 GiB over the first ten minutes and was
+between 6.3 and 7.7 GiB from then on.
 The first commit was made 0.4 seconds after the database was started, ten
 seconds after that fewer than two million rows waited, and a minute after
 it the server held 2.0 GiB again. The reader answered each of its 720
@@ -4323,9 +4353,11 @@ tables at 4,577 and 4,578 MiB. A server that has stopped so is started once
 with more memory than it ran in, or its tables are spread over more servers
 (`--max-tables`). Nor does a start listen before every table's log is read
 back: one whose log is at its bound while a table's commits are refused may
-wait until they are made, as 1.0.2's may. It says every ten seconds how many
-of the tables it has opened ("the start has opened N of the M tables with rows
-left in the log after T s").
+wait until they are made, as 1.0.2's may. A server whose requests name their
+tables (`--tables-root`) says every ten seconds how many of them it has opened
+("the start has opened N of the M tables with rows left in the log after T
+s"). One that writes a table of its own says nothing while it reads that
+table's log back.
 
 A server's name among a table's writers (`--writer`, the host's name by
 default) is on its commits: two servers must not share one.

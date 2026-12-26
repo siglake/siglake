@@ -177,9 +177,28 @@
   merges held in memory what they would have put by, the process 12,387 MiB at
   the most for a target of 12,160, and every row was there once. A
   `--max-uncommitted-mb` at or past what that disk has free leaves them no
-  room there at all; what it is told nothing is in the next entry. The
-  compactor, and a server without a log, put them where they did;
-  `--scratch-dir none` holds them in memory.
+  room there at all; what it is told nothing is in the next entry. A small
+  disk under many workers leaves them none either: what is kept for the
+  batches is the most they may hold, `--batch-mb` for each worker (told
+  nothing, 512 MiB, or a seventh of the memory for each worker where that is
+  less). With the defaults merges and folds have no room where the log's disk
+  had no more for it at the start than twice the batches and the requests
+  together: for sixteen workers in 48 GiB 7,008 and 1,536 MiB, so 17,088 MiB;
+  and with three processors or more, of 3.5 GiB of memory or more each, 1,216
+  MiB for each processor. Every merge that puts parts by then holds them in
+  memory, and every fold waits, for as long as the server runs, unless other
+  data makes way on that disk. With those sixteen workers and the log on an
+  empty disk of 16 GiB, the same five tables, one table's commits refused for
+  60 s, had 41 merges of 41 held in memory, the process 33,452 MiB at the most
+  for a target of 36,608; with nothing kept for the batches and half of the
+  disk's size for the log it was 4 of 35, and 30,726 MiB; every row was there
+  once both times. On the disk of 4 GiB above the batches of eight workers are
+  584 MiB, and 20 merges were held in memory each time, where with nothing
+  kept for them it was 4 (one run). What gives merges and folds room is
+  `--scratch-dir` on another disk, or a log's disk with room to spare.
+  **Open:** the log behind open batches is not counted, so the most it could
+  be is kept in its place. The compactor, and a server without a log, put them
+  where they did; `--scratch-dir none` holds them in memory.
 - **Told nothing, a server's log is bounded by half of what its disk has for
   it at the start, not by half of the disk's size.** In 1.0.2 and before,
   `--max-uncommitted-mb` told nothing was half of the size of the log's disk,
@@ -206,12 +225,19 @@
   memory. This changes the bound of a server whose log shares its disk with
   other data; on a disk of its own it is a little less than it was, by what
   the file system keeps for itself (7,559 MiB on a disk of 16 GiB, where half
-  of the size is 7,977). The figure is taken at the start and does not follow
-  what other data does afterwards. Where merges are to hold nothing in memory,
-  or other data on the log's disk may grow after the start, give the log a
-  disk of its own, tell `--max-uncommitted-mb` under half of what will be
-  free, or name a `--scratch-dir` on another disk. A bound that is told stays
-  as told.
+  of the size is 7,977). **So while commits cannot be made a server that is
+  told nothing may answer 429 sooner than 1.0.2 did.** That release took rows
+  until half of the disk's size was behind rows not yet committed, where the
+  disk had as much free: on a disk of 1,000 GB with 550 free at the start and
+  nothing in the log, 500 GB, and now it is 275. To go on for longer through
+  an outage, tell `--max-uncommitted-mb` more, but less than the log's disk
+  will have free; merges and folds have that much less room beside the log.
+  The figure is taken at the start and does not follow what other data does
+  afterwards: where that may grow, give the log a disk of its own, or tell
+  `--max-uncommitted-mb` under half of what will be free. Neither by itself
+  keeps merges from holding in memory what they would have put by: that takes
+  a `--scratch-dir` on another disk, or a log's disk with room to spare (the
+  entry before). A bound that is told stays as told.
 - **A server that is told to stop says what it waits for, and begins no
   merge.** A stop waits for the merge a table has under way, which takes
   seconds and for rows whose words are mostly their own minutes, and in
