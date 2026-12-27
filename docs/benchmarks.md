@@ -8,23 +8,26 @@ One run of each benchmark, what it was run on, and how to run it
 again. Every figure here is from a result line under `results/`, and the
 status dashboard's data is built from the same lines
 (`dashboard/build_data.py`), but for the traces and the metrics, which are
-the benchmark repository's. The newest full sets are release `1.0.1`'s on its
-defaults, of 20 and 24 December 2026 ([Release 1.0.1 on its
-defaults](#release-101-on-its-defaults)). Most of the others here are of
+the benchmark repository's. The newest sets are each on a release's
+defaults: the logs release `1.0.3`'s, of 27 December 2026, the traces and
+the metrics release `1.0.1`'s, of 20 December ([The newest sets, on the
+defaults](#the-newest-sets-on-the-defaults)). Most of the others here are of
 18 December 2026, run with the programs of release `1.0.0` as its page on
 GitHub holds them (`scripts/release_bench.sh` and `scripts/ten_billion.sh`
 with `RELEASE_PUBLISHED=1`): the two of a billion rows on arm64 and on x86,
 the ten billion rows on arm64, with the index named under the rule below.
-One load is newer: Hippodrome's rows sent to release `1.0.2` by its own
+Two loads are of release `1.0.2`: Hippodrome's rows sent to it by its own
 client on 26 December 2026 ([Hippodrome, a billion
-rows](#hippodrome-a-billion-rows)).
+rows](#hippodrome-a-billion-rows)), and one of the ten billion rows, of
+which only the time until it was at rest is given ([The hard corpus, ten
+billion rows](#the-hard-corpus-ten-billion-rows)).
 
 ## The machine and the rule
 
 One **m8gd.4xlarge** in us-west-2: 16 Graviton4 vCPU, 64 GiB, local NVMe,
 the table in S3 in the same region. The rows go through the ingest role
-(`siglake ingest`; in release 1.0.0, which these figures are of, `siglake
-serve`) on its defaults from sixteen connections of a load generator on the
+(`siglake ingest`; in release 1.0.0, which most of these figures are of,
+`siglake serve`) on its defaults from sixteen connections of a load generator on the
 same machine, each request synced to the write-ahead log on the NVMe before
 its reply. The questions are then asked of the table the server left, by
 the reader (`siglake query`; in 1.0.0 `siglake-query serve`) on the same
@@ -36,8 +39,8 @@ machine.
   beside another system's time until every row could be asked for. The
   server goes on merging after it, and the questions were asked of the
   table as that left it. Release 1.0.0's sender did not measure when the
-  merges ended; release 1.0.1's does ([Release 1.0.1 on its
-  defaults](#release-101-on-its-defaults)). MiB/s is of uncompressed OTLP
+  merges ended; a sender since release 1.0.1 does ([The newest sets, on
+  the defaults](#the-newest-sets-on-the-defaults)). MiB/s is of uncompressed OTLP
   protobuf.
 - **Cold.** The first ask of a reader just started and ready, with the
   machine's page cache dropped. Before it says it is ready a reader has
@@ -48,8 +51,9 @@ machine.
   is not kept for the next ask. Each file's index directory and Parquet
   footer are kept, and the directory lists the file's commonest words with
   their counts, so a few counts are answered from it with no request to the
-  store: three of Hippodrome's 57 questions (1.4 to 1.5 ms), four of the
-  sixteen operations and two of the 41 (0.9 to 1.3 ms). The published
+  store: three of Hippodrome's 57 questions (in release 1.0.0's sets 1.4 to
+  1.5 ms), four of the sixteen operations and two of the 41 (in release
+  1.0.0's sets 0.9 to 1.3 ms). The published
   Hippodrome run also had its data caches off and its files' metadata kept,
   and made at least 128 requests for each question; over the 54 questions
   for which siglake made any, the warm figures are 83.8 ms and 365.0.
@@ -73,22 +77,24 @@ machine.
   41) only the number of rows is compared. Of the other engines on the hard
   corpus every answer was compared, cold and warm.
 
-The index of these tables is without the resource's and scope's attribute
+The index of the tables of 18 December is without the resource's and
+scope's attribute
 values, which a server has also built by default since later on 15
 December. The figures they are set beside were made without, so the
 benchmark scripts now name their index without them, and a run again stays
 like for like. With them, ten billion rows load at 5.8% less.
 
-## Release 1.0.1 on its defaults
+## The newest sets, on the defaults
 
-The newest full sets are of release 1.0.1, as its page on GitHub holds its
-programs, with every setting at its default: the index holds the
-resource's and scope's attribute values too. The logs were loaded and
-asked by the rule above on 24 December 2026, on the same machine type,
-Hippodrome in six turns of three asks and the hard corpus in three turns
-of one cold ask and five more, as release 1.0.0's ten billion rows below
-were, where its billion rows below have three asks in each of six. The
-traces and the metrics are the benchmark repository's trials of 20
+The newest sets of logs are of release 1.0.3, as its page on GitHub holds
+its programs, with every setting at its default: the index holds the
+resource's and scope's attribute values too. They were loaded and asked by
+the rule above on 27 December 2026, on the same machine type, Hippodrome
+in six turns of three asks and the hard corpus in three turns of one cold
+ask and five more, as release 1.0.0's ten billion rows below were, where
+its billion rows below have three asks in each of six. Each is the first
+load that the release's programs made of its test. The traces and the
+metrics are release 1.0.1's, the benchmark repository's trials of 20
 December 2026, on an m9gd.4xlarge (16 arm64 vCPU, one NVMe disk) in the
 same region: for each question a reader just started, with the page cache
 dropped, is asked once cold and five times more, in five rounds for the
@@ -97,9 +103,9 @@ compared with the truth, which DuckDB makes.
 
 | | release, day | load, until every row is in the table | load, until nothing is left to merge | stored, a row, span or point | cold / warm / fully cached, and the questions answered |
 |---|---|---|---|---|---|
-| Hippodrome's logs, a billion rows | 1.0.1, 24 December | 5,403,537 rows/s (2,214 MiB/s) | 5,300,222 rows/s (2,172 MiB/s) | 33.7 bytes (25.0 data, 8.7 index) | 129.3 / 63.7 / 20.1 ms, 57 of 57 |
-| the hard corpus, a billion rows | 1.0.1, 24 December | 2,786,473 rows/s (2,186 MiB/s) | 2,537,032 rows/s (1,991 MiB/s) | 61.4 bytes (42.3 data, 19.1 index) | 115.6 / 24.4 / 6.1 ms, 16 of 16 |
-| the hard corpus, ten billion rows | 1.0.1, 24 December | 2,831,992 rows/s (2,222 MiB/s) | 2,275,488 rows/s (1,785 MiB/s) | 60.2 bytes (41.6 data, 18.6 index) | 218.9 / 88.8 / 11.0 ms, 16 of 16 |
+| Hippodrome's logs, a billion rows | 1.0.3, 27 December | 5,433,676 rows/s (2,227 MiB/s) | 4,650,843 rows/s (1,906 MiB/s) | 33.7 bytes (25.0 data, 8.7 index) | 126.4 / 61.0 / 16.0 ms, 57 of 57 |
+| the hard corpus, a billion rows | 1.0.3, 27 December | 2,790,443 rows/s (2,190 MiB/s) | 2,526,144 rows/s (1,982 MiB/s) | 61.5 bytes (42.4 data, 19.1 index) | 119.8 / 25.4 / 6.4 ms, 16 of 16 |
+| the hard corpus, ten billion rows | 1.0.3, 27 December | 2,812,289 rows/s (2,207 MiB/s) | 1,588,000 rows/s (1,246 MiB/s) | 60.3 bytes (41.7 data, 18.6 index) | 212.8 / 89.2 / 11.9 ms, 16 of 16 |
 | agent traces, 2,023,391 spans | 1.0.1, 20 December | 73,611 spans/s (4,557 MiB/s) | 10,532 spans/s (652 MiB/s) | 7,290.7 bytes (7,288.0 data, 2.7 index) | 517.7 / none / 131.1 ms, 20 of 20 |
 | agent traces, 16,165,160 spans | 1.0.1, 20 December | 88,533 spans/s (5,453 MiB/s) | 8,087 spans/s (498 MiB/s) | 7,289.1 bytes (7,286.4 data, 2.7 index) | 899.1 / none / 226.4 ms, 17 of 20 |
 | metrics, 1,004,992,911 points over 7 days | 1.0.1, 20 December | 6,742,565 points/s (2,062 MiB/s) | 5,589,526 points/s (1,709 MiB/s) | 22.56 bytes (20.37 data, 2.19 index) | 494.9 / none / 202.5 ms, 17 of 18 |
@@ -109,7 +115,13 @@ MiB/s is of uncompressed OTLP protobuf: 429.70 bytes a row of Hippodrome's
 logs and 822.78 of the hard corpus (822.77 at ten billion rows), and for
 the traces and the metrics the bytes of the requests their records name.
 *Until nothing is left to merge* runs until the table came to rest with
-its last merge in it, as the sender found it. The traces and the metrics
+its last merge in it, as the sender found it. For Hippodrome's logs that
+was 215.0 s, 31.0 after every row was in the table, and 30.0 of those are
+the server's wait for a quiet table before its last merge. The ten billion
+rows came to rest 2,741 s after every row was in the table, where release
+1.0.1's did after 864: [The hard corpus, ten billion
+rows](#the-hard-corpus-ten-billion-rows) says what a server has done
+otherwise since 1.0.2. The traces and the metrics
 were asked of a reader on its defaults, so a question asked again there is
 fully cached by the rule above, and there is no warm figure. Asked again,
 some of them read from the store again most of what they read cold: three
@@ -123,8 +135,26 @@ to 103 s. Of the metrics, the count of every series ever seen was refused
 for memory (507) at either size. They are in no mean. The hard corpus's
 warm mean at a billion rows is of fifteen later asks a question where
 1.0.0's is of twelve; by the first three asks of each turn alone it is
-25.8 ms. No lower figure of 24 December is to be read as a gain of the
-defaults.
+27.0 ms. Where a figure of 27 December is lower than release 1.0.0's
+below, the release, the index and the day are all other ones, and it is not
+to be read as a gain of the defaults.
+
+The sets of logs that these replace are release 1.0.1's of 24 December
+2026, by the same rule on the same machine type:
+
+| | release, day | load, until every row is in the table | load, until nothing is left to merge | stored, a row | cold / warm / fully cached, and the questions answered |
+|---|---|---|---|---|---|
+| Hippodrome's logs, a billion rows | 1.0.1, 24 December | 5,403,537 rows/s (2,214 MiB/s) | 5,300,222 rows/s (2,172 MiB/s) | 33.7 bytes (25.0 data, 8.7 index) | 129.3 / 63.7 / 20.1 ms, 57 of 57 |
+| the hard corpus, a billion rows | 1.0.1, 24 December | 2,786,473 rows/s (2,186 MiB/s) | 2,537,032 rows/s (1,991 MiB/s) | 61.4 bytes (42.3 data, 19.1 index) | 115.6 / 24.4 / 6.1 ms, 16 of 16 |
+| the hard corpus, ten billion rows | 1.0.1, 24 December | 2,831,992 rows/s (2,222 MiB/s) | 2,275,488 rows/s (1,785 MiB/s) | 60.2 bytes (41.6 data, 18.6 index) | 218.9 / 88.8 / 11.0 ms, 16 of 16 |
+
+Each set is one load and one asking of it. Hippodrome's load of 24
+December had no wait for a quiet table: its last commit brought 11,038,990
+rows, more than the 10,000,000 a merge aims for (`--merge-target-rows`), so
+they were merged at once, and the table was at rest when that merge ended,
+3.6 s after the commit. The last commit of 27 December brought 1,694,430,
+which wait. The hard corpus's warm mean at a billion rows was then 25.8 ms
+by the first three asks of each turn alone.
 
 ## The figures it is set beside
 
@@ -528,15 +558,18 @@ files. The load's rate is the same; the server was then left 856 s, until
 nothing waited, where it was left 355, set waits among both, for 4.5% more
 processor time over the whole. Since 1.0.2 the folds of this load are made
 one at a time on the defaults: from its last commit, and with no set wait
-counted, the table was at rest after 2,655 s (1.0.2), and 2,666 and 2,670
-(the candidate of 1.0.3), where 1.0.1 took 855 and 864, and the candidate
-with `--merge-fold-room-mib 32768` 920 (one load): "What it costs" under
+counted, the table was at rest after 2,655 s (1.0.2), 2,666 and 2,670 (the
+candidate of 1.0.3) and 2,741 (1.0.3), where 1.0.1 took 855 and 864, and
+the candidate with `--merge-fold-room-mib 32768` 920 (one load): "What it
+costs" under
 "Rows that come late" in [running.md](running.md).
 
 ## From one day to the next
 
-Each release's own set of six turns, on tables it loaded that day, in ms
-cold, warm and fully cached:
+Each release's own set of six turns, up to 1.0.1's of 20 December, on
+tables it loaded that day, in ms cold, warm and fully cached (the sets of
+24 and 27 December, on the default index, are under [The newest sets, on
+the defaults](#the-newest-sets-on-the-defaults)):
 
 | release | Hippodrome's 57 | the sixteen operations |
 |---|---|---|
@@ -698,10 +731,13 @@ rule with no most for what questions hold.
 scripts/release_bench.sh <release> <stem>   # both; add "hippo" or "hard" for one
 ```
 
+The newest sets were loaded with no `--index` given; the script names the
+index of release 1.0.0's tables.
+
 The scripts of this checkout start a reader as `siglake query`, which a
-release has since 1.0.1. Release 1.0.0, whose figures these are, started
-it as `siglake-query serve`: its benchmark is run again with the scripts
-of its own tag.
+release has since 1.0.1. Release 1.0.0, whose figures most of these are,
+started it as `siglake-query serve`: its benchmark is run again with the
+scripts of its own tag.
 
 **The sender** is `siglake loadgen`, in the same program
 (`siglake loadgen --help`). It sends a payload file's requests over as
