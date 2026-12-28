@@ -8,6 +8,7 @@ use anyhow::Result;
 use clap::Args;
 
 use crate::batch::{Partition, Shape};
+use crate::behind::{Behind, By};
 use crate::commit::{spawn_committer, CommitConfig, CommitterHandle};
 use crate::index::IndexSet;
 use crate::merge::Policy;
@@ -353,6 +354,13 @@ pub struct EngineArgs {
     /// where they took 194.
     #[arg(long, default_value_t = 4)]
     pub merge_old_jobs: usize,
+    /// Rows of a table that wait for a merge of old files or a fold of late
+    /// rows from which on the table is behind. The log says so when it has
+    /// been for five minutes, and when it no longer is, and
+    /// `siglake_tables_behind` counts such tables. 0 says it at
+    /// 500,000,000.
+    #[arg(long, default_value_t = crate::behind::BEHIND_ROWS)]
+    pub merge_old_behind_rows: u64,
     /// Seconds after another server's last commit at which the server that
     /// keeps the table (the one whose turn it is to look over the store,
     /// see --upkeep) takes that server for gone and merges the commits it
@@ -737,6 +745,8 @@ impl Engine {
         let waiting = shared.map_or_else(|| waiting(args), |shared| shared.waiting.clone());
         let held = shared.map_or_else(|| held(args, &metrics, &places, &waiting), |shared| shared.held.clone());
         let (done_tx, done_rx) = flume::unbounded();
+        // The table, as the log names it.
+        let place = store.as_ref().map_or(String::new(), |store| store.url.clone());
         let uploader = Arc::new(Uploader::new(
             io.runtime().handle().clone(),
             store.clone(),
@@ -781,6 +791,7 @@ impl Engine {
                 writer: args.writer_name(),
                 log,
                 merge_places: Some(places.clone()),
+                behind: merge_rt.is_some().then(|| Behind::new(place.clone(), By::Server(args.merge_old_jobs), args.merge_old_behind_rows, metrics.clone())),
             },
             store.clone(),
             done_rx,
@@ -799,7 +810,7 @@ impl Engine {
                 stage: args.stage,
                 index,
                 max_file_terms: args.max_file_terms,
-                table: store.as_ref().map_or(String::new(), |store| store.url.clone()),
+                table: place,
                 queue_depth: (args.workers * 4).max(16),
                 late_files: args.late_files,
                 repeated_maps: args.repeated_maps,
@@ -1070,6 +1081,7 @@ mod tests {
                 writer: None,
                 log: None,
                 merge_places: None,
+                behind: None,
             };
             let (files, input) = flume::unbounded();
             let committer = spawn_committer(runtime.handle(), cfg, Some(store.clone()), input, Arc::new(Metrics::default())).unwrap();

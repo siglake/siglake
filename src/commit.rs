@@ -67,6 +67,8 @@ pub struct CommitConfig {
     /// of one server share ([`crate::engine::Shared`]). The merger's own,
     /// when `None`.
     pub merge_places: Option<crate::merger::Places>,
+    /// What the table's merger tells how many rows wait for it.
+    pub behind: Option<Arc<crate::behind::Behind>>,
 }
 
 /// The files among `pending` whose batches are whole there, taken out of
@@ -215,6 +217,9 @@ pub fn spawn_committer(
                 let mut merger = Merger::new(merge.clone(), store.clone(), cfg.shape, cfg.column_stats, metrics.clone(), cfg.writer.clone());
                 if let Some(places) = &cfg.merge_places {
                     merger.share(places);
+                }
+                if let Some(behind) = &cfg.behind {
+                    merger.watched(behind.clone());
                 }
                 Some(merger)
             }

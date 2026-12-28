@@ -1335,6 +1335,7 @@ For `siglake ingest`:
 | `--compactor` | off | Say it when a compactor is beside the server. |
 | `--merge-old-target-rows` | 40,000,000 | Files of days past are put together once more into files of about this many rows (4% longer and 7% more processor time on a load of ninety days, which was left in 29 files where there were 110). The compactor's work when there is one. |
 | `--merge-max-file-gib` | 128 | The most stored bytes the sources of one merged file come to, their indexes not counted: a merge stops short of it, and a file of half as much or more is left as it is, whatever its rows; so is a commit whose files come to more than it together, and so are small old files between two files of half as much or more, as they are between two files of half the rows. Very wide rows are left in more, smaller files for it: old files of rows over about 3.4 kB stored are put together into fewer than `--merge-old-target-rows` rows, and fresh merges of rows over about 13.7 kB into fewer than `--merge-target-rows`. Rows of a few hundred bytes never meet it. `siglake_merges_bound_by_bytes` counts the merges it shaped. 0 for no bound; anything more is a bound, and nothing is merged under one of a few bytes. A table one of whose merges was refused for what one word's positions would come to is held to fewer than this from then on, 1 GiB at the least; a setting of 1 GiB or less is never lowered so: see below this table. |
+| `--merge-old-behind-rows` | 500,000,000 | The rows of a table that wait for merges of old files and for folds of late rows from which on the table is behind: `siglake_tables_behind` counts it and the log says it once that has lasted for five minutes. It costs nothing. 0 is the same 500,000,000. See [Is my server keeping up](#is-my-server-keeping-up). |
 | `--merge-fold-late`, `--merge-fold-day-rows` | on, 2,500,000 | Late rows are folded into their days in a table that has this many of them a day: see "Rows that come late". They are read and written once more (4.5% more processor time on a load with 3.5% of its rows late), and below that many a day the questions not bounded in time are slower for it. |
 | `--merge-jobs` | 3; 2 where the process may use less than 8 GiB of memory and 1 under 5.3 (5,462 MiB) | The merges of a server's own fresh files that run at once, of all its tables together. Each takes a processor and holds some 160 MiB, and up to 4 MiB of each part of each of its sources' indexes: some 900 MiB for 55 files of rows of random letters, far less for ordinary rows. Where it is 1 and the memory under 5.3 GiB, merges of old files and folds of late rows take the same one place in their turn, so fresh files wait while a long fold runs. One at a time kept up with one worker at full pace: 5 to 21 of some 47 files were not merged at its last commit in three loads, 8 of 51 in one with three merges, and 3 or 4 files were left within 34 s either way. |
 | `--merge-fold-room-mib` | 8192, or half of the scratch disk where that is less; an eighth of the memory the process may use where the scratch place is in memory | What the folds of the process may have put by at one time. A fold waits for its part of it, a third of its rows with every value written out, but 256 MiB at the least or all they come to, or the whole room where that is less, so only as many are made at once as have their parts in it together: after ten thousand million rows of the hard corpus 30 folds of some 11.5 million rows each were made one at a time, one ending every 75 to 97 s, and about four at a time with 32768. Less also makes more files of a day, which are merged after; late rows that come to more than eight times this (64 GiB at the least) with every value written out, and to more than 64 times what they are stored, are not folded: see "Rows that come late". |
@@ -2532,7 +2533,9 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   the places a process's tables share. A fold that has its place and waits
   for its part of the room is not among them ("Rows that come late"). A
   number that stays above nothing says there are too few compactors, or that
-  folds wait for one another's room. `siglake_folds`, `siglake_fold_rows` and
+  folds wait for one another's room; and `siglake_tables_behind`, the tables
+  in which too many have waited for too long, is the one to be told of ([Is my
+  server keeping up](#is-my-server-keeping-up)). `siglake_folds`, `siglake_fold_rows` and
   `siglake_fold_files` count late rows folded into their days, and
   `siglake_folds_left` and `siglake_fold_rows_left` those that are not folded
   because they are too much with every value written out ("Rows that come
@@ -2778,6 +2781,59 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   `siglake_query_tables_kept_bytes` is what is counted of what they hold of
   themselves (not what is kept of the gathered manifests read for them) and
   `_tables_kept_bytes_limit` the most it may be (`--tables-kept-mib`).
+
+### Is my server keeping up
+
+A request that is acknowledged is in the server's log. Three kinds of work
+come after it, and each has a figure that says whether the server keeps up
+with it:
+
+| what is behind | what to watch | what it means |
+|---|---|---|
+| Rows that cannot be asked about yet: in the log, and in no commit | `siglake_uncommitted_log_bytes`, of `siglake_uncommitted_log_limit_bytes`; `siglake_refused_full` | A few commits' worth is a server that keeps up. One that rises is a store or a catalog that does not answer. This is on the server's own disk, and it is bounded: past the limit requests wait, and are then told to send again (`--max-uncommitted-mb`). |
+| Fresh files not yet put together | `siglake_merges_in_flight` | Some all through a load. They end soon after it does; ones that go on and grow in number say that the server has too few processors for its rows. |
+| Files of days long past not yet merged into larger ones, and late rows not yet folded into their days | `siglake_old_rows_waiting`, `siglake_tables_behind` | Below. |
+
+The third is put off while rows come: it is done with what the ingest leaves
+of the machine, and a server that takes rows as fast as it can leaves little.
+Then more of it may come due every second than is done, for as long as the
+rows come so fast. **What waits is in the store and not on the server's
+disk**: the rows are in the table and every question finds them, and the log
+has let go of them. What it costs is questions about older days, which open
+more files than they will once those are merged, and time afterwards: the
+table is at rest that much later.
+
+- `siglake_old_rows_waiting` is how many rows wait, in all the server's tables
+  together. It goes up and down by tens of millions as merges come due and are
+  begun, so a high number says little by itself. A line that rises for as long
+  as rows come is a server that does not keep up.
+- `siglake_tables_behind` is how many tables are behind: in which
+  `--merge-old-behind-rows` rows (500,000,000) or more have waited for five
+  minutes, and not fewer than half as many since. **This is the one to put an
+  alert on**: above 0. The other is a sum over the tables and knows nothing of
+  how long, and of a server of many tables it may be high with none behind.
+- The log says the same in words, once when a table has been behind for five
+  minutes and once when it has caught up, with the table, how many rows wait
+  and what helps.
+
+What helps, the least first:
+
+- Nothing, where the rows came in a burst: the server catches up as soon as
+  fewer come. On a machine of 16 processors at rest four merges at once put
+  some 12 million rows a second together.
+- More merges at once, `--merge-old-jobs`, on a machine with processors to
+  spare.
+- A larger machine, or a second server beside it: each merges what it wrote
+  itself.
+- A compactor on a machine of its own (`siglake compact`), and the servers
+  started with `--compactor`: they then make none of these merges, and this
+  figure of theirs is 0 whatever waits. It is the compactors' own that says it
+  (they answer only where they are given `--listen`), and `components/tables`
+  with `components/own-measures` has their autoscaler go by it: a hundred
+  million rows a pod. One table is one compactor's, so more of them help where
+  there are several tables ([Kubernetes](#kubernetes)).
+- A rate its senders are held to, by the workspace: `--limits`
+  ([What a workspace may send](#what-a-workspace-may-send)).
 
 ### Questions left at work
 

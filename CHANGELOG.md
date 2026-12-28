@@ -1,5 +1,23 @@
 # Changelog
 
+## Not released yet
+
+### New
+
+- **A server says when it does not keep up with its merges of old files.** The
+  files of days long past are put together, and late rows folded into their
+  days, with what the ingest leaves of the machine, and a server that takes
+  rows as fast as it can may put off more of that every second than it does.
+  Every release did so, and nothing said it but one figure that nobody was told
+  to watch: `siglake_old_rows_waiting`. The rows were in the table all the
+  while and every question found them, over more files. Now a table in which
+  500,000,000 rows or more (`--merge-old-behind-rows`) have waited for five
+  minutes is said to be behind, in one line of the log with what helps and one
+  when it has caught up, and `siglake_tables_behind` counts such tables: the
+  figure to put an alert on. A compactor says it of its tables too. "Is my
+  server keeping up" in [docs/running.md](docs/running.md#is-my-server-keeping-up)
+  has what to watch and what each number means.
+
 ## 1.0.3, 27 December 2026
 
 ### Moving from 1.0.2

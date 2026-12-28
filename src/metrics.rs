@@ -359,6 +359,10 @@ counters! {
     /// those begun that wait for a place among the ones the server's
     /// tables share. How far behind those merges are.
     old_rows_waiting,
+    /// Tables that more than `--merge-old-behind-rows` of those rows have
+    /// waited in for five minutes and that have not caught up since: those
+    /// the log says are behind (gauge, [`crate::behind`]).
+    tables_behind,
     /// Rows of the merges under way, of either kind, those waiting for a
     /// place among them (gauge). With the rows above, what a compactor has
     /// before it.

@@ -1706,15 +1706,23 @@ mod tests {
         let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
         let places = crate::merger::Places::one();
         merger.share(&places);
+        merger.watched(Arc::new(crate::behind::Behind::said_after(store.url.clone(), crate::behind::By::Server(1), 10_100, std::time::Duration::ZERO, metrics.clone())));
         let place = places.taken().await;
         merger.plan_quiet(&mut table).await;
         assert_eq!((metrics.merges_in_flight.load(Relaxed), metrics.old_merges_in_flight.load(Relaxed)), (1, 1));
         // The place is a merge's: the fold is not begun.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!((metrics.old_rows_waiting.load(Relaxed), how_many(&store).await), (10_100, 3));
+        // Its rows wait at the next plan as those of one not begun, and
+        // whoever says how far behind the table is is told of them.
+        assert!(merger.told.is_empty(), "{:?}", merger.told);
+        merger.plan(&mut table).await;
+        assert!(merger.told.len() == 1 && merger.told[0].contains("10100 rows wait") && metrics.tables_behind.load(Relaxed) == 1, "{:?}", merger.told);
         drop(place);
         tokio::time::timeout(std::time::Duration::from_secs(30), merger.drain_all(&mut table)).await.expect("one waits for the other");
         assert_eq!((metrics.folds.load(Relaxed), metrics.merges.load(Relaxed), metrics.merge_failures.load(Relaxed), table.total_rows()), (1, 1, 0, 10_302));
+        merger.plan(&mut table).await;
+        assert!(merger.told.len() == 2 && merger.told[1].contains("have caught up: 0 rows wait") && metrics.tables_behind.load(Relaxed) == 0, "{:?}", merger.told);
         std::fs::remove_dir_all(&dir).ok();
     }
 

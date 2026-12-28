@@ -728,11 +728,13 @@ async fn compact_table(
         cfg.old_jobs,
         memory_bytes() >> 20
     );
+    let old_jobs = cfg.old_jobs;
     let mut merger = Merger::new(cfg, store.clone(), shape, !args.no_column_stats, metrics.clone(), Some(name.clone()));
     if let Some(places) = places {
         merger.share(places);
     }
     merger.take(scope, (memory_bytes() as f64 * args.memory_share.clamp(0.0, 1.0)) as u64);
+    merger.watched(crate::behind::Behind::new(store.url.clone(), crate::behind::By::Compactor(old_jobs), 0, metrics.clone()));
     let finished = merger.finished();
 
     // When the table was last asked who keeps it; when another writer last

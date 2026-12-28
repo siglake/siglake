@@ -9,6 +9,7 @@ pub mod aggregates;
 pub mod allowed;
 pub mod avro;
 pub mod batch;
+pub mod behind;
 pub mod bench;
 pub mod catalog;
 pub mod commit;

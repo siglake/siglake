@@ -2513,5 +2513,32 @@
     "by": "end-to-end: taken",
     "old": "rows.map(|row| Some(row.is_some_and(|row| text.matches(row.as_bytes())))).collect()",
     "new": "rows.map(|row| Some(row.is_some_and(|row| !text.matches(row.as_bytes())))).collect()"
+  },
+  {
+    "name": "rows-of-a-merge-without-a-place-are-not-among-those-a-table-is-behind-by",
+    "file": "src/merger.rs",
+    "by": "core: a_fold_and_a_merge_take_turns_where_there_is_one_place",
+    "old": "behind.look(old_rows_waiting + without_place, now)",
+    "new": "behind.look(old_rows_waiting, now)"
+  },
+  {
+    "name": "a-table-is-said-to-be-behind-at-every-look",
+    "file": "src/behind.rs",
+    "by": "core: a_table_that_stays_behind_is_said_to_be_once_and_once_when_it_has_caught_up",
+    "old": [
+      "        now.said = true;",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-table-that-is-gone-is-still-counted-as-behind",
+    "file": "src/behind.rs",
+    "by": "core: a_table_that_stays_behind_is_said_to_be_once_and_once_when_it_has_caught_up",
+    "old": [
+      "= Now::default();",
+      "        self.counted.set(&self.metrics.tables_behind, 0);"
+    ],
+    "new": "= Now::default();"
   }
 ]
