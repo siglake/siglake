@@ -499,7 +499,7 @@ once: see "Requests sent again".
 | 404 | no table of that name (create it, or start the server with `--new-tables`) |
 | 413 | a body over 10 MiB as it arrives (`--max-body-mb`) or 256 MiB decompressed (`--max-decompressed-mb`); a gRPC message over 20 MiB (`--max-grpc-message-mb`); more than 1,048,576 rows in one request (`--max-request-rows`); rows that would repeat more than 128 GiB of what a resource, a scope or a metric says once, or one row of more than 128 MiB, all its columns together with what stands around it (`--max-row-mb`) ([the limits of a request](otlp-endpoint.md#the-body)). The line of the answer says which, with the sizes, and nothing of the request is stored |
 | 415 | neither protobuf nor JSON, or a content encoding that is not gzip, zstd or none; at a gRPC address, a content type that does not begin `application/grpc` |
-| 429 | send again: the server is well and has had no room for the request for four seconds (`--max-wait-secs`), or has been measuring others for as long, the request's workspace has sent what it may (`--limits`), or the store takes none of its table's files (`--refused-uploads-mb`) |
+| 429 | send again: the server is well and has had no room for the request for four seconds (`--max-wait-secs`), or has been measuring others for as long, the request's workspace has sent what it may (`--limits`), the store takes none of its table's files (`--refused-uploads-mb`), or too many rows of its table wait for merges of old files (`--merge-old-refuse-rows`) |
 | 503 | send again: the server has as many tables open as it may, cannot open the table now, is stopping, or is still taking the same request |
 
 Over gRPC the same are `INVALID_ARGUMENT`, `UNAUTHENTICATED`,
@@ -1339,6 +1339,7 @@ For `siglake ingest`:
 | `--merge-max-file-gib` | 128 | The most stored bytes the sources of one merged file come to, their indexes not counted: a merge stops short of it, and a file of half as much or more is left as it is, whatever its rows; so is a commit whose files come to more than it together, and so are small old files between two files of half as much or more, as they are between two files of half the rows. Very wide rows are left in more, smaller files for it: old files of rows over about 3.4 kB stored are put together into fewer than `--merge-old-target-rows` rows, and fresh merges of rows over about 13.7 kB into fewer than `--merge-target-rows`. Rows of a few hundred bytes never meet it. `siglake_merges_bound_by_bytes` counts the merges it shaped. 0 for no bound; anything more is a bound, and nothing is merged under one of a few bytes. A table one of whose merges was refused for what one word's positions would come to is held to fewer than this from then on, 1 GiB at the least; a setting of 1 GiB or less is never lowered so: see below this table. |
 | `--merge-old-jobs` | 4 | The most merges of old files and folds of late rows at once, of all the tables of a server. Beside an ingest that leaves no processor idle there is one, and one more for every two that are idle; as many as this while the server catches up (the next setting), and at rest. Each takes about a processor, and beyond the first they begin only while they need no more than a quarter of the memory together. |
 | `--merge-old-behind-rows` | 500,000,000 | The rows that wait for those merges and folds, in all the server's tables, from which on it catches up before it takes more: they have as many places as `--merge-old-jobs`, no more than half of the processors, whether any is idle or not, until a tenth as many wait. The ingest is slower while that lasts. And the rows of one table from which on it is behind, which `siglake_tables_behind` counts and the log says once it has lasted for five minutes. 0: they have what the ingest leaves idle, however many rows wait, as in 1.0.3 and before, and the log says it at 500,000,000. See [Is my server keeping up](#is-my-server-keeping-up). |
+| `--merge-old-refuse-rows` | 2,000,000,000 | The rows of one table that wait so from which on its requests are answered 429, each once it has waited for `--max-wait-secs`, until fewer do. It is four times the setting before it, which a server that catches up stays under on a machine that can do the work; one that cannot takes rows no faster than it merges them. Keep it above that setting. Its cost is requests to send again, where 1.0.3 took them and put the work off without end. 0: never. |
 | `--merge-fold-late`, `--merge-fold-day-rows` | on, 2,500,000 | Late rows are folded into their days in a table that has this many of them a day: see "Rows that come late". They are read and written once more (4.5% more processor time on a load with 3.5% of its rows late), and below that many a day the questions not bounded in time are slower for it. |
 | `--merge-jobs` | 3; 2 where the process may use less than 8 GiB of memory and 1 under 5.3 (5,462 MiB) | The merges of a server's own fresh files that run at once, of all its tables together. Each takes a processor and holds some 160 MiB, and up to 4 MiB of each part of each of its sources' indexes: some 900 MiB for 55 files of rows of random letters, far less for ordinary rows. Where it is 1 and the memory under 5.3 GiB, merges of old files and folds of late rows take the same one place in their turn, so fresh files wait while a long fold runs. One at a time kept up with one worker at full pace: 5 to 21 of some 47 files were not merged at its last commit in three loads, 8 of 51 in one with three merges, and 3 or 4 files were left within 34 s either way. |
 | `--merge-fold-room-mib` | 8192, or half of the scratch disk where that is less; an eighth of the memory the process may use where the scratch place is in memory | What the folds of the process may have put by at one time. A fold waits for its part of it, a third of its rows with every value written out, but 256 MiB at the least or all they come to, or the whole room where that is less, so only as many are made at once as have their parts in it together: after ten thousand million rows of the hard corpus 30 folds of some 11.5 million rows each were made one at a time, one ending every 75 to 97 s, and about four at a time with 32768. Less also makes more files of a day, which are merged after; late rows that come to more than eight times this (64 GiB at the least) with every value written out, and to more than 64 times what they are stored, are not folded: see "Rows that come late". |
@@ -2509,6 +2510,8 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   have files that the store does not take, which is none unless something is
   wrong with a table's place in it, and `siglake_refused_store` counts the
   requests told to send again for that ("When the store fails").
+  `siglake_refused_behind` counts those told so because too many rows of their
+  table wait for merges ("Is my server keeping up").
   `siglake_memory_short` is 1 while the process holds what
   `--ingest-memory-mb` allows it, or nearly, and
   `siglake_memory_given_back` counts how often the allocator was asked for
@@ -2808,7 +2811,10 @@ machine meanwhile, and its senders are slowed down as by any server that is at
 work with all it has. `siglake_old_merges_catching_up` is 1 while it lasts,
 which under a full load is much of the time and nothing to be told of. A server
 whose processors are too few for the rows it is sent, or that was told
-`--merge-old-behind-rows 0`, falls behind all the same. **What waits is in the store and not on the server's
+`--merge-old-behind-rows 0`, falls behind all the same, until
+`--merge-old-refuse-rows` rows of a table wait (2,000,000,000): from there on
+**it takes no more of that table's rows until fewer do**, and so takes them as
+fast as it can do all of its work. **What waits is in the store and not on the server's
 disk**: the rows are in the table and every question finds them, and the log
 has let go of them. What it costs is questions about older days, which open
 more files than they will once those are merged, and time afterwards: the
@@ -2826,6 +2832,17 @@ table is at rest that much later.
 - The log says the same in words, once when a table has been behind for five
   minutes and once when it has caught up, with the table, how many rows wait
   and what helps.
+- `siglake_refused_behind` counts the requests told to send again because too
+  many rows of their table wait, and `siglake_tables_refused_behind` the tables
+  that is so of now. A request for such a table waits for four seconds
+  (`--max-wait-secs`) and is then answered 429 with `Retry-After: 5`, over gRPC
+  `UNAVAILABLE`, with nothing of it taken; a sender that sends again loses
+  nothing. Above nothing it says that the server cannot do the work of the rows
+  it is sent, whatever it puts off. The log says it once, until the table has
+  caught up. What a server finds waiting when it starts is not held against its
+  senders: a table with more than the setting is taken rows for until a tenth of
+  the setting more wait than the fewest since. Nor is what another server left
+  behind that is gone, whose files this one merges for it.
 
 What helps, the least first:
 
@@ -2838,7 +2855,8 @@ What helps, the least first:
   itself.
 - A compactor on a machine of its own (`siglake compact`), and the servers
   started with `--compactor`: they then make none of these merges, and this
-  figure of theirs is 0 whatever waits. It is the compactors' own that says it
+  figure of theirs is 0 whatever waits: they neither say that the table is
+  behind nor refuse a request for it. It is the compactors' own that says it
   (they answer only where they are given `--listen`), and `components/tables`
   with `components/own-measures` has their autoscaler go by it: a hundred
   million rows a pod. One table is one compactor's, so more of them help where

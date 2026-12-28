@@ -83,6 +83,12 @@ counters! {
     /// (gauge).
     refused_store,
     tables_refused_by_store,
+    /// And the ones told to send again because too many rows of their
+    /// table wait for merges of old files and for folds
+    /// (--merge-old-refuse-rows); and how many tables are held so now
+    /// (gauge, [`crate::behind`]).
+    refused_behind,
+    tables_refused_behind,
     /// Requests acknowledged with a partial success that told their
     /// sender what had been mended in its earlier ones.
     partial_success,

@@ -680,6 +680,32 @@ fn stored(shard: &Shard, to: Addressed<'_>) -> bool {
     !refused
 }
 
+/// Why a request is refused whose table is too far behind.
+const BEHIND: &str = "too many rows of this table wait for the merges of its old files: send again";
+/// The seconds its sender is told to wait: a merge that ends or begins is
+/// what lets it send again, and one takes seconds or minutes.
+const BEHIND_SECS: u64 = 5;
+
+/// Whether a request is for a table that the server keeps up with, near
+/// enough, by the rows that wait for merges of old files and for folds
+/// ([`crate::behind`]). One that is not is waited for as room is, for as long
+/// as a request may wait ([`ServeArgs::max_wait_secs`]). Asked where
+/// [`stored`] is, and it too costs a look at one number on a server with no
+/// such table.
+async fn keeps_up(shard: &Shard, to: Addressed<'_>) -> bool {
+    if shard.metrics.tables_refused_behind.load(Relaxed) == 0 {
+        return true;
+    }
+    // The table's lane is not held meanwhile: the table may be closed.
+    let Some(behind) = shard.known(to).and_then(|lane| lane.sender.behind().cloned()) else { return true };
+    let until = shard.max_wait.map(|most| tokio::time::Instant::now() + most);
+    let takes = within(until, behind.takes()).await.is_ok();
+    if !takes {
+        shard.metrics.refused_behind.fetch_add(1, Relaxed);
+    }
+    takes
+}
+
 /// What a request sent over HTTP is answered when its workspace has sent
 /// what it may: 429, and in Retry-After the seconds until the workspace
 /// has something left again, a minute at most.
@@ -758,9 +784,10 @@ struct OpenTable {
 }
 
 impl OpenTable {
-    /// Whether the store refuses the table's files.
+    /// Whether the store refuses the table's files, or its senders are told
+    /// to send again for how far behind it is.
     fn refused(&self) -> bool {
-        self.lanes.iter().any(|lane| lane.lock().expect("a table's lanes").as_ref().is_some_and(|lane| lane.sender.refused().is()))
+        self.lanes.iter().any(|lane| lane.lock().expect("a table's lanes").as_ref().is_some_and(|lane| lane.sender.refused().is() || lane.sender.behind().is_some_and(|behind| behind.refuses())))
     }
 }
 
@@ -1782,7 +1809,9 @@ impl Tables {
             let mut open = self.open.blocking_lock();
             // Closing a table waits until the store has its files, and one is
             // closed after another: one whose files the store refuses is
-            // left for when it takes them.
+            // left for when it takes them. And one whose senders are told to
+            // send again, which names no request as its last, is left to
+            // its merges, which its close would end where they are.
             let mut without: Vec<(u64, String)> = open
                 .iter()
                 .filter_map(|(key, slot)| match slot {
@@ -2993,6 +3022,10 @@ async fn ingest_http(req: Request<Incoming>, shard: &Shard, sender: &Sender, sig
         shard.metrics.rejected.fetch_add(1, Relaxed);
         return Ok(told_to_wait(json, NOT_STORED, NOT_STORED_SECS));
     }
+    if !keeps_up(shard, named.addressed(signal)).await {
+        shard.metrics.rejected.fetch_add(1, Relaxed);
+        return Ok(told_to_wait(json, BEHIND, BEHIND_SECS));
+    }
     let (payload, encoding) = decompress(encoding, body.clone(), shard.limits.decompressed)?;
     let untold = sender.untold(&named, signal);
     if json {
@@ -3085,6 +3118,9 @@ async fn ingest_grpc(req: Request<Incoming>, shard: &Shard, sender: &Sender, sig
         may_send(shard, &named, signal).map_err(|_| Refusal(StatusCode::TOO_MANY_REQUESTS, SENT_WHAT_IT_MAY.into()))?;
         if !stored(shard, named.addressed(signal)) {
             return Err(Refusal(StatusCode::TOO_MANY_REQUESTS, NOT_STORED.into()));
+        }
+        if !keeps_up(shard, named.addressed(signal)).await {
+            return Err(Refusal(StatusCode::TOO_MANY_REQUESTS, BEHIND.into()));
         }
         if body.len() < 5 {
             return Err(Refusal(StatusCode::BAD_REQUEST, "missing gRPC message".into()));
@@ -4915,6 +4951,77 @@ mod tests {
         assert!(is_stored(Some("acme.logs"), None));
         assert_eq!((metrics.refused_store.load(Relaxed), metrics.tables_refused_by_store.load(Relaxed)), (2, 0));
         drop((some, more, lane, shard));
+        tables.unwrap().shutdown().unwrap();
+        engine.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A table far too many rows of which wait for the merges of its old
+    /// files: its requests wait as they do for room, and are then told to
+    /// send again, over HTTP and over gRPC, with nothing of them taken; one
+    /// that waits when fewer rows do is taken. The server's other tables'
+    /// are taken as ever. And it is not closed for want of requests while
+    /// that lasts, which would end the merges it waits for.
+    #[test]
+    fn requests_for_a_table_too_far_behind_wait_and_are_then_told_to_send_again_and_no_others() {
+        let dir = scratch("behind-table");
+        let root = format!("file://{}", dir.join("root").display());
+        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--no-wal", "--tables-root", &root, "--new-tables", "--max-wait-secs", "2", "--table-idle-secs", "1", "--merge-old-refuse-rows", "1000"]);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let committed = |rows: u64| {
+            let began = Instant::now();
+            while metrics.rows_committed.load(Relaxed) < rows || metrics.uncommitted_batches.load(Relaxed) > 0 {
+                assert!(began.elapsed() < Duration::from_secs(60), "the rows sent are not committed");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // The merges are planned after the commit.
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        assert_eq!(give(&shard, &[(Some("acme.logs"), 3), (Some("other.logs"), 3)]), vec![Ok(()); 2]);
+        committed(6);
+        let behind = shard.known(Addressed::logs(Some(&HeaderValue::from_static("acme.logs")))).expect("the table's lane").sender.behind().expect("its merges").clone();
+        let framed = |message: Bytes| Bytes::from([&[0][..], &(message.len() as u32).to_be_bytes(), &message].concat());
+        let to = |table: &'static str, grpc: bool| {
+            let (path, body, said_as) = if grpc { (Signal::Logs.routes().1, framed(logs(2)), "application/grpc") } else { (Signal::Logs.routes().0, logs(2), "application/x-protobuf") };
+            let shard = shard.clone();
+            async move {
+                let began = Instant::now();
+                let (status, _, _, grpc) = posted(&shard, grpc, path, &[("content-type", said_as), (TABLE_HEADER, table)], body).await;
+                (status.as_u16(), grpc, began.elapsed())
+            }
+        };
+        behind.look(0, 0, Instant::now());
+        behind.look(1000, 0, Instant::now());
+        assert_eq!(metrics.tables_refused_behind.load(Relaxed), 1);
+        let (requests, wait) = (metrics.requests.load(Relaxed), Duration::from_secs(2));
+        let (http, grpc, other) = rt.block_on(async { tokio::join!(to("acme.logs", false), to("acme.logs", true), to("other.logs", false)) });
+        assert!(http.0 == 429 && http.2 >= wait, "{http:?}");
+        assert!(grpc.0 == 200 && grpc.1.as_deref() == Some("14") && grpc.2 >= wait, "{grpc:?}");
+        assert!(other.0 == 200 && other.2 < wait, "{other:?}");
+        assert_eq!((metrics.refused_behind.load(Relaxed), metrics.rejected.load(Relaxed), metrics.requests.load(Relaxed)), (2, 2, requests + 1));
+        for json in [false, true] {
+            assert_eq!(told_to_wait(json, BEHIND, BEHIND_SECS).headers()["retry-after"].to_str().unwrap(), "5");
+        }
+        // The other table is closed, for want of requests, and this one not.
+        let open = |key: &str| tables.as_ref().unwrap().open.blocking_lock().contains_key(key);
+        let began = Instant::now();
+        while open("other.logs") {
+            assert!(began.elapsed() < Duration::from_secs(60), "the other table is still open");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(open("acme.logs") && behind.refuses());
+        // Fewer rows wait while a request does.
+        let ((status, _, waited), ()) = rt.block_on(async {
+            tokio::join!(to("acme.logs", false), async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                behind.look(999, 0, Instant::now());
+            })
+        });
+        assert!(status == 200 && waited >= Duration::from_millis(200), "{status} {waited:?}");
+        assert_eq!((metrics.refused_behind.load(Relaxed), metrics.tables_refused_behind.load(Relaxed)), (2, 0));
+        // The connections' tasks have the shard too.
+        drop((rt, shard));
         tables.unwrap().shutdown().unwrap();
         engine.shutdown().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

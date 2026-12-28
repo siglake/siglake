@@ -239,6 +239,10 @@ pub struct PipelineConfig {
     /// table, beside the server's own count of it. `None` where the server
     /// writes one table and its count is the table's.
     pub mended: Option<Arc<crate::repairs::Mended>>,
+    /// How far behind the merges of the table's old files are, for whoever
+    /// sends it rows ([`SegmentSender::behind`]). `None` where this server
+    /// makes none.
+    pub behind: Option<Arc<crate::behind::Behind>>,
 }
 
 /// The workers of one server that hold rows, whichever of its tables they
@@ -366,6 +370,7 @@ impl Default for PipelineConfig {
             leave: LEAVE,
             column_bytes: crate::room::BATCH_BYTES,
             mended: None,
+            behind: None,
         }
     }
 }
@@ -683,6 +688,7 @@ pub struct Pipeline {
     metrics: Arc<Metrics>,
     turns: Arc<Turns>,
     refused: Arc<crate::sink::Refused>,
+    behind: Option<Arc<crate::behind::Behind>>,
 }
 
 /// A pipeline's name out of the v7 UUID made for it, as its 32 characters:
@@ -715,19 +721,19 @@ impl Pipeline {
         // one name give two files one name.
         let node = pipeline_name(&uuid::Uuid::now_v7().simple().to_string());
         let busy = cfg.busy.clone().unwrap_or_else(|| Busy::new(cfg.workers));
-        let refused = uploader.refused().clone();
+        let (refused, behind) = (uploader.refused().clone(), cfg.behind.clone());
         let turns = Arc::new(Turns::of(Parts { node, cfg, props, rx, uploader, metrics: metrics.clone() }, busy));
         // The first worker takes what comes; the others begin when it is
         // more than the first keeps up with ([`Turns::queued`]).
         if !turns.begun.is_empty() {
             turns.begin(0);
         }
-        Ok(Pipeline { tx, metrics, turns, refused })
+        Ok(Pipeline { tx, metrics, turns, refused, behind })
     }
 
     /// A handle producers use to queue segments.
     pub fn sender(&self) -> SegmentSender {
-        SegmentSender { tx: self.tx.clone(), metrics: self.metrics.clone(), turns: self.turns.clone(), refused: self.refused.clone() }
+        SegmentSender { tx: self.tx.clone(), metrics: self.metrics.clone(), turns: self.turns.clone(), refused: self.refused.clone(), behind: self.behind.clone() }
     }
 
     /// The table's place as this pipeline's workers say it in the log.
@@ -749,6 +755,7 @@ pub struct SegmentSender {
     metrics: Arc<Metrics>,
     turns: Arc<Turns>,
     refused: Arc<crate::sink::Refused>,
+    behind: Option<Arc<crate::behind::Behind>>,
 }
 
 impl SegmentSender {
@@ -760,6 +767,12 @@ impl SegmentSender {
     /// Whether the store takes the files the segments become.
     pub(crate) fn refused(&self) -> &crate::sink::Refused {
         &self.refused
+    }
+
+    /// How far behind the merges of the table's old files are, where its
+    /// server makes them.
+    pub(crate) fn behind(&self) -> Option<&Arc<crate::behind::Behind>> {
+        self.behind.as_ref()
     }
 
     /// Queue a segment from a plain thread, blocking while the queue is full.
@@ -804,7 +817,7 @@ impl SegmentSender {
         let (tx, rx) = flume::bounded(depth);
         let metrics = Arc::new(Metrics::default());
         let refused = crate::sink::Refused::new("a queue".into(), metrics.clone(), crate::sink::Waiting::new(1, 0, 1));
-        (SegmentSender { tx, metrics, turns: Arc::new(Turns::new(1, Busy::new(1))), refused }, rx)
+        (SegmentSender { tx, metrics, turns: Arc::new(Turns::new(1, Busy::new(1))), refused, behind: None }, rx)
     }
 }
 

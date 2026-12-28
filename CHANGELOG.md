@@ -17,6 +17,18 @@
   figure to put an alert on. A compactor says it of its tables too. "Is my
   server keeping up" in [docs/running.md](docs/running.md#is-my-server-keeping-up)
   has what to watch and what each number means.
+- **What a server may put off is bounded.** Where 2,000,000,000 rows of one
+  table wait for merges of old files and folds (`--merge-old-refuse-rows`; 0
+  never), its requests wait as they do for room and are then told to send again
+  (429 with `Retry-After`, `UNAVAILABLE` over gRPC) until fewer do. A server that
+  catches up (below) does not come to that on a machine that can do the work of
+  the rows it is sent; one that cannot takes them as fast as it can. Nothing of
+  such a request is taken and nothing acknowledged is lost, and the server's
+  other tables are taken rows for as ever. What a server finds waiting when it
+  starts is not held against its senders, so one put in the place of an earlier
+  release takes rows at once; nor is what a server that is gone left to it. `siglake_refused_behind` counts the requests, and
+  `siglake_tables_refused_behind` the tables. A server started with `--compactor`
+  does not know what waits for its compactor and refuses nothing for it.
 
 ### Changed
 

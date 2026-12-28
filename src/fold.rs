@@ -1706,7 +1706,7 @@ mod tests {
         let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
         let places = crate::merger::Places::one();
         merger.share(&places);
-        merger.watched(Arc::new(crate::behind::Behind::said_after(store.url.clone(), crate::behind::By::Server(1), 10_100, std::time::Duration::ZERO, metrics.clone())));
+        merger.watched(Arc::new(crate::behind::Behind::said_after(store.url.clone(), crate::behind::By::Server(1), 10_100, 0, std::time::Duration::ZERO, metrics.clone())));
         let place = places.taken().await;
         merger.plan_quiet(&mut table).await;
         assert_eq!((metrics.merges_in_flight.load(Relaxed), metrics.old_merges_in_flight.load(Relaxed)), (1, 1));

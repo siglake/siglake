@@ -365,6 +365,15 @@ pub struct EngineArgs {
     /// however many rows wait, and the log says it at 500,000,000.
     #[arg(long, default_value_t = crate::behind::BEHIND_ROWS)]
     pub merge_old_behind_rows: u64,
+    /// Rows of one table that wait so from which on its requests are told to
+    /// send again (429 with Retry-After, UNAVAILABLE over gRPC), once each
+    /// has waited for --max-wait-secs, until fewer rows wait. A server that
+    /// catches up (--merge-old-behind-rows) does not come to it on a machine
+    /// that can do the work; one that cannot is held to what it can do and
+    /// does not put off more and more. What a server finds waiting when it
+    /// starts is not held against its senders, unless it grows. 0: never.
+    #[arg(long, default_value_t = crate::behind::REFUSED_ROWS)]
+    pub merge_old_refuse_rows: u64,
     /// Seconds after another server's last commit at which the server that
     /// keeps the table (the one whose turn it is to look over the store,
     /// see --upkeep) takes that server for gone and merges the commits it
@@ -752,6 +761,7 @@ impl Engine {
         let (done_tx, done_rx) = flume::unbounded();
         // The table, as the log names it.
         let place = store.as_ref().map_or(String::new(), |store| store.url.clone());
+        let behind = merge_rt.is_some().then(|| Behind::new(place.clone(), By::Server(args.merge_old_jobs), args.merge_old_behind_rows, args.merge_old_refuse_rows, metrics.clone()));
         let uploader = Arc::new(Uploader::new(
             io.runtime().handle().clone(),
             store.clone(),
@@ -796,7 +806,7 @@ impl Engine {
                 writer: args.writer_name(),
                 log,
                 merge_places: Some(places.clone()),
-                behind: merge_rt.is_some().then(|| Behind::new(place.clone(), By::Server(args.merge_old_jobs), args.merge_old_behind_rows, metrics.clone())),
+                behind: behind.clone(),
             },
             store.clone(),
             done_rx,
@@ -824,6 +834,7 @@ impl Engine {
                 leave: crate::pipeline::LEAVE,
                 column_bytes: crate::room::BATCH_BYTES,
                 mended,
+                behind,
             },
             uploader,
             metrics.clone(),

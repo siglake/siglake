@@ -2518,8 +2518,8 @@
     "name": "rows-of-a-merge-without-a-place-are-not-among-those-a-table-is-behind-by",
     "file": "src/merger.rs",
     "by": "core: a_fold_and_a_merge_take_turns_where_there_is_one_place",
-    "old": "behind.look(old_rows_waiting + without_place, now)",
-    "new": "behind.look(old_rows_waiting, now)"
+    "old": "behind.look(old_rows_waiting + without_place, left_rows_waiting, now)",
+    "new": "behind.look(old_rows_waiting, left_rows_waiting, now)"
   },
   {
     "name": "a-table-is-said-to-be-behind-at-every-look",
@@ -2568,5 +2568,66 @@
     "by": "core: merges_of_old_files_and_folds_take_turns_while_a_server_catches_up",
     "old": "            (0, 0) => !self.fold_last,",
     "new": "            (0, 0) => false,"
+  },
+  {
+    "name": "a-request-for-a-table-too-far-behind-is-taken-over-http",
+    "file": "src/server.rs",
+    "by": "core: requests_for_a_table_too_far_behind_wait_and_are_then_told_to_send_again_and_no_others",
+    "old": [
+      "    if !keeps_up(shard, named.addressed(signal)).await {",
+      "        shard"
+    ],
+    "new": [
+      "    if false {",
+      "        shard"
+    ]
+  },
+  {
+    "name": "a-request-for-a-table-too-far-behind-is-taken-over-grpc",
+    "file": "src/server.rs",
+    "by": "core: requests_for_a_table_too_far_behind_wait_and_are_then_told_to_send_again_and_no_others",
+    "old": [
+      "        if !keeps_up(shard, named.addressed(signal)).await {",
+      "            return"
+    ],
+    "new": [
+      "        if false {",
+      "            return"
+    ]
+  },
+  {
+    "name": "a-table-too-far-behind-is-closed-under-its-merges",
+    "file": "src/server.rs",
+    "by": "core: requests_for_a_table_too_far_behind_wait_and_are_then_told_to_send_again_and_no_others",
+    "old": " || lane.sender.behind().is_some_and(|behind| behind.refuses())",
+    "new": ""
+  },
+  {
+    "name": "what-a-start-finds-waiting-is-held-against-the-tables-senders",
+    "file": "src/behind.rs",
+    "by": "core: what_a_start_finds_waiting_is_not_held_against_the_tables_senders",
+    "old": "self.refused_from.max(least.saturating_add(self.refused_from / 10))",
+    "new": "self.refused_from"
+  },
+  {
+    "name": "what-a-writer-that-is-gone-left-is-held-against-a-servers-senders",
+    "file": "src/merger.rs",
+    "by": "core: what_a_writer_that_is_gone_left_waiting_is_not_held_against_a_servers_own_senders",
+    "old": "left_rows_waiting += if left { rows_of(&task) } else { 0 };",
+    "new": "left_rows_waiting += 0;"
+  },
+  {
+    "name": "who-waits-for-a-table-that-is-gone-is-not-let-go-of",
+    "file": "src/behind.rs",
+    "by": "core: the_senders_of_a_table_far_behind_are_told_to_send_again_until_fewer_rows_wait",
+    "old": [
+      "        self.counted.set(&self.metrics.tables_behind, 0);",
+      "        self.refuse(false);",
+      ""
+    ],
+    "new": [
+      "        self.counted.set(&self.metrics.tables_behind, 0);",
+      ""
+    ]
   }
 ]

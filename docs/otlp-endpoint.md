@@ -426,6 +426,12 @@ records a second were answered 36,300 a second each, never more than 5 s
 without new rows, and a larger `--max-uploads-mb` gives them all of it, for
 memory ("When the store fails" in [running.md](running.md)).
 
+A request for a table in which too many rows wait for the merges of its old
+files (`--merge-old-refuse-rows`, 2,000,000,000) waits as for room, and is then
+refused with 429 and `Retry-After: 5`: a server that is sent more than it can
+do the work of takes rows as fast as it does it ("Is my server keeping up" in
+[running.md](running.md#is-my-server-keeping-up)).
+
 It is 429 and not 503 because the server is well and is asking its senders
 to slow down, where the other refusals for now are of a server that cannot
 take the request. A sender does the same with both: the OTLP specification
