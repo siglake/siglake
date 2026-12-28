@@ -556,8 +556,8 @@ and 11 fully cached where they took 319; a tenant's day takes 243 against
 and two counts over every row, take 12 to 26% longer with a third more
 files. The load's rate is the same; the server was then left 856 s, until
 nothing waited, where it was left 355, set waits among both, for 4.5% more
-processor time over the whole. Since 1.0.2 the folds of this load are made
-one at a time on the defaults: from its last commit, and with no set wait
+processor time over the whole. In 1.0.2 and 1.0.3 the folds of this load are
+made one at a time on the defaults: from its last commit, and with no set wait
 counted, the table was at rest after 2,655 s (1.0.2), 2,666 and 2,670 (the
 candidate of 1.0.3) and 2,741 (1.0.3), where 1.0.1 took 855 and 864, and
 the candidate with `--merge-fold-room-mib 32768` 920 (one load): "What it

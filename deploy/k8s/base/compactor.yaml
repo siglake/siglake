@@ -83,7 +83,10 @@ spec:
             - {name: catalog, mountPath: /catalog, readOnly: true}
       volumes:
         # Under half of each index being merged waits here until its last
-        # term. Without it that waits in memory.
+        # term. Without it that waits in memory. And what folds put by of late
+        # rows: 8 GiB at one time, or half of the memory where that is more, by
+        # the disk under this and not by its limit. With more than 16 GiB of
+        # memory raise the limit, or say --merge-fold-room-mib.
         - name: scratch
           emptyDir: {sizeLimit: 20Gi}
         # The authority that signed the catalog database's certificate, when

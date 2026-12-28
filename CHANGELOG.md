@@ -44,6 +44,20 @@
   meanwhile. A server that is sent fewer rows than it can take, or for a few
   minutes only, never comes to that and is as it was. `--merge-old-behind-rows
   0` is 1.0.3's behaviour. `siglake_old_merges_catching_up` is 1 while it lasts.
+- **The folds of late rows have more of the scratch disk.** What the folds of a
+  process may put by at one time (`--merge-fold-room-mib`) is a quarter of that
+  disk unless it is told, or half of the memory where that is less, 32 GiB at
+  the most, where it was 8 GiB whatever the disk: folds of ordinary rows ask for
+  four or five each, so they were made one at a time. It is never less than it
+  was, and where what is put by is held in memory, or the process has 16 GiB of
+  it or less, it is the same. A larger disk has more on it while folds run, up
+  to 32 GiB; the log keeps its room before them where it is on the same one.
+  A volume that is limited to less than its disk, as an `emptyDir` with a
+  `sizeLimit`, is to be told of by hand where the process has more than 16 GiB
+  of memory. The most that the rows of one fold may be written out is 64 GiB as
+  before, unless a room is told. A fold that waits for its part is counted now
+  (`siglake_folds_waiting_for_room`, `siglake_fold_rows_waiting_for_room`), and
+  the log says it once one has waited for a minute.
 
 ## 1.0.3, 27 December 2026
 

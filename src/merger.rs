@@ -1157,7 +1157,7 @@ impl Merger {
                     }
                     let merge = async {
                         match fold {
-                            Some(how) => crate::fold::fold_files(&store, sources, shape, column_stats, &how).await,
+                            Some(how) => crate::fold::fold_files(&store, sources, shape, column_stats, &how, &metrics).await,
                             None => merge_within(&store, sources, shape, column_stats, fetches).await,
                         }
                     };

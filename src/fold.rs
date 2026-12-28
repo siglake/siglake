@@ -30,8 +30,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use arrow::array::{AsArray, RecordBatch, UInt32Array};
@@ -41,6 +41,7 @@ use arrow::ipc::reader::StreamReader;
 use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
 use arrow::ipc::CompressionType;
 use bytes::Bytes;
+use futures_util::FutureExt;
 use object_store::ObjectStoreExt;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::file::metadata::ParquetMetaData;
@@ -51,6 +52,7 @@ use crate::batch::{col, Shape, DAY_NS, THIN_PREFIX};
 use crate::iceberg::{ColumnStats, DataFile, IndexFile};
 use crate::index::{self, IndexSet};
 use crate::merge::{fetch_footer, footer_of, in_memory, key_of, scratch, span_of, MergeSource, Merged, Window, FOOTER_READ};
+use crate::metrics::Metrics;
 use crate::parquet_out::{encode_in, in_order, said_once, writer_properties_builder, Groups, ParquetOptions};
 use crate::room::held;
 use crate::sink::{put_multipart, Store};
@@ -80,8 +82,12 @@ pub struct Fold {
 /// What the folds of a process may have put by at one time, on its scratch
 /// disk or in memory. A fold writes every row there in full, and what a file
 /// of late rows has once for all of them once for each: a request of 2 MB
-/// whose resource says a megabyte makes 40 GB of it. Where its part is taken
-/// it writes the files of what it has put by of a day, and goes on.
+/// whose resource says a megabyte makes 40 GB of it. It is given a part of
+/// the room before it reads a row ([`fold_files`]), and one whose part is not
+/// free waits until others have ended: so many folds are made at once as have
+/// their parts in the room together, however many have a place among the
+/// merges of old files. One that has put by as much as its part writes the
+/// files of the day it has the most of, and goes on.
 ///
 /// That bounds what it puts by and not what it does. A fold of rows that
 /// come to more than `full` in full, and to more than [`UNPACKED`] times what
@@ -92,6 +98,9 @@ pub struct Room {
     most: u64,
     full: u64,
     left: Semaphore,
+    /// The folds that wait for their part, and whether the log says that
+    /// some do ([`part_of`]).
+    waiting: Mutex<(usize, bool)>,
     /// What a test says is free where rows are put by.
     #[cfg(test)]
     pub(crate) free: AtomicU64,
@@ -109,9 +118,16 @@ pub struct Room {
     held_twice: AtomicU64,
 }
 
-/// The most a process's folds put by on a disk where it is not told otherwise:
-/// ten million ordinary rows are three to five gigabytes there.
+/// What a process's folds may put by at one time where it is not told: a
+/// quarter of the scratch disk, up to the second of these and to half of the
+/// memory the process may use, which is what so many folds at once need
+/// besides ([`crate::merger::need_of`]). A fold of ten million ordinary rows
+/// is given three to five gigabytes of it, so the first of these, which was
+/// the most whatever the disk until 1.0.3, had them made one at a time. It is
+/// no less than it was then: the first, or half of the disk where that is
+/// less.
 const ROOM: u64 = 8 << 30;
+const ROOM_MOST: u64 = 32 << 30;
 
 /// What the rows of one fold may be in full whatever its room, and how many
 /// times its room they may be: ten million ordinary rows are ten gigabytes or
@@ -135,6 +151,7 @@ impl Room {
             most: mib << 20,
             full: FULL.max(PACKED * (mib << 20)),
             left: Semaphore::new(mib as usize),
+            waiting: Default::default(),
             #[cfg(test)]
             free: AtomicU64::new(u64::MAX),
             #[cfg(test)]
@@ -148,11 +165,18 @@ impl Room {
         }
     }
 
-    /// Room where nothing was said of it: [`ROOM`], or half of the disk where
-    /// that is less, and an eighth of what the process may use of memory where
-    /// what is put by is held there.
+    /// Room where nothing was said of it: of the scratch disk what [`ROOM`]
+    /// says, and where what is put by is held in memory an eighth of what the
+    /// process may use of it, [`ROOM`] at the most. What the rows of one fold
+    /// may be in full does not grow with it: that is a fold's work, and not
+    /// how many are made at once.
     fn unsaid(disk: Option<u64>, in_memory: bool, memory: u64) -> Room {
-        Room::of(ROOM.min(disk.map_or(u64::MAX, |bytes| bytes / 2)).min(if in_memory { memory / 8 } else { u64::MAX }))
+        let least = ROOM.min(disk.map_or(u64::MAX, |bytes| bytes / 2));
+        let most = match in_memory {
+            true => least.min(memory / 8),
+            false => least.max(ROOM_MOST.min(disk.unwrap_or(0) / 4).min(memory / 2)),
+        };
+        Room { full: FULL, ..Room::of(most) }
     }
 
     /// What is free now in `dir`, where rows are put by, as far as can be
@@ -171,9 +195,76 @@ impl Room {
         self.full
     }
 
+    fn waiting(&self) -> std::sync::MutexGuard<'_, (usize, bool)> {
+        self.waiting.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Wait for so many bytes of it, no more than all.
     async fn take(&self, bytes: u64) -> Result<SemaphorePermit<'_>> {
         Ok(self.left.acquire_many(bytes.min(self.most).div_ceil(1 << 20) as u32).await?)
+    }
+}
+
+/// How long a fold waits for its part before the log says so.
+const SAID_AFTER: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(60) };
+
+/// A fold's part of the room, waited for where it is not free. Those that
+/// wait, and their rows, are counted meanwhile: they have a place among the
+/// merges of old files, so nothing else says that they are not at work. The
+/// log says it of the first that has waited for [`SAID_AFTER`], and not again
+/// before none waits.
+async fn part_of<'a>(room: &'a Room, bytes: u64, rows: u64, metrics: &Metrics) -> Result<SemaphorePermit<'a>> {
+    let mut part = std::pin::pin!(room.take(bytes));
+    if let Some(part) = part.as_mut().now_or_never() {
+        return part;
+    }
+    let waits = Waits::of(room, metrics, rows);
+    tokio::select! {
+        biased;
+        part = part.as_mut() => return part,
+        _ = tokio::time::sleep(SAID_AFTER) => waits.say(bytes),
+    }
+    part.await
+}
+
+/// A fold that waits for its part of the room, counted for as long as this
+/// is there.
+struct Waits<'a> {
+    room: &'a Room,
+    metrics: &'a Metrics,
+    rows: u64,
+}
+
+impl Waits<'_> {
+    fn of<'a>(room: &'a Room, metrics: &'a Metrics, rows: u64) -> Waits<'a> {
+        room.waiting().0 += 1;
+        metrics.folds_waiting_for_room.fetch_add(1, Relaxed);
+        metrics.fold_rows_waiting_for_room.fetch_add(rows, Relaxed);
+        Waits { room, metrics, rows }
+    }
+
+    fn say(&self, bytes: u64) {
+        let mut waiting = self.room.waiting();
+        if !std::mem::replace(&mut waiting.1, true) {
+            eprintln!(
+                "a fold of {} late rows has waited {} s for its part of what folds may put by at one time, {} MiB of {} (--merge-fold-room-mib), and {} wait so: they are made as others end. It is one at a time where no two have their parts there together. Where the scratch disk (--scratch-dir) has more to give, more are made at once: \"Rows that come late\" in docs/running.md. This is said once, until none waits",
+                self.rows,
+                SAID_AFTER.as_secs(),
+                bytes >> 20,
+                self.room.most >> 20,
+                waiting.0
+            );
+        }
+    }
+}
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        self.metrics.folds_waiting_for_room.fetch_sub(1, Relaxed);
+        self.metrics.fold_rows_waiting_for_room.fetch_sub(self.rows, Relaxed);
+        let mut waiting = self.room.waiting();
+        waiting.0 -= 1;
+        waiting.1 &= waiting.0 > 0;
     }
 }
 
@@ -673,8 +764,8 @@ fn build(day: Option<i64>, spill: Spill, shape: Shape, how: &Fold, properties: &
 /// ordinary ones come to, or all there is. Where the disk is too full for a
 /// part worth having it is put off ([`Crowded`]), and where its rows are more
 /// in full than a fold writes again it is refused ([`TooLong`]): both before a
-/// row is read.
-pub(crate) async fn fold_files(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool, how: &Fold) -> Result<Vec<Merged>> {
+/// row is read. While it waits it is counted in `metrics` ([`part_of`]).
+pub(crate) async fn fold_files(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool, how: &Fold, metrics: &Metrics) -> Result<Vec<Merged>> {
     let footers = footers_of(store, &sources).await?;
     let in_full: Vec<(String, u64)> = sources.iter().zip(&footers).map(|(source, footer)| (source.file.path.clone(), in_full(footer))).collect();
     let whole = in_full.iter().map(|(_, bytes)| bytes).sum::<u64>();
@@ -684,7 +775,7 @@ pub(crate) async fn fold_files(store: &Store, sources: Vec<MergeSource>, shape: 
     }
     // What says where they are comes to little beside them, but of few.
     let wanted = (whole / 3).max((whole + whole / 32 + (1 << 20)).min(PART)).min(how.room.most);
-    let _room = how.room.take(wanted).await?;
+    let _room = part_of(&how.room, wanted, sources.iter().map(|source| source.file.rows).sum(), metrics).await?;
     let (put_by, _given) = put_by_in(&how.room, wanted, scratch())?;
     let read_bytes = Sizes::default().read_bytes.min(put_by as usize / 8);
     let file_bytes = Sizes::file_bytes_for(crate::metrics::memory_bytes());
@@ -1068,7 +1159,7 @@ mod tests {
                 let file = LiveFile { path: file.path, rows: file.rows, size: file.size, min_ts_ns: file.min_ts_ns, max_ts_ns: file.max_ts_ns, sorted: false, day: None, index: file.index };
                 sources.push(MergeSource { file, kept: None });
             }
-            let files = fold_files(&store, sources, Shape::Otel, true, &how).await.unwrap();
+            let files = fold_files(&store, sources, Shape::Otel, true, &how, &Metrics::default()).await.unwrap();
             let data = stored(&store, &files[0].file.path).await;
             let footer = footer_of(&data, "the fold's").unwrap();
             assert_eq!((files.len(), footer.row_groups().iter().map(|group| group.num_rows()).collect::<Vec<_>>()), (1, groups.to_vec()));
@@ -1120,7 +1211,7 @@ mod tests {
         assert!((20_000_000..21_000_000).contains(&in_full), "{in_full}");
         let fold = async |room: Room| {
             let how = Fold { room: Arc::new(room), ..how() };
-            let folded = fold_files(&store, vec![MergeSource { file: source.file.clone(), kept: None }], Shape::Otel, true, &how).await;
+            let folded = fold_files(&store, vec![MergeSource { file: source.file.clone(), kept: None }], Shape::Otel, true, &how, &Metrics::default()).await;
             assert_eq!(how.room.left.available_permits() as u64, how.room.most >> 20);
             folded.map(|files| files.iter().map(|file| (lane(&file.file.path, file.file.min_ts_ns, file.file.max_ts_ns), file.file.rows)).collect::<Vec<_>>())
         };
@@ -1144,7 +1235,7 @@ mod tests {
         let source = MergeSource { file: LiveFile { path: long.path, rows: long.rows, size: long.size, min_ts_ns: long.min_ts_ns, max_ts_ns: long.max_ts_ns, sorted: false, day: None, index: long.index }, kept: None };
         for (mib, one) in [(1, true), (5, false)] {
             let how = Fold { room: Arc::new(Room::of(mib << 20)), ..how() };
-            let folded = fold_files(&store, vec![source.clone()], Shape::Otel, true, &how).await;
+            let folded = fold_files(&store, vec![source.clone()], Shape::Otel, true, &how, &Metrics::default()).await;
             assert_eq!(folded.err().map(|err| err.downcast_ref::<TooLong>().unwrap().one), one.then_some(true));
         }
         // Where there is no disk it is held in memory, and to the same.
@@ -1166,11 +1257,42 @@ mod tests {
             let built = built.await.unwrap().unwrap();
             assert_eq!((built.len() == 2, built.iter().map(|(_, rows)| rows).sum::<usize>()), (put_by == 30 << 20, 200));
         }
-        // Said of nothing, it is a part of the memory where it is held there.
-        // And no more than half of the disk.
-        let unsaid = [(Some(1 << 40), false, 3 << 30), (Some(1 << 40), true, 3 << 30), (None, true, 1 << 40), (Some(1 << 30), false, 1 << 40)];
-        assert_eq!(unsaid.map(|(disk, in_memory, memory)| Room::unsaid(disk, in_memory, memory).most), [8 << 30, 384 << 20, 8 << 30, 512 << 20]);
+        // Where nothing was said it is a part of the memory where it is held
+        // there; and of a disk a quarter, up to 32 GiB and half of the memory,
+        // but no less than 8, or half of a disk that is under 16. A fold's
+        // rows are no more in full for it.
+        let unsaid = |disk: Option<u64>, in_memory: bool, memory: u64| Room::unsaid(disk.map(|gib| gib << 30), in_memory, memory << 30);
+        assert_eq!([unsaid(Some(1024), true, 3), unsaid(None, true, 1024), unsaid(None, false, 3)].map(|room| room.most), [384 << 20, 8 << 30, 8 << 30]);
+        assert_eq!([1, 15, 16, 32, 50, 100, 128, 900].map(|gib| unsaid(Some(gib), false, 64)).map(|room| (room.most >> 20, room.full >> 30)), [512, 7680, 8192, 8192, 12_800, 25_600, 32_768, 32_768].map(|mib| (mib, 64)));
+        assert_eq!([3, 8, 16, 24, 48].map(|memory| unsaid(Some(900), false, memory).most >> 30), [8, 8, 8, 12, 24]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Folds whose parts are in the room together are made together, and one
+    /// whose part is not free waits for it: that is counted while it does, and
+    /// said in the log once it has been long, once for all that wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fold_that_waits_for_its_part_of_the_room_is_counted_and_said() {
+        let (room, metrics) = (Room::of(10 << 20), Metrics::default());
+        let figures = || (metrics.folds_waiting_for_room.load(Relaxed), metrics.fold_rows_waiting_for_room.load(Relaxed));
+        let said = || room.waiting().1;
+        // Two that have their parts there wait for nothing.
+        let first = part_of(&room, 4 << 20, 100, &metrics).await.unwrap();
+        let second = part_of(&room, 4 << 20, 100, &metrics).await.unwrap();
+        assert_eq!((figures(), said()), ((0, 0), false));
+        let (mut third, mut fourth) = (Box::pin(part_of(&room, 4 << 20, 300, &metrics)), Box::pin(part_of(&room, 4 << 20, 500, &metrics)));
+        assert!(tokio::time::timeout(SAID_AFTER / 4, third.as_mut()).await.is_err());
+        assert_eq!((figures(), said()), ((1, 300), false));
+        assert!(tokio::time::timeout(SAID_AFTER * 2, async { tokio::join!(third.as_mut(), fourth.as_mut()) }).await.is_err());
+        assert_eq!((figures(), said()), ((2, 800), true));
+        drop(first);
+        let third = tokio::time::timeout(Duration::from_secs(30), third).await.expect("its part is free").unwrap();
+        assert_eq!((figures(), said()), ((1, 500), true));
+        // One that is given up waits no longer.
+        drop(fourth);
+        assert_eq!((figures(), said()), ((0, 0), false));
+        drop((second, third));
+        assert_eq!(room.left.available_permits(), 10);
     }
 
     /// Late rows that are more in full than there is room for stay in the
@@ -1421,7 +1543,7 @@ mod tests {
             sources.push(MergeSource { file, kept: None });
         }
         use arrow::array::Array;
-        let files = fold_files(&store, sources, Shape::Otel, true, &how).await.unwrap();
+        let files = fold_files(&store, sources, Shape::Otel, true, &how, &Metrics::default()).await.unwrap();
         assert_eq!(files.iter().map(|f| f.file.rows).collect::<Vec<_>>(), [5400, 3600, 90]);
         let mut seen = 0usize;
         for file in &files {
@@ -1451,7 +1573,7 @@ mod tests {
         let (sources, rows) = sources(&store, &how).await;
         let schema = footer_of(&stored(&store, &sources[0].file.path).await, "a source").unwrap();
 
-        let files = fold_files(&store, sources, Shape::Otel, true, &how).await.unwrap();
+        let files = fold_files(&store, sources, Shape::Otel, true, &how, &Metrics::default()).await.unwrap();
         // A file a day, the days in their order, with every row of the day.
         let days: Vec<(Lane, u64)> = files.iter().map(|f| (lane(&f.file.path, f.file.min_ts_ns, f.file.max_ts_ns), f.file.rows)).collect();
         assert_eq!(days, [(Lane::Day(DAY0), 6000), (Lane::Day(DAY0 + 1), 4000), (Lane::Day(DAY0 + 3), 100)]);
@@ -1524,7 +1646,7 @@ mod tests {
             assert_eq!(lane(&file.path, file.min_ts_ns, file.max_ts_ns), Lane::Mixed);
             let schema = footer_of(&data, "the source").unwrap();
             let source = MergeSource { file: LiveFile { path: file.path, rows: file.rows, size: file.size, min_ts_ns: file.min_ts_ns, max_ts_ns: file.max_ts_ns, sorted: false, day: None, index: file.index }, kept: None };
-            let files = fold_files(&store, vec![source], shape, true, &how).await.unwrap();
+            let files = fold_files(&store, vec![source], shape, true, &how, &Metrics::default()).await.unwrap();
             assert_eq!(files.iter().map(|f| lane(&f.file.path, f.file.min_ts_ns, f.file.max_ts_ns)).collect::<Vec<_>>(), [Lane::Day(first), Lane::Day(first + 1), Lane::Day(first + 2)], "{shape:?}");
             assert_eq!(files.iter().map(|f| f.file.rows).sum::<u64>(), rows);
             for (file, day) in files.iter().zip(first..) {
@@ -1571,7 +1693,7 @@ mod tests {
             assert!(said(&data).is_some_and(|copy| copy.row_groups.iter().all(Option::is_some)) && back.column_by_name(&short).is_some(), "{shape:?}: the file of late rows");
             let first = file.min_ts_ns.div_euclid(DAY_NS);
             let source = MergeSource { file: LiveFile { path: file.path, rows: file.rows, size: file.size, min_ts_ns: file.min_ts_ns, max_ts_ns: file.max_ts_ns, sorted: false, day: None, index: file.index }, kept: None };
-            let files = fold_files(&store, vec![source], shape, true, &how).await.unwrap();
+            let files = fold_files(&store, vec![source], shape, true, &how, &Metrics::default()).await.unwrap();
             assert_eq!(files.iter().map(|f| lane(&f.file.path, f.file.min_ts_ns, f.file.max_ts_ns)).collect::<Vec<_>>(), [Lane::Day(first), Lane::Day(first + 1), Lane::Day(first + 2)], "{shape:?}");
             for (file, day) in files.iter().zip(first..) {
                 let data = stored(&store, &file.file.path).await;

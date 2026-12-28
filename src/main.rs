@@ -42,14 +42,20 @@ struct Cli {
     /// at one time where merges put by what they cannot send yet
     /// (`--scratch-dir`). Late rows wait there with every value written out,
     /// and what a request says once for all of its rows is there once for
-    /// each. Where a fold has no more room it writes the files of the day it
-    /// has the most of, and goes on. Late rows that come to more than eight
-    /// times this with every value written out (64 GiB at the least), and to
-    /// more than 64 times what they are stored, are not folded: they stay in
-    /// the files they are in, which hold several days, and the log says so.
-    /// 8192, or half of the disk or an eighth of the memory this process may
-    /// use where that is less and the place is on that disk or is held in
-    /// memory.
+    /// each. A fold is given its part of this before it reads a row, a third
+    /// of what its rows come to written out so (256 MiB at the least, or all
+    /// they come to), and one whose part is not free waits for another to
+    /// end: so many are made at once as have their parts in it together. One
+    /// that has put by as much as its part writes the files of the day it has
+    /// the most of, and goes on. Late rows that come to more than eight times
+    /// this with every value written out (64 GiB at the least), and to more
+    /// than 64 times what they are stored, are not folded: they stay in the
+    /// files they are in, which hold several days, and the log says so. When
+    /// not given: a quarter of the disk, or half of the memory this process
+    /// may use where that is less, 32768 at the most and 8192 at the least, or
+    /// half of a disk under 16 GiB; and an eighth of that memory, 8192 at the
+    /// most, where the place is held in memory. The eight times are then 64
+    /// GiB.
     #[arg(long, global = true, value_name = "MIB", value_parser = clap::value_parser!(u64).range(1..))]
     merge_fold_room_mib: Option<u64>,
     #[command(subcommand)]

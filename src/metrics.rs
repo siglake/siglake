@@ -373,6 +373,12 @@ counters! {
     /// whatever its processors are doing, for how many rows wait for them
     /// in all its tables (gauge, [`crate::merger::CatchUp`]).
     old_merges_catching_up,
+    /// Folds that have a place and wait for their part of what the
+    /// process's folds may put by at one time (`--merge-fold-room-mib`),
+    /// and their rows (gauges). They are among the merges of old files in
+    /// flight and not among the rows that wait.
+    folds_waiting_for_room,
+    fold_rows_waiting_for_room,
     /// Rows of the merges under way, of either kind, those waiting for a
     /// place among them (gauge). With the rows above, what a compactor has
     /// before it.

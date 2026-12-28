@@ -2629,5 +2629,32 @@
       "        self.counted.set(&self.metrics.tables_behind, 0);",
       ""
     ]
+  },
+  {
+    "name": "the-room-of-folds-does-not-follow-the-scratch-disk",
+    "file": "src/fold.rs",
+    "by": "core: a_fold_puts_by_no_more_than_there_is_room_for",
+    "old": "false => least.max(ROOM_MOST.min(disk.unwrap_or(0) / 4).min(memory / 2)),",
+    "new": "false => least,"
+  },
+  {
+    "name": "a-fold-that-waits-for-its-part-of-the-room-is-not-counted",
+    "file": "src/fold.rs",
+    "by": "core: a_fold_that_waits_for_its_part_of_the_room_is_counted_and_said",
+    "old": [
+      "        metrics.folds_waiting_for_room.fetch_add(1, Relaxed);",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-fold-that-waits-is-said-to-for-ever-after",
+    "file": "src/fold.rs",
+    "by": "core: a_fold_that_waits_for_its_part_of_the_room_is_counted_and_said",
+    "old": [
+      "        waiting.1 &= waiting.0 > 0;",
+      ""
+    ],
+    "new": ""
   }
 ]
