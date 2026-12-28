@@ -2540,5 +2540,33 @@
       "        self.counted.set(&self.metrics.tables_behind, 0);"
     ],
     "new": "= Now::default();"
+  },
+  {
+    "name": "a-server-that-is-behind-makes-one-merge-of-old-files-at-a-time",
+    "file": "src/merger.rs",
+    "by": "core: a_server_that_is_behind_has_more_merges_of_old_files_at_once_and_a_fold_among_them",
+    "old": "            Scope::Own if catches_up => ",
+    "new": "            Scope::Own if catches_up && self.fold_last => "
+  },
+  {
+    "name": "a-server-that-catches-up-begins-no-fold",
+    "file": "src/merger.rs",
+    "by": "core: a_server_that_is_behind_has_more_merges_of_old_files_at_once_and_a_fold_among_them",
+    "old": "let next = if catches_up { self.next_of(&tasks) } else { None };",
+    "new": "let next: Option<usize> = None;"
+  },
+  {
+    "name": "a-server-stops-catching-up-with-half-of-the-rows-waiting",
+    "file": "src/merger.rs",
+    "by": "core: a_server_that_is_behind_has_more_merges_of_old_files_at_once_and_a_fold_among_them",
+    "old": "self.from.div_ceil(10)",
+    "new": "self.from.div_ceil(2)"
+  },
+  {
+    "name": "with-one-place-a-fold-never-has-its-turn",
+    "file": "src/merger.rs",
+    "by": "core: merges_of_old_files_and_folds_take_turns_while_a_server_catches_up",
+    "old": "            (0, 0) => !self.fold_last,",
+    "new": "            (0, 0) => false,"
   }
 ]

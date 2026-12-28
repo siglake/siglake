@@ -130,6 +130,13 @@ pub(crate) struct Merger {
     /// ingest nor have them wait. How many there may be follows the
     /// processors the server leaves idle ([`old_room`]).
     old_under_way: usize,
+    /// Of those, the folds; and whether the last begun was one.
+    folds_under_way: usize,
+    fold_last: bool,
+    /// Whether they are to catch up ([`CatchUp`]), and what this merger
+    /// last said there of its own rows that wait.
+    catch_up: Arc<CatchUp>,
+    waiting_said: crate::metrics::Part,
     old_slot: Arc<Semaphore>,
     /// The machine's processors, how many of them the server kept busy
     /// between its last two looks, and the last look: when, and the
@@ -475,7 +482,7 @@ impl Merger {
         let least_for_positions = POSITIONS_BOUND_LEAST;
         #[cfg(test)]
         let least_for_positions = BOUND_LEAST_HERE.get();
-        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, stops: false, changed: false, scope: Scope::Own, rows_under_way: 0, old_rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), under_way: 0, old_under_way: 0, old_slot, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), needs: Default::default(), room: Default::default(), need_said: Default::default(), slots, done_tx, done_rx, after: HashMap::new(), failed: 0, bound_for_positions: 0, least_for_positions, in_full: HashMap::new(), behind: None, without_place: Default::default(), #[cfg(test)] told: Vec::new(), leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0 }
+        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, stops: false, changed: false, scope: Scope::Own, rows_under_way: 0, old_rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), under_way: 0, old_under_way: 0, folds_under_way: 0, fold_last: false, catch_up: Default::default(), waiting_said: Default::default(), old_slot, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), needs: Default::default(), room: Default::default(), need_said: Default::default(), slots, done_tx, done_rx, after: HashMap::new(), failed: 0, bound_for_positions: 0, least_for_positions, in_full: HashMap::new(), behind: None, without_place: Default::default(), #[cfg(test)] told: Vec::new(), leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0 }
     }
 
     /// Take the places for merged files being built, and for merges of old
@@ -491,6 +498,8 @@ impl Merger {
         self.needs = places.need.clone();
         self.room = places.room.clone();
         self.need_said.set(&self.old_need_all, self.old_need);
+        self.waiting_said.set(&self.catch_up.waiting, 0);
+        self.catch_up = places.catch_up.clone();
     }
 
     /// Tell `behind` at each plan how many of the table's rows wait for
@@ -918,7 +927,9 @@ impl Merger {
             self.busy_cores = (used - self.looked.1) / since;
             self.looked = (now, used);
         }
+        let catches_up = self.scope == Scope::Own && self.catch_up.now();
         let room = match self.scope {
+            Scope::Own if catches_up => old_room(self.cfg.old_jobs, self.cores, self.busy_cores).max(self.catch_up.room(self.cfg.old_jobs, self.cores)),
             Scope::Own => old_room(self.cfg.old_jobs, self.cores, self.busy_cores),
             Scope::Old | Scope::All => self.cfg.old_jobs.max(1),
         };
@@ -972,7 +983,13 @@ impl Merger {
             // those being read are, and the table's other merges go on.
             let held = self.held_out();
             let tasks = plan_but(of_writer(commits.clone(), writer.as_deref()), &policy, waiting, newest, now_ms, &held);
-            for task in tasks.into_iter().flat_map(|task| self.fitting(task)).collect::<Vec<_>>() {
+            let mut tasks: VecDeque<Task> = tasks.into_iter().flat_map(|task| self.fitting(task)).collect();
+            // Whether what memory there is is kept for the one that was to
+            // be next.
+            let mut kept = false;
+            while !tasks.is_empty() {
+                let next = if catches_up { self.next_of(&tasks) } else { None };
+                let task = tasks.remove(next.unwrap_or(0)).expect("a task of the plan");
                 // Of the plan of every writer's commits such a compactor
                 // takes the merges of old files, and of one writer's the
                 // others.
@@ -987,7 +1004,10 @@ impl Merger {
                 // has room whatever it needs; another, while they need
                 // together no more memory than they are given.
                 let need_all = self.old_need_all.load(Relaxed);
-                if task.old && (self.old_under_way >= room || (need_all > 0 && need_all + need_of(&task) > self.old_budget)) {
+                if task.old && (self.old_under_way >= room || kept || (need_all > 0 && need_all + need_of(&task) > self.old_budget)) {
+                    // While other tables' merges need memory that is theirs to
+                    // give back, and none is kept for it here.
+                    kept |= next.is_some() && need_all == self.old_need;
                     old_rows_waiting += task.outputs.iter().flatten().map(|file| file.rows).sum::<u64>();
                     continue;
                 }
@@ -998,6 +1018,8 @@ impl Merger {
             }
         }
         self.said[2].set(&self.metrics.old_rows_waiting, old_rows_waiting);
+        self.waiting_said.set(&self.catch_up.waiting, old_rows_waiting + without_place);
+        self.catch_up.look(&self.metrics);
         if let Some(said) = self.behind.as_ref().and_then(|behind| behind.look(old_rows_waiting + without_place, now)) {
             self.say(said);
         }
@@ -1046,6 +1068,25 @@ impl Merger {
         self.said[6].set(&self.metrics.merges_waiting_after_failure, self.waiting_after());
     }
 
+    /// Which of a plan's tasks begins next while the server catches up
+    /// ([`CatchUp`]), where it is not the first of them. A plan has its
+    /// merges of old files before its folds, and there are always more of
+    /// them while the server is behind: with every place theirs no fold
+    /// began for as long as rows came. So of the two kinds, where both
+    /// have work, one that has nothing under way is next, and where neither
+    /// has, the one that was not begun last: with several places each kind
+    /// has one at the least, and with one place they take turns.
+    fn next_of(&self, tasks: &VecDeque<Task>) -> Option<usize> {
+        let fold = match (self.old_under_way - self.folds_under_way, self.folds_under_way) {
+            (0, 0) => !self.fold_last,
+            (_, 0) => true,
+            (0, _) => false,
+            _ => return None,
+        };
+        let first = |fold: bool| tasks.iter().position(|task| task.old && task.fold == fold);
+        first(!fold).and(first(fold))
+    }
+
     fn start(&mut self, task: Task) {
         for (manifest, _) in &task.manifests {
             self.busy.insert(manifest.path.clone());
@@ -1071,6 +1112,8 @@ impl Merger {
         self.old_under_way += usize::from(task.old);
         self.rows_under_way += rows_of(&task);
         if task.old {
+            self.folds_under_way += usize::from(task.fold);
+            self.fold_last = task.fold;
             self.old_rows_under_way += rows_of(&task);
             self.old_need += need_of(&task);
             self.need_said.set(&self.old_need_all, self.old_need);
@@ -1156,6 +1199,7 @@ impl Merger {
         for (task, bytes, merged) in finished {
             self.under_way -= 1;
             self.old_under_way -= usize::from(task.old);
+            self.folds_under_way -= usize::from(task.fold);
             self.rows_under_way = self.rows_under_way.saturating_sub(rows_of(&task));
             if task.old {
                 self.old_rows_under_way = self.old_rows_under_way.saturating_sub(rows_of(&task));
@@ -1397,6 +1441,8 @@ impl Drop for Merger {
             said.set(gauge, 0);
         }
         self.need_said.set(&self.old_need_all, 0);
+        self.waiting_said.set(&self.catch_up.waiting, 0);
+        self.catch_up.look(&self.metrics);
         if let Some(behind) = &self.behind {
             behind.gone();
         }
@@ -1415,6 +1461,59 @@ pub struct Places {
     /// wait for room among them; and what says whether there is.
     need: Arc<AtomicU64>,
     room: Room,
+    catch_up: Arc<CatchUp>,
+}
+
+/// Whether the merges of old files and the folds of a server catch up.
+///
+/// What such work has of the machine follows the processors the server
+/// leaves idle ([`old_room`]), and beside an ingest that leaves none it has
+/// one place. Of ten thousand million rows of ninety days, sent as fast as
+/// the server took them, one place merged a fifth less than what came due,
+/// and no fold began before the last row was in: 0.6 million rows a second
+/// were put off for as long as the load lasted, and would have been for as
+/// long as any.
+///
+/// So once as many rows wait in all the server's tables together as
+/// `--merge-old-behind-rows`, the places no longer wait for processors to
+/// be idle: there are as many as the server was told (`--merge-old-jobs`),
+/// if that is no more than half its processors, and the ingest has less of
+/// the machine meanwhile, which slows its senders down. That ends when a
+/// tenth as many wait. A half would end it with every fold still waiting:
+/// the merges come first in a plan and are soon done, and it is the folds
+/// that take long.
+#[derive(Debug, Default)]
+pub(crate) struct CatchUp {
+    /// From how many rows on; never where it is zero.
+    from: u64,
+    /// The places there are, of the server's.
+    places: usize,
+    /// The rows that wait in all its tables, as their mergers last said.
+    waiting: AtomicU64,
+    now: std::sync::atomic::AtomicBool,
+}
+
+impl CatchUp {
+    /// Whether they do now, as last looked at.
+    fn now(&self) -> bool {
+        self.now.load(Relaxed)
+    }
+
+    /// Look again, at what a plan has just said.
+    fn look(&self, metrics: &Metrics) {
+        let to = if self.now() { self.from.div_ceil(10) } else { self.from };
+        let now = self.from > 0 && self.waiting.load(Relaxed) >= to;
+        if self.now.swap(now, Relaxed) != now {
+            metrics.old_merges_catching_up.store(u64::from(now), Relaxed);
+        }
+    }
+
+    /// The places they have then, of `jobs` on a machine of `cores`
+    /// processors: no more than half of those, and two, where there are, for
+    /// a merge and a fold.
+    fn room(&self, jobs: usize, cores: f64) -> usize {
+        ((cores / 2.0) as usize).max(2).min(jobs.min(self.places)).max(1)
+    }
 }
 
 /// The count of what the server holds, once it is made: it asks the places
@@ -1485,7 +1584,7 @@ impl Places {
     /// `jobs` merged files of fresh commits built at once, and `old_jobs`
     /// merges of old files under way.
     pub fn new(jobs: usize, old_jobs: usize) -> Places {
-        Places { jobs: Arc::new(Semaphore::new(jobs.max(1))), old_jobs: Arc::new(Semaphore::new(old_jobs.max(1))), old_need: Arc::new(AtomicU64::new(0)), need: Default::default(), room: Default::default() }
+        Places { jobs: Arc::new(Semaphore::new(jobs.max(1))), old_jobs: Arc::new(Semaphore::new(old_jobs.max(1))), old_need: Arc::new(AtomicU64::new(0)), need: Default::default(), room: Default::default(), catch_up: Arc::new(CatchUp { places: old_jobs, ..Default::default() }) }
     }
 
     /// One place for all of it, where there is no memory for a merge of fresh
@@ -1494,7 +1593,14 @@ impl Places {
     /// has it.
     pub fn one() -> Places {
         let place = Arc::new(Semaphore::new(1));
-        Places { jobs: place.clone(), old_jobs: place, old_need: Arc::new(AtomicU64::new(0)), need: Default::default(), room: Default::default() }
+        Places { jobs: place.clone(), old_jobs: place, old_need: Arc::new(AtomicU64::new(0)), need: Default::default(), room: Default::default(), catch_up: Arc::new(CatchUp { places: 1, ..Default::default() }) }
+    }
+
+    /// Merges of old files and folds catch up from now on once `rows` rows
+    /// wait for them ([`CatchUp`]); never for zero.
+    pub fn catching_up_from(self, rows: u64) -> Places {
+        let places = self.catch_up.places;
+        Places { catch_up: Arc::new(CatchUp { from: rows, places, ..Default::default() }), ..self }
     }
 
     /// A place for a merged file being built, taken by a test.
@@ -1647,6 +1753,82 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(3600), merger.close(&mut table)).await.expect("a table was not closed, for work that did not say it was done");
         assert!(near(began.elapsed(), END_WITHIN) && merger.told.is_empty(), "{:?} {:?}", began.elapsed(), merger.told);
         merger.under_way = 0;
+    }
+
+    /// Beside an ingest that leaves no processor idle a server makes one
+    /// merge of old files at a time and no fold, however many rows wait. Told
+    /// from how many rows on it is to catch up, it then begins as many as it
+    /// has places, a fold among them, and goes on so until a tenth as many
+    /// wait; told zero it never does.
+    #[tokio::test]
+    async fn a_server_that_is_behind_has_more_merges_of_old_files_at_once_and_a_fold_among_them() {
+        const DAY: i64 = 86_400_000_000_000;
+        let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: String::new(), url: "memory:///behind".to_string(), pointer: None, again: None };
+        let mut table = Table::open_or_create(store.clone(), crate::iceberg::TableOptions::default()).await.unwrap();
+        // Four merges of three files of the first day each, three folds of
+        // late rows of two days each, and a fresh file. No file is there:
+        // no merge is to have its place here.
+        let old = (0..12i64).map(|n| (format!("ab-{n:02}"), 450, n * 1_000_000_000, n * 1_000_000_000 + 999));
+        let late = (0..3i64).map(|n| (format!("late-ab-{n:02}"), 120, 2 * DAY + n, 4 * DAY + n));
+        for (name, rows, min_ts_ns, max_ts_ns) in old.chain(late).chain([("ab-99".to_string(), 60, 100 * DAY, 100 * DAY + 999)]) {
+            let file = DataFile { path: store.url_for(&format!("data/{name}.parquet")), size: 4096, rows, min_ts_ns, max_ts_ns, sorted: true, day: None, stats: None, index: None, index_blob: None };
+            table.append(&[file], None).await.unwrap();
+        }
+        let policy = Policy { target_rows: 100, old_target_rows: 1000, old_after_ns: DAY, fold_late: true, ..Policy::default() };
+        let fold = crate::fold::Fold { index: crate::engine::DEFAULT_INDEX.parse().unwrap(), parquet: Default::default(), day_rows: 0, room: crate::fold::room() };
+        for (from, places, planned, then) in [(1000, Places::new(1, 4), (1, 0), (3, 1)), (0, Places::new(1, 4), (1, 0), (1, 0)), (1000, Places::one(), (1, 0), (1, 0))] {
+            let places = places.catching_up_from(from);
+            let _held = places.old_jobs.clone().acquire_many_owned(places.old_jobs.available_permits() as u32).await.unwrap();
+            let cfg = MergeConfig { policy, jobs: 1, old_jobs: 4, fetches: 1, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: Some(fold.clone()) };
+            let metrics = Arc::new(Metrics::default());
+            let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+            merger.share(&places);
+            // Sixteen processors, all of them busy whenever it looks.
+            (merger.cores, merger.busy_cores, merger.looked.0) = (16.0, 16.0, Instant::now() + Duration::from_secs(3600));
+            let catches_up = || metrics.old_merges_catching_up.load(Relaxed) == 1;
+            merger.plan(&mut table).await;
+            assert_eq!((merger.old_under_way - merger.folds_under_way, merger.folds_under_way), planned, "from {from}");
+            assert_eq!((metrics.old_rows_waiting.load(Relaxed), places.catch_up.waiting.load(Relaxed)), (4 * 1350 + 3 * 120, 3 * 1350 + 3 * 120), "from {from}");
+            assert_eq!(catches_up(), from > 0);
+            merger.plan(&mut table).await;
+            assert_eq!((merger.old_under_way - merger.folds_under_way, merger.folds_under_way), then, "from {from}");
+            assert_eq!(catches_up(), from > 0);
+            // Until a tenth as many wait, in all the tables together.
+            let other = crate::metrics::Part::default();
+            merger.waiting_said.set(&places.catch_up.waiting, 40);
+            for (theirs, on) in [(60, from > 0), (59, false), (900, false), (960, from > 0)] {
+                other.set(&places.catch_up.waiting, theirs);
+                places.catch_up.look(&metrics);
+                assert_eq!(catches_up(), on, "from {from}, {theirs}");
+            }
+            // A table that is closed has none that wait.
+            other.set(&places.catch_up.waiting, 99);
+            drop(merger);
+            assert!(!catches_up() && places.catch_up.waiting.load(Relaxed) == 99);
+        }
+        // No more than half of the processors, and two for a merge and a fold.
+        let room = |places: Places, jobs: usize, cores: f64| places.catch_up.room(jobs, cores);
+        assert_eq!([64.0, 16.0, 6.0, 4.0, 2.0, 1.0].map(|cores| room(Places::new(3, 4), 4, cores)), [4, 4, 3, 2, 2, 2]);
+        assert_eq!([room(Places::new(3, 12), 12, 16.0), room(Places::new(3, 1), 1, 16.0), room(Places::one(), 4, 16.0)], [8, 1, 1]);
+    }
+
+    /// Of merges of old files and folds, where both have work, the kind that
+    /// has nothing under way begins next, and with one place they take turns.
+    #[tokio::test]
+    async fn merges_of_old_files_and_folds_take_turns_while_a_server_catches_up() {
+        let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: String::new(), url: "memory:///turns".to_string(), pointer: None, again: None };
+        let cfg = MergeConfig { policy: Policy::default(), jobs: 1, old_jobs: 1, fetches: 1, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+        let mut merger = Merger::new(cfg, store, Shape::Otel, false, Arc::new(Metrics::default()), None);
+        let task = |old: bool, fold: bool| Task { manifests: Vec::new(), outputs: Vec::new(), old, fold, bound: false };
+        let (fresh, merge, fold) = (|| task(false, false), || task(true, false), || task(true, true));
+        let both = VecDeque::from([fresh(), merge(), merge(), fold(), fold()]);
+        for (merges, folds, fold_last, next) in [(0, 0, false, Some(3)), (0, 0, true, Some(1)), (2, 0, false, Some(3)), (0, 2, true, Some(1)), (1, 1, false, None)] {
+            (merger.old_under_way, merger.folds_under_way, merger.fold_last) = (merges + folds, folds, fold_last);
+            assert_eq!(merger.next_of(&both), next, "{merges} merges, {folds} folds, a fold last {fold_last}");
+            // One kind alone is taken as it was planned.
+            assert_eq!([VecDeque::from([fresh(), merge()]), VecDeque::from([fold(), fold()]), VecDeque::new()].map(|tasks| merger.next_of(&tasks)), [None; 3]);
+        }
+        (merger.old_under_way, merger.folds_under_way) = (0, 0);
     }
 
     /// A table that is let go says which merges it waits for, where that is

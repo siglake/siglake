@@ -471,7 +471,8 @@ pub(crate) fn plan_but(commits: Vec<Commit>, policy: &Policy, waiting: Waiting, 
     // ingest that fills the machine, the folds of a load of the hard corpus
     // need all of it, and put first they held it for the whole load while
     // the files of the other 96 rows in a hundred waited to be put
-    // together: so the folds have what room those merges leave.
+    // together: so the folds have what room those merges leave, but where a
+    // server is behind and catches up ([`crate::merger::CatchUp`]).
     tasks
 }
 

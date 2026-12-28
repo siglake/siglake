@@ -18,6 +18,21 @@
   server keeping up" in [docs/running.md](docs/running.md#is-my-server-keeping-up)
   has what to watch and what each number means.
 
+### Changed
+
+- **A server catches up with its merges of old files before it takes more.**
+  Beside an ingest that leaves no processor idle such merges had one place, and
+  the folds of late rows none: they come after the merges, which never ended.
+  So a server sent rows as fast as it took them put off more every second for
+  as long as they came, on a machine that could do the work. Now, once
+  500,000,000 rows wait in all its tables together (`--merge-old-behind-rows`),
+  those merges and folds have as many places as `--merge-old-jobs` (4), no more
+  than half of the processors, whether any is idle or not, until a tenth as
+  many wait; of the two each has a place at the least. The ingest is slower
+  meanwhile. A server that is sent fewer rows than it can take, or for a few
+  minutes only, never comes to that and is as it was. `--merge-old-behind-rows
+  0` is 1.0.3's behaviour. `siglake_old_merges_catching_up` is 1 while it lasts.
+
 ## 1.0.3, 27 December 2026
 
 ### Moving from 1.0.2

@@ -363,6 +363,10 @@ counters! {
     /// waited in for five minutes and that have not caught up since: those
     /// the log says are behind (gauge, [`crate::behind`]).
     tables_behind,
+    /// Whether a server's merges of old files and folds are given places
+    /// whatever its processors are doing, for how many rows wait for them
+    /// in all its tables (gauge, [`crate::merger::CatchUp`]).
+    old_merges_catching_up,
     /// Rows of the merges under way, of either kind, those waiting for a
     /// place among them (gauge). With the rows above, what a compactor has
     /// before it.

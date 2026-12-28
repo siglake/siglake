@@ -354,11 +354,15 @@ pub struct EngineArgs {
     /// where they took 194.
     #[arg(long, default_value_t = 4)]
     pub merge_old_jobs: usize,
-    /// Rows of a table that wait for a merge of old files or a fold of late
-    /// rows from which on the table is behind. The log says so when it has
-    /// been for five minutes, and when it no longer is, and
-    /// `siglake_tables_behind` counts such tables. 0 says it at
-    /// 500,000,000.
+    /// Rows that wait for merges of old files and for folds of late rows
+    /// from which on the server catches up before it takes more: those
+    /// merges and folds then have as many places as --merge-old-jobs, no
+    /// more than half the processors, whether any is idle or not, until a
+    /// tenth as many rows wait. Counted over all its tables. And from which
+    /// on a table is behind: the log says so when one has been for five
+    /// minutes, and when it no longer is, and `siglake_tables_behind` counts
+    /// them. 0: the merges and folds have what the ingest leaves idle,
+    /// however many rows wait, and the log says it at 500,000,000.
     #[arg(long, default_value_t = crate::behind::BEHIND_ROWS)]
     pub merge_old_behind_rows: u64,
     /// Seconds after another server's last commit at which the server that
@@ -646,10 +650,11 @@ pub struct Shared {
 /// The places a server's merges and folds take, of every table of it: one for
 /// all where one merge is made at once and the memory is for one.
 fn merge_places(args: &EngineArgs) -> crate::merger::Places {
-    match args.merge_jobs {
+    let places = match args.merge_jobs {
         1 if merge_jobs_for(crate::metrics::memory_bytes()) == 1 => crate::merger::Places::one(),
         jobs => crate::merger::Places::new(jobs, args.merge_old_jobs),
-    }
+    };
+    places.catching_up_from(args.merge_old_behind_rows)
 }
 
 /// What the tables of a server share of what waits for the store and for
