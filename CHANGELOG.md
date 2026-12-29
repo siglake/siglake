@@ -19,7 +19,9 @@
   an alert on. A compactor says it of its tables too. The rows of a merge that
   failed go on waiting until it has gone through, and have a figure of their
   own while it is not due (`siglake_old_rows_failed`): a table does not catch
-  up by its merges failing. "Is my server keeping up" in
+  up by its merges failing, and the line in the log says how many of the rows
+  that wait are of those and that they wait for what the merges fail for to be
+  mended. "Is my server keeping up" in
   [docs/running.md](docs/running.md#is-my-server-keeping-up) has what to watch
   and what each number means.
 - **A server can be told to take no more of a table's rows than it can merge**

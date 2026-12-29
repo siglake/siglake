@@ -1147,6 +1147,7 @@ impl Merger {
             rows.own_owed += if is_left(path) { 0 } else { of };
         }
         rows.waiting = old_rows_waiting + without_place + failed;
+        rows.failed = failed;
         // Those without their place may be of what another writer left.
         rows.own_waiting = (rows.waiting - left_rows_waiting - left_failed).min(rows.own_owed);
         self.said[9].set(&self.metrics.old_rows_failed, failed);

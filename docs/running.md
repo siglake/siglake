@@ -2901,7 +2901,9 @@ later.
   tables and know nothing of how long, and of a server of many tables they may
   be high with none behind.
 - The log says the same in words, once when a table is counted and once when it
-  has caught up, with the table, how many rows wait and what helps.
+  has caught up, with the table, how many rows wait and what helps; and where
+  some of them are of merges that failed, how many, and to look for why those
+  do.
 - `siglake_refused_behind` counts the requests told to send again because
   `--merge-old-refuse-rows` rows of their table wait, and
   `siglake_tables_refused_behind` the tables that is so of now. The log says it
@@ -2910,6 +2912,9 @@ later.
 
 What helps, the least first:
 
+- Where `siglake_old_rows_failed` stays above 0, first what those merges fail
+  for, which the log says of each. They wait until they go through, and nothing
+  else that is named here helps them.
 - Nothing, where the rows came in a burst: the server catches up as soon as
   fewer come. On a machine of 16 processors at rest four merges at once put
   some 12 million rows a second together.

@@ -2823,5 +2823,19 @@
     "by": "core: a_fold_and_a_merge_take_turns_where_there_is_one_place",
     "old": "        if failed && !self.stops && !*self.leaving.borrow() {",
     "new": "        if (failed || !made.is_empty()) && !self.stops && !*self.leaving.borrow() {"
+  },
+  {
+    "name": "rows-of-merges-that-failed-are-said-to-catch-up-by-themselves",
+    "file": "src/behind.rs",
+    "by": "core: a_table_behind_with_merges_that_fail_is_told_what_helps_those",
+    "old": "match (failed, waiting.saturating_sub(failed) < self.from) {",
+    "new": "match (failed.min(0), waiting.saturating_sub(failed) < self.from) {"
+  },
+  {
+    "name": "rows-that-did-not-fail-are-said-to-wait-for-those-that-did",
+    "file": "src/behind.rs",
+    "by": "core: a_table_behind_with_merges_that_fail_is_told_what_helps_those",
+    "old": "match (failed, waiting.saturating_sub(failed) < self.from) {",
+    "new": "match (failed, waiting.saturating_sub(failed) < u64::MAX) {"
   }
 ]
