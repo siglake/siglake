@@ -34,7 +34,7 @@
 # and OTHER_NAME what to call it.
 set -uo pipefail
 cd ~/siglake
-L="$1"
+L="${1:?a label}"
 R=/data/results
 S="${SIGLAKE_BIN:-/data/target/release/siglake}"
 Q="${SIGLAKE_QUERY_BIN:-/data/target-query/release/siglake-query}"
@@ -63,7 +63,7 @@ done
 "$PY" scripts/cli_check.py logs "$L" http://127.0.0.1:4331 > "$W/logs.sent.json" || echo "the log records were not sent"
 sleep 2
 kill -TERM $SPID; wait $SPID 2>/dev/null
-rm -rf "/data/wal-$L"
+rm -rf "/data/wal-${L:?}"
 
 # Tokens, made here and said nowhere: one that may ask of the workspace, one
 # that may ask of the other, one that may only send.

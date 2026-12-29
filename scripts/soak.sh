@@ -21,7 +21,7 @@
 # digits and _.
 set -uo pipefail
 cd ~/siglake
-L="$1"; MIN="$2"
+L="${1:?a label}"; MIN="${2:?minutes}"
 R=/data/results
 S="${SIGLAKE_BIN:-/data/target/release/siglake}"
 C=/data/scratch/siglake-compact
@@ -31,7 +31,7 @@ T="s3://${SIGLAKE_TEST_BUCKET}/runs/$L-$(date -u +%m%d%H%M)"
 export SIGLAKE_CATALOG="$(cat /data/pg/url)"
 mkdir -p $R /data/scratch "/data/wal-$L"
 cp -f "$S" "$C"
-rm -f "$R"/soak."$L".*.jsonl "/data/scratch/$L.stop"
+rm -f "${R:?}"/soak."${L:?}".*.jsonl "/data/scratch/${L:?}.stop"
 echo "$L $T" >> $R/q-tables.txt
 STEADY=$(seq -f "$L.t%02g" 1 6 | paste -sd,)
 last() { tail -n 1 "$1" 2>/dev/null | python3 -c "import sys, json; print(json.loads(sys.stdin.read() or '{}').get('$2', 0))" 2>/dev/null || echo 0; }

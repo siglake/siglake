@@ -35,7 +35,7 @@ for port in 4331 4332 7298 7299; do
 done
 export SIGLAKE_CATALOG="$(cat /data/pg/url)"
 F="/data/scratch/$L.tokens.json"; STATE="/data/scratch/$L.otlp-state.json"
-rm -f "$STATE" "$R"/otlpc."$L".*
+rm -f "${STATE:?}" "${R:?}"/otlpc."${L:?}".*
 cat > "$F" <<JSON
 {"tokens": [
   {"name": "send", "token": "send-$L", "send": ["$L"]},
@@ -84,6 +84,6 @@ if tail -n 1 "$R/otlp-contract-check.jsonl" | grep -q '"same": true' && [[ "$T" 
   "$HERE/store_rm.sh" "$T/"
   "$HERE/store_rm.sh" "$ONE/"
   for n in logs traces metrics audit; do "$S" catalog forget "$L.$n" > /dev/null 2>&1; done
-  rm -f "$F" "$STATE"
+  rm -f "${F:?}" "${STATE:?}"
 fi
 echo "OTLP-CONTRACT-DONE $L $(date -u +%H:%M:%S)"

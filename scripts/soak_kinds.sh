@@ -33,7 +33,7 @@
 # went, by stretches of EVERY minutes (30).
 set -uo pipefail
 cd ~/siglake
-L="$1"; MIN="$2"
+L="${1:?a label}"; MIN="${2:?minutes}"
 R=/data/results
 S="${SIGLAKE_BIN:-/data/target/release/siglake}"
 # The same program under a name of its own, to be stopped by.
@@ -47,7 +47,7 @@ mkdir -p $R /data/scratch /data/payloads "/data/wal-$L"
 [ -s "$PT" ] || "$S" gen-traces --out "$PT" --spans "$SPANS" --encoding zstd --summary "${PT%.zstd.otlp}.json" 2>&1 | tail -n 1 | cut -c1-300
 [ -s "$PM" ] || "$S" gen-metrics --out "$PM" --points "$POINTS" --encoding zstd --summary "${PM%.zstd.otlp}.json" 2>&1 | tail -n 1 | cut -c1-300
 cp -f "$S" "$C"
-rm -f "$R"/soak."$L".* "/data/scratch/$L.stop"
+rm -f "${R:?}"/soak."${L:?}".* "/data/scratch/${L:?}.stop"
 echo "made: $("$S" create-workspace "$L" --tables-root "$T" | tr '\n' ' ' | cut -c1-600)"
 echo "$L $T" >> $R/q-tables.txt
 last() { tail -n 1 "$1" 2>/dev/null | python3 -c "import sys, json; print(json.loads(sys.stdin.read() or '{}').get('$2', 0))" 2>/dev/null || echo 0; }

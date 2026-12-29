@@ -50,7 +50,7 @@ done
 pg_ctl -D /data/pg/data status > /dev/null 2>&1 || { echo "the test catalog is not up (scripts/pg_up.sh)"; exit 1; }
 [[ -f "$LOGS" ]] || { echo "no payload at $LOGS (LOGS=<file> names another)"; exit 1; }
 export SIGLAKE_CATALOG="$(cat /data/pg/url)"
-rm -f "$R"/catalog-away."$L".*
+rm -f "${R:?}"/catalog-away."${L:?}".*
 "$S" create-workspace "$L" --tables-root "$TABLES_ROOT" > /dev/null
 "$S" create-workspace "${L}b" --tables-root "$TABLES_ROOT" > /dev/null
 "$S" compact --namespace "$L" --name "compact-$L" --find-secs 2 --scratch-dir /data/scratch --listen 127.0.0.1:9471 > "$R/catalog-away.$L.compactor.log" 2>&1 &
@@ -92,7 +92,7 @@ python3 "$HERE/files_check.py" "$TABLES_ROOT/$L/logs" 2> "$R/catalog-away.$L.fil
   | python3 -c 'import json, sys; print(json.dumps({"label": sys.argv[1], **json.loads(sys.stdin.read() or "{}")}))' "$L" | tee -a "$R/catalog-away-files.jsonl" | cut -c1-700
 if tail -n 1 "$R/catalog-away-check.jsonl" | grep -F "\"label\": \"$L\"" | grep -qE '"(same|nothing_lost)": true' \
   && tail -n 1 "$R/catalog-away-files.jsonl" | grep -F "\"label\": \"$L\"" | grep -q '"same": true' && [[ "$TABLES_ROOT" == "s3://$BUCKET/runs/$L-"* ]]; then
-  aws s3 rm --recursive --only-show-errors "$TABLES_ROOT/"
+  aws s3 rm --recursive --only-show-errors "${TABLES_ROOT:?}/"
   for n in logs traces metrics; do "$S" catalog forget "$L.$n" > /dev/null 2>&1; "$S" catalog forget "${L}b.$n" > /dev/null 2>&1; done
 fi
 echo "CATALOG-AWAY-DONE $L $(date -u +%H:%M:%S)"

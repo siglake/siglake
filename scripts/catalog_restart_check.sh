@@ -33,7 +33,7 @@ for port in 4341 7301; do
 done
 pg_ctl -D /data/pg/data status > /dev/null 2>&1 || { echo "the test catalog is not up (scripts/pg_up.sh)"; exit 1; }
 export SIGLAKE_CATALOG="$(cat /data/pg/url)"
-rm -f "$R"/catalog-restart."$L".*
+rm -f "${R:?}"/catalog-restart."${L:?}".*
 "$SIGLAKE_BIN" create-workspace "$L" --tables-root "$TABLES_ROOT" > /dev/null
 "$SIGLAKE_BIN" create-workspace "${L}b" --tables-root "$TABLES_ROOT" > /dev/null
 python3 "$HERE/catalog_restart_check.py" "$L" "$R/catalog-restart-check.jsonl"
@@ -44,7 +44,7 @@ for log in "$R"/catalog-restart."$L".server-*.log "$R/catalog-restart.$L.reader.
   grep -v '^final:' "$log" | grep -ciE 'panic|abort' | sed "s|^|$L lines of $(basename "$log") naming a panic or an abort: |"
 done
 if tail -n 1 "$R/catalog-restart-check.jsonl" | grep -F "\"label\": \"$L\"" | grep -q '"same": true' && [[ "$TABLES_ROOT" == "s3://$BUCKET/runs/$L-"* ]]; then
-  aws s3 rm --recursive --only-show-errors "$TABLES_ROOT/"
+  aws s3 rm --recursive --only-show-errors "${TABLES_ROOT:?}/"
   for n in logs traces metrics; do "$SIGLAKE_BIN" catalog forget "$L.$n" > /dev/null 2>&1; "$SIGLAKE_BIN" catalog forget "${L}b.$n" > /dev/null 2>&1; done
 fi
 echo "CATALOG-RESTART-DONE $L $(date -u +%H:%M:%S)"

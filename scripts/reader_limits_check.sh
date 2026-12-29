@@ -59,7 +59,7 @@ SPID=$!
 for _ in $(seq 300); do curl -sf -o /dev/null http://127.0.0.1:4334/healthz && break; sleep 0.1; done
 "$S" loadgen --label "$L-traces" --target 127.0.0.1:4334 --out "$W/traces.sent.jsonl" --payloads "$PT" --shape traces --connections 8 --workspaces "$L" --wait-committed > /dev/null 2> "$W/traces.loadgen.log"
 kill -TERM $SPID; wait $SPID 2>/dev/null
-rm -rf "/data/wal-$L"
+rm -rf "/data/wal-${L:?}"
 echo "$L spans sent $(date -u +%H:%M:%S)"
 
 # Tokens, made here and said nowhere: one that may ask of the workspace, one that may only send to it.
@@ -78,8 +78,8 @@ pkill -x siglake-query 2>/dev/null
 cp -f "$W/items.jsonl" "$R/reader-limits.$L.items.jsonl" 2>/dev/null
 grep -ciE 'panic' "$W"/reader.*.log | grep -v ':0$' | sed "s/^/$L panics in /"
 if tail -n 1 "$R/reader-limits-check.jsonl" | grep -q '"same": true' && [[ "$T" == "$ROOT/runs/$L-"* ]]; then
-  if [ -x "$HERE/store_rm.sh" ]; then "$HERE/store_rm.sh" "$T/"; elif [[ "$T" == s3://* ]]; then aws s3 rm --recursive --only-show-errors "$T/"; fi
+  if [ -x "$HERE/store_rm.sh" ]; then "$HERE/store_rm.sh" "$T/"; elif [[ "$T" == s3://* ]]; then aws s3 rm --recursive --only-show-errors "${T:?}/"; fi
   for kind in logs traces metrics; do "$S" catalog forget "$L.$kind" > /dev/null 2>&1; done
-  rm -f "$W"/token.* "$W/tokens.json"
+  rm -f "${W:?}"/token.* "${W:?}/tokens.json"
 fi
 echo "READER-LIMITS-DONE $L $(date -u +%H:%M:%S)"

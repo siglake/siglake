@@ -227,4 +227,4 @@ out["same"] = (out["second_server"]["exit"] not in (0, 124) and out["second_serv
 print(json.dumps(out))
 PY
 tail -n 1 "$R/log-guard-check.jsonl"
-if tail -n 1 "$R/log-guard-check.jsonl" | grep -q '"same": true'; then rm -rf "$W"; fi
+if tail -n 1 "$R/log-guard-check.jsonl" | grep -q '"same": true'; then rm -rf "${W:?}"; fi

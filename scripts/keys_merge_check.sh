@@ -16,7 +16,7 @@
 #   scripts/keys_merge_check.sh <label> <traces|metrics> <payload file> [compactor program]
 set -uo pipefail
 cd ~/siglake
-L="$1"; KIND="$2"; P="$3"; C="${4:-${SIGLAKE_BIN:-/data/target/release/siglake}}"
+L="${1:?a label}"; KIND="${2:?a kind}"; P="${3:?a payload file}"; C="${4:-${SIGLAKE_BIN:-/data/target/release/siglake}}"
 R=/data/results
 T="s3://${SIGLAKE_TEST_BUCKET}/runs/$L-$(date -u +%m%d%H%M)"
 mkdir -p $R /data/wal /data/scratch
@@ -28,7 +28,7 @@ tail -n 1 $R/keys-merge-e2e.jsonl | python3 -c '
 import sys, json
 d = json.loads(sys.stdin.read())
 print(d.get("label"), "loaded:", d.get("rows"), "rows in", d.get("server_files"), "files,", d.get("errors"), "errors")'
-rm -f "$R/keys-merge.$L.stats.jsonl"
+rm -f "${R:?}/keys-merge.${L:?}.stats.jsonl"
 SIGLAKE_HEAP_COUNT=1 "$C" compact --table "$T" --shape "$KIND" --take all --name "compact-$L" --old-after-secs 1 --quiet-secs 5 \
   --scratch-dir /data/scratch --stats-log "$R/keys-merge.$L.stats.jsonl" --until-idle-secs "${IDLE:-60}" \
   > "$R/keys-merge.$L.out" 2> "$R/keys-merge.$L.log"

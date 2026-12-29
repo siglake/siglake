@@ -34,7 +34,7 @@ if curl -s -o /dev/null --max-time 2 "http://$A/"; then echo "something answers 
 [[ -s "$P" ]] || { echo "no payload file of log records at $P (LOGS=...)"; exit 1; }
 export SIGLAKE_CATALOG="$(cat /data/pg/url)"
 F="/data/scratch/$L.limits.json"; STATE="/data/scratch/$L.limits-state.json"
-rm -f "$STATE" "$R"/limits."$L".*
+rm -f "${STATE:?}" "${R:?}"/limits."${L:?}".*
 python3 "$HERE/limits_check.py" file "$F" "$L" 200000
 "$S" ingest --listen "$A" --sink null --tables-root "$T" --new-tables --limits "$F" --wal-dir "/data/wal-$L" --scratch-dir /data/scratch > "$R/limits.$L.server.log" 2>&1 &
 PA=$!
@@ -65,10 +65,10 @@ kill -TERM "$PA" 2>/dev/null; wait "$PA" 2>/dev/null
 grep -c "were changed" "$R/limits.$L.server.log" | sed "s/^/$L times the server read its limits again: /"
 grep -v '^final:' "$R/limits.$L.server.log" | grep -ciE 'panic' | sed "s/^/$L panics of the server: /"
 if tail -n 1 "$R/limits-check.jsonl" | grep -q '"same": true' && [[ "$T" == "s3://$BUCKET/runs/$L-"* ]]; then
-  aws s3 rm --recursive --only-show-errors "$T/"
+  aws s3 rm --recursive --only-show-errors "${T:?}/"
   for workspace in form form2 free rows mib; do
     for kind in logs traces metrics; do "$S" catalog forget "${L}_$workspace.$kind" > /dev/null 2>&1; done
   done
-  rm -f "$F" "$STATE"
+  rm -f "${F:?}" "${STATE:?}"
 fi
 echo "LIMITS-DONE $L $(date -u +%H:%M:%S)"

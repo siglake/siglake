@@ -31,7 +31,7 @@ D=(sudo docker run --network host --user "$(id -u):$(id -g)" -v /data:/data -e "
 ONCE=("${D[@]}" --rm)
 PT="/data/scratch/$L-traces.zstd.otlp"; PM="/data/scratch/$L-metrics.zstd.otlp"
 for name in ingest compact query; do sudo docker rm -f "$L-$name" > /dev/null 2>&1; done
-rm -f "$R"/image."$L".*
+rm -f "${R:?}"/image."${L:?}".*
 
 "${ONCE[@]}" "$IMG" gen-traces --out "$PT" --spans "$ROWS" --encoding zstd --summary "${PT%.zstd.otlp}.json" > /dev/null 2>&1
 "${ONCE[@]}" "$IMG" gen-metrics --out "$PM" --points "$ROWS" --encoding zstd --summary "${PM%.zstd.otlp}.json" > /dev/null 2>&1
@@ -113,8 +113,9 @@ out["same"] = (
 print(json.dumps(out))
 PY
 if tail -n 1 "$R/image-check.jsonl" | grep -q '"same": true' && [[ "$T" == "s3://$BUCKET/runs/$L-"* ]]; then
-  aws s3 rm --recursive --only-show-errors "$T/"
+  aws s3 rm --recursive --only-show-errors "${T:?}/"
   for n in logs traces metrics; do "${ONCE[@]}" "$IMG" catalog forget "$L.$n" > /dev/null 2>&1; done
-  rm -f "$PT" "$PM" "${PT%.zstd.otlp}.json" "${PM%.zstd.otlp}.json"
+  PTS="${PT%.zstd.otlp}.json"; PMS="${PM%.zstd.otlp}.json"
+  rm -f "${PT:?}" "${PM:?}" "${PTS:?}" "${PMS:?}"
 fi
 echo "IMAGE-CHECK-DONE $L stopped:$STOPPED $(date -u +%H:%M:%S)"

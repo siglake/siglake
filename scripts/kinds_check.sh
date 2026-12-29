@@ -14,7 +14,7 @@
 # URL is in /data/pg/url. LOGS, SPANS and POINTS say the payloads.
 set -uo pipefail
 cd ~/siglake
-L="$1"
+L="${1:?a label}"
 R=/data/results
 S="${SIGLAKE_BIN:-/data/target/release/siglake}"
 # The same program under a name of its own, to be stopped by.
@@ -31,7 +31,7 @@ pkill -x siglake 2>/dev/null; pkill -x siglake-compact 2>/dev/null; sleep 0.5
 cp -f "$S" "$C"
 MADE="$("$S" create-workspace "$L" --tables-root "$T" | tr '\n' ' ')"
 echo "made: $MADE"
-rm -f $R/kinds.$L.*
+rm -f ${R:?}/kinds.${L:?}.*
 "$S" ingest --listen 127.0.0.1:4321 --sink null --tables-root "$T" --compactor --wal-dir "/data/wal-$L" --scratch-dir /data/scratch \
   --stats-log "$R/kinds.$L.stats.jsonl" > "$R/kinds.$L.server.log" 2>&1 &
 SPID=$!
@@ -64,7 +64,7 @@ kill -TERM $CPID; wait $CPID 2>/dev/null
 echo "$L $T" >> $R/q-tables.txt
 grep -v '^final:' "$R/kinds.$L.server.log" | grep -ciE 'failed|panic|could not' | sed "s/^/$L server log lines naming a failure: /"
 grep -ciE 'failed|panic|could not' "$R/kinds.$L.compactor.log" | sed "s/^/$L compactor log lines naming a failure: /"
-rm -rf "/data/wal-$L"
+rm -rf "/data/wal-${L:?}"
 COUNTS="/data/scratch/$L.counts.jsonl"; : > "$COUNTS"
 for n in logs traces metrics; do
   META="$("$S" catalog where "$L.$n" | python3 -c 'import sys, json; print(json.loads(sys.stdin.read())["metadata_location"])')"

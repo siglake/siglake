@@ -47,7 +47,7 @@ pg_ctl -D /data/pg/data status > /dev/null 2>&1 || { echo "the test catalog is n
 [[ -f "$LOGS" ]] || { echo "no payload at $LOGS (LOGS=<file> names another)"; exit 1; }
 export SIGLAKE_CATALOG="$(cat /data/pg/url)"
 unset SIGLAKE_STORE_FAULTS
-rm -f "$R"/store-faults."$L".*
+rm -f "${R:?}"/store-faults."${L:?}".*
 "$SIGLAKE_BIN" create-workspace "$L" --tables-root "$TABLES_ROOT" > /dev/null
 python3 "$HERE/store_faults_check.py" "$L" "$R/store-faults-check.jsonl"
 # Whatever became of the check, nothing of it is left running.
@@ -55,7 +55,7 @@ pkill -TERM -f "(ingest|serve) --[l]isten 127.0.0.1:(4341|7301|7302)" 2>/dev/nul
 pkill -TERM -f "[c]ompact --namespace $L " 2>/dev/null
 pkill -TERM -f "[l]oadgen --label $L " 2>/dev/null
 if tail -n 1 "$R/store-faults-check.jsonl" | grep -F "\"label\": \"$L\"" | grep -qE '"(same|nothing_lost)": true' && [[ "$TABLES_ROOT" == "s3://$BUCKET/runs/$L-"* ]]; then
-  aws s3 rm --recursive --only-show-errors "$TABLES_ROOT/"
+  aws s3 rm --recursive --only-show-errors "${TABLES_ROOT:?}/"
   for n in logs traces metrics; do "$SIGLAKE_BIN" catalog forget "$L.$n" > /dev/null 2>&1; done
 fi
 echo "STORE-FAULTS-DONE $L $(date -u +%H:%M:%S)"

@@ -35,7 +35,7 @@
 # the siglake-query beside it.
 set -uo pipefail
 cd ~/siglake
-LABEL="$1"; PAYLOAD="$2"; PUBLISHED="$3"; EARLIER="$4"; TURNS="${5:-3}"
+LABEL="${1:?a label}"; PAYLOAD="$2"; PUBLISHED="$3"; EARLIER="$4"; TURNS="${5:-3}"
 R=/data/results
 S="${SIGLAKE_BIN:-/data/target/release/siglake}"
 Q=/data/questions/$LABEL
@@ -69,7 +69,7 @@ SAMPLER=$!
 COMPACT_PID=""
 if [[ -n "${COMPACTOR+x}" ]]; then
   mkdir -p /data/scratch; cp -f "$S" /data/scratch/siglake-compact
-  rm -f "$R/compact.$LABEL.stats.jsonl"
+  rm -f "${R:?}/compact.${LABEL:?}.stats.jsonl"
   (
     # A table is made at version 1, and its first rows are version 2.
     until [[ "$(aws s3 cp --only-show-errors "$T/metadata/version-hint.text" - 2> /dev/null | tr -dc '0-9' | head -c 12)" -gt 1 ]] 2> /dev/null; do sleep 5; done

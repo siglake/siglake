@@ -15,7 +15,7 @@
 # gives that merge up and says so; those lines are counted apart.
 set -uo pipefail
 cd ~/siglake
-L="$1"
+L="${1:?a label}"
 R=/data/results
 S="${SIGLAKE_BIN:-/data/target/release/siglake}"
 C=/data/scratch/siglake-compact
@@ -31,7 +31,7 @@ export SIGLAKE_CATALOG="$(cat /data/pg/url)"
 mkdir -p $R /data/scratch "/data/wal-$L"
 pkill -x siglake 2>/dev/null; pkill -x siglake-compact 2>/dev/null; sleep 0.5
 cp -f "$S" "$C"
-rm -f $R/settings.$L.*
+rm -f ${R:?}/settings.${L:?}.*
 MADE="$("$S" create-workspace "$L" --tables-root "$T" --retention-secs 3600 | tr '\n' ' ')"
 "$S" create-table "$L.keep" --tables-root "$T" > /dev/null
 "$S" create-table "$L.told" --tables-root "$T" > /dev/null
@@ -91,7 +91,7 @@ kill -TERM $CPID; wait $CPID 2>/dev/null
 GIVEN_UP=$(grep -c "could not take their sources' place" "$R/settings.$L.server.log")
 grep -v '^final:' "$R/settings.$L.server.log" | grep -v "could not take their sources' place" | grep -ciE 'failed|panic|could not' | sed "s/^/$L server log lines naming a failure: /"
 grep -ciE 'failed|panic|could not' "$R/settings.$L.compactor.log" | sed "s/^/$L compactor log lines naming a failure: /"
-rm -rf "/data/wal-$L"
+rm -rf "/data/wal-${L:?}"
 python3 - "$L" "$T" "$MADE" "$KEEP" "$TOLD" "$CHANGED" "$COUNTERS" "$RETENTION" \
   "$OLD_LOGS" "$OLD_KEEP" "$OLD_TOLD" "$NOW_SPANS" "$LOGS_GONE" "$TOLD_GONE" "$KEEP_STAYS" "$SPANS_SEEN" "$SPANS_STAY" "$KEEP_BEFORE" "$KEEP_GONE" "$GIVEN_UP" <<'PY' | tee -a $R/table-settings-check.jsonl
 import json, re, sys

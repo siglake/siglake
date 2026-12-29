@@ -48,7 +48,7 @@ done
 [[ -s "$P" ]] || { echo "no payload file of log records at $P (LOGS=...)"; exit 1; }
 export SIGLAKE_CATALOG="$(cat /data/pg/url)"
 STATE="/data/scratch/$L.once-state.json"
-rm -f "$STATE" "$R"/once."$L".*
+rm -f "${STATE:?}" "${R:?}"/once."${L:?}".*
 PA=
 # serve <name> [more for the server]: a server on the log of <name>.
 serve() {
@@ -101,6 +101,6 @@ if tail -n 1 "$R/once-check.jsonl" | grep -q '"same": true' && [[ "$T" == "$ROOT
   for workspace in once twice short; do
     for kind in logs traces metrics; do "$S" catalog forget "${L}_$workspace.$kind" > /dev/null 2>&1; done
   done
-  rm -f "$STATE"
+  rm -f "${STATE:?}"
 fi
 echo "ONCE-DONE $L $(date -u +%H:%M:%S)"
