@@ -183,6 +183,19 @@
   damaged file of a table is answered 500, kind `failed`, with the file's name,
   and `siglake sql` then ends with 1; and what the 413 of `/mcp` counts.
 
+### Not in it yet
+
+- **A server's merge threads joined when it stops.** A server that has no
+  table of its own (`--sink null --tables-root ...`, as
+  [README.md](README.md) starts it) lets go of its merge threads just as they
+  end, as the reader did of threads of its own (above), each time it is told to
+  stop: seen at each of five stops, all of which ended with 0. By reading,
+  every release since 1.0.0 does so. It happens when every table has made its
+  last commit. So a crash of the C library there would cost no rows, by reading
+  and not by a run: it would cost the exit status, which would be that of a
+  crash, and the last lines of the log (`stopped, ...` and `final: ...`). It is
+  left for a later release, since it changes how a server stops.
+
 ## 1.0.3, 27 December 2026
 
 ### Moving from 1.0.2
