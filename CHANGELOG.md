@@ -1,6 +1,6 @@
 # Changelog
 
-## Not released yet
+## 1.0.4, not yet released
 
 ### New
 
@@ -49,8 +49,9 @@
   every second; and the table was at rest four and a half minutes after its last
   row in place of 45. A server that is sent fewer rows than it can take, or for a
   few minutes only, never comes to that and is as it was: a billion rows of
-  either log benchmark are taken as fast as before.
-  `--merge-old-behind-rows 0` is 1.0.3's behaviour.
+  either log benchmark are taken as fast as before. `--merge-old-behind-rows 0`
+  has them wait for idle processors as in 1.0.3; with `--merge-old-refuse-rows 0`
+  beside it a server puts off without bound as it did.
   `siglake_old_merges_catching_up` is 1 while it lasts.
 - **The folds of late rows have more of the scratch disk.** What the folds of a
   process may put by at one time (`--merge-fold-room-mib`) is a quarter of that
