@@ -150,6 +150,12 @@
 
 ### Fixed
 
+- **A look at the attributes that a full reader refuses says what helps.** Past
+  `--memory-full-mib` a reader gives no question more memory, however little it
+  asks for, and a look at a table's attributes was told there to ask for a
+  shorter range, which was refused as well. It is told now that the reader is
+  full, and to ask again later. The status (507) and the kind (`memory`) are
+  what they were.
 - **Said in the documents and in the help**: that `--ingest-memory-mb` is half
   of the memory at the least, and a target that merges wait ten seconds for and
   no longer; six of the reader's metrics by their whole names, one of which

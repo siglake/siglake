@@ -2937,5 +2937,12 @@
     "by": "core: the_senders_of_a_table_far_behind_are_told_to_send_again_until_fewer_rows_wait",
     "old": "If merges of the table fail, the lines before this one say why, and it takes no more until they go through. If that",
     "new": "If that"
+  },
+  {
+    "name": "a-full-reader-tells-a-look-to-ask-for-less",
+    "file": "query/src/held.rs",
+    "by": "reader: a_look_is_bound_as_any_question_is",
+    "old": "            let how = if own.contains(WHILE_FULL) { ASK_LATER } else { how };\n",
+    "new": ""
   }
 ]

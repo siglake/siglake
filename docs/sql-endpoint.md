@@ -1571,7 +1571,9 @@ were. A look that finds no room for what it is to read is told what makes
 that less. A shorter range (`from`, `to`) does. Fewer `row_groups` may be
 enough where more files than those 256 had to be opened to come to as many,
 or where it was the list of the row groups whose rows are read that found no
-room. A look that is refused by a step of its plan as it runs, such as a sum
+room. Past `--memory-full-mib` asking for less does not help: a look refused
+there is told that the reader is full, and to ask again later. A look that is
+refused by a step of its plan as it runs, such as a sum
 over its rows (`AggregateStream`), is told nothing of what helps: there too a
 shorter range or fewer `row_groups` may be enough.
 

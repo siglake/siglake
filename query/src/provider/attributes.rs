@@ -2125,6 +2125,16 @@ pub(crate) mod tests {
             }
             assert!(matches!(&told, Err(crate::Unanswered::Memory(_))), "{told:?}");
         }
+        // Where nothing gives it up before it asks for more, it is refused the first it asks
+        // for, and told that the reader is full and not what makes a look less.
+        let engine = engine_of(Options { memory_full_bytes: 1, memory_watch: false, ..Options::default() });
+        for look in &looks {
+            let told = engine.attributes_within(look, Within::default()).await;
+            let Err(crate::Unanswered::Memory(why)) = &told else { panic!("{told:?}") };
+            let said = why.to_string();
+            assert!(crate::held::of_its_own(&said).ends_with(&format!(" ({})", crate::held::ASK_LATER)), "{said}");
+            assert!([LESS_BY_TIME, LESS_BY_EITHER, LESS_FOUND].iter().all(|less| !said.contains(less)), "{said}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

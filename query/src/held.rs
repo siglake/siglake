@@ -176,13 +176,23 @@ pub(crate) fn of_its_own(said: &str) -> &str {
     said.split_once(OF_ALL).map_or(said, |(own, _)| own)
 }
 
+/// Why a question is refused more past the mark of the reader's whole memory
+/// ([`Watched`]), whatever it asks for.
+const WHILE_FULL: &str = "no question is given more while the reader holds what it does";
+
+/// What helps a question refused so.
+pub(crate) const ASK_LATER: &str = "the reader is full: ask again later";
+
 /// `refused`, where it is a refusal of memory, with `how` the question may
 /// be asked to take less of what it was refused. That is of the question
-/// itself, and stands before what is said of every question's.
+/// itself, and stands before what is said of every question's. Where the
+/// reader is full, less would be refused as well, and it is told
+/// [`ASK_LATER`].
 pub(crate) fn less_by(refused: DataFusionError, how: &str) -> DataFusionError {
     match refused {
         DataFusionError::ResourcesExhausted(said) => {
             let (own, of_all) = said.split_at(of_its_own(&said).len());
+            let how = if own.contains(WHILE_FULL) { ASK_LATER } else { how };
             DataFusionError::ResourcesExhausted(format!("{own} ({how}){of_all}"))
         }
         err => err,
@@ -348,7 +358,7 @@ impl MemoryPool for Watched {
             if held > self.full {
                 self.refused.fetch_add(1, Relaxed);
                 return Err(DataFusionError::ResourcesExhausted(format!(
-                    "{additional} more bytes of memory were asked for {}, which holds {} MiB, and no question is given more while the reader holds what it does{OF_ALL}the reader holds {} MiB, more than the {} MiB past which none is given more",
+                    "{additional} more bytes of memory were asked for {}, which holds {} MiB, and {WHILE_FULL}{OF_ALL}the reader holds {} MiB, more than the {} MiB past which none is given more",
                     reservation.consumer().name(),
                     reservation.size() >> 20,
                     held >> 20,
