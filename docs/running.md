@@ -2051,9 +2051,11 @@ What this does not do:
 At `/metrics`, `siglake_query_long_questions`, labelled by what made each long, counts the questions that were;
 `siglake_query_long_questions_under_way` are those under way now and
 `siglake_query_long_questions_most` what `--long-questions` is;
-`_waited` and `_waited_s` are those that waited for a place and how long,
-`_refused` those told to come back, `_over` those that became long with
-every place taken and went on. `siglake_query_store_bytes_by` and
+`siglake_query_long_questions_waited` and
+`siglake_query_long_questions_waited_s` are those that waited for a place
+and the seconds they waited together, `siglake_query_long_questions_refused`
+those told to come back, `siglake_query_long_questions_over` those that
+became long with every place taken and went on. `siglake_query_store_bytes_by` and
 `siglake_query_store_paced_s_by`, labelled `kind="long"` and
 `kind="short"`, are what each kind read of the store and how long its
 reads waited for their turns. A question's `stats` say `long_by` (`bytes`
@@ -2805,11 +2807,12 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   long, or that gives questions up for memory, wants more memory or more
   readers beside it. Of a reader that finds its tables through the catalog
   `siglake_query_tables_kept` is how many of those it keeps now,
-  `_tables_kept_limit` the most it does once no question holds more
-  (`--tables-kept`), and `_tables_let_go` how many times it let go of one;
-  `siglake_query_tables_kept_bytes` is what is counted of what they hold of
-  themselves (not what is kept of the gathered manifests read for them) and
-  `_tables_kept_bytes_limit` the most it may be (`--tables-kept-mib`).
+  `siglake_query_tables_kept_limit` the most it does once no question holds
+  more (`--tables-kept`), and `siglake_query_tables_let_go` how many times it
+  let go of one; `siglake_query_tables_kept_bytes` is what is counted of what
+  they hold of themselves (not what is kept of the gathered manifests read for
+  them) and `siglake_query_tables_kept_bytes_limit` the most it may be
+  (`--tables-kept-mib`).
 
 ### Is my server keeping up
 
@@ -2980,7 +2983,9 @@ and says so in its log. The manifest's liveness probe asks for that every 10
 seconds, and after six such answers in a row Kubernetes starts the reader
 again: about a minute. `/readyz` says no with it, so that in that minute
 questions go to the other readers; where there is no other, whoever asks is
-told at once that there is none. A reader that has fewer of them goes on. On a
+told at once that there is none. A reader that has fewer of them goes on.
+`siglake_query_unwell_at` is the number this reader goes by, 0 where it was
+told never to say so (`--unwell-at 0`). On a
 reader of one thread the number is 1 and on one of two it is 2, since with more
 it would never be said: there one or two such questions, or costly ones that
 are asked and given up again and again, have the reader started again after a

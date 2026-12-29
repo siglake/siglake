@@ -148,6 +148,15 @@
   had not been made; and a table whose senders are told to send again may have
   none of these.
 
+### Fixed
+
+- **Said in the documents and in the help**: that `--ingest-memory-mb` is half
+  of the memory at the least, and a target that merges wait ten seconds for and
+  no longer; six of the reader's metrics by their whole names, one of which
+  stood nowhere (`siglake_query_unwell_at`); that a question which needs a
+  damaged file of a table is answered 500, kind `failed`, with the file's name,
+  and `siglake sql` then ends with 1; and what the 413 of `/mcp` counts.
+
 ## 1.0.3, 27 December 2026
 
 ### Moving from 1.0.2

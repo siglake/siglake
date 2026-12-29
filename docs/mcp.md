@@ -358,7 +358,12 @@ with a fraction is no id, and what bears it no request: 400 with
 | a token that may ask of no workspace; an `Origin` the reader was not told of, whatever the method | 403 |
 | a method the server has not, in revision `2026-07-28` (`-32601`), `initialize` among them | 404; 200 in the earlier revisions |
 | any method but `POST` | 405 |
-| a message longer than a question may be (`--max-question-bytes`) and 16 KiB | 413 |
+| a message of more bytes than a question may be (`--max-question-bytes`) and 16 KiB together | 413, with the reader's own error of kind `size` and none of the protocol's |
+
+The 16 KiB are for the protocol's words about a question. So a question that
+is itself longer than `--max-question-bytes`, in a message that is not longer
+than both, is no 413: the call is answered 200 as one that failed (`isError`),
+with `kind` `size`.
 
 A request is judged in this order: its `Origin`, its method, its token,
 its length, and then its words. The token is judged before any of the

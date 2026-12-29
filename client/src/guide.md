@@ -163,4 +163,4 @@ own words.
 | `token` | the reader has tokens and knows none that was sent, or the token is not for a workspace the question names | it is not set in a call, but where this server was set up for its host: tell the person |
 | `connect`, `reply`, `incomplete` | the reader could not be reached, what answered is not a reader, or the reply ended short | tell the person: it is not the question |
 | `size` | the question is longer than the reader takes | a shorter question |
-| `failed` | the reader itself failed | tell the person |
+| `failed` | a file of a table is damaged, and the words name it; or the reader itself failed. With a `reader_kind`, the reader said a word this server does not know: `long` is one long question more than it answers at once | tell the person, with the words; where there is a `retry_after_s`, ask again after as many seconds |

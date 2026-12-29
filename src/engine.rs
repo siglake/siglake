@@ -84,9 +84,11 @@ pub struct EngineArgs {
     pub batch_mb: Option<usize>,
     /// The MiB that a server's requests, batches, files on their way and
     /// merges may hold together before its batches end sooner and wait for
-    /// one another to be written: unless told, three quarters of the memory
-    /// the process may use less 16 MiB for each worker. While what is held is
-    /// less this changes nothing. 0 for no such bound.
+    /// one another to be written, and its merges for them, ten seconds at the
+    /// most: a target and not a bound, which the process may be over. Unless
+    /// told, three quarters of the memory the process may use less 16 MiB for
+    /// each worker, and half of that memory at the least. While what is held
+    /// is less this changes nothing. 0 for no such target.
     #[arg(long)]
     pub ingest_memory_mb: Option<usize>,
     /// The most different terms the text of one row group of a file may

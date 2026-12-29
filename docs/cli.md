@@ -353,7 +353,7 @@ each wherever they go.
 | exit | kind | what |
 |---|---|---|
 | 0 | | an answer, whole or cut at its most |
-| 1 | `failed` | the reader itself failed, or said a kind this release does not know |
+| 1 | `failed` | the reader answered 500: a file of a table is damaged, and the words name it, or the reader itself failed. Or it said a kind this release does not know, and the words are the reader's: `long`, one long question more than it answers at once (ask again), and `peer`, another reader lost with a part of the answer sent (ask again) |
 | 2 | `usage` | the command was not said as it must be |
 | 3 | `question` | the SQL: it does not parse, names what is not there, or would change something |
 | 4 | `token` | no token the reader knows, or one that may not ask of the workspace |
