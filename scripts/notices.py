@@ -6,13 +6,15 @@ The notices of the crates that are built into a program, for whoever is given th
 THIRD-PARTY-NOTICES.txt in the image and in a release's archives. For the program or the programs of the
 manifests named, by their lock files and for this machine's own kind unless --target names another.
 
-What is in a program is what cargo says its ordinary dependencies are there, and theirs. What is needed only to
-build it or to test it is not in it: build scripts, macros and tests, and what those alone depend on. Of each
+What is in a program is what cargo builds into it there: its ordinary dependencies and theirs, with the features
+a release has, which are the ones it has unless told (`cargo tree`). What is needed only to build it or to test it
+is not in it: build scripts, macros and tests, and what those alone depend on or ask of another crate. Of each
 crate every file of its source is taken that is named as a licence, a copyright or a notice, wherever it is
 among them, since a crate that brings a library in C brings that one's licence beside it; but for its tests,
 its examples and its pictures. A text many crates have is written once, with their names. A crate that brings no
 such file is given the standard text of a licence it says it is under, as the compiler has them
-(share/doc/rust/licenses), and the names of its authors.
+(share/doc/rust/licenses), and the names of its authors. The first line says how many crates there are, and the
+last says it again, so that whoever has the file sees that it is whole (scripts/licences_check.sh).
 
 It ends with 1, and the names, when there is a crate for which there is neither, so that nothing is released
 without; a step of the checks runs it, so that this is seen with the change that brings the crate.
@@ -104,21 +106,19 @@ def ways(expression):
 
 def built_in(manifest, target):
     """The crates in the program of `manifest`, and what it is called."""
-    asked = ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target, "--manifest-path", manifest]
-    said = json.loads(subprocess.run(asked, check=True, stdout=subprocess.PIPE).stdout)
-    crates = {crate["id"]: crate for crate in said["packages"]}
-    needs = {node["id"]: node["deps"] for node in said["resolve"]["nodes"]}
-    root = said["resolve"]["root"]
-    seen, left = {root}, [root]
-    while left:
-        for need in needs[left.pop()]:
-            ordinary = any(kind["kind"] is None for kind in need["dep_kinds"])
-            macros = any("proc-macro" in made["kind"] for made in crates[need["pkg"]]["targets"])
-            if ordinary and not macros and need["pkg"] not in seen:
-                seen.add(need["pkg"])
-                left.append(need["pkg"])
+    def said(what, *more):
+        return subprocess.run(["cargo", what, "--locked", "--manifest-path", manifest, *more], check=True, stdout=subprocess.PIPE, text=True).stdout
+
+    # What the crates say of themselves; of a dependency's features this has those that a test asks for too.
+    known = json.loads(said("metadata", "--format-version", "1", "--filter-platform", target))
+    # The dependencies as a build has them, one a line: `name v1.2.3`, and more behind it.
+    tree = said("tree", "--target", target, "--edges", "normal,no-proc-macro", "--prefix", "none", "--format", "{p}")
+    seen = {tuple(line.split()[:2]) for line in tree.splitlines() if line}
+    crates = [crate for crate in known["packages"] if (crate["name"], f"v{crate['version']}") in seen]
+    assert len(crates) == len(seen), "cargo tree names a crate that cargo metadata does not, or one of two places"
+    [root] = [crate for crate in crates if crate["id"] == known["resolve"]["root"]]
     # One without a source is siglake's own.
-    return crates[root]["name"], [crates[crate] for crate in seen if crates[crate]["source"]]
+    return root["name"], [crate for crate in crates if crate["source"]]
 
 
 def texts_of(crate):
@@ -222,6 +222,7 @@ def main():
     ]
     for text, of in written.values():
         parts.append(f"{line}\n{chr(10).join(of)}\n{line}\n\n{text.strip()}\n")
+    parts.append(f"{line}\nThe end of the notices of {len(crates)} crates.\n")
     with open(out, "w", encoding="utf-8") as file:
         file.write("\n".join(parts))
     print(f"{out}: {len(crates)} crates in {' and '.join(programs)} for {target}, {len(written)} different texts ({by_standard} crates have a standard one), {os.path.getsize(out) >> 10} KiB")

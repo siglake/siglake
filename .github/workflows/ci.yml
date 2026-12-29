@@ -113,10 +113,15 @@ jobs:
         run: scripts/in_time.py --secs 600 scripts/end_to_end.py
       - name: Every crate built in has its notice
         # What a release's image and archives give of the crates that are in the programs (scripts/notices.py): it
-        # ends with the name of a crate that brings no licence and is under none whose text there is. Some seconds.
+        # ends with the name of a crate that brings no licence and is under none whose text there is. For every
+        # kind of machine a release is for, since each has crates of its own. Nothing is built: some seconds.
         run: |
-          scripts/notices.py "$RUNNER_TEMP/notices.txt" Cargo.toml query/Cargo.toml
-          scripts/notices.py "$RUNNER_TEMP/client-notices.txt" client/Cargo.toml
+          for kind in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            scripts/notices.py --target "$kind" "$RUNNER_TEMP/notices.txt" Cargo.toml query/Cargo.toml
+          done
+          for kind in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin; do
+            scripts/notices.py --target "$kind" "$RUNNER_TEMP/client-notices.txt" client/Cargo.toml
+          done
       - name: Every removal in the scripts is guarded
         # An rm of a path with a value in it removes more than it was written for where the value is empty:
         # scripts/removals_check.py has the rule and names file and line of what does not keep to it. It reads
