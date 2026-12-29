@@ -11,12 +11,20 @@
 # with "same", and when all was the same takes its tables out of the store
 # and the catalog again.
 #
+# A release is checked on a machine of each architecture at the same time
+# and under the same label. So the label is taken with the machine's
+# architecture behind it, <label>_arm64 or <label>_amd64: that is the name
+# of the workspace, of the place its tables are at, of the compactor and of
+# the files the run leaves, and two such checks share none of them.
+#
 # LOGS names a payload file of log records (siglake prep, prep-ndjson):
 # unless it does, the hard corpus as the node has it, its first fifty files
 # or its first billion rows. The spans and the data points are made up by
 # the image's own generators.
 set -uo pipefail
-IMG="${1:?an image}"; L="${2:?a label}"; SAYS="${3:-}"
+IMG="${1:?an image}"; SAYS="${3:-}"
+case "$(uname -m)" in aarch64) ARCH=arm64 ;; x86_64) ARCH=amd64 ;; *) ARCH="$(uname -m)" ;; esac
+L="${2:?a label}_$ARCH"
 ROWS="${ROWS:-2000000}"
 PL="${LOGS:-/data/payloads/hard-b50.zstd.otlp}"
 [[ -n "${LOGS:-}" || -s "$PL" ]] || PL=/data/payloads/hard1b.zstd.otlp
