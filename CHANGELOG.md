@@ -77,8 +77,8 @@
   where as many fall due at one moment, as a day's rows of a table that takes
   more than that a day may, and then for as long as they take to merge; a
   billion rows of either log benchmark never do, and are taken as fast as
-  before. On fewer than four processors there is one place as there was, and
-  catching up gives the folds their turn and nothing more.
+  before. On fewer than four processors there is one place, as there was beside
+  such an ingest, and catching up gives the folds their turn and nothing more.
   `--merge-old-behind-rows 0` has the merges wait for idle processors as in
   1.0.3, and a server then puts off as many rows as come.
   `siglake_old_merges_catching_up` is 1 while it lasts.
@@ -89,7 +89,9 @@
   `--merge-old-jobs` in all: with one table on four processors or more, or on
   eight or more with the default of 4, nothing is different. Several tables on
   a small machine had one each at once, and that is felt: on two processors a
-  server took a third fewer rows a second with one of them at work.
+  server took a third fewer rows a second with one of them at work. And a
+  server of two or three processors that is at rest makes one at a time where
+  it made two.
 - **The folds of late rows have more of the scratch disk.** What the folds of a
   process may put by at one time (`--merge-fold-room-mib`) is a quarter of that
   disk unless it is told, or half of the memory where that is less, 32 GiB at
