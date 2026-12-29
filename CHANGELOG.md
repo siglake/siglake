@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.4, not yet released
+## 1.0.4, 30 December 2026
 
 ### New
 

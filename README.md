@@ -71,14 +71,14 @@ questions are under `bench/`.
 
 ## Try it
 
-It is in the image `ghcr.io/siglake/siglake:1.0.3`, and for
+It is in the image `ghcr.io/siglake/siglake:1.0.4`, and for
 a machine without containers in a tarball on the
-[release's page](https://github.com/siglake/siglake/releases/tag/v1.0.3),
+[release's page](https://github.com/siglake/siglake/releases/tag/v1.0.4),
 one for arm64 and one for x86-64, each with its `.sha256`:
 
 ```bash
 ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
-curl -sSL https://github.com/siglake/siglake/releases/download/v1.0.3/siglake-1.0.3-linux-$ARCH.tar.gz | sudo tar xz --no-same-owner -C /usr/local/bin siglake siglake-query
+curl -sSL https://github.com/siglake/siglake/releases/download/v1.0.4/siglake-1.0.4-linux-$ARCH.tar.gz | sudo tar xz --no-same-owner -C /usr/local/bin siglake siglake-query
 ```
 
 One table of logs in a local directory. No bucket and no catalog:
@@ -348,7 +348,7 @@ Before a tag, the commit is built, tested, run end to end from its image
 and measured on the project's test machines (`scripts/release_node.sh`,
 `scripts/image_check.sh`, `scripts/release_bench.sh`).
 
-The newest release is 1.0.3, of 27 December 2026. [CHANGELOG.md](CHANGELOG.md) says
+The newest release is 1.0.4, of 30 December 2026. [CHANGELOG.md](CHANGELOG.md) says
 what is in it and what is planned after it.
 
 ## License
