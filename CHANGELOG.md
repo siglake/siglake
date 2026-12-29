@@ -25,37 +25,44 @@
   [docs/running.md](docs/running.md#is-my-server-keeping-up) has what to watch
   and what each number means.
 - **A server can be told to take no more of a table's rows than it can merge**
-  (`--merge-old-refuse-rows`, off unless it is given). Where as many rows of one
-  table wait for merges of old files and folds, the table's requests wait as
-  they do for room and are then told to send again (429 with `Retry-After`,
-  `UNAVAILABLE` over gRPC) until fewer do. It is for a server that may be sent
-  more than it can do the work of for hours, from senders that can keep what
-  they have for as long: what it puts off then is the setting and what was on
-  its way when the setting was reached, where otherwise it grows for as long as
-  the rows come. Nothing of such a request is taken and nothing acknowledged is
-  lost, and the server's other tables are taken rows for as ever. But a sender
-  that gives up after a time of its own, or has room for so much and no more,
-  drops what it holds when a refusal outlasts that. `siglake_refused_behind`
-  counts the requests, and `siglake_tables_refused_behind` the tables. A server
-  started with `--compactor` does not know what waits for its compactor and
-  refuses nothing for it.
+  (`--merge-old-refuse-rows`, off unless it is given). Where as many rows of
+  one table wait for merges of old files and folds, and none of those has
+  brought them down for ten minutes (`--merge-old-refuse-after-secs`), the
+  table's requests wait as they do for room and are then told to send again
+  (429 with `Retry-After`, `UNAVAILABLE` over gRPC) until one does or fewer
+  wait. It is for a server that may be sent more than it can do the work of for
+  hours, from senders that can keep what they have for as long: what it puts
+  off then is the setting and what comes in those ten minutes, where otherwise
+  it grows for as long as the rows come. Many rows that fall due at one moment,
+  as a whole day's do when a row comes that is dated ahead, come down with
+  every merge, and nobody is told to send again for them while they do. Nothing
+  of such a request is taken and nothing acknowledged is lost, and the server's
+  other tables are taken rows for as ever. But a sender that gives up after a
+  time of its own, or has room for so much and no more, drops what it holds
+  when a refusal outlasts that. `siglake_refused_behind` counts the requests,
+  and `siglake_tables_refused_behind` the tables. A server started with
+  `--compactor` does not know what waits for its compactor and refuses nothing
+  for it.
 
   **What is still open:**
 
-  - It does not tell a server that falls behind from many rows that fall due at
-    one moment. A file is old by the newest time stamp in its table, not by the
-    clock. In a table that takes more rows a day than the setting, one row that
-    is dated two days ahead makes a whole day's rows due at once, and so does
-    the first row after a day without any; and a server that was keeping up
-    without effort then refuses the table's requests until enough of them are
-    merged. That is why it is off unless it is given.
+  - A table in which as many rows wait as the setting when a server opens it,
+    and up to twice as many, has its requests refused at once and until fewer
+    wait, also where they fell due at one moment and are being merged. The
+    server has no record of whether they were coming down before it was
+    started.
+  - As many rows that fall due before the last that did so are merged are
+    measured by the fewest there were in between, and refused where the merges
+    do not come to that within the ten minutes.
+  - One merge or fold that takes longer than those ten minutes, on a small or a
+    busy machine, is a table whose rows do not come down. Give more seconds
+    there.
   - What a server finds waiting when it starts is not held against its senders
-    where it is more than twice the setting, as an earlier release may have left
-    it: the table is taken rows for until a tenth of the setting more wait than
-    the fewest since. Nothing is kept of that between starts, so each start that
-    finds as many, with nothing merged since the last, takes a tenth of the
-    setting more: twenty of them two settings. A server that finds fewer than
-    that takes no more than one that was not started again.
+    where it is more than twice the setting, as an earlier release may have
+    left it: the table is taken rows for until a tenth of the setting more wait
+    than the fewest since, and have for ten minutes. Nothing is kept of that
+    between starts, so each start that finds as many, with nothing merged since
+    the last, takes in as much again.
   - The tables of a server do not take turns for the memory of their merges.
     Where there is memory for one at a time, as in 8 GiB, a table whose
     requests are refused waits while another's merges are made one after

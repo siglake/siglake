@@ -428,10 +428,11 @@ memory ("When the store fails" in [running.md](running.md)).
 
 A server that was told to (`--merge-old-refuse-rows`, off unless it is given)
 has a request for a table in which so many rows wait for the merges of its old
-files wait as for room, and then refuses it with 429 and `Retry-After: 5`, until
-fewer do. That may take minutes or hours, and as long as merges of the table
-fail it does not end; a sender is to keep what it has for as long, or loses it
-("Is my server keeping up" in [running.md](running.md#is-my-server-keeping-up)).
+files, and have not come down for ten minutes, wait as for room, and then
+refuses it with 429 and `Retry-After: 5`, until they do. That may take minutes
+or hours, and as long as merges of the table fail it does not end; a sender is
+to keep what it has for as long, or loses it ("Is my server keeping up" in
+[running.md](running.md#is-my-server-keeping-up)).
 
 It is 429 and not 503 because the server is well and is asking its senders
 to slow down, where the other refusals for now are of a server that cannot
