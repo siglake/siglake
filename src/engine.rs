@@ -347,11 +347,11 @@ pub struct EngineArgs {
     /// processors, or than one and one more for every two idle where that is
     /// more, and one on fewer than four processors. Beyond the first they
     /// begin only while they need together no more than a quarter of the
-    /// machine's memory. A billion rows of ninety days from sixteen senders, which
-    /// keep every processor busy, loaded at the same rate within 2% with
-    /// this at four and at one, with one such merge at a time while rows
-    /// came, and the merges ended 98 s after the last row where they took
-    /// 153. From three senders, which left two processors idle, 2.71M
+    /// machine's memory. A billion rows of ninety days from sixteen senders,
+    /// which keep every processor busy, loaded at the same rate within 2%
+    /// with this at four and at one, with one such merge at a time while
+    /// rows came, and the merges ended 98 s after the last row where they
+    /// took 153. From three senders, which left two processors idle, 2.71M
     /// rows/s against 2.80M, and the merges ended 23 s after the last row
     /// where they took 194.
     #[arg(long, default_value_t = 4)]
@@ -362,15 +362,15 @@ pub struct EngineArgs {
     /// the processors, whether any is idle or not, until a tenth as many rows
     /// wait. Counted over all its tables. Ten billion rows of ninety days from
     /// sixteen senders, on sixteen processors, were taken 4% more slowly for it
-    /// (2.70M rows/s against 2.83M, two loads of each), with no more than 554M
-    /// rows waiting at any time where 1.4 and 2.1 billion waited at the last
-    /// row and more with every second, and the table was at rest 4.4 minutes
-    /// after that row where it took 45. A billion never came to it. And from
-    /// which on a table is behind, until fewer than half as many are yet to be
-    /// merged: the log says so when one has been for five minutes, and when it
-    /// no longer is, and `siglake_tables_behind` counts them. 0: the merges and
-    /// folds have what the ingest leaves idle, however many rows wait, and the
-    /// log says it at 500,000,000.
+    /// (2.71M rows/s against 2.83M, the mean of two loads of 1.0.3), with no
+    /// more than 540M rows waiting at any time where 1.4 and 2.1 billion waited
+    /// at the last row and more with every second, and the table was at rest
+    /// 4.3 minutes after its last commit where it took 45. A billion never came
+    /// to it. And from which on a table is behind, until fewer than half as many
+    /// are yet to be merged: the log says so when one has been for five minutes,
+    /// and when it no longer is, and `siglake_tables_behind` counts them. 0: the
+    /// merges and folds have what the ingest leaves idle, however many rows
+    /// wait, and the log says it at 500,000,000.
     #[arg(long, default_value_t = crate::behind::BEHIND_ROWS)]
     pub merge_old_behind_rows: u64,
     /// Rows of one table that wait so from which on its requests are told to
