@@ -15,14 +15,19 @@ Read are shell scripts, workflows and other YAML, and Dockerfiles. A removal tha
 its file, its line and what is not guarded in it. Exit status 0 when every one is guarded, 1 when one is not,
 2 when this script misreads one of its own cases (CASES, tried first each time) or finds nothing to read.
 
-Not looked at: what a Python script removes, `find -delete`, and names another command hands to `rm`, as
-`xargs` does. `docker rm`, `git rm` and their like remove no path and are passed over.
+Not looked at, and so to be written with as much care: what a Python script removes; `find -delete`; the names
+another command hands to `rm`, as `xargs` does; `rmdir` and `unlink`; `aws s3 rb`, `aws s3api delete-object` and
+`delete-objects`, and `--delete` of `aws s3 sync` or `rsync`; and an `rm` that is not written as one, but in quotes
+("rm") or by a variable (RM="rm -rf"; $RM ...). `docker rm`, `git rm` and their like remove no path and are passed
+over. The word is taken for a removal wherever a command may begin, in the text of an `echo` or a `grep` as well:
+such a text is written otherwise.
 """
 import os, pathlib, re, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 # What comes before an `rm` that removes a container, an image or a tracked file, and no path.
-OF_ANOTHER = re.compile(r"(?:^|\s)(?:git|(?:docker|podman)(?:\s+(?:builder|config|container|context|image|manifest|network|plugin|secret|service|stack|volume))?)$")
+# With options of its own, and each one's value, in between; but not where it is the name of who is to run it.
+OF_ANOTHER = re.compile(r"(?:^|(?<!-u)\s)(?:git|docker|podman)(?:\s+(?:-\S+(?:\s+[^\s-]\S*)?|builder|buildx|compose|config|container|context|image|manifest|network|plugin|secret|service|stack|volume))*$")
 RM = re.compile(r"(?:\S*/|\\)?rm")
 GUARDED = re.compile(r"(?:[A-Za-z_]\w*|[0-9]+|[@*])(?:\[[^\]]*\])?:\?")
 NAME = re.compile(r"[A-Za-z_]\w*|[0-9@*#?!-]")
@@ -41,6 +46,8 @@ CASES = [
     ('sudo docker REMOVE -f "$L" ; docker manifest REMOVE "$I"; git REMOVE "$F"', []),
     ('docker run --rm "$IMAGE" --version', []),
     ('ssh "$HOST" "REMOVE -rf ${DIR:?}" "$MORE"', []),
+    ('ssh "$HOST" "REMOVE -rf \\"${DIR:?}\\"" && echo "$MORE"', []),
+    ('docker --host "$HOST" compose REMOVE "$C"; git -C "$DIR" REMOVE "$F"', []),
     ('REMOVE -rf "$DIR"', ["$DIR"]),
     ("REMOVE $1", ["$1"]),
     ('REMOVE -f "${A:?}" "${B}"', ["${B}"]),
@@ -52,7 +59,11 @@ CASES = [
     ('gcloud storage REMOVE "${T}"', ["${T}"]),
     ('ssh "$HOST" "REMOVE -rf $DIR/\\$SUB"', ["$DIR", "$SUB"]),
     ('ssh "$HOST" "REMOVE -rf \'$DIR\'"', ["$DIR"]),
+    ('ssh "$HOST" "REMOVE -rf \\"$DIR\\"" && echo "$MORE"', ["$DIR"]),
     ("ssh host 'REMOVE -rf \"$DIR\"'; echo $X", ["$DIR"]),
+    ('SAID="$(cd /x && REMOVE -rf "$DIR" 2>&1)"; echo "$SAID"', ["$DIR"]),
+    ("REMOVE -f $'a b' $DIR", ["$DIR"]),
+    ('sudo -u git REMOVE -rf "$DIR"', ["$DIR"]),
     ('docker exec "$C" REMOVE -rf "$DIR"', ["$DIR"]),
     ("run: REMOVE -rf ${{ matrix.arch }}", ["${{ matrix.arch }}"]),
     ('REMOVE > "$LOG" -f "$A"', ["$A"]),
@@ -84,8 +95,8 @@ def removed(text, at, within):
         if c == within or (quote is None and (c in ENDS or c == "#" and text[at - 1] in " \t")):
             break
         if c == "\\":
-            # In a double quote around the command a \$ is the other shell's $.
-            at += 1 if within == '"' and text[at + 1:at + 2] != "\n" else 2
+            # In a double quote around the command a \$ is the other shell's $, and a \" its quote and not the end.
+            at += 1 if within == '"' and text[at + 1:at + 2] in ("$", "`") else 2
             continue
         # In a double quote around the command a ' keeps nothing from this shell.
         read = quote != "'" or within == '"'
@@ -100,8 +111,8 @@ def removed(text, at, within):
             elif named:
                 end, fine = named.end(), False
             else:
-                # $$, the script's own number, which is never empty, or a $ that stands for itself.
-                end, fine = at + 2, True
+                # $$, the script's own number, which is never empty, or a $ that stands for itself, as before a quote.
+                end, fine = at + (2 if following == "$" else 1), True
             if not fine and not into:
                 bare.append(text[at:end])
             at = end
@@ -147,7 +158,9 @@ def removals(text):
             word = re.compile(r"[^\s;&|()<>`'\"]+").match(text, at)
             if word and RM.fullmatch(word.group()) and text[word.end():word.end() + 1] in ("", " ", "\t", "\\", "\n"):
                 before = re.split(r"[;&|(`]", text[start:at])[-1].rstrip()
-                bare, end = removed(text, word.end(), quote)
+                # What stands in "$( )" is this shell's own, with quotes of its own.
+                own = quote == '"' and len(re.findall(r"(?<!\\)\$\(", text[start:at])) > text[start:at].count(")")
+                bare, end = removed(text, word.end(), None if own else quote)
                 if not OF_ANOTHER.search(before):
                     yield line, " ".join(text[at:end].replace("\\\n", " ").split()), bare
                 line += text.count("\n", at, end)

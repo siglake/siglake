@@ -86,14 +86,22 @@ its name. When you move a rule, move its take-outs with it: every pull
 request is held to `scripts/take_outs.py --find`, which says in a second
 which of them no longer finds its text or its test.
 
-[`scripts/removals_check.py`](scripts/removals_check.py) reads what the
-repository's shell scripts, workflows and Dockerfiles remove. In every `rm`,
-`aws s3 rm` and `gcloud storage rm`, each value the shell puts into what is
-removed is written `${NAME:?}`: one that is empty then ends the script, where
-`"$DIR"/*` would have removed the machine's files. The check needs nothing
-built, takes a second and names the file and the line of each removal that
-is not written so. Run it when you have written or changed a script: every
-pull request is held to it.
+[`scripts/removals_check.py`](scripts/removals_check.py) reads the
+repository's shell scripts, workflows and Dockerfiles for commands that
+remove files: `rm`, `aws s3 rm` and `gcloud storage rm`, those told to
+another machine or shell in quotes among them. Each value the shell puts into
+what one removes is written `${NAME:?}`: one that is empty then ends the
+script, where `"$DIR"/*` would have removed the machine's files. The check
+needs nothing built, takes a second and names the file and the line of each
+that is not written so. Run it when you have written or changed a script:
+every pull request is held to it.
+
+It does not look at other ways to remove, and whoever writes one sees to it
+that the value cannot be empty: `find -delete`, `xargs rm`, what a Python
+script removes, `rmdir`, `unlink`, `aws s3 rb`, `aws s3api delete-objects`,
+`--delete` of `aws s3 sync` or `rsync`, and an `rm` that is itself in quotes
+or in a variable. Nor does it know a text from a command: an `rm` in the
+words of an `echo` is held to the same.
 
 [`scripts/readme_check.py`](scripts/readme_check.py) starts the programs
 you built, each role as the README starts it, and tries everything the

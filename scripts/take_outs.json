@@ -2951,5 +2951,12 @@
     "by": "reader: joined::",
     "old": "let over = !its_own && ended.recv_timeout(within)",
     "new": "let over = !its_own && ended.recv_timeout(Duration::ZERO)"
+  },
+  {
+    "name": "an-escaped-quote-ends-what-is-read-of-a-removal",
+    "file": "scripts/removals_check.py",
+    "by": "run: scripts/removals_check.py",
+    "old": "in (\"$\", \"`\") else 2",
+    "new": "!= \"\\n\" else 2"
   }
 ]
