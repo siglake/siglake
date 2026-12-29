@@ -56,6 +56,17 @@
     finds as many, with nothing merged since the last, takes a tenth of the
     setting more: twenty of them two settings. A server that finds fewer than
     that takes no more than one that was not started again.
+  - The tables of a server do not take turns for the memory of their merges.
+    Where there is memory for one at a time, as in 8 GiB, a table whose
+    requests are refused waits while another's merges are made one after
+    another, and begins its own only if it looks, once in a commit interval, in
+    the moment between two of them. By reckoning, and not by a run, that is a
+    quarter of an hour in the mean, for as long as the other table has some
+    due.
+  - A fold that waits for the scratch disk to have room, or for its part of
+    what folds may put by, keeps its place among the merges meanwhile, and what
+    it was given of their memory: as many fewer of the merges that a refused
+    table waits for are made. That is so by the code; it was not run.
 
 ### Changed
 
@@ -72,17 +83,17 @@
   for one, as in 8 GiB. The ingest is slower meanwhile: ten billion rows of
   ninety days, sent without a pause to a server of 16 processors, were
   acknowledged at 2.71 million a second where 1.0.3 took 2.83 million, 4%
-  fewer. No more than 540 million rows waited at any time, where 1.4 and 2.1
-  billion waited at the last row in two loads of 1.0.3 and more with every
-  second; and the table was at rest 4.3 minutes after its last commit in place
-  of 45. A server that is sent fewer rows than it can take comes to that only
-  where as many fall due at one moment, as a day's rows of a table that takes
-  more than that a day may, and then for as long as they take to merge; a
-  billion rows of either log benchmark never do, and are taken as fast as
-  before. On fewer than four processors there is one place, as there was beside
-  such an ingest, and catching up gives the folds their turn and nothing more.
-  `--merge-old-behind-rows 0` has the merges wait for idle processors as in
-  1.0.3, and a server then puts off as many rows as come.
+  fewer. In three such loads no more than 540, 548 and 554 million rows waited
+  at any time, where 1.4 and 2.1 billion waited at the last row in two loads of
+  1.0.3 and more with every second; and the table was at rest 4.3 minutes after
+  its last commit in place of 45. A server that is sent fewer rows than it can
+  take comes to that only where as many fall due at one moment, as a day's rows
+  of a table that takes more than that a day may, and then for as long as they
+  take to merge; a billion rows of either log benchmark never do, and are taken
+  as fast as before. On fewer than four processors there is one place, as there
+  was beside such an ingest, and catching up gives the folds their turn and
+  nothing more. `--merge-old-behind-rows 0` has the merges wait for idle
+  processors as in 1.0.3, and a server then puts off as many rows as come.
   `siglake_old_merges_catching_up` is 1 while it lasts.
 - **All the tables of a server together have no more merges of old files and
   folds at work than half of its processors**, or, where it leaves more of them
@@ -121,7 +132,8 @@
   half a minute after its last: its old files, and its late rows, then stayed
   as they were until the server next looked over the store, every ten minutes,
   and for good where another server keeps the table or `--upkeep=false` is
-  said. Now it is looked for once a second.
+  said. Now it is looked for once in each commit interval, five seconds unless
+  told (`--commit-interval-secs`).
 - **A table is read anew after a merge of it has failed.** Its files may have
   been merged meanwhile by another server, which had taken this one for gone
   (`--merge-left-secs`), and have left the store since. Where a catalog keeps
