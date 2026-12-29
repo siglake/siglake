@@ -2795,5 +2795,33 @@
     "by": "core: the_merges_of_old_files_of_all_tables_have_no_more_than_half_of_the_processors",
     "old": "self.turn.take().filter(|_| most.1 > 0)",
     "new": "self.turn.take().filter(|_| most.1 > usize::MAX - 1)"
+  },
+  {
+    "name": "a-table-is-not-read-anew-after-a-merge-of-it-failed",
+    "file": "src/merger.rs",
+    "by": "core: a_table_whose_files_another_server_merged_meanwhile_is_owed_nothing_of_them",
+    "old": "if let Err(err) = table.refresh().await {",
+    "new": "if let Err(err) = anyhow::Ok(false) {"
+  },
+  {
+    "name": "a-table-that-is-being-closed-is-read-anew",
+    "file": "src/merger.rs",
+    "by": "core: a_table_whose_merges_fail_does_not_catch_up_by_that",
+    "old": "        if failed && !self.stops && !*self.leaving.borrow() {",
+    "new": "        if failed && !self.stops {"
+  },
+  {
+    "name": "a-table-whose-compactor-stops-is-read-anew",
+    "file": "src/merger.rs",
+    "by": "core: a_table_whose_merges_fail_does_not_catch_up_by_that",
+    "old": "        if failed && !self.stops && !*self.leaving.borrow() {",
+    "new": "        if failed && !*self.leaving.borrow() {"
+  },
+  {
+    "name": "a-table-is-read-anew-after-every-merge",
+    "file": "src/merger.rs",
+    "by": "core: a_fold_and_a_merge_take_turns_where_there_is_one_place",
+    "old": "        if failed && !self.stops && !*self.leaving.borrow() {",
+    "new": "        if (failed || !made.is_empty()) && !self.stops && !*self.leaving.borrow() {"
   }
 ]

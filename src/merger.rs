@@ -188,6 +188,10 @@ pub(crate) struct Merger {
     /// one that was refused by itself more than there is: no fold takes it
     /// again while this server runs.
     in_full: HashMap<String, u64>,
+    /// How often a merge that failed had the table read anew
+    /// ([`Merger::settle`]), for the tests.
+    #[cfg(test)]
+    pub(crate) read_anew: u64,
     /// What the log was told of each failure, for the tests.
     #[cfg(test)]
     pub(crate) told: Vec<String>,
@@ -504,7 +508,7 @@ impl Merger {
         let least_for_positions = POSITIONS_BOUND_LEAST;
         #[cfg(test)]
         let least_for_positions = BOUND_LEAST_HERE.get();
-        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, stops: false, changed: false, scope: Scope::Own, rows_under_way: 0, old_rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), old_busy: HashMap::new(), under_way: 0, old_under_way: 0, folds_under_way: 0, fold_last: false, catch_up: Default::default(), waiting_said: Default::default(), old_slot, at_work: None, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), needs: Default::default(), room: Default::default(), need_said: Default::default(), slots, done_tx, done_rx, after: HashMap::new(), failed: 0, put_off: None, retry: None, looked_again: Instant::now(), bound_for_positions: 0, least_for_positions, in_full: HashMap::new(), behind: None, without_place: Default::default(), #[cfg(test)] told: Vec::new(), leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0 }
+        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, stops: false, changed: false, scope: Scope::Own, rows_under_way: 0, old_rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), old_busy: HashMap::new(), under_way: 0, old_under_way: 0, folds_under_way: 0, fold_last: false, catch_up: Default::default(), waiting_said: Default::default(), old_slot, at_work: None, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), needs: Default::default(), room: Default::default(), need_said: Default::default(), slots, done_tx, done_rx, after: HashMap::new(), failed: 0, put_off: None, retry: None, looked_again: Instant::now(), bound_for_positions: 0, least_for_positions, in_full: HashMap::new(), behind: None, without_place: Default::default(), #[cfg(test)] read_anew: 0, #[cfg(test)] told: Vec::new(), leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0 }
     }
 
     /// Take the places for merged files being built, and for merges of old
@@ -1300,6 +1304,19 @@ impl Merger {
 
     /// Put the files of the merges that have ended in their sources' place,
     /// in one snapshot. `first` is one already taken from where they arrive.
+    ///
+    /// Where one of them failed the table is read anew. Its commits may have
+    /// been merged by another writer since, which took this one for gone
+    /// ([`Merger::keeps`]), and their files have left the store. The rows of
+    /// a merge that failed wait until it goes through or the table names its
+    /// commits no longer, and a table that takes no rows is read anew by
+    /// nothing else where a catalog says who keeps it, or where nobody looks
+    /// it over: this server would try the merge for good, count its rows for
+    /// good, and tell the table's senders to send again for as long. It is
+    /// one read for each time that merges end and one of them has failed, so
+    /// no more than there are tries ([`Merger::fail`]); and none once the
+    /// table is being closed or its compactor stops. Nothing is planned after
+    /// that, and the end is not to wait for a store that does not answer.
     pub(crate) async fn settle(&mut self, table: &mut Table, first: Option<Finished>) {
         let finished: Vec<Finished> = first.into_iter().chain(self.done_rx.try_iter()).collect();
         let metrics = self.metrics.clone();
@@ -1310,6 +1327,7 @@ impl Merger {
         // The merges whose files go to the table, should it not take them.
         let mut made: Vec<Tried> = Vec::new();
         let mut bound = 0u64;
+        let mut failed = false;
         for (task, bytes, merged) in finished {
             self.under_way -= 1;
             self.old_under_way -= usize::from(task.old);
@@ -1374,10 +1392,18 @@ impl Merger {
                     // once its wait is over.
                     self.fail(&Tried::of(&task), "failed", &err);
                     metrics.merge_failures.fetch_add(1, Relaxed);
+                    failed = true;
                 }
             }
         }
         self.said[0].set(&metrics.merge_held_bytes, self.held);
+        if failed && !self.stops && !*self.leaving.borrow() {
+            #[cfg(test)]
+            (self.read_anew += 1);
+            if let Err(err) = table.refresh().await {
+                eprintln!("the table was not read anew after a merge of it failed, and is after the next that does: {err:#}");
+            }
+        }
         if replaced.is_empty() {
             self.said[6].set(&metrics.merges_waiting_after_failure, self.waiting_after());
             return;
@@ -2093,7 +2119,7 @@ mod tests {
             }
             merger.watched(behind.clone());
             let waiting = || metrics.old_rows_waiting.load(Relaxed) + metrics.old_rows_failed.load(Relaxed);
-            let (began, mut tried_again) = (Instant::now(), 0);
+            let (began, mut tried_again, mut rounds) = (Instant::now(), 0, 0);
             while tried_again < 10 {
                 assert!(began.elapsed() < Duration::from_secs(60), "the merges are not tried again");
                 merger.plan(&mut table).await;
@@ -2105,8 +2131,26 @@ mod tests {
                 }
                 if let Ok(Ok(first)) = tokio::time::timeout(Duration::from_millis(5), merger.done_rx.recv_async()).await {
                     merger.settle(&mut table, Some(first)).await;
+                    rounds += 1;
                 }
             }
+            // The table is read anew as often as merges end and fail, and not
+            // where there is nothing of that.
+            merger.settle(&mut table, None).await;
+            assert!(merger.read_anew >= rounds && merger.read_anew <= metrics.merge_failures.load(Relaxed), "{} times, {rounds} rounds", merger.read_anew);
+            // Nor once the table is being closed, or a compactor stops.
+            let (read, failures) = (merger.read_anew, metrics.merge_failures.load(Relaxed));
+            while merger.done_rx.is_empty() {
+                assert!(began.elapsed() < Duration::from_secs(60), "the merges are not tried again");
+                merger.plan(&mut table).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            match found {
+                true => merger.stops = true,
+                false => merger.leave(),
+            }
+            merger.settle(&mut table, None).await;
+            assert!(metrics.merge_failures.load(Relaxed) > failures && merger.read_anew == read, "{} times", merger.read_anew - read);
             let said = |what: &str| merger.told.iter().filter(|said| said.contains(what)).count();
             assert_eq!((said("told to send again"), said("have caught up"), said("are behind"), metrics.old_merges.load(Relaxed)), (usize::from(!found), 0, 1, 0), "{:?}", merger.told);
             drop(merger);

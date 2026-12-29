@@ -120,6 +120,12 @@
   as they were until the server next looked over the store, every ten minutes,
   and for good where another server keeps the table or `--upkeep=false` is
   said. Now it is looked for once a second.
+- **A table is read anew after a merge of it has failed.** Its files may have
+  been merged meanwhile by another server, which had taken this one for gone
+  (`--merge-left-secs`), and have left the store since. Where a catalog keeps
+  the table, or `--upkeep=false` is said, a server learnt of that only with the
+  next rows for the table: until then it tried the merge again every five
+  minutes, and it failed each time.
 
 ## 1.0.3, 27 December 2026
 

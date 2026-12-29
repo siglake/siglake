@@ -2870,6 +2870,8 @@ it, know what it does:
   and at the log, which says of each what failed: the store refusing an object,
   or a scratch disk that is full. Mended, they are tried again within five
   minutes; meanwhile a start with `--merge-old-refuse-rows 0` takes the rows.
+  Where another server has merged their files in the meantime, this one sees it
+  at the next try, and they wait no more.
 - What a server finds waiting when it starts is not held against its senders if
   it is more than twice the setting, as an earlier release may have left it: the
   table is taken rows for until a tenth of the setting more wait than the
@@ -4752,9 +4754,10 @@ request the client has given up on.
   its sources again and again. The wait is that merge's: the table's
   other merges go on, of fresh commits, of old files and of late rows
   alike. A merge is the same merge again when it takes any commit of the
-  one that failed, and what is remembered of it goes when it goes through,
-  when the table no longer names its commits, or when its wait is over and
-  no merge is made of what is left of them. A merge whose files the table
+  one that failed, and the table is read anew after each that fails. What is
+  remembered of one goes when it goes through, when the table no longer names
+  its commits, or when its wait is over and no merge is made of what is left
+  of them. A merge whose files the table
   did not take because another writer had taken one of its commits
   meanwhile is not made again as it was, and its line says that: its other
   commits wait as after any failure and are then put together with what
