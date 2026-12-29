@@ -26,7 +26,8 @@
   such a request is taken and nothing acknowledged is lost, and the server's
   other tables are taken rows for as ever. What a server finds waiting when it
   starts is not held against its senders, so one put in the place of an earlier
-  release takes rows at once; nor is what a server that is gone left to it. `siglake_refused_behind` counts the requests, and
+  release takes rows at once; nor is what a server that is gone left to it.
+  `siglake_refused_behind` counts the requests, and
   `siglake_tables_refused_behind` the tables. A server started with `--compactor`
   does not know what waits for its compactor and refuses nothing for it.
 
@@ -41,9 +42,16 @@
   those merges and folds have as many places as `--merge-old-jobs` (4), no more
   than half of the processors, whether any is idle or not, until a tenth as
   many wait; of the two each has a place at the least. The ingest is slower
-  meanwhile. A server that is sent fewer rows than it can take, or for a few
-  minutes only, never comes to that and is as it was. `--merge-old-behind-rows
-  0` is 1.0.3's behaviour. `siglake_old_merges_catching_up` is 1 while it lasts.
+  meanwhile: ten billion rows of ninety days, sent without a pause to a server
+  of 16 processors, were acknowledged at 2.70 million a second where 1.0.3 took
+  2.83 million, 4% fewer. No more than 554 million rows waited at any time, where
+  1.4 and 2.1 billion waited at the last row in two loads of 1.0.3 and more with
+  every second; and the table was at rest four and a half minutes after its last
+  row in place of 45. A server that is sent fewer rows than it can take, or for a
+  few minutes only, never comes to that and is as it was: a billion rows of
+  either log benchmark are taken as fast as before.
+  `--merge-old-behind-rows 0` is 1.0.3's behaviour.
+  `siglake_old_merges_catching_up` is 1 while it lasts.
 - **The folds of late rows have more of the scratch disk.** What the folds of a
   process may put by at one time (`--merge-fold-room-mib`) is a quarter of that
   disk unless it is told, or half of the memory where that is less, 32 GiB at
