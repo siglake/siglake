@@ -44,8 +44,10 @@
   its own, or has room for so much and no more, drops what it holds when a
   refusal outlasts that. The OpenTelemetry Collector's exporters give up after
   300 seconds unless they are told otherwise (`max_elapsed_time` under
-  `retry_on_failure`), and by reckoning one refusal lasts from under a minute
-  to eight, by how fast the server merges without the ingest, and longer where
+  `retry_on_failure`), and by reckoning one refusal lasted up to 48, 189 and
+  474 seconds on three servers: about as long as the server needs, once it
+  takes none of the table's rows, to merge what came in the ten minutes beyond
+  what was merged. It is longer on a server that is further behind, and where
   merges fail. Fewer seconds are more refusals and shorter ones, for the same
   part of the time; the guide has figures. The ten minutes have been in one
   load, of 3,000,000,000 rows with the setting at 200,000,000 and the

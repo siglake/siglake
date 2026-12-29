@@ -2871,10 +2871,10 @@ does:
 - **A refusal lasts until all that came in those ten minutes beyond what was
   merged has been merged or is at work.** A merge that ends does not lift it by
   itself. How long that is goes by what the server merges once it takes no more
-  rows of the table: the table below. Fewer seconds are more refusals and
-  shorter ones, for the same part of the time. So give fewer where your senders
-  cannot be made to wait for minutes, though more than one merge of old files
-  or one fold takes.
+  rows of the table, and by how much more came than was merged: the table
+  below. Fewer seconds are more refusals and shorter ones, for the same part of
+  the time. So give fewer where your senders cannot be made to wait for
+  minutes, though more than one merge of old files or one fold takes.
 - **Many rows may fall due at one moment, and are not held against the senders
   as long as they are being merged.** Whether a file is of a day long past goes
   by the newest time stamp in its table. Take a table of 2,500,000,000 rows a
