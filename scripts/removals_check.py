@@ -19,7 +19,8 @@ Not looked at, and so to be written with as much care: what a Python script remo
 another command hands to `rm`, as `xargs` does; `rmdir` and `unlink`; `aws s3 rb`, `aws s3api delete-object` and
 `delete-objects`, and `--delete` of `aws s3 sync` or `rsync`; and an `rm` that is not written as one, but in quotes
 ("rm") or by a variable (RM="rm -rf"; $RM ...). `docker rm`, `git rm` and their like remove no path and are passed
-over. The word is taken for a removal wherever a command may begin, in the text of an `echo` or a `grep` as well:
+over, and with them an `rm` told without quotes to a machine called git, docker or podman (ssh docker rm ...).
+The word is taken for a removal wherever a command may begin, in the text of an `echo` or a `grep` as well:
 such a text is written otherwise.
 """
 import os, pathlib, re, subprocess, sys
@@ -27,7 +28,9 @@ import os, pathlib, re, subprocess, sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 # What comes before an `rm` that removes a container, an image or a tracked file, and no path.
 # With options of its own, and each one's value, in between; but not where it is the name of who is to run it.
-OF_ANOTHER = re.compile(r"(?:^|(?<!-u)\s)(?:git|docker|podman)(?:\s+(?:-\S+(?:\s+[^\s-]\S*)?|builder|buildx|compose|config|container|context|image|manifest|network|plugin|secret|service|stack|volume))*$")
+# An option and its value are words without quotes or with whole quoted parts: never the quote that opens a
+# command, joined to the option or after it.
+OF_ANOTHER = re.compile(r'''(?:^|(?<!-u)\s)(?:git|docker|podman)(?:\s+(?:-(?:[^\s"']|"[^"]*"|'[^']*')+(?:\s+(?:[^\s"'-]|"[^"]*"|'[^']*')[^\s"']*)?|builder|buildx|compose|config|container|context|image|manifest|network|plugin|secret|service|stack|volume))*$''')
 RM = re.compile(r"(?:\S*/|\\)?rm")
 GUARDED = re.compile(r"(?:[A-Za-z_]\w*|[0-9]+|[@*])(?:\[[^\]]*\])?:\?")
 NAME = re.compile(r"[A-Za-z_]\w*|[0-9@*#?!-]")
@@ -64,6 +67,8 @@ CASES = [
     ('SAID="$(cd /x && REMOVE -rf "$DIR" 2>&1)"; echo "$SAID"', ["$DIR"]),
     ("REMOVE -f $'a b' $DIR", ["$DIR"]),
     ('sudo -u git REMOVE -rf "$DIR"', ["$DIR"]),
+    ('su - git -c "REMOVE -rf $DIR"', ["$DIR"]),
+    ('su - git --command="REMOVE -rf $DIR"', ["$DIR"]),
     ('docker exec "$C" REMOVE -rf "$DIR"', ["$DIR"]),
     ("run: REMOVE -rf ${{ matrix.arch }}", ["${{ matrix.arch }}"]),
     ('REMOVE > "$LOG" -f "$A"', ["$A"]),

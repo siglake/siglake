@@ -2960,6 +2960,20 @@
     "new": "!= \"\\n\" else 2"
   },
   {
+    "name": "the-quote-that-opens-a-command-is-taken-for-an-options-value",
+    "file": "scripts/removals_check.py",
+    "by": "run: scripts/removals_check.py",
+    "old": "(?:[^\\s\"'-]|\"[^\"]*\"|'[^']*')[^\\s\"']*",
+    "new": "[^\\s-]\\S*"
+  },
+  {
+    "name": "the-quote-joined-to-an-option-is-taken-for-a-part-of-it",
+    "file": "scripts/removals_check.py",
+    "by": "run: scripts/removals_check.py",
+    "old": "-(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+",
+    "new": "-\\S+"
+  },
+  {
     "name": "the-threads-that-read-are-let-go-of-as-they-end",
     "file": "query/src/lib.rs",
     "by": "reader: no_other_file_ends_a_runtime_by_its_own_means",

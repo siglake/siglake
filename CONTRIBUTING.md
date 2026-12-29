@@ -100,7 +100,9 @@ It does not look at other ways to remove, and whoever writes one sees to it
 that the value cannot be empty: `find -delete`, `xargs rm`, what a Python
 script removes, `rmdir`, `unlink`, `aws s3 rb`, `aws s3api delete-objects`,
 `--delete` of `aws s3 sync` or `rsync`, and an `rm` that is itself in quotes
-or in a variable. Nor does it know a text from a command: an `rm` in the
+or in a variable. An `rm` told without quotes to a machine called `git`,
+`docker` or `podman` (`ssh docker rm ...`) it takes for that program's own
+and passes over. Nor does it know a text from a command: an `rm` in the
 words of an `echo` is held to the same.
 
 [`scripts/readme_check.py`](scripts/readme_check.py) starts the programs
