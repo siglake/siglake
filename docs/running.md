@@ -2833,9 +2833,9 @@ as many rows wait. (On fewer than four processors that is one place, as it has
 at any time.) The ingest has less of the machine meanwhile, and its senders are
 slowed down as by any server that is at work with all it has: by a tenth or a
 little more while it lasts, and by 4% over ten billion rows sent without a
-pause, whose table was then at rest 4.3 minutes after its last commit, where
-1.0.3 took three quarters of an hour. `siglake_old_merges_catching_up` is 1
-while it lasts, which under a full load is some third of the time and nothing
+pause, whose table was then at rest 4.3 to 4.4 minutes after its last commit,
+where 1.0.3 took three quarters of an hour. `siglake_old_merges_catching_up` is
+1 while it lasts, which under a full load is some third of the time and nothing
 to be told of.
 
 A server whose processors are too few for the rows it is sent, or that was told

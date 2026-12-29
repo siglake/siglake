@@ -365,10 +365,10 @@ pub struct EngineArgs {
     /// (2.71M rows/s against 2.83M, the mean of two loads of 1.0.3), with no
     /// more than 540M to 554M rows waiting at any time in three such loads where
     /// 1.4 and 2.1 billion waited at the last row and more with every second, and
-    /// the table was at rest 4.3 minutes after its last commit where it took 45.
-    /// A billion never came to it. And from which on a table is behind, until
-    /// fewer than half as many are yet to be merged: the log says so when one has
-    /// been for five minutes, and when it no longer is, and
+    /// the table was at rest 4.3 to 4.4 minutes after its last commit where it
+    /// took 45. A billion never came to it. And from which on a table is behind,
+    /// until fewer than half as many are yet to be merged: the log says so when
+    /// one has been for five minutes, and when it no longer is, and
     /// `siglake_tables_behind` counts them. 0: the merges and folds have what the
     /// ingest leaves idle, however many rows wait, and the log says it at
     /// 500,000,000.

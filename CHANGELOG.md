@@ -85,15 +85,16 @@
   acknowledged at 2.71 million a second where 1.0.3 took 2.83 million, 4%
   fewer. In three such loads no more than 540, 548 and 554 million rows waited
   at any time, where 1.4 and 2.1 billion waited at the last row in two loads of
-  1.0.3 and more with every second; and the table was at rest 4.3 minutes after
-  its last commit in place of 45. A server that is sent fewer rows than it can
-  take comes to that only where as many fall due at one moment, as a day's rows
-  of a table that takes more than that a day may, and then for as long as they
-  take to merge; a billion rows of either log benchmark never do, and are taken
-  as fast as before. On fewer than four processors there is one place, as there
-  was beside such an ingest, and catching up gives the folds their turn and
-  nothing more. `--merge-old-behind-rows 0` has the merges wait for idle
-  processors as in 1.0.3, and a server then puts off as many rows as come.
+  1.0.3 and more with every second; and the table was at rest 4.3 to 4.4
+  minutes after its last commit in place of 45. A server that is sent fewer
+  rows than it can take comes to that only where as many fall due at one
+  moment, as a day's rows of a table that takes more than that a day may, and
+  then for as long as they take to merge; a billion rows of either log
+  benchmark never do, and are taken as fast as before. On fewer than four
+  processors there is one place, as there was beside such an ingest, and
+  catching up gives the folds their turn and nothing more.
+  `--merge-old-behind-rows 0` has the merges wait for idle processors as in
+  1.0.3, and a server then puts off as many rows as come.
   `siglake_old_merges_catching_up` is 1 while it lasts.
 - **All the tables of a server together have no more merges of old files and
   folds at work than half of its processors**, or, where it leaves more of them
@@ -141,9 +142,11 @@
   next rows for the table: until then it tried the merge again every five
   minutes, and it failed each time.
 - A table whose files could not be listed, as where the store does not answer
-  for one of its manifests, is planned for merges again after ten seconds. It
-  was at the next commit or at the end of a merge, and there may be neither in
-  a table whose senders are told to send again.
+  for one of its manifests, is planned for merges again within ten seconds,
+  whatever comes to it. It was at its next commit, at the end of a merge, or
+  once in each commit interval for as long as the look at a table gone quiet
+  had not been made; and a table whose senders are told to send again may have
+  none of these.
 
 ## 1.0.3, 27 December 2026
 
