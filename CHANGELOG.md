@@ -140,6 +140,10 @@
   the table, or `--upkeep=false` is said, a server learnt of that only with the
   next rows for the table: until then it tried the merge again every five
   minutes, and it failed each time.
+- A table whose files could not be listed, as where the store does not answer
+  for one of its manifests, is planned for merges again after ten seconds. It
+  was at the next commit or at the end of a merge, and there may be neither in
+  a table whose senders are told to send again.
 
 ## 1.0.3, 27 December 2026
 

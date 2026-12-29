@@ -255,8 +255,10 @@ const AFTER_FAILURE: Duration = Duration::from_millis(if cfg!(test) { 20 } else 
 pub(crate) const AFTER_FAILURES_MOST: Duration = Duration::from_secs(300);
 
 /// How often it is looked whether what could not begin at a plan can begin
-/// now ([`Merger::due_again`]).
+/// now ([`Merger::due_again`]), and how long after its files could not be
+/// listed a table is planned again.
 const AGAIN: Duration = Duration::from_secs(1);
+const UNLISTED: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(10) };
 
 /// And one put off because the scratch disk is too full ([`Crowded`]).
 const CROWDED: Duration = if cfg!(test) { Duration::from_millis(100) } else { AFTER_FAILURES_MOST };
@@ -633,7 +635,8 @@ impl Merger {
     /// it and no merge of it has ended: where what did not begin at the last
     /// plan for want of a place or of memory can begin now, which the merges
     /// of the server's other tables had, and where the wait of a merge that
-    /// failed is over. A table that takes rows is planned after each commit;
+    /// failed is over, or that of a plan that could not list the table's
+    /// files. A table that takes rows is planned after each commit;
     /// one whose senders are told to send again ([`Behind`]) has none, and
     /// nothing else would lift that. The first is looked for once a second at
     /// the most.
@@ -985,6 +988,7 @@ impl Merger {
             Ok(listed) => listed,
             Err(err) => {
                 eprintln!("the table's files could not be listed, so no merge begins: {err:#}");
+                self.retry = Some(Instant::now() + UNLISTED);
                 return false;
             }
         };
@@ -2242,6 +2246,35 @@ mod tests {
             drop(merger);
             assert_eq!((waiting(), behind.refuses(), metrics.tables_behind.load(Relaxed), metrics.tables_refused_behind.load(Relaxed)), (0, false, 0, 0));
         }
+    }
+
+    /// A table whose files could not be listed is planned again without a
+    /// commit or a merge that ends: there may be neither, in a table whose
+    /// senders are told to send again.
+    #[tokio::test]
+    async fn a_table_whose_files_could_not_be_listed_is_planned_again() {
+        use object_store::ObjectStoreExt as _;
+        let (store, mut table) = due("unlisted", 2).await;
+        // A commit of another writer's, whose manifest is not there.
+        let mut other = Table::open_or_create(store.clone(), crate::iceberg::TableOptions::default()).await.unwrap();
+        let file = DataFile { path: store.url_for("data/cd-000.parquet"), size: 4096, rows: 60, min_ts_ns: 100 * DAY, max_ts_ns: 100 * DAY + 999, sorted: true, day: None, stats: None, index: None, index_blob: None };
+        other.append(&[file], None).await.unwrap();
+        let known: Vec<String> = table.manifests().iter().map(|manifest| manifest.path.clone()).collect();
+        assert!(table.refresh().await.unwrap());
+        let mut merger = Merger::new(for_due(1), store.clone(), Shape::Otel, false, Arc::new(Metrics::default()), None);
+        merger.share(&Places::new(1, 1));
+        let away = crate::merge::key_of(&store, &other.manifests().iter().find(|manifest| !known.contains(&manifest.path)).unwrap().path).unwrap();
+        let bytes = store.store.get(&away).await.unwrap().bytes().await.unwrap();
+        store.store.delete(&away).await.unwrap();
+        for _ in 0..2 {
+            merger.plan(&mut table).await;
+            assert!(merger.idle() && merger.retry.is_some());
+            tokio::time::sleep(UNLISTED).await;
+            assert!(merger.due_again());
+        }
+        store.store.put(&away, bytes.into()).await.unwrap();
+        merger.plan(&mut table).await;
+        assert!(!merger.idle() && !merger.retry.is_some_and(|at| at <= Instant::now()));
     }
 
     /// A compactor whose table is another's to keep knows no more how much of

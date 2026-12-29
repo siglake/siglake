@@ -2892,5 +2892,15 @@
     "by": "core: what_is_put_by_beside_the_log_leaves_the_log_its_room",
     "old": "_ => (Some(dir), Some(PutBy::given(dir, bytes))),",
     "new": "_ => (Some(dir), beside_log(dir).map(|_| PutBy::given(dir, bytes))),"
+  },
+  {
+    "name": "a-table-whose-files-could-not-be-listed-is-not-planned-again",
+    "file": "src/merger.rs",
+    "by": "core: a_table_whose_files_could_not_be_listed_is_planned_again",
+    "old": [
+      "                self.retry = Some(Instant::now() + UNLISTED);",
+      "                return false;"
+    ],
+    "new": "                return false;"
   }
 ]
