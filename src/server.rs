@@ -4972,7 +4972,7 @@ mod tests {
     fn requests_for_a_table_too_far_behind_wait_and_are_then_told_to_send_again_and_no_others() {
         let dir = scratch("behind-table");
         let root = format!("file://{}", dir.join("root").display());
-        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--no-wal", "--tables-root", &root, "--new-tables", "--max-wait-secs", "2", "--table-idle-secs", "1", "--merge-old-refuse-rows", "1000"]);
+        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--no-wal", "--tables-root", &root, "--new-tables", "--max-wait-secs", "2", "--table-idle-secs", "1", "--merge-old-refuse-rows", "1000", "--merge-old-refuse-after-secs", "0"]);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let committed = |rows: u64| {
             let began = Instant::now();
@@ -5040,7 +5040,7 @@ mod tests {
     fn a_request_for_a_table_too_far_behind_is_answered_where_one_may_wait_for_ever() {
         let dir = scratch("behind-for-ever");
         let root = format!("file://{}", dir.join("root").display());
-        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--no-wal", "--tables-root", &root, "--new-tables", "--max-wait-secs", "0", "--merge-old-refuse-rows", "1000"]);
+        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--no-wal", "--tables-root", &root, "--new-tables", "--max-wait-secs", "0", "--merge-old-refuse-rows", "1000", "--merge-old-refuse-after-secs", "0"]);
         assert_eq!(give(&shard, &[(Some("acme.logs"), 3)]), vec![Ok(())]);
         // The merges are planned after the commit, and say then how many wait.
         let sent = Instant::now();
@@ -5062,6 +5062,45 @@ mod tests {
         tables.unwrap().shutdown().unwrap();
         engine.shutdown().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A server that is not told how many rows may wait never asks whether a
+    /// table's senders are to be told to send again, however many do.
+    #[test]
+    fn a_server_that_is_not_told_to_refuse_a_table_never_asks_whether_to() {
+        use crate::behind::Refusal;
+        let secs = Duration::from_secs;
+        for (n, (args, refusal)) in [
+            (&[][..], Refusal { from: 0, after: secs(600) }),
+            (&["--merge-old-refuse-after-secs", "2"], Refusal { from: 0, after: secs(2) }),
+            (&["--merge-old-refuse-rows", "1000"], Refusal { from: 1000, after: secs(600) }),
+            (&["--merge-old-refuse-rows", "1000", "--merge-old-refuse-after-secs=-1"], Refusal { from: 1000, after: secs(0) }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = scratch(&format!("behind-never-{n}"));
+            let root = format!("file://{}", dir.join("root").display());
+            let (metrics, engine, tables, shard) = begun(&[&["--sink", "null", "--no-wal", "--tables-root", &root, "--new-tables"], args].concat());
+            assert_eq!(give(&shard, &[(Some("acme.logs"), 3)]), vec![Ok(())]);
+            let behind = shard.known(Addressed::logs(Some(&HeaderValue::from_static("acme.logs")))).expect("the table's lane").sender.behind().expect("its merges").clone();
+            // The merges are planned after the commit.
+            let sent = Instant::now();
+            while metrics.rows_committed.load(Relaxed) < 3 || (refusal.from > 0 && behind.told().1 == 0) {
+                assert!(sent.elapsed() < Duration::from_secs(60), "the rows sent are not committed, or nothing is planned");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            for waiting in [0, u64::MAX, u64::MAX] {
+                behind.look(waiting, 0, Instant::now());
+            }
+            let (told, asked) = behind.told();
+            assert_eq!((told, asked > 3, asked > 0, behind.refuses()), (refusal, refusal.from > 0, refusal.from > 0, refusal == Refusal { from: 1000, after: secs(0) }), "{args:?}: asked {asked} times");
+            drop((behind, shard));
+            tables.unwrap().shutdown().unwrap();
+            engine.shutdown().unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]

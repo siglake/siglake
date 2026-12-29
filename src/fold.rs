@@ -1390,14 +1390,25 @@ mod tests {
     /// rest, or one whose senders are told to send again until fewer rows wait
     /// in it. Where its merges did not begin for want of the memory another
     /// table's fold had, they begin once that is free, whether the table is
-    /// looked at once it is quiet or not, and whoever keeps it. And a merge
-    /// that failed is tried again there once its wait is over.
+    /// looked at once it is quiet or not, and whoever keeps it. A merge
+    /// that failed is tried again there once its wait is over. And one that
+    /// has begun and waits for its place, or as a fold for its part of the
+    /// scratch disk, goes on as soon as it has it, and the rest behind it.
     #[test]
     fn a_table_that_takes_no_rows_has_its_merges_begin_once_other_tables_leave_them_room() {
         const HERE: i64 = 20_000 * DAY_NS;
         crate::metrics::MEMORY_HERE.set(8 << 30);
         let at_rest = Some(Duration::from_millis(100));
-        for (quiet, looks, others, fails) in [(None, None, false, false), (at_rest, None, false, false), (at_rest, Some(1), true, false), (at_rest, Some(60), false, false), (None, None, false, true)] {
+        for (quiet, looks, others, lacks) in [
+            (None, None, false, "memory"),
+            (at_rest, None, false, "memory"),
+            (at_rest, Some(1), true, "memory"),
+            (at_rest, Some(60), false, "memory"),
+            (None, None, false, "a file"),
+            (None, None, false, "a place"),
+            (None, None, false, "room on the disk"),
+        ] {
+            let (fails, folds, memory) = (lacks == "a file", lacks == "room on the disk", matches!(lacks, "memory" | "a file"));
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             let ((dir, store), (their_dir, theirs), how) = (a_store(), a_store(), how());
             let options = || TableOptions { index: Some(how.index), ..TableOptions::default() };
@@ -1420,20 +1431,24 @@ mod tests {
             };
             let places = crate::merger::Places::new(1, 1);
             // The other table's fold is under way, and has all the memory
-            // there is for such work.
+            // there is for such work, or only the place.
             let (mut other, place) = runtime.block_on(async {
-                let mut table = of(&store, "", 6).await;
+                let mut table = of(&store, if folds { "late-" } else { "" }, 6).await;
                 assert_eq!(others, others && table.keep_as("another server", Duration::from_secs(3600)).await.unwrap());
                 let mut table = of(&theirs, "late-", 1).await;
-                let place = places.old_taken().await;
+                let place = if folds { None } else { Some(places.old_taken().await) };
                 let mut other = Merger::new(cfg(None), theirs.clone(), Shape::Otel, false, Arc::default(), None);
                 other.share(&places);
-                other.plan(&mut table).await;
-                assert!(!other.idle());
+                if memory {
+                    other.plan(&mut table).await;
+                }
+                assert_ne!(other.idle(), memory);
                 (other, place)
             });
+            // And another's folds have all that may be put by.
+            let room = folds.then(|| runtime.block_on(how.room.take(u64::MAX)).unwrap());
             // A file that is not in the store for a while.
-            let lost = store.key("data/ab12-01-000000.parquet");
+            let lost = store.key(&format!("data/{}ab12-01-000000.parquet", if folds { "late-" } else { "" }));
             let bytes = runtime.block_on(async {
                 let bytes = store.store.get(&lost).await.unwrap().bytes().await.unwrap();
                 if fails {
@@ -1442,7 +1457,7 @@ mod tests {
                 bytes
             });
             let metrics = Arc::new(Metrics::default());
-            let behind = Arc::new(crate::behind::Behind::said_after("the table".into(), crate::behind::By::Server(1), 500, 500, Duration::from_secs(300), metrics.clone()));
+            let behind = Arc::new(crate::behind::Behind::said_after("the table".into(), crate::behind::By::Server(1), 500, crate::behind::Refusal { from: 500, after: Duration::ZERO }, Duration::from_secs(300), metrics.clone()));
             behind.look(0, 0, Instant::now());
             let commits = crate::commit::CommitConfig {
                 interval: Duration::from_millis(20),
@@ -1474,9 +1489,13 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                assert_eq!((behind.refuses(), metrics.old_rows_waiting.load(Relaxed), metrics.old_merges_in_flight.load(Relaxed)), (true, 6 * 450, 0), "quiet {quiet:?}, looks {looks:?}");
+                // A fold that waits for its part has its place, and its rows
+                // are not among those that wait for one.
+                let (waiting, begun) = if folds { (5 * 450, 1) } else { (6 * 450, u64::from(!memory)) };
+                assert_eq!((behind.refuses(), metrics.old_rows_waiting.load(Relaxed), metrics.old_merges_in_flight.load(Relaxed)), (true, waiting, begun), "quiet {quiet:?}, looks {looks:?}, lacks {lacks}");
+                assert_eq!(metrics.folds_waiting_for_room.load(Relaxed), u64::from(folds));
                 other.leave();
-                drop((other, place));
+                drop((other, place, room));
                 let free = Instant::now();
                 while fails && metrics.merge_failures.load(Relaxed) < 3 {
                     assert!(free.elapsed() < Duration::from_secs(20), "a merge that failed is not tried again: {} failures", metrics.merge_failures.load(Relaxed));
@@ -1486,8 +1505,9 @@ mod tests {
                     assert!(behind.refuses());
                     store.store.put(&lost, bytes.into()).await.unwrap();
                 }
-                while behind.refuses() || metrics.old_merges.load(Relaxed) < 2 {
-                    assert!(free.elapsed() < Duration::from_secs(20), "quiet {quiet:?}, looks {looks:?}, fails {fails}: {} merges made, {} rows wait, the senders told to send again {}", metrics.old_merges.load(Relaxed), metrics.old_rows_waiting.load(Relaxed), behind.refuses());
+                let made = || if folds { metrics.folds.load(Relaxed) / 6 } else { metrics.old_merges.load(Relaxed) / 2 };
+                while behind.refuses() || made() == 0 || metrics.old_rows_waiting.load(Relaxed) > 0 {
+                    assert!(free.elapsed() < Duration::from_secs(20), "quiet {quiet:?}, looks {looks:?}, lacks {lacks}: {} merges made and {} folds, {} rows wait, the senders told to send again {}", metrics.old_merges.load(Relaxed), metrics.folds.load(Relaxed), metrics.old_rows_waiting.load(Relaxed), behind.refuses());
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 assert_eq!((metrics.merge_failures.load(Relaxed) > 0, metrics.old_rows_waiting.load(Relaxed), metrics.old_rows_failed.load(Relaxed)), (fails, 0, 0));
@@ -1509,12 +1529,13 @@ mod tests {
     /// whether the table is in a catalog or not.
     #[test]
     fn a_table_whose_files_another_server_merged_meanwhile_is_owed_nothing_of_them() {
-        use crate::behind::{Behind, By};
+        use crate::behind::{Behind, By, Refusal};
         const HERE: i64 = 20_000 * DAY_NS;
         let second = Duration::from_secs(1);
         let mut stuck = Vec::new();
-        for (in_catalog, looks, refused_from) in [(true, Some(second), 1000), (true, Some(second), 0), (true, None, 1000), (false, Some(second), 1000), (false, None, 1000), (false, None, 0)] {
-            let case = format!("in a catalog {in_catalog}, looks {looks:?}, refused from {refused_from}");
+        let told = Refusal { from: 1000, after: Duration::ZERO };
+        for (in_catalog, looks, refusal) in [(true, Some(second), told), (true, Some(second), Refusal::NEVER), (true, None, told), (false, Some(second), told), (false, None, told), (false, None, Refusal::NEVER)] {
+            let case = format!("in a catalog {in_catalog}, looks {looks:?}, {refusal:?}");
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             let ((dir, store), how) = (a_store(), how());
             let name = crate::catalog::TableName::parse(&format!("another_{}.logs", uuid::Uuid::now_v7().simple())).unwrap();
@@ -1539,7 +1560,7 @@ mod tests {
                 (places.old_taken().await, table)
             });
             let metrics = Arc::new(Metrics::default());
-            let behind = Arc::new(Behind::said_after("the table".into(), By::Server(1), 1000, refused_from, Duration::ZERO, metrics.clone()));
+            let behind = Arc::new(Behind::said_after("the table".into(), By::Server(1), 1000, refusal, Duration::ZERO, metrics.clone()));
             behind.look(0, 0, Instant::now());
             let commits = crate::commit::CommitConfig {
                 interval: Duration::from_millis(20),
@@ -1570,6 +1591,7 @@ mod tests {
                     assert!(begun.elapsed() < Duration::from_secs(20), "{case}: the table is not planned as it is opened");
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
+                assert_eq!(behind.refuses(), refusal == told, "{case}");
                 // The other server merges all there is of old files, and its
                 // looks take what it merged out of the store.
                 let mut other = Merger::new(cfg(4), one(), Shape::Otel, false, Arc::default(), None);
@@ -1599,6 +1621,63 @@ mod tests {
             std::fs::remove_dir_all(&dir).ok();
         }
         assert!(stuck.is_empty(), "{stuck:#?}");
+    }
+
+    /// A table whose merges all fail has its senders told to send again once
+    /// that has lasted for as long as the rows may stay as many, and no
+    /// longer than until the first of them goes through, though more than may
+    /// wait still do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stall_that_is_over_has_the_senders_taken_again_before_fewer_rows_wait() {
+        const HERE: i64 = 20_000 * DAY_NS;
+        let ((dir, store), how, after) = (a_store(), how(), Duration::from_secs(1));
+        let mut table = Table::open_or_create(store.clone(), TableOptions { index: Some(how.index), ..TableOptions::default() }).await.unwrap();
+        for n in 0..10i64 {
+            let file = stored_file(&store, &how, &format!("ab12-{n:02}-000000"), &batch(n as usize * 450, 450)).await.0;
+            let from = if n < 9 { HERE + n * 1_000_000_000 } else { HERE + 100 * DAY_NS };
+            table.append(&[DataFile { min_ts_ns: from, max_ts_ns: from + 999, ..file }], None).await.unwrap();
+        }
+        // One file of each of the three merges is not there.
+        let mut lost = Vec::new();
+        for n in [1, 4, 7] {
+            let key = store.key(&format!("data/ab12-{n:02}-000000.parquet"));
+            lost.push((key.clone(), store.store.get(&key).await.unwrap().bytes().await.unwrap()));
+            store.store.delete(&key).await.unwrap();
+        }
+        let policy = Policy { target_rows: 100, old_target_rows: 1000, old_after_ns: DAY_NS, ..Policy::default() };
+        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+        let metrics = Arc::new(Metrics::default());
+        let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+        let behind = crate::behind::Behind::new("the table".into(), crate::behind::By::Server(1), 0, crate::behind::Refusal { from: 1000, after }, metrics.clone());
+        behind.look(0, 0, Instant::now());
+        merger.watched(behind.clone());
+        let owed = || metrics.old_rows_waiting.load(Relaxed) + metrics.old_rows_failed.load(Relaxed);
+        // Until its senders are told so, and until they no longer are.
+        let mut lifted = Instant::now();
+        for (n, (key, bytes)) in lost.into_iter().enumerate() {
+            let left = (3 - n as u64) * 1350;
+            while !behind.refuses() {
+                assert!(lifted.elapsed() < Duration::from_secs(20), "{left} rows are owed, and the senders are not told so");
+                merger.plan(&mut table).await;
+                assert!(!behind.refuses() || lifted.elapsed() >= after, "{left} rows are owed, for {:?}", lifted.elapsed());
+                if let Ok(Ok(ended)) = tokio::time::timeout(Duration::from_millis(5), merger.done_rx.recv_async()).await {
+                    merger.settle(&mut table, Some(ended)).await;
+                }
+            }
+            assert_eq!((metrics.old_merges.load(Relaxed), metrics.merge_failures.load(Relaxed) > 0), (n as u64, true));
+            store.store.put(&key, bytes.into()).await.unwrap();
+            let there = Instant::now();
+            while behind.refuses() {
+                assert!(there.elapsed() < Duration::from_secs(20), "{left} rows are owed, and the merge does not go through");
+                lifted = Instant::now();
+                merger.plan(&mut table).await;
+                if let Ok(Ok(ended)) = tokio::time::timeout(Duration::from_millis(5), merger.done_rx.recv_async()).await {
+                    merger.settle(&mut table, Some(ended)).await;
+                }
+            }
+            assert_eq!((metrics.old_merges.load(Relaxed), owed()), (n as u64 + 1, left - 1350));
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Late rows that are more in full than there is room for stay in the
@@ -2135,7 +2214,7 @@ mod tests {
         let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
         let places = crate::merger::Places::one();
         merger.share(&places);
-        merger.watched(Arc::new(crate::behind::Behind::said_after(store.url.clone(), crate::behind::By::Server(1), 10_100, 0, std::time::Duration::ZERO, metrics.clone())));
+        merger.watched(Arc::new(crate::behind::Behind::said_after(store.url.clone(), crate::behind::By::Server(1), 10_100, crate::behind::Refusal::NEVER, std::time::Duration::ZERO, metrics.clone())));
         let place = places.taken().await;
         merger.plan_quiet(&mut table).await;
         assert_eq!((metrics.merges_in_flight.load(Relaxed), metrics.old_merges_in_flight.load(Relaxed)), (1, 1));

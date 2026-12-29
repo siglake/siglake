@@ -8,7 +8,7 @@ use anyhow::Result;
 use clap::Args;
 
 use crate::batch::{Partition, Shape};
-use crate::behind::{Behind, By};
+use crate::behind::{Behind, By, Refusal};
 use crate::commit::{spawn_committer, CommitConfig, CommitterHandle};
 use crate::index::IndexSet;
 use crate::merge::Policy;
@@ -378,18 +378,27 @@ pub struct EngineArgs {
     pub merge_old_behind_rows: u64,
     /// Rows of one table that wait so from which on its requests are told to
     /// send again (429 with Retry-After, UNAVAILABLE over gRPC), once each
-    /// has waited for --max-wait-secs, until fewer rows wait. 0: never. For a
-    /// server that is sent more than it can merge for hours, by senders that
-    /// keep what they have for as long: one that gives up drops it. Give it
-    /// more rows than the table's largest day has: that many fall due at one
-    /// moment when a row comes that is dated ahead or the first after a day
-    /// without any, and are refused as those a server falls behind by are.
-    /// Rows of merges that fail count, so where they go on failing it lasts
-    /// until they are mended. More than twice as many that a server finds
-    /// waiting when it starts are not held against its senders, unless they
-    /// grow.
+    /// has waited for --max-wait-secs, if the rows have not come down for
+    /// --merge-old-refuse-after-secs, until a merge brings them down or fewer
+    /// wait. 0: never. For a server that is sent more than it can merge for
+    /// hours, by senders that keep what they have for as long: one that gives
+    /// up drops it. Rows of merges that fail count, so where they go on
+    /// failing it lasts until they are mended. A table that is opened with as
+    /// many has its requests told so at once, until fewer wait; one that is
+    /// with more than twice as many, once they have grown.
     #[arg(long, default_value_t = crate::behind::REFUSED_ROWS)]
     pub merge_old_refuse_rows: u64,
+    /// Seconds for which those rows have not come down before a table's
+    /// requests are told so: they have where fewer are yet to be merged than
+    /// at any time since --merge-old-refuse-rows did wait. A day's rows that
+    /// fall due at one moment, when a row comes that is dated ahead or the first
+    /// after a day without any, come down with every merge that goes through,
+    /// and the table's requests are taken; those of a server that is sent more
+    /// than it can merge do not. Longer than one merge of old files or fold
+    /// takes on the machine. What comes in as long may wait beyond the rows
+    /// said. 0: at once.
+    #[arg(long, default_value_t = crate::behind::REFUSED_AFTER_SECS)]
+    pub merge_old_refuse_after_secs: f64,
     /// Seconds after another server's last commit at which the server that
     /// keeps the table (the one whose turn it is to look over the store,
     /// see --upkeep) takes that server for gone and merges the commits it
@@ -777,7 +786,8 @@ impl Engine {
         let (done_tx, done_rx) = flume::unbounded();
         // The table, as the log names it.
         let place = store.as_ref().map_or(String::new(), |store| store.url.clone());
-        let behind = merge_rt.is_some().then(|| Behind::new(place.clone(), By::Server(args.merge_old_jobs), args.merge_old_behind_rows, args.merge_old_refuse_rows, metrics.clone()));
+        let refusal = Refusal { from: args.merge_old_refuse_rows, after: Duration::from_secs_f64(args.merge_old_refuse_after_secs.max(0.0)) };
+        let behind = merge_rt.is_some().then(|| Behind::new(place.clone(), By::Server(args.merge_old_jobs), args.merge_old_behind_rows, refusal, metrics.clone()));
         let uploader = Arc::new(Uploader::new(
             io.runtime().handle().clone(),
             store.clone(),

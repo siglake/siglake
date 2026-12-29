@@ -2627,8 +2627,8 @@
     "name": "what-a-start-finds-waiting-is-held-against-the-tables-senders",
     "file": "src/behind.rs",
     "by": "core: what_a_start_finds_waiting_is_not_held_against_the_tables_senders",
-    "old": "let most = match found > self.refused_from.saturating_mul(2) {",
-    "new": "let most = match found > u64::MAX - 1 {"
+    "old": "let from = match found > self.refusal.from.saturating_mul(2) {",
+    "new": "let from = match found > u64::MAX - 1 {"
   },
   {
     "name": "what-a-writer-that-is-gone-left-is-held-against-a-servers-senders",
@@ -2764,8 +2764,8 @@
     "name": "every-start-of-a-server-takes-a-tenth-more",
     "file": "src/behind.rs",
     "by": "core: what_a_start_finds_waiting_is_not_held_against_the_tables_senders",
-    "old": "let most = match found > self.refused_from.saturating_mul(2) {",
-    "new": "let most = match found > 0 {"
+    "old": "let from = match found > self.refusal.from.saturating_mul(2) {",
+    "new": "let from = match found > 0 {"
   },
   {
     "name": "a-table-that-a-compactor-no-longer-keeps-is-behind-there",
@@ -2972,5 +2972,78 @@
     "by": "reader: the_thread_that_has_the_allocator_give_back_is_over_when_the_next_is_begun_and_at_the_end",
     "old": "            let _ = back.join();\n",
     "new": "            drop(back);\n"
+  },
+  {
+    "name": "senders-are-told-to-send-again-as-soon-as-many-wait",
+    "file": "src/behind.rs",
+    "by": "core: the_senders_are_told_so_once_the_rows_have_not_come_down_for_so_long",
+    "old": "at.duration_since(since) >= self.refusal.after)",
+    "new": "at.duration_since(since) >= self.refusal.after.min(Duration::ZERO))"
+  },
+  {
+    "name": "a-lump-is-held-against-the-senders-while-it-is-merged",
+    "file": "src/behind.rs",
+    "by": "core: rows_that_fall_due_at_one_moment_are_held_against_no_sender_while_they_are_merged",
+    "old": "Some(low) if own_owed >= low.0 => low,",
+    "new": "Some(low) => low,"
+  },
+  {
+    "name": "rows-that-come-down-to-the-fewest-again-have-come-down",
+    "file": "src/behind.rs",
+    "by": "core: the_senders_are_told_so_once_the_rows_have_not_come_down_for_so_long",
+    "old": "Some(low) if own_owed >= low.0 => low,",
+    "new": "Some(low) if own_owed > low.0 => low,"
+  },
+  {
+    "name": "a-merge-that-has-begun-brings-the-rows-down",
+    "file": "src/behind.rs",
+    "by": "core: the_senders_are_told_so_once_the_rows_have_not_come_down_for_so_long",
+    "old": "Some(low) if own_owed >= low.0 => low,",
+    "new": "Some(low) if own_waiting >= low.0 => low,"
+  },
+  {
+    "name": "fewer-rows-that-wait-do-not-end-the-time",
+    "file": "src/behind.rs",
+    "by": "core: the_senders_are_told_so_once_the_rows_have_not_come_down_for_so_long",
+    "old": [
+      "            now.low = None;",
+      "            return None;"
+    ],
+    "new": "            return None;"
+  },
+  {
+    "name": "each-start-gives-the-time-anew",
+    "file": "src/behind.rs",
+    "by": "core: the_senders_are_told_so_once_the_rows_have_not_come_down_for_so_long",
+    "old": "low.insert(if opened {",
+    "new": "low.insert(if opened && found == 0 {"
+  },
+  {
+    "name": "one-merge-after-a-start-is-enough",
+    "file": "src/behind.rs",
+    "by": "core: the_senders_are_told_so_once_the_rows_have_not_come_down_for_so_long",
+    "old": "{ (self.refusal.from, None) }",
+    "new": "{ (own_owed, None) }"
+  },
+  {
+    "name": "whether-to-refuse-is-asked-where-nobody-is-to-be",
+    "file": "src/behind.rs",
+    "by": "core: a_server_that_is_not_told_to_refuse_a_table_never_asks_whether_to",
+    "old": "if self.refusal.from == 0 { None } else { self.refused_from(&mut now, rows, at) }",
+    "new": "self.refused_from(&mut now, rows, at)"
+  },
+  {
+    "name": "the-time-a-server-is-told-is-not-heeded",
+    "file": "src/engine.rs",
+    "by": "core: a_server_that_is_not_told_to_refuse_a_table_never_asks_whether_to",
+    "old": "Duration::from_secs_f64(args.merge_old_refuse_after_secs.max(0.0))",
+    "new": "Duration::from_secs_f64(crate::behind::REFUSED_AFTER_SECS)"
+  },
+  {
+    "name": "a-stall-is-over-only-once-fewer-rows-wait",
+    "file": "src/behind.rs",
+    "by": "core: a_stall_that_is_over_has_the_senders_taken_again_before_fewer_rows_wait",
+    "old": "Some(low) if own_owed >= low.0 => low,",
+    "new": "Some(low) => low,"
   }
 ]
