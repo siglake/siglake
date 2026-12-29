@@ -1439,15 +1439,17 @@ pub(crate) static BESIDE_LOG_FOR: std::sync::Mutex<Vec<(std::path::PathBuf, Rese
 pub(crate) static BESIDE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// What the merges and folds under way have been given of the room to put
-/// by beside a log ([`PutBy`]).
+/// by beside a log ([`PutBy`]), and what of the room of a disk that no log
+/// of this process is on.
 static PUT_BY_GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PUT_BY_ELSEWHERE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Held from a look at the room to put by beside the log until what was
-/// taken of it is given ([`taking`]).
+/// Held from a look at the room to put by until what was taken of it is
+/// given ([`taking`]).
 static TAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Held while a merge or a fold looks at the room beside the log and is
-/// given what it takes of it, so that two do not both take the same room.
+/// Held while a merge or a fold looks at the room to put by and is given
+/// what it takes of it, so that two do not both take the same room.
 pub(crate) fn taking() -> std::sync::MutexGuard<'static, ()> {
     TAKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -1516,34 +1518,35 @@ fn room_beside(reserve: Reserve, free: u64, now: u64, given: u64) -> u64 {
 }
 
 /// What may be put by in `dir` now: where it is on the file system of the
-/// server's log, what [`room_beside`] leaves; elsewhere, what is free there.
-/// None where that cannot be told.
+/// server's log, what [`room_beside`] leaves; elsewhere, what is free there
+/// less what the merges and folds under way were given of it. What those
+/// have written by now is taken off twice, as it is no longer free either:
+/// it is the lesser fault, on a disk that has little left. None where that
+/// cannot be told.
 pub(crate) fn room_to_put_by(dir: &std::path::Path) -> Option<u64> {
     let (_, free) = crate::wal::disk(dir)?;
     match beside_log(dir) {
         Some((reserve, metrics)) => Some(room_beside(reserve, free, metrics.uncommitted_log_bytes.load(std::sync::atomic::Ordering::Relaxed), PUT_BY_GIVEN.load(std::sync::atomic::Ordering::Relaxed))),
-        None => Some(free),
+        None => Some(free.saturating_sub(PUT_BY_ELSEWHERE.load(std::sync::atomic::Ordering::Relaxed))),
     }
 }
 
-/// Room given to a merge or a fold to put by in beside the log, until it
-/// ends.
-pub(crate) struct PutBy(u64);
+/// Room given to a merge or a fold to put by in, until it ends, and the
+/// count of what was given where that is.
+pub(crate) struct PutBy(u64, &'static std::sync::atomic::AtomicU64);
 
 impl PutBy {
-    /// `bytes` of it, where `dir` is beside the log; none needed elsewhere.
+    /// `bytes` of it in `dir`.
     pub(crate) fn given(dir: &std::path::Path, bytes: u64) -> PutBy {
-        match beside_log(dir) {
-            Some(_) => {
-                PUT_BY_GIVEN.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-                PutBy(bytes)
-            }
-            None => PutBy(0),
-        }
+        let of = match beside_log(dir) {
+            Some(_) => &PUT_BY_GIVEN,
+            None => &PUT_BY_ELSEWHERE,
+        };
+        of.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        PutBy(bytes, of)
     }
 }
 
-#[cfg(test)]
 impl PutBy {
     /// What it was given.
     pub(crate) fn bytes(&self) -> u64 {
@@ -1553,7 +1556,7 @@ impl PutBy {
 
 impl Drop for PutBy {
     fn drop(&mut self) {
-        PUT_BY_GIVEN.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+        self.1.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

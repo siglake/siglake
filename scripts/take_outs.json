@@ -1420,8 +1420,8 @@
     "name": "what-a-fold-is-given-is-not-counted",
     "file": "src/fold.rs",
     "by": "core: fold::tests::a_fold_beside_the_log_takes_of_what_the_log_leaves_and_is_given_it",
-    "old": "    Ok((put_by, dir.map(|dir| crate::merge::PutBy::given(dir, put_by))))\n",
-    "new": "    Ok((put_by, None))\n"
+    "old": "Ok((put_by, dir.map(|dir| Given::of(room, dir, put_by))))",
+    "new": "Ok((put_by, dir.map(|dir| Given::of(room, dir, 0))))"
   },
   {
     "name": "two-folds-look-at-the-room-at-once",
@@ -2656,5 +2656,19 @@
       ""
     ],
     "new": ""
+  },
+  {
+    "name": "folds-together-are-given-more-than-the-disk-has-free",
+    "file": "src/fold.rs",
+    "by": "core: folds_are_given_no_more_than_the_scratch_disk_has_free",
+    "old": "        while self.given.load(Relaxed) > 0 && bytes >",
+    "new": "        while self.given.load(Relaxed) > u64::MAX - 1 && bytes >"
+  },
+  {
+    "name": "what-is-put-by-on-a-disk-of-its-own-is-not-counted-there",
+    "file": "src/merge.rs",
+    "by": "core: folds_are_given_no_more_than_the_scratch_disk_has_free",
+    "old": "            None => &PUT_BY_ELSEWHERE,",
+    "new": "            None => &PUT_BY_GIVEN,"
   }
 ]

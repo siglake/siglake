@@ -98,6 +98,10 @@ pub struct Room {
     most: u64,
     full: u64,
     left: Semaphore,
+    /// Whose turn it is to take its part, and what the folds under way were
+    /// given of the disk ([`put_by_in`]).
+    turn: tokio::sync::Mutex<()>,
+    given: AtomicU64,
     /// The folds that wait for their part, and whether the log says that
     /// some do ([`part_of`]).
     waiting: Mutex<(usize, bool)>,
@@ -151,6 +155,8 @@ impl Room {
             most: mib << 20,
             full: FULL.max(PACKED * (mib << 20)),
             left: Semaphore::new(mib as usize),
+            turn: Default::default(),
+            given: AtomicU64::new(0),
             waiting: Default::default(),
             #[cfg(test)]
             free: AtomicU64::new(u64::MAX),
@@ -180,12 +186,13 @@ impl Room {
     }
 
     /// What is free now in `dir`, where rows are put by, as far as can be
-    /// told: on the disk of the server's log, what that leaves the log
+    /// told, less what the merges and folds under way were given of it: and
+    /// on the disk of the server's log, what that leaves the log
     /// ([`crate::merge::room_to_put_by`]).
     fn free_in(&self, dir: Option<&std::path::Path>) -> u64 {
         #[cfg(test)]
         if self.free.load(Relaxed) < u64::MAX {
-            return self.free.load(Relaxed);
+            return self.free.load(Relaxed).saturating_sub(self.given.load(Relaxed));
         }
         dir.and_then(crate::merge::room_to_put_by).unwrap_or(u64::MAX)
     }
@@ -199,11 +206,32 @@ impl Room {
         self.waiting.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Wait for so many bytes of it, no more than all.
+    /// Wait for so many bytes of it, no more than all, and beside other
+    /// folds until the disk has them free too ([`put_by_in`]), one fold
+    /// after another as they came. The room is reckoned from the size of the
+    /// disk and not from what is free of it: of a disk of 128 GiB that has 8
+    /// left it is 32. A fold with no other beside it does not wait for the
+    /// disk: nothing here will give any back, and it does with less.
     async fn take(&self, bytes: u64) -> Result<SemaphorePermit<'_>> {
-        Ok(self.left.acquire_many(bytes.min(self.most).div_ceil(1 << 20) as u32).await?)
+        let bytes = bytes.min(self.most);
+        let _turn = self.turn.lock().await;
+        let part = self.left.acquire_many(bytes.div_ceil(1 << 20) as u32).await?;
+        while self.given.load(Relaxed) > 0 && bytes > part_of_free(self.free_in(scratch())) {
+            tokio::time::sleep(DISK_LOOK).await;
+        }
+        Ok(part)
     }
 }
+
+/// What folds take at the most of what is free of a disk: three quarters,
+/// for others fill it too.
+fn part_of_free(free: u64) -> u64 {
+    free / 4 * 3
+}
+
+/// How often a fold that waits for the disk to have room beside others looks
+/// whether it has.
+const DISK_LOOK: Duration = if cfg!(test) { Duration::from_millis(20) } else { Duration::from_secs(1) };
 
 /// How long a fold waits for its part before the log says so.
 const SAID_AFTER: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(60) };
@@ -247,7 +275,7 @@ impl Waits<'_> {
         let mut waiting = self.room.waiting();
         if !std::mem::replace(&mut waiting.1, true) {
             eprintln!(
-                "a fold of {} late rows has waited {} s for its part of what folds may put by at one time, {} MiB of {} (--merge-fold-room-mib), and {} wait so: they are made as others end. It is one at a time where no two have their parts there together. Where the scratch disk (--scratch-dir) has more to give, more are made at once: \"Rows that come late\" in docs/running.md. This is said once, until none waits",
+                "a fold of {} late rows has waited {} s for its part of what folds may put by at one time, {} MiB of {} (--merge-fold-room-mib), or for the scratch disk to have as much free beside what others were given, and {} wait so: they are made as others end. It is one at a time where no two have their parts there together. Where the scratch disk (--scratch-dir) has more to give, more are made at once: \"Rows that come late\" in docs/running.md. This is said once, until none waits",
                 self.rows,
                 SAID_AFTER.as_secs(),
                 bytes >> 20,
@@ -785,23 +813,42 @@ pub(crate) async fn fold_files(store: &Store, sources: Vec<MergeSource>, shape: 
     }
 }
 
-/// What a fold that wants `wanted` puts by in `dir`: three quarters of what
-/// is free there at the most, for others fill the disk too, and the room
-/// given to it until it ends where `dir` is beside the server's log; put off
-/// ([`Crowded`]) where that is less than a part worth having. Looked at and
+/// What a fold was given of the disk its rows are put by on, until it ends.
+struct Given<'a> {
+    room: &'a Room,
+    put_by: crate::merge::PutBy,
+}
+
+impl Given<'_> {
+    fn of<'a>(room: &'a Room, dir: &std::path::Path, bytes: u64) -> Given<'a> {
+        room.given.fetch_add(bytes, Relaxed);
+        Given { room, put_by: crate::merge::PutBy::given(dir, bytes) }
+    }
+}
+
+impl Drop for Given<'_> {
+    fn drop(&mut self) {
+        self.room.given.fetch_sub(self.put_by.bytes(), Relaxed);
+    }
+}
+
+/// What a fold that wants `wanted` puts by in `dir`: three quarters at the
+/// most of what is free there and was given to no other merge or fold
+/// ([`part_of_free`]), and that given to it until it ends; put off
+/// ([`Crowded`]) where it is less than a part worth having. Looked at and
 /// given at once, as a merge's ([`crate::merge::taking`]).
-fn put_by_in(room: &Room, wanted: u64, dir: Option<&std::path::Path>) -> Result<(u64, Option<crate::merge::PutBy>)> {
+fn put_by_in<'a>(room: &'a Room, wanted: u64, dir: Option<&std::path::Path>) -> Result<(u64, Option<Given<'a>>)> {
     let _taking = crate::merge::taking();
     let free = room.free_in(dir);
     #[cfg(test)]
     if let Some(dir) = dir {
         crate::merge::pause_after_look(dir);
     }
-    let put_by = wanted.min(free / 4 * 3);
+    let put_by = wanted.min(part_of_free(free));
     if put_by < wanted.min(PART / 4) {
         return Err(Crowded { wanted: wanted.min(PART / 4), free }.into());
     }
-    Ok((put_by, dir.map(|dir| crate::merge::PutBy::given(dir, put_by))))
+    Ok((put_by, dir.map(|dir| Given::of(room, dir, put_by))))
 }
 
 /// The footers of a fold's sources.
@@ -1295,6 +1342,50 @@ mod tests {
         assert_eq!(room.left.available_permits(), 10);
     }
 
+    /// Folds together are given no more than the scratch disk has free, on
+    /// whatever disk that is, though the room for them, which follows the size
+    /// of the disk, has space for more: another waits until there is as much
+    /// free beside what those before it were given. One alone does with what
+    /// there is. And what is given on a disk that no log is on is counted
+    /// there, for whoever asks next what it has.
+    #[tokio::test]
+    async fn folds_are_given_no_more_than_the_scratch_disk_has_free() {
+        const GIB: u64 = 1 << 30;
+        let dir = std::env::temp_dir().join(format!("siglake-fold-free-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(crate::merge::beside_log(&dir).is_none());
+        let room = Room::unsaid(Some(128 * GIB), false, 64 * GIB);
+        room.free.store(8 * GIB, Relaxed);
+        let wanted = 9 * GIB / 2;
+        let first = (room.take(wanted).await.unwrap(), put_by_in(&room, wanted, Some(&dir)).unwrap());
+        assert_eq!((room.most, first.1 .0), (32 * GIB, wanted));
+        let (mut second, mut third) = (Box::pin(room.take(wanted)), Box::pin(room.take(GIB)));
+        assert!(tokio::time::timeout(Duration::from_millis(200), async { tokio::join!(second.as_mut(), third.as_mut()) }).await.is_err());
+        // Taken all the same it is given what is left, and no more.
+        let least = put_by_in(&room, wanted, Some(&dir)).unwrap();
+        assert_eq!(least.0, (8 * GIB - wanted) / 4 * 3);
+        drop((first, least));
+        // They have their turns as they came, and the third is small enough
+        // to have its part beside the second.
+        let part = tokio::time::timeout(Duration::from_secs(30), second).await.expect("the disk has room").unwrap();
+        let (bytes, given) = put_by_in(&room, wanted, Some(&dir)).unwrap();
+        let beside = tokio::time::timeout(Duration::from_secs(30), third).await.expect("the disk has room for both").unwrap();
+        assert_eq!((bytes, put_by_in(&room, GIB, Some(&dir)).unwrap().0), (wanted, GIB));
+        drop((part, given, beside));
+        // One alone, on a disk with less than it wants.
+        room.free.store(GIB, Relaxed);
+        let _part = tokio::time::timeout(Duration::from_secs(30), room.take(wanted)).await.expect("nothing is to be waited for").unwrap();
+        assert_eq!(put_by_in(&room, wanted, Some(&dir)).unwrap().0, 3 * GIB / 4);
+        // Other tests write and fold meanwhile, and what is free changes.
+        let took = |bytes: u64| {
+            let before = crate::merge::room_to_put_by(&dir).unwrap();
+            let _given = crate::merge::PutBy::given(&dir, bytes);
+            before.saturating_sub(crate::merge::room_to_put_by(&dir).unwrap())
+        };
+        assert!((0..100).any(|_| took(GIB).abs_diff(GIB) < GIB / 8), "what was given is free to the next");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Late rows that are more in full than there is room for stay in the
     /// file they are in, and keep no others from their days.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1423,9 +1514,10 @@ mod tests {
         // The log may come to half of what is free, and has none of it.
         crate::merge::BESIDE_LOG_FOR.lock().unwrap().push((dir.clone(), crate::merge::Reserve { most: free / 2, ..crate::merge::Reserve::default() }, Arc::new(crate::metrics::Metrics::default())));
         let room = crate::merge::room_to_put_by(&dir).unwrap();
-        let (put_by, given) = put_by_in(&Room::of(ROOM), free, Some(&dir)).unwrap();
+        let of = Room::of(ROOM);
+        let (put_by, given) = put_by_in(&of, free, Some(&dir)).unwrap();
         assert!(put_by <= room / 4 * 3 + (64 << 20), "{put_by} put by, of {room} that the log leaves and {free} free");
-        assert_eq!(given.as_ref().map(crate::merge::PutBy::bytes), Some(put_by));
+        assert_eq!(given.as_ref().map(|given| given.put_by.bytes()), Some(put_by));
         drop(given);
         crate::merge::BESIDE_LOG_FOR.lock().unwrap().retain(|(beside, ..)| beside != &dir);
         std::fs::remove_dir_all(&dir).unwrap();
