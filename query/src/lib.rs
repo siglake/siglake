@@ -34,6 +34,7 @@ mod handed;
 pub mod held;
 pub mod home;
 pub mod index;
+mod joined;
 pub mod kept;
 pub mod lanes;
 mod later;
@@ -1508,10 +1509,8 @@ impl Maker {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        // An engine may be dropped on a runtime's thread, where a runtime
-        // may not be waited for.
         if let Some(io) = self.io.take() {
-            io.shutdown_background();
+            joined::end(io, joined::WITHIN);
         }
     }
 }

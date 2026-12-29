@@ -2944,5 +2944,12 @@
     "by": "reader: a_look_is_bound_as_any_question_is",
     "old": "            let how = if own.contains(WHILE_FULL) { ASK_LATER } else { how };\n",
     "new": ""
+  },
+  {
+    "name": "the-end-of-a-runtimes-threads-is-not-waited-for",
+    "file": "query/src/joined.rs",
+    "by": "reader: joined::",
+    "old": "let over = !its_own && ended.recv_timeout(within)",
+    "new": "let over = !its_own && ended.recv_timeout(Duration::ZERO)"
   }
 ]

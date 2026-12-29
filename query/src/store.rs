@@ -1721,8 +1721,8 @@ mod tests {
             until(0);
             on.lock().unwrap().clear();
         }
-        home.shutdown_background();
-        parts.shutdown_background();
+        crate::joined::end(home, crate::joined::WITHIN);
+        crate::joined::end(parts, crate::joined::WITHIN);
     }
 
     /// A megabyte a second: a question asks for half a second of reads at

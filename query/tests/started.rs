@@ -6,14 +6,16 @@
 //! The tests beside the code hold the rule and the reader's door. These
 //! hold what only the program shows: that it tells the door what it was
 //! told, by the flag or by the environment, and that its lines are said.
-//! And one holds what only a process shows: that the program goes on when
-//! it has no descriptor left to take a connection with.
+//! And two hold what only a process shows: that the program goes on when
+//! it has no descriptor left to take a connection with, and that it ends
+//! when it is told to, whatever its threads are at.
 //!
 //! Each start listens on a port the system picks (on loopback, but for
 //! the one test of what a reader that listens wider says), has for its
-//! table a directory of the test's own with nothing in it, and asks
-//! nothing of any network. A program started here is ended when its test
-//! ends, however the test ends.
+//! table a directory of the test's own with nothing in it (one test has
+//! another beside it, of a few records), and asks nothing of any network.
+//! A program started here is ended when its test ends, however the test
+//! ends.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -688,4 +690,85 @@ fn what_the_environment_lists_that_cannot_be_listed_stops_the_program_with_why()
     let _ = child.stderr.take().unwrap().read_to_string(&mut said);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(ended.is_some_and(|status| !status.success()) && said.contains("SIGLAKE_ALLOW") && said.contains("cannot be listed") && !said.contains("listening on"), "{ended:?}: {said}");
+}
+
+/// A table new in `dir`, of four records that are not alike.
+fn four_records(dir: &Path) {
+    use object_store::ObjectStoreExt;
+    use siglake::batch::{LogBatchBuilder, Shape};
+    use siglake::iceberg::{DataFile, Table, TableOptions};
+    use siglake::parquet_out::{encode_as, writer_properties, ParquetOptions};
+    use siglake::sink::{SinkSpec, Store};
+    const FIRST: i64 = 1_700_000_000_000_000_000;
+    let mut records = LogBatchBuilder::new();
+    for n in 0..4 {
+        records.push_timestamp(FIRST + n);
+        records.observed_ns.push(0);
+        records.trace_id.push(&[]);
+        records.span_id.push(&[]);
+        records.flags.push(0);
+        records.sev_num.push(9);
+        records.body.push(format!("record {n}").as_bytes());
+        for text in [&mut records.sev_text, &mut records.event_name] {
+            text.push(b"");
+        }
+        for said in [&mut records.service, &mut records.res_schema_url, &mut records.scope_schema_url, &mut records.scope_name, &mut records.scope_version] {
+            said.push(b"");
+        }
+        for (texts, typed) in [(&mut records.log_attrs, &mut records.log_typed), (&mut records.res_attrs, &mut records.res_typed), (&mut records.scope_attrs, &mut records.scope_typed)] {
+            texts.end_row();
+            typed.end_row();
+        }
+    }
+    let file = encode_as(&records.finish().0, &writer_properties(&ParquetOptions::default(), Shape::Otel).unwrap(), 0, Vec::new(), false).unwrap();
+    let making = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    making.block_on(async {
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let path = "data/four.parquet";
+        store.store.put(&store.key(path), file.bytes.clone().into()).await.unwrap();
+        let file = DataFile { path: store.url_for(path), size: file.bytes.len() as u64, rows: 4, min_ts_ns: FIRST, max_ts_ns: FIRST + 3, sorted: true, day: None, stats: None, index: None, index_blob: None };
+        table.append(&[file], None).await.unwrap();
+    });
+}
+
+/// A reader told to end does not wait for a thread of its long questions
+/// that is at work: it ends in the time it gives the answers under way, of
+/// which there is none here, and not when the thread does. The question is
+/// over for its asker, whose time was short, and one step of it goes on for
+/// far longer than this test does: two texts of some 50,000 letters are
+/// compared letter by letter, four times in one turn.
+#[test]
+fn a_reader_told_to_end_does_not_wait_for_a_long_questions_thread_at_work() {
+    let records = directory("long-thread-records");
+    four_records(&records);
+    let table = format!("four=file://{}", records.display());
+    let mut reader = started("long-thread", &["--table", &table, "--long-rows", "1", "--long-threads", "2", "--listen", "127.0.0.1:0"], &[]);
+    let host = format!("host: {}", reader.at);
+    let question = r#"{"query": "select severity_number, sum(levenshtein(repeat(body, 6000), repeat(body, 5999))) as far from four group by severity_number", "timeout_ms": 1000}"#;
+    let reply = asked(reader.at, "POST /api/v1/sql HTTP/1.1", &[host.as_str(), "content-type: application/json"], question);
+    assert_eq!(status(&reply), "504", "{reply}");
+    let told = asked(reader.at, "GET /metrics HTTP/1.1", &[host.as_str()], "");
+    assert!(told.contains("siglake_query_long_questions{by=\"rows\"} 1\n"), "{told}");
+    // Its thread is at work still.
+    let pid = reader.child.as_ref().unwrap().id();
+    if cfg!(target_os = "linux") {
+        let before = processor_seconds(pid).expect("the reader's processor time");
+        std::thread::sleep(Duration::from_millis(500));
+        let had = processor_seconds(pid).expect("the reader's processor time") - before;
+        assert!(had > 0.2, "the reader had {had:.2} s of a processor in half a second: the question's step is over");
+    }
+    let asked = Instant::now();
+    assert!(Command::new("kill").arg("-TERM").arg(pid.to_string()).status().unwrap().success());
+    let ended = loop {
+        if let Some(status) = reader.child.as_mut().unwrap().try_wait().unwrap() {
+            break status;
+        }
+        assert!(asked.elapsed() < Duration::from_secs(30), "the reader did not end");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let took = asked.elapsed();
+    assert!(ended.success() && took < Duration::from_secs(5), "{ended:?} after {took:?}: {:#?}", reader.ended());
+    let _ = std::fs::remove_dir_all(&records);
 }

@@ -1033,7 +1033,7 @@ fn a_part_comes_over_a_wire_and_its_reader_is_let_go_of_with_the_question() {
     assert_eq!(&stats["parts"], &parts(2, "states", 0));
 
     // And the other reader is away: nothing listens where it was. Its part is run here.
-    questions.shutdown_timeout(Duration::from_secs(2));
+    crate::joined::end(questions, Duration::from_secs(2));
     let (rows, stats) = test.block_on(answered(&asker, STATES));
     assert_eq!((sorted(rows), &stats["parts"]), (sorted(test.block_on(answered(&alone, STATES)).0), &parts(2, "states", 1)));
     std::fs::remove_dir_all(&dir).unwrap();
@@ -1091,7 +1091,7 @@ fn a_question_does_not_wait_for_a_peer_that_says_nothing() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(test.block_on(answered(&asker, STATES)).1["parts"], parts(2, "states", 0));
-    questions.shutdown_timeout(Duration::from_secs(2));
+    crate::joined::end(questions, Duration::from_secs(2));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

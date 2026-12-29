@@ -1720,7 +1720,7 @@ mod tests {
         asker.write_all(" 7}".as_bytes()).unwrap();
         assert_eq!(told(&mut asker, Duration::from_millis(300)), "");
         std::fs::remove_file(&file).unwrap();
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     #[tokio::test]
@@ -2751,7 +2751,7 @@ mod tests {
         }
         // The two of another workspace's table and the one that names a table by no workspace, in each revision.
         assert_eq!((told, not_for), (58, 6));
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
         std::fs::remove_file(&file).unwrap();
     }
 
@@ -2802,7 +2802,7 @@ mod tests {
         });
         // Each was a question, and ended as one whose asker went does.
         assert!(says(at, "siglake_query_questions 2") && says(at, "siglake_query_questions_failed 2") && says(at, "siglake_query_mcp_answers_on_their_way 0"), "{}", over_the_wire(at, get("/metrics")));
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     /// What the answer does when it is asked, by a task that is none: a
@@ -2867,7 +2867,7 @@ mod tests {
         // No work was begun for any of it on the threads questions are answered on.
         assert_eq!(endpoint.work_run.load(Relaxed), 0);
         drop(taken);
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     #[test]
@@ -2898,7 +2898,7 @@ mod tests {
         assert_eq!(endpoint.work_run.load(Relaxed), 0);
         drop(taken);
         until("each is let go of", Duration::from_secs(10), || under_way(at, 0));
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     /// A call whose first rows have come, and no more: every wait here is
@@ -2937,7 +2937,7 @@ mod tests {
         assert!(says(at, "siglake_query_questions_out_of_time 1"), "{}", over_the_wire(at, get("/metrics")));
         drop(taken);
         until("the question is let go of", Duration::from_secs(10), || under_way(at, 0) && says(at, "siglake_query_mcp_answers_on_their_way 0"));
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     /// A call's question that reads a table, with its answer being read
@@ -2973,7 +2973,7 @@ mod tests {
         drop(gone);
         until("the question of a call whose asker went is ended", Duration::from_secs(10), || under_way(at, 0) && says(at, "siglake_query_mcp_answers_on_their_way 0"));
         assert!(says(at, "siglake_query_questions_out_of_time 0"), "{}", over_the_wire(at, get("/metrics")));
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     /// The later messages of a batch, with the threads taken once the
@@ -3028,7 +3028,7 @@ mod tests {
             assert_eq!(ran_on("the putting together"), ["the putting together at the door"], "{answers}");
             drop(taken);
             until("the question is let go of", Duration::from_secs(10), || under_way(at, 0) && says(at, "siglake_query_mcp_answers_on_their_way 0"));
-            questions.shutdown_timeout(Duration::from_secs(2));
+            crate::joined::end(questions, Duration::from_secs(2));
         }
     }
 
@@ -3158,7 +3158,7 @@ mod tests {
         let mut body = response.into_body();
         assert!(matches!(asker.block_on(body.frame()), Some(Err(Cut))));
         drop(taken);
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     #[test]
@@ -3218,7 +3218,7 @@ mod tests {
             assert_eq!(run(), before + work, "{batch}");
         }
         assert_eq!(ran_on("the putting together")[1..], ["the putting together away", "the putting together away"]);
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     /// An answering that asks to come home gives way until the door has
@@ -3300,6 +3300,6 @@ mod tests {
         // An asker that stays is answered once the place is free: asked again is what the call does.
         let (status, said) = parted(&over_the_wire(at, posted(&[], &call("query_sql", json!({"sql": "select 1 as one"})).1)));
         assert!(status == 200 && said.contains("one") && said.contains(r#""isError":false"#), "{said}");
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 }

@@ -566,10 +566,8 @@ impl Drop for LetGo {
 
 impl Drop for Lanes {
     fn drop(&mut self) {
-        // It may be dropped on a runtime's thread, where a runtime may not
-        // be waited for.
         if let Some(threads) = self.threads.take() {
-            threads.shutdown_background();
+            crate::joined::end(threads, crate::joined::WITHIN);
         }
     }
 }

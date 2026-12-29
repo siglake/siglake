@@ -456,7 +456,7 @@ mod tests {
         assert!(over_the_wire(at, get("/healthz")).starts_with("HTTP/1.1 200"));
         within("the spare threads do not sleep", &|| endpoint.at_work.lot.state().threads.len() == 4);
         assert!(seven().contains(r#""seven":7"#));
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     #[test]
@@ -502,7 +502,7 @@ mod tests {
         healthz(true);
         assert!(over_the_wire(at, get("/readyz")).starts_with("HTTP/1.1 200"));
         assert!(over_the_wire(at, post("application/json", seven)).contains(r#""seven":7"#));
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     #[test]
@@ -531,7 +531,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         drop(kept);
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     #[test]
@@ -571,7 +571,7 @@ mod tests {
             // Before anything is told, or a thread that sleeps holds the end of the runtime.
             kept.store(false, SeqCst);
             at_work.lot.over();
-            runtime.shutdown_timeout(Duration::from_secs(2));
+            crate::joined::end(runtime, Duration::from_secs(2));
             assert_eq!(stands, None, "one of {tasks} stood still while a thread slept, in that round");
         }
     }
@@ -587,6 +587,6 @@ mod tests {
         // No question is left: this is one the reader is at work for.
         assert_eq!((endpoint.at_work.left(), endpoint.at_work.unwell()), (0, None));
         drop(taken);
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 }

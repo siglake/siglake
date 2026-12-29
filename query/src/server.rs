@@ -161,7 +161,8 @@ pub use at_work::Threads;
 /// The seconds the buckets of `siglake_query_question_seconds` end at.
 const WITHIN_SECS: [f64; 12] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
 
-/// How long a server told to end waits for the answers under way.
+/// How long a server told to end waits for the answers under way, and in
+/// what is left of it for its threads to be over.
 const LEAVE: Duration = Duration::from_secs(30);
 
 /// How long after a question's time is over the threads that take requests
@@ -2876,16 +2877,22 @@ async fn part_answered(endpoint: &Arc<Endpoint>, asks: &[u8], closing: Option<(C
 /// the next request.
 pub const HTTP_THREADS: usize = 2;
 
-/// Threads of the serving's own, let go of without waiting for them
-/// wherever the serving ends: those requests are taken on, and those that
-/// parts are answered on.
+/// Threads of the serving's own, ended wherever the serving ends: those
+/// requests are taken on, and those that parts are answered on.
 struct Side(Option<tokio::runtime::Runtime>);
+
+impl Side {
+    /// End them, and wait for it no longer than `within`.
+    fn end(&mut self, within: Duration) {
+        if let Some(threads) = self.0.take() {
+            crate::joined::end(threads, within);
+        }
+    }
+}
 
 impl Drop for Side {
     fn drop(&mut self) {
-        if let Some(threads) = self.0.take() {
-            threads.shutdown_background();
-        }
+        self.end(crate::joined::WITHIN);
     }
 }
 
@@ -2922,34 +2929,41 @@ async fn serve_and_say(endpoint: Arc<Endpoint>, listen: SocketAddr, bound: Optio
     }
     // A question is parsed here too, to see what a token may ask.
     let http = tokio::runtime::Builder::new_multi_thread().worker_threads(HTTP_THREADS).thread_name("siglake-http").thread_stack_size(crate::chains::STACK_BYTES).enable_all().build()?;
-    let http = Side(Some(http));
+    let mut http = Side(Some(http));
     let _ = endpoint.taking.set(http.0.as_ref().expect("the threads").handle().clone());
     let engine = endpoint.engine.clone();
     let home = tokio::runtime::Handle::current();
-    let parts = match endpoint.peers.get() {
+    let mut parts = match endpoint.peers.get() {
         Some(_) => {
             let threads = *endpoint.parts_threads.get_or_init(|| crate::home::threads_for(None, home.metrics().num_workers()));
             Some(Side(Some(crate::home::for_parts(threads, home)?)))
         }
         None => None,
     };
-    let _parts_looked = parts.as_ref().and_then(|parts| parts.0.as_ref()).map(|parts| {
+    let parts_looked = parts.as_ref().and_then(|parts| parts.0.as_ref()).map(|parts| {
         let _ = endpoint.parts_on.set(parts.handle().clone());
         // None to spare, and never a reason to start the reader again: its own askers are answered.
         endpoint.parts_at_work.told(Threads { spare: 0, unwell: 0 });
         let engine = endpoint.engine.clone();
         endpoint.parts_at_work.begin(parts.handle().clone(), http.0.as_ref().expect("the threads").handle(), move |text| engine.workspaces_asked(text).unwrap_or_default())
     });
-    let _looked = endpoint.at_work.begin(tokio::runtime::Handle::current(), http.0.as_ref().expect("the threads").handle(), move |text| workspaces_named(&engine, text));
+    let looked = endpoint.at_work.begin(tokio::runtime::Handle::current(), http.0.as_ref().expect("the threads").handle(), move |text| workspaces_named(&engine, text));
     let taking = http.0.as_ref().expect("the threads").spawn(take(endpoint, listen, bound));
-    taking.await?
+    let told = taking.await??;
+    drop((looked, parts_looked));
+    // The time it may take to end is the answers', and what they leave of it.
+    for side in std::iter::once(&mut http).chain(&mut parts) {
+        side.end(LEAVE.saturating_sub(told.elapsed()).min(crate::joined::WITHIN));
+    }
+    Ok(())
 }
 
 /// Take connections on `listen` and answer what is asked on them, on the
-/// threads this is begun on, until the process is told to end. A
-/// connection is taken one way only ([`listening::Listening::accepted`]),
-/// and one that cannot be taken does not end this.
-async fn take(endpoint: Arc<Endpoint>, listen: SocketAddr, bound: Option<tokio::sync::oneshot::Sender<SocketAddr>>) -> Result<()> {
+/// threads this is begun on, until the process is told to end, and say when
+/// it was. A connection is taken one way only
+/// ([`listening::Listening::accepted`]), and one that cannot be taken does
+/// not end this.
+async fn take(endpoint: Arc<Endpoint>, listen: SocketAddr, bound: Option<tokio::sync::oneshot::Sender<SocketAddr>>) -> Result<Instant> {
     let mut listening = listening::Listening::on(listen).await?;
     eprintln!("siglake-query listening on {}", listening.at()?);
     // Whether that is loopback only is told from the address itself, as
@@ -2993,11 +3007,12 @@ async fn take(endpoint: Arc<Endpoint>, listen: SocketAddr, bound: Option<tokio::
     // No more connections are taken; each open one is closed once the
     // answer it waits for has been sent.
     drop(listening);
+    let told = Instant::now();
     eprintln!("siglake-query told to end with {} questions under way", served.all_under_way());
     if tokio::time::timeout(LEAVE, open.shutdown()).await.is_err() {
         eprintln!("siglake-query ends with {} questions under way after {} s", served.all_under_way(), LEAVE.as_secs());
     }
-    Ok(())
+    Ok(told)
 }
 
 #[cfg(test)]
@@ -4459,7 +4474,7 @@ mod tests {
         drop(held);
         drop(other.block_on(waiting).unwrap().expect("room for the one that waited"));
         assert_eq!(room.free_and_waiting(), (room.most(), 0));
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     /// The threads taken by [`every_thread_taken`], given back when this is
@@ -4514,6 +4529,35 @@ mod tests {
         Taken(taken)
     }
 
+    /// A reader let go of while every thread of its long questions is at
+    /// work is gone when their end has been waited for as long as it is,
+    /// and not when they end; and one whose threads have nothing to do does
+    /// not wait for as long. Its last holder may be a thread of a runtime.
+    #[test]
+    fn a_reader_is_gone_in_its_time_with_every_long_thread_at_work() {
+        let settings = crate::lanes::Settings { long_bytes: 1, threads: 2, ..Default::default() };
+        let engine = || Engine::with_catalog(&[], &crate::Options { lanes: settings.clone(), io_threads: 1, ..crate::Options::default() }, None).unwrap();
+        let let_go = |engine: Engine| {
+            let holds = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+            holds.block_on(async {
+                tokio::spawn(async move {
+                    let began = Instant::now();
+                    drop(engine);
+                    began.elapsed()
+                })
+                .await
+                .unwrap()
+            })
+        };
+        let at_work = engine();
+        let taken = every_thread_of(at_work.lanes().threads().unwrap(), 2);
+        let took = let_go(at_work);
+        assert!(took >= crate::joined::WITHIN && took < crate::joined::WITHIN * 5, "{took:?}");
+        drop(taken);
+        let took = let_go(engine());
+        assert!(took < crate::joined::WITHIN, "{took:?}");
+    }
+
     /// What is sent back to `request` on a connection of its own, to its end.
     pub(super) fn over_the_wire(at: SocketAddr, request: String) -> String {
         use std::io::{Read, Write};
@@ -4558,7 +4602,7 @@ mod tests {
         drop(taken);
         let first = first.join().unwrap();
         assert!(first.starts_with("HTTP/1.1 200") && first.contains(r#""seven":7"#), "{first}");
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     pub(super) fn under_way(at: SocketAddr, questions: u64) -> bool {
@@ -4586,7 +4630,7 @@ mod tests {
         }
         let metrics = over_the_wire(at, get("/metrics"));
         assert!(metrics.contains("siglake_query_questions 3\n") && metrics.contains("siglake_query_questions_failed 3\n"), "{metrics}");
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     #[test]
@@ -4616,7 +4660,7 @@ mod tests {
         }
         // Said once, by the threads that take requests.
         assert!(over_the_wire(at, get("/metrics")).contains("siglake_query_questions_out_of_time 1\n"));
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     #[test]
@@ -4656,7 +4700,7 @@ mod tests {
         let metrics = over_the_wire(at, get("/metrics"));
         let asked = asked.len();
         assert!(metrics.contains(&format!("siglake_query_questions {asked}\n")) && metrics.contains(&format!("siglake_query_questions_failed {asked}\n")) && metrics.contains("siglake_query_questions_out_of_time 0\n"), "{metrics}");
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     /// And that is an end at which the reader lets go of what it holds
@@ -4693,7 +4737,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!((settle::done(&engine) - before, settle::held(&engine)), (1, 0));
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     #[test]
@@ -4757,7 +4801,7 @@ mod tests {
         // Neither was a question out of memory; one was out of time.
         let metrics = over_the_wire(at, get("/metrics"));
         assert!(metrics.contains("siglake_query_questions 2\n") && metrics.contains("siglake_query_questions_failed 2\n") && metrics.contains("siglake_query_questions_out_of_memory 0\n") && metrics.contains("siglake_query_questions_out_of_time 1\n"), "{metrics}");
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     /// A question asked of the server that reads a table, let go of by
@@ -4914,7 +4958,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(engine.reads.scans_reads_with_a_turn(), 0, "{named}");
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4996,7 +5040,7 @@ mod tests {
             wrong.push(format!("the counts: {}", metrics.lines().filter(|line| line.starts_with("siglake_query_questions") && !line.contains("seconds")).collect::<Vec<_>>().join(", ")));
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     #[test]
@@ -5063,7 +5107,7 @@ mod tests {
             wrong.push(format!("its asker went before it was told: ended, failed, out of memory {:?}, where {before} were out of memory before it", counts()));
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     /// A failure known in the moment the question's time is over: whoever
@@ -5311,7 +5355,7 @@ mod tests {
         asker.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         std::io::Read::read_to_string(&mut asker, &mut reply).unwrap();
         assert!(reply.starts_with("HTTP/1.1 200") && run() == 3, "{reply}");
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5617,7 +5661,7 @@ mod tests {
         let metrics = over_the_wire(at, get("/metrics"));
         let asked = forms.len();
         assert!(metrics.contains(&format!("siglake_query_questions_failed {asked}\n")) && metrics.contains(&format!("siglake_query_questions {}\n", asked * 2)), "{metrics}");
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     #[test]
@@ -5667,7 +5711,7 @@ mod tests {
         });
         let metrics = over_the_wire(at, get("/metrics"));
         assert!(metrics.contains("siglake_query_questions_out_of_time 2\n") && metrics.contains("siglake_query_questions 3\n") && metrics.contains("siglake_query_questions_failed 2\n"), "{metrics}");
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
     }
 
     #[test]

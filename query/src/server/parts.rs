@@ -392,7 +392,7 @@ fn whoever_says_again_what_a_peer_said_is_told_nothing_and_has_nothing_read() {
         assert!(told_on(&mut sent(at, head.as_bytes())).starts_with("HTTP/1.1 403"), "{head}");
         assert!(began.elapsed() < super::COMES_WITHIN, "it was waited for");
     }
-    questions.shutdown_timeout(Duration::from_secs(5));
+    crate::joined::end(questions, Duration::from_secs(5));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -946,7 +946,7 @@ fn a_part_out_of_time_is_a_question_that_failed_however_late_its_reading_ends() 
         if reply.starts_with(b"HTTP/1.1 504") {
             drop(asker);
             *peer.reading_waits.lock().unwrap() = None;
-            questions.shutdown_timeout(Duration::from_secs(2));
+            crate::joined::end(questions, Duration::from_secs(2));
             std::fs::remove_dir_all(&dir).unwrap();
             assert!(trial < 9, "the part's reply did not begin within its time, ten times over");
             continue;
@@ -969,7 +969,7 @@ fn a_part_out_of_time_is_a_question_that_failed_however_late_its_reading_ends() 
         drop(taken);
         assert_eq!(test.block_on(ended_and_failed(&peer, 1)), (1, 1));
         *peer.reading_waits.lock().unwrap() = None;
-        questions.shutdown_timeout(Duration::from_secs(2));
+        crate::joined::end(questions, Duration::from_secs(2));
         std::fs::remove_dir_all(&dir).unwrap();
         if in_time {
             break;
@@ -1478,7 +1478,7 @@ fn a_part_whose_asker_went_while_its_reply_came_gives_back_every_place_it_had() 
     test.block_on(places_free(&reader));
     assert_eq!(places(&reader), (0, 0));
     assert_eq!((metric(&reader, "siglake_query_questions"), metric(&reader, "siglake_query_questions_failed"), metric(&reader, "siglake_query_questions_refused")), (2, 0, 1));
-    questions.shutdown_timeout(Duration::from_secs(2));
+    crate::joined::end(questions, Duration::from_secs(2));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1666,7 +1666,7 @@ fn a_request_for_a_part_is_refused_by_its_length_before_any_of_it_is_read() {
     comes_to(&asked, "siglake_query_peer_requests_bytes", most as u64);
     drop(waits);
     comes_to(&asked, "siglake_query_peer_requests_bytes", 0);
-    questions.shutdown_timeout(Duration::from_secs(5));
+    crate::joined::end(questions, Duration::from_secs(5));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1716,7 +1716,7 @@ fn requests_for_parts_that_are_coming_hold_no_more_than_they_may() {
     assert!(own.starts_with("HTTP/1.1 200"), "{own}");
     drop(coming);
     comes_to(&asked, bytes, 0);
-    questions.shutdown_timeout(Duration::from_secs(5));
+    crate::joined::end(questions, Duration::from_secs(5));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1763,7 +1763,7 @@ fn a_request_for_a_part_has_a_time_to_come_in() {
     cut.shutdown(std::net::Shutdown::Write).unwrap();
     comes_to(&asked, "siglake_query_peer_requests_bytes", 0);
     assert_eq!((metric(&asked, r#"siglake_query_peer_requests_refused{why="ended"}"#), metric(&asked, r#"siglake_query_peer_requests_refused{why="late"}"#)), (1, 1));
-    questions.shutdown_timeout(Duration::from_secs(5));
+    crate::joined::end(questions, Duration::from_secs(5));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1815,7 +1815,7 @@ fn parts_that_do_not_give_their_threads_back_take_none_of_the_readers_own_askers
             assert!(said.lines().any(|said| said == line), "{line} in {said}");
         }
         holds.0.let_go.store(true, std::sync::atomic::Ordering::SeqCst);
-        questions.shutdown_timeout(Duration::from_secs(5));
+        crate::joined::end(questions, Duration::from_secs(5));
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -1877,7 +1877,7 @@ fn a_reader_whose_own_threads_are_all_held_does_not_say_that_it_is_there() {
     opens.take(b"200", &unchunked(&reply[head + 4..]), &mut plain).unwrap();
     assert!(came_of(&plain).unwrap().rows() > 0);
     assert!(takes_parts().starts_with("HTTP/1.1 200"));
-    questions.shutdown_timeout(Duration::from_secs(5));
+    crate::joined::end(questions, Duration::from_secs(5));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

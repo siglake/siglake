@@ -167,6 +167,15 @@
   shorter range, which was refused as well. It is told now that the reader is
   full, and to ask again later. The status (507) and the kind (`memory`) are
   what they were.
+- **The reader's threads are joined when they end.** A few were let go of just
+  as they ended, which the C library of some systems (glibc 2.34) can crash at:
+  those that take requests and those that answer other readers' parts, as a
+  reader exits; the one that has the allocator give memory back; and the
+  threads of long questions (`--long-threads`) and of reads (`--io-threads`)
+  of a reader that ends without having served. A reader that is told to end
+  still does so within the 30 seconds it gives the answers under way: for its
+  threads it waits two seconds at the most, out of those, and not at all for
+  those of long questions.
 - **Said in the documents and in the help**: that `--ingest-memory-mb` is half
   of the memory at the least, and a target that merges wait ten seconds for and
   no longer; six of the reader's metrics by their whole names, one of which

@@ -149,7 +149,7 @@ mod tests {
         // A panic of the work is the panic of whoever asked for it.
         let panicked = parts.block_on(async { tokio::spawn(at_home(async { panic!("a fault") })).await });
         assert!(panicked.is_err_and(|ended| ended.is_panic()));
-        home.shutdown_background();
+        crate::joined::end(home, crate::joined::WITHIN);
         // And where home has ended, whoever asks is told so.
         assert!(parts.block_on(async { tokio::spawn(at_home(async {})).await.unwrap() }).is_err());
     }

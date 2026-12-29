@@ -73,7 +73,7 @@ pub fn read() -> (u64, Duration) {
     let (next, read) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16).min(pieces.len().max(1));
     std::thread::scope(|scope| {
-        for _ in 0..threads {
+        let reading = (0..threads).map(|_| {
             scope.spawn(|| {
                 let mut buffer = vec![0u8; 1 << 20];
                 while let Some((file, start, end)) = pieces.get(next.fetch_add(1, Relaxed)) {
@@ -89,7 +89,13 @@ pub fn read() -> (u64, Duration) {
                         }
                     }
                 }
-            });
+            })
+        });
+        // Each is joined, and none let go of as it ends ([`crate::joined`]).
+        for thread in reading.collect::<Vec<_>>() {
+            if let Err(panicked) = thread.join() {
+                std::panic::resume_unwind(panicked);
+            }
         }
     });
     (read.load(Relaxed) as u64, started.elapsed())

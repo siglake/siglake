@@ -242,9 +242,26 @@ struct Seen {
     /// go of.
     asked: Option<Instant>,
     let_go: Option<Instant>,
+    /// The thread the allocator was asked on last.
+    back: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Seen {
+    fn drop(&mut self) {
+        self.join();
+    }
 }
 
 impl Seen {
+    /// Wait for that thread to be over, which it is but for its end where
+    /// [`Watch::giving`] says so: one let go of as it ends may be detached
+    /// when it is gone ([`crate::joined`]).
+    fn join(&mut self) {
+        if let Some(back) = self.back.take() {
+            let _ = back.join();
+        }
+    }
+
     /// What the process will hold `ahead` of `now`, when it holds `held`: what
     /// it holds, where it did not grow all of [`PACE`] through.
     fn ahead(&mut self, now: Instant, held: u64, ahead: Duration) -> u64 {
@@ -396,11 +413,15 @@ impl Watch {
         }
         self.giving.store(true, SeqCst);
         let (give, giving) = (self.give.clone(), self.giving.clone());
-        let given = std::thread::Builder::new().name("memory-back".into()).spawn(move || {
-            give(kept);
-            giving.store(false, SeqCst);
-        });
-        if given.is_err() {
+        seen.join();
+        seen.back = std::thread::Builder::new()
+            .name("memory-back".into())
+            .spawn(move || {
+                give(kept);
+                giving.store(false, SeqCst);
+            })
+            .ok();
+        if seen.back.is_none() {
             self.giving.store(false, SeqCst);
         }
     }
