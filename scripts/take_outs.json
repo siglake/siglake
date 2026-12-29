@@ -145,6 +145,27 @@
     ]
   },
   {
+    "name": "a-directory-is-removed-by-a-name-that-may-be-empty",
+    "file": "scripts/tables_latency.sh",
+    "by": "run: scripts/removals_check.py",
+    "old": "rm -rf \"/data/wal-${L:?}\"",
+    "new": "rm -rf \"/data/wal-$L\""
+  },
+  {
+    "name": "a-file-is-removed-by-a-name-that-may-be-empty",
+    "file": "scripts/keys_merge_check.sh",
+    "by": "run: scripts/removals_check.py",
+    "old": "rm -f \"${R:?}/keys-merge.${L:?}.stats.jsonl\"",
+    "new": "rm -f \"${R:?}/keys-merge.${L}.stats.jsonl\""
+  },
+  {
+    "name": "a-table-is-removed-from-the-store-by-a-name-that-may-be-empty",
+    "file": "scripts/commit_age.sh",
+    "by": "run: scripts/removals_check.py",
+    "old": "aws s3 rm --recursive --only-show-errors \"${T:?}/\"",
+    "new": "aws s3 rm --recursive --only-show-errors \"$T/\""
+  },
+  {
     "name": "a-writer-takes-a-short-list",
     "file": "src/iceberg.rs",
     "by": "core: a_manifest_list_or_a_manifest",

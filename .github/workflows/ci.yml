@@ -111,6 +111,12 @@ jobs:
         # every answer set beside one worked out from the records as they were sent. No network and no
         # cloud; its part with a catalog has the Postgres the tests had. About a minute, ended after ten.
         run: scripts/in_time.py --secs 600 scripts/end_to_end.py
+      - name: Every removal in the scripts is guarded
+        # An rm of a path with a value in it removes more than it was written for where the value is empty:
+        # scripts/removals_check.py has the rule and names file and line of what does not keep to it. It reads
+        # the scripts and needs nothing built, takes a second, and is made whatever became of the steps before.
+        if: always()
+        run: scripts/removals_check.py
       - name: Every take-out finds its text
         # A take-out is a change of the product that a test is there to catch (scripts/take_outs.json). None is
         # tried here, which takes hours: this says at once which of them a change has moved. It is the last
