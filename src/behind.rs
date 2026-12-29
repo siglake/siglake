@@ -517,6 +517,30 @@ mod tests {
         }
     }
 
+    /// What another writer left behind, which this server merges for it, is
+    /// not looked at for whether the rows of a table's own senders have come
+    /// down: neither do those senders have the time again for a merge of the
+    /// other's files, nor are they told to send again while their own come down
+    /// and more of the other's fall due.
+    #[test]
+    fn the_rows_another_writer_left_say_nothing_of_whether_a_tables_own_come_down() {
+        let after = Duration::from_secs(600);
+        let begun = Instant::now();
+        let refused = |own: &dyn Fn(u64) -> u64, left: &dyn Fn(u64) -> u64| {
+            let behind = Behind::new("s3://bucket/logs".into(), By::Server(4), 0, Refusal { from: 4000, after }, Arc::new(Metrics::default()));
+            behind.look(0, 0, begun);
+            (10..=3010).step_by(100).find(|&secs| {
+                behind.look(own(secs) + left(secs), left(secs), begun + Duration::from_secs(secs));
+                behind.refuses()
+            })
+        };
+        // Their own do not come down, and the other's do with every look.
+        assert_eq!(refused(&|_| 5000, &|secs| 9000 - secs), Some(610));
+        // Their own do, and more of the other's fall due than of theirs are
+        // merged.
+        assert_eq!(refused(&|secs| 9000 - secs, &|secs| 2 * secs), None);
+    }
+
     /// What waited in a table before its server was started is not held
     /// against its senders, as long as it grows no more: where it is more than
     /// twice what may wait. Less is what a server leaves that refused them,

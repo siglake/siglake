@@ -3045,5 +3045,12 @@
     "by": "core: a_stall_that_is_over_has_the_senders_taken_again_before_fewer_rows_wait",
     "old": "Some(low) if own_owed >= low.0 => low,",
     "new": "Some(low) => low,"
+  },
+  {
+    "name": "what-another-writer-left-counts-for-whether-a-tables-own-rows-come-down",
+    "file": "src/behind.rs",
+    "by": "core: the_rows_another_writer_left_say_nothing_of_whether_a_tables_own_come_down",
+    "old": "let Rows { own_waiting, own_owed, .. } = rows;",
+    "new": "let Rows { own_waiting, owed: own_owed, .. } = rows;"
   }
 ]
