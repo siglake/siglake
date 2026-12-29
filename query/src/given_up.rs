@@ -452,6 +452,31 @@ mod tests {
         }
     }
 
+    /// The thread that has the allocator give back is kept, and waited for:
+    /// before the next one is begun, and at the watch's end.
+    #[test]
+    fn the_thread_that_has_the_allocator_give_back_is_over_when_the_next_is_begun_and_at_the_end() {
+        let ended = Arc::new(AtomicUsize::new(0));
+        let slow = || {
+            let ended = ended.clone();
+            Some(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                ended.fetch_add(1, SeqCst);
+            }))
+        };
+        let (watch, _, asked) = watch(0);
+        let mut seen = Seen::default();
+        seen.back = slow();
+        watch.give(&mut seen, Instant::now(), false);
+        assert_eq!(ended.load(SeqCst), 1);
+        given(&watch);
+        assert!(seen.back.is_some() && asked[0].load(SeqCst) == 1);
+        seen.join();
+        seen.back = slow();
+        drop(seen);
+        assert_eq!(ended.load(SeqCst), 2);
+    }
+
     #[test]
     fn past_the_mark_the_question_that_holds_the_most_is_given_up_and_no_more_than_must_be() {
         let (watch, held, asked) = watch(0);

@@ -50,6 +50,7 @@ pub(crate) fn end(runtime: Runtime, within: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::sync::Arc;
     use std::time::Instant;
@@ -66,6 +67,25 @@ mod tests {
 
     /// Longer than any of it takes on a machine that does it at all.
     const LONG: Duration = Duration::from_secs(60);
+
+    /// A runtime is ended by [`end`] and by no means of tokio's own wherever
+    /// the reader ends one, or its tests do. What the other means do is seen
+    /// by nothing but a crash once in a while: the sources are read for it.
+    #[test]
+    fn no_other_file_ends_a_runtime_by_its_own_means() {
+        let home = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (mut left, mut read) = (vec![home.join("src"), home.join("tests")], 0);
+        while let Some(path) = left.pop() {
+            if path.is_dir() {
+                left.extend(std::fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().path()));
+            } else if path.extension().is_some_and(|kind| kind == "rs") && path != home.join("src/joined.rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                assert!(!["shutdown_background", "shutdown_timeout"].iter().any(|means| text.contains(means)), "{} ends a runtime by its own means, and not by joined::end or by dropping it", path.display());
+                read += 1;
+            }
+        }
+        assert!(read > 40, "{read} files");
+    }
 
     #[test]
     fn the_threads_of_a_runtime_that_is_ended_are_over_when_it_is_said() {

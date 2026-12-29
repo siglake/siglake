@@ -2958,5 +2958,19 @@
     "by": "run: scripts/removals_check.py",
     "old": "in (\"$\", \"`\") else 2",
     "new": "!= \"\\n\" else 2"
+  },
+  {
+    "name": "the-threads-that-read-are-let-go-of-as-they-end",
+    "file": "query/src/lib.rs",
+    "by": "reader: no_other_file_ends_a_runtime_by_its_own_means",
+    "old": "            joined::end(io, joined::WITHIN);\n",
+    "new": "            io.shutdown_background();\n"
+  },
+  {
+    "name": "the-thread-that-has-the-allocator-give-back-is-let-go-of",
+    "file": "query/src/given_up.rs",
+    "by": "reader: the_thread_that_has_the_allocator_give_back_is_over_when_the_next_is_begun_and_at_the_end",
+    "old": "            let _ = back.join();\n",
+    "new": "            drop(back);\n"
   }
 ]
