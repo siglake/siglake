@@ -2902,5 +2902,19 @@
       "                return false;"
     ],
     "new": "                return false;"
+  },
+  {
+    "name": "a-table-whose-files-could-not-be-listed-is-planned-at-every-turn",
+    "file": "src/merger.rs",
+    "by": "core: a_table_whose_files_could_not_be_listed_is_planned_again",
+    "old": "self.retry = Some(Instant::now() + UNLISTED);",
+    "new": "self.retry = Some(Instant::now());"
+  },
+  {
+    "name": "a-refusal-says-nothing-of-merges-that-fail",
+    "file": "src/behind.rs",
+    "by": "core: the_senders_of_a_table_far_behind_are_told_to_send_again_until_fewer_rows_wait",
+    "old": "If merges of the table fail, the lines before this one say why, and it takes no more until they go through. If that",
+    "new": "If that"
   }
 ]

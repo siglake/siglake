@@ -2250,7 +2250,8 @@ mod tests {
 
     /// A table whose files could not be listed is planned again without a
     /// commit or a merge that ends: there may be neither, in a table whose
-    /// senders are told to send again.
+    /// senders are told to send again. And not before its time: the store is
+    /// not asked for the same again at every turn.
     #[tokio::test]
     async fn a_table_whose_files_could_not_be_listed_is_planned_again() {
         use object_store::ObjectStoreExt as _;
@@ -2267,8 +2268,9 @@ mod tests {
         let bytes = store.store.get(&away).await.unwrap().bytes().await.unwrap();
         store.store.delete(&away).await.unwrap();
         for _ in 0..2 {
+            let begun = Instant::now();
             merger.plan(&mut table).await;
-            assert!(merger.idle() && merger.retry.is_some());
+            assert!(merger.idle() && merger.retry.is_some_and(|at| at >= begun + UNLISTED));
             tokio::time::sleep(UNLISTED).await;
             assert!(merger.due_again());
         }

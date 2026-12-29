@@ -321,7 +321,7 @@ mod tests {
         let figures = || (metrics.tables_behind.load(Relaxed), metrics.tables_refused_behind.load(Relaxed));
         assert_eq!((behind.look(10, 0, at(0)), behind.look(3999, 0, at(1)), behind.refuses(), figures()), (None, None, false, (0, 0)));
         let said = behind.look(4000, 0, at(2)).expect("nothing is said");
-        assert!(["requests for s3://bucket/logs are told to send again (429) while 4000 rows or more wait", "4000 now", "--merge-old-refuse-rows 4000", "--merge-old-jobs, 4 now"].iter().all(|part| said.contains(part)), "{said}");
+        assert!(["requests for s3://bucket/logs are told to send again (429) while 4000 rows or more wait", "4000 now", "--merge-old-refuse-rows 4000", "If merges of the table fail, the lines before this one say why, and it takes no more until they go through", "--merge-old-jobs, 4 now"].iter().all(|part| said.contains(part)), "{said}");
         assert_eq!((behind.refuses(), figures()), (true, (1, 1)));
         for secs in 3..1000 {
             let waiting = if secs % 2 == 0 { 4100 } else { 3900 };
