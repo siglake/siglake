@@ -431,7 +431,9 @@ has a request for a table in which so many rows wait for the merges of its old
 files, and have not come down for ten minutes, wait as for room, and then
 refuses it with 429 and `Retry-After: 5`, until they do. That may take minutes
 or hours, and as long as merges of the table fail it does not end; a sender is
-to keep what it has for as long, or loses it ("Is my server keeping up" in
+to keep what it has for as long, or loses it: the OpenTelemetry Collector's
+exporters try for 300 seconds unless told otherwise (`max_elapsed_time` under
+`retry_on_failure`; "Is my server keeping up" in
 [running.md](running.md#is-my-server-keeping-up)).
 
 It is 429 and not 503 because the server is well and is asking its senders

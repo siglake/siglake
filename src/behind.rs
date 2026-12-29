@@ -267,11 +267,14 @@ impl Behind {
     /// its senders told so from a tenth of them more on than the fewest it
     /// has been owed since: a server that is put in the place of one that let
     /// any number wait takes rows as it did, as long as it brings that number
-    /// down. One that refused its senders does not find so many when it is
-    /// started again, but that many and what was at work or came meanwhile.
-    /// Those are taken not to have come down for as long already, and its
+    /// down. One that refused its senders finds that many when it is started
+    /// again, and what was at work or came in one such time. Up to twice that
+    /// many are taken not to have come down for as long already, and its
     /// senders are told so until fewer wait: given the time anew by each
-    /// start, they would be more with each by what comes in it.
+    /// start, they would be more with each by what comes in it. Where more
+    /// comes in it than [`Refusal::from`], beyond what is merged, that server
+    /// finds more than twice as many too and is given the time by each start:
+    /// over starts there is no bound then.
     fn refused_from(&self, now: &mut Now, rows: Rows, at: Instant) -> Option<u64> {
         #[cfg(test)]
         self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -543,8 +546,9 @@ mod tests {
 
     /// What waited in a table before its server was started is not held
     /// against its senders, as long as it grows no more: where it is more than
-    /// twice what may wait. Less is what a server leaves that refused them,
-    /// and one that is started again and again takes no more each time.
+    /// twice what may wait. Less is what a server leaves that refused them
+    /// as soon as that many did, and one that is started again and again takes
+    /// no more each time.
     #[test]
     fn what_a_start_finds_waiting_is_not_held_against_the_tables_senders() {
         let behind = Behind::new("s3://bucket/logs".into(), By::Server(4), 1000, at_once(4000), Arc::new(Metrics::default()));

@@ -29,18 +29,30 @@
   one table wait for merges of old files and folds, and none of those has
   brought them down for ten minutes (`--merge-old-refuse-after-secs`), the
   table's requests wait as they do for room and are then told to send again
-  (429 with `Retry-After`, `UNAVAILABLE` over gRPC) until one does or fewer
-  wait. It is for a server that may be sent more than it can do the work of for
-  hours, from senders that can keep what they have for as long: what it puts
-  off then is the setting and what comes in those ten minutes, where otherwise
-  it grows for as long as the rows come. Many rows that fall due at one moment,
-  as a whole day's do when a row comes that is dated ahead, come down with
-  every merge, and nobody is told to send again for them while they do. Nothing
-  of such a request is taken and nothing acknowledged is lost, and the server's
-  other tables are taken rows for as ever. But a sender that gives up after a
-  time of its own, or has room for so much and no more, drops what it holds
-  when a refusal outlasts that. `siglake_refused_behind` counts the requests,
-  and `siglake_tables_refused_behind` the tables. A server started with
+  (429 with `Retry-After`, `UNAVAILABLE` over gRPC) until fewer are yet to be
+  merged than at any time since as many wait, or fewer wait than the setting. A
+  merge that ends does not lift it by itself: all that came in those ten
+  minutes beyond what was merged has to be merged, or be at work, first. It is
+  for a server that may be sent more than it can do the work of for hours, from
+  senders that can keep what they have for as long: what it puts off then is
+  the setting and what comes in those ten minutes, where otherwise it grows for
+  as long as the rows come. Many rows that fall due at one moment, as a whole
+  day's do when a row comes that is dated ahead, come down with every merge,
+  and nobody is told to send again for them while they do. Nothing of such a
+  request is taken and nothing acknowledged is lost, and the server's other
+  tables are taken rows for as ever. But a sender that gives up after a time of
+  its own, or has room for so much and no more, drops what it holds when a
+  refusal outlasts that. The OpenTelemetry Collector's exporters give up after
+  300 seconds unless they are told otherwise (`max_elapsed_time` under
+  `retry_on_failure`), and by reckoning one refusal lasts from under a minute
+  to eight, by how fast the server merges without the ingest, and longer where
+  merges fail. Fewer seconds are more refusals and shorter ones, for the same
+  part of the time; the guide has figures. The ten minutes have been in one
+  load, of 3,000,000,000 rows with the setting at 200,000,000 and the
+  catching-up below turned off: the table was refused once, for 31 seconds,
+  when 642,600,000 rows waited, and every row was in it once.
+  `siglake_refused_behind` counts the requests, and
+  `siglake_tables_refused_behind` the tables. A server started with
   `--compactor` does not know what waits for its compactor and refuses nothing
   for it.
 
@@ -50,7 +62,10 @@
     and up to twice as many, has its requests refused at once and until fewer
     wait, also where they fell due at one moment and are being merged. The
     server has no record of whether they were coming down before it was
-    started.
+    started. A named table that was closed for want of requests
+    (`--table-idle-secs`, 300 s) or to make room for another (`--max-tables`)
+    is opened so by its next request: closed while a day's rows were being
+    merged, it is refused from there on until fewer wait than the setting.
   - As many rows that fall due before the last that did so are merged are
     measured by the fewest there were in between, and refused where the merges
     do not come to that within the ten minutes.
@@ -58,18 +73,27 @@
     busy machine, is a table whose rows do not come down. Give more seconds
     there.
   - What a server finds waiting when it starts is not held against its senders
-    where it is more than twice the setting, as an earlier release may have
-    left it: the table is taken rows for until a tenth of the setting more wait
-    than the fewest since, and have for ten minutes. Nothing is kept of that
-    between starts, so each start that finds as many, with nothing merged since
-    the last, takes in as much again.
+    where it is more than twice the setting: the table is taken rows for until
+    a tenth of the setting more wait than the fewest since, and have for ten
+    minutes. An earlier release may have left so many, and so does this one
+    where more comes in the ten minutes, beyond what is merged, than the
+    setting is. Nothing is kept of that between starts, so each start that
+    finds as many, with nothing merged since the last, takes in as much again,
+    and over starts there is then no bound. By reckoning, at a setting of
+    500,000,000 and with 880,000 rows a second more than are merged,
+    7,400,000,000 wait when a server that is started again each time it refuses
+    has been so twelve times; at 2,000,000,000 it is 2,530,000,000 each time.
+    Give a setting well above what comes in that time.
   - The tables of a server do not take turns for the memory of their merges.
     Where there is memory for one at a time, as in 8 GiB, a table whose
     requests are refused waits while another's merges are made one after
     another, and begins its own only if it looks, once in a commit interval, in
     the moment between two of them. By reckoning, and not by a run, that is a
     quarter of an hour in the mean, for as long as the other table has some
-    due.
+    due. And a table can be refused for no other reason: where many rows of two
+    tables fall due together, the second's may wait until all of the first's
+    are merged, and its requests are refused once the ten minutes are over,
+    though the server merges all the while.
   - A fold that waits for the scratch disk to have room, or for its part of
     what folds may put by, keeps its place among the merges meanwhile, and what
     it was given of their memory: as many fewer of the merges that a refused
