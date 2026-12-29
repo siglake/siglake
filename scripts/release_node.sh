@@ -15,7 +15,10 @@
 #   3. the programs say the version and the commit, and siglake has the
 #      commands that ask a reader
 #   4. the image built from the same checkout, its programs compiled by
-#      the compiler the checkout names (rust-toolchain.toml)
+#      the compiler the checkout names (rust-toolchain.toml), and the two
+#      programs taken out of it into a tarball: the image and the tarball
+#      each with the licence and the notices of the crates built in
+#      (scripts/licences_check.sh)
 #   5. every program run from the image, all three kinds through one server,
 #      each table counted (scripts/image_check.sh)
 #   6. the image pushed to the registry under the version and this
@@ -104,10 +107,12 @@ sudo docker run --rm "siglake:$V" query --help 2> /dev/null | grep -q -- "--list
 sudo docker run --rm "siglake:$V" sql --help 2> /dev/null | grep -q -- "--endpoint" || fail "the image's siglake has no sql"
 # The two programs as the image holds them: each names its compiler, which
 # is to be the one the tests above were built by. They are put in the store
-# in step 6, for a machine without containers.
-mkdir -p "$OUT/bin"
+# in step 6, for a machine without containers, with what the image holds of
+# licences.
+mkdir -p "$OUT/bin/siglake-licenses"
 CID="$(sudo docker create "siglake:$V")"
 sudo docker cp "$CID:/usr/local/bin/siglake" "$OUT/bin/siglake" && sudo docker cp "$CID:/usr/local/bin/siglake-query" "$OUT/bin/siglake-query" || fail "the programs could not be taken out of the image"
+sudo docker cp "$CID:/usr/share/doc/siglake/." "$OUT/bin/siglake-licenses" || fail "the image has no licence"
 sudo docker rm "$CID" > /dev/null
 sudo chown -R "$(id -u):$(id -g)" "$OUT/bin"
 RUSTC="$(rustc --version)"
@@ -116,6 +121,10 @@ for program in siglake siglake-query; do
   readelf -p .comment "$OUT/bin/$program" | grep -qF "rustc version ${RUSTC#rustc }" || fail "the image's $program was not compiled by $RUSTC"
 done
 echo "compiled by $RUSTC, the tests and the image alike"
+TAR="siglake-$V-linux-$ARCH.tar.gz"
+tar --owner=0 --group=0 --numeric-owner -C "$OUT/bin" -czf "$OUT/$TAR" siglake siglake-query siglake-licenses || fail "no tarball of the programs"
+( cd "$OUT" && sha256sum "$TAR" > "$TAR.sha256" )
+scripts/licences_check.sh "$OUT/bin/siglake-licenses" "$OUT/$TAR" || fail "the image or its tarball lacks a licence"
 
 step "5. every program from the image, end to end"
 # A name a workspace may have, and a new one for each try.
@@ -130,9 +139,6 @@ sudo docker tag "siglake:$V" "$IMAGE:$V-$ARCH"
 sudo docker push "$IMAGE:$V-$ARCH" > "$OUT/image-push.log" 2>&1 || fail "the push, see $OUT/image-push.log"
 DIGEST="$(sudo docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$V-$ARCH")"
 # The two programs as the image holds them, for a machine without containers.
-TAR="siglake-$V-linux-$ARCH.tar.gz"
-tar --owner=0 --group=0 --numeric-owner -C "$OUT/bin" -czf "$OUT/$TAR" siglake siglake-query
-( cd "$OUT" && sha256sum "$TAR" > "$TAR.sha256" )
 aws s3 cp --only-show-errors "$OUT/$TAR" "$STORE/$V/$TAR" && aws s3 cp --only-show-errors "$OUT/$TAR.sha256" "$STORE/$V/$TAR.sha256" || fail "the programs could not be put in the store"
 # The client alone, as step 2 built it.
 aws s3 cp --only-show-errors "$OUT/client/$CLIENT_TAR" "$STORE/$V/$CLIENT_TAR" && aws s3 cp --only-show-errors "$OUT/client/$CLIENT_TAR.sha256" "$STORE/$V/$CLIENT_TAR.sha256" || fail "the client could not be put in the store"

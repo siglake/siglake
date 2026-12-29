@@ -199,6 +199,11 @@ yet (on an m8gd.4xlarge: 4.7 ms against 3.6 ms from start to exit, 37.0 ms
 against 29.5 ms with the cache dropped); a question asked of it costs the
 same either way.
 
+From 1.0.4 the licence is with the two: siglake's `LICENSE` and `NOTICE`, and
+`THIRD-PARTY-NOTICES.txt` with the notices of the crates built into them, in
+the image in `/usr/share/doc/siglake/` and in the tarball in
+`siglake-licenses/`.
+
 ```
 siglake ingest     OTLP in, files and commits out
 siglake compact    compaction, upkeep and retention, apart from ingest

@@ -78,7 +78,7 @@ one for arm64 and one for x86-64, each with its `.sha256`:
 
 ```bash
 ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
-curl -sSL https://github.com/siglake/siglake/releases/download/v1.0.3/siglake-1.0.3-linux-$ARCH.tar.gz | sudo tar xz --no-same-owner -C /usr/local/bin
+curl -sSL https://github.com/siglake/siglake/releases/download/v1.0.3/siglake-1.0.3-linux-$ARCH.tar.gz | sudo tar xz --no-same-owner -C /usr/local/bin siglake siglake-query
 ```
 
 One table of logs in a local directory. No bucket and no catalog:
@@ -347,4 +347,7 @@ what is in it and what is planned after it.
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE). From 1.0.4 the image holds it with
+[NOTICE](NOTICE) and the notices of the crates built into the programs
+(`THIRD-PARTY-NOTICES.txt`) in `/usr/share/doc/siglake/`, and every archive of
+a release in `siglake-licenses/`.

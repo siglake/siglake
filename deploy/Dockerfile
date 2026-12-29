@@ -24,7 +24,7 @@ ARG RUNTIME_IMAGE=debian:bookworm-slim
 
 FROM ${RUST_IMAGE} AS build
 RUN apt-get update \
- && apt-get install -y --no-install-recommends cmake clang protobuf-compiler \
+ && apt-get install -y --no-install-recommends cmake clang protobuf-compiler python3 \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 ARG SIGLAKE_COMMIT=""
@@ -49,6 +49,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && mkdir /out \
  && cp target/release/siglake query/target/release/siglake-query /out/ \
  && strip --strip-debug /out/siglake /out/siglake-query
+# The notices of the crates that are in the two programs, out of the sources
+# they were built from above.
+COPY LICENSE NOTICE ./
+COPY scripts/notices.py scripts/notices.py
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    python3 scripts/notices.py /out/THIRD-PARTY-NOTICES.txt Cargo.toml query/Cargo.toml
 
 FROM ${RUNTIME_IMAGE}
 ARG SIGLAKE_COMMIT=""
@@ -68,6 +74,8 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --user-group --home-dir /var/lib/siglake --create-home siglake
 COPY --from=build /out/siglake /out/siglake-query /usr/local/bin/
+# The licence, what else siglake is to say, and the notices of those crates.
+COPY --from=build /src/LICENSE /src/NOTICE /out/THIRD-PARTY-NOTICES.txt /usr/share/doc/siglake/
 USER 10001:10001
 WORKDIR /var/lib/siglake
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/siglake"]

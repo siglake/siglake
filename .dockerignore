@@ -7,6 +7,8 @@ results
 dashboard
 bench
 scripts
+# What writes the notices of the crates the programs are built of.
+!scripts/notices.py
 infra
 tools
 docs

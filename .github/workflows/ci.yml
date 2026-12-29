@@ -111,6 +111,12 @@ jobs:
         # every answer set beside one worked out from the records as they were sent. No network and no
         # cloud; its part with a catalog has the Postgres the tests had. About a minute, ended after ten.
         run: scripts/in_time.py --secs 600 scripts/end_to_end.py
+      - name: Every crate built in has its notice
+        # What a release's image and archives give of the crates that are in the programs (scripts/notices.py): it
+        # ends with the name of a crate that brings no licence and is under none whose text there is. Some seconds.
+        run: |
+          scripts/notices.py "$RUNNER_TEMP/notices.txt" Cargo.toml query/Cargo.toml
+          scripts/notices.py "$RUNNER_TEMP/client-notices.txt" client/Cargo.toml
       - name: Every removal in the scripts is guarded
         # An rm of a path with a value in it removes more than it was written for where the value is empty:
         # scripts/removals_check.py has the rule and names file and line of what does not keep to it. It reads

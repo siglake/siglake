@@ -7,7 +7,9 @@
 # from its lock file for each target named, with the commit it is built
 # from (SIGLAKE_COMMIT), and left in <out directory> as a release names it:
 #
-#   siglake-client-<version>-<system>-<arch>.tar.gz          the one file `siglake`
+#   siglake-client-<version>-<system>-<arch>.tar.gz          the one program `siglake`, and
+#                                                            siglake-licenses/: LICENSE, NOTICE and the
+#                                                            notices of the crates built into it
 #   siglake-client-<version>-<system>-<arch>.tar.gz.sha256
 #
 #   aarch64-unknown-linux-musl   linux-arm64     x86_64-unknown-linux-musl   linux-amd64
@@ -80,8 +82,13 @@ for TARGET in "$@"; do
   if [[ "$TARGET" == *-linux-musl ]] && command -v file > /dev/null; then
     file -b "$PROGRAM" | grep -q "statically linked\|static-pie linked" || fail "the program for $TARGET is not one file that needs nothing else: $(file -b "$PROGRAM")"
   fi
+  # Its licence, and the notices of the crates that are in it, which are not the same for every system.
+  WITH="$OUT/with-$NAME"
+  mkdir -p "$WITH/siglake-licenses" && cp "$ROOT/LICENSE" "$ROOT/NOTICE" "$WITH/siglake-licenses/" || fail "no licence for $TARGET"
+  python3 "$ROOT/scripts/notices.py" --target "$TARGET" "$WITH/siglake-licenses/THIRD-PARTY-NOTICES.txt" Cargo.toml || fail "no notices for $TARGET"
   TAR="siglake-client-$V-$NAME.tar.gz"
-  tar "${OWNER[@]}" -C "$(dirname "$PROGRAM")" -czf "$OUT/$TAR" siglake || fail "no tarball for $TARGET"
+  tar "${OWNER[@]}" -czf "$OUT/$TAR" -C "$(dirname "$PROGRAM")" siglake -C "$WITH" siglake-licenses || fail "no tarball for $TARGET"
+  "$ROOT/scripts/licences_check.sh" "$OUT/$TAR" || fail "the tarball for $TARGET lacks its licence"
   ( cd "$OUT" && sum "$TAR" > "$TAR.sha256" ) || fail "no checksum for $TARGET"
   NAMES+=("$TAR")
 done

@@ -7,14 +7,19 @@ name: publish
 # the two, and a machine pulls its own by it. A version with no suffix is
 # also named latest.
 #
-# The two programs are taken out of each image as it was pushed and kept as
-# siglake-<version>-linux-<arch>.tar.gz with its sha256, for a machine
+# The two programs are taken out of each image before it is pushed and kept
+# as siglake-<version>-linux-<arch>.tar.gz with its sha256, for a machine
 # without containers. The client alone (client/: the one program with the
 # commands that ask a reader) is built beside them for a person's own
 # machine, as siglake-client-<version>-<system>-<arch>.tar.gz with its
 # sha256: Linux on arm64 and x86-64, linked with musl as one file that needs
 # nothing else, and macOS on both of its processors, built on a Mac. The
-# last job publishes the release on GitHub with the twelve files attached
+# image and every tarball hold siglake's licence and the notices of the
+# crates built in (scripts/notices.py), and no image is pushed and no file
+# published before it has been looked at for them (scripts/licences_check.sh):
+# the images wait for the client's files.
+#
+# The last job publishes the release on GitHub with the twelve files attached
 # and the changelog's entry for the version as its notes; a version with a
 # suffix (1.2.3-rc.1) is marked a pre-release and takes the entry of the
 # version it is a candidate for. An entry longer than the notes of a release
@@ -38,6 +43,8 @@ env:
 
 jobs:
   image:
+    # Nothing is pushed before the client's files are there and have their licence.
+    needs: client
     strategy:
       matrix:
         include:
@@ -84,22 +91,26 @@ jobs:
           docker run --rm "$IMAGE:$VERSION-${{ matrix.arch }}" query --help | grep -q -- --listen
           # And what asks a reader is a command of the same program.
           docker run --rm "$IMAGE:$VERSION-${{ matrix.arch }}" sql --help | grep -q -- --endpoint
-      - name: Pushed under its architecture
-        run: docker push "$IMAGE:$VERSION-${{ matrix.arch }}"
-      - name: Its two programs as a tarball
+      - name: Its two programs as a tarball, with its licence
         run: |
           TAR="siglake-$VERSION-linux-${{ matrix.arch }}.tar.gz"
-          mkdir bin
+          mkdir -p bin/siglake-licenses
           CID="$(docker create "$IMAGE:$VERSION-${{ matrix.arch }}")"
           docker cp "$CID:/usr/local/bin/siglake" bin/siglake
           docker cp "$CID:/usr/local/bin/siglake-query" bin/siglake-query
+          docker cp "$CID:/usr/share/doc/siglake/." bin/siglake-licenses
           docker rm "$CID" > /dev/null
           test "$(bin/siglake --version)" = "siglake $VERSION ($COMMIT)"
           test "$(bin/siglake-query --version)" = "siglake-query $VERSION ($COMMIT)"
           bin/siglake query --help | grep -q -- --listen
           bin/siglake sql --help | grep -q -- --endpoint
-          tar --owner=0 --group=0 --numeric-owner -C bin -czf "$TAR" siglake siglake-query
+          tar --owner=0 --group=0 --numeric-owner -C bin -czf "$TAR" siglake siglake-query siglake-licenses
           sha256sum "$TAR" > "$TAR.sha256"
+      - name: The image and the tarball have the licence and the notices
+        # What the image holds of them was copied to bin/ above.
+        run: scripts/licences_check.sh bin/siglake-licenses "siglake-$VERSION-linux-${{ matrix.arch }}.tar.gz"
+      - name: Pushed under its architecture
+        run: docker push "$IMAGE:$VERSION-${{ matrix.arch }}"
       - uses: actions/upload-artifact@v4
         with:
           name: programs-${{ matrix.arch }}
@@ -111,8 +122,8 @@ jobs:
   client:
     # The client alone, by scripts/client_programs.sh: each program built from the client's lock file with the
     # commit, the one its machine runs asked its version and a server's command, and each kept as a tarball of
-    # the one file with its sha256. Linux's are linked with musl by cargo zigbuild; macOS's are built on a Mac,
-    # the two processors on the one machine.
+    # the one program and its licence, with its sha256. Linux's are linked with musl by cargo zigbuild; macOS's
+    # are built on a Mac, the two processors on the one machine.
     strategy:
       matrix:
         include:
@@ -197,6 +208,7 @@ jobs:
             (cd dist && sha256sum -c "$file.sha256")
             ATTACHED+=("dist/$file" "dist/$file.sha256")
           done
+          scripts/licences_check.sh "${FILES[@]/#/dist/}"
           case "$VERSION" in *-*) PRE=--prerelease ;; *) PRE= ;; esac
           # The entry of the version, or of the one this is a candidate for: from its heading to the next.
           awk -v head="## ${VERSION%%-*}" 'index($0, head) == 1 { on = 1; next } on && /^## / { exit } on' CHANGELOG.md > entry.md

@@ -67,6 +67,17 @@
     what folds may put by, keeps its place among the merges meanwhile, and what
     it was given of their memory: as many fewer of the merges that a refused
     table waits for are made. That is so by the code; it was not run.
+- **The image and every archive of a release have the licence with them**,
+  which those of 1.0.0 to 1.0.3 have not: `LICENSE`, `NOTICE`, and
+  `THIRD-PARTY-NOTICES.txt` with the crates built into the program or the
+  programs, their licences and their notices. In the image they are in
+  `/usr/share/doc/siglake/`, in an archive in the directory
+  `siglake-licenses`. An archive so has a directory beside its programs: to
+  put the programs alone where the shell finds them, name them to `tar`, as
+  [README.md](README.md#try-it) does. The notices are made while the programs
+  are built, from the sources they are built from (`scripts/notices.py`), and
+  no image is pushed and no archive published before it has been looked at for
+  all three (`scripts/licences_check.sh`).
 
 ### Changed
 

@@ -44,12 +44,14 @@ These commands are in two programs, and are the same in both.
 ```sh
 SYSTEM=$(uname -s | sed 's/Linux/linux/; s/Darwin/macos/')
 ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
-curl -sSL https://github.com/siglake/siglake/releases/download/v<version>/siglake-client-<version>-$SYSTEM-$ARCH.tar.gz | tar xz
+curl -sSL https://github.com/siglake/siglake/releases/download/v<version>/siglake-client-<version>-$SYSTEM-$ARCH.tar.gz | tar xz siglake
 ./siglake --version
 ```
 
-The tarball holds the one file, `siglake`, to be put where the shell finds
-programs.
+The tarball holds the one program, `siglake`, to be put where the shell finds
+programs, and from 1.0.4 a directory `siglake-licenses` beside it: `LICENSE`,
+`NOTICE` and `THIRD-PARTY-NOTICES.txt`, the notices of the crates built into
+it. Whoever hands the program on hands that on with it.
 
 Both are built from the crate in `client/`, which the full program has as
 a dependency: `cargo build --release` there makes the client alone,
