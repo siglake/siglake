@@ -406,6 +406,16 @@ pub fn spawn_committer(
                         }
                     }
                 }
+                // Merges that were due and had no place or no memory, which
+                // other tables' had, and merges that failed: nothing else
+                // looks after them in a table that takes no rows, as one does
+                // not whose senders are told to send again for as long as
+                // too many wait for just those.
+                if let (false, Some(merger), Some(table)) = (closed, merger.as_mut(), table.as_mut()) {
+                    if merger.due_again() {
+                        merger.plan(table).await;
+                    }
+                }
                 if closed && !pending.is_empty() {
                     eprintln!("{} files of batches that never arrived whole are not committed: their rows stay in the write-ahead log", pending.len());
                 }

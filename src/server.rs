@@ -253,7 +253,8 @@ pub struct ServeArgs {
     /// then for room. A request that
     /// has waited this long is refused with 429 and told to send again in
     /// a second (UNAVAILABLE over gRPC), with none of it taken. Zero lets a
-    /// request wait for as long as it takes. Four seconds is several times
+    /// request wait for as long as it takes, but for a table too far behind
+    /// (--merge-old-refuse-rows) four seconds. Four seconds is several times
     /// what a request waits in a server that is busy and not full: 0.63 s
     /// at the longest in a billion rows without pause, and 2.2 s was the
     /// slowest answer of any kind in ten billion.
@@ -685,21 +686,26 @@ const BEHIND: &str = "too many rows of this table wait for the merges of its old
 /// The seconds its sender is told to wait: a merge that ends or begins is
 /// what lets it send again, and one takes seconds or minutes.
 const BEHIND_SECS: u64 = 5;
+/// How long a request waits for such a table where it may wait for room for
+/// as long as it takes (`--max-wait-secs 0`): what one waits at the most
+/// where nothing is said.
+const BEHIND_WAIT: Duration = Duration::from_secs(4);
 
 /// Whether a request is for a table that the server keeps up with, near
 /// enough, by the rows that wait for merges of old files and for folds
 /// ([`crate::behind`]). One that is not is waited for as room is, for as long
-/// as a request may wait ([`ServeArgs::max_wait_secs`]). Asked where
-/// [`stored`] is, and it too costs a look at one number on a server with no
-/// such table.
+/// as a request may wait ([`ServeArgs::max_wait_secs`]), and where that is
+/// for as long as it takes for [`BEHIND_WAIT`]: there is room in seconds, and
+/// this may take hours. Asked where [`stored`] is, and it too costs a look
+/// at one number on a server with no such table.
 async fn keeps_up(shard: &Shard, to: Addressed<'_>) -> bool {
     if shard.metrics.tables_refused_behind.load(Relaxed) == 0 {
         return true;
     }
     // The table's lane is not held meanwhile: the table may be closed.
     let Some(behind) = shard.known(to).and_then(|lane| lane.sender.behind().cloned()) else { return true };
-    let until = shard.max_wait.map(|most| tokio::time::Instant::now() + most);
-    let takes = within(until, behind.takes()).await.is_ok();
+    let until = tokio::time::Instant::now() + shard.max_wait.unwrap_or(BEHIND_WAIT);
+    let takes = within(Some(until), behind.takes()).await.is_ok();
     if !takes {
         shard.metrics.refused_behind.fetch_add(1, Relaxed);
     }
@@ -5021,6 +5027,37 @@ mod tests {
         assert!(status == 200 && waited >= Duration::from_millis(200), "{status} {waited:?}");
         assert_eq!((metrics.refused_behind.load(Relaxed), metrics.tables_refused_behind.load(Relaxed)), (2, 0));
         // The connections' tasks have the shard too.
+        drop((rt, shard));
+        tables.unwrap().shutdown().unwrap();
+        engine.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A server whose requests may wait for room for as long as it takes
+    /// answers one for a table too far behind all the same: what that waits
+    /// for may take hours, and a sender that is not answered knows nothing.
+    #[test]
+    fn a_request_for_a_table_too_far_behind_is_answered_where_one_may_wait_for_ever() {
+        let dir = scratch("behind-for-ever");
+        let root = format!("file://{}", dir.join("root").display());
+        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--no-wal", "--tables-root", &root, "--new-tables", "--max-wait-secs", "0", "--merge-old-refuse-rows", "1000"]);
+        assert_eq!(give(&shard, &[(Some("acme.logs"), 3)]), vec![Ok(())]);
+        // The merges are planned after the commit, and say then how many wait.
+        let sent = Instant::now();
+        while metrics.rows_committed.load(Relaxed) < 3 || metrics.uncommitted_batches.load(Relaxed) > 0 {
+            assert!(sent.elapsed() < Duration::from_secs(60), "the rows sent are not committed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let table = HeaderValue::from_static("acme.logs");
+        let behind = shard.known(Addressed::logs(Some(&table))).expect("the table's lane").sender.behind().expect("its merges").clone();
+        behind.look(0, 0, Instant::now());
+        behind.look(1000, 0, Instant::now());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let began = Instant::now();
+        let takes = rt.block_on(async { tokio::time::timeout(BEHIND_WAIT * 5, keeps_up(&shard, Addressed::logs(Some(&table)))).await });
+        assert!(takes == Ok(false) && began.elapsed() >= BEHIND_WAIT, "{takes:?} after {:?}", began.elapsed());
+        assert_eq!(metrics.refused_behind.load(Relaxed), 1);
         drop((rt, shard));
         tables.unwrap().shutdown().unwrap();
         engine.shutdown().unwrap();

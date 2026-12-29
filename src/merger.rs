@@ -30,7 +30,7 @@ use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 
 use crate::batch::Shape;
-use crate::behind::Behind;
+use crate::behind::{Behind, Rows};
 use crate::iceberg::{DataFile, LiveFile, ManifestRef, Table};
 use crate::fold::{Crowded, TooLong};
 use crate::merge::{fold_of, late_rows_a_day, left_writers, merge_within, newest_ns, of_writer, plan_but, settled, Commit, MergeSource, Merged, PastPositions, Policy, Task, Waiting};
@@ -112,10 +112,10 @@ pub(crate) struct Merger {
     /// What this merger last said of how it stands, in the figures that the
     /// mergers of a server's tables make up together: bytes held, writers
     /// left, old rows waiting, merges and old merges under way, their rows,
-    /// the merges that wait after a failure, and whether this table's
-    /// merges are held to fewer bytes for one word's positions, with the
-    /// bytes ([`Merger::hold`]).
-    said: [crate::metrics::Part; 9],
+    /// the merges that wait after a failure, whether this table's merges
+    /// are held to fewer bytes for one word's positions, with the bytes
+    /// ([`Merger::hold`]), and the old rows of merges that failed.
+    said: [crate::metrics::Part; 10],
     /// The bytes of committed files and of their indexes, by the files'
     /// locations, and the order they came in.
     kept: HashMap<String, (Bytes, Option<Bytes>)>,
@@ -124,6 +124,9 @@ pub(crate) struct Merger {
     held: u64,
     /// Manifests whose files are being merged.
     busy: HashSet<String>,
+    /// The rows of each commit that a merge of old files or a fold under way
+    /// is reading, by its manifest.
+    old_busy: HashMap<String, u64>,
     under_way: usize,
     /// Of those under way, the merges of files of days long past. They
     /// have places of their own: they neither wait for the merges behind
@@ -138,6 +141,9 @@ pub(crate) struct Merger {
     catch_up: Arc<CatchUp>,
     waiting_said: crate::metrics::Part,
     old_slot: Arc<Semaphore>,
+    /// How many of the places all the tables' may have at once
+    /// ([`AtWork`]), where there is more than one.
+    at_work: Option<Arc<AtWork>>,
     /// The machine's processors, how many of them the server kept busy
     /// between its last two looks, and the last look: when, and the
     /// processor seconds the server had used by then.
@@ -164,6 +170,13 @@ pub(crate) struct Merger {
     /// failed in all, which is what tells one of them from another here.
     after: HashMap<String, Failed>,
     failed: u64,
+    /// What a merge of old files or a fold needs that was due at the last
+    /// plan and did not begin, the least of them; when a merge that failed
+    /// is to be tried again, the first of them; and when it was last looked
+    /// whether one of either can begin ([`Merger::due_again`]).
+    put_off: Option<u64>,
+    retry: Option<Instant>,
+    looked_again: Instant,
     /// The stored bytes the sources of one merged file of this table may
     /// come to since a merge of it was refused for one word's positions
     /// ([`Merger::hold`]); zero where none was.
@@ -236,6 +249,10 @@ const SAYS_AFTER: Duration = Duration::from_millis(500);
 /// first fails, twice as long after each time more, and this at the most.
 const AFTER_FAILURE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 500 });
 pub(crate) const AFTER_FAILURES_MOST: Duration = Duration::from_secs(300);
+
+/// How often it is looked whether what could not begin at a plan can begin
+/// now ([`Merger::due_again`]).
+const AGAIN: Duration = Duration::from_secs(1);
 
 /// And one put off because the scratch disk is too full ([`Crowded`]).
 const CROWDED: Duration = if cfg!(test) { Duration::from_millis(100) } else { AFTER_FAILURES_MOST };
@@ -334,6 +351,8 @@ struct Failed {
     failures: u32,
     alike: u32,
     way: String,
+    /// The commit's rows, where the merge was one of old files or a fold.
+    old_rows: u64,
     /// When a merge may take the commit again.
     not_before: Instant,
     /// What the merge was, and the first of its files.
@@ -402,6 +421,8 @@ fn way_of(err: &anyhow::Error) -> String {
 struct Tried {
     what: &'static str,
     manifests: Vec<String>,
+    /// The rows of each, where it was a merge of old files or a fold.
+    old_rows: Vec<u64>,
     files: usize,
     rows: u64,
     first: String,
@@ -417,6 +438,7 @@ impl Tried {
         Tried {
             what,
             manifests: task.manifests.iter().map(|(manifest, _)| manifest.path.clone()).collect(),
+            old_rows: task.manifests.iter().map(|(_, files)| if task.old { files.iter().map(|file| file.rows).sum() } else { 0 }).collect(),
             files: task.outputs.iter().map(Vec::len).sum(),
             rows: rows_of(task),
             first: task.outputs.iter().flatten().next().map(|file| file.path.clone()).unwrap_or_default(),
@@ -434,7 +456,7 @@ impl Tried {
 /// wait. Several merges go to the table in one change, and each of them
 /// that lost a commit is told so, whichever the table missed first.
 fn said_of(tried: &Tried, did: &str, failed: &Failed, wait: Duration, err: &anyhow::Error) -> String {
-    let Tried { what, manifests, files, rows, first } = tried;
+    let Tried { what, manifests, files, rows, first, .. } = tried;
     let of = format!("{files} files of {} commits, {rows} rows, the first {first}", manifests.len());
     let (times, wait) = (failed.failures, wait.as_secs_f64());
     if err.downcast_ref::<crate::iceberg::Taken>().is_some_and(|taken| taken.0.iter().any(|gone| manifests.contains(gone))) {
@@ -460,7 +482,7 @@ fn said_of(tried: &Tried, did: &str, failed: &Failed, wait: Duration, err: &anyh
 /// table go. It says nothing of who makes the merge: a keeper plans what
 /// it takes, which need not be these commits.
 fn said_of_one_left(tried: &Tried, did: &str, why: &str, err: &anyhow::Error) -> String {
-    let Tried { what, manifests, files, rows, first } = tried;
+    let Tried { what, manifests, files, rows, first, .. } = tried;
     format!(
         "{what} {did}, and is not tried again here: {why}. Its commits are left to whoever plans them next ({files} files of {} commits, {rows} rows, the first {first}): {err:#}",
         manifests.len()
@@ -482,7 +504,7 @@ impl Merger {
         let least_for_positions = POSITIONS_BOUND_LEAST;
         #[cfg(test)]
         let least_for_positions = BOUND_LEAST_HERE.get();
-        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, stops: false, changed: false, scope: Scope::Own, rows_under_way: 0, old_rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), under_way: 0, old_under_way: 0, folds_under_way: 0, fold_last: false, catch_up: Default::default(), waiting_said: Default::default(), old_slot, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), needs: Default::default(), room: Default::default(), need_said: Default::default(), slots, done_tx, done_rx, after: HashMap::new(), failed: 0, bound_for_positions: 0, least_for_positions, in_full: HashMap::new(), behind: None, without_place: Default::default(), #[cfg(test)] told: Vec::new(), leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0 }
+        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, stops: false, changed: false, scope: Scope::Own, rows_under_way: 0, old_rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), old_busy: HashMap::new(), under_way: 0, old_under_way: 0, folds_under_way: 0, fold_last: false, catch_up: Default::default(), waiting_said: Default::default(), old_slot, at_work: None, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), needs: Default::default(), room: Default::default(), need_said: Default::default(), slots, done_tx, done_rx, after: HashMap::new(), failed: 0, put_off: None, retry: None, looked_again: Instant::now(), bound_for_positions: 0, least_for_positions, in_full: HashMap::new(), behind: None, without_place: Default::default(), #[cfg(test)] told: Vec::new(), leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0 }
     }
 
     /// Take the places for merged files being built, and for merges of old
@@ -493,6 +515,7 @@ impl Merger {
     pub(crate) fn share(&mut self, places: &Places) {
         self.slots = places.jobs.clone();
         self.old_slot = places.old_jobs.clone();
+        self.at_work = places.at_work.clone();
         self.need_said.set(&self.old_need_all, 0);
         self.old_need_all = places.old_need.clone();
         self.needs = places.need.clone();
@@ -539,6 +562,7 @@ impl Merger {
         }
         if !self.owes() && !self.after.is_empty() {
             self.after.clear();
+            self.said[9].set(&self.metrics.old_rows_failed, 0);
             self.gauges();
         }
     }
@@ -601,6 +625,56 @@ impl Merger {
         self.plan_as(table, Waiting::Settle).await.then_some(self.under_way > 0)
     }
 
+    /// Whether the table is to be planned again although nothing has come to
+    /// it and no merge of it has ended: where what did not begin at the last
+    /// plan for want of a place or of memory can begin now, which the merges
+    /// of the server's other tables had, and where the wait of a merge that
+    /// failed is over. A table that takes rows is planned after each commit;
+    /// one whose senders are told to send again ([`Behind`]) has none, and
+    /// nothing else would lift that. The first is looked for once a second at
+    /// the most.
+    pub(crate) fn due_again(&mut self) -> bool {
+        let now = Instant::now();
+        if self.retry.is_some_and(|at| at <= now) {
+            return true;
+        }
+        let Some(need) = self.put_off.filter(|_| now.duration_since(self.looked_again) >= AGAIN) else { return false };
+        self.looked_again = now;
+        self.look_at_processors(now);
+        self.old_under_way < self.old_room_now() && self.has_memory_for(need)
+    }
+
+    /// The processors the server kept busy since this last looked, looked at
+    /// no more than once a second.
+    fn look_at_processors(&mut self, now: Instant) {
+        let since = now.duration_since(self.looked.0).as_secs_f64();
+        if since >= 1.0 {
+            let used = cpu_used();
+            self.busy_cores = (used - self.looked.1) / since;
+            self.looked = (now, used);
+        }
+    }
+
+    /// How many merges of old files and folds this merger may have under way
+    /// now, as it last saw the processors: of a server that catches up as
+    /// many as all its tables together ([`at_work_most`]).
+    fn old_room_now(&self) -> usize {
+        let most = at_work_most(self.cfg.old_jobs, self.cores, self.busy_cores);
+        match self.scope {
+            Scope::Own if self.catch_up.now() => most.min(self.catch_up.places.max(1)),
+            Scope::Own => old_room(self.cfg.old_jobs, self.cores, self.busy_cores).min(most),
+            Scope::Old | Scope::All => self.cfg.old_jobs.max(1),
+        }
+    }
+
+    /// Whether there is memory for a merge of old files or a fold that needs
+    /// `need` beside those under way: for the first whatever it needs, and
+    /// for another while they need together no more than they are given.
+    fn has_memory_for(&self, need: u64) -> bool {
+        let need_all = self.old_need_all.load(Relaxed);
+        need_all == 0 || need_all + need <= self.old_budget
+    }
+
     /// Whether merges have put files in the table since this was last
     /// asked. What a fold or a merge of old files leaves in a table at rest
     /// may be more to put together: a table looked at once it was quiet is
@@ -648,7 +722,7 @@ impl Merger {
         let crowded = err.is::<Crowded>();
         let wait = if crowded { CROWDED } else { wait_after(failures) };
         self.failed += 1;
-        let failed = Failed { merge: self.failed, failures, alike, way, not_before: Instant::now() + wait, what: tried.what, first: tried.first.clone() };
+        let failed = Failed { merge: self.failed, failures, alike, way, old_rows: 0, not_before: Instant::now() + wait, what: tried.what, first: tried.first.clone() };
         // A merge begun while this merger kept the table may be settled
         // when it no longer keeps it. Where the merger plans no commits
         // of its own, the merge is then not tried again here and is owed
@@ -683,8 +757,8 @@ impl Merger {
             self.told.push(said);
         }
         if owed {
-            for path in &tried.manifests {
-                self.after.insert(path.clone(), failed.clone());
+            for (path, old_rows) in tried.manifests.iter().zip(&tried.old_rows) {
+                self.after.insert(path.clone(), Failed { old_rows: *old_rows, ..failed.clone() });
             }
         }
     }
@@ -730,7 +804,7 @@ impl Merger {
         let Some(past) = err.downcast_ref::<PastPositions>() else { return false };
         let Some(reckoned) = past.bound() else { return false };
         let was = self.cfg.policy.max_file_bytes;
-        let Tried { what, manifests, files, rows, first } = tried;
+        let Tried { what, manifests, files, rows, first, .. } = tried;
         let said = if let Some(bound) = lowered(reckoned, was, self.least_for_positions) {
             self.cfg.policy.max_file_bytes = bound;
             self.bound_for_positions = bound;
@@ -919,20 +993,13 @@ impl Merger {
         }
         // What is old is old beside the table's newest row, whoever wrote it.
         let newest = newest_ns(&commits);
-        // The processors the server kept busy since it last looked, looked
-        // at no more than once a second.
-        let (now, used) = (Instant::now(), cpu_used());
-        let since = now.duration_since(self.looked.0).as_secs_f64();
-        if since >= 1.0 {
-            self.busy_cores = (used - self.looked.1) / since;
-            self.looked = (now, used);
-        }
+        let now = Instant::now();
+        self.look_at_processors(now);
         let catches_up = self.scope == Scope::Own && self.catch_up.now();
-        let room = match self.scope {
-            Scope::Own if catches_up => old_room(self.cfg.old_jobs, self.cores, self.busy_cores).max(self.catch_up.room(self.cfg.old_jobs, self.cores)),
-            Scope::Own => old_room(self.cfg.old_jobs, self.cores, self.busy_cores),
-            Scope::Old | Scope::All => self.cfg.old_jobs.max(1),
-        };
+        let room = self.old_room_now();
+        if let Some(at_work) = self.at_work.as_ref().filter(|_| self.scope == Scope::Own) {
+            at_work.hold_to(at_work_most(self.cfg.old_jobs, self.cores, self.busy_cores));
+        }
         // Those begun before this plan that have no place yet. What this
         // plan begins has not had the time to take one that is free.
         let without_place = self.without_place.load(Relaxed);
@@ -976,6 +1043,10 @@ impl Merger {
         // The commits this plan makes merges of, begun or still without
         // their place.
         let mut wanted: HashSet<String> = HashSet::new();
+        // Those of them that did not begin, and the least that one of those
+        // merges needs.
+        let mut not_begun: HashSet<String> = HashSet::new();
+        self.put_off = None;
         let first = plans[0].0.clone();
         for (writer, waiting, rest, left) in plans {
             // A merge that failed is not made again before its wait is
@@ -1003,13 +1074,19 @@ impl Merger {
                 // begins at a plan that follows the end of one. The first
                 // has room whatever it needs; another, while they need
                 // together no more memory than they are given.
-                let need_all = self.old_need_all.load(Relaxed);
-                if task.old && (self.old_under_way >= room || kept || (need_all > 0 && need_all + need_of(&task) > self.old_budget)) {
+                if task.old && (self.old_under_way >= room || kept || !self.has_memory_for(need_of(&task))) {
                     // While other tables' merges need memory that is theirs to
                     // give back, and none is kept for it here.
-                    kept |= next.is_some() && need_all == self.old_need;
+                    let need = need_of(&task);
+                    if !kept {
+                        kept = next.is_some() && self.old_need_all.load(Relaxed) == self.old_need;
+                        self.put_off = Some(self.put_off.filter(|_| !kept).map_or(need, |least| least.min(need)));
+                    }
                     old_rows_waiting += rows_of(&task);
                     left_rows_waiting += if left { rows_of(&task) } else { 0 };
+                    if !self.after.is_empty() {
+                        not_begun.extend(task.manifests.iter().map(|(manifest, _)| manifest.path.clone()));
+                    }
                     continue;
                 }
                 if left {
@@ -1019,11 +1096,10 @@ impl Merger {
             }
         }
         self.said[2].set(&self.metrics.old_rows_waiting, old_rows_waiting);
+        // Those of merges that failed are not among what more places would
+        // help: they have their waits.
         self.waiting_said.set(&self.catch_up.waiting, old_rows_waiting + without_place);
         self.catch_up.look(&self.metrics);
-        if let Some(said) = self.behind.as_ref().and_then(|behind| behind.look(old_rows_waiting + without_place, left_rows_waiting, now)) {
-            self.say(said);
-        }
         // A merge that failed is owed for as long as a plan makes a merge
         // of its commits. Of what is left of one whose wait was over
         // before this plan, and which no plan takes any more, nothing
@@ -1049,6 +1125,29 @@ impl Merger {
             }
             let busy = &self.busy;
             self.after.retain(|path, failed| failed.not_before > now || wanted.contains(path) || busy.contains(path));
+        }
+        self.looked_again = now;
+        self.retry = self.after.iter().filter(|(path, failed)| failed.not_before > now && !self.busy.contains(*path)).map(|(_, failed)| failed.not_before).min();
+        // What failed waits until it has gone through, whether it waits to be
+        // tried again, is due or is being tried: what is under way then is
+        // among it, and has no wait for a place beside.
+        let is_left = |path: &String| !left.is_empty() && crate::iceberg::manifest_writer(path).is_some_and(|writer| left.iter().any(|gone| gone == writer));
+        let (mut failed, mut left_failed, mut rows) = (0u64, 0u64, Rows { owed: old_rows_waiting, own_owed: old_rows_waiting - left_rows_waiting, ..Rows::default() });
+        for (path, was) in self.after.iter().filter(|(path, was)| was.old_rows > 0 && !not_begun.contains(*path)) {
+            failed += was.old_rows;
+            left_failed += if is_left(path) { was.old_rows } else { 0 };
+        }
+        let idle = self.after.iter().filter(|(path, _)| !not_begun.contains(*path) && !self.old_busy.contains_key(*path)).map(|(path, was)| (path, was.old_rows));
+        for (path, of) in idle.chain(self.old_busy.iter().map(|(path, of)| (path, *of))) {
+            rows.owed += of;
+            rows.own_owed += if is_left(path) { 0 } else { of };
+        }
+        rows.waiting = old_rows_waiting + without_place + failed;
+        // Those without their place may be of what another writer left.
+        rows.own_waiting = (rows.waiting - left_rows_waiting - left_failed).min(rows.own_owed);
+        self.said[9].set(&self.metrics.old_rows_failed, failed);
+        if let Some(said) = self.behind.as_ref().and_then(|behind| behind.look_at(rows, now)) {
+            self.say(said);
         }
         // Names whose bytes merges have taken are of no more use.
         if self.order.len() > 2 * self.kept.len() + 1024 {
@@ -1116,16 +1215,21 @@ impl Merger {
             self.folds_under_way += usize::from(task.fold);
             self.fold_last = task.fold;
             self.old_rows_under_way += rows_of(&task);
+            self.old_busy.extend(task.manifests.iter().map(|(manifest, files)| (manifest.path.clone(), files.iter().map(|file| file.rows).sum::<u64>())));
             self.old_need += need_of(&task);
             self.need_said.set(&self.old_need_all, self.old_need);
         }
         // A merge of old files has begun, and each file it makes waits for
         // a place: where the tables of a process share the places, a merge
-        // begun in every table is not a merge at work in every table.
+        // begun in every table is not a merge at work in every table. One of
+        // commits whose last merge failed waits with those, until it has gone
+        // through.
+        let waits = task.old && !task.manifests.iter().any(|(manifest, _)| self.after.contains_key(&manifest.path));
         let waiting: Vec<Option<NoPlace>> =
-            outputs.iter().map(|sources| task.old.then(|| NoPlace::new(&self.metrics, &self.without_place, sources.iter().map(|source| source.file.rows).sum()))).collect();
+            outputs.iter().map(|sources| waits.then(|| NoPlace::new(&self.metrics, &self.without_place, sources.iter().map(|source| source.file.rows).sum()))).collect();
         let (store, shape, column_stats, fetches) = (self.store.clone(), self.shape, self.column_stats, self.cfg.fetches.max(1));
         let (slots, done) = (if task.old { self.old_slot.clone() } else { self.slots.clone() }, self.done_tx.clone());
+        let at_work = self.at_work.clone().filter(|_| task.old);
         let (leaving, stopping, old, needed) = (self.leaving.subscribe(), self.stopping.subscribe(), task.old, self.old_need_all.clone());
         // What each file it makes needs, counted while it is made.
         let need: Vec<u64> = task.outputs.iter().map(|files| if task.fold { (crate::metrics::memory_bytes() / 7).min(2 << 30) } else { need_of_file(files) }).collect();
@@ -1137,11 +1241,20 @@ impl Merger {
             let merged = try_join_all(outputs.into_iter().zip(waiting).zip(need).map(|((sources, waiting), need)| {
                 let (needs, metrics, room) = (needs.clone(), metrics.clone(), room.clone());
                 let (store, slots, mut leaving, mut stopping, fold, needed) = (store.clone(), slots.clone(), leaving.clone(), stopping.clone(), fold.clone(), needed.clone());
+                let at_work = at_work.clone();
                 async move {
+                    // Its turn among those of all the tables, and its place.
+                    let place = async {
+                        let turn = match at_work {
+                            Some(at_work) => Some(at_work.one().await?),
+                            None => None,
+                        };
+                        anyhow::Ok((turn, slots.acquire_owned().await?))
+                    };
                     // A place that is free is taken, leaving or not.
                     let _slot = tokio::select! {
                         biased;
-                        slot = slots.acquire_owned() => slot?,
+                        slot = place => slot?,
                         _ = leaving.wait_for(|leaving| *leaving) => return Err(anyhow::Error::new(Left)),
                         _ = stopping.wait_for(|stopping| *stopping), if old => return Err(anyhow::Error::new(Stopped)),
                     };
@@ -1210,6 +1323,7 @@ impl Merger {
             self.held -= bytes;
             for (manifest, _) in &task.manifests {
                 self.busy.remove(&manifest.path);
+                self.old_busy.remove(&manifest.path);
             }
             match merged {
                 Ok(files) => {
@@ -1437,6 +1551,7 @@ impl Drop for Merger {
             &metrics.merges_waiting_after_failure,
             &metrics.merge_tables_bound_for_positions,
             &metrics.merge_bound_for_positions_bytes,
+            &metrics.old_rows_failed,
         ];
         for (said, gauge) in self.said.iter().zip(gauges) {
             said.set(gauge, 0);
@@ -1457,6 +1572,9 @@ impl Drop for Merger {
 pub struct Places {
     jobs: Arc<Semaphore>,
     old_jobs: Arc<Semaphore>,
+    /// How many of those may be had at once, for the processors there are;
+    /// nothing where there is one place for all ([`Places::one`]).
+    at_work: Option<Arc<AtWork>>,
     old_need: Arc<AtomicU64>,
     /// What those at work need, of old files and of fresh ones, those that
     /// wait for room among them; and what says whether there is.
@@ -1477,9 +1595,12 @@ pub struct Places {
 ///
 /// So once as many rows wait in all the server's tables together as
 /// `--merge-old-behind-rows`, the places no longer wait for processors to
-/// be idle: there are as many as the server was told (`--merge-old-jobs`),
-/// if that is no more than half its processors, and the ingest has less of
-/// the machine meanwhile, which slows its senders down. That ends when a
+/// be idle: each table may have as many of them as the server was told
+/// (`--merge-old-jobs`), all together no more than half of its processors
+/// ([`at_work_most`]), and the ingest has less of the machine meanwhile,
+/// which slows its senders down. On fewer than four processors that is one
+/// place as before, and the merges and the folds have it in turns
+/// ([`Merger::next_of`]). That ends when a
 /// tenth as many wait. A half would end it with every fold still waiting:
 /// the merges come first in a plan and are soon done, and it is the folds
 /// that take long.
@@ -1508,12 +1629,64 @@ impl CatchUp {
             metrics.old_merges_catching_up.store(u64::from(now), Relaxed);
         }
     }
+}
 
-    /// The places they have then, of `jobs` on a machine of `cores`
-    /// processors: no more than half of those, and two, where there are, for
-    /// a merge and a fold.
-    fn room(&self, jobs: usize, cores: f64) -> usize {
-        ((cores / 2.0) as usize).max(2).min(jobs.min(self.places)).max(1)
+/// The merges of old files and folds at work in all the tables of a server
+/// together: no more of them at once than it was last told, which follows
+/// its processors ([`at_work_most`]). Each table's merger begins as many as
+/// it finds room for, and knows nothing of the others' that began before
+/// or will after it.
+#[derive(Debug)]
+struct AtWork {
+    turns: Arc<Semaphore>,
+    /// How many there may be, and how many of those at work are to give
+    /// their turn to nobody when they end: there are more than there may be.
+    most: std::sync::Mutex<(usize, usize)>,
+}
+
+/// The turn of one that is at work.
+struct Turn {
+    of: Arc<AtWork>,
+    turn: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl AtWork {
+    fn of(most: usize) -> AtWork {
+        AtWork { turns: Arc::new(Semaphore::new(most)), most: std::sync::Mutex::new((most, 0)) }
+    }
+
+    fn most(&self) -> std::sync::MutexGuard<'_, (usize, usize)> {
+        self.most.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// No more than `most` from now on. Those at work go on.
+    fn hold_to(&self, most: usize) {
+        let mut now = self.most();
+        if most > now.0 {
+            let kept = now.1.min(most - now.0);
+            now.1 -= kept;
+            self.turns.add_permits(most - now.0 - kept);
+        } else {
+            let fewer = now.0 - most;
+            now.1 += fewer - self.turns.forget_permits(fewer);
+        }
+        now.0 = most;
+    }
+
+    /// Wait to be one of them, in the order they came.
+    async fn one(self: Arc<Self>) -> Result<Turn> {
+        let turn = self.turns.clone().acquire_owned().await?;
+        Ok(Turn { of: self, turn: Some(turn) })
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut most = self.of.most();
+        if let Some(turn) = self.turn.take().filter(|_| most.1 > 0) {
+            most.1 -= 1;
+            turn.forget();
+        }
     }
 }
 
@@ -1585,7 +1758,7 @@ impl Places {
     /// `jobs` merged files of fresh commits built at once, and `old_jobs`
     /// merges of old files under way.
     pub fn new(jobs: usize, old_jobs: usize) -> Places {
-        Places { jobs: Arc::new(Semaphore::new(jobs.max(1))), old_jobs: Arc::new(Semaphore::new(old_jobs.max(1))), old_need: Arc::new(AtomicU64::new(0)), need: Default::default(), room: Default::default(), catch_up: Arc::new(CatchUp { places: old_jobs, ..Default::default() }) }
+        Places { jobs: Arc::new(Semaphore::new(jobs.max(1))), old_jobs: Arc::new(Semaphore::new(old_jobs.max(1))), at_work: Some(Arc::new(AtWork::of(old_jobs.max(1)))), old_need: Arc::new(AtomicU64::new(0)), need: Default::default(), room: Default::default(), catch_up: Arc::new(CatchUp { places: old_jobs, ..Default::default() }) }
     }
 
     /// One place for all of it, where there is no memory for a merge of fresh
@@ -1594,7 +1767,7 @@ impl Places {
     /// has it.
     pub fn one() -> Places {
         let place = Arc::new(Semaphore::new(1));
-        Places { jobs: place.clone(), old_jobs: place, old_need: Arc::new(AtomicU64::new(0)), need: Default::default(), room: Default::default(), catch_up: Arc::new(CatchUp { places: 1, ..Default::default() }) }
+        Places { jobs: place.clone(), old_jobs: place, at_work: None, old_need: Arc::new(AtomicU64::new(0)), need: Default::default(), room: Default::default(), catch_up: Arc::new(CatchUp { places: 1, ..Default::default() }) }
     }
 
     /// Merges of old files and folds catch up from now on once `rows` rows
@@ -1703,6 +1876,18 @@ pub(crate) fn old_room(jobs: usize, cores: f64, busy_cores: f64) -> usize {
     (1 + (idle / 2.0) as usize).min(jobs.max(1))
 }
 
+/// How many of them a server may have at work at once in all its tables
+/// together: as many as half of its processors, or as [`old_room`] gives one
+/// table where it leaves more idle than that, up to `jobs`; and one on fewer
+/// than four processors, where two would take what the ingest has, whichever
+/// tables they are of. Such a merge takes a processor while it is at work.
+pub(crate) fn at_work_most(jobs: usize, cores: f64, busy_cores: f64) -> usize {
+    if cores < 4.0 {
+        return 1;
+    }
+    ((cores / 2.0) as usize).min(jobs.max(1)).max(old_room(jobs, cores, busy_cores))
+}
+
 fn size_of(data: &Bytes, index: &Option<Bytes>) -> u64 {
     data.len() as u64 + index.as_ref().map_or(0, |index| index.len() as u64)
 }
@@ -1807,10 +1992,10 @@ mod tests {
             drop(merger);
             assert!(!catches_up() && places.catch_up.waiting.load(Relaxed) == 99);
         }
-        // No more than half of the processors, and two for a merge and a fold.
-        let room = |places: Places, jobs: usize, cores: f64| places.catch_up.room(jobs, cores);
-        assert_eq!([64.0, 16.0, 6.0, 4.0, 2.0, 1.0].map(|cores| room(Places::new(3, 4), 4, cores)), [4, 4, 3, 2, 2, 2]);
-        assert_eq!([room(Places::new(3, 12), 12, 16.0), room(Places::new(3, 1), 1, 16.0), room(Places::one(), 4, 16.0)], [8, 1, 1]);
+        // No more than half of the processors, and one where that is none,
+        // but where they are idle.
+        assert_eq!([64.0, 16.0, 6.0, 4.0, 3.0, 2.0, 1.0].map(|cores| at_work_most(4, cores, cores)), [4, 4, 3, 2, 1, 1, 1]);
+        assert_eq!([at_work_most(12, 16.0, 16.0), at_work_most(1, 16.0, 16.0), at_work_most(4, 4.0, 0.0), at_work_most(4, 2.0, 0.0)], [8, 1, 3, 1]);
     }
 
     /// A server that keeps its table merges what a writer left behind that is
@@ -1867,6 +2052,173 @@ mod tests {
             assert_eq!([VecDeque::from([fresh(), merge()]), VecDeque::from([fold(), fold()]), VecDeque::new()].map(|tasks| merger.next_of(&tasks)), [None; 3]);
         }
         (merger.old_under_way, merger.folds_under_way) = (0, 0);
+    }
+
+    const DAY: i64 = 86_400_000_000_000;
+
+    /// A table of `merges` merges that are due of three files of its first
+    /// day each, 1,350 rows a merge, and a newer file. No file is there.
+    async fn due(name: &str, merges: i64) -> (Store, Table) {
+        let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: String::new(), url: format!("memory:///{name}"), pointer: None, again: None };
+        let mut table = Table::open_or_create(store.clone(), crate::iceberg::TableOptions::default()).await.unwrap();
+        for (n, rows, min_ts_ns) in (0..3 * merges).map(|n| (n, 450, n * 1_000_000_000)).chain([(999, 60, 100 * DAY)]) {
+            let file = DataFile { path: store.url_for(&format!("data/ab-{n:03}.parquet")), size: 4096, rows, min_ts_ns, max_ts_ns: min_ts_ns + 999, sorted: true, day: None, stats: None, index: None, index_blob: None };
+            table.append(&[file], None).await.unwrap();
+        }
+        (store, table)
+    }
+
+    fn for_due(old_jobs: usize) -> MergeConfig {
+        let policy = Policy { target_rows: 100, old_target_rows: 1000, old_after_ns: DAY, ..Policy::default() };
+        MergeConfig { policy, jobs: 1, old_jobs, fetches: 1, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None }
+    }
+
+    /// A table does not catch up by its merges failing: their rows wait as
+    /// they did, while the merges wait to be tried again and while they are.
+    /// One whose senders are told to send again for them goes on telling
+    /// them so, one that was opened with them does not begin to, and the log
+    /// says each of the two once. A merger that goes takes it all with it.
+    #[tokio::test]
+    async fn a_table_whose_merges_fail_does_not_catch_up_by_that() {
+        for (found, refused_from) in [(false, 4000), (true, 2000)] {
+            let (store, mut table) = due("failing", 4).await;
+            let metrics = Arc::new(Metrics::default());
+            let mut merger = Merger::new(for_due(2), store, Shape::Otel, false, metrics.clone(), None);
+            merger.share(&Places::new(1, 2));
+            // Sixteen processors, and none of them busy.
+            (merger.cores, merger.busy_cores, merger.looked.0) = (16.0, 0.0, Instant::now() + Duration::from_secs(3600));
+            let behind = Arc::new(Behind::said_after("the table".into(), crate::behind::By::Server(2), 1000, refused_from, Duration::ZERO, metrics.clone()));
+            if !found {
+                behind.look(0, 0, Instant::now());
+            }
+            merger.watched(behind.clone());
+            let waiting = || metrics.old_rows_waiting.load(Relaxed) + metrics.old_rows_failed.load(Relaxed);
+            let (began, mut tried_again) = (Instant::now(), 0);
+            while tried_again < 10 {
+                assert!(began.elapsed() < Duration::from_secs(60), "the merges are not tried again");
+                merger.plan(&mut table).await;
+                // Two of the four begin, and once each has failed they wait
+                // again, those that are being tried among them.
+                if metrics.merge_failures.load(Relaxed) >= 4 && merger.after.len() == 12 {
+                    tried_again += merger.old_under_way;
+                    assert_eq!((waiting(), behind.refuses(), metrics.tables_behind.load(Relaxed)), (4 * 1350, !found, 1), "found {found}, {} under way", merger.old_under_way);
+                }
+                if let Ok(Ok(first)) = tokio::time::timeout(Duration::from_millis(5), merger.done_rx.recv_async()).await {
+                    merger.settle(&mut table, Some(first)).await;
+                }
+            }
+            let said = |what: &str| merger.told.iter().filter(|said| said.contains(what)).count();
+            assert_eq!((said("told to send again"), said("have caught up"), said("are behind"), metrics.old_merges.load(Relaxed)), (usize::from(!found), 0, 1, 0), "{:?}", merger.told);
+            drop(merger);
+            assert_eq!((waiting(), behind.refuses(), metrics.tables_behind.load(Relaxed), metrics.tables_refused_behind.load(Relaxed)), (0, false, 0, 0));
+        }
+    }
+
+    /// A compactor whose table is another's to keep knows no more how much of
+    /// it waits, and counts it no longer among those that are behind.
+    #[tokio::test]
+    async fn a_table_that_a_compactor_no_longer_keeps_is_not_behind_here() {
+        let (store, mut table) = due("handed-over", 3).await;
+        let metrics = Arc::new(Metrics::default());
+        let mut merger = Merger::new(for_due(1), store, Shape::Otel, false, metrics.clone(), None);
+        merger.take(Scope::All, u64::MAX);
+        merger.watched(Arc::new(Behind::said_after("the table".into(), crate::behind::By::Compactor(1), 1000, 0, Duration::ZERO, metrics.clone())));
+        merger.keeps(true);
+        merger.plan(&mut table).await;
+        assert_eq!(metrics.tables_behind.load(Relaxed), 1);
+        merger.keeps(false);
+        assert_eq!(metrics.tables_behind.load(Relaxed), 0);
+    }
+
+    /// All the tables of a server together have no more merges of old files
+    /// at work than half of its processors, and one on fewer than four, behind
+    /// or not. Told of fewer, those at work go on, and as many end as are too
+    /// many before the next begins.
+    #[tokio::test]
+    async fn the_merges_of_old_files_of_all_tables_have_no_more_than_half_of_the_processors() {
+        for (from, tables, cores, at_once) in [(1000, 1, 1.0, 1), (1000, 1, 2.0, 1), (1000, 1, 4.0, 2), (1000, 2, 1.0, 1), (1000, 2, 2.0, 1), (1000, 2, 4.0, 2), (1000, 3, 6.0, 3), (1000, 2, 16.0, 4), (0, 2, 2.0, 1), (0, 3, 4.0, 2), (0, 3, 16.0, 3)] {
+            let metrics = Arc::new(Metrics::default());
+            let places = Places::new(3, 4).catching_up_from(from);
+            // There is no room beside the batches: a merge that has its place
+            // waits there, as one that is at work.
+            let short = crate::held::Held::new(1, metrics.clone(), || 1 << 30);
+            places.held_to(&short);
+            let mut mergers = Vec::new();
+            for n in 0..tables {
+                let (store, table) = due(&format!("table-{n}"), 6).await;
+                let mut merger = Merger::new(for_due(4), store, Shape::Otel, false, metrics.clone(), None);
+                merger.share(&places);
+                (merger.cores, merger.busy_cores, merger.looked.0) = (cores, cores, Instant::now() + Duration::from_secs(3600));
+                mergers.push((merger, table));
+            }
+            for _ in 0..2 {
+                for (merger, table) in &mut mergers {
+                    merger.plan(table).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(4 - places.old_jobs.available_permits(), at_once, "from {from}: {tables} tables on {cores} processors");
+        }
+        let at_work = Arc::new(AtWork::of(4));
+        let one = || at_work.clone().one();
+        let mut turns = Vec::new();
+        for _ in 0..3 {
+            turns.push(one().await.unwrap());
+        }
+        at_work.hold_to(1);
+        let mut next = Box::pin(one());
+        for _ in 0..3 {
+            assert!(tokio::time::timeout(Duration::from_millis(20), next.as_mut()).await.is_err(), "{} at work", turns.len() + 1);
+            turns.pop();
+        }
+        let next = tokio::time::timeout(Duration::from_secs(30), next).await.expect("nobody is at work").unwrap();
+        at_work.hold_to(3);
+        let two = [one().await.unwrap(), one().await.unwrap()];
+        assert!(tokio::time::timeout(Duration::from_millis(20), one()).await.is_err());
+        // Fewer, and as many again before one has ended.
+        at_work.hold_to(1);
+        at_work.hold_to(4);
+        let last = one().await.unwrap();
+        assert_eq!(at_work.turns.available_permits(), 0);
+        drop((next, two, last));
+        assert_eq!(at_work.turns.available_permits(), 4);
+    }
+
+    /// While a server catches up, the memory its merges of old files and
+    /// folds leave is kept for the one whose turn it is: a fold that does not
+    /// fit beside a merge would else never begin, with a smaller merge there
+    /// to take what is left each time.
+    #[tokio::test]
+    async fn memory_is_kept_for_the_one_whose_turn_it_is_while_a_server_catches_up() {
+        let (store, mut table) = due("turns", 4).await;
+        let late = DataFile { path: store.url_for("data/late-ab-00.parquet"), size: 4096, rows: 120, min_ts_ns: 2 * DAY, max_ts_ns: 4 * DAY, sorted: true, day: None, stats: None, index: None, index_blob: None };
+        table.append(&[late], None).await.unwrap();
+        let fold = crate::fold::Fold { index: crate::engine::DEFAULT_INDEX.parse().unwrap(), parquet: Default::default(), day_rows: 0, room: crate::fold::room() };
+        let cfg = for_due(4);
+        let cfg = MergeConfig { policy: Policy { fold_late: true, ..cfg.policy }, fold: Some(fold), ..cfg };
+        let mut merger = Merger::new(cfg, store, Shape::Otel, false, Arc::new(Metrics::default()), None);
+        let places = Places::new(1, 4).catching_up_from(1000);
+        let _held = places.old_jobs.clone().acquire_many_owned(4).await.unwrap();
+        merger.share(&places);
+        (merger.cores, merger.busy_cores, merger.looked.0) = (16.0, 16.0, Instant::now() + Duration::from_secs(3600));
+        let under_way = |merger: &Merger| (merger.old_under_way - merger.folds_under_way, merger.folds_under_way);
+        merger.plan(&mut table).await;
+        assert!(under_way(&merger) == (1, 0) && places.catch_up.now());
+        // Room for a second and a third merge, and not for the fold.
+        let (one, fold) = (merger.old_need, 2 << 30);
+        assert!(one > 0 && 3 * one < fold, "{one}");
+        merger.old_budget = one + fold - 1;
+        merger.plan(&mut table).await;
+        assert_eq!((under_way(&merger), merger.put_off), ((1, 0), Some(fold)));
+        // Nor is the table planned again before there is room for it.
+        merger.looked_again = Instant::now() - AGAIN;
+        assert!(!merger.due_again());
+        merger.old_budget += 1;
+        assert!(!merger.due_again());
+        merger.looked_again = Instant::now() - AGAIN;
+        assert!(merger.due_again());
+        merger.plan(&mut table).await;
+        assert_eq!(under_way(&merger), (1, 1));
     }
 
     /// A table that is let go says which merges it waits for, where that is
@@ -2116,8 +2468,8 @@ mod tests {
         assert_eq!(way_of(&anyhow::anyhow!("row group 12 of 40 is short")), way_of(&anyhow::anyhow!("row group 3 of 7 is short")));
         assert_ne!(way_of(&anyhow::anyhow!("row group 12 is short")), way_of(&anyhow::anyhow!("no room")));
 
-        let tried = Tried { what: "a merge of old files", manifests: vec!["m1".into(), "m2".into()], files: 4, rows: 16_000, first: "s3://b/t/data/a-7.parquet".into() };
-        let failed = |failures, alike| Failed { merge: 1, failures, alike, way: way_of(&not_there()), not_before: Instant::now(), what: "a merge", first: String::new() };
+        let tried = Tried { what: "a merge of old files", manifests: vec!["m1".into(), "m2".into()], old_rows: vec![8_000; 2], files: 4, rows: 16_000, first: "s3://b/t/data/a-7.parquet".into() };
+        let failed = |failures, alike| Failed { merge: 1, failures, alike, way: way_of(&not_there()), old_rows: 8_000, not_before: Instant::now(), what: "a merge", first: String::new() };
         let first = said_of(&tried, "failed", &failed(1, 1), wait_after(1), &not_there());
         assert!(first.starts_with("a merge of old files failed, for the first time, and is tried again in 0.0 s; the table's other merges go on (4 files of 2 commits, 16000 rows, the first s3://b/t/data/a-7.parquet): reading a source"), "{first}");
         let third = said_of(&tried, "failed", &failed(3, 2), Duration::from_secs(2), &not_there());
@@ -2162,7 +2514,7 @@ mod tests {
         let (store, _) = crate::sink::tests::Sent::over(u64::MAX);
         let metrics = Arc::new(Metrics::default());
         let said = |metrics: &Metrics| (metrics.merges_refused_for_positions.load(Relaxed), metrics.merge_tables_bound_for_positions.load(Relaxed), metrics.merge_bound_for_positions_bytes.load(Relaxed));
-        let tried = Tried { what: "a merge of old files", manifests: vec!["m1".to_owned(), "m2".to_owned()], files: 4, rows: 16_000, first: "data/a.parquet".to_owned() };
+        let tried = Tried { what: "a merge of old files", manifests: vec!["m1".to_owned(), "m2".to_owned()], old_rows: vec![8_000; 2], files: 4, rows: 16_000, first: "data/a.parquet".to_owned() };
         let refused = |positions: u64, bytes: u64| anyhow::Error::new(PastPositions { word: "n".to_owned(), positions, sources: 4, bytes });
         let mut merger = Merger::new(cfg(1000), store.clone(), Shape::Otel, false, metrics.clone(), None);
         assert_eq!((merger.least_for_positions, merger.bound_for_positions(), said(&metrics)), (1, None, (0, 0, 0)));
@@ -2246,7 +2598,7 @@ mod tests {
         let (store, _) = crate::sink::tests::Sent::over(u64::MAX);
         let metrics = Arc::new(Metrics::default());
         let said = |metrics: &Metrics| (metrics.merges_refused_for_positions.load(Relaxed), metrics.merge_tables_bound_for_positions.load(Relaxed), metrics.merge_bound_for_positions_bytes.load(Relaxed));
-        let tried = Tried { what: "a merge of old files", manifests: vec!["m1".to_owned(), "m2".to_owned()], files: 4, rows: 16_000, first: "data/a.parquet".to_owned() };
+        let tried = Tried { what: "a merge of old files", manifests: vec!["m1".to_owned(), "m2".to_owned()], old_rows: vec![8_000; 2], files: 4, rows: 16_000, first: "data/a.parquet".to_owned() };
         let refused = |positions: u64, bytes: u64| anyhow::Error::new(PastPositions { word: "n".to_owned(), positions, sources: 4, bytes });
         let mut merger = Merger::new(cfg(128 * LEAST), store.clone(), Shape::Otel, false, metrics.clone(), None);
         assert_eq!(merger.least_for_positions, POSITIONS_BOUND_LEAST);

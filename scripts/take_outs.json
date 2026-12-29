@@ -2518,8 +2518,8 @@
     "name": "rows-of-a-merge-without-a-place-are-not-among-those-a-table-is-behind-by",
     "file": "src/merger.rs",
     "by": "core: a_fold_and_a_merge_take_turns_where_there_is_one_place",
-    "old": "behind.look(old_rows_waiting + without_place, left_rows_waiting, now)",
-    "new": "behind.look(old_rows_waiting, left_rows_waiting, now)"
+    "old": "rows.waiting = old_rows_waiting + without_place + failed;",
+    "new": "rows.waiting = old_rows_waiting + failed;"
   },
   {
     "name": "a-table-is-said-to-be-behind-at-every-look",
@@ -2545,8 +2545,8 @@
     "name": "a-server-that-is-behind-makes-one-merge-of-old-files-at-a-time",
     "file": "src/merger.rs",
     "by": "core: a_server_that_is_behind_has_more_merges_of_old_files_at_once_and_a_fold_among_them",
-    "old": "            Scope::Own if catches_up => ",
-    "new": "            Scope::Own if catches_up && self.fold_last => "
+    "old": "            Scope::Own if self.catch_up.now() => ",
+    "new": "            Scope::Own if self.catch_up.now() && self.fold_last => "
   },
   {
     "name": "a-server-that-catches-up-begins-no-fold",
@@ -2606,8 +2606,8 @@
     "name": "what-a-start-finds-waiting-is-held-against-the-tables-senders",
     "file": "src/behind.rs",
     "by": "core: what_a_start_finds_waiting_is_not_held_against_the_tables_senders",
-    "old": "self.refused_from.max(least.saturating_add(self.refused_from / 10))",
-    "new": "self.refused_from"
+    "old": "let most = match found > self.refused_from.saturating_mul(2) {",
+    "new": "let most = match found > u64::MAX - 1 {"
   },
   {
     "name": "what-a-writer-that-is-gone-left-is-held-against-a-servers-senders",
@@ -2670,5 +2670,130 @@
     "by": "core: folds_are_given_no_more_than_the_scratch_disk_has_free",
     "old": "            None => &PUT_BY_ELSEWHERE,",
     "new": "            None => &PUT_BY_GIVEN,"
+  },
+  {
+    "name": "a-table-that-takes-no-rows-is-not-planned-again-for-what-waits",
+    "file": "src/commit.rs",
+    "by": "core: a_table_that_takes_no_rows_has_its_merges_begin_once_other_tables_leave_them_room",
+    "old": "                    if merger.due_again() {",
+    "new": "                    if false {"
+  },
+  {
+    "name": "a-merge-that-failed-in-a-table-that-takes-no-rows-is-not-tried-again",
+    "file": "src/merger.rs",
+    "by": "core: a_table_that_takes_no_rows_has_its_merges_begin_once_other_tables_leave_them_room",
+    "old": "        if self.retry.is_some_and(|at| at <= now) {",
+    "new": "        if false {"
+  },
+  {
+    "name": "a-request-for-a-table-too-far-behind-waits-for-ever",
+    "file": "src/server.rs",
+    "by": "core: a_request_for_a_table_too_far_behind_is_answered_where_one_may_wait_for_ever",
+    "old": "within(Some(until), behind.takes())",
+    "new": "within(shard.max_wait.map(|_| until), behind.takes())"
+  },
+  {
+    "name": "the-rows-of-merges-that-failed-are-not-among-those-that-wait",
+    "file": "src/merger.rs",
+    "by": "core: a_table_whose_merges_fail_does_not_catch_up_by_that",
+    "old": [
+      "            failed += was.old_rows;",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-merge-that-failed-waits-no-longer-while-it-is-tried-again",
+    "file": "src/merger.rs",
+    "by": "core: a_table_whose_merges_fail_does_not_catch_up_by_that",
+    "old": "was.old_rows > 0 && !not_begun.contains(*path))",
+    "new": "was.old_rows > 0 && !not_begun.contains(*path) && !self.busy.contains(*path))"
+  },
+  {
+    "name": "what-a-start-finds-is-less-by-the-merges-at-work",
+    "file": "src/merger.rs",
+    "by": "core: a_table_whose_merges_fail_does_not_catch_up_by_that",
+    "old": "idle.chain(self.old_busy.iter().map(",
+    "new": "idle.chain(self.old_busy.iter().take(0).map("
+  },
+  {
+    "name": "a-merger-that-goes-leaves-its-table-refused",
+    "file": "src/merger.rs",
+    "by": "core: a_table_whose_merges_fail_does_not_catch_up_by_that",
+    "old": [
+      "        self.catch_up.look(&self.metrics);",
+      "        if let Some(behind) = &self.behind {",
+      "            behind.gone();",
+      "        }",
+      ""
+    ],
+    "new": [
+      "        self.catch_up.look(&self.metrics);",
+      ""
+    ]
+  },
+  {
+    "name": "a-table-has-caught-up-once-its-merges-have-begun",
+    "file": "src/behind.rs",
+    "by": "core: a_table_that_stays_behind_is_said_to_be_once_and_once_when_it_has_caught_up",
+    "old": "        if owed < self.from.div_ceil(2) {",
+    "new": "        if waiting < self.from.div_ceil(2) {"
+  },
+  {
+    "name": "every-start-of-a-server-takes-a-tenth-more",
+    "file": "src/behind.rs",
+    "by": "core: what_a_start_finds_waiting_is_not_held_against_the_tables_senders",
+    "old": "let most = match found > self.refused_from.saturating_mul(2) {",
+    "new": "let most = match found > 0 {"
+  },
+  {
+    "name": "a-table-that-a-compactor-no-longer-keeps-is-behind-there",
+    "file": "src/merger.rs",
+    "by": "core: a_table_that_a_compactor_no_longer_keeps_is_not_behind_here",
+    "old": [
+      "            behind.gone();",
+      "        }",
+      "        if !self.owes()"
+    ],
+    "new": [
+      "            let _ = behind;",
+      "        }",
+      "        if !self.owes()"
+    ]
+  },
+  {
+    "name": "the-memory-of-the-one-whose-turn-it-is-is-taken-by-others",
+    "file": "src/merger.rs",
+    "by": "core: memory_is_kept_for_the_one_whose_turn_it_is_while_a_server_catches_up",
+    "old": "self.old_under_way >= room || kept || ",
+    "new": "self.old_under_way >= room || "
+  },
+  {
+    "name": "a-table-is-planned-again-for-what-has-no-room-yet",
+    "file": "src/merger.rs",
+    "by": "core: memory_is_kept_for_the_one_whose_turn_it_is_while_a_server_catches_up",
+    "old": "self.old_under_way < self.old_room_now() && self.has_memory_for(need)",
+    "new": "self.old_under_way < self.old_room_now() && need > 0"
+  },
+  {
+    "name": "every-table-has-half-of-the-processors-for-itself",
+    "file": "src/merger.rs",
+    "by": "core: the_merges_of_old_files_of_all_tables_have_no_more_than_half_of_the_processors",
+    "old": "            at_work.hold_to(at_work_most(self.cfg.old_jobs, self.cores, self.busy_cores));",
+    "new": "            let _ = at_work;"
+  },
+  {
+    "name": "two-merges-of-old-files-are-at-work-on-two-processors",
+    "file": "src/merger.rs",
+    "by": "core: a_server_that_is_behind_has_more_merges_of_old_files_at_once_and_a_fold_among_them",
+    "old": "    if cores < 4.0 {",
+    "new": "    if cores < 2.0 {"
+  },
+  {
+    "name": "a-merge-that-ends-gives-its-turn-on-where-there-are-too-many",
+    "file": "src/merger.rs",
+    "by": "core: the_merges_of_old_files_of_all_tables_have_no_more_than_half_of_the_processors",
+    "old": "self.turn.take().filter(|_| most.1 > 0)",
+    "new": "self.turn.take().filter(|_| most.1 > usize::MAX - 1)"
   }
 ]

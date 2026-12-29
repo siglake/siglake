@@ -365,16 +365,23 @@ counters! {
     /// those begun that wait for a place among the ones the server's
     /// tables share. How far behind those merges are.
     old_rows_waiting,
-    /// Tables that more than `--merge-old-behind-rows` of those rows have
-    /// waited in for five minutes and that have not caught up since: those
-    /// the log says are behind (gauge, [`crate::behind`]).
+    /// Rows of the merges of old files and folds that failed and have not
+    /// gone through since, but those that are due again and counted above
+    /// (gauge): they wait as well, whether the next try is under way or is
+    /// yet to be made.
+    old_rows_failed,
+    /// Tables that are behind (gauge, [`crate::behind`]): those the log says
+    /// are, in which `--merge-old-behind-rows` of those rows or more waited
+    /// and that have not caught up in the five minutes since; and at once
+    /// those whose senders are told to send again.
     tables_behind,
     /// Whether a server's merges of old files and folds are given places
     /// whatever its processors are doing, for how many rows wait for them
     /// in all its tables (gauge, [`crate::merger::CatchUp`]).
     old_merges_catching_up,
     /// Folds that have a place and wait for their part of what the
-    /// process's folds may put by at one time (`--merge-fold-room-mib`),
+    /// process's folds may put by at one time (`--merge-fold-room-mib`), or
+    /// for as much to be free on the disk beside what others were given,
     /// and their rows (gauges). They are among the merges of old files in
     /// flight and not among the rows that wait.
     folds_waiting_for_room,

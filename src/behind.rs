@@ -14,10 +14,14 @@
 //!
 //! So each table's merger says here how many rows wait, at each of its
 //! plans, and this says in the log when that has been too many for too
-//! long, once, and once when it is over. And where many more wait than a
-//! server that catches up ([`crate::merger::CatchUp`]) lets come to that, the
-//! table's senders are told to send again until fewer do: what is put off is
-//! bounded, whatever the machine can do of it.
+//! long, once, and once when it is over. And where a server is told how
+//! many may wait (`--merge-old-refuse-rows`), the table's senders are told to
+//! send again from there on, until fewer do.
+//!
+//! The rows of a merge that failed wait as those of one that has not begun:
+//! until a merge of them goes through, whether its next try is under way or
+//! not. So a table whose merges fail does not catch up by that, and one that
+//! refuses its senders goes on refusing them.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -69,17 +73,35 @@ pub struct Behind {
     refused: Part,
 }
 
+/// The rows of a table that its merger has yet to merge, as it says them at a
+/// plan ([`Behind::look_at`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Rows {
+    /// Those that wait: of merges of old files and folds that are due and
+    /// have not begun, that have begun and have no place, and that failed
+    /// and have not gone through since.
+    pub waiting: u64,
+    /// And with them those of the merges and folds at work.
+    pub owed: u64,
+    /// The same two of the table's rows but those that another writer of it
+    /// left behind when it went ([`crate::merger::Merger::keeps`]).
+    pub own_waiting: u64,
+    pub own_owed: u64,
+}
+
 #[derive(Default)]
 struct Now {
     /// Since when, if it is: since as many rows waited as [`Behind::from`],
-    /// until fewer than half of them do.
+    /// until fewer than half as many are owed.
     since: Option<Instant>,
     /// Whether the log says that it is, and that its senders are told to
     /// send again.
     said: bool,
     refusal_said: bool,
-    /// The fewest rows that have waited since the table was opened.
-    least: Option<u64>,
+    /// The rows of its own that the table was owed when it was opened, and
+    /// the fewest it has been since.
+    found: Option<u64>,
+    least: u64,
 }
 
 impl std::fmt::Debug for Behind {
@@ -120,34 +142,43 @@ impl Behind {
         self.refuses.send_if_modified(|was| std::mem::replace(was, refuses) != refuses);
     }
 
-    /// `waiting` rows of the table wait at `at`. Gives what there is to say
-    /// of it in the log: once when the table has been behind for
-    /// as long as that takes, and once when it no longer is; and once in
-    /// between when its senders are told to send again.
+    /// The table is owed `rows` at `at`. Gives what there is to say of it in
+    /// the log: once when the table has been behind for as long as that
+    /// takes, and once when it no longer is; and once in between when its
+    /// senders are told to send again.
     ///
-    /// They are from [`Behind::refused_from`] rows on, less the `left` among
-    /// the waiting that another writer of the table left behind when it went
-    /// ([`crate::merger::Merger::keeps`]): those are none of theirs, and may
-    /// be as many as several servers had. What waited when the
-    /// table was opened is not held against them: a server that is put in
-    /// the place of one that let any number wait takes rows as it did, as
-    /// long as it brings that number down. They are told so from the fewest
-    /// that have waited since and a tenth of the setting more, where that is
-    /// more than the setting.
-    pub(crate) fn look(&self, waiting: u64, left: u64, at: Instant) -> Option<String> {
+    /// It is behind from [`Behind::from`] rows that wait on until fewer than
+    /// half as many are owed, those at work among them: merges that begin
+    /// have merged nothing yet, and what they take may come back.
+    ///
+    /// Its senders are told so while [`Behind::refused_from`] rows wait or
+    /// more, less those that another writer left behind: those are none of
+    /// theirs, and may be as many as several servers had. Of a table that
+    /// was owed more than twice that when it was opened, they are told so from
+    /// a tenth of the setting more on than the fewest it has been owed since:
+    /// a server that is put in the place of one that let any number wait
+    /// takes rows as it did, as long as it brings that number down. One that
+    /// refused its senders does not find so many when it is started again,
+    /// but the setting and what was at work: so its starts do not raise the
+    /// bound, one after another, by what each would let in.
+    pub(crate) fn look_at(&self, rows: Rows, at: Instant) -> Option<String> {
         let mut now = self.now.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let own = waiting.saturating_sub(left);
-        let least = own.min(now.least.unwrap_or(own));
-        now.least = Some(least);
-        let most = self.refused_from.max(least.saturating_add(self.refused_from / 10));
-        let refuses = self.refused_from > 0 && own >= most;
+        let Rows { waiting, owed, own_waiting, own_owed } = rows;
+        now.least = if now.found.is_none() { own_owed } else { now.least.min(own_owed) };
+        let found = *now.found.get_or_insert(own_owed);
+        // From how many on: more than the setting where far more were found.
+        let most = match found > self.refused_from.saturating_mul(2) {
+            true => self.refused_from.max(now.least.saturating_add(self.refused_from / 10)),
+            false => self.refused_from,
+        };
+        let refuses = self.refused_from > 0 && own_waiting >= self.refused_from && own_owed >= most;
         self.refuse(refuses);
-        if waiting < self.from.div_ceil(2) {
+        if owed < self.from.div_ceil(2) {
             now.refusal_said = false;
             let since = now.since.take()?;
             self.counted.set(&self.metrics.tables_behind, 0);
             return std::mem::take(&mut now.said).then(|| {
-                format!("the merges of old files of {} have caught up: {waiting} rows wait for them and for folds, after {:.0} s with more", self.table, at.duration_since(since).as_secs_f64())
+                format!("the merges of old files of {} have caught up: {waiting} rows wait for them and for folds, {:.0} s after {} or more did", self.table, at.duration_since(since).as_secs_f64(), self.from)
             });
         }
         if waiting < self.from {
@@ -167,16 +198,24 @@ impl Behind {
         };
         if refusal {
             return Some(format!(
-                "requests for {} are told to send again (429) while {most} rows or more wait for merges of its old files and for folds of late rows, {waiting} now (--merge-old-refuse-rows {}). Nothing that was acknowledged is lost, and what is sent again is taken once fewer wait. If that is too few rows for it, give {helps}: \"Is my server keeping up\" in docs/running.md. This is said once, until the table has caught up",
+                "requests for {} are told to send again (429) while {most} rows or more wait for merges of its old files and for folds of late rows, {waiting} now (--merge-old-refuse-rows {}). Nothing that was acknowledged is lost, and what is sent again is taken once fewer wait. If merges of the table fail, the lines before this one say why, and it takes no more until they go through. If that is too few rows for it, give {helps}: \"Is my server keeping up\" in docs/running.md. This is said once, until the table has caught up",
                 self.table, self.refused_from
             ));
         }
         Some(format!(
-            "the merges of old files of {} are behind: {waiting} rows wait for them and for folds of late rows, and it has been {} or more for {:.0} s. The rows are stored and can be asked about; until they are merged, questions about older days open more files. It catches up by itself when fewer rows come. If they keep coming, give {helps}: \"Is my server keeping up\" in docs/running.md. This is said once, and again when it is over",
+            "the merges of old files of {} are behind: {waiting} rows wait for them and for folds of late rows, and the table has not caught up since {} or more did, {:.0} s ago. The rows are stored and can be asked about; until they are merged, questions about older days open more files. It catches up by itself when fewer rows come. If they keep coming, give {helps}: \"Is my server keeping up\" in docs/running.md. This is said once, and again when it is over",
             self.table,
             self.from,
             long.as_secs_f64()
         ))
+    }
+
+    /// [`Behind::look_at`], of a table none of whose merges is at work:
+    /// `waiting` rows wait, `left` of them another writer's.
+    #[cfg(test)]
+    pub(crate) fn look(&self, waiting: u64, left: u64, at: Instant) -> Option<String> {
+        let own = waiting.saturating_sub(left);
+        self.look_at(Rows { waiting, owed: waiting, own_waiting: own, own_owed: own }, at)
     }
 
     /// The table's merger is gone, and nothing says any more how many wait.
@@ -219,7 +258,7 @@ mod tests {
         }
         assert_eq!(counted(), 0);
         let said = behind.look(1200, 0, at(620)).expect("nothing is said");
-        assert!(["s3://bucket/logs are behind", "1200 rows wait", "1000 or more for 320 s", "--merge-old-jobs, 4 now", "--limits", "siglake compact", "\"Is my server keeping up\""].iter().all(|part| said.contains(part)), "{said}");
+        assert!(["s3://bucket/logs are behind", "1200 rows wait", "since 1000 or more did, 320 s ago", "--merge-old-jobs, 4 now", "--limits", "siglake compact", "\"Is my server keeping up\""].iter().all(|part| said.contains(part)), "{said}");
         for secs in 621..5000 {
             assert_eq!(behind.look(1_000_000, 0, at(secs)), None);
         }
@@ -229,8 +268,11 @@ mod tests {
         let said = other.look(BEHIND_ROWS, 0, at(1301)).expect("nothing is said");
         assert!(said.contains("--old-jobs, 8 now") && !said.contains("--limits"), "{said}");
         assert_eq!(counted(), 2);
-        let said = behind.look(499, 0, at(5300)).expect("nothing is said");
-        assert!(said.contains("have caught up: 499 rows wait") && said.contains("after 5000 s"), "{said}");
+        // Merges that have begun have merged nothing yet.
+        let at_work = |owed: u64| Rows { waiting: 0, owed, own_waiting: 0, own_owed: owed };
+        assert_eq!((behind.look_at(at_work(500), at(5299)), counted()), (None, 2));
+        let said = behind.look_at(at_work(499), at(5300)).expect("nothing is said");
+        assert!(said.contains("have caught up: 0 rows wait") && said.contains("5000 s after 1000 or more did"), "{said}");
         assert_eq!((behind.look(0, 0, at(5301)), counted()), (None, 1));
         // One that is let go of is counted no longer.
         other.gone();
@@ -281,7 +323,9 @@ mod tests {
     }
 
     /// What waited in a table before its server was started is not held
-    /// against its senders, as long as it grows no more.
+    /// against its senders, as long as it grows no more: where it is more than
+    /// twice what may wait. Less is what a server leaves that refused them,
+    /// and one that is started again and again takes no more each time.
     #[test]
     fn what_a_start_finds_waiting_is_not_held_against_the_tables_senders() {
         let behind = Behind::new("s3://bucket/logs".into(), By::Server(4), 1000, 4000, Arc::new(Metrics::default()));
@@ -295,5 +339,24 @@ mod tests {
         assert_eq!([20_000, 20_399, 20_400, 19_000, 10_000, 10_399, 10_400].map(refuses), [false, false, true, false, false, false, true]);
         // And once that is no more than the setting, the setting is the bound.
         assert_eq!([3600, 3999, 4000, 3000, 3999, 4000].map(refuses), [false, false, true, false, false, true]);
+        // Merges that begin and fail, or are ended where they are, bring
+        // nothing down and nothing back.
+        let behind = Behind::new("s3://bucket/logs".into(), By::Server(4), 1000, 4000, Arc::new(Metrics::default()));
+        for waiting in [15_000, 20_000, 15_000, 20_000] {
+            behind.look_at(Rows { waiting, owed: 20_000, own_waiting: waiting, own_owed: 20_000 }, at);
+            assert!(!behind.refuses(), "{waiting}");
+        }
+        // Twenty starts, each sent rows until it takes no more, and nothing
+        // merged between them.
+        let mut waiting = 0;
+        for start in 1..=20 {
+            let behind = Behind::new("s3://bucket/logs".into(), By::Server(4), 1000, 4000, Arc::new(Metrics::default()));
+            behind.look(waiting, 0, at);
+            while !behind.refuses() {
+                waiting += 100;
+                behind.look(waiting, 0, at);
+            }
+            assert_eq!(waiting, 4000, "start {start}");
+        }
     }
 }
