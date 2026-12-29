@@ -338,14 +338,16 @@ pub struct EngineArgs {
     /// 22 to 42% longer. 0 folds whatever the table holds.
     #[arg(long, default_value_t = 2_500_000)]
     pub merge_fold_day_rows: u64,
-    /// Merges of old files under way at once, at most. There is one beside
-    /// an ingest that keeps every processor busy, and one more for every
-    /// two processors the server leaves idle, up to this many: a server at
-    /// rest, or one taking rows at half of what it could, catches up with
-    /// the old files that wait on the processors it is not using. Beyond
-    /// the first they begin only while they need together, at twice their
-    /// sources' bytes each, no more than a quarter of the machine's
-    /// memory. A billion rows of ninety days from sixteen senders, which
+    /// Merges of old files under way at once, at most. A table has one
+    /// beside an ingest that keeps every processor busy, and one more for
+    /// every two processors the server leaves idle, up to this many: a
+    /// server at rest, or one taking rows at half of what it could, catches
+    /// up with the old files that wait on the processors it is not using.
+    /// All the tables together have no more at work than half of the
+    /// processors, or than one and one more for every two idle where that is
+    /// more, and one on fewer than four processors. Beyond the first they
+    /// begin only while they need together no more than a quarter of the
+    /// machine's memory. A billion rows of ninety days from sixteen senders, which
     /// keep every processor busy, loaded at the same rate within 2% with
     /// this at four and at one, with one such merge at a time while rows
     /// came, and the merges ended 98 s after the last row where they took
@@ -364,19 +366,25 @@ pub struct EngineArgs {
     /// rows waiting at any time where 1.4 and 2.1 billion waited at the last
     /// row and more with every second, and the table was at rest 4.4 minutes
     /// after that row where it took 45. A billion never came to it. And from
-    /// which on a table is behind: the log says so when one has been for five
-    /// minutes, and when it no longer is, and `siglake_tables_behind` counts
-    /// them. 0: the merges and folds have what the ingest leaves idle, however
-    /// many rows wait, and the log says it at 500,000,000.
+    /// which on a table is behind, until fewer than half as many are yet to be
+    /// merged: the log says so when one has been for five minutes, and when it
+    /// no longer is, and `siglake_tables_behind` counts them. 0: the merges and
+    /// folds have what the ingest leaves idle, however many rows wait, and the
+    /// log says it at 500,000,000.
     #[arg(long, default_value_t = crate::behind::BEHIND_ROWS)]
     pub merge_old_behind_rows: u64,
     /// Rows of one table that wait so from which on its requests are told to
     /// send again (429 with Retry-After, UNAVAILABLE over gRPC), once each
-    /// has waited for --max-wait-secs, until fewer rows wait. A server that
-    /// catches up (--merge-old-behind-rows) does not come to it on a machine
-    /// that can do the work; one that cannot is held to what it can do and
-    /// does not put off more and more. What a server finds waiting when it
-    /// starts is not held against its senders, unless it grows. 0: never.
+    /// has waited for --max-wait-secs, until fewer rows wait. 0: never. For a
+    /// server that is sent more than it can merge for hours, by senders that
+    /// keep what they have for as long: one that gives up drops it. Give it
+    /// more rows than the table's largest day has: that many fall due at one
+    /// moment when a row comes that is dated ahead or the first after a day
+    /// without any, and are refused as those a server falls behind by are.
+    /// Rows of merges that fail count, so where they go on failing it lasts
+    /// until they are mended. More than twice as many that a server finds
+    /// waiting when it starts are not held against its senders, unless they
+    /// grow.
     #[arg(long, default_value_t = crate::behind::REFUSED_ROWS)]
     pub merge_old_refuse_rows: u64,
     /// Seconds after another server's last commit at which the server that

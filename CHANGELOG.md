@@ -10,26 +10,49 @@
   rows as fast as it can may put off more of that every second than it does.
   Every release did so, and nothing said it but one figure that nobody was told
   to watch: `siglake_old_rows_waiting`. The rows were in the table all the
-  while and every question found them, over more files. Now a table in which
-  500,000,000 rows or more (`--merge-old-behind-rows`) have waited for five
-  minutes is said to be behind, in one line of the log with what helps and one
-  when it has caught up, and `siglake_tables_behind` counts such tables: the
-  figure to put an alert on. A compactor says it of its tables too. "Is my
-  server keeping up" in [docs/running.md](docs/running.md#is-my-server-keeping-up)
-  has what to watch and what each number means.
-- **What a server may put off is bounded.** Where 2,000,000,000 rows of one
-  table wait for merges of old files and folds (`--merge-old-refuse-rows`; 0
-  never), its requests wait as they do for room and are then told to send again
-  (429 with `Retry-After`, `UNAVAILABLE` over gRPC) until fewer do. A server that
-  catches up (below) does not come to that on a machine that can do the work of
-  the rows it is sent; one that cannot takes them as fast as it can. Nothing of
-  such a request is taken and nothing acknowledged is lost, and the server's
-  other tables are taken rows for as ever. What a server finds waiting when it
-  starts is not held against its senders, so one put in the place of an earlier
-  release takes rows at once; nor is what a server that is gone left to it.
-  `siglake_refused_behind` counts the requests, and
-  `siglake_tables_refused_behind` the tables. A server started with `--compactor`
-  does not know what waits for its compactor and refuses nothing for it.
+  while and every question found them, over more files. Now a table is behind
+  from the moment 500,000,000 rows (`--merge-old-behind-rows`) wait in it until
+  fewer than half as many are yet to be merged. When that has lasted five
+  minutes and as many wait, the log says so in one line, with what helps, and in
+  another when the table has caught up, and `siglake_tables_behind` counts it: the figure to put
+  an alert on. A compactor says it of its tables too. The rows of a merge that
+  failed go on waiting until it has gone through, and have a figure of their own
+  while it is not due (`siglake_old_rows_failed`): a table does not catch up by
+  its merges failing. "Is my server keeping up" in
+  [docs/running.md](docs/running.md#is-my-server-keeping-up) has what to watch
+  and what each number means.
+- **A server can be told to take no more of a table's rows than it can merge**
+  (`--merge-old-refuse-rows`, off unless it is given). Where as many rows of one
+  table wait for merges of old files and folds, the table's requests wait as
+  they do for room and are then told to send again (429 with `Retry-After`,
+  `UNAVAILABLE` over gRPC) until fewer do. It is for a server that may be sent
+  more than it can do the work of for hours, from senders that can keep what
+  they have for as long: what it puts off then is the setting and what was on
+  its way when the setting was reached, where otherwise it grows for as long as
+  the rows come. Nothing of such a request is taken and nothing acknowledged is
+  lost, and the server's other tables are taken rows for as ever. But a sender
+  that gives up after a time of its own, or has room for so much and no more,
+  drops what it holds when a refusal outlasts that. `siglake_refused_behind`
+  counts the requests, and `siglake_tables_refused_behind` the tables. A server
+  started with `--compactor` does not know what waits for its compactor and
+  refuses nothing for it.
+
+  **What is still open:**
+
+  - It does not tell a server that falls behind from many rows that fall due at
+    one moment. A file is old by the newest time stamp in its table, not by the
+    clock. In a table that takes more rows a day than the setting, one row that
+    is dated two days ahead makes a whole day's rows due at once, and so does
+    the first row after a day without any; and a server that was keeping up
+    without effort then refuses the table's requests until enough of them are
+    merged. That is why it is off unless it is given.
+  - What a server finds waiting when it starts is not held against its senders
+    where it is more than twice the setting, as an earlier release may have left
+    it: the table is taken rows for until a tenth of the setting more wait than
+    the fewest since. Nothing is kept of that between starts, so each start that
+    finds as many, with nothing merged since the last, takes a tenth of the
+    setting more: twenty of them two settings. A server that finds fewer than
+    that takes no more than one that was not started again.
 
 ### Changed
 
@@ -41,18 +64,30 @@
   500,000,000 rows wait in all its tables together (`--merge-old-behind-rows`),
   those merges and folds have as many places as `--merge-old-jobs` (4), no more
   than half of the processors, whether any is idle or not, until a tenth as
-  many wait; of the two each has a place at the least. The ingest is slower
+  many wait. Merges and folds then each have a place where there are two or
+  more and the memory for both, and take turns where there is one, or memory
+  for one, as in 8 GiB. The ingest is slower
   meanwhile: ten billion rows of ninety days, sent without a pause to a server
   of 16 processors, were acknowledged at 2.70 million a second where 1.0.3 took
   2.83 million, 4% fewer. No more than 554 million rows waited at any time, where
   1.4 and 2.1 billion waited at the last row in two loads of 1.0.3 and more with
   every second; and the table was at rest four and a half minutes after its last
-  row in place of 45. A server that is sent fewer rows than it can take, or for a
-  few minutes only, never comes to that and is as it was: a billion rows of
-  either log benchmark are taken as fast as before. `--merge-old-behind-rows 0`
-  has them wait for idle processors as in 1.0.3; with `--merge-old-refuse-rows 0`
-  beside it a server puts off without bound as it did.
-  `siglake_old_merges_catching_up` is 1 while it lasts.
+  row in place of 45. A server that is sent fewer rows than it can take comes to that only where as many fall due at
+  one moment, as a day's rows of a table that takes more than that a day may,
+  and then for as long as they take to merge; a billion rows of either log
+  benchmark never do, and are taken as fast as before. On fewer than four
+  processors there is one place as there was, and catching up gives the folds
+  their turn and nothing more. `--merge-old-behind-rows 0` has the merges wait
+  for idle processors as in 1.0.3, and a server then puts off as many rows as
+  come. `siglake_old_merges_catching_up` is 1 while it lasts.
+- **All the tables of a server together have no more merges of old files and
+  folds at work than half of its processors**, or, where it leaves more of them
+  idle than that, one and one more for every two that are; and one on fewer
+  than four. Each table had such a count of its own before, up to
+  `--merge-old-jobs` in all: with one table on four processors or more, or on
+  eight or more with the default of 4, nothing is different. Several tables on
+  a small machine had one each at once, and that is felt: on two processors a
+  server took a third fewer rows a second with one of them at work.
 - **The folds of late rows have more of the scratch disk.** What the folds of a
   process may put by at one time (`--merge-fold-room-mib`) is a quarter of that
   disk unless it is told, or half of the memory where that is less, 32 GiB at
@@ -61,12 +96,24 @@
   was, and where what is put by is held in memory, or the process has 16 GiB of
   it or less, it is the same. A larger disk has more on it while folds run, up
   to 32 GiB; the log keeps its room before them where it is on the same one.
-  A volume that is limited to less than its disk, as an `emptyDir` with a
+  A fold is given no more than three quarters of what that disk has free
+  beside what the other folds and merges were given of it, on any disk now and
+  not only on the log's, and waits for other folds to end where it would have
+  less than it asks for: so on a disk that is nearly full they are made one at a
+  time as before, however large it is. A volume that is limited to less than its disk, as an `emptyDir` with a
   `sizeLimit`, is to be told of by hand where the process has more than 16 GiB
   of memory. The most that the rows of one fold may be written out is 64 GiB as
   before, unless a room is told. A fold that waits for its part is counted now
   (`siglake_folds_waiting_for_room`, `siglake_fold_rows_waiting_for_room`), and
   the log says it once one has waited for a minute.
+- **A merge of old files that waited for another table's begins once it can.**
+  The merges of old files of all a server's tables need together no more than a
+  quarter of its memory, and one for which there was no room began at its
+  table's next commit, or as another merge of the same table ended. A table
+  that took no more rows had neither, but for one look half a minute after its
+  last: its old files, and its late rows, then stayed as they were until the server next looked over the store, every ten minutes,
+  and for good where another server keeps the table or `--upkeep=false` is
+  said. Now it is looked for once a second.
 
 ## 1.0.3, 27 December 2026
 

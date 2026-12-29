@@ -34,8 +34,9 @@ use crate::metrics::{Metrics, Part};
 pub const BEHIND_ROWS: u64 = 500_000_000;
 
 /// And those from which on a server takes no more of the table's rows until
-/// fewer wait (`--merge-old-refuse-rows`).
-pub const REFUSED_ROWS: u64 = 2_000_000_000;
+/// fewer wait, where nobody says another number (`--merge-old-refuse-rows`):
+/// zero, for never.
+pub const REFUSED_ROWS: u64 = 0;
 
 /// How long a table has been behind before the log says so. A server that
 /// was sent much at once is behind for a minute or two and catches up.
