@@ -2044,6 +2044,8 @@ mod tests {
         }
         let policy = Policy { target_rows: 100, old_target_rows: 1000, old_after_ns: DAY, ..Policy::default() };
         for (me, waits, refuses) in [("another", 7, false), ("here", 7, true)] {
+            // As many as one merge puts together.
+            let refused_from = 1350;
             let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 1, keep_bytes: 0, left_after: Some(Duration::ZERO), quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
             let metrics = Arc::new(Metrics::default());
             let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), Some(me.to_string()));
@@ -2051,15 +2053,98 @@ mod tests {
             let _held = places.old_taken().await;
             merger.share(&places);
             merger.keeps(true);
-            let behind = Arc::new(Behind::said_after("memory:///left-behind".into(), crate::behind::By::Server(1), 0, 2000, Duration::ZERO, metrics.clone()));
+            let behind = Arc::new(Behind::said_after("memory:///left-behind".into(), crate::behind::By::Server(1), 0, refused_from, Duration::ZERO, metrics.clone()));
             // None of its own had waited when it opened the table.
             behind.look(0, 0, Instant::now());
             merger.watched(behind.clone());
+            // At the second plan what the first began has no place yet, and
+            // is under way.
+            merger.plan(&mut table).await;
             merger.plan(&mut table).await;
             assert_eq!(metrics.left_writers.load(Relaxed), if me == "here" { 1 } else { 2 });
             assert_eq!((metrics.old_rows_waiting.load(Relaxed), merger.old_under_way), ((waits + 1) * 1350, 1), "{me}");
             assert_eq!((behind.refuses(), metrics.tables_behind.load(Relaxed)), (refuses, 1), "{me}: {:?}", merger.told);
         }
+    }
+
+    /// Nor is it where those merges fail, whose files are not there, with as
+    /// many of the server's own rows at work as may wait and none waiting.
+    #[tokio::test]
+    async fn failed_merges_of_what_a_writer_left_are_not_held_against_a_servers_own_senders() {
+        let (store, mut table) = due("left-failing", 0).await;
+        let of = async |table: &mut Table, writer: &str, merges: i64| {
+            table.write_as(Some(writer));
+            for n in 0..3 * merges {
+                let file = DataFile { path: store.url_for(&format!("data/{writer}-{n:02}.parquet")), size: 4096, rows: 450, min_ts_ns: n * 1_000_000_000, max_ts_ns: n * 1_000_000_000 + 999, sorted: true, day: None, stats: None, index: None, index_blob: None };
+                table.append(&[file], None).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        of(&mut table, "gone", 4).await;
+        let metrics = Arc::new(Metrics::default());
+        let cfg = MergeConfig { left_after: Some(Duration::ZERO), ..for_due(2) };
+        let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), Some("here".to_string()));
+        let places = Places::new(1, 2);
+        merger.share(&places);
+        merger.keeps(true);
+        (merger.cores, merger.busy_cores, merger.looked.0) = (16.0, 0.0, Instant::now() + Duration::from_secs(3600));
+        let behind = Arc::new(Behind::said_after("the table".into(), crate::behind::By::Server(2), 0, 2000, Duration::ZERO, metrics.clone()));
+        behind.look(0, 0, Instant::now());
+        merger.watched(behind.clone());
+        let began = Instant::now();
+        while merger.after.len() < 12 || !merger.idle() {
+            assert!(began.elapsed() < Duration::from_secs(60), "the merges do not fail");
+            merger.plan(&mut table).await;
+            assert!(!behind.refuses());
+            while !merger.idle() {
+                let first = merger.done_rx.recv_async().await.unwrap();
+                merger.settle(&mut table, Some(first)).await;
+            }
+        }
+        // They wait for their next tries, and two merges of the server's own
+        // have both places.
+        merger.after.values_mut().for_each(|failed| failed.not_before = Instant::now() + Duration::from_secs(3600));
+        let short = crate::held::Held::new(1, metrics.clone(), || 1 << 30);
+        places.held_to(&short);
+        merger.share(&places);
+        of(&mut table, "here", 2).await;
+        merger.plan(&mut table).await;
+        while places.old_jobs.available_permits() > 0 {
+            assert!(began.elapsed() < Duration::from_secs(60), "the server's own merges have no place");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        merger.plan(&mut table).await;
+        assert_eq!((merger.old_under_way, metrics.old_rows_waiting.load(Relaxed), metrics.old_rows_failed.load(Relaxed)), (2, 0, 4 * 1350));
+        assert_eq!((behind.refuses(), metrics.tables_behind.load(Relaxed)), (false, 1), "{:?}", merger.told);
+        // Whoever says how far the table is behind is told which of them are
+        // of merges that failed.
+        merger.watched(Arc::new(Behind::said_after("the table".into(), crate::behind::By::Server(2), 1000, 0, Duration::ZERO, metrics.clone())));
+        merger.plan(&mut table).await;
+        assert!(merger.told.last().is_some_and(|said| said.contains("5400 rows wait") && said.contains("5400 of them are of merges that failed")), "{:?}", merger.told.last());
+    }
+
+    /// Fresh commits whose merge fails are tried again as old files are, and
+    /// are not among the old rows that wait for it.
+    #[tokio::test]
+    async fn a_merge_of_fresh_commits_that_fails_leaves_no_old_rows_waiting() {
+        let (store, mut table) = due("fresh", 0).await;
+        for n in 0..10i64 {
+            let file = DataFile { path: store.url_for(&format!("data/cd-{n:03}.parquet")), size: 4096, rows: 5, min_ts_ns: 100 * DAY + n * 1_000, max_ts_ns: 100 * DAY + n * 1_000 + 999, sorted: true, day: None, stats: None, index: None, index_blob: None };
+            table.append(&[file], None).await.unwrap();
+        }
+        let metrics = Arc::new(Metrics::default());
+        let mut merger = Merger::new(for_due(1), store, Shape::Otel, false, metrics.clone(), None);
+        merger.watched(Arc::new(Behind::said_after("the table".into(), crate::behind::By::Server(1), 1, 1, Duration::ZERO, metrics.clone())));
+        let began = Instant::now();
+        while metrics.merge_failures.load(Relaxed) < 3 {
+            assert!(began.elapsed() < Duration::from_secs(60), "the merge is not tried again: {:?}", merger.told);
+            merger.plan(&mut table).await;
+            assert_eq!((merger.old_under_way, metrics.old_rows_failed.load(Relaxed), metrics.old_rows_waiting.load(Relaxed), metrics.tables_behind.load(Relaxed)), (0, 0, 0, 0));
+            if let Ok(Ok(first)) = tokio::time::timeout(Duration::from_millis(5), merger.done_rx.recv_async()).await {
+                merger.settle(&mut table, Some(first)).await;
+            }
+        }
+        assert!(merger.after.len() >= 10 && merger.read_anew == metrics.merge_failures.load(Relaxed), "{} commits, the table read {} times", merger.after.len(), merger.read_anew);
     }
 
     /// Of merges of old files and folds, where both have work, the kind that
@@ -2160,7 +2245,8 @@ mod tests {
     }
 
     /// A compactor whose table is another's to keep knows no more how much of
-    /// it waits, and counts it no longer among those that are behind.
+    /// it waits, and counts it no longer among those that are behind, nor the
+    /// rows of its merges that failed.
     #[tokio::test]
     async fn a_table_that_a_compactor_no_longer_keeps_is_not_behind_here() {
         let (store, mut table) = due("handed-over", 3).await;
@@ -2171,8 +2257,17 @@ mod tests {
         merger.keeps(true);
         merger.plan(&mut table).await;
         assert_eq!(metrics.tables_behind.load(Relaxed), 1);
+        let began = Instant::now();
+        while metrics.old_rows_failed.load(Relaxed) == 0 {
+            assert!(began.elapsed() < Duration::from_secs(60), "the merges do not fail");
+            if let Ok(Ok(first)) = tokio::time::timeout(Duration::from_millis(5), merger.done_rx.recv_async()).await {
+                merger.settle(&mut table, Some(first)).await;
+            }
+            merger.plan(&mut table).await;
+        }
+        assert_eq!(metrics.tables_behind.load(Relaxed), 1);
         merger.keeps(false);
-        assert_eq!(metrics.tables_behind.load(Relaxed), 0);
+        assert_eq!((metrics.tables_behind.load(Relaxed), metrics.old_rows_failed.load(Relaxed)), (0, 0));
     }
 
     /// All the tables of a server together have no more merges of old files
@@ -2241,7 +2336,7 @@ mod tests {
         let fold = crate::fold::Fold { index: crate::engine::DEFAULT_INDEX.parse().unwrap(), parquet: Default::default(), day_rows: 0, room: crate::fold::room() };
         let cfg = for_due(4);
         let cfg = MergeConfig { policy: Policy { fold_late: true, ..cfg.policy }, fold: Some(fold), ..cfg };
-        let mut merger = Merger::new(cfg, store, Shape::Otel, false, Arc::new(Metrics::default()), None);
+        let mut merger = Merger::new(cfg.clone(), store.clone(), Shape::Otel, false, Arc::new(Metrics::default()), None);
         let places = Places::new(1, 4).catching_up_from(1000);
         let _held = places.old_jobs.clone().acquire_many_owned(4).await.unwrap();
         merger.share(&places);
@@ -2264,6 +2359,17 @@ mod tests {
         assert!(merger.due_again());
         merger.plan(&mut table).await;
         assert_eq!(under_way(&merger), (1, 1));
+        // Where nothing is kept for anyone, it is planned again as soon as the
+        // least of what did not begin has room.
+        drop(merger);
+        let mut merger = Merger::new(cfg, store, Shape::Otel, false, Arc::new(Metrics::default()), None);
+        let places = Places::new(1, 4);
+        let _held = places.old_jobs.clone().acquire_many_owned(4).await.unwrap();
+        merger.share(&places);
+        (merger.cores, merger.busy_cores, merger.looked.0) = (16.0, 0.0, Instant::now() + Duration::from_secs(3600));
+        merger.old_budget = one;
+        merger.plan(&mut table).await;
+        assert_eq!((under_way(&merger), merger.put_off), ((1, 0), Some(one)));
     }
 
     /// A table that is let go says which merges it waits for, where that is

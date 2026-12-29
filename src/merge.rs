@@ -7425,6 +7425,9 @@ pub(crate) mod tests {
         // A directory that is not beside the log has what is free.
         let elsewhere = std::env::temp_dir().join(format!("siglake-beside-none-{}", uuid::Uuid::now_v7().simple()));
         assert!(put_by_for(Some(&elsewhere), u64::MAX).0.is_some());
+        // And what a merge is given there is counted as well, for the folds
+        // that look at what is left.
+        assert_eq!(put_by_for(Some(&elsewhere), 5 * GIB).1.map(|given| given.bytes()), Some(5 * GIB));
         BESIDE_LOG_FOR.lock().unwrap().retain(|(beside, ..)| beside != &dir);
         std::fs::remove_dir_all(&dir).unwrap();
     }

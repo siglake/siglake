@@ -2837,5 +2837,60 @@
     "by": "core: a_table_behind_with_merges_that_fail_is_told_what_helps_those",
     "old": "match (failed, waiting.saturating_sub(failed) < self.from) {",
     "new": "match (failed, waiting.saturating_sub(failed) < u64::MAX) {"
+  },
+  {
+    "name": "the-line-of-a-table-that-is-behind-is-not-told-what-failed",
+    "file": "src/merger.rs",
+    "by": "core: failed_merges_of_what_a_writer_left_are_not_held_against_a_servers_own_senders",
+    "old": [
+      "        rows.failed = failed;",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "failed-merges-of-a-writer-that-is-gone-are-the-senders",
+    "file": "src/merger.rs",
+    "by": "core: failed_merges_of_what_a_writer_left_are_not_held_against_a_servers_own_senders",
+    "old": "(rows.waiting - left_rows_waiting - left_failed)",
+    "new": "(rows.waiting - left_rows_waiting)"
+  },
+  {
+    "name": "what-is-at-work-of-a-writer-that-is-gone-is-the-senders",
+    "file": "src/merger.rs",
+    "by": "core: what_a_writer_that_is_gone_left_waiting_is_not_held_against_a_servers_own_senders",
+    "old": "rows.own_owed += if is_left(path) { 0 } else { of };",
+    "new": "rows.own_owed += of;"
+  },
+  {
+    "name": "a-compactor-that-gives-a-table-up-goes-on-counting-what-failed",
+    "file": "src/merger.rs",
+    "by": "core: a_table_that_a_compactor_no_longer_keeps_is_not_behind_here",
+    "old": [
+      "            self.said[9].set(&self.metrics.old_rows_failed, 0);",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "fresh-merges-that-fail-are-counted-as-old",
+    "file": "src/merger.rs",
+    "by": "core: a_merge_of_fresh_commits_that_fails_leaves_no_old_rows_waiting",
+    "old": "if task.old { files.iter().map(|file| file.rows).sum() } else { 0 }).collect(),",
+    "new": "files.iter().map(|file| file.rows).sum()).collect(),"
+  },
+  {
+    "name": "the-largest-of-what-was-put-off-is-looked-for",
+    "file": "src/merger.rs",
+    "by": "core: memory_is_kept_for_the_one_whose_turn_it_is_while_a_server_catches_up",
+    "old": ".map_or(need, |least| least.min(need))",
+    "new": ".map_or(need, |least| least.max(need))"
+  },
+  {
+    "name": "what-merges-put-by-on-a-disk-of-its-own-is-not-counted",
+    "file": "src/merge.rs",
+    "by": "core: what_is_put_by_beside_the_log_leaves_the_log_its_room",
+    "old": "_ => (Some(dir), Some(PutBy::given(dir, bytes))),",
+    "new": "_ => (Some(dir), beside_log(dir).map(|_| PutBy::given(dir, bytes))),"
   }
 ]
