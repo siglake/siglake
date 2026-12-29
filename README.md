@@ -46,11 +46,11 @@ them is in none of the ingest rates. Of the 215.0 s until nothing was left
 to merge of Hippodrome's logs, 30.0 are the wait of a server for a quiet
 table before its last merge; every row was in the table after 184.0. The
 ten billion rows were all in the table after 3,556 s and nothing was left
-to merge after 6,297: since 1.0.2 a server's folds of late rows into their
-days share a bounded room on its scratch disk, and this table's are so
-large that they were made one at a time, but for a smaller one near the end
-that was made beside another. Release 1.0.1 left this table at rest at
-2.28M rows/s (1,785 MiB/s).
+to merge after 6,297: in 1.0.2 and 1.0.3 a server's folds of late rows into
+their days share a room on its scratch disk, 8 GiB at the most unless told,
+and this table's are so large that they were made one at a time, but for a
+smaller one near the end that was made beside another. Release 1.0.1 left this
+table at rest at 2.28M rows/s (1,785 MiB/s).
 
 Times are geometric means over a benchmark's questions: 57 for Hippodrome,
 16 operations for the hard log corpus, 20 for the traces and 18 for the

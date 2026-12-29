@@ -31,12 +31,13 @@
   table's requests wait as they do for room and are then told to send again
   (429 with `Retry-After`, `UNAVAILABLE` over gRPC) until fewer are yet to be
   merged than at any time since as many wait, or fewer wait than the setting. A
-  merge that ends does not lift it by itself: all that came in those ten
-  minutes beyond what was merged has to be merged, or be at work, first. It is
-  for a server that may be sent more than it can do the work of for hours, from
-  senders that can keep what they have for as long: what it puts off then is
-  the setting and what comes in those ten minutes, where otherwise it grows for
-  as long as the rows come. Many rows that fall due at one moment, as a whole
+  merge that ends does not lift it by itself: where as many wait still, all that
+  came in those ten minutes beyond what was merged has to be merged first, and
+  what is at work has not been. It is for a server that may be sent more than it
+  can do the work of for hours, from senders that can keep what they have for as
+  long: what it puts off then is the setting and what comes in those ten
+  minutes, where otherwise it grows for as long as the rows come. Many rows that
+  fall due at one moment, as a whole
   day's do when a row comes that is dated ahead, come down with every merge,
   and nobody is told to send again for them while they do. Nothing of such a
   request is taken and nothing acknowledged is lost, and the server's other
@@ -135,8 +136,9 @@
   moment, as a day's rows of a table that takes more than that a day may, and
   then for as long as they take to merge; a billion rows of either log
   benchmark never do, and are taken as fast as before. On fewer than four
-  processors there is one place, as there was beside such an ingest, and
-  catching up gives the folds their turn and nothing more.
+  processors, or where `--merge-jobs` is 1 and the memory under 5.3 GiB, as it
+  is there unless told, there is one place, as there was beside such an ingest,
+  and catching up gives the folds their turn and nothing more.
   `--merge-old-behind-rows 0` has the merges wait for idle processors as in
   1.0.3, and a server then puts off as many rows as come.
   `siglake_old_merges_catching_up` is 1 while it lasts.
@@ -153,22 +155,27 @@
 - **The folds of late rows have more of the scratch disk.** What the folds of a
   process may put by at one time (`--merge-fold-room-mib`) is a quarter of that
   disk unless it is told, or half of the memory where that is less, 32 GiB at
-  the most, where it was 8 GiB whatever the disk: folds of ordinary rows ask
-  for four or five each, so they were made one at a time. It is never less than
-  it was, and where what is put by is held in memory, or the process has 16 GiB
-  of it or less, it is the same. A larger disk has more on it while folds run,
-  up to 32 GiB; the log keeps its room before them where it is on the same one.
-  A fold is given no more than three quarters of what that disk has free beside
-  what the other folds and merges were given of it, on any disk now and not
-  only on the log's, and waits for other folds to end where it would have less
-  than it asks for: so on a disk that is nearly full they are made one at a
-  time as before, however large it is. A volume that is limited to less than
-  its disk, as an `emptyDir` with a `sizeLimit`, is to be told of by hand where
-  the process has more than 16 GiB of memory. The most that the rows of one
-  fold may be written out is 64 GiB as before, unless a room is told. A fold
-  that waits for its part is counted now (`siglake_folds_waiting_for_room`,
-  `siglake_fold_rows_waiting_for_room`), and the log says it once one has
-  waited for a minute.
+  the most, where it was 8 GiB however large the disk: folds of ordinary rows
+  ask for four or five each, so they were made one at a time. It is never less
+  than it was, and where what is put by is held in memory, or the process has 16
+  GiB of it or less, or the disk 32 GiB or less, it is the same. A larger disk
+  has more on it while folds run, up to 32 GiB; the log keeps its room before
+  them where it is on the same one. A fold is given no more than three quarters
+  of what that disk has free beside what the other folds and merges were given
+  of it, on any disk now and not only on the log's, and waits for other folds to
+  end where it would have less than it asks for: so on a disk that is nearly full
+  they are made one at a time as before, however large it is. That a volume is
+  limited to less than its disk, as an `emptyDir` with a `sizeLimit`, is not
+  seen. Where the process has more than 16 GiB of memory folds may have more
+  there than the 8 GiB they had, up to half of the memory, a quarter of the disk
+  and 32 GiB: raise a limit that does not hold that and what merges put by
+  beside it, or say the room by hand (`--merge-fold-room-mib`, 8192 for what it
+  was). What goes for any limit is under "Rows that come late" in
+  [docs/running.md](docs/running.md). The most that the rows of one fold may be
+  written out is 64 GiB as before, unless a room is told. A fold that waits for
+  its part is counted now (`siglake_folds_waiting_for_room`,
+  `siglake_fold_rows_waiting_for_room`), and the log says it once one has waited
+  for a minute.
 - **A merge of old files that waited for another table's begins once it can.**
   The merges of old files of all a server's tables need together no more than a
   quarter of its memory, unless there is but one, and one for which there was
@@ -186,8 +193,9 @@
   next rows for the table: until then it tried the merge again every five
   minutes, and it failed each time.
 - A table whose files could not be listed, as where the store does not answer
-  for one of its manifests, is planned for merges again within ten seconds,
-  whatever comes to it. It was at its next commit, at the end of a merge, or
+  for one of its manifests, is planned for merges again by its server at the end
+  of the first commit interval that ends ten seconds later or more, though
+  nothing comes to it. It was at its next commit, at the end of a merge, or
   once in each commit interval for as long as the look at a table gone quiet
   had not been made; and a table whose senders are told to send again may have
   none of these.

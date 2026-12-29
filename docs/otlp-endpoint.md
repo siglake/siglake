@@ -386,7 +386,7 @@ again, once from the server the sender was given.
 | 404 | `NOT_FOUND` | no table of that name; a server of one table asked for a named one; any other path | no |
 | 413 | `RESOURCE_EXHAUSTED` | longer than it may be, as it arrives or decompressed, or of more rows than a request may hold, or of rows that repeat more than 128 GiB of what is said once for them, or with one row of more than 128 MiB (`--max-row-mb`); the text says which, with the sizes | no |
 | 415 | `UNIMPLEMENTED` | neither `application/x-protobuf` nor `application/json`, or an encoding that is not gzip or zstd; at a gRPC address, a content type that does not begin `application/grpc`, which is answered as plain HTTP with no gRPC status | no |
-| 429 | `UNAVAILABLE` | the server is well and has had no room for the request, or has been measuring others, for as long as one may wait (`--max-wait-secs`), over HTTP with `Retry-After: 1`; or the request's workspace has sent what it may (`--limits`), over HTTP with `Retry-After` the seconds until it has something left | yes |
+| 429 | `UNAVAILABLE` | the server is well and has had no room for the request, or has been measuring others, for as long as one may wait (`--max-wait-secs`), over HTTP with `Retry-After: 1`; or the store takes none of the files of the request's table, and as many MiB of files are on their way to it as may be then, those of every table together (`--refused-uploads-mb`), which is said at once, or too many rows of the table wait for the merges of its old files and do not come down (`--merge-old-refuse-rows`, off unless it is given), which is said once the request has waited as for room, both over HTTP with `Retry-After: 5`; or the request's workspace has sent what it may (`--limits`), over HTTP with `Retry-After` the seconds until it has something left | yes |
 | 503 | `UNAVAILABLE` | the server has as many tables open as it may (`--max-tables`), cannot open the table now (the catalog is away), or is stopping; over HTTP with `Retry-After: 1`. Or the same request, sent before, is still on its way into the log | yes |
 
 A token is checked before the body is read, for the workspace the headers
@@ -408,14 +408,15 @@ A server whose memory for requests is all taken lets a request wait for
 room, which is how a sender is slowed to what the server can take: in a
 billion rows sent without pause the longest such wait was 0.63 s. A request
 that has waited four seconds (`--max-wait-secs`; 0 for however long it
-takes) is refused with 429, and nothing of it has been taken. That is a
-server that is full and not one that is busy: its workers hold what they
-have, because the store or the catalog does not answer and as much waits
-for a commit as may (`--max-uncommitted-mb`). Four seconds is inside the
-five that the OpenTelemetry Collector's exporters give one attempt unless
-told (`timeout`; its OTLP/HTTP exporter gives thirty, and the SDKs' ten
-for a batch), so that a sender is answered and does not give the request
-up without knowing what became of it.
+takes, but for a table that is behind with its merges, below) is refused with
+429, and nothing of it has been taken. That is a server that is full and not
+one that is busy: its workers hold what they have, because the store or the
+catalog does not answer and as much waits for a commit as may
+(`--max-uncommitted-mb`). Four seconds is inside the five that the
+OpenTelemetry Collector's exporters give one attempt unless told (`timeout`;
+its OTLP/HTTP exporter gives thirty, and the SDKs' ten for a batch), so that a
+sender is answered and does not give the request up without knowing what became
+of it.
 
 A request for a table whose files the store refuses, while as much of them
 waits as may (`--refused-uploads-mb`), is refused with 429 as well, at once
@@ -428,13 +429,13 @@ memory ("When the store fails" in [running.md](running.md)).
 
 A server that was told to (`--merge-old-refuse-rows`, off unless it is given)
 has a request for a table in which so many rows wait for the merges of its old
-files, and have not come down for ten minutes, wait as for room, and then
-refuses it with 429 and `Retry-After: 5`, until they do. That may take minutes
-or hours, and as long as merges of the table fail it does not end; a sender is
-to keep what it has for as long, or loses it: the OpenTelemetry Collector's
-exporters try for 300 seconds unless told otherwise (`max_elapsed_time` under
-`retry_on_failure`; "Is my server keeping up" in
-[running.md](running.md#is-my-server-keeping-up)).
+files, and have not come down for ten minutes, wait as for room, or four
+seconds where `--max-wait-secs` is 0, and then refuses it with 429 and
+`Retry-After: 5`, until they do. That may take minutes or hours, and as long as
+merges of the table fail it does not end; a sender is to keep what it has for
+as long, or loses it: the OpenTelemetry Collector's exporters try for 300
+seconds unless told otherwise (`max_elapsed_time` under `retry_on_failure`; "Is
+my server keeping up" in [running.md](running.md#is-my-server-keeping-up)).
 
 It is 429 and not 503 because the server is well and is asking its senders
 to slow down, where the other refusals for now are of a server that cannot
