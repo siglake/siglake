@@ -7412,6 +7412,70 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A server with a log, its table in a catalog, takes a request of seven
+    /// rows and answers it, and is killed while its commit of them waits for
+    /// the catalog's answer, `fate` being what becomes of that commit: from
+    /// there on nothing of it does anything, as nothing of a killed program
+    /// does. Another starts on its log and is stopped in order. Returns how
+    /// many rows that one read back from the log, and how many the table has
+    /// in the end, in how many files.
+    fn killed_with_a_commit_out(fate: crate::catalog::Fate) -> (u64, u64, usize) {
+        let dir = scratch("outlived");
+        let (table, wal) = (dir.join("table"), dir.join("wal"));
+        std::fs::create_dir_all(&table).unwrap();
+        let url = format!("file://{}", table.canonicalize().unwrap().display());
+        let name = crate::catalog::TableName { namespace: "tests".to_string(), table: "outlived".to_string() };
+        let catalog = crate::catalog::Catalog::memory();
+        crate::sink::KEPT_IN.lock().unwrap().push((url.clone(), catalog.clone(), name.clone()));
+        let flags = ["--sink", &url, "--wal-dir", wal.to_str().unwrap()];
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        let (_, engine, tables, shard) = begun(&flags);
+        let answer = catalog.lose_an_answer(fate);
+        rt.block_on(async {
+            let to = Addressed { signal: Signal::Logs, table: None, workspace: None, untold: None, key: None };
+            assert!(take(&shard, to, logs(7), Encoding::Identity, logs(7)).await.is_ok(), "the request is answered as taken");
+            shard.seal_now().await;
+            tokio::time::timeout(Duration::from_secs(60), answer.done()).await.expect("the rows are committed");
+        });
+        // Not let go of, which would end it in order: it is never heard of again.
+        std::mem::forget((engine, tables, shard, answer));
+
+        let (metrics, engine, tables, shard) = begun(&flags);
+        let read_back = metrics.records_in.load(Relaxed);
+        rt.block_on(shard.seal_now());
+        drop((shard, tables));
+        engine.shutdown().unwrap();
+        let store = crate::sink::Store::open(&SinkSpec::Local(table), "us-west-2").unwrap().unwrap();
+        let held = rt.block_on(crate::iceberg::read_snapshot_from_manifests(&store, crate::batch::Shape::Otel)).unwrap().unwrap();
+        // What was committed has left the log.
+        assert_eq!(std::fs::read_dir(wal.join("shard-00")).unwrap().count(), 0);
+        crate::sink::KEPT_IN.lock().unwrap().retain(|(of, ..)| *of != url);
+        std::fs::remove_dir_all(&dir).unwrap();
+        (read_back, held.rows, held.files.len())
+    }
+
+    /// A server that is killed with a commit out leaves its rows in the table
+    /// once, where that commit had been made before the next start looked,
+    /// which then reads nothing back, and where it never is.
+    #[test]
+    fn a_server_killed_with_a_commit_out_leaves_its_rows_in_the_table_once() {
+        use crate::catalog::Fate;
+        assert_eq!(killed_with_a_commit_out(Fate::Done), (0, 7, 1));
+        assert_eq!(killed_with_a_commit_out(Fate::NotDone), (7, 7, 1));
+    }
+
+    /// And where it waits in the catalog's database, as behind another's lock
+    /// on the table's row, and is made there after the next start has asked
+    /// the table what of the log it holds: that one reads the rows back, loses
+    /// its turn to the commit that waited, and commits them on top of it.
+    #[test]
+    #[ignore = "fails: the commit of a server that was killed is made after the next has read the log, and the rows are in the table twice"]
+    fn a_commit_that_outlives_its_server_leaves_its_rows_in_the_table_once() {
+        let (read_back, rows, files) = killed_with_a_commit_out(crate::catalog::Fate::Late);
+        assert_eq!(rows, 7, "of 7 rows acknowledged once, {read_back} were read back from the log, and the table has {rows} in {files} files");
+    }
+
     #[test]
     fn what_is_mended_in_a_request_is_told_its_sender_with_its_next() {
         let dir = scratch("told");

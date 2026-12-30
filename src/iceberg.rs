@@ -10380,6 +10380,8 @@ mod tests {
         /// That answer has come and gone no further, and the connection is
         /// closed on both sides once the test has said so.
         cut: Arc<crate::catalog::LostAnswer>,
+        /// Closes the connections there are, on both sides, at once.
+        close: Arc<tokio::sync::Notify>,
     }
 
     impl Way {
@@ -10387,13 +10389,19 @@ mod tests {
             let (who, place) = url.split_once('@').expect("who asks");
             let (at, database) = place.split_once('/').expect("a database");
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let way = Way { url: format!("{who}@{}/{database}", listener.local_addr().unwrap()), cuts: Arc::default(), cut: Arc::default() };
-            let (at, cuts, cut) = (at.to_string(), way.cuts.clone(), way.cut.clone());
+            let way = Way { url: format!("{who}@{}/{database}", listener.local_addr().unwrap()), cuts: Arc::default(), cut: Arc::default(), close: Arc::default() };
+            let (at, cuts, cut, close) = (at.to_string(), way.cuts.clone(), way.cut.clone(), way.close.clone());
             tokio::spawn(async move {
                 loop {
                     let (client, _) = listener.accept().await.unwrap();
                     let database = tokio::net::TcpStream::connect(&at).await.unwrap();
-                    tokio::spawn(Self::between(client, database, cuts.clone(), cut.clone()));
+                    let (between, close) = (Self::between(client, database, cuts.clone(), cut.clone()), close.clone());
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = between => {}
+                            _ = close.notified() => {}
+                        }
+                    });
                 }
             });
             way
@@ -10402,18 +10410,24 @@ mod tests {
         async fn between(client: tokio::net::TcpStream, database: tokio::net::TcpStream, cuts: Arc<std::sync::atomic::AtomicBool>, cut: Arc<crate::catalog::LostAnswer>) {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let ((mut asks, mut told), (mut answers, mut asked)) = (client.into_split(), database.into_split());
-            let there = tokio::spawn(async move { tokio::io::copy(&mut asks, &mut asked).await });
-            let mut bytes = vec![0u8; 1 << 16];
-            while let Ok(read @ 1..) = answers.read(&mut bytes).await {
-                if bytes[..read].windows(9).any(|said| said == b"UPDATE 1\0") && cuts.swap(false, Relaxed) {
-                    cut.instead().await;
-                    break;
+            let there = tokio::io::copy(&mut asks, &mut asked);
+            let back = async {
+                let mut bytes = vec![0u8; 1 << 16];
+                while let Ok(read @ 1..) = answers.read(&mut bytes).await {
+                    if bytes[..read].windows(9).any(|said| said == b"UPDATE 1\0") && cuts.swap(false, Relaxed) {
+                        cut.instead().await;
+                        break;
+                    }
+                    if told.write_all(&bytes[..read]).await.is_err() {
+                        break;
+                    }
                 }
-                if told.write_all(&bytes[..read]).await.is_err() {
-                    break;
-                }
+            };
+            tokio::select! {
+                _ = back => {}
+                // The client sends no more: what it is still to be told, it is told.
+                _ = async { let _ = there.await; std::future::pending::<()>().await } => {}
             }
-            there.abort();
         }
     }
 
@@ -10485,6 +10499,65 @@ mod tests {
         let mut end = Lost { store: place, asked, other, told: String::new(), made: true, in_doubt: false, left: Vec::new(), holds };
         assert_eq!(end.wrong().await, Vec::<String>::new());
         assert_eq!(end.upkept().await, Vec::<String>::new());
+        assert!(others.forget(&name).await.unwrap());
+    }
+
+    /// What a Postgres does with a swap whose client goes away while the swap
+    /// waits for the table's row, which another session holds: it is made all
+    /// the same once the row is let go of, with nobody there to be told. The
+    /// client is this program's own, its connection closed on both sides as
+    /// the kernel closes a killed program's. One table, one swap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_swap_that_waits_in_the_database_is_made_there_after_its_client_has_gone() {
+        use crate::catalog::{Catalog, TableName};
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let way = Way::to(url.trim()).await;
+        let name = TableName { namespace: "outlived".to_string(), table: format!("t_{}", uuid::Uuid::now_v7().simple()) };
+        let (catalog, others) = (Catalog::postgres(&way.url), Catalog::postgres(url.trim()));
+        assert!(others.swap(&name, None, "a").await.unwrap());
+
+        let session = || async {
+            let (session, connection) = tokio_postgres::connect(url.trim(), tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(connection);
+            session
+        };
+        // What a session sees of the others stands still in a transaction:
+        // another than the holder looks at who waits for it.
+        let (holder, looker) = (session().await, session().await);
+        let pid: i32 = holder.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+        holder.batch_execute("BEGIN").await.unwrap();
+        assert_eq!(holder.query("SELECT 1 FROM iceberg_tables WHERE table_namespace = $1 AND table_name = $2 FOR UPDATE", &[&name.namespace, &name.table]).await.unwrap().len(), 1);
+        let waiting = || async { looker.query_one("SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))", &[&pid]).await.unwrap().get::<_, i64>(0) };
+        let settings: String = looker.query_one("SELECT 'Postgres ' || current_setting('server_version') || ', client_connection_check_interval ' || current_setting('client_connection_check_interval') || ', lock_timeout ' || current_setting('lock_timeout') || ', statement_timeout ' || current_setting('statement_timeout')", &[]).await.unwrap().get(0);
+
+        let swap = tokio::spawn({
+            let (catalog, name) = (catalog.clone(), name.clone());
+            async move { catalog.swap(&name, Some("a"), "b").await }
+        });
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while waiting().await == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the swap waits for the row");
+        way.close.notify_one();
+        let told = tokio::time::timeout(Duration::from_secs(4), swap).await.expect("the client is told at once").unwrap();
+        let told = format!("{:#}", told.expect_err("the connection was closed before an answer"));
+
+        // It waits on without its client, and whoever asks sees the table as
+        // it was: so does a server that starts now.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!((waiting().await, others.current(&name).await.unwrap().as_deref()), (1, Some("a")));
+        holder.batch_execute("ROLLBACK").await.unwrap();
+        let landed = tokio::time::timeout(Duration::from_secs(10), async {
+            while others.current(&name).await.unwrap().as_deref() != Some("b") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        eprintln!("{settings}: its client told \"{told}\", the swap was made {}", if landed.is_ok() { "after the row was let go of" } else { "not at all in 10 s" });
+        assert!(landed.is_ok());
         assert!(others.forget(&name).await.unwrap());
     }
 
