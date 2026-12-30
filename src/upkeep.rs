@@ -1169,11 +1169,14 @@ mod tests {
         // Let go of by hand it is gone, its versions too, and the looks after that are good ones. What the table itself has
         // under a later number is left: a commit may be about to name it.
         let kept = std::fs::read(at.strip_prefix("file://").unwrap()).unwrap();
-        std::fs::copy(anews.strip_prefix("file://").unwrap(), dir.join(crate::catalog::metadata_name(90))).unwrap();
+        let own = dir.join(crate::catalog::metadata_name(90));
+        std::fs::copy(anews.strip_prefix("file://").unwrap(), &own).unwrap();
+        let long_ago = |file: std::fs::File| file.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        long_ago(std::fs::File::options().append(true).open(own).unwrap());
         run(&store, Shape::Otel, &UpkeepConfig { anothers: true, ..all.clone() }, false, &mut Report::default()).await.unwrap();
         let left = |from: u64| std::fs::read_dir(dir.join("metadata")).unwrap().filter(|entry| crate::catalog::version_of(entry.as_ref().unwrap().file_name().to_str().unwrap()).is_some_and(|version| version >= from)).count();
         assert_eq!((dir.join("data/f1.parquet").exists(), dir.join("data/new.parquet").exists(), left(3), left(90)), (false, true, 1, 1));
-        let orphan = || std::fs::File::create(dir.join("data/f1.parquet")).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        let orphan = || long_ago(std::fs::File::create(dir.join("data/f1.parquet")).unwrap());
         orphan();
         run(&store, Shape::Otel, &all, false, &mut Report::default()).await.unwrap();
         assert!(!dir.join("data/f1.parquet").exists());
