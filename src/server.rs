@@ -1338,7 +1338,7 @@ impl Tables {
         // By the name of its log, which is this server's and this table's
         // alone and which no sender knows.
         let seed = crate::seen::seed(log.as_deref().unwrap_or(&name.to_string()));
-        let log = log.map(|name| Log { name, stop_at_another: self.stop_at_another });
+        let log = log.zip(wal_dir.clone()).map(|(name, dir)| Log { name, dir, stop_at_another: self.stop_at_another });
         let engine = Engine::start_shared(&args, self.metrics.clone(), log, Some(&self.shared), Some(taken.mended.clone()))?;
         if let (Some(dir), Some((root, _))) = (&wal_dir, &self.wal) {
             let at_damage = crate::wal::AtDamage { stop: self.stop_at_damage, root: root.clone(), most: self.most };
@@ -2230,11 +2230,6 @@ fn replay(engine: &Engine, dir: &std::path::Path, shape: crate::batch::Shape, me
     // What the server took for this table before it stopped is remembered:
     // the requests whose rows it had committed, by the keys kept beside the
     // log, and below those the log still holds, by the keys in it.
-    // Not where the table goes on from an older version: some of those rows
-    // have left it, and are not to be answered for as if it had them.
-    if engine.went_back() && crate::seen::forget(dir)? > 0 {
-        eprintln!("the requests whose rows were committed are not remembered, since some of those rows have left the table: one that is sent again is taken again");
-    }
     if let Some(seen) = seen {
         seen.load(dir);
     }
@@ -3407,7 +3402,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
     let seen = (args.remember_requests > 0).then(|| Arc::new(crate::seen::Seen::new(args.remember_requests, args.remember_requests_most)));
     crate::seen::WINDOW_SECS.store(args.remember_requests, Relaxed);
     let seed = crate::seen::seed(log.as_deref().unwrap_or("the server's own table"));
-    let log = log.map(|name| Log { name, stop_at_another: args.wal_stop_at_another_record });
+    let log = log.zip(args.wal()).map(|(name, dir)| Log { name, dir: dir.to_path_buf(), stop_at_another: args.wal_stop_at_another_record });
     let engine = Engine::start_shared(&args.engine, metrics.clone(), log, shared.as_ref(), None)?;
     let threads = args.ingest_threads.max(1);
     let (may_use, of_a_group) = crate::metrics::memory_and_whence();

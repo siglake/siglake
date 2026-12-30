@@ -3899,13 +3899,13 @@
     "file": "src/commit.rs",
     "by": "core: a_server_that_starts_while_the_catalog_is_locked_waits_for_it",
     "old": "Table::open_or_create_once_let(store.clone()",
-    "new": "Table::open_or_create(store.clone()"
+    "new": "Table::open_or_create_and(store.clone()"
   },
   {
     "name": "a-table-of-several-waits-for-a-lock-without-end",
     "file": "src/commit.rs",
     "by": "core: a_server_of_several_tables_goes_on_while_the_catalog_takes_no_new_one",
-    "old": "true => rt.block_on(Table::open_or_create(store.clone()",
+    "old": "true => rt.block_on(Table::open_or_create_and(store.clone()",
     "new": "true => rt.block_on(Table::open_or_create_once_let(store.clone()"
   },
   {
@@ -4031,8 +4031,8 @@
     "name": "a-server-goes-on-past-anothers-record-unasked",
     "file": "src/server.rs",
     "by": "core: a_commit_that_outlives_its_server_leaves_its_rows_in_the_table_once of_two_servers_on_copies",
-    "old": "    let log = log.map(|name| Log { name, stop_at_another: args.wal_stop_at_another_record });",
-    "new": "    let log = log.map(|name| Log { name, stop_at_another: false });"
+    "old": "    let log = log.zip(args.wal()).map(|(name, dir)| Log { name, dir: dir.to_path_buf(), stop_at_another: args.wal_stop_at_another_record });",
+    "new": "    let log = log.zip(args.wal()).map(|(name, dir)| Log { name, dir: dir.to_path_buf(), stop_at_another: false });"
   },
   {
     "name": "a-commit-past-anothers-record-is-not-counted",
@@ -5286,10 +5286,10 @@
   },
   {
     "name": "requests-are-answered-for-by-rows-that-left-the-table",
-    "file": "src/server.rs",
+    "file": "src/commit.rs",
     "by": "core: a_server_whose_table_was_set_back a_server_killed_with_a_commit_out",
-    "old": "if engine.went_back() && crate::seen::forget(dir)? > 0 {",
-    "new": "if engine.went_back() && crate::seen::WINDOW_SECS.load(Relaxed) == u64::MAX && crate::seen::forget(dir)? > 0 {"
+    "old": "if crate::seen::forget(&log.dir)? > 0 {",
+    "new": "if crate::seen::WINDOW_SECS.load(Relaxed) == u64::MAX && crate::seen::forget(&log.dir)? > 0 {"
   },
   {
     "name": "a-servers-upkeep-goes-by-an-older-version-than-it-has",
@@ -5360,5 +5360,12 @@
     "by": "core: a_look_that_cannot_ask_for_a_lock_deletes_nothing",
     "old": "        let Some(now) = pointer.current().await? else { return Err(no_table_at(store).await) };\n        if now.location == at.location {",
     "new": "        let now = match pointer.current().await {\n            Err(err) if crate::catalog::waited_out(&err) => return Ok(()),\n            now => now?,\n        };\n        let Some(now) = now else { return Err(no_table_at(store).await) };\n        if now.location == at.location {"
+  },
+  {
+    "name": "requests-are-forgotten-once-their-rows-have-left-the-table",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_is_not_opened_at_an_older_version_than_was_made_of_it",
+    "old": "                        leaving().with_context(not)?;\n                        lists_of_no_version(&store, &relative).await?;\n",
+    "new": "                        lists_of_no_version(&store, &relative).await?;\n                        leaving().with_context(not)?;\n"
   }
 ]

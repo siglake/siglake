@@ -88,6 +88,9 @@ pub struct CommitConfig {
 pub struct Log {
     /// See [`crate::wal::log_name`].
     pub name: String,
+    /// Where it lies, and beside it what the server remembers of requests
+    /// ([`crate::seen`]).
+    pub dir: std::path::PathBuf,
     /// Whether the server stops where the table bears another record of this
     /// log than its own ([`crate::iceberg::NotOurs`]), or goes on.
     pub stop_at_another: bool,
@@ -236,8 +239,6 @@ pub struct CommitterHandle {
     /// What the table said of this server's write-ahead log as the
     /// committer opened it ([`crate::wal::record`]).
     logged: Option<String>,
-    /// See [`Table::went_back`].
-    went_back: bool,
     /// Said once the table is to be closed, see [`CommitterHandle::stops`].
     stops: Arc<AtomicBool>,
     /// See [`CommitterHandle::is_set_back`].
@@ -245,12 +246,6 @@ pub struct CommitterHandle {
 }
 
 impl CommitterHandle {
-    /// Whether the table was opened at an older version than was made of it
-    /// ([`Table::went_back`]).
-    pub fn went_back(&self) -> bool {
-        self.went_back
-    }
-
     /// The table is to be closed. From here on the committer does not wait
     /// for a catalog that names an older version than it has: it commits
     /// nothing there, and ends with the rows in the log.
@@ -294,9 +289,19 @@ pub fn spawn_committer(
     let mut table = match (&store, cfg.catalog) {
         (Some(store), true) => {
             let options = TableOptions { shape: cfg.shape, partition: cfg.partition, sorted: cfg.sorted, positions: cfg.positions, fields: cfg.fields, minutes: cfg.minutes, attributes: cfg.attributes, index: cfg.index, over_old: cfg.over_old, from_older: cfg.from_older };
+            // Where the table is gone on with from an older version, some of the requests that are remembered beside
+            // the log have their rows in what is left out of it, and are not to be answered for as if it had them.
+            let mut leaving = || {
+                if let Some(log) = &cfg.log {
+                    if crate::seen::forget(&log.dir)? > 0 {
+                        eprintln!("the requests whose rows were committed are not remembered, since some of those rows leave the table: one that is sent again is taken again");
+                    }
+                }
+                Ok(())
+            };
             let mut table = match cfg.one_of_several {
-                true => rt.block_on(Table::open_or_create(store.clone(), options)),
-                false => rt.block_on(Table::open_or_create_once_let(store.clone(), options)),
+                true => rt.block_on(Table::open_or_create_and(store.clone(), options, &mut leaving)),
+                false => rt.block_on(Table::open_or_create_once_let(store.clone(), options, &mut leaving)),
             }?;
             // A reader takes the table's word for what its indexes hold.
             if table.index_positions() != cfg.positions {
@@ -342,7 +347,6 @@ pub fn spawn_committer(
     };
     // What the log is read back by is what each commit of rows then holds
     // the table to.
-    let went_back = table.as_ref().is_some_and(Table::went_back);
     let logged = match (&mut table, &cfg.log) {
         (Some(table), Some(log)) => {
             if !log.stop_at_another {
@@ -784,7 +788,7 @@ pub fn spawn_committer(
             None => Ok(waited),
         }
     });
-    Ok(CommitterHandle { task, logged, went_back, stops, set_back })
+    Ok(CommitterHandle { task, logged, stops, set_back })
 }
 
 #[cfg(test)]

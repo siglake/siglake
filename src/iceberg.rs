@@ -2569,9 +2569,11 @@ pub struct Table {
     /// Whether the catalog named an older version than this handle holds,
     /// when it was last asked.
     behind: Behind,
-    /// See [`Table::went_back`].
-    went_back: bool,
 }
+
+/// What is done before rows of a table are left out of it, see
+/// [`Table::open_or_create_and`].
+pub(crate) type Leaving<'a> = dyn FnMut() -> Result<()> + Send + 'a;
 
 /// Manifests to stand in a snapshot's list where others stood, see
 /// [`Table::exchange`].
@@ -2790,10 +2792,12 @@ impl Table {
     /// a server of one table, which waits for that where it would end
     /// otherwise. It has no end of its own and hears no stop: a server of
     /// several tables asks once, and again later.
-    pub async fn open_or_create_once_let(store: Store, options: TableOptions) -> Result<Table> {
+    ///
+    /// `leaving` is as in [`Table::open_or_create_and`].
+    pub(crate) async fn open_or_create_once_let(store: Store, options: TableOptions, leaving: &mut Leaving<'_>) -> Result<Table> {
         let mut again = TriedAgain::default();
         loop {
-            match Self::open_or_create(store.clone(), options).await {
+            match Self::open_or_create_and(store.clone(), options, leaving).await {
                 Err(err) if crate::catalog::waited_out(&err) => {
                     again.say(format_args!("the opening of the table at {}", store.url), &err);
                     tokio::time::sleep(TriedAgain::EVERY).await;
@@ -2805,6 +2809,15 @@ impl Table {
 
     /// Open the table at the store's location, creating it if it is not there.
     pub async fn open_or_create(store: Store, options: TableOptions) -> Result<Table> {
+        Self::open_or_create_and(store, options, &mut || Ok(())).await
+    }
+
+    /// The same, where something is to be done before what was made after the
+    /// older version that the catalog names is left out of the table
+    /// ([`TableOptions::from_older`]): `leaving`, right before that, and where
+    /// it fails nothing is left out. A start that ends in between is told of
+    /// the later version again. One that ended after it would not be.
+    pub(crate) async fn open_or_create_and(store: Store, options: TableOptions, leaving: &mut Leaving<'_>) -> Result<Table> {
         let TableOptions { shape, partition, sorted, positions, fields, minutes, attributes, index, over_old, from_older } = options;
         let partition_fields: Value = match partition {
             Partition::None => json!([]),
@@ -2852,7 +2865,6 @@ impl Table {
                 if stored != partition_fields {
                     bail!("the table at {} is not divided the way --partition {partition} divides it", store.url);
                 }
-                let mut went_back = false;
                 if let (Some(pointer), Some(location)) = (&store.pointer, &state.location) {
                     if let Some(later) = made_later(&store, state.version, &state.doc).await {
                         // A list is written once its version is named: one named since is what it is of.
@@ -2870,9 +2882,9 @@ impl Table {
                             return Err(anyhow!("the catalog at {} has the table at {} as {other} too: one table is not kept under two names", pointer.catalog.place(), store.url).context(not()));
                         }
                         whole_at(&store, &relative).await.with_context(not)?;
+                        leaving().with_context(not)?;
                         lists_of_no_version(&store, &relative).await?;
                         eprintln!("the table {} is gone on with from version {}, as --go-on-from-older-version says, without what the versions after it had, up to {}: upkeep deletes the files that only they name", pointer.table, state.version, later.version);
-                        went_back = true;
                     } else if from_older {
                         eprintln!("--go-on-from-older-version is given, and no later version of the table {} was made than the catalog names: nothing is left out. With that setting left in place the table is gone on with from an older version the next time that its catalog names one, without the rows committed since", pointer.table);
                     }
@@ -2880,7 +2892,7 @@ impl Table {
                 if over_old && store.pointer.is_some() {
                     eprintln!("--make-over-old-files is given, and the table at {} is there: nothing is made. With that setting left in place the table is made anew the next time that its catalog does not have it, and its files are deleted", store.url);
                 }
-                let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None, own: None, goes_past: None, sends: None, stops: None, behind: Behind::default(), went_back };
+                let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None, own: None, goes_past: None, sends: None, stops: None, behind: Behind::default() };
                 table.take_file_list().await;
                 return Ok(table);
             }
@@ -2942,7 +2954,7 @@ impl Table {
                         eprintln!("{said}");
                     }
                     let state = TableState { version: 1, doc, manifests: Vec::new(), aggregates: None, location: made.location };
-                    let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None, own: None, goes_past: None, sends: None, stops: None, behind: Behind::default(), went_back: false };
+                    let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None, own: None, goes_past: None, sends: None, stops: None, behind: Behind::default() };
                     table.publish().await;
                     return Ok(table);
                 }
@@ -3248,12 +3260,6 @@ impl Table {
             Some(pointer) => self.named_now(pointer).await.map(|_| ()),
             None => Ok(()),
         }
-    }
-
-    /// Whether this handle was opened at an older version than was made of the
-    /// table, because somebody said so ([`TableOptions::from_older`]).
-    pub fn went_back(&self) -> bool {
-        self.went_back
     }
 
     /// From now on this handle waits while the catalog names an older version
@@ -9805,7 +9811,7 @@ pub(crate) mod tests {
         let of = |list: &str| table.state.doc.to_string().replace(table.state.current_snapshot().unwrap()["manifest-list"].as_str().unwrap(), &store.url_for(list));
         std::fs::write(dir.join(crate::catalog::metadata_name(5)), of("metadata/snap-gone.avro")).unwrap();
         let before = all_under(&dir);
-        let said = not_in_catalog(&Table::open_or_create_once_let(store.clone(), TableOptions::default()).await.err().expect("made"));
+        let said = not_in_catalog(&Table::open_or_create_once_let(store.clone(), TableOptions::default(), &mut || Ok(())).await.err().expect("made"));
         for part in [
             format!("the catalog at {} has no table {name}, and the files of one lie at {}: no table is made over them, and nothing of them is deleted", catalog.place(), store.url),
             "The newest version there is 4, with 150 rows".to_string(),
@@ -10222,6 +10228,14 @@ pub(crate) mod tests {
         assert!(catalog.swap(&second, None, &at).await.unwrap());
         refused(&format!("as {second} too")).await;
         assert!(catalog.forget(&second).await.unwrap());
+        // What a server has to do before that is done while nothing is left out yet, and where it fails nothing is.
+        let (files, mut came) = (all_under(&dir), 0);
+        let mut fails = || {
+            came += 1;
+            bail!("the requests cannot be forgotten")
+        };
+        let said = Table::open_or_create_and(store.clone(), TableOptions { from_older: true, ..TableOptions::default() }, &mut fails).await.err().unwrap();
+        assert!(came == 1 && format!("{said:#}").ends_with("version 4: the requests cannot be forgotten") && all_under(&dir) == files, "{said:#}");
         assert_eq!(open(true).await.unwrap().version(), 2);
         assert!(!dir.join("metadata/v3.files.json.zst").exists() && !dir.join("metadata/v4.files.json.zst").exists());
         let mut on = open(false).await.unwrap();

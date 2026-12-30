@@ -920,12 +920,6 @@ impl Engine {
         self.committer.logged()
     }
 
-    /// Whether the table was opened at an older version than was made of it
-    /// ([`crate::iceberg::Table::went_back`]).
-    pub fn went_back(&self) -> bool {
-        self.committer.went_back()
-    }
-
     /// Whether nothing is committed to the table for now, since its catalog
     /// names an older version than this server has.
     pub fn is_set_back(&self) -> bool {
