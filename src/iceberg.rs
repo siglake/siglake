@@ -2813,6 +2813,9 @@ impl Table {
                 if stored != partition_fields {
                     bail!("the table at {} is not divided the way --partition {partition} divides it", store.url);
                 }
+                if over_old && store.pointer.is_some() {
+                    eprintln!("--make-over-old-files is given, and the table at {} is there: nothing is made. With that setting left in place the table is made anew the next time that its catalog does not have it, and its files are deleted", store.url);
+                }
                 let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None, own: None, goes_past: None, sends: None };
                 table.take_file_list().await;
                 return Ok(table);

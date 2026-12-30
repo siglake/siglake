@@ -224,8 +224,9 @@ pub struct EngineArgs {
     /// back to before the table was made. Without this no table is made over
     /// them, and `siglake catalog point` puts the one that was there back.
     /// With it upkeep deletes the old one's files, with their rows. For one
-    /// start of a server of one table, or for `siglake create-table`: a
-    /// server of several (`--tables-root`) does not start with it.
+    /// start of the server whose own table it is (`--sink`), or for `siglake
+    /// create-table`. It is never for the tables that requests name: a server
+    /// that has only those does not start with it. Take it out again after.
     #[arg(long)]
     pub make_over_old_files: bool,
     /// Uploads in flight before workers block.

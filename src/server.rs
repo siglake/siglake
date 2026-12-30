@@ -2083,6 +2083,7 @@ pub struct MakeWorkspaceArgs {
 /// where each is. One that is there already is left as it is.
 pub fn run_make_workspace(args: MakeWorkspaceArgs) -> Result<()> {
     let namespace = workspace_named(args.name.as_bytes()).map_err(|Refusal(_, why)| anyhow::anyhow!("{:?}: {why}", args.name))?;
+    anyhow::ensure!(!args.engine.make_over_old_files, "--make-over-old-files is for one table: give it to siglake create-table, for each of the workspace's that is to be made anew");
     for signal in Signal::ALL {
         let mut engine = args.engine.clone();
         if engine.shape.signal() != signal {
@@ -3370,8 +3371,9 @@ fn ingest_thread(
 /// table, with what an earlier run left of it in the log given to it, the
 /// tables requests may name, and a shard for each ingest thread.
 fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc<Tables>>, Vec<Arc<Shard>>)> {
-    // For every table that its catalog has lost it would be said, and not for the one that somebody means.
-    anyhow::ensure!(!args.engine.make_over_old_files || args.tables_root.is_none(), "--make-over-old-files is for one table: with --tables-root it is siglake create-table that is given it, for the table that is to be made anew");
+    // It is for the server's own table: of those that requests name it would make every one anew that the catalog has lost.
+    let own = args.tables_root.is_none() || !matches!(args.engine.sink, SinkSpec::Null);
+    anyhow::ensure!(own || !args.engine.make_over_old_files, "--make-over-old-files is for one table, and this server has none of its own: take it out of the server's settings, and make the table that is meant with siglake create-table and --make-over-old-files");
     // What this server holds a request to, for what a start finds in a log
     // it cannot follow frame after frame.
     let most = crate::wal::Most::of(args.max_body_mb << 20, args.max_decompressed_mb << 20, args.max_grpc_message_mb << 20, args.max_request_rows, args.segment_mb << 20);
@@ -3425,7 +3427,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
         (Some(root), Some(shared)) => {
             let tables = Tables {
                 root: root.clone(),
-                template: args.engine.clone(),
+                template: EngineArgs { make_over_old_files: false, ..args.engine.clone() },
                 wal: args.wal().map(|dir| (dir.clone(), args.wal_sync)),
                 stop_at_damage: args.wal_stop_at_damage,
                 stop_at_another: args.wal_stop_at_another_record,
@@ -7946,9 +7948,50 @@ mod tests {
             let asked = Asked::parse_from(["serve", "--ingest-threads", "1", "--workers", "2", "--sink", "null", "--tables-root", &several.root, "--wal-dir", wal.to_str().unwrap(), "--make-over-old-files"]);
             begin(&asked.serve, &Arc::new(Metrics::default())).err().map(|err| format!("{err:#}")).expect("it starts")
         };
-        assert!(refused.starts_with("--make-over-old-files is for one table: with --tables-root it is siglake create-table that is given it"), "{refused}");
+        assert!(refused.starts_with("--make-over-old-files is for one table, and this server has none of its own: take it out of the server's settings"), "{refused}");
+        let refused = {
+            use clap::Parser;
+            let asked = AskedForAWorkspace::parse_from(["make-workspace", "gone_from_one", "--tables-root", &several.root, "--make-over-old-files"]).make;
+            format!("{:#}", run_make_workspace(asked).unwrap_err())
+        };
+        assert!(refused.starts_with("--make-over-old-files is for one table: give it to siglake create-table"), "{refused}");
         assert_eq!(make(&["--make-over-old-files"]).unwrap()["made"], serde_json::json!(true));
         assert_eq!(several.held(0, &catalogs[0]), 0);
+        several.over();
+    }
+
+    /// A server may have a table of its own beside those that requests name.
+    /// Where the catalog has lost both, a start that is told to makes its own
+    /// anew over the old one's files, and none of the others.
+    #[test]
+    fn a_servers_own_table_is_made_anew_and_none_that_requests_name() {
+        use crate::catalog::{Catalog, TableName};
+        let several = Several::new("own_beside", &["lost"]);
+        let (named, own) = (Catalog::memory(), Catalog::memory());
+        several.next_ask(&[named.clone()]);
+        let (name, url) = (TableName { namespace: "default".to_string(), table: "own".to_string() }, format!("file://{}", several.dir.join("own").display()));
+        crate::sink::KEPT_IN.lock().unwrap().push((url.clone(), own.clone(), name.clone()));
+        let (wal, lost) = (several.dir.join("wal"), several.names[0].to_string());
+        let flags = ["--sink", &url, "--tables-root", &several.root, "--new-tables", "--wal-dir", wal.to_str().unwrap(), "--make-over-old-files"];
+        let start = |flags: &[&str]| {
+            let (_, engine, tables, shard) = begun(flags);
+            Started { engine, tables, shard, read_back: 0 }
+        };
+        let server = start(&flags[..7]);
+        assert_eq!(give(&server.shard, &[(None, 3), (Some(&lost), 7)]), vec![Ok(()), Ok(())]);
+        several.ends(server);
+        let rows = || {
+            let store = crate::sink::Store::open(&url.parse().unwrap(), "us-west-2").unwrap().unwrap().in_catalog(own.clone(), name.clone());
+            several.rt.block_on(crate::iceberg::read_snapshot_from_manifests(&store, crate::batch::Shape::Otel)).unwrap().map_or(0, |held| held.rows)
+        };
+        assert_eq!((rows(), several.held(0, &named)), (3, 7));
+        assert!(several.rt.block_on(own.forget(&name)).unwrap() && several.rt.block_on(named.forget(&several.names[0])).unwrap());
+        let server = start(&flags);
+        assert_eq!(give(&server.shard, &[(None, 2), (Some(&lost), 1)]), vec![Ok(()), Err(StatusCode::SERVICE_UNAVAILABLE)]);
+        several.ends(server);
+        assert_eq!(rows(), 2);
+        assert!(several.rt.block_on(named.current(&several.names[0])).unwrap().is_none());
+        crate::sink::KEPT_IN.lock().unwrap().retain(|(of, ..)| *of != url);
         several.over();
     }
 

@@ -5128,8 +5128,8 @@
     "name": "a-server-of-several-makes-every-lost-table-anew",
     "file": "src/server.rs",
     "by": "core: requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none",
-    "old": "    anyhow::ensure!(!args.engine.make_over_old_files || args.tables_root.is_none(), ",
-    "new": "    anyhow::ensure!(true, "
+    "old": "anyhow::ensure!(own || !args.engine.make_over_old_files,",
+    "new": "anyhow::ensure!(true || own || !args.engine.make_over_old_files,"
   },
   {
     "name": "a-table-is-registered-under-a-second-name",
@@ -5165,5 +5165,19 @@
     "by": "core: a_look_deletes_nothing_once_the_catalog_names_another_line_of_versions",
     "old": "std::slice::from_ref(&at.location)).await? == Some(true);",
     "new": "std::slice::from_ref(&at.location)).await? != None;"
+  },
+  {
+    "name": "a-servers-own-setting-makes-the-tables-of-requests-anew",
+    "file": "src/server.rs",
+    "by": "core: a_servers_own_table_is_made_anew_and_none_that_requests_name requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none",
+    "old": "template: EngineArgs { make_over_old_files: false, ..args.engine.clone() },",
+    "new": "template: args.engine.clone(),"
+  },
+  {
+    "name": "a-workspaces-three-tables-are-made-anew-in-one-command",
+    "file": "src/server.rs",
+    "by": "core: requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none a_servers_own_table_is_made_anew_and_none_that_requests_name",
+    "old": "anyhow::ensure!(!args.engine.make_over_old_files, \"--make-over-old-files is for one table: give it",
+    "new": "anyhow::ensure!(true || !args.engine.make_over_old_files, \"--make-over-old-files is for one table: give it"
   }
 ]
