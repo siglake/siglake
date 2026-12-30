@@ -1953,8 +1953,8 @@
     "name": "a-spare-thread-sleeps-with-what-gave-way-on-it",
     "file": "query/src/server/at_work.rs",
     "by": "reader: a_task_that_gave_way_on_a_thread_goes_on_while_the_thread_sleeps",
-    "old": "            tokio::task::block_in_place(|| {});\n",
-    "new": "            if false { tokio::task::block_in_place(|| {}); }\n"
+    "old": "                tokio::task::block_in_place(|| {\n                    #[cfg(test)]\n                    this.lot.is_late();\n                });\n",
+    "new": "                if false {\n                tokio::task::block_in_place(|| {\n                    #[cfg(test)]\n                    this.lot.is_late();\n                });\n                }\n"
   },
   {
     "name": "a-spare-thread-wakes-no-other-before-it-sleeps",
@@ -1962,6 +1962,13 @@
     "by": "reader: a_task_that_gave_way_on_a_thread_goes_on_while_the_thread_sleeps",
     "old": "            tokio::spawn(async {});\n            tokio::spawn(async {});\n",
     "new": "            if false { tokio::spawn(async {});\n            tokio::spawn(async {}); }\n"
+  },
+  {
+    "name": "a-spare-thread-sleeps-though-another-runs-its-worker",
+    "file": "query/src/server/at_work.rs",
+    "by": "reader: a_thread_that_another_has_come_for_the_worker_of_does_not_sleep_in_its_place",
+    "old": "                if has_its_worker() {\n",
+    "new": "                if true || has_its_worker() {\n"
   },
   {
     "name": "a-distinct-count-grows-its-table-without-asking",
