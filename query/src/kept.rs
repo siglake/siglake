@@ -1406,14 +1406,18 @@ pub(crate) mod tests {
             "select body from one.logs where service_name = 'svc-1' order by timestamp desc limit 3",
             "select body from one.logs where word_terms(body, '000007')",
         ];
-        // (Of a question's figures, those that are no times: what was counted.)
+        // (Of a question's figures, those that are no times: what was counted, but for how many reads took longer
+        // than each of so many milliseconds, which goes by the clock as the times do.)
+        let slow: Vec<String> = crate::store::SLOW_MS.iter().flat_map(|limit| [format!("gets_over_{limit}ms"), format!("bodies_over_{limit}ms")]).collect();
         let counted = |answer: &crate::Answer| -> BTreeMap<String, u64> {
             let own = |key: &str| key.strip_prefix("one.logs.").unwrap_or(key).to_string();
-            answer.stats.as_object().unwrap().iter().filter(|(key, _)| !key.ends_with("_us") && !key.ends_with("_ms")).filter_map(|(key, value)| Some((own(key), value.as_u64()?))).collect()
+            answer.stats.as_object().unwrap().iter().filter(|(key, _)| !key.ends_with("_us") && !key.ends_with("_ms") && !slow.contains(key)).filter_map(|(key, value)| Some((own(key), value.as_u64()?))).collect()
         };
         let mut answers: Vec<Vec<(serde_json::Value, BTreeMap<String, u64>)>> = Vec::new();
         for others in [0, names.len()] {
-            let engine = Engine::with_catalog(&[], &Options { target_partitions: 2, ..Options::default() }, Some(catalog.clone())).unwrap();
+            // It sends no read again for being slow, as a reader does unless told: whether it does goes by the
+            // clock, and the second is one read more among those counted.
+            let engine = Engine::with_catalog(&[], &Options { target_partitions: 2, second_request_ms: 0, ..Options::default() }, Some(catalog.clone())).unwrap();
             for name in &names[..others] {
                 count(&engine, name).await.unwrap();
             }
