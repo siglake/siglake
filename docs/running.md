@@ -250,15 +250,27 @@ its program.
 
 `siglake catalog forget` takes a table's row out of the catalog and leaves its
 files where they are. A server that is started on it afterwards makes no new
-table over them: it is refused, and says how to have the old one back
-(`siglake catalog point <namespace.table> <metadata file>`) and how to make a
-new one in its place ([When the catalog's database is put
+table over them: it is refused, and says how to have the old one back (`siglake
+catalog point <namespace.table> <metadata file>`) and how to make a new one in
+its place ([When the catalog's database is put
 back](#when-the-catalogs-database-is-put-back)). A server of a release before
-1.0.5 makes one all the same, and so does one that has
-`--make-over-old-files` in its settings, and upkeep then deletes the old one's
-files. To drop a table, end what sends to it, wait until the server's log has
-none of its rows, `forget` it and delete its files. For another name, kill the
-table's programs, `forget` the one name and `point` the other at the same file.
+1.0.5 makes one all the same: as it starts, and, where it runs with
+`--new-tables`, at the next request that names the table. So does the start of
+one that has `--make-over-old-files` in its settings. Upkeep then deletes the
+old one's files.
+
+To drop a table, end what sends to it, wait until the server's log has none of
+its rows (no file `.wal` is left under `<wal-dir>/tables/<namespace.table>` or,
+of a server's own table, under `<wal-dir>/shard-…`), `forget` it and delete its
+files. A compactor that had it says so once a minute until it is started again.
+
+Another name can be given only to a server's own table (`--sink`): stop the
+table's programs, note the file that `siglake catalog where` prints then,
+`forget` the one name, `point` the other at that file, and start the programs
+with the new name (`--catalog-table`, or `SIGLAKE_CATALOG_TABLE` for a command
+without that setting). A table that requests name (`--tables-root`) is looked
+for at the place that its name gives, and keeps its name.
+
 `siglake catalog register` does not take a table back: that is for one kept by
 the names in its own directory.
 
