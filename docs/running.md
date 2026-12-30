@@ -5261,7 +5261,8 @@ What the line can say, and what to do:
 
   **If it is the new one**, end the program and start it again: it takes the new
   table then, and what a server took meanwhile is in its log, where it has one,
-  and goes into the new table.
+  and goes into the new table. Where everything is to be sent again, see first
+  what "No row", above, says of the directory `seen`.
 
   A server without a log (`--no-wal`) has those rows in memory alone. They are
   lost with it, and only their senders can put them into the new table. It goes
@@ -5283,11 +5284,12 @@ What the line can say, and what to do:
   than a day older than the new table, and the others as they come to that age.
 
   1. Kill (SIGKILL) every server and compactor of the table that does not say
-     this line within a minute, and keep them from being started again. One of a
-     release before 1.0.5 never says it. (Told to stop, a server first commits
-     what its log holds to the new table.) **Leave those that say the line at
-     work**: they go on by themselves once the old table is back, and a server
-     then commits to it what it took meanwhile, one without a log too.
+     this line within a minute, and keep whatever starts them again from doing
+     so until step 4. One of a release before 1.0.5 never says it. (Told to
+     stop, a server first commits what its log holds to the new table.) **Leave
+     those that say the line at work**: they go on by themselves once the old
+     table is back, and a server then commits to it what it took meanwhile, one
+     without a log too.
   2. Look in the table's `metadata/` at the files `<N>-….metadata.json` that
      were stored before the time in the line, which is in UTC, and take the one
      with the highest number. That is the version in the line, or a higher one
@@ -5297,7 +5299,9 @@ What the line can say, and what to do:
      as `siglake catalog where` writes the one that it names. It first sees that
      the version is whole, and prints its number and its rows: for the version
      in the line as many as the line says. Where it refuses the file, go by step
-     3 of the steps by hand, below.
+     3 of the steps by hand, below. Where it ends with `Error: delete …`, the
+     programs that were left at work go on all the same: do not run it again as
+     it is, "No row", above, says what to do first.
   4. Start the programs that were killed, and every reader again. What was
      committed to the new table is out of the table then. "The files of another
      table", below, says how to let go of the new one's files, and what becomes
