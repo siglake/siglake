@@ -6052,6 +6052,7 @@ impl std::fmt::Display for NotInCatalog {
         if held.is_some() {
             return write!(f, ". The rows that were not committed are in the server's log, where it has one, and are read from there once the table is back");
         }
+        write!(f, ". For a new table end every server and compactor that has had the old one first")?;
         match root_of(url, table) {
             Some(root) => write!(f, ". For a new table in its place: siglake create-table {table} --tables-root {root}{} --make-over-old-files", told.as_deref().unwrap_or(" --shape <what it was: otel, traces or metrics>"))?,
             None => write!(f, ". For a new table in its place: one start, with --make-over-old-files, of the server whose own table it is (--sink)")?,
