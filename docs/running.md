@@ -5232,11 +5232,11 @@ What the line can say, and what to do:
   After the command start the servers, the compactors and every reader again.
 - **Under another name.** Where the line says that the catalog has the place
   under another name, give the program that name (`--catalog-table`, or
-  `SIGLAKE_CATALOG_TABLE`). A table under `--tables-root` is looked for by its
-  own name alone: for one there, change the name. For that, or if you want the
-  new name: kill every program that writes the table, and then run the three
-  commands of the line in their order. The second takes away what the first has
-  said, so keep that.
+  `SIGLAKE_CATALOG_TABLE`). Or change the name in the catalog, which is the one
+  way for a table under `--tables-root`, since that is looked for at the place
+  that its name gives: kill every program that writes the table, and then run
+  the three commands of the line in their order. The second takes away what the
+  first has said, so keep that.
 - **The files of another table** beside those of the table: a release before
   1.0.5 made the one over the other. Upkeep says so, names the other's newest
   version and its rows, and deletes nothing that no version of the table names
@@ -6684,28 +6684,29 @@ database is put back](#when-the-catalogs-database-is-put-back).)
   was ever committed: its rows are nowhere else then, and you start on
   the copy.
 
-An empty directory gets a new name. A request that the server took
-before is not known then, and is taken again if it is sent again.
+On an empty directory the server makes a new name for its log. A request
+that it took before is not known then, and is taken again if it is sent
+again.
 
 Of several tables each has a log and an entry of its own: start on the
 copy only where it is so of each whose log in the copy has a file
 `.wal`.
 
 Where a server has run on a copy already, and the copy holds rows that
-must not be lost, see first that it does not run, and is not started
-again by whatever starts it, until the files below are moved: where it
-runs, kill it (SIGKILL: told to stop, it first commits what its log
-holds). Then stop the server on the log it was made from, in order, and
-see that no file `.wal` is left in that log. By the code every file that
-the copy had when it was made is then in the table, but for what that
-server said was damaged. Move those files out of the copy, to a place
-outside `--wal-dir`, each under the name of its own directory (files of
-two ingest threads can bear one name): they are the ones whose name
-begins with a time (thirteen digits, in milliseconds) from before the
-first start on the copy. The start after that reads what is left, which
-is that server's own. (Tried with one table and one such file.) If the
-other did not end in order, the logs do not tell which of these rows are
-in the table.
+must not be lost, see first that the server on the copy does not run,
+and is not started again by whatever starts it, until the files below
+are moved: where it runs, kill it (SIGKILL: told to stop, it first
+commits what its log holds). Then stop the server on the log that the
+copy was made from, in order, and see that no file `.wal` is left in
+that log. By the code every file that the copy had when it was made is
+then in the table, but for what that server said was damaged. Move those
+files out of the copy, to a place outside `--wal-dir`, each under the
+name of its own directory (files of two ingest threads can bear one
+name): they are the ones whose name begins with a time (thirteen digits,
+in milliseconds) from before the first start on the copy. The start
+after that reads what is left, which is that server's own. (Tried with
+one table and one such file.) If the other did not end in order, the
+logs do not tell which of these rows are in the table.
 
 Do this to the copy alone. In the log that it was made from, files
 written since can begin with the same time, and to move them out leaves
