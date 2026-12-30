@@ -471,6 +471,9 @@ fn said_of(tried: &Tried, did: &str, failed: &Failed, wait: Duration, err: &anyh
             "{what} {did}{times}: another writer has taken a commit of it out of the table, so it is not made again as it was. Its other commits are planned again in {wait:.1} s, with what is beside them then; the table's other merges go on ({of}): {err:#}"
         );
     }
+    if err.is::<crate::iceberg::NotKnown>() {
+        return format!("{what} {did}, as far as can be told, and is not made again as it was. What is left to merge is planned from what the table holds now, in {wait:.1} s; the table's other merges go on ({of}): {err:#}");
+    }
     if failed.alike >= ALIKE_PLAIN {
         let most = AFTER_FAILURES_MOST.as_secs();
         return format!(

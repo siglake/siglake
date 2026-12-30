@@ -57,6 +57,7 @@ macro_rules! counters {
                 snapshot.rewrites_left = rewrites.left;
                 [snapshot.looks_lost_after_put, snapshot.looks_lost_after_walk, snapshot.versions_taken_back, snapshot.versions_listed] = crate::iceberg::looks_counted();
                 snapshot.file_lists_passed_over = crate::iceberg::lists_passed_over();
+                [snapshot.commits_in_doubt, snapshot.rows_in_doubt] = crate::iceberg::in_doubt();
                 // And these by the allocator.
                 snapshot.heap_committed_bytes = crate::heap::committed_bytes();
                 snapshot.heap_live_bytes = crate::heap::live_bytes();
@@ -197,6 +198,13 @@ counters! {
     /// table many servers write to (gauge), and the longest it has been.
     commit_pace_ms,
     commit_pace_max_ms,
+    /// Commits whose answer was lost and of which the table no longer said
+    /// whether they were made, of rows and of any other kind
+    /// ([`crate::iceberg::NotKnown`]); and the rows of those that were to
+    /// add any, which a server without a write-ahead log does not put in
+    /// again: they are in the table or they are lost.
+    commits_in_doubt,
+    rows_in_doubt,
     /// Rows visible in the table.
     rows_committed,
     /// Files visible in the table.

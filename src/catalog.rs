@@ -183,14 +183,36 @@ pub struct Catalog {
     silent: Mutex<Option<std::time::Instant>>,
     #[cfg(test)]
     lost: Mutex<Option<Arc<LostAnswer>>>,
+    /// A swap that waits in the database, see [`Fate::Late`].
+    #[cfg(test)]
+    late: Mutex<Option<(TableName, Option<String>, String)>>,
+    /// How often it was asked where a table is, and for a swap.
+    #[cfg(test)]
+    pub(crate) asked: std::sync::atomic::AtomicU64,
 }
 
-/// For tests: an answer that does not come. What was asked is done, and
-/// whoever asked is told, when the test says so, that the connection was
-/// lost: between the two the test does what others do meanwhile.
+/// What became of a swap whose answer was lost.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) enum Fate {
+    /// It was done.
+    #[default]
+    Done,
+    /// It never came to the catalog.
+    NotDone,
+    /// It waits there, as behind another's lock, and is done right before
+    /// the next that anybody asks for.
+    Late,
+}
+
+/// For tests: an answer that does not come. What was asked is done, or what
+/// `fate` says, and whoever asked is told, when the test says so, that the
+/// connection was lost: between the two the test does what others do
+/// meanwhile.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct LostAnswer {
+    fate: Fate,
     done: tokio::sync::Notify,
     over: tokio::sync::Notify,
 }
@@ -208,6 +230,10 @@ impl LostAnswer {
     /// Until what was asked is done.
     pub(crate) async fn done(&self) {
         self.done.notified().await
+    }
+
+    pub(crate) fn fate(&self) -> Fate {
+        self.fate
     }
 
     /// Whoever waits for the answer waits no longer.
@@ -408,12 +434,12 @@ impl Catalog {
     /// A catalog in the Postgres database at `url`. Nothing is asked of the
     /// database until the catalog is first used.
     pub fn postgres(url: &str) -> Arc<Catalog> {
-        Arc::new(Catalog { kept: Kept::Postgres { url: url.to_string(), client: RwLock::new(None) }, silent: Default::default(), #[cfg(test)] lost: Default::default() })
+        Arc::new(Catalog { kept: Kept::Postgres { url: url.to_string(), client: RwLock::new(None) }, silent: Default::default(), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default() })
     }
 
     /// A catalog that lives and dies with the program.
     pub fn memory() -> Arc<Catalog> {
-        Arc::new(Catalog { kept: Kept::Memory { tables: Mutex::new(HashMap::new()), keepers: Mutex::new(HashMap::new()), compactors: Mutex::new(HashMap::new()), away: Default::default() }, silent: Default::default(), #[cfg(test)] lost: Default::default() })
+        Arc::new(Catalog { kept: Kept::Memory { tables: Mutex::new(HashMap::new()), keepers: Mutex::new(HashMap::new()), compactors: Mutex::new(HashMap::new()), away: Default::default() }, silent: Default::default(), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default() })
     }
 
     /// For tests: whether a catalog held in memory is away from now on, as
@@ -426,13 +452,19 @@ impl Catalog {
         }
     }
 
-    /// For tests: the answer to the next commit's swap is lost, the swap
-    /// having been made ([`LostAnswer`]).
+    /// For tests: the answer to the next commit's swap is lost
+    /// ([`LostAnswer`]).
     #[cfg(test)]
-    pub(crate) fn lose_an_answer(&self) -> Arc<LostAnswer> {
-        let answer = Arc::new(LostAnswer::default());
+    pub(crate) fn lose_an_answer(&self, fate: Fate) -> Arc<LostAnswer> {
+        let answer = Arc::new(LostAnswer { fate, ..Default::default() });
         *self.lost.lock().expect("the answer to lose") = Some(answer.clone());
         answer
+    }
+
+    /// No answer is lost that was to be and has not been.
+    #[cfg(test)]
+    pub(crate) fn lose_none(&self) {
+        *self.lost.lock().expect("the answer to lose") = None;
     }
 
     fn there(away: &std::sync::atomic::AtomicBool) -> Result<()> {
@@ -554,6 +586,8 @@ impl Catalog {
     /// Where the table's current metadata is. `None`: the catalog has no
     /// such table.
     pub async fn current(&self, table: &TableName) -> Result<Option<String>> {
+        #[cfg(test)]
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         match &self.kept {
             Kept::Memory { tables, away, .. } => Self::there(away).map(|()| tables.lock().expect("the catalog").get(table).cloned()),
             Kept::Postgres { url, client } => {
@@ -574,6 +608,8 @@ impl Catalog {
     /// `expected`, if the catalog has no such table yet. Says whether it
     /// did: `false` is another committer's swap having come first.
     pub async fn swap(&self, table: &TableName, expected: Option<&str>, next: &str) -> Result<bool> {
+        #[cfg(test)]
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         match &self.kept {
             Kept::Memory { tables, .. } => {
                 let mut tables = tables.lock().expect("the catalog");
@@ -906,9 +942,17 @@ impl Pointer {
     pub async fn swap(&self, expected: Option<&str>, next: &str) -> Result<bool> {
         #[cfg(test)]
         {
+            let late = self.catalog.late.lock().expect("the late swap").take();
+            if let Some((table, expected, next)) = late {
+                self.catalog.swap(&table, expected.as_deref(), &next).await?;
+            }
             let lost = self.catalog.lost.lock().expect("the answer to lose").take();
             if let Some(answer) = lost {
-                assert!(self.catalog.swap(&self.table, expected, next).await?, "the swap whose answer was to be lost was not made");
+                match answer.fate {
+                    Fate::Done => drop(self.catalog.swap(&self.table, expected, next).await?),
+                    Fate::NotDone => {}
+                    Fate::Late => *self.catalog.late.lock().expect("the late swap") = Some((self.table.clone(), expected.map(str::to_owned), next.to_owned())),
+                }
                 return Err(anyhow::Error::new(answer.instead().await));
             }
         }

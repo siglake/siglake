@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 
 use crate::aggregates::TableAggregates;
 use crate::batch::{Partition, Shape};
-use crate::iceberg::{ColumnStats, DataFile, IndexFile, Table, TableOptions};
+use crate::iceberg::{ColumnStats, DataFile, IndexFile, NotKnown, Table, TableOptions};
 use crate::merger::{MergeConfig, Merger};
 use crate::metrics::{unix_ms, Metrics};
 use crate::sink::{Store, StoredFile};
@@ -448,6 +448,7 @@ pub fn spawn_committer(
             };
             let rows: u64 = batch.iter().map(|f| f.rows).sum();
             let count = batch.len() as u64;
+            let mut known = true;
             if let (Some(table), Some(store)) = (table.as_mut(), store.as_ref()) {
                 let files: Vec<DataFile> = batch
                     .iter()
@@ -503,6 +504,13 @@ pub fn spawn_committer(
                         metrics.file_list_ns.fetch_add(outcome.file_list_ns, Relaxed);
                         metrics.file_list_bytes.fetch_add(outcome.file_list_bytes, Relaxed);
                     }
+                    // No log bears these rows, and whether they are in the
+                    // table cannot be told. They are let go of as committed
+                    // rows are, and counted apart ([`Metrics::rows_in_doubt`]).
+                    Err(err) if err.is::<NotKnown>() => {
+                        eprintln!("rows may be lost: {err:#}. The server goes on");
+                        known = false;
+                    }
                     Err(err) => {
                         // The table cannot be advanced. Stop loudly: the
                         // files are in the store and the WAL still holds
@@ -527,7 +535,9 @@ pub fn spawn_committer(
             // counted as committed, so that whoever sees them committed
             // also sees their merge under way.
             if let (Some(merger), Some(table)) = (merger.as_mut(), table.as_mut()) {
-                merger.keep(&mut batch);
+                if known {
+                    merger.keep(&mut batch);
+                }
                 merger.settle(table, None).await;
                 merger.plan(table).await;
             }
@@ -557,9 +567,11 @@ pub fn spawn_committer(
                 }
             }
             metrics.commit_ns.fetch_add(commit_ns, Relaxed);
-            metrics.commits.fetch_add(1, Relaxed);
-            metrics.rows_committed.fetch_add(rows, Relaxed);
-            metrics.files_committed.fetch_add(count, Relaxed);
+            if known {
+                metrics.commits.fetch_add(1, Relaxed);
+                metrics.rows_committed.fetch_add(rows, Relaxed);
+                metrics.files_committed.fetch_add(count, Relaxed);
+            }
         }
         // The last commit is made. Merges under way are finished and put
         // in the table: what they have stored is not left unnamed. One
@@ -673,5 +685,88 @@ mod tests {
             pace = next_pace(pace, interval, 0);
         }
         assert_eq!(pace, interval);
+    }
+
+    /// A server without a write-ahead log goes on where the answer to a
+    /// commit of rows is lost and the table no longer says whether it was
+    /// made: here another writer has merged them into another file, and
+    /// taken the old snapshots out of the metadata. The rows are not put in
+    /// again, are counted apart from those committed, and what comes after
+    /// them goes into the table.
+    #[test]
+    fn a_server_without_a_log_goes_on_after_rows_of_which_it_is_not_known_whether_they_are_in_the_table() {
+        use crate::catalog::{Catalog, Fate, TableName};
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        let catalog = Catalog::memory();
+        let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: String::new(), url: "memory:///goes-on".to_string(), pointer: None, again: None };
+        let place = || store.clone().in_catalog(catalog.clone(), TableName { namespace: "tests".to_string(), table: "goes-on".to_string() });
+        let cfg = CommitConfig {
+            interval: Duration::from_secs(1),
+            catalog: true,
+            sorted: true,
+            shape: Shape::Otel,
+            partition: Partition::None,
+            column_stats: false,
+            aggregates: false,
+            positions: false,
+            fields: false,
+            minutes: false,
+            attributes: Default::default(),
+            index: None,
+            merge: None,
+            upkeep: None,
+            compactor: false,
+            writer: None,
+            log: None,
+            merge_places: None,
+            behind: None,
+        };
+        let metrics = Arc::new(Metrics::default());
+        let (send, input) = flume::unbounded();
+        let committer = spawn_committer(runtime.handle(), cfg, Some(place()), input, metrics.clone()).unwrap();
+        let rows = crate::room::tests::said_by_resources(Shape::Otel, b"a", 10, 10);
+        let made = crate::parquet_out::encode(&rows, &crate::parquet_out::writer_properties(&Default::default(), Shape::Otel).unwrap(), 0, Vec::new()).unwrap();
+        let stored = |name: &str, rows: u64| StoredFile { relative_path: format!("data/{name}.parquet"), size: 4, index: None, index_tail: 0, index_blob: None, summary: None, metadata: made.metadata.clone(), rows, min_ts_ns: 0, max_ts_ns: 0, day: None, tokens: crate::pipeline::BatchTokens::new(Vec::new(), 1, None), kept: None, waits: None };
+        let file = |name: &str, rows: u64| DataFile { path: store.url_for(&format!("data/{name}.parquet")), size: 4, rows, min_ts_ns: 0, max_ts_ns: 0, sorted: true, day: None, stats: None, index: None, index_blob: None };
+        let committed = |rows: u64| {
+            let metrics = metrics.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(60), async {
+                    while metrics.rows_committed.load(Relaxed) < rows {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await
+                .expect("the server goes on");
+            }
+        };
+        let held = runtime.block_on(async {
+            send.send(stored("before", 10)).unwrap();
+            committed(10).await;
+            let answer = catalog.lose_an_answer(Fate::Done);
+            send.send(stored("in-doubt", 20)).unwrap();
+            answer.done().await;
+            let mut other = Table::open(place(), TableOptions::default()).await.unwrap().unwrap();
+            other.keep_snapshots_for(Some(Duration::ZERO));
+            let groups = other.list_files().await.unwrap();
+            let all: Vec<_> = other.manifests().to_vec().into_iter().zip(groups).map(|(manifest, files)| (manifest, files.as_ref().clone())).collect();
+            other.replace(&all, &[file("merged", 30)]).await.unwrap();
+            for name in ["others-1", "others-2"] {
+                other.append(&[file(name, 1)], None).await.unwrap();
+            }
+            answer.over();
+            send.send(stored("after", 40)).unwrap();
+            committed(50).await;
+            drop(send);
+            committer.join().await.unwrap();
+            crate::iceberg::read_snapshot_from_manifests(&place(), Shape::Otel).await.unwrap().unwrap()
+        });
+        let mut names: Vec<&str> = held.files.iter().map(|file| file.path.rsplit('/').next().unwrap()).collect();
+        names.sort();
+        assert_eq!((names, held.rows), (vec!["after.parquet", "merged.parquet", "others-1.parquet", "others-2.parquet"], 72));
+        // The 20 rows are not among those the server says it has committed.
+        assert_eq!((metrics.commits.load(Relaxed), metrics.rows_committed.load(Relaxed), metrics.files_committed.load(Relaxed)), (2, 50, 2));
+        let said = metrics.snapshot();
+        assert!(said.commits_in_doubt >= 1 && said.rows_in_doubt >= 20, "{} commits, {} rows", said.commits_in_doubt, said.rows_in_doubt);
     }
 }

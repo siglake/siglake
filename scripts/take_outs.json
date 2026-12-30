@@ -588,29 +588,29 @@
     "name": "the-record-does-not-say-yes",
     "file": "src/iceberg.rs",
     "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
-    "old": "let ours = latest.has_snapshot(snapshot_id) || recorded.unwrap_or(landed.behind);",
-    "new": "let ours = latest.has_snapshot(snapshot_id) || (recorded.is_none() && landed.behind);"
+    "old": "                Some(true) => Became::Made,",
+    "new": "                Some(true) if latest.has_snapshot(snapshot_id) => Became::Made,"
   },
   {
     "name": "the-record-does-not-say-no",
     "file": "src/iceberg.rs",
     "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
-    "old": "let ours = latest.has_snapshot(snapshot_id) || recorded.unwrap_or(landed.behind);",
-    "new": "let ours = latest.has_snapshot(snapshot_id) || recorded == Some(true) || landed.behind;"
+    "old": "Some(false) if !latest.has_snapshot(snapshot_id) => Became::NotMade,",
+    "new": "Some(false) if landed.behind => Became::Made, Some(false) if !latest.has_snapshot(snapshot_id) => Became::NotMade,"
   },
   {
     "name": "a-commit-without-a-record-is-made-again-where-it-is-behind",
     "file": "src/iceberg.rs",
     "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
-    "old": "let ours = latest.has_snapshot(snapshot_id) || recorded.unwrap_or(landed.behind);",
-    "new": "let ours = latest.has_snapshot(snapshot_id) || recorded.unwrap_or(false);"
+    "old": "None if landed.behind => Became::Made,",
+    "new": "None if false => Became::Made,"
   },
   {
     "name": "a-merge-behind-is-tried-again",
     "file": "src/iceberg.rs",
     "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
-    "old": "let ours = latest.has_snapshot(snapshot_id) || landed.behind;",
-    "new": "let ours = latest.has_snapshot(snapshot_id);"
+    "old": "let became = match landed.behind {",
+    "new": "let became = match false {"
   },
   {
     "name": "gone-with-none-above-is-believed-made",
@@ -882,8 +882,10 @@
       "            let metadata_bytes = body.len() as u64;",
       "            let begun = Known::now();",
       "            let mut again = TriedAgain::default();",
+      "            // Whether a try that was not answered landed is not asked. Made",
+      "            // once more it is the same change, and nothing is taken away.",
       "            let landed = loop {",
-      "                match put_version(&self.store, Some(base), version, body.clone()).await {",
+      "                match put_version(&self.store, Some(base), version, body.clone(), &mut Unanswered::default()).await {",
       "                    Ok(landed) => break landed,",
       "                    Err(err) => {",
       "                        again.say(format_args!(\"commit of metadata version {version}\"), &err);",
@@ -918,8 +920,10 @@
       "            let metadata_bytes = body.len() as u64;",
       "            let begun = Known::now();",
       "            let mut again = TriedAgain::default();",
+      "            // Whether a try that was not answered landed is not asked. Made",
+      "            // once more it is the same change, and nothing is taken away.",
       "            let landed = loop {",
-      "                match put_version(&self.store, Some(base), version, body.clone()).await {",
+      "                match put_version(&self.store, Some(base), version, body.clone(), &mut Unanswered::default()).await {",
       "                    Ok(landed) => break landed,",
       "                    Err(err) => {",
       "                        again.say(format_args!(\"commit of metadata version {version}\"), &err);",
@@ -970,8 +974,10 @@
       "            let metadata_bytes = body.len() as u64;",
       "            let begun = Known::now();",
       "            let mut again = TriedAgain::default();",
+      "            // Whether a try that was not answered landed is not asked. Made",
+      "            // once more it is the same change, and nothing is taken away.",
       "            let landed = loop {",
-      "                match put_version(&self.store, Some(base), version, body.clone()).await {",
+      "                match put_version(&self.store, Some(base), version, body.clone(), &mut Unanswered::default()).await {",
       "                    Ok(landed) => break landed,",
       "                    Err(err) => {",
       "                        again.say(format_args!(\"commit of metadata version {version}\"), &err);",
@@ -1018,8 +1024,10 @@
       "            let metadata_bytes = body.len() as u64;",
       "            let begun = Known::now();",
       "            let mut again = TriedAgain::default();",
+      "            // Whether a try that was not answered landed is not asked. Made",
+      "            // once more it is the same change, and nothing is taken away.",
       "            let landed = loop {",
-      "                match put_version(&self.store, Some(base), version, body.clone()).await {",
+      "                match put_version(&self.store, Some(base), version, body.clone(), &mut Unanswered::default()).await {",
       "                    Ok(landed) => break landed,",
       "                    Err(err) => {",
       "                        again.say(format_args!(\"commit of metadata version {version}\"), &err);",
@@ -3066,5 +3074,132 @@
     "by": "core: the_rows_another_writer_left_say_nothing_of_whether_a_tables_own_come_down",
     "old": "let Rows { own_waiting, own_owed, .. } = rows;",
     "new": "let Rows { own_waiting, owed: own_owed, .. } = rows;"
+  },
+  {
+    "name": "a-commit-the-table-says-nothing-of-is-not-taken-for-one-that-was-not-made",
+    "file": "src/iceberg.rs",
+    "by": "core: writers_whose_answers_are_lost_by_chance_lose_no_row_and_double_none",
+    "old": [
+      "            return Became::NotMade;",
+      "        }",
+      "        Became::NotKnown",
+      "    }"
+    ],
+    "new": [
+      "            return Became::NotMade;",
+      "        }",
+      "        Became::NotMade",
+      "    }"
+    ]
+  },
+  {
+    "name": "rows-that-may-be-in-the-table-are-not-put-in-again",
+    "file": "src/iceberg.rs",
+    "by": "core: rows_without_a_log_that_are_merged_while_their_answer_is_lost_are_in_the_table_once",
+    "old": "                _ => latest.became(&unanswered, snapshot_id, parent, written.iter().map(|(listed, _)| listed.path.as_str()), std::iter::empty()),",
+    "new": [
+      "                _ => match latest.became(&unanswered, snapshot_id, parent, written.iter().map(|(listed, _)| listed.path.as_str()), std::iter::empty()) {",
+      "                    Became::NotKnown => Became::NotMade,",
+      "                    known => known,",
+      "                },"
+    ]
+  },
+  {
+    "name": "what-rows-that-may-be-in-the-table-stored-stays",
+    "file": "src/iceberg.rs",
+    "by": "core: a_writer_whose_answer_was_lost_is_told_that_its_commit_is_made_or_that_it_is_not_known",
+    "old": [
+      "                discard_attempts(&self.store, snapshot_id, conflicts, &tag).await;",
+      "                self.looks = LOOKS_AFTER_ANOTHER;",
+      "                let what = format_args!(\"Its {rows} rows"
+    ],
+    "new": [
+      "                discard_attempts(&self.store, snapshot_id, conflicts + 1, &tag).await;",
+      "                self.looks = LOOKS_AFTER_ANOTHER;",
+      "                let what = format_args!(\"Its {rows} rows"
+    ]
+  },
+  {
+    "name": "what-a-change-that-may-be-in-the-table-stored-stays",
+    "file": "src/iceberg.rs",
+    "by": "core: upkeep_goes_on_after_a_drop_and_a_gathering_whose_answer_was_lost_for_a_hundred_versions",
+    "old": [
+      "                discard_attempts(&self.store, snapshot_id, conflicts, &tag).await;",
+      "                self.looks = LOOKS_AFTER_ANOTHER;",
+      "                let what = format_args!(\"None of the"
+    ],
+    "new": [
+      "                discard_attempts(&self.store, snapshot_id, conflicts + 1, &tag).await;",
+      "                self.looks = LOOKS_AFTER_ANOTHER;",
+      "                let what = format_args!(\"None of the"
+    ]
+  },
+  {
+    "name": "a-try-that-was-not-answered-is-noted",
+    "file": "src/iceberg.rs",
+    "by": "core: rows_without_a_log_are_in_the_table_once_when_their_answer_is_lost_for_a_hundred_versions",
+    "old": [
+      "    if swapped.is_err() {",
+      "        unanswered.0.push(location.clone());",
+      "    }",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-try-that-was-not-answered-is-noted-without-a-catalog",
+    "file": "src/iceberg.rs",
+    "by": "core: without_a_catalog_rows_without_a_log_are_in_the_table_once_when_their_version_was_retired",
+    "old": [
+      "                    unanswered.0.push(store.url_for(&format!(\"metadata/v{version}.metadata.json\")));",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-commit-with-a-manifest-of-its-own-in-the-table-was-made",
+    "file": "src/iceberg.rs",
+    "by": "core: a_writer_whose_answer_was_lost_is_told_that_its_commit_is_made_or_that_it_is_not_known",
+    "old": [
+      "        if put.any(|path| here.contains(path)) {",
+      "            return Became::Made;",
+      "        }",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-commit-that-took-nothing-out-was-not-made",
+    "file": "src/iceberg.rs",
+    "by": "core: a_try_that_never_came_to_the_catalog_is_made_again",
+    "old": "        if gone.any(|path| here.contains(path)) || self.reaches(parent) {",
+    "new": "        if self.reaches(parent) {"
+  },
+  {
+    "name": "a-commit-that-no-snapshot-since-names-was-not-made",
+    "file": "src/iceberg.rs",
+    "by": "core: a_try_that_never_came_to_the_catalog_is_made_again",
+    "old": "        if gone.any(|path| here.contains(path)) || self.reaches(parent) {",
+    "new": "        if gone.any(|path| here.contains(path)) {"
+  },
+  {
+    "name": "a-server-goes-on-after-rows-that-may-be-in-the-table",
+    "file": "src/commit.rs",
+    "by": "core: a_server_without_a_log_goes_on_after_rows_of_which_it_is_not_known_whether_they_are_in_the_table",
+    "old": "Err(err) if err.is::<NotKnown>() => {",
+    "new": "Err(err) if false && err.is::<NotKnown>() => {"
+  },
+  {
+    "name": "rows-that-may-be-in-the-table-are-not-counted-as-committed",
+    "file": "src/commit.rs",
+    "by": "core: a_server_without_a_log_goes_on_after_rows_of_which_it_is_not_known_whether_they_are_in_the_table",
+    "old": [
+      "            if known {",
+      "                metrics.commits"
+    ],
+    "new": [
+      "            if known || rows > 0 {",
+      "                metrics.commits"
+    ]
   }
 ]
