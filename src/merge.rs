@@ -2365,6 +2365,8 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
     // own, as whatever reads a directory through is.
     let stored = opened.iter().fold(0u64, |bytes, s| bytes.saturating_add(s.file.size));
     let (mut opened, within) = work.on_a_thread(move || {
+        #[cfg(test)]
+        crate::stops::here("the directories of a merge", &opened.iter().map(|s| s.file.path.as_str()).collect::<String>());
         let within = || -> Result<()> {
             if !opened.iter().all(|s| s.index.is_some()) {
                 return Ok(());
@@ -2551,7 +2553,12 @@ async fn merge_at_hand(store: &Store, sources: Vec<MergeSource>, shape: Shape, c
     );
     // Late rows put together are late rows still, and are named so.
     let prefix = crate::batch::merged_prefix(fetched.iter().map(|s| s.file.path.as_str()));
-    let built = Work::here().on_a_thread(move || build_as(&fetched, shape, together)).await.context("the merge stopped")??;
+    let built = Work::here().on_a_thread(move || {
+        #[cfg(test)]
+        crate::stops::here("a merge at hand", &fetched.iter().map(|s| s.file.path.as_str()).collect::<String>());
+        build_as(&fetched, shape, together)
+    });
+    let built = built.await.context("the merge stopped")??;
     ensure!(built.metadata.file_metadata().num_rows() as u64 == rows, "the merged file holds {} rows and its sources {rows}", built.metadata.file_metadata().num_rows());
 
     let t = Instant::now();
@@ -9579,21 +9586,48 @@ pub(crate) mod tests {
         a_merge_let_go_of_with_a_thread_held("the index of a merge", "let-go-index", false).await;
     }
 
+    /// And as long as the one is that reads its sources' directories, before
+    /// any of the others is begun.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_let_go_of_is_counted_until_the_thread_of_its_directories_has_ended() {
+        a_merge_let_go_of_with_a_thread_held("the directories of a merge", "let-go-directories", false).await;
+    }
+
+    /// And so is one of files that are all in memory, which has one thread
+    /// that makes the whole file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_of_files_at_hand_let_go_of_is_counted_until_its_thread_has_ended() {
+        a_merge_let_go_of_with_a_thread_held("a merge at hand", "let-go-at-hand", false).await;
+    }
+
     async fn a_merge_let_go_of_with_a_thread_held(at: &'static str, name: &str, there: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         use std::time::Duration;
-        let (store, watched, mut table, cfg) = four_old_files(name).await;
+        let (store, watched, mut table, mut cfg) = four_old_files(name).await;
         let metrics = Arc::new(crate::metrics::Metrics::default());
+        cfg.keep_bytes = u64::MAX;
         let mut merger = crate::merger::Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
         let places = crate::merger::Places::new(1, 1);
         merger.share(&places);
+        if at == "a merge at hand" {
+            // The merger has them all as a server has its own fresh files.
+            for file in table.list_files().await.unwrap().iter().flat_map(|files| files.iter()) {
+                let (data, index) = (fetch(&store, &file.path).await.unwrap(), fetch(&store, &file.index.as_ref().unwrap().path).await.unwrap());
+                let (metadata, tokens) = (Arc::new(footer_of(&data, &file.path).unwrap()), crate::pipeline::BatchTokens::new(Vec::new(), 1, None));
+                let relative_path = file.path.strip_prefix(&store.url_for("")).unwrap().to_string();
+                let (rows, size, min_ts_ns, max_ts_ns) = (file.rows, file.size, file.min_ts_ns, file.max_ts_ns);
+                merger.keep(&mut [crate::sink::StoredFile { relative_path, size, index: None, index_tail: 0, index_blob: None, summary: None, metadata, rows, min_ts_ns, max_ts_ns, day: None, tokens, kept: Some((data, Some(index))), waits: None }]);
+            }
+        }
         // The rows are asked for, and come or do not, and the thread is held.
         watched.answers.send_replace(there);
         let (held, walked) = (crate::stops::hold(at, &format!("memory:///{name}/"), 1), crate::stops::count("the terms of a merge", &format!("memory:///{name}/")));
         merger.plan(&mut table).await;
         held.reached().await;
         let began = Instant::now();
-        while (if there { watched.read() } else { watched.reading() }) < 4 || (at == "a part of a merge" && walked.came() == 0) {
+        // By the threads and the task it has beside the one that is held.
+        let beside = matches!(at, "a part of a merge" | "the index of a merge");
+        while beside && ((if there { watched.read() } else { watched.reading() }) < 4 || (at == "a part of a merge" && walked.came() == 0)) {
             assert!(began.elapsed() < Duration::from_secs(60), "the rows are not asked for");
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -9608,14 +9642,16 @@ pub(crate) mod tests {
         assert!(merger.idle() && merger.told.is_empty() && began.elapsed() < crate::stops::ENDS_WITHIN, "{:?} {:?}", merger.told, began.elapsed());
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!((counts(), watched.reading()), (needs, 0), "what the merge needs in each count, and the reads of rows under way, 100 ms after it was let go of with {at} held");
-        // And the thread goes no further once it can go on.
+        // And the thread goes no further once it can go on, but where it makes
+        // all of the file in one: nothing of it is stored either way.
+        let sent = watched.sent();
         held.let_go();
         let began = Instant::now();
         while counts() != (0, 0, 0) {
             assert!(began.elapsed() < crate::stops::ENDS_WITHIN, "{at}: {:?} counted {:?} after the thread was let go on", counts(), began.elapsed());
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        assert_eq!((held.came(), walked.came() - before), (1, 0));
+        assert_eq!((held.came(), walked.came() - before, watched.sent() - sent), (1, 0, 0));
     }
 
     /// The thread of a merge's index that waits for a step of one of its
