@@ -1103,7 +1103,7 @@ mod tests {
         for part in [
             format!("the files of another table lie at {url} beside those of {name}: one of the two was made over the other, "),
             format!("The other's newest version is {version}, with {rows} rows. "),
-            format!("If {name} as it is now is the one to keep, let go of the other's files: siglake upkeep --table {url} --orphan-secs 86400 --of-another-table, and again a day later"),
+            format!("If {name} as it is now is the one to keep, let go of the other's files: SIGLAKE_CATALOG_TABLE={name} siglake upkeep --table {url} --orphan-secs 86400 --of-another-table, and again a day later"),
             format!("If the other is, kill every server and every compactor that writes {name} (SIGKILL"),
         ] {
             assert!(said.contains(&part), "{part:?} is not in {said:?}");

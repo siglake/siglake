@@ -3025,7 +3025,7 @@ impl Table {
             },
             false => None,
         };
-        NotInCatalog { catalog: pointer.catalog.place(), table: pointer.table.to_string(), url: store.url.clone(), held: Some(self.state.version), newest }.into()
+        NotInCatalog { catalog: pointer.catalog.place(), table: pointer.table.to_string(), url: store.url.clone(), held: Some(self.state.version), newest, told: None }.into()
     }
 
     /// The newest version of the table past the one this handle holds, when
@@ -5494,6 +5494,27 @@ pub struct NotInCatalog {
     /// The newest version that is whole at the place, if one is. `None`
     /// where it was not looked for.
     newest: Option<Option<Newest>>,
+    /// What a command is told of such a table ([`told_of`]), where that is
+    /// known.
+    told: Option<String>,
+}
+
+/// What a command is told of the table that `doc` describes, which takes one
+/// for a table of logs that is not divided unless it is told: nothing, or
+/// ` --shape traces`.
+fn told_of(doc: &Value) -> Option<String> {
+    let (shape, partition) = kind_of(doc, "there").ok()?;
+    let shape = if shape == Shape::Otel { String::new() } else { format!(" --shape {shape}") };
+    let partition = if partition == Partition::None { String::new() } else { format!(" --partition {partition}") };
+    Some(shape + &partition)
+}
+
+/// The root under which a server of several tables has `table` at `url`, if
+/// it is there by its name ([`crate::server`]).
+fn root_of<'a>(url: &'a str, table: &str) -> Option<&'a str> {
+    let (namespace, name) = table.rsplit_once('.')?;
+    let root = url.trim_end_matches('/').strip_suffix(name)?.strip_suffix('/')?.strip_suffix(namespace)?.strip_suffix('/')?;
+    Some(root).filter(|root| !root.ends_with('/'))
 }
 
 /// Of the versions at a table's place the newest that can be read.
@@ -5518,17 +5539,19 @@ pub struct AnothersFiles {
     /// The other's newest version that is whole. `None` where so many of its
     /// newest cannot be read that no more were asked for.
     newest: Option<Newest>,
+    /// What a command is told of the table ([`told_of`]).
+    told: String,
 }
 
 impl std::fmt::Display for AnothersFiles {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let AnothersFiles { table, url, newest } = self;
+        let AnothersFiles { table, url, newest, told } = self;
         write!(f, "the files of another table lie at {url} beside those of {table}: one of the two was made over the other, which the catalog did not have then. ")?;
         match newest {
             Some(Newest { version, rows, .. }) => write!(f, "The other's newest version is {version}, with {rows} rows")?,
             None => write!(f, "The other's newest versions cannot be read")?,
         }
-        write!(f, ". Nothing that no version of {table} names is deleted while they lie there. If {table} as it is now is the one to keep, let go of the other's files: siglake upkeep --table {url} --orphan-secs 86400 --of-another-table, and again a day later for those that are younger")?;
+        write!(f, ". Nothing that no version of {table} names is deleted while they lie there. If {table} as it is now is the one to keep, let go of the other's files: SIGLAKE_CATALOG_TABLE={table} siglake upkeep --table {url}{told} --orphan-secs 86400 --of-another-table, and again a day later for those that are younger")?;
         let Some(Newest { file, .. }) = newest else { return Ok(()) };
         write!(f, ". If the other is, kill every server and every compactor that writes {table} (SIGKILL: one that is told to stop first commits what its log holds to the table as it is now), keep them from being started again, and put the other in its place, without what was committed since: siglake catalog point {table} {file}")
     }
@@ -5598,7 +5621,7 @@ pub(crate) async fn anothers_files(store: &Store, unnamed: Vec<String>) -> Resul
         Looked::NoFurther => None,
         Looked::AtAll => return Ok(None),
     };
-    Ok(Some(AnothersFiles { table: pointer.table.to_string(), url: store.url.clone(), newest }))
+    Ok(Some(AnothersFiles { table: pointer.table.to_string(), url: store.url.clone(), newest, told: told_of(&doc).unwrap_or_default() }))
 }
 
 /// What is said by a program that finds no table at the store's place.
@@ -5621,7 +5644,7 @@ impl NotInCatalog {
 
 impl std::fmt::Display for NotInCatalog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let NotInCatalog { catalog, table, url, held, newest } = self;
+        let NotInCatalog { catalog, table, url, held, newest, told } = self;
         match held {
             Some(held) => write!(f, "the catalog at {catalog} no longer has the table {table}, which this program had at version {held}: nothing is committed to it. Its files are still at {url}")?,
             None => write!(f, "the catalog at {catalog} has no table {table}, and the files of one lie at {url}: no table is made over them, and nothing of them is deleted")?,
@@ -5631,10 +5654,14 @@ impl std::fmt::Display for NotInCatalog {
             Some(None) => write!(f, ". No version of it could be read there")?,
             None => return write!(f, ", and siglake catalog point puts it back"),
         }
-        match held {
-            Some(_) => write!(f, ". The rows that were not committed are in the server's log, where it has one, and are read from there once the table is back"),
-            None => write!(f, ". For a new table in its place: siglake create-table {table} --tables-root <root> --make-over-old-files, or, where a server is given the place of this one table (--sink), one start of it with --make-over-old-files. Upkeep then deletes the old one's files"),
+        if held.is_some() {
+            return write!(f, ". The rows that were not committed are in the server's log, where it has one, and are read from there once the table is back");
         }
+        match root_of(url, table) {
+            Some(root) => write!(f, ". For a new table in its place: siglake create-table {table} --tables-root {root}{} --make-over-old-files", told.as_deref().unwrap_or(" --shape <what it was: otel, traces or metrics>"))?,
+            None => write!(f, ". For a new table in its place: one start, with --make-over-old-files, of the server whose own table it is (--sink)")?,
+        }
+        write!(f, ". Upkeep then deletes the old one's files")
     }
 }
 
@@ -5806,8 +5833,12 @@ async fn lies_there(store: &Store) -> Result<Lies> {
         let (catalog, table) = (pointer.catalog.place(), &pointer.table);
         bail!("the catalog at {catalog} has the table at {} as {other}: no table {table} is made over it, with --make-over-old-files or without. To give it this name, kill every program that writes it (SIGKILL) and then: siglake catalog where {other}; siglake catalog forget {other}; siglake catalog point {table} and the metadata_location that the first of them said", store.url);
     }
-    let newest = Some(newest_whole(store, files, None).await?.newest());
-    Ok(Lies::Old(NotInCatalog { catalog: pointer.catalog.place(), table: pointer.table.to_string(), url: store.url.clone(), held: None, newest }, lists))
+    let newest = newest_whole(store, files, None).await?.newest();
+    let told = match &newest {
+        Some(newest) => get(store, &store.key(&inside(store, &newest.file)?)).await?.and_then(|bytes| told_of(&serde_json::from_slice(&bytes).ok()?)),
+        None => None,
+    };
+    Ok(Lies::Old(NotInCatalog { catalog: pointer.catalog.place(), table: pointer.table.to_string(), url: store.url.clone(), held: None, newest: Some(newest), told }, lists))
 }
 
 /// The version of a catalog's table whose metadata is `bytes`: with the
@@ -9443,7 +9474,7 @@ pub(crate) mod tests {
             format!("the catalog at {} has no table {name}, and the files of one lie at {}: no table is made over them, and nothing of them is deleted", catalog.place(), store.url),
             "The newest version there is 4, with 150 rows".to_string(),
             format!("siglake catalog point {name} {at}. "),
-            format!("For a new table in its place: siglake create-table {name} --tables-root <root> --make-over-old-files, or, where a server is given the place of this one table (--sink), one start of it with --make-over-old-files. "),
+            "For a new table in its place: one start, with --make-over-old-files, of the server whose own table it is (--sink). ".to_string(),
         ] {
             assert!(said.contains(&part), "{part:?} is not in {said:?}");
         }
@@ -9455,6 +9486,37 @@ pub(crate) mod tests {
         assert!(anothers_files(&store, Vec::new()).await.unwrap_err().is::<NotInCatalog>());
         assert!(all_under(&dir) == before && catalog.current(&name).await.unwrap().is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The commands that the lines name are whole: a table that requests name
+    /// has its root in them and, where it is not one of logs that is not
+    /// divided, its kind; and one that upkeep is given has its name.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_command_that_is_named_for_a_table_says_its_root_its_name_and_its_kind() {
+        let root = std::env::temp_dir().join(format!("siglake-told-{}", uuid::Uuid::now_v7().simple()));
+        let at = |root: &std::path::Path| format!("file://{}", root.display());
+        for (table, shape, partition, told) in [("acme.traces", Shape::Traces, Partition::None, " --shape traces"), ("a.b.metrics", Shape::Metrics, Partition::Day, " --shape metrics --partition day"), ("acme.logs", Shape::Otel, Partition::None, "")] {
+            let (catalog, name) = (crate::catalog::Catalog::memory(), crate::catalog::TableName::parse(table).unwrap());
+            let store = Store::open(&format!("{}/{}/{}", at(&root), name.namespace, name.table).parse().unwrap(), "us-west-2").unwrap().unwrap().in_catalog(catalog.clone(), name.clone());
+            let options = TableOptions { shape, partition, ..TableOptions::default() };
+            let mut first = Table::open_or_create(store.clone(), options).await.unwrap();
+            first.append(&[DataFile { day: (partition == Partition::Day).then_some(0), ..there(&store, "f1", 5).await }], None).await.unwrap();
+            assert!(catalog.forget(&name).await.unwrap());
+            let said = not_in_catalog(&Table::open_or_create(store.clone(), options).await.err().unwrap());
+            let way = format!(". For a new table in its place: siglake create-table {table} --tables-root {}{told} --make-over-old-files. Upkeep", at(&root));
+            assert!(said.contains(&way), "{way:?} is not in {said:?}");
+            // As a release before 1.0.5 made it anew.
+            let mut anew = Table::open_or_create(store.clone(), TableOptions { over_old: true, ..options }).await.unwrap();
+            anew.set_properties(|doc| Ok(doc["properties"].get(MADE_OVER_PROPERTY).map(|_| (MADE_OVER_PROPERTY.to_string(), None)).into_iter().collect())).await.unwrap();
+            let unnamed = metadata_files(&store).await.unwrap().0;
+            let said = AnothersFiles { newest: None, table: name.to_string(), url: store.url.clone(), told: told_of(&anew.state.doc).unwrap() }.to_string();
+            assert!(said.contains(&format!(": SIGLAKE_CATALOG_TABLE={table} siglake upkeep --table {}{told} --orphan-secs 86400 --of-another-table, ", store.url)), "{said}");
+            assert_eq!(anothers_files(&store, unnamed).await.unwrap().map(|others| others.told), Some(told.to_string()));
+        }
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(root_of("file:///acme/logs", "acme.logs"), None);
+        assert_eq!(root_of("s3://bucket/acme/logs/", "acme.logs"), Some("s3://bucket"));
+        assert_eq!(root_of("s3://bucket/runs/one", "default.one"), None);
     }
 
     /// Where the catalog has the table that lies at a place, under another

@@ -5179,5 +5179,19 @@
     "by": "core: requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none a_servers_own_table_is_made_anew_and_none_that_requests_name",
     "old": "anyhow::ensure!(!args.engine.make_over_old_files, \"--make-over-old-files is for one table: give it",
     "new": "anyhow::ensure!(true || !args.engine.make_over_old_files, \"--make-over-old-files is for one table: give it"
+  },
+  {
+    "name": "a-lost-table-of-spans-is-made-anew-as-one-of-logs",
+    "file": "src/iceberg.rs",
+    "by": "core: a_command_that_is_named_for_a_table_says_its_root_its_name_and_its_kind",
+    "old": "told.as_deref().unwrap_or(",
+    "new": "told.as_deref().and(None).unwrap_or("
+  },
+  {
+    "name": "upkeep-by-hand-is-not-told-the-tables-kind",
+    "file": "src/iceberg.rs",
+    "by": "core: a_command_that_is_named_for_a_table_says_its_root_its_name_and_its_kind",
+    "old": "newest, told: told_of(&doc).unwrap_or_default() }",
+    "new": "newest, told: told_of(&doc).filter(|_| false).unwrap_or_default() }"
   }
 ]
