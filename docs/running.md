@@ -6967,10 +6967,15 @@ that keeps the table, then the other writers, and with them every job that runs
   hand](#by-hand-and-where-a-release-before-105-was-at-work) says how to see
   whether one was put back. Of a table that was put back to an earlier version
   and written on from there, upkeep cannot tell the files that only the lost
-  versions name from what failed tries have left. It deletes them, and says
-  nothing of it: at its next look those that are more than a day older than the
-  oldest version kept, and the others as they come to that age. Those rows
-  cannot be had back after it.
+  versions name from what failed tries have left. It deletes them, and no line
+  says so: only the count `siglake_upkeep_orphans` rises, as it does for what
+  failed tries have left. At its next look, ten minutes after the program's
+  start at the default, those go that are more than a day older than the oldest
+  version kept, and the others as they come to that age. (A version is kept for
+  32 minutes after the next one is made, `--upkeep-keep-secs`.) After it those
+  rows cannot be had back: `siglake catalog point` says of the version that had
+  them that it `is not in the store`. It was seen in a run, with shorter times
+  than these.
 
   Where a release before 1.0.5 has made a table anew over an old one, upkeep
   says once the setting is out, or up to a day after the move where nothing was

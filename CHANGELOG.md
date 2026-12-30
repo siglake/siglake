@@ -64,8 +64,9 @@
   was set as 1.0.4 advised, it comes when the setting is taken out. Take it out
   only once every table has been seen to hold its rows: of a table that was put
   back and written on from there, upkeep deletes the files that only the lost
-  versions name, and says nothing of it. What is left of the old table's files
-  stays until one of the two commands has been run.
+  versions name, and those rows cannot be had back then. No line says so, only
+  the count `siglake_upkeep_orphans` rises. What is left of the old table's
+  files stays until one of the two commands has been run.
 - **The way back from a catalog that was put back is another one.** 1.0.4's
   steps began with killing every program and ended with an `UPDATE` or an
   `INSERT` by hand. Now a program that sees it says so and waits, and `siglake
