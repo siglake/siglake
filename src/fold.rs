@@ -202,6 +202,12 @@ impl Room {
         self.full
     }
 
+    /// What a test calls the folds that have this room ([`crate::stops`]).
+    #[cfg(test)]
+    fn name(&self) -> String {
+        format!("{self:p}")
+    }
+
     fn waiting(&self) -> std::sync::MutexGuard<'_, (usize, bool)> {
         self.waiting.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -640,6 +646,8 @@ fn put_by(mut from: mpsc::Receiver<Read>, shape: Shape, dir: Option<&Path>, size
     // as days.
     let held = (sizes.put_by / 1024).clamp(1 << 10, 256 << 10) as usize;
     while let Some(Read { reader, group, window, path, ahead: _until_read }) = from.blocking_recv() {
+        #[cfg(test)]
+        crate::stops::here("a row group of a fold", &path);
         let said = reader.metadata().row_group(group);
         let read_rows = sizes.read_rows_of(said.num_rows(), in_full_of(reader.metadata(), group));
         // Those bytes are of strings that are stored once for many rows.
@@ -732,6 +740,8 @@ fn build(day: Option<i64>, spill: Spill, shape: Shape, how: &Fold, properties: &
         if !(full || batches.peek().is_none()) {
             continue;
         }
+        #[cfg(test)]
+        crate::stops::here("a file of a fold", &how.room.name());
         let started = Instant::now();
         let long = bytes >= sizes.file_bytes / 2;
         let give_back = || {
@@ -1855,6 +1865,76 @@ mod tests {
         let files = late_files(&mut table).await;
         assert_eq!([Lane::Day(DAY0), Lane::Day(DAY0 + 1), Lane::Mixed].map(|of| files.iter().filter(|(lane, _)| *lane == of).map(|(_, rows)| rows).sum::<u64>()), [60, 60, 100]);
         assert_eq!([&metrics.folds, &metrics.folds_left, &metrics.fold_rows_left, &metrics.merge_failures].map(|count| count.load(Relaxed)), [1, 1, 100, 0]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A fold that is let go of while its thread has rows put by builds no
+    /// file of them, and the disk they are on is in the count of its room
+    /// until the thread has ended: here as its table is closed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "fails: the room is given back at once with the rows still on the disk, and a file is built of them"]
+    async fn a_fold_let_go_of_builds_nothing_and_has_its_room_until_its_thread_has_ended() {
+        a_fold_ends_with_a_thread_held(false).await;
+    }
+
+    /// So it is of one that the store does not give its last rows, which
+    /// fails by itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "fails: the room is given back at once with the rows still on the disk, and a file is built of them"]
+    async fn a_fold_that_fails_builds_nothing_more_and_has_its_room_until_its_thread_has_ended() {
+        a_fold_ends_with_a_thread_held(true).await;
+    }
+
+    async fn a_fold_ends_with_a_thread_held(fails: bool) {
+        let (dir, store) = a_store();
+        let (store, watched) = crate::stops::Watched::over(&store);
+        let mut how = how();
+        how.parquet.row_group_rows = 505;
+        let mut table = Table::open_or_create(store.clone(), TableOptions { index: Some(how.index), ..TableOptions::default() }).await.unwrap();
+        for n in 0..2 {
+            let file = stored_file(&store, &how, &format!("late-ab12-{n:02}-000000"), &batch(n * 1_010, 1_010)).await.0;
+            table.append(&[file], None).await.unwrap();
+        }
+        let policy = Policy { target_rows: 2_000, old_after_ns: 3_600_000_000_000, old_target_rows: 1_000_000, fold_late: true, ..Policy::default() };
+        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: Some(how.clone()) };
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+        let places = crate::merger::Places::new(1, 1);
+        merger.share(&places);
+        // Its thread is held with the first file's last rows in hand, and
+        // those before them on the disk.
+        let (held, files) = (crate::stops::hold("a row group of a fold", dir.to_str().unwrap(), 2), crate::stops::count("a file of a fold", &how.room.name()));
+        *watched.refuses.lock().unwrap() = fails.then(|| "late-ab12-01-".to_string());
+        let sent = watched.sent();
+        let (all, threads) = (how.room.left.available_permits(), Arc::strong_count(&how.room));
+        let counts = || (all - how.room.left.available_permits(), how.room.given.load(Relaxed), places.old_need(), places.need());
+        merger.plan(&mut table).await;
+        assert_eq!((merger.folds_under_way(), metrics.old_merges_in_flight.load(Relaxed)), (1, 1));
+        held.reached().await;
+        if fails {
+            merger.drain_all(&mut table).await;
+        } else {
+            let has = counts();
+            assert!(has.0 > 0 && has.1 > 0 && has.2 > 0 && has.3 > 0, "{has:?}");
+            merger.close(&mut table).await;
+        }
+        assert_eq!((merger.idle(), metrics.merge_failures.load(Relaxed)), (true, u64::from(fails)));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let counted = counts();
+        held.let_go();
+        let began = Instant::now();
+        while Arc::strong_count(&how.room) > threads {
+            assert!(began.elapsed() < std::time::Duration::from_secs(60), "the fold's thread does not end");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let took = began.elapsed();
+        assert!(
+            counted.0 > 0 && counted.1 > 0 && counted.2 > 0 && counted.3 > 0 && files.came() == 0,
+            "with the thread held the room, the disk and the memory in both counts were {counted:?}, and {} files were built of the rows put by in the {took:?} after",
+            files.came()
+        );
+        assert_eq!((counts(), held.came(), watched.sent() - sent), ((0, 0, 0, 0), 2, 0));
+        assert!(took < std::time::Duration::from_millis(100), "{took:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

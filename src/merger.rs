@@ -698,6 +698,12 @@ impl Merger {
         self.busy.clone()
     }
 
+    /// The folds under way, for a test.
+    #[cfg(test)]
+    pub(crate) fn folds_under_way(&self) -> usize {
+        self.folds_under_way
+    }
+
     /// Whether no merge is under way.
     pub(crate) fn idle(&self) -> bool {
         self.under_way == 0
@@ -1099,6 +1105,10 @@ impl Merger {
                         not_begun.extend(task.manifests.iter().map(|(manifest, _)| manifest.path.clone()));
                     }
                     continue;
+                }
+                #[cfg(test)]
+                if task.old {
+                    crate::stops::here("let through", &self.store.url);
                 }
                 if left {
                     self.metrics.left_merges.fetch_add(1, Relaxed);
@@ -1787,6 +1797,13 @@ impl Places {
     #[cfg(test)]
     pub(crate) fn needs_for_tests(&self, metrics: &Arc<Metrics>, bytes: u64) -> impl Sized {
         Need::of(&self.need, metrics, bytes)
+    }
+
+    /// What the merges of old files and the folds under way are counted to
+    /// need together, for a test.
+    #[cfg(test)]
+    pub(crate) fn old_need(&self) -> u64 {
+        self.old_need.load(Relaxed)
     }
 
     /// `jobs` merged files of fresh commits built at once, and `old_jobs`
@@ -2478,6 +2495,39 @@ mod tests {
         merger.old_budget = one;
         merger.plan(&mut table).await;
         assert_eq!((under_way(&merger), merger.put_off), ((1, 0), Some(one)));
+    }
+
+    /// Of two tables of a process that plan at the same moment, with nothing
+    /// under way, one begins the merge that is let through whatever it
+    /// needs, and the other's waits for it. The first is held once its
+    /// merge has been let through and before it is begun, and the second
+    /// plans meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "fails: whether there is memory for a merge is looked at in one step and the memory taken in another, and both tables begin theirs"]
+    async fn of_two_tables_that_plan_at_once_one_begins_the_merge_let_through_whatever_it_needs() {
+        let places = Places::new(1, 2);
+        let _held = places.old_jobs.clone().acquire_many_owned(2).await.unwrap();
+        let of = |store: Store| {
+            let mut merger = Merger::new(for_due(1), store, Shape::Otel, false, Arc::new(Metrics::default()), None);
+            merger.share(&places);
+            // No two merges have room together.
+            merger.old_budget = 1;
+            merger
+        };
+        let ((store, mut table), (other_store, mut other_table)) = (due("at-once-a", 1).await, due("at-once-b", 1).await);
+        let (mut merger, mut other) = (of(store), of(other_store));
+        let through = crate::stops::hold("let through", "memory:///at-once-a", 1);
+        let first = tokio::spawn(async move {
+            merger.plan(&mut table).await;
+            merger
+        });
+        through.reached().await;
+        other.plan(&mut other_table).await;
+        through.let_go();
+        let merger = first.await.unwrap();
+        let need = merger.old_need;
+        assert!(need > 0 && other.put_off.is_none_or(|put_off| put_off == need), "{need} {:?}", other.put_off);
+        assert_eq!((merger.old_under_way, other.old_under_way, places.old_need()), (1, 0, need), "merges begun in each of the two tables, and what they need together where one needs {need}");
     }
 
     /// A table that is let go says which merges it waits for, where that is

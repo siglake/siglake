@@ -32,6 +32,8 @@ pub mod loadgen;
 mod damaged;
 #[cfg(test)]
 mod malformed;
+#[cfg(test)]
+mod stops;
 pub mod merge;
 pub mod merger;
 pub mod metrics;
