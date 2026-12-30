@@ -1371,6 +1371,7 @@ pub(crate) mod tests {
         pipeline.turns.queued(1);
         assert_eq!(begun(), 2);
         assert!(until(&|| metrics.workers_left.load(Relaxed) == 2));
+        assert!(until(&|| pipeline.turns.handles.lock().unwrap().iter().filter(|handle| !handle.is_finished()).count() == 1));
         // The threads that ended are not kept to be waited for.
         pipeline.turns.queued(1);
         assert!(pipeline.turns.handles.lock().unwrap().len() <= 2);

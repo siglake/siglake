@@ -2338,8 +2338,17 @@ pub(crate) mod tests {
                 assert!(locks_waited_out() > before, "{ask}");
                 waited += 1;
             }
-            let others = holder.query_one("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND state <> 'idle'", &[]).await.unwrap();
-            assert_eq!(others.get::<_, i64>(0), 0, "{locked_by}");
+            // The database says that a statement was ended a moment before it is done with it. One that waits on
+            // does so for as long as the lock is held, which it is to the end of this.
+            let others = async || {
+                let at_work = "SELECT string_agg(concat_ws(' ', backend_type, state, wait_event_type, query), '; ') FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND state <> 'idle'";
+                holder.query_one(at_work, &[]).await.unwrap().get::<_, Option<String>>(0)
+            };
+            let from = std::time::Instant::now();
+            while others().await.is_some() && from.elapsed() < lock_wait / 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(others().await, None, "{locked_by}");
             holder.batch_execute("ROLLBACK").await.unwrap();
         }
         assert_eq!(waited, 18);
