@@ -99,6 +99,10 @@ enum Msg {
     /// stalls, for a test.
     #[cfg(test)]
     Hold(flume::Receiver<()>),
+    /// The writer goes and has not failed, for a test: what its log still
+    /// has to get, it never does.
+    #[cfg(test)]
+    Leave,
     /// Says when the writer has done all it does for the messages before
     /// this one, for a test.
     #[cfg(test)]
@@ -187,7 +191,7 @@ impl WalThread {
                     // An acknowledged write may not be durable. There is no
                     // safe way to keep serving.
                     eprintln!("wal writer {shard} failed: {err:#}");
-                    std::process::abort();
+                    crate::commit::end();
                 }
             })
             .context("spawn wal writer")?;
@@ -244,6 +248,11 @@ impl WalThread {
 
 #[cfg(test)]
 impl WalWriter {
+    /// The writer thread goes at this place among its messages.
+    pub(crate) fn leave(&self) {
+        let _ = self.thread.0.tx.send(Msg::Leave);
+    }
+
     /// Wait until the writer has done all it does for what was sent to it
     /// before this.
     pub(crate) fn settle(&self) {
@@ -601,6 +610,8 @@ fn writer_loop(rx: flume::Receiver<Msg>, durable: watch::Sender<u64>, sync: WalS
                 Msg::Hold(until) => {
                     let _ = until.recv();
                 }
+                #[cfg(test)]
+                Msg::Leave => return Ok(()),
                 #[cfg(test)]
                 Msg::Settle(done) => settling.push(done),
             }

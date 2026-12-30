@@ -5044,5 +5044,48 @@
       ""
     ],
     "new": ""
+  },
+  {
+    "name": "a-server-whose-log-cannot-be-written-ends-by-a-signal",
+    "file": "src/wal.rs",
+    "by": "core: a_server_that_cannot_write_its_log_or_a_batch_ends_with_a_status_and_does_nothing_more",
+    "old": [
+      "                    eprintln!(\"wal writer {shard} failed: {err:#}\");",
+      "                    crate::commit::end();",
+      ""
+    ],
+    "new": [
+      "                    eprintln!(\"wal writer {shard} failed: {err:#}\");",
+      "                    std::process::abort();",
+      ""
+    ]
+  },
+  {
+    "name": "a-server-whose-batch-cannot-be-written-goes-on",
+    "file": "src/pipeline.rs",
+    "by": "core: a_server_that_cannot_write_its_log_or_a_batch_ends_with_a_status_and_does_nothing_more",
+    "old": [
+      "            eprintln!(\"worker {}: flush failed: {err:#}\", self.id);",
+      "            crate::commit::end();",
+      ""
+    ],
+    "new": [
+      "            eprintln!(\"worker {}: flush failed: {err:#}\", self.id);",
+      ""
+    ]
+  },
+  {
+    "name": "a-commit-is-made-though-its-log-has-failed",
+    "file": "src/commit.rs",
+    "by": "core: a_server_that_cannot_write_its_log_or_a_batch_ends_with_a_status_and_does_nothing_more",
+    "old": [
+      "                        eprintln!(\"commit not made: {err:#}\");",
+      "                        end();",
+      ""
+    ],
+    "new": [
+      "                        eprintln!(\"commit not made: {err:#}\");",
+      ""
+    ]
   }
 ]

@@ -7654,6 +7654,72 @@ mod tests {
         }
     }
 
+    /// The other ends that a server makes of itself, each in a process of its
+    /// own, which is this test run again with a word to say so: its log cannot
+    /// be written, a batch cannot be, or a commit waits for a log whose writer
+    /// has gone. Each is an exit with status 1 and no signal, at once: of the
+    /// five rows sent then none is in the table, and they are answered as
+    /// taken only where the log has them, from which the next start reads
+    /// them.
+    #[test]
+    fn a_server_that_cannot_write_its_log_or_a_batch_ends_with_a_status_and_does_nothing_more() {
+        use std::os::unix::process::ExitStatusExt;
+        const ENDS: &str = "SIGLAKE_TEST_ENDS_AT";
+        let start = |dir: &std::path::Path| {
+            let (url, wal) = (format!("file://{}", dir.join("table").display()), dir.join("wal"));
+            begun(&["--sink", &url, "--wal-dir", wal.to_str().unwrap()])
+        };
+        let holds = |dir: &std::path::Path, rows: u64| until("the rows are in the table", || rows_at(&dir.join("table")) == Some(rows));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let send = |shard: &Arc<Shard>, rows: usize| {
+            rt.block_on(async {
+                if take(shard, Addressed::logs(None), logs(rows), Encoding::Identity, logs(rows)).await.is_ok() {
+                    println!("{rows} rows are answered as taken");
+                }
+                shard.seal_now().await;
+            })
+        };
+        if let Some(told) = std::env::var_os(ENDS) {
+            let (what, dir) = told.to_str().unwrap().split_once(' ').unwrap();
+            let dir = std::path::Path::new(dir);
+            let (_, _engine, _tables, shard) = start(dir);
+            send(&shard, 7);
+            holds(dir, 7);
+            match what {
+                "log" => std::fs::remove_dir_all(dir.join("wal/shard-00")).unwrap(),
+                "batch" => crate::pipeline::tests::FAILS.store(true, Relaxed),
+                _ => shard.own.wal.as_ref().unwrap().leave(),
+            }
+            send(&shard, 5);
+            std::thread::sleep(Duration::from_secs(30));
+            println!("the server goes on");
+            return;
+        }
+        for (what, says, taken) in [("log", "wal writer 0 failed: create ", false), ("batch", "flush failed: no batch can be written", true), ("commit", "commit not made: the log's writer ended before", false)] {
+            let dir = scratch(&format!("ends-{what}"));
+            std::fs::create_dir_all(dir.join("table")).unwrap();
+            let this = std::env::current_exe().unwrap();
+            let ended = std::process::Command::new(this)
+                .args(["--exact", "server::tests::a_server_that_cannot_write_its_log_or_a_batch_ends_with_a_status_and_does_nothing_more", "--nocapture"])
+                .env(ENDS, format!("{what} {}", dir.display()))
+                .env_remove("SIGLAKE_TEST_CATALOG")
+                .output()
+                .unwrap();
+            let said = format!("{}{}", String::from_utf8_lossy(&ended.stdout), String::from_utf8_lossy(&ended.stderr));
+            assert_eq!((ended.status.code(), ended.status.signal(), ended.status.core_dumped()), (Some(1), None, false), "{what}: {said}");
+            assert!(said.contains(says) && said.contains("7 rows are answered as taken") && !said.contains("the server goes on"), "{what}: {said}");
+            assert_eq!(said.contains("5 rows are answered as taken"), taken, "{what}: {said}");
+            holds(&dir, 7);
+            // The next server has the rows that were answered for, and no others.
+            let (metrics, engine, tables, shard) = start(&dir);
+            assert_eq!(metrics.records_in.load(Relaxed), if taken { 5 } else { 0 }, "{what}");
+            drop((shard, tables));
+            engine.shutdown().unwrap();
+            holds(&dir, if taken { 12 } else { 7 });
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
     /// A server that is killed with a commit out leaves its rows in the table
     /// once, where that commit had been made before the next start looked,
     /// which then reads nothing back, and where it never is. The next server

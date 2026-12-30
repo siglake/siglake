@@ -156,13 +156,15 @@ impl Sends {
     }
 }
 
-/// The end of the process where a commit failed, which has been said: with
-/// the status of any program that fails and says why. As at once as
+/// The end of the process where it cannot go on, which has been said: where a
+/// commit failed or waits for a log that has, where a log cannot be written,
+/// and where a batch cannot be. With the status of any program that fails and
+/// says why. As at once as
 /// `std::process::abort` is: no thread goes on, and nothing runs that a
 /// program does as it exits, which could wait for one that holds a lock. But
 /// it is no signal and leaves no core, by which whoever runs the server would
 /// take it for a crash.
-fn end() -> ! {
+pub(crate) fn end() -> ! {
     // SAFETY: it takes a number and does not come back.
     unsafe { libc::_exit(1) }
 }
@@ -543,7 +545,7 @@ pub fn spawn_committer(
                         // The log has failed, and the server ends with it:
                         // these rows stay out of the table.
                         eprintln!("commit not made: {err:#}");
-                        std::process::abort();
+                        end();
                     }
                 }
             }

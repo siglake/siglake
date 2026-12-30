@@ -1045,7 +1045,7 @@ impl Worker {
             // Nothing sensible can continue from a failed encode: the rows
             // are acknowledged. Stop the process so the WAL replays them.
             eprintln!("worker {}: flush failed: {err:#}", self.id);
-            std::process::abort();
+            crate::commit::end();
         }
     }
 
@@ -1083,6 +1083,8 @@ impl Worker {
         let mut writing = holds.writes();
         #[cfg(test)]
         tests::paused(&self.cfg.table);
+        #[cfg(test)]
+        anyhow::ensure!(!tests::FAILS.load(Relaxed), "no batch can be written, as a test says");
         let (batch, info) = builder.finish();
         if self.cfg.stage == Stage::Decode {
             let_go(tokens);
@@ -1318,7 +1320,7 @@ impl Worker {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1381,6 +1383,9 @@ mod tests {
         /// How often this thread's flushes had the allocator give back.
         pub(super) static GAVE_BACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
+
+    /// No batch of this process can be written.
+    pub(crate) static FAILS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// The tables whose workers wait, once their batch is being written,
     /// for as long as a test names them here; and whether one has.
