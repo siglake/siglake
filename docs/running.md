@@ -271,9 +271,9 @@ with the new name (`--catalog-table`, or `SIGLAKE_CATALOG_TABLE` for a command
 without that setting). A table that requests name (`--tables-root`) is looked
 for at the place that its name gives, and keeps its name. Under another a server
 with `--tables-root` takes no row for it, and one that has rows of it left in
-its log starts for none of its tables. Where it was given one, note the file
-that `where` prints for the new name, `forget` that name, and `point` the old
-one at the file.
+its log starts for none of its tables. Where it was given one, end the table's
+compactors, note the file that `where` prints for the new name, `forget` that
+name, and `point` the old one at the file.
 
 `siglake catalog register` does not take a table back: that is for one kept by
 the names in its own directory.
@@ -5306,9 +5306,9 @@ What the line can say, and what to do:
   deleted then. A server or a compactor of 1.0.5 that has been at work since
   before has the command in its line. Where no line has it, end the table's
   compactors, and every server of a release before 1.0.5 that works on that
-  catalog: one that is started, or that runs with `--new-tables`, makes the
-  table anew after the next step. Run `siglake catalog forget
-  <namespace.table>`, and then `siglake upkeep --table <the table's place>` with
+  catalog: one that is started, or that is asked for the table, can make it anew
+  after the next step. Run `siglake catalog forget <namespace.table>`, and then
+  `siglake upkeep --table <the table's place>` with
   `SIGLAKE_CATALOG_TABLE=<namespace.table>` in its environment: it opens
   nothing, and ends with the line that names the newest version and the command.
   **Start no server between the two**, above all none that still has
@@ -5318,9 +5318,11 @@ What the line can say, and what to do:
   under another name, give the program that name (`--catalog-table`, or
   `SIGLAKE_CATALOG_TABLE`). Or change the name in the catalog, which is the one
   way for a table under `--tables-root`, since that is looked for at the place
-  that its name gives: kill every program that writes the table, and then run
-  the three commands of the line in their order. The second takes away what the
-  first has said, so keep that.
+  that its name gives: kill every program that writes the table, keep them from
+  being started again, and then run the three commands of the line in their
+  order. The second takes away what the first has said, so keep that. What a
+  killed server has left in its log is read when that server is started again:
+  start it once more, under the name that the table has then.
 - **The files of another table** beside those of the table: a release before
   1.0.5 made the one over the other. Upkeep says so, names the other's newest
   version and its rows, and deletes nothing that no version of the table names
