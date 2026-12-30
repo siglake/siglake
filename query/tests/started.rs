@@ -611,9 +611,16 @@ fn questions_whose_plans_have_no_end_keep_no_other_from_its_answer_and_the_reade
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!((status(&get("/healthz")), status(&get("/readyz"))), ("503", "503"));
+    // The reader counts them and then says so: one that is ended between the two
+    // has not said it.
+    let of_them = |line: &String| line.contains("whose asker is gone is still at work");
+    while !reader.said.lock().unwrap().iter().any(of_them) {
+        assert!(began.elapsed() < Duration::from_secs(20), "{:#?}", reader.said.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+    }
     // The log says how long the first of them is, and nothing that it asked.
     let said = reader.ended();
-    let of_them: Vec<&String> = said.iter().filter(|line| line.contains("whose asker is gone is still at work")).collect();
+    let of_them: Vec<&String> = said.iter().filter(|line| of_them(line)).collect();
     assert!(of_them.len() == 1 && of_them[0].contains(&format!("{} bytes, sha256 ", endless.len())), "{said:#?}");
     assert!(!said.iter().any(|line| line.contains("varchar")), "{said:#?}");
 }
