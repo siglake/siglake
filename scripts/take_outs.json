@@ -885,7 +885,7 @@
       "            // Whether a try that was not answered landed is not asked. Made",
       "            // once more it is the same change, and nothing is taken away.",
       "            let landed = loop {",
-      "                match put_version(&self.store, Some(base), version, body.clone(), &mut Unanswered::default()).await {",
+      "                match put_version(&self.store, Some(base), version, body.clone(), &mut Unanswered::default(), self.sends.as_ref()).await {",
       "                    Ok(landed) => break landed,",
       "                    Err(err) => {",
       "                        again.say(format_args!(\"commit of metadata version {version}\"), &err);",
@@ -923,7 +923,7 @@
       "            // Whether a try that was not answered landed is not asked. Made",
       "            // once more it is the same change, and nothing is taken away.",
       "            let landed = loop {",
-      "                match put_version(&self.store, Some(base), version, body.clone(), &mut Unanswered::default()).await {",
+      "                match put_version(&self.store, Some(base), version, body.clone(), &mut Unanswered::default(), self.sends.as_ref()).await {",
       "                    Ok(landed) => break landed,",
       "                    Err(err) => {",
       "                        again.say(format_args!(\"commit of metadata version {version}\"), &err);",
@@ -977,7 +977,7 @@
       "            // Whether a try that was not answered landed is not asked. Made",
       "            // once more it is the same change, and nothing is taken away.",
       "            let landed = loop {",
-      "                match put_version(&self.store, Some(base), version, body.clone(), &mut Unanswered::default()).await {",
+      "                match put_version(&self.store, Some(base), version, body.clone(), &mut Unanswered::default(), self.sends.as_ref()).await {",
       "                    Ok(landed) => break landed,",
       "                    Err(err) => {",
       "                        again.say(format_args!(\"commit of metadata version {version}\"), &err);",
@@ -1027,7 +1027,7 @@
       "            // Whether a try that was not answered landed is not asked. Made",
       "            // once more it is the same change, and nothing is taken away.",
       "            let landed = loop {",
-      "                match put_version(&self.store, Some(base), version, body.clone(), &mut Unanswered::default()).await {",
+      "                match put_version(&self.store, Some(base), version, body.clone(), &mut Unanswered::default(), self.sends.as_ref()).await {",
       "                    Ok(landed) => break landed,",
       "                    Err(err) => {",
       "                        again.say(format_args!(\"commit of metadata version {version}\"), &err);",
@@ -4184,5 +4184,47 @@
     "by": "core: a_server_told_to_go_on_past_a_commit_that_outlived_another",
     "old": "own: own.clone(), rows, goes_on: self.goes_past.is_some() };",
     "new": "own: own.clone(), rows, goes_on: false };"
+  },
+  {
+    "name": "a-server-that-stops-ends-at-once",
+    "file": "src/commit.rs",
+    "by": "core: a_server_that_stops_waits_for_its_other_tables a_server_that_stops_sends_nothing_more",
+    "old": "                        cfg.sends.stop().await;\n",
+    "new": ""
+  },
+  {
+    "name": "a-server-that-stops-waits-for-ever",
+    "file": "src/commit.rs",
+    "by": "core: a_stop_waits_for_what_is_out_and_no_longer_than_it_says",
+    "old": "match tokio::time::timeout(STOP_WAITS, out",
+    "new": "match tokio::time::timeout(STOP_WAITS * 3600, out"
+  },
+  {
+    "name": "a-server-that-stops-goes-on-sending",
+    "file": "src/commit.rs",
+    "by": "core: a_stop_waits_for_what_is_out_and_no_longer_than_it_says a_server_that_stops_sends_nothing_more",
+    "old": "        if self.stopped.load(SeqCst) {",
+    "new": "        if false {"
+  },
+  {
+    "name": "a-table-sends-without-its-server",
+    "file": "src/commit.rs",
+    "by": "core: a_server_that_stops_waits_for_its_other_tables a_server_that_stops_sends_nothing_more",
+    "old": "            table.sends_by(cfg.sends.clone());\n",
+    "new": ""
+  },
+  {
+    "name": "each-table-of-a-server-sends-for-itself",
+    "file": "src/engine.rs",
+    "by": "core: a_server_that_stops_waits_for_its_other_tables a_server_that_stops_sends_nothing_more",
+    "old": "sends: shared.map_or_else(Default::default, |shared| shared.sends.clone()),",
+    "new": "sends: Default::default(),"
+  },
+  {
+    "name": "a-swap-is-sent-whether-its-server-stops-or-not",
+    "file": "src/iceberg.rs",
+    "by": "core: a_server_that_stops_waits_for_its_other_tables a_server_that_stops_sends_nothing_more",
+    "old": "    let _sent = sent().await;\n    let swapped",
+    "new": "    let swapped"
   }
 ]

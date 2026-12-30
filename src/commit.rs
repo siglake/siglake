@@ -5,7 +5,8 @@
 //! into a single table commit. One commit carries every file from every
 //! worker, so the commit rate is set by the clock, not by the ingest rate.
 
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -62,6 +63,8 @@ pub struct CommitConfig {
     /// This server's write-ahead log: each commit of rows says under its
     /// name which segments of the log it covers.
     pub log: Option<Log>,
+    /// What the tables of one server have on their way together.
+    pub sends: Arc<Sends>,
     /// The places for merges and for merges of old files that the tables
     /// of one server share ([`crate::engine::Shared`]). The merger's own,
     /// when `None`.
@@ -78,6 +81,71 @@ pub struct Log {
     /// Whether the server stops where the table bears another record of this
     /// log than its own ([`crate::iceberg::NotOurs`]), or goes on.
     pub stop_at_another: bool,
+}
+
+/// How long a server that stops waits at the most for the versions of its
+/// tables that are on their way ([`Sends`]): for longer than a statement
+/// waits for a lock in the catalog's database.
+pub const STOP_WAITS: Duration = crate::catalog::LOCK_WAIT.saturating_add(Duration::from_secs(1));
+
+/// The versions that a server has on their way to its tables, of all of them
+/// together, and whether it sends any more.
+///
+/// A server that stops at one table's commit ends with those of the others
+/// where they are. One that waits in the catalog's database is made there
+/// after its server, and the next server stops at it in its turn: a stop for
+/// each table. So none is sent once a stop is decided, and those that are out
+/// have some seconds to come back: what they made is in the table before the
+/// next start looks.
+#[derive(Debug, Default)]
+pub struct Sends {
+    stopped: AtomicBool,
+    out: tokio::sync::watch::Sender<usize>,
+}
+
+/// One that is on its way, until this is let go of.
+pub(crate) struct Sending<'a>(&'a Sends);
+
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        self.0.out.send_modify(|out| *out -= 1);
+    }
+}
+
+impl Sends {
+    /// Before a version is sent. Where the server stops this never comes
+    /// back: nothing is sent, and the process ends.
+    pub(crate) async fn one(&self) -> Sending<'_> {
+        self.out.send_modify(|out| *out += 1);
+        let sending = Sending(self);
+        // Counted first and asked then, as a stop is said first and counts
+        // then: one of the two sees the other.
+        if self.stopped.load(SeqCst) {
+            drop(sending);
+            return std::future::pending().await;
+        }
+        sending
+    }
+
+    /// None is sent from here on, and those on their way are waited for, no
+    /// longer than [`STOP_WAITS`]. How many there were, and how many of them
+    /// are still out.
+    async fn stop(&self) -> (usize, usize) {
+        self.stopped.store(true, SeqCst);
+        let mut out = self.out.subscribe();
+        let were = *out.borrow_and_update();
+        if were > 0 {
+            eprintln!("new versions of the server's tables that are on their way: {were}. It waits for them for {} s at the most, and ends then", STOP_WAITS.as_secs());
+        }
+        let left = match tokio::time::timeout(STOP_WAITS, out.wait_for(|out| *out == 0)).await {
+            Ok(_) => 0,
+            Err(_) => *self.out.borrow(),
+        };
+        if left > 0 {
+            eprintln!("not back by then: {left} of {were}. Where one is made after this, the next start says so and stops as well");
+        }
+        (were, left)
+    }
 }
 
 /// The files among `pending` whose batches are whole there, taken out of
@@ -212,6 +280,7 @@ pub fn spawn_committer(
             // it alone named leave the store.
             table.keep_snapshots_for(cfg.upkeep.as_ref().map(|upkeep| upkeep.keep));
             table.write_as(cfg.writer.as_deref());
+            table.sends_by(cfg.sends.clone());
             Some(table)
         }
         _ => None,
@@ -536,6 +605,9 @@ pub fn spawn_committer(
                         // restart loses nothing.
                         eprintln!("commit failed: {err:#}");
                         #[cfg(test)]
+                        tests::STOPPING.lock().unwrap().push(store.url.clone());
+                        cfg.sends.stop().await;
+                        #[cfg(test)]
                         tests::stopped(&store.url, &err).await;
                         std::process::abort();
                     }
@@ -638,11 +710,42 @@ pub(crate) mod tests {
     /// table is and with what it said.
     pub(crate) static STOPPED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
+    /// Those that are about to, by where the table is that they stop at.
+    pub(crate) static STOPPING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
     /// In the place of the end of the process, which is every test's: from
     /// here on this committer does nothing more.
     pub(super) async fn stopped(url: &str, err: &anyhow::Error) {
         STOPPED.lock().unwrap().push((url.to_string(), format!("{err:#}")));
         std::future::pending().await
+    }
+
+    /// A server that stops waits for what is on its way until the last of it
+    /// is back, and no longer than it says, by a clock that moves only while
+    /// all wait. What comes to be sent after the stop is decided never is.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_stop_waits_for_what_is_out_and_no_longer_than_it_says() {
+        // How long each of those out takes, and what the stop then finds.
+        let second = Duration::from_secs(1);
+        for (takes, waits, left) in [(vec![], Duration::ZERO, 0), (vec![second], second, 0), (vec![second, second * 2], second * 2, 0), (vec![second, second * 3600], STOP_WAITS, 1)] {
+            let sends = Arc::new(Sends::default());
+            for takes in &takes {
+                let (sends, takes, (told, out)) = (sends.clone(), *takes, tokio::sync::oneshot::channel());
+                tokio::spawn(async move {
+                    let _out = sends.one().await;
+                    told.send(()).unwrap();
+                    tokio::time::sleep(takes).await;
+                });
+                out.await.unwrap();
+            }
+            let from = tokio::time::Instant::now();
+            let late = async {
+                tokio::time::sleep(second / 2).await;
+                tokio::time::timeout(second * 7200, sends.one()).await.is_err()
+            };
+            let (stopped, never_sent) = tokio::join!(async { (sends.stop().await, from.elapsed()) }, late);
+            assert_eq!((stopped, never_sent), (((takes.len(), left), waits), true), "{takes:?}");
+        }
     }
 
     #[test]
@@ -752,6 +855,7 @@ pub(crate) mod tests {
             compactor: false,
             writer: None,
             log: None,
+            sends: Default::default(),
             merge_places: None,
             behind: None,
         };

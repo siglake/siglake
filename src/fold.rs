@@ -1514,6 +1514,7 @@ mod tests {
                 compactor: false,
                 writer: None,
                 log: None,
+                sends: Default::default(),
                 merge_places: Some(places.clone()),
                 behind: Some(behind.clone()),
             };
@@ -1617,6 +1618,7 @@ mod tests {
                 compactor: false,
                 writer: Some("a".into()),
                 log: None,
+                sends: Default::default(),
                 merge_places: Some(places.clone()),
                 behind: Some(behind.clone()),
             };

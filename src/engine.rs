@@ -679,6 +679,7 @@ pub struct Shared {
     waiting: Arc<crate::sink::Waiting>,
     io: Arc<Threads>,
     merge: Arc<Threads>,
+    sends: Arc<crate::commit::Sends>,
 }
 
 /// The places a server's merges and folds take, of every table of it: one for
@@ -722,6 +723,7 @@ impl Shared {
             waiting,
             io: Threads::new(args.io_threads, "io")?,
             merge: Threads::new(args.merge_threads, "merge")?,
+            sends: Default::default(),
         })
     }
 
@@ -831,6 +833,7 @@ impl Engine {
                 compactor: args.compactor,
                 writer: args.writer_name(),
                 log,
+                sends: shared.map_or_else(Default::default, |shared| shared.sends.clone()),
                 merge_places: Some(places.clone()),
                 behind: behind.clone(),
             },
@@ -1122,6 +1125,7 @@ mod tests {
                 compactor: false,
                 writer: None,
                 log: None,
+                sends: Default::default(),
                 merge_places: None,
                 behind: None,
             };

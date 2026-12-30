@@ -2509,6 +2509,8 @@ pub struct Table {
     /// It goes past another's record of that log, see
     /// [`Table::goes_past_another_record`].
     goes_past: Option<GoesPast>,
+    /// What this handle's server has on its way, see [`Table::sends_by`].
+    sends: Option<Arc<crate::commit::Sends>>,
 }
 
 /// Manifests to stand in a snapshot's list where others stood, see
@@ -2778,7 +2780,7 @@ impl Table {
                 if stored != partition_fields {
                     bail!("the table at {} is not divided the way --partition {partition} divides it", store.url);
                 }
-                let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None, own: None, goes_past: None };
+                let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None, own: None, goes_past: None, sends: None };
                 table.take_file_list().await;
                 return Ok(table);
             }
@@ -2812,11 +2814,11 @@ impl Table {
             if let Some(other) = other_keeping(&store).await? {
                 bail!("{} holds a table whose metadata is kept {other}", store.url);
             }
-            let made = put_version(&store, None, 1, doc.to_string().into_bytes(), &mut Unanswered::default()).await?;
+            let made = put_version(&store, None, 1, doc.to_string().into_bytes(), &mut Unanswered::default(), None).await?;
             match made.landed {
                 true => {
                     let state = TableState { version: 1, doc, manifests: Vec::new(), aggregates: None, location: made.location };
-                    let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None, own: None, goes_past: None };
+                    let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None, own: None, goes_past: None, sends: None };
                     table.publish().await;
                     return Ok(table);
                 }
@@ -2857,6 +2859,12 @@ impl Table {
         let said = self.logged(log);
         self.own = Some(Own { log: log.to_string(), left: said.clone(), looked_ms: now_ms() });
         said
+    }
+
+    /// From now on each version this handle sends is one of its server's in
+    /// `sends`, which sends none any more once it stops.
+    pub fn sends_by(&mut self, sends: Arc<crate::commit::Sends>) {
+        self.sends = Some(sends);
     }
 
     /// From now on this handle commits the rows of its log also where the
@@ -3104,7 +3112,7 @@ impl Table {
             // Whether a try that was not answered landed is not asked. Made
             // once more it is the same change, and nothing is taken away.
             let landed = loop {
-                match put_version(&self.store, Some(base), version, body.clone(), &mut Unanswered::default()).await {
+                match put_version(&self.store, Some(base), version, body.clone(), &mut Unanswered::default(), self.sends.as_ref()).await {
                     Ok(landed) => break landed,
                     Err(err) => {
                         again.say(format_args!("commit of metadata version {version}"), &err);
@@ -3322,7 +3330,7 @@ impl Table {
             // Whether a try that was not answered landed is not asked. Made
             // once more it is the same change, and nothing is taken away.
             let landed = loop {
-                match put_version(&self.store, Some(base), version, body.clone(), &mut Unanswered::default()).await {
+                match put_version(&self.store, Some(base), version, body.clone(), &mut Unanswered::default(), self.sends.as_ref()).await {
                     Ok(landed) => break landed,
                     Err(err) => {
                         again.say(format_args!("commit of metadata version {version}"), &err);
@@ -4160,7 +4168,7 @@ impl Table {
             let begun = Known::now();
             let (mut again, mut unanswered) = (TriedAgain::default(), Unanswered::default());
             let landed = loop {
-                match put_version(&self.store, Some(base), version, body.clone(), &mut unanswered).await {
+                match put_version(&self.store, Some(base), version, body.clone(), &mut unanswered, self.sends.as_ref()).await {
                     Ok(landed) => break landed,
                     Err(err) => {
                         again.say(format_args!("commit of metadata version {version}"), &err);
@@ -4493,7 +4501,7 @@ impl Table {
             let begun = Known::now();
             let (mut again, mut unanswered) = (TriedAgain::default(), Unanswered::default());
             let landed = loop {
-                match put_version(&self.store, Some(base), version, body.clone(), &mut unanswered).await {
+                match put_version(&self.store, Some(base), version, body.clone(), &mut unanswered, self.sends.as_ref()).await {
                     Ok(landed) => break landed,
                     Err(err) => {
                         again.say(format_args!("commit of metadata version {version}"), &err);
@@ -5187,9 +5195,17 @@ struct Try {
 /// landed, and the caller is to find out before it goes by its not having
 /// ([`TableState::became`]). One that was never sent, or that the catalog
 /// answered it did not make, has not ([`crate::catalog::may_have_been_made`]).
-async fn put_version(store: &Store, held: Option<&TableState>, version: u64, body: Vec<u8>, unanswered: &mut Unanswered) -> Result<Try> {
+///
+/// What makes the version is sent as one of `sends`, and with a server that
+/// stops not at all.
+async fn put_version(store: &Store, held: Option<&TableState>, version: u64, body: Vec<u8>, unanswered: &mut Unanswered, sends: Option<&Arc<crate::commit::Sends>>) -> Result<Try> {
+    let sent = async || match sends {
+        Some(sends) => Some(sends.one().await),
+        None => None,
+    };
     let Some(pointer) = &store.pointer else {
         let key = Table::metadata_key(store, version);
+        let _sent = sent().await;
         let put = match held {
             Some(held) => {
                 let put = put_after(store, held, version, &key, body).await;
@@ -5214,6 +5230,7 @@ async fn put_version(store: &Store, held: Option<&TableState>, version: u64, bod
     let key = store.key(&relative);
     store.store.put(&key, PutPayload::from(body)).await.with_context(|| format!("put {key}"))?;
     let location = store.url_for(&relative);
+    let _sent = sent().await;
     let swapped = pointer.swap(base, &location).await;
     if swapped.as_ref().is_err_and(crate::catalog::may_have_been_made) {
         unanswered.0.push(location.clone());
@@ -5658,7 +5675,7 @@ pub(crate) mod tests {
         let over = |store: Arc<dyn ObjectStore>| Store { store, prefix: String::new(), url: "memory:///unconditional-later".to_string(), pointer: None, again: None };
         Table::open_or_create(over(inner.clone()), TableOptions::default()).await.unwrap();
         let later = over(Arc::new(Unconditional(inner, "501", Arc::default())));
-        let said = format!("{:#}", put_version(&later, None, 2, b"{}".to_vec(), &mut Unanswered::default()).await.err().expect("a version put without the write that puts it"));
+        let said = format!("{:#}", put_version(&later, None, 2, b"{}".to_vec(), &mut Unanswered::default(), None).await.err().expect("a version put without the write that puts it"));
         assert!(said.starts_with("the store says it has no write that is made only where no object has the name yet (`If-None-Match: *`).") && said.contains("501 Not Implemented"), "{said}");
         let mut table = Table::open(later, TableOptions::default()).await.unwrap().expect("the table made before");
         tokio::time::pause();
@@ -5728,7 +5745,7 @@ pub(crate) mod tests {
     }
 
     /// The aggregates of `file(n)`: all of its rows in one hour, from one service.
-    fn delta(n: u64, service: &str) -> TableAggregates {
+    pub(crate) fn delta(n: u64, service: &str) -> TableAggregates {
         use crate::index::{ColumnCounts, FileSummary, HOUR_NS};
         let hour = 472_222 * HOUR_NS;
         let counts = ColumnCounts { values: [(service.to_string(), 10 * n)].into(), nulls: 0 };
@@ -9877,7 +9894,7 @@ pub(crate) mod tests {
         // The next name is read all the same, and holds a version made
         // from this one.
         *asked.arrives.lock().unwrap() = vec![(5, made_from(&body, 1))];
-        let put = put_version(&store, Some(&silent.state), 4, body.clone(), &mut Unanswered::default()).await.unwrap();
+        let put = put_version(&store, Some(&silent.state), 4, body.clone(), &mut Unanswered::default(), None).await.unwrap();
         assert!(!put.landed && put.behind);
         assert_eq!((asked.said(), asked.has(4).await), (["put 4", "get 3", "list", "get 5"].map(String::from).to_vec(), true));
 
@@ -9886,7 +9903,7 @@ pub(crate) mod tests {
         let mut unsaid: Value = serde_json::from_slice(&body).unwrap();
         unsaid.as_object_mut().unwrap().remove("metadata-log");
         asked.arrive(5, unsaid.to_string().into_bytes()).await;
-        let put = put_version(&store, Some(&silent.state), 4, body.clone(), &mut Unanswered::default()).await.unwrap();
+        let put = put_version(&store, Some(&silent.state), 4, body.clone(), &mut Unanswered::default(), None).await.unwrap();
         assert!(!put.landed && put.behind);
         assert_eq!((asked.said(), asked.has(4).await), (["put 4", "get 4", "get 3", "list", "get 5"].map(String::from).to_vec(), true));
 
@@ -9929,8 +9946,8 @@ pub(crate) mod tests {
             let (store, asked) = (store.clone(), asked.clone());
             async move {
                 asked.lose.store(true, Relaxed);
-                assert!(put_version(&store, Some(&held), version, body.clone(), &mut Unanswered::default()).await.is_err());
-                put_version(&store, Some(&held), version, body, &mut Unanswered::default()).await.unwrap().landed
+                assert!(put_version(&store, Some(&held), version, body.clone(), &mut Unanswered::default(), None).await.is_err());
+                put_version(&store, Some(&held), version, body, &mut Unanswered::default(), None).await.unwrap().landed
             }
         };
         asked.said();
@@ -9938,7 +9955,7 @@ pub(crate) mod tests {
         assert!(lost(table.state.clone(), 3, body.clone()).await);
         assert_eq!(asked.said(), ["put 3", "put 3", "get 3", "get 2"]);
         // Another's at the name is another's.
-        assert!(!put_version(&store, Some(&table.state), 3, anothers(&body, 1), &mut Unanswered::default()).await.unwrap().landed);
+        assert!(!put_version(&store, Some(&table.state), 3, anothers(&body, 1), &mut Unanswered::default(), None).await.unwrap().landed);
         assert_eq!(asked.said(), ["put 3", "get 3"]);
 
         table.refresh().await.unwrap();
@@ -10017,7 +10034,7 @@ pub(crate) mod tests {
     }
 
     /// A data file of the table at `store`, there at the size it says.
-    async fn there(store: &Store, name: &str, n: u64) -> DataFile {
+    pub(crate) async fn there(store: &Store, name: &str, n: u64) -> DataFile {
         let of = DataFile { path: store.url_for(&format!("data/{name}.parquet")), ..file(n) };
         store.store.put(&store.key(&format!("data/{name}.parquet")), PutPayload::from(vec![b'x'; of.size as usize])).await.unwrap();
         of
@@ -12372,7 +12389,7 @@ pub(crate) mod tests {
         let reads = Catalog::postgres(&format!("{url}{}options=-c%20default_transaction_read_only%3Don", if url.contains('?') { '&' } else { '?' }));
         let mut unanswered = Unanswered::default();
         let body = table.state.doc.to_string().into_bytes();
-        let err = put_version(&store.clone().in_catalog(reads, name.clone()), Some(&table.state), 2, body, &mut unanswered).await.err().expect("a refusal");
+        let err = put_version(&store.clone().in_catalog(reads, name.clone()), Some(&table.state), 2, body, &mut unanswered, None).await.err().expect("a refusal");
         let said = format!("{err:#}");
         assert!(said.contains("read-only transaction") && !crate::catalog::away(&err), "{said}");
         assert_eq!(unanswered.0, Vec::<String>::new(), "{said}");

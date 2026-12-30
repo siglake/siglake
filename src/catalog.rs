@@ -249,6 +249,9 @@ pub struct Catalog {
     /// [`Catalog::answer_with`].
     #[cfg(test)]
     behind: Mutex<Option<String>>,
+    /// The swaps sent to it, answered or not.
+    #[cfg(test)]
+    pub(crate) sent: std::sync::atomic::AtomicU64,
 }
 
 /// What became of a swap whose answer was lost.
@@ -662,12 +665,12 @@ impl Catalog {
     /// The same, where a statement waits for a lock for `lock_wait`, or for
     /// as long as the database lets it with nothing.
     pub fn postgres_waiting(url: &str, lock_wait: Duration) -> Arc<Catalog> {
-        Arc::new(Catalog { kept: Kept::Postgres { url: url.to_string(), client: RwLock::new(None), lock_wait }, silent: Default::default(), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default() })
+        Arc::new(Catalog { kept: Kept::Postgres { url: url.to_string(), client: RwLock::new(None), lock_wait }, silent: Default::default(), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default(), #[cfg(test)] sent: Default::default() })
     }
 
     /// A catalog that lives and dies with the program.
     pub fn memory() -> Arc<Catalog> {
-        Arc::new(Catalog { kept: Kept::Memory { tables: Mutex::new(HashMap::new()), keepers: Mutex::new(HashMap::new()), compactors: Mutex::new(HashMap::new()), away: Default::default() }, silent: Default::default(), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default() })
+        Arc::new(Catalog { kept: Kept::Memory { tables: Mutex::new(HashMap::new()), keepers: Mutex::new(HashMap::new()), compactors: Mutex::new(HashMap::new()), away: Default::default() }, silent: Default::default(), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default(), #[cfg(test)] sent: Default::default() })
     }
 
     /// For tests: whether a catalog held in memory is away from now on, as
@@ -1201,6 +1204,7 @@ impl Pointer {
     pub async fn swap(&self, expected: Option<&str>, next: &str) -> Result<bool> {
         #[cfg(test)]
         {
+            self.catalog.sent.fetch_add(1, Ordering::SeqCst);
             let lost = self.catalog.lost.lock().expect("the answer to lose").take_if(|answer| !matches!(answer.fate, Fate::NotAsked(_)));
             if lost.as_ref().is_none_or(|answer| answer.fate != Fate::Queued) {
                 let late = std::mem::take(&mut *self.catalog.late.lock().expect("the late swaps"));

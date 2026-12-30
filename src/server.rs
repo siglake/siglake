@@ -7915,6 +7915,213 @@ mod tests {
         table.over();
     }
 
+    /// A server of several tables of a workspace, each kept in a catalog of
+    /// its own, so that one that waits there keeps no other from its.
+    struct Several {
+        dir: PathBuf,
+        root: String,
+        names: Vec<crate::catalog::TableName>,
+        rt: tokio::runtime::Runtime,
+    }
+
+    impl Several {
+        fn new(workspace: &str, names: &[&str]) -> Several {
+            let dir = scratch(workspace);
+            let root = format!("file://{}", dir.join("root").display());
+            let names = names.iter().map(|name| crate::catalog::TableName { namespace: workspace.to_string(), table: name.to_string() }).collect();
+            Several { dir, root, names, rt: tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap() }
+        }
+
+        fn place(&self, table: usize) -> crate::sink::Store {
+            let spec: SinkSpec = self.root.parse().unwrap();
+            crate::sink::Store::open(&spec.child(&format!("{}/{}", self.names[table].namespace, self.names[table].table)), "us-west-2").unwrap().unwrap()
+        }
+
+        /// The servers that start from here on ask these for the tables.
+        fn next_ask(&self, catalogs: &[Arc<crate::catalog::Catalog>]) {
+            let urls: Vec<String> = (0..self.names.len()).map(|table| self.place(table).url).collect();
+            let mut kept = crate::sink::KEPT_IN.lock().unwrap();
+            kept.retain(|(of, ..)| !urls.contains(of));
+            kept.extend(urls.into_iter().zip(catalogs).zip(&self.names).map(|((url, catalog), name)| (url, catalog.clone(), name.clone())));
+        }
+
+        fn start(&self) -> Started {
+            let wal = self.dir.join("wal");
+            let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--tables-root", &self.root, "--new-tables", "--wal-dir", wal.to_str().unwrap()]);
+            Started { engine, tables, shard, read_back: metrics.records_in.load(Relaxed) }
+        }
+
+        fn send(&self, to: &Started, table: usize, rows: usize) {
+            assert_eq!(send(&self.rt, &to.shard, Signal::Logs, Some(&self.names[table].to_string()), None, logs(rows)), Ok(()));
+            self.rt.block_on(to.shard.seal_now());
+        }
+
+        /// The rows of a table, as `catalog` has it.
+        fn held(&self, table: usize, catalog: &Arc<crate::catalog::Catalog>) -> u64 {
+            let store = self.place(table).in_catalog(catalog.clone(), self.names[table].clone());
+            self.rt.block_on(crate::iceberg::read_snapshot_from_manifests(&store, crate::batch::Shape::Otel)).unwrap().map_or(0, |held| held.rows)
+        }
+
+        fn stopped(&self, table: usize) -> Vec<String> {
+            let url = self.place(table).url;
+            crate::commit::tests::STOPPED.lock().unwrap().iter().filter(|(of, _)| *of == url).map(|(_, said)| said.clone()).collect()
+        }
+
+        fn stopping(&self, table: usize) -> bool {
+            crate::commit::tests::STOPPING.lock().unwrap().contains(&self.place(table).url)
+        }
+
+        fn ends(&self, server: Started) {
+            self.rt.block_on(server.shard.seal_now());
+            drop(server.shard);
+            server.tables.unwrap().shutdown().unwrap();
+            server.engine.shutdown().unwrap();
+        }
+
+        fn over(self) {
+            self.next_ask(&[]);
+            std::fs::remove_dir_all(&self.dir).unwrap();
+        }
+    }
+
+    /// Until that holds, for a minute at the most.
+    fn until(what: &str, holds: impl Fn() -> bool) {
+        let from = Instant::now();
+        while !holds() {
+            assert!(from.elapsed() < Duration::from_secs(60), "in vain: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// In a real database, where `SIGLAKE_TEST_CATALOG` names one, and where
+    /// a statement waits there without end: two tables of a server have
+    /// commits that wait for their rows, it is killed, and the next server's
+    /// wait behind them. The one row is let go of, the server finds the
+    /// killed one's commit there and stops, but not before the other row is
+    /// let go of as well and it has heard what became of its own commit
+    /// there. So it is one stop, and the start after it finds both records
+    /// and has nothing to stop for.
+    #[test]
+    fn a_server_that_stops_waits_for_its_other_tables_and_the_next_start_stops_no_more() {
+        use crate::catalog::Catalog;
+        use crate::iceberg::tests::{session, Way};
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let run = format!("chain_{}", uuid::Uuid::now_v7().simple());
+        let server = Several::new(&run, &["one", "two"]);
+        let way = server.rt.block_on(Way::to(url.trim()));
+        let named = |url: &str| Catalog::postgres_waiting(&format!("{url}{}application_name={run}", if url.contains('?') { '&' } else { '?' }), Duration::ZERO);
+        let looks = Catalog::postgres(url.trim());
+        let held = || [server.held(0, &looks), server.held(1, &looks)];
+
+        server.next_ask(&[named(&way.url), named(&way.url)]);
+        let first = server.start();
+        server.send(&first, 0, 1);
+        server.send(&first, 1, 1);
+        until("the tables are made", || held() == [1, 1]);
+        let hold = |table: usize| {
+            server.rt.block_on(async {
+                let holder = session(url.trim()).await;
+                holder.batch_execute("BEGIN").await.unwrap();
+                let name = &server.names[table];
+                assert_eq!(holder.query("SELECT 1 FROM iceberg_tables WHERE table_namespace = $1 AND table_name = $2 FOR UPDATE", &[&name.namespace, &name.table]).await.unwrap().len(), 1);
+                holder
+            })
+        };
+        let (holds_one, holds_two, looker) = (hold(0), hold(1), server.rt.block_on(session(url.trim())));
+        let waiting = |so_many: i64| {
+            let question = "SELECT count(*) FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0 AND application_name = $1";
+            until("commits wait", || server.rt.block_on(looker.query_one(question, &[&run])).unwrap().get::<_, i64>(0) == so_many);
+        };
+        server.send(&first, 0, 7);
+        server.send(&first, 1, 5);
+        waiting(2);
+        way.shut();
+        first.killed();
+
+        server.next_ask(&[named(url.trim()), named(url.trim())]);
+        let next = server.start();
+        assert_eq!(next.read_back, 12);
+        waiting(4);
+        server.rt.block_on(holds_one.batch_execute("ROLLBACK")).unwrap();
+        until("it is to stop", || server.stopping(0));
+        let from = Instant::now();
+        while from.elapsed() < Duration::from_secs(1) {
+            assert_eq!((server.stopped(0), server.stopped(1)), (Vec::new(), Vec::new()));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        server.rt.block_on(holds_two.batch_execute("ROLLBACK")).unwrap();
+        until("it has stopped", || !server.stopped(0).is_empty());
+        assert!(from.elapsed() < crate::commit::STOP_WAITS, "{:?}", from.elapsed());
+        assert_eq!(held(), [8, 6]);
+        next.killed();
+
+        server.next_ask(&[named(url.trim()), named(url.trim())]);
+        let last = server.start();
+        assert_eq!(last.read_back, 0);
+        server.send(&last, 0, 2);
+        server.send(&last, 1, 2);
+        until("all rows are there", || held() == [10, 8]);
+        server.ends(last);
+        // One server stopped, at the one table and, where it still came to
+        // that, at the other.
+        assert!(server.stopped(0).len() == 1 && server.stopped(1).len() <= 1);
+        server.over();
+    }
+
+    /// A server that stops at one table's commit while another's is on its
+    /// way and does not come back: it waits as long as it may and no longer,
+    /// and sends none for a third table meanwhile, whose rows it still takes
+    /// into the log. What the other's commit comes to later is as without
+    /// that wait: the next start stops at it, and the one after goes on with
+    /// every row there once.
+    #[test]
+    fn a_server_that_stops_sends_nothing_more_and_waits_no_longer_than_it_says() {
+        use crate::catalog::{Catalog, Fate};
+        use crate::iceberg::tests::{delta, there};
+        let server = Several::new("stops", &["one", "two", "three"]);
+        let catalogs = [Catalog::memory(), Catalog::memory(), Catalog::memory()];
+        let held = || [0, 1, 2].map(|table| server.held(table, &catalogs[table]));
+        let sent = || [1, 2].map(|table: usize| catalogs[table].sent.load(std::sync::atomic::Ordering::SeqCst));
+        server.next_ask(&catalogs);
+        let first = server.start();
+        for table in 0..3 {
+            server.send(&first, table, 1);
+        }
+        until("the tables are made", || held() == [1, 1, 1]);
+        let answer = catalogs[1].lose_an_answer(Fate::Late);
+        server.send(&first, 1, 5);
+        server.rt.block_on(async { tokio::time::timeout(Duration::from_secs(60), answer.done()).await.expect("the commit is sent") });
+        // Another's record of the first table's log.
+        let log = crate::wal::log_name(&server.dir.join("wal/tables").join(server.names[0].to_string())).unwrap();
+        server.rt.block_on(async {
+            let place = server.place(0);
+            let mut other = crate::iceberg::Table::open(place.clone(), Default::default()).await.unwrap().unwrap();
+            let file = there(&place, "others", 1).await;
+            other.append_logged(&[file], Some(&delta(1, "api")), Some((&log, &format!("{}|0/1:1", unix_ms())))).await.unwrap();
+        });
+        server.send(&first, 0, 2);
+        until("it is to stop", || server.stopping(0));
+        let (from, before) = (Instant::now(), sent());
+        server.send(&first, 2, 3);
+        until("it has stopped", || !server.stopped(0).is_empty());
+        let took = from.elapsed();
+        assert!(took > crate::commit::STOP_WAITS - Duration::from_millis(200) && took < crate::commit::STOP_WAITS + Duration::from_secs(1), "{took:?}");
+        assert_eq!((sent(), held()), (before, [11, 1, 1]));
+        first.killed();
+        std::mem::forget(answer);
+
+        let next = server.start();
+        assert_eq!(next.read_back, 2 + 5 + 3);
+        until("the next start stops at the other's", || !server.stopped(1).is_empty());
+        assert!(server.stopped(1)[0].contains(Whose::Killeds.words()));
+        next.killed();
+        let last = server.start();
+        until("all rows are there", || held() == [13, 6, 4]);
+        server.ends(last);
+        assert_eq!((held(), [0, 1, 2].map(|table| server.stopped(table).len())), ([13, 6, 4], [1, 1, 0]));
+        server.over();
+    }
+
     fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
         std::fs::create_dir_all(to).unwrap();
         for entry in std::fs::read_dir(from).unwrap() {
