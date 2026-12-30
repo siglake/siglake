@@ -940,7 +940,13 @@ async fn tidy(table: &mut Table, cfg: &UpkeepConfig, merger: &Merger, metrics: &
             metrics.file_list_bytes.fetch_add(outcome.file_list_bytes, Relaxed);
         }
         Ok(None) => {}
-        Err(err) => eprintln!("old snapshots stay in the metadata for now: {err:#}"),
+        Err(err) => {
+            table.say_left("old snapshots stay in the metadata for now", &err);
+            // What follows would come to the same.
+            if err.is::<SetBack>() {
+                return;
+            }
+        }
     }
     if !look_is_due(cfg, look_over, looked_over) {
         return;
@@ -955,7 +961,7 @@ async fn tidy(table: &mut Table, cfg: &UpkeepConfig, merger: &Merger, metrics: &
                 metrics.retention_bytes.fetch_add(dropped.bytes, Relaxed);
             }
             Ok(_) => {}
-            Err(err) => eprintln!("rows past the table's retention stay for now: {err:#}"),
+            Err(err) => table.say_left("rows past the table's retention stay for now", &err),
         }
     }
     // And the commits no merge takes again are listed in fewer manifests.
@@ -975,7 +981,7 @@ async fn tidy(table: &mut Table, cfg: &UpkeepConfig, merger: &Merger, metrics: &
             }
             Ok(_) => break,
             Err(err) => {
-                eprintln!("the table's settled commits stay in manifests of their own for now: {err:#}");
+                table.say_left("the table's settled commits stay in manifests of their own for now", &err);
                 break;
             }
         }
@@ -983,7 +989,7 @@ async fn tidy(table: &mut Table, cfg: &UpkeepConfig, merger: &Merger, metrics: &
     // And the lists of its files an earlier release left without a sum have
     // one from here on.
     if let Err(err) = table.seal().await {
-        eprintln!("the table's lists of files stay as they are for now: {err:#}");
+        table.say_left("the table's lists of files stay as they are for now", &err);
     }
     look_over_store(table, cfg, metrics, look_over, looked_over);
 }

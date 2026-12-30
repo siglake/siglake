@@ -445,7 +445,7 @@ pub fn spawn_committer(
                             metrics.file_list_bytes.fetch_add(outcome.file_list_bytes, Relaxed);
                         }
                         Ok(None) => {}
-                        Err(err) => eprintln!("old snapshots stay in the metadata for now: {err:#}"),
+                        Err(err) => table.say_left("old snapshots stay in the metadata for now", &err),
                     }
                 }
                 // The store is looked over beside the commits, one look at
@@ -486,7 +486,7 @@ pub fn spawn_committer(
                                         metrics.retention_bytes.fetch_add(dropped.bytes, Relaxed);
                                     }
                                     Ok(_) => {}
-                                    Err(err) => eprintln!("rows past the table's retention stay for now: {err:#}"),
+                                    Err(err) => table.say_left("rows past the table's retention stay for now", &err),
                                 }
                             }
                             // And lists the commits no merge takes again
@@ -507,7 +507,7 @@ pub fn spawn_committer(
                                     }
                                     Ok(_) => break,
                                     Err(err) => {
-                                        eprintln!("the table's settled commits stay in manifests of their own for now: {err:#}");
+                                        table.say_left("the table's settled commits stay in manifests of their own for now", &err);
                                         break;
                                     }
                                 }
@@ -515,7 +515,7 @@ pub fn spawn_committer(
                             // And the lists of its files an earlier release
                             // left without a sum have one from here on.
                             if let Err(err) = table.seal().await {
-                                eprintln!("the table's lists of files stay as they are for now: {err:#}");
+                                table.say_left("the table's lists of files stay as they are for now", &err);
                             }
                             let (store, cfg, metrics, shape) = (store.clone(), cfg.clone(), metrics.clone(), table.options().shape);
                             upkeep = Some(tokio::spawn(async move { crate::upkeep::run_counted(&store, shape, &cfg, &metrics).await }));

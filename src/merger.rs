@@ -3132,7 +3132,8 @@ mod tests {
 
     /// Merges of which none has lost a commit are put in by the one change
     /// they always were, which asks the store and the catalog for no more
-    /// than it did.
+    /// than it did, but for the list of the table's files: whether a later
+    /// version was made than this program has had.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_batch_that_has_lost_nothing_is_put_in_by_one_change() {
         use crate::catalog::{Catalog, TableName};
@@ -3144,7 +3145,7 @@ mod tests {
         batch.merger.settle(&mut batch.table, None).await;
         let asked = (watched.asked() - before.0, catalog.asked.load(Relaxed) - before.1);
         assert_eq!((tried.came(), batch.metrics.old_merges.load(Relaxed), batch.metrics.merge_commits.load(Relaxed), batch.metrics.merge_failures.load(Relaxed)), (1, 4, 1, 0));
-        assert_eq!(asked, (5, 2), "requests of the store and of the catalog");
+        assert_eq!(asked, (6, 2), "requests of the store and of the catalog");
         assert_eq!(batch.holds().await, (batch.but(&[]), 16_000));
     }
 
