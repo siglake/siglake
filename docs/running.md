@@ -4955,7 +4955,18 @@ So look before anything is started on such a database:
    each table has a place of its own, `<root>/<namespace>/<table>`.)
 3. **Find the file the table was at.** List its files
    `metadata/<N>-….metadata.json` by the time each was stored. N is the version,
-   and each commit's is one more than the last.
+   and each commit's is one more than the last. By the code a commit that failed
+   can leave a file here too. So of the newest file, and of the two at a fall
+   (below), see that the `manifest-list` of its current snapshot is in the store
+   (a version from before the first rows has none). Where that is gone, the
+   commit was given up or made again since: leave the file out, and look again.
+   But upkeep deletes such lists too: where no file stored before it has its
+   list in the store either, there is nothing left to go back to: leave the
+   catalog as it is. Leave it so too where upkeep has looked at a table made
+   anew, and the old one had files more than a day (`--upkeep-orphan-secs`; with
+   0 none are deleted so) older than the oldest version that the new one still
+   has: those are gone. By the code the old one's last `manifest-list` can still
+   be there, but questions of that version would fail.
    - **Where N rises to the end**, it is the newest file. If `where` printed
      that one, the table is as it was: leave it. (The last of these points is
      the exception.)
@@ -4967,7 +4978,15 @@ So look before anything is started on such a database:
      committed since, and to leave the catalog as it is leaves out the others.
      (By the code a commit that was cut off or tried again leaves a second file
      of its number as well. That is no fall where it was at another time, or
-     where the two have the same `current-snapshot-id`.)
+     where the two have the same `current-snapshot-id`. But it can come at that
+     very time and with another snapshot, on a table that was never put back:
+     where a second server or a compactor commits to the table too, or its
+     server was killed and started again. So see first that rows are missing:
+     ask a reader started now for the last rows taken before that time, and
+     start no server to find out: it would commit what its log holds onto the
+     version that the catalog names. (Rows that a killed server still has in its
+     log are not lost: the start in step 6 commits them.) Where none are
+     missing, leave the table.)
    - **Where programs have run on that database for half an hour or more**,
      upkeep has deleted the first versions of such a line, by the code, and the
      fall may not be seen. It is then the newest file from before the database
