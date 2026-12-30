@@ -1245,6 +1245,10 @@ impl Tables {
         if let Some(named) = self.found_of(key) {
             return Ok(named);
         }
+        // What takes a listing to find is looked for by one request at a time: the others go by what was found before.
+        if let Some((FoundOf::OldFiles { .. }, at)) = self.asked.lock().expect("the names asked after").get_mut(key) {
+            *at = Instant::now();
+        }
         let (tables, named) = (self.clone(), name.clone());
         Ok(match tokio::task::spawn_blocking(move || tables.there(&named)).await?? {
             (_, Some(old)) => self.old_files(key, &old),
@@ -3366,6 +3370,8 @@ fn ingest_thread(
 /// table, with what an earlier run left of it in the log given to it, the
 /// tables requests may name, and a shard for each ingest thread.
 fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc<Tables>>, Vec<Arc<Shard>>)> {
+    // For every table that its catalog has lost it would be said, and not for the one that somebody means.
+    anyhow::ensure!(!args.engine.make_over_old_files || args.tables_root.is_none(), "--make-over-old-files is for one table: with --tables-root it is siglake create-table that is given it, for the table that is to be made anew");
     // What this server holds a request to, for what a start finds in a log
     // it cannot follow frame after frame.
     let most = crate::wal::Most::of(args.max_body_mb << 20, args.max_decompressed_mb << 20, args.max_grpc_message_mb << 20, args.max_request_rows, args.segment_mb << 20);
@@ -7929,9 +7935,18 @@ mod tests {
         let make = |flags: &[&str]| {
             use clap::Parser;
             let asked = AskedToMake::parse_from(["make-table", &name, "--tables-root", &several.root].iter().chain(flags)).make;
+            // It waits for every name of the process that is put off, a test's among them that counts such waits.
+            let _one = crate::sink::one_at_a_time().blocking_lock();
             make_table(&several.names[0], &asked.tables_root, asked.engine)
         };
         assert!(make(&[]).unwrap_err().is::<crate::iceberg::NotInCatalog>());
+        // It is told so for the one table: a server of several, which would be told so for each that is lost, does not start.
+        let refused = {
+            use clap::Parser;
+            let asked = Asked::parse_from(["serve", "--ingest-threads", "1", "--workers", "2", "--sink", "null", "--tables-root", &several.root, "--wal-dir", wal.to_str().unwrap(), "--make-over-old-files"]);
+            begin(&asked.serve, &Arc::new(Metrics::default())).err().map(|err| format!("{err:#}")).expect("it starts")
+        };
+        assert!(refused.starts_with("--make-over-old-files is for one table: with --tables-root it is siglake create-table that is given it"), "{refused}");
         assert_eq!(make(&["--make-over-old-files"]).unwrap()["made"], serde_json::json!(true));
         assert_eq!(several.held(0, &catalogs[0]), 0);
         several.over();

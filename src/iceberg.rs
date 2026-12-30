@@ -5580,7 +5580,7 @@ impl std::fmt::Display for NotInCatalog {
         }
         match held {
             Some(_) => write!(f, ". The rows that were not committed are in the server's log, where it has one, and are read from there once the table is back"),
-            None => write!(f, ". For a new table in its place, start once with --make-over-old-files: upkeep then deletes the old one's files"),
+            None => write!(f, ". For a new table in its place: siglake create-table {table} --tables-root <root> --make-over-old-files, or, where a server is given the place of this one table (--sink), one start of it with --make-over-old-files. Upkeep then deletes the old one's files"),
         }
     }
 }
@@ -9384,7 +9384,7 @@ pub(crate) mod tests {
             format!("the catalog at {} has no table {name}, and the files of one lie at {}: no table is made over them, and nothing of them is deleted", catalog.place(), store.url),
             "The newest version there is 4, with 150 rows".to_string(),
             format!("siglake catalog point {name} {at}. "),
-            "For a new table in its place, start once with --make-over-old-files".to_string(),
+            format!("For a new table in its place: siglake create-table {name} --tables-root <root> --make-over-old-files, or, where a server is given the place of this one table (--sink), one start of it with --make-over-old-files. "),
         ] {
             assert!(said.contains(&part), "{part:?} is not in {said:?}");
         }

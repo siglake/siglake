@@ -5125,6 +5125,13 @@
     "new": "    if let Some(other) = None::<crate::catalog::TableName> {"
   },
   {
+    "name": "a-server-of-several-makes-every-lost-table-anew",
+    "file": "src/server.rs",
+    "by": "core: requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none",
+    "old": "    anyhow::ensure!(!args.engine.make_over_old_files || args.tables_root.is_none(), ",
+    "new": "    anyhow::ensure!(true, "
+  },
+  {
     "name": "a-table-is-registered-under-a-second-name",
     "file": "src/catalog.rs",
     "by": "core: a_table_that_went_on_in_a_catalog_is_not_registered_as_it_was",
