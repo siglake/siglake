@@ -2047,16 +2047,23 @@ struct Unanswered(Vec<String>);
 /// are not one try's alone.
 async fn had(store: &Store, newest: &TableState, version: u64, unanswered: &Unanswered) -> Result<Option<bool>> {
     let Some(place) = newest.location.clone().filter(|_| store.pointer.is_some()) else { return Ok(None) };
+    led_to(store, (newest.version, place), &newest.doc, version, &unanswered.0).await
+}
+
+/// [`had`], of the version whose metadata is `doc`, at the place that `newest`
+/// has with its number: whether one of `places` led to it, as the version
+/// numbered `version`.
+async fn led_to(store: &Store, newest: (u64, String), doc: &Value, version: u64, places: &[String]) -> Result<Option<bool>> {
     // Oldest first, as a log is.
     let named = |doc: &Value| -> Vec<(u64, String)> {
         let log = doc.get("metadata-log").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
         log.iter().filter_map(|entry| entry.get("metadata-file")?.as_str()).filter_map(|place| Some((crate::catalog::version_of(place)?, place.to_string()))).collect()
     };
-    let mut log = named(&newest.doc);
-    log.push((newest.version, place));
+    let mut log = named(doc);
+    log.push(newest);
     let mut reached = u64::MAX;
     loop {
-        if log.iter().any(|(_, place)| unanswered.0.contains(place)) {
+        if log.iter().any(|(_, place)| places.contains(place)) {
             return Ok(Some(true));
         }
         if log.iter().any(|(at, _)| *at == version) {
@@ -5525,6 +5532,49 @@ impl std::fmt::Display for AnothersFiles {
 }
 
 impl std::error::Error for AnothersFiles {}
+
+/// What a look over the store goes by: the version of a catalog's table that
+/// it began with or, as the catalog was last asked, one made from that. What
+/// the look finds to delete is what this line of versions does not name. Where
+/// the catalog comes to name another meanwhile, an earlier version or one of a
+/// table that lies at the same place, that may be all that the other is made
+/// of. Of a table kept by its own directory it says nothing.
+#[derive(Debug, Default)]
+pub(crate) struct Line {
+    at: Option<crate::catalog::At>,
+}
+
+impl Line {
+    pub(crate) async fn begun(store: &Store) -> Result<Line> {
+        let Some(pointer) = &store.pointer else { return Ok(Line::default()) };
+        match pointer.current().await? {
+            Some(at) => Ok(Line { at: Some(at) }),
+            None => Err(no_table_at(store).await),
+        }
+    }
+
+    /// Right before something is deleted: an error where the catalog names no
+    /// version of this line now. It costs one question of the catalog, and
+    /// where a commit was made since the last a read of its metadata, or one
+    /// for each [`KEEP_METADATA_LOG`] commits.
+    pub(crate) async fn goes_on(&mut self, store: &Store) -> Result<()> {
+        let (Some(pointer), Some(at)) = (&store.pointer, &self.at) else { return Ok(()) };
+        let Some(now) = pointer.current().await? else { return Err(no_table_at(store).await) };
+        if now.location == at.location {
+            return Ok(());
+        }
+        let mut goes_on = false;
+        if now.version > at.version {
+            if let Some(bytes) = get(store, &store.key(&inside(store, &now.location)?)).await? {
+                let doc: Value = serde_json::from_slice(&bytes).with_context(|| format!("parse {}", now.location))?;
+                goes_on = led_to(store, (now.version, now.location.clone()), &doc, at.version, std::slice::from_ref(&at.location)).await? == Some(true);
+            }
+        }
+        ensure!(goes_on, "the catalog at {} names version {} of {} now, and does not show that it was made from version {}, by which this look over the store went: nothing more is deleted by it", pointer.catalog.place(), now.version, pointer.table, at.version);
+        self.at = Some(now);
+        Ok(())
+    }
+}
 
 /// Before what no version of a catalog's table names is deleted: whether
 /// another table's files are among it ([`AnothersFiles`]). `unnamed` are the
@@ -9353,6 +9403,12 @@ pub(crate) mod tests {
         for (list, name) in lists.into_iter().filter(|(_, name)| !name.exists()) {
             std::fs::write(name, list).unwrap();
         }
+    }
+
+    /// Where the catalog named version `version` of a table before its newest.
+    pub(crate) fn named_before(table: &Table, version: u64) -> String {
+        let log = table.state.doc["metadata-log"].as_array().unwrap();
+        log.iter().map(|of| of["metadata-file"].as_str().unwrap()).find(|of| crate::catalog::version_of(of) == Some(version)).unwrap().to_string()
     }
 
     fn not_in_catalog(err: &anyhow::Error) -> String {

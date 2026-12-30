@@ -269,6 +269,9 @@ pub struct Catalog {
     /// catalog held in memory.
     #[cfg(test)]
     ahead: std::sync::atomic::AtomicI64,
+    /// See [`Catalog::lag`].
+    #[cfg(test)]
+    lags: Mutex<Option<(u32, String)>>,
 }
 
 /// What became of a swap whose answer was lost.
@@ -955,12 +958,12 @@ impl Catalog {
     /// The same, where a statement waits for a lock for `lock_wait`, or for
     /// as long as the database lets it with nothing.
     pub fn postgres_waiting(url: &str, lock_wait: Duration) -> Arc<Catalog> {
-        Arc::new(Catalog { kept: Kept::Postgres { url: url.to_string(), client: RwLock::new(None), lock_wait }, silent: Default::default(), aside: Arc::new(Semaphore::new(ASIDE)), said: AtomicU8::new(UNKNOWN), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default(), #[cfg(test)] sent: Default::default(), #[cfg(test)] ahead: Default::default() })
+        Arc::new(Catalog { kept: Kept::Postgres { url: url.to_string(), client: RwLock::new(None), lock_wait }, silent: Default::default(), aside: Arc::new(Semaphore::new(ASIDE)), said: AtomicU8::new(UNKNOWN), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default(), #[cfg(test)] sent: Default::default(), #[cfg(test)] ahead: Default::default(), #[cfg(test)] lags: Default::default() })
     }
 
     /// A catalog that lives and dies with the program.
     pub fn memory() -> Arc<Catalog> {
-        Arc::new(Catalog { kept: Kept::Memory { tables: Mutex::new(HashMap::new()), keepers: Mutex::new(HashMap::new()), compactors: Mutex::new(HashMap::new()), said: Default::default(), away: Default::default() }, silent: Default::default(), aside: Arc::new(Semaphore::new(ASIDE)), said: AtomicU8::new(UNKNOWN), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default(), #[cfg(test)] sent: Default::default(), #[cfg(test)] ahead: Default::default() })
+        Arc::new(Catalog { kept: Kept::Memory { tables: Mutex::new(HashMap::new()), keepers: Mutex::new(HashMap::new()), compactors: Mutex::new(HashMap::new()), said: Default::default(), away: Default::default() }, silent: Default::default(), aside: Arc::new(Semaphore::new(ASIDE)), said: AtomicU8::new(UNKNOWN), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default(), #[cfg(test)] sent: Default::default(), #[cfg(test)] ahead: Default::default(), #[cfg(test)] lags: Default::default() })
     }
 
     /// For tests: whether a catalog held in memory is away from now on, as
@@ -987,6 +990,14 @@ impl Catalog {
     #[cfg(test)]
     pub(crate) fn turn_the_queue(&self) {
         self.late.lock().expect("the late swaps").reverse();
+    }
+
+    /// For tests: so many questions of where a table is are answered with
+    /// `before` from here on, as in a copy of the database that lags. What
+    /// is changed is changed in the database itself.
+    #[cfg(test)]
+    pub(crate) fn lag(&self, questions: u32, before: &str) {
+        *self.lags.lock().expect("the copy that lags") = Some((questions, before.to_string()));
     }
 
     /// No answer is lost that was to be and has not been.
@@ -1134,6 +1145,10 @@ impl Catalog {
             }
             if let Some(before) = self.behind.lock().expect("where the table was").clone() {
                 return Ok(Some(before));
+            }
+            if let Some((questions, before)) = self.lags.lock().expect("the copy that lags").as_mut().filter(|(questions, _)| *questions > 0) {
+                *questions -= 1;
+                return Ok(Some(before.clone()));
             }
         }
         match &self.kept {
@@ -3772,7 +3787,8 @@ pub(crate) mod said {
             send.send(file).unwrap();
             drop(send);
             runtime.block_on(committer.join()).unwrap();
-            let (sent, each) = (sent(), [("INSERT siglake_keepers", 1), ("SELECT iceberg_tables", 5), ("SELECT siglake_keepers", 1), ("SELECT the three", 1), ("UPDATE iceberg_tables", 1)]);
+            // One of those that ask where the table is, is the look's own: by which version it goes.
+            let (sent, each) = (sent(), [("INSERT siglake_keepers", 1), ("SELECT iceberg_tables", 6), ("SELECT siglake_keepers", 1), ("SELECT the three", 1), ("UPDATE iceberg_tables", 1)]);
             // The first makes the catalog's tables, and its own in it.
             let made = [("CREATE the three", 1), ("INSERT iceberg_namespace_properties", 1), ("INSERT iceberg_tables", 1)];
             assert_eq!(sent, right(&if start == 0 { [made.as_slice(), &each].concat() } else { each.to_vec() }), "the server's start {start}");

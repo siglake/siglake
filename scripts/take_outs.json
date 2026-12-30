@@ -5144,5 +5144,26 @@
     "by": "core: a_table_that_went_on_in_a_catalog_is_not_registered_as_it_was",
     "old": ".filter(|later| *later > newest) {",
     "new": ".filter(|_| false) {"
+  },
+  {
+    "name": "a-look-goes-on-by-a-line-of-versions-that-the-catalog-has-left",
+    "file": "src/iceberg.rs",
+    "by": "core: a_look_deletes_nothing_once_the_catalog_names_another_line_of_versions",
+    "old": "        ensure!(goes_on, \"the catalog at {} names version {} of {} now,",
+    "new": "        ensure!(goes_on || true, \"the catalog at {} names version {} of {} now,"
+  },
+  {
+    "name": "a-look-does-not-ask-again-before-it-deletes",
+    "file": "src/upkeep.rs",
+    "by": "core: a_look_deletes_nothing_once_the_catalog_names_another_line_of_versions",
+    "old": "        line.goes_on(store).await?;",
+    "new": ""
+  },
+  {
+    "name": "a-look-takes-any-later-version-for-one-of-its-line",
+    "file": "src/iceberg.rs",
+    "by": "core: a_look_deletes_nothing_once_the_catalog_names_another_line_of_versions",
+    "old": "std::slice::from_ref(&at.location)).await? == Some(true);",
+    "new": "std::slice::from_ref(&at.location)).await? != None;"
   }
 ]

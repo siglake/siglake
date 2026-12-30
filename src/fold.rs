@@ -1025,7 +1025,7 @@ async fn fold_as(store: &Store, sources: &[MergeSource], footers: &[Arc<ParquetM
         // a fold that has not failed. From there on nothing takes them out of
         // the store but that look, whatever becomes of the commit. Asked once:
         // the fold has its place and its room until this is done.
-        crate::upkeep::delete_waiting(store, stored.into_inner().expect("nothing panics that holds it"), &[]).await;
+        let _ = crate::upkeep::delete_waiting(store, &mut Default::default(), stored.into_inner().expect("nothing panics that holds it"), &[]).await;
     }
     folded
 }
