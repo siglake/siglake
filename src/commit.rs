@@ -59,16 +59,25 @@ pub struct CommitConfig {
     /// This server's name among the table's writers: its commits bear it,
     /// and the commits that bear it are the ones it merges.
     pub writer: Option<String>,
-    /// The name of this server's write-ahead log ([`crate::wal::log_name`]):
-    /// each commit of rows says under it which segments of the log it
-    /// covers.
-    pub log: Option<String>,
+    /// This server's write-ahead log: each commit of rows says under its
+    /// name which segments of the log it covers.
+    pub log: Option<Log>,
     /// The places for merges and for merges of old files that the tables
     /// of one server share ([`crate::engine::Shared`]). The merger's own,
     /// when `None`.
     pub merge_places: Option<crate::merger::Places>,
     /// What the table's merger tells how many rows wait for it.
     pub behind: Option<Arc<crate::behind::Behind>>,
+}
+
+/// A server's write-ahead log, as its commits go by it.
+#[derive(Debug, Clone)]
+pub struct Log {
+    /// See [`crate::wal::log_name`].
+    pub name: String,
+    /// Whether the server stops where the table bears another record of this
+    /// log than its own ([`crate::iceberg::NotOurs`]), or goes on.
+    pub stop_at_another: bool,
 }
 
 /// The files among `pending` whose batches are whole there, taken out of
@@ -210,7 +219,12 @@ pub fn spawn_committer(
     // What the log is read back by is what each commit of rows then holds
     // the table to.
     let logged = match (&mut table, &cfg.log) {
-        (Some(table), Some(log)) => table.commits_log(log),
+        (Some(table), Some(log)) => {
+            if !log.stop_at_another {
+                table.goes_past_another_record();
+            }
+            table.commits_log(&log.name)
+        }
         _ => None,
     };
     let task = rt.spawn(async move {
@@ -493,7 +507,7 @@ pub fn spawn_committer(
                     .log
                     .as_ref()
                     .filter(|_| !logged.is_empty())
-                    .map(|log| (log.as_str(), crate::wal::record(unix_ms(), logged.iter().cloned().chain(crate::wal::committed_and_held(&logged)))));
+                    .map(|log| (log.name.as_str(), crate::wal::record(unix_ms(), logged.iter().cloned().chain(crate::wal::committed_and_held(&logged)))));
                 match table.append_logged(&files, delta.as_ref(), record.as_ref().map(|(log, record)| (*log, record.as_str()))).await {
                     Ok(outcome) => {
                         metrics.commit_conflicts.fetch_add(u64::from(outcome.conflicts), Relaxed);

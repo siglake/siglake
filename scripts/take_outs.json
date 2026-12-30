@@ -3446,8 +3446,8 @@
     "name": "a-server-does-not-hold-the-table-to-the-record-it-read-its-log-by",
     "file": "src/commit.rs",
     "by": "core: a_commit_that_outlives_its_server of_commits_that_outlive_two_servers a_server_whose_table_was_set_back of_two_servers_on_copies a_commit_that_waits_in_the_database_when_its_server_is_killed",
-    "old": "        (Some(table), Some(log)) => table.commits_log(log),",
-    "new": "        (Some(table), Some(log)) => table.logged(log),"
+    "old": "            table.commits_log(&log.name)",
+    "new": "            table.logged(&log.name)"
   },
   {
     "name": "the-record-a-start-finds-is-not-its-own",
@@ -4135,5 +4135,54 @@
     "by": "core: whose_record_it_is_is_told_by_its_time_and_by_whose_clock",
     "old": ". By the clocks of the machines that wrote them {whose}. The",
     "new": ". Now {whose}. The"
+  },
+  {
+    "name": "a-server-told-to-go-on-past-anothers-record-stops",
+    "file": "src/commit.rs",
+    "by": "core: a_server_told_to_go_on_past_a_commit_that_outlived_another two_servers_under_one_logs_name_go_on",
+    "old": "            if !log.stop_at_another {",
+    "new": "            if false {"
+  },
+  {
+    "name": "a-server-goes-on-past-anothers-record-unasked",
+    "file": "src/server.rs",
+    "by": "core: a_commit_that_outlives_its_server_leaves_its_rows_in_the_table_once of_two_servers_on_copies",
+    "old": "    let log = log.map(|name| Log { name, stop_at_another: args.wal_stop_at_another_record });",
+    "new": "    let log = log.map(|name| Log { name, stop_at_another: false });"
+  },
+  {
+    "name": "a-commit-past-anothers-record-is-not-counted",
+    "file": "src/iceberg.rs",
+    "by": "core: a_server_told_to_go_on_past_a_commit_that_outlived_another",
+    "old": "        PAST_ANOTHER_RECORD.fetch_add(1, Relaxed);",
+    "new": "        PAST_ANOTHER_RECORD.fetch_add(0, Relaxed);"
+  },
+  {
+    "name": "a-record-gone-past-is-met-at-every-commit-after",
+    "file": "src/iceberg.rs",
+    "by": "core: a_record_gone_past_is_met_once",
+    "old": "        self.own.as_mut()?.left = Some(not_ours.found);\n        None",
+    "new": "        None"
+  },
+  {
+    "name": "a-record-gone-past-is-said-each-time",
+    "file": "src/iceberg.rs",
+    "by": "core: what_is_gone_past_is_said_at_once_and_then_each_minute",
+    "old": "        if self.said.is_some_and(|said| now.duration_since(said) < TriedAgain::SAID_EVERY) {",
+    "new": "        if self.said.is_some_and(|said| now < said) {"
+  },
+  {
+    "name": "a-record-gone-past-is-said-once",
+    "file": "src/iceberg.rs",
+    "by": "core: what_is_gone_past_is_said_at_once_and_then_each_minute",
+    "old": "        if self.said.is_some_and(|said| now.duration_since(said) < TriedAgain::SAID_EVERY) {",
+    "new": "        if self.said.is_some() {"
+  },
+  {
+    "name": "rows-gone-on-with-are-said-to-be-left-out",
+    "file": "src/iceberg.rs",
+    "by": "core: a_server_told_to_go_on_past_a_commit_that_outlived_another",
+    "old": "own: own.clone(), rows, goes_on: self.goes_past.is_some() };",
+    "new": "own: own.clone(), rows, goes_on: false };"
   }
 ]

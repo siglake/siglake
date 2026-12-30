@@ -2116,6 +2116,8 @@ pub struct NotOurs {
     found: String,
     own: Own,
     rows: u64,
+    /// The commit is made all the same ([`Table::goes_past_another_record`]).
+    goes_on: bool,
 }
 
 /// The log whose rows a handle commits, see [`Table::commits_log`].
@@ -2142,6 +2144,39 @@ pub(crate) enum Whose {
     /// From before that look, and not there then: that of a server that was
     /// killed, whose commit was made late.
     Killeds,
+}
+
+/// Commits of rows made all the same where the table bore another record of
+/// their log ([`Table::goes_past_another_record`]).
+static PAST_ANOTHER_RECORD: AtomicU64 = AtomicU64::new(0);
+
+pub fn past_another_record() -> u64 {
+    PAST_ANOTHER_RECORD.load(Relaxed)
+}
+
+/// What a handle that goes past another's record has said of it: at once,
+/// and then once a minute by the clock while it goes on finding such, with
+/// how many it did not say.
+#[derive(Debug, Clone, Default)]
+struct GoesPast {
+    said: Option<Instant>,
+    unsaid: u64,
+}
+
+impl GoesPast {
+    /// What is said of one met at `now`, if anything is.
+    fn met(&mut self, not_ours: &NotOurs, now: Instant) -> Option<String> {
+        if self.said.is_some_and(|said| now.duration_since(said) < TriedAgain::SAID_EVERY) {
+            self.unsaid += 1;
+            return None;
+        }
+        self.said = Some(now);
+        let since = match std::mem::take(&mut self.unsaid) {
+            0 => String::new(),
+            unsaid => format!(" So it was {unsaid} times more since this was last said"),
+        };
+        Some(format!("rows may be in the table twice: {not_ours}.{since}"))
+    }
 }
 
 impl NotOurs {
@@ -2182,13 +2217,17 @@ impl std::fmt::Display for NotOurs {
         };
         write!(
             f,
-            "version {} of the table at {} bears another record of the log {} than the last that this server found there or wrote: {}, and not {left}. By the clocks of the machines that wrote them {whose}. The {} rows of this commit may be in the table already and are not put in: they are in the log, and the server stops. {then}",
+            "version {} of the table at {} bears another record of the log {} than the last that this server found there or wrote: {}, and not {left}. By the clocks of the machines that wrote them {whose}. The {} rows of this commit may be in the table already and are ",
             self.version,
             self.url,
             self.own.log,
             of(&self.found),
             self.rows,
-        )
+        )?;
+        match self.goes_on {
+            true => f.write_str("put in all the same, as --wal-stop-at-another-record=false says: they may then be there twice. If this is said again and again, another server is running under this log's name, which each log has in its file log-name"),
+            false => write!(f, "not put in: they are in the log, and the server stops. {then}"),
+        }
     }
 }
 
@@ -2467,6 +2506,9 @@ pub struct Table {
     apart: Option<usize>,
     /// The log whose rows this handle commits, see [`Table::commits_log`].
     own: Option<Own>,
+    /// It goes past another's record of that log, see
+    /// [`Table::goes_past_another_record`].
+    goes_past: Option<GoesPast>,
 }
 
 /// Manifests to stand in a snapshot's list where others stood, see
@@ -2736,7 +2778,7 @@ impl Table {
                 if stored != partition_fields {
                     bail!("the table at {} is not divided the way --partition {partition} divides it", store.url);
                 }
-                let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None, own: None };
+                let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None, own: None, goes_past: None };
                 table.take_file_list().await;
                 return Ok(table);
             }
@@ -2774,7 +2816,7 @@ impl Table {
             match made.landed {
                 true => {
                     let state = TableState { version: 1, doc, manifests: Vec::new(), aggregates: None, location: made.location };
-                    let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None, own: None };
+                    let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None, own: None, goes_past: None };
                     table.publish().await;
                     return Ok(table);
                 }
@@ -2817,15 +2859,32 @@ impl Table {
         said
     }
 
+    /// From now on this handle commits the rows of its log also where the
+    /// table bears another record of it, as every release before 1.0.5 did:
+    /// it says so, and those rows may be in the table twice.
+    pub fn goes_past_another_record(&mut self) {
+        self.goes_past = Some(GoesPast::default());
+    }
+
     /// Whether the version this handle holds bears another record of `log`
     /// than this handle left there: than its last commit of the log's rows
     /// wrote, and before the first than [`Table::commits_log`] found. That
     /// there is none says nothing: a writer whose clock is far ahead takes
-    /// one out.
-    fn not_ours(&self, log: &str, rows: u64) -> Option<NotOurs> {
+    /// one out. Where the handle goes past one it is said here, and that
+    /// record is then the one it goes by, so that it is met once.
+    fn not_ours(&mut self, log: &str, rows: u64) -> Option<NotOurs> {
         let own = self.own.as_ref().filter(|own| own.log == log)?;
         let found = self.logged(log).filter(|found| Some(found) != own.left.as_ref())?;
-        Some(NotOurs { url: self.store.url.clone(), version: self.state.version, found, own: own.clone(), rows })
+        let not_ours = NotOurs { url: self.store.url.clone(), version: self.state.version, found, own: own.clone(), rows, goes_on: self.goes_past.is_some() };
+        let Some(goes_past) = &mut self.goes_past else { return Some(not_ours) };
+        PAST_ANOTHER_RECORD.fetch_add(1, Relaxed);
+        #[cfg(test)]
+        tests::WENT_PAST.lock().unwrap().push((not_ours.url.clone(), format!("{not_ours}")));
+        if let Some(said) = goes_past.met(&not_ours, Instant::now()) {
+            eprintln!("{said}");
+        }
+        self.own.as_mut()?.left = Some(not_ours.found);
+        None
     }
 
     /// From now on every commit takes out of the metadata the snapshots
@@ -11591,7 +11650,7 @@ pub(crate) mod tests {
         let looked = 1_767_100_000_000;
         let said = |found: i64, left: Option<i64>| {
             let own = Own { log: "one".to_string(), left: left.map(|ms| format!("{ms}|0/1:1")), looked_ms: looked };
-            let err = NotOurs { url: "memory:///told".to_string(), version: 5, found: format!("{found}|0/1:2"), own, rows: 30 };
+            let err = NotOurs { url: "memory:///told".to_string(), version: 5, found: format!("{found}|0/1:2"), own, rows: 30, goes_on: false };
             (err.whose(), format!("{err}"))
         };
         let every_start = "If every start ends so, another server is running under this log's name, which each log has in its file log-name";
@@ -11618,7 +11677,57 @@ pub(crate) mod tests {
             }
         }
         // One without a time is a killed server's, as far as can be told.
-        assert_eq!(NotOurs { url: String::new(), version: 5, found: "|0/1:2".to_string(), own: Own { log: String::new(), left: None, looked_ms: looked }, rows: 30 }.whose(), Whose::Killeds);
+        assert_eq!(NotOurs { url: String::new(), version: 5, found: "|0/1:2".to_string(), own: Own { log: String::new(), left: None, looked_ms: looked }, rows: 30, goes_on: false }.whose(), Whose::Killeds);
+    }
+
+    /// The records of others that handles told to go past them met, each
+    /// with where its table is and what was to be said of it.
+    pub(crate) static WENT_PAST: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+    /// A commit that goes past another's record and loses its turn to others
+    /// before it lands has met that record once, whatever versions it is
+    /// tried on: those others' versions bear it too.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_record_gone_past_is_met_once() {
+        for in_catalog in [true, false] {
+            let (asked, place) = a_place(in_catalog);
+            let mut killed = Table::open_or_create(place(), TableOptions::default()).await.unwrap();
+            let mut server = Table::open(place(), TableOptions::default()).await.unwrap().unwrap();
+            server.goes_past_another_record();
+            assert_eq!(server.commits_log("one"), None);
+            let begun = now_ms() - 60_000;
+            let before = |url: &str| WENT_PAST.lock().unwrap().iter().filter(|(of, _)| of == url).count();
+            killed.append_logged(&[there(&place(), "f1", 1).await], Some(&delta(1, "api")), Some(("one", &format!("{begun}|0/1:1")))).await.unwrap();
+            let answer = loses_the_next(&asked, &place(), Fate::NotDone);
+            let files = [there(&place(), "f2", 2).await];
+            let (counted, record) = (delta(2, "api"), format!("{}|0/1:2", now_ms()));
+            let others = async {
+                tokio::time::timeout(Duration::from_secs(60), answer.done()).await.expect("no commit was sent");
+                for n in 3..6 {
+                    killed.append(&[there(&place(), &format!("f{n}"), 1).await], Some(&delta(1, "api"))).await.unwrap();
+                }
+                answer.over();
+            };
+            let (made, ()) = tokio::join!(server.append_logged(&files, Some(&counted), Some(("one", &record))), others);
+            assert!(made.unwrap().conflicts > 0);
+            assert_eq!((before(&place().url), server.logged("one")), (1, Some(record)), "in a catalog {in_catalog}");
+            server.append_logged(&[there(&place(), "f6", 1).await], Some(&delta(1, "api")), Some(("one", &format!("{}|0/1:3", now_ms())))).await.unwrap();
+            assert_eq!(before(&place().url), 1, "in a catalog {in_catalog}");
+        }
+    }
+
+    /// One that goes past others' records says the first at once and then
+    /// one a minute, by the clock, with how many it met in between.
+    #[test]
+    fn what_is_gone_past_is_said_at_once_and_then_each_minute() {
+        let met = NotOurs { url: "memory:///past".to_string(), version: 5, found: "1767100000000|0/1:2".to_string(), own: Own { log: "one".to_string(), left: None, looked_ms: 0 }, rows: 30, goes_on: true };
+        let (mut past, begun) = (GoesPast::default(), Instant::now());
+        let said: Vec<(u64, String)> = (0..200).filter_map(|at| Some((at, past.met(&met, begun + Duration::from_secs(at))?))).collect();
+        assert_eq!(said.iter().map(|(at, _)| *at).collect::<Vec<_>>(), [0, 60, 120, 180]);
+        assert!(said.iter().all(|(_, said)| said.starts_with("rows may be in the table twice: version 5 of the table at memory:///past bears another record ")), "{said:?}");
+        assert!(!said[0].1.contains("times more") && said[1..].iter().all(|(_, said)| said.ends_with(". So it was 59 times more since this was last said")), "{said:?}");
+        // One that comes after a quiet hour is said at once.
+        assert!(past.met(&met, begun + Duration::from_secs(3600)).is_some());
     }
 
     impl Whose {

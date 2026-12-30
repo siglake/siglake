@@ -736,9 +736,9 @@ impl Engine {
         Self::start_logged(args, metrics, None)
     }
 
-    /// [`Engine::start`] for a server with a write-ahead log of the name
-    /// `log`: its commits say which segments of the log they cover.
-    pub fn start_logged(args: &EngineArgs, metrics: Arc<Metrics>, log: Option<String>) -> Result<Engine> {
+    /// [`Engine::start`] for a server with the write-ahead log `log`: its
+    /// commits say which segments of the log they cover.
+    pub fn start_logged(args: &EngineArgs, metrics: Arc<Metrics>, log: Option<crate::commit::Log>) -> Result<Engine> {
         Self::start_shared(args, metrics, log, None, None)
     }
 
@@ -748,7 +748,7 @@ impl Engine {
     pub fn start_shared(
         args: &EngineArgs,
         metrics: Arc<Metrics>,
-        log: Option<String>,
+        log: Option<crate::commit::Log>,
         shared: Option<&Shared>,
         mended: Option<Arc<crate::repairs::Mended>>,
     ) -> Result<Engine> {

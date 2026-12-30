@@ -63,6 +63,7 @@ use tokio::sync::{mpsc, watch, Mutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::batch::Signal;
 use crate::catalog::TableName;
+use crate::commit::Log;
 use crate::engine::{Engine, EngineArgs, Shared};
 use crate::iceberg::Retention;
 use crate::sink::SinkSpec;
@@ -198,6 +199,20 @@ pub struct ServeArgs {
     /// one whose length damage changed, and is damage.
     #[arg(long)]
     pub wal_stop_at_damage: bool,
+    /// Stop where a table is found to bear another record of this server's
+    /// log than its own as rows are to be committed to it. Rows that this
+    /// server read back from its log may be in the table by then, put there
+    /// by a commit of the server before it that was made late, and are put
+    /// in twice by a server that goes on. The line that it stops with says
+    /// whose the record most likely is; the rows it had not committed are in
+    /// the log, and the next start goes by that record. On unless
+    /// `--wal-stop-at-another-record=false`: then the server says that line
+    /// and goes on, and rows may be in the table twice, as in every release
+    /// before 1.0.5. For where two servers are found to run under one log's
+    /// name, until one of them has a log of its own, or where the catalog's
+    /// address cannot be mended at once.
+    #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, overrides_with = "wal_stop_at_another_record")]
+    pub wal_stop_at_another_record: bool,
     /// The file of tokens: with it a request is taken
     /// only if it bears one of them (`Authorization: Bearer <token>`) that
     /// may send to the workspace the request is for. Default: the file the
@@ -825,6 +840,9 @@ struct Tables {
     /// Whether the opening of a table stops at damage in its log
     /// (`--wal-stop-at-damage`).
     stop_at_damage: bool,
+    /// Whether a table's commits stop at another's record of its log
+    /// (`--wal-stop-at-another-record`).
+    stop_at_another: bool,
     /// What a frame found in a table's log, and not followed, is held to.
     most: crate::wal::Most,
     /// The log writer thread of each ingest thread, where there is a log:
@@ -1261,6 +1279,7 @@ impl Tables {
         // By the name of its log, which is this server's and this table's
         // alone and which no sender knows.
         let seed = crate::seen::seed(log.as_deref().unwrap_or(&name.to_string()));
+        let log = log.map(|name| Log { name, stop_at_another: self.stop_at_another });
         let engine = Engine::start_shared(&args, self.metrics.clone(), log, Some(&self.shared), Some(taken.mended.clone()))?;
         if let (Some(dir), Some((root, _))) = (&wal_dir, &self.wal) {
             let at_damage = crate::wal::AtDamage { stop: self.stop_at_damage, root: root.clone(), most: self.most };
@@ -3301,6 +3320,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
     let seen = (args.remember_requests > 0).then(|| Arc::new(crate::seen::Seen::new(args.remember_requests, args.remember_requests_most)));
     crate::seen::WINDOW_SECS.store(args.remember_requests, Relaxed);
     let seed = crate::seen::seed(log.as_deref().unwrap_or("the server's own table"));
+    let log = log.map(|name| Log { name, stop_at_another: args.wal_stop_at_another_record });
     let engine = Engine::start_shared(&args.engine, metrics.clone(), log, shared.as_ref(), None)?;
     let threads = args.ingest_threads.max(1);
     let (may_use, of_a_group) = crate::metrics::memory_and_whence();
@@ -3339,6 +3359,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
                 template: args.engine.clone(),
                 wal: args.wal().map(|dir| (dir.clone(), args.wal_sync)),
                 stop_at_damage: args.wal_stop_at_damage,
+                stop_at_another: args.wal_stop_at_another_record,
                 most,
                 wal_threads: wal_threads.clone(),
                 seen: seen.clone(),
@@ -7439,6 +7460,12 @@ mod tests {
         }
     }
 
+    /// The line that a server told to go on said each time it met another's
+    /// record, of a table by where it is.
+    fn went_past(url: &str) -> Vec<String> {
+        crate::iceberg::tests::WENT_PAST.lock().unwrap().iter().filter(|(of, _)| of == url).map(|(_, said)| said.clone()).collect()
+    }
+
     impl Restarts {
         fn new(name: &str) -> Restarts {
             Restarts::kept_by(name, crate::catalog::Catalog::memory())
@@ -7461,10 +7488,14 @@ mod tests {
             kept.push((self.url.clone(), catalog, self.name.clone()));
         }
 
-        fn start_on(&self, log: &str) -> Started {
+        fn start_with(&self, log: &str, flags: &[&str]) -> Started {
             let wal = self.dir.join(log);
-            let (metrics, engine, tables, shard) = begun(&["--sink", &self.url, "--wal-dir", wal.to_str().unwrap()]);
+            let (metrics, engine, tables, shard) = begun(&[&["--sink", &self.url, "--wal-dir", wal.to_str().unwrap()], flags].concat());
             Started { engine, tables, shard, read_back: metrics.records_in.load(Relaxed) }
+        }
+
+        fn start_on(&self, log: &str) -> Started {
+            self.start_with(log, &[])
         }
 
         fn start(&self) -> Started {
@@ -7595,6 +7626,57 @@ mod tests {
         assert_eq!(last.read_back, 5);
         table.ends(last);
         assert_eq!((table.held().0, table.stopped().len()), (12, 1));
+        table.over();
+    }
+
+    /// With `--wal-stop-at-another-record=false` it does not stop, and what
+    /// came of that commit before 1.0.5 comes of it: the rows are in the
+    /// table twice. It says so with the line that it would have stopped with
+    /// and goes on, and with its own next commit nothing is another's.
+    #[test]
+    fn a_server_told_to_go_on_past_a_commit_that_outlived_another_puts_its_rows_in_twice() {
+        let table = Restarts::new("goes-on");
+        table.send_and_kill(table.start(), table.catalog.lose_an_answer(crate::catalog::Fate::Late));
+        let before = crate::iceberg::past_another_record();
+        let next = table.start_with("wal", &["--wal-stop-at-another-record=false"]);
+        assert_eq!(next.read_back, 7);
+        table.send(&next, 5);
+        table.holds(19);
+        table.send(&next, 3);
+        table.ends(next);
+        assert_eq!((table.held().0, table.stopped()), (22, Vec::new()));
+        let said = went_past(&table.url);
+        assert!(crate::iceberg::past_another_record() > before && said.len() == 1, "{said:?}");
+        for part in [" bears another record of the log ", Whose::Killeds.words(), "are put in all the same, as --wal-stop-at-another-record=false says: they may then be there twice"] {
+            assert!(said[0].contains(part), "{part:?} is not in {said:?}");
+        }
+        assert!(!said[0].contains("the server stops"), "{said:?}");
+        let last = table.start();
+        assert_eq!(last.read_back, 0);
+        table.ends(last);
+        assert_eq!((table.held().0, table.stopped()), (22, Vec::new()));
+        table.over();
+    }
+
+    /// Two servers that run under one log's name, both told to go on: each
+    /// finds the other's record at each turn, neither stops, and every row
+    /// is there once, since neither has taken the other's.
+    #[test]
+    fn two_servers_under_one_logs_name_go_on_where_they_are_told_to() {
+        let table = Restarts::new("goes-on-beside");
+        table.ends(table.start());
+        copy_dir(&table.dir.join("wal"), &table.dir.join("copy"));
+        let going_on = |log: &str| table.start_with(log, &["--wal-stop-at-another-record=false"]);
+        let (one, other) = (going_on("wal"), going_on("copy"));
+        for (n, (to, rows)) in [(&one, 7), (&other, 5), (&one, 3), (&other, 2)].into_iter().enumerate() {
+            table.send(to, rows);
+            table.holds([7, 12, 15, 17][n]);
+        }
+        table.ends(one);
+        table.ends_on(other, "copy");
+        let said = went_past(&table.url);
+        assert_eq!((table.held().0, table.stopped(), said.len()), (17, Vec::new(), 3));
+        assert!(said.iter().all(|said| said.contains(Whose::Anothers.words())), "{said:?}");
         table.over();
     }
 
