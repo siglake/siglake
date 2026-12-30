@@ -51,10 +51,11 @@
   table (`--sink`) is then made by one start with `--make-over-old-files`, and
   the start after it is without. One that requests name is made by `siglake
   create-table <namespace.table> --tables-root ... --make-over-old-files`, with
-  the table's `--shape`, before the servers are started. Or give the new table
-  another place. Where a table was put back on purpose, by hand in the
-  database, and nothing has been committed to it since, its next start may be
-  refused as well: `--go-on-from-older-version`, for one start, is the way on.
+  `--shape traces` or `--shape metrics` where it is not one of logs, before the
+  servers are started. Or give the new table another place. Where a table was
+  put back on purpose, by hand in the database, and nothing has been committed
+  to it since, its next start may be refused as well:
+  `--go-on-from-older-version`, for one start, is the way on.
 - **Where a table was made anew under an older release, upkeep now fails and
   says so.** It says that `the files of another table lie at ...`, with that
   one's newest version and rows and the command for each of the two ways, and

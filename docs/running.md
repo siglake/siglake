@@ -6987,9 +6987,10 @@ that keeps the table, then the other writers, and with them every job that runs
   (`--sink`) is then made by one start with `--make-over-old-files`, and the
   start after it is without. One that requests name is made by `siglake
   create-table <namespace.table> --tables-root … --make-over-old-files`, with
-  the table's `--shape`, before any start. Start the other programs and every
-  reader after that. What a script that sends the same requests again has to do
-  besides is under "No row" in [When the catalog's database is put
+  `--shape traces` or `--shape metrics` where it is not one of logs, before any
+  start. Start the other programs and every reader after that. What a script
+  that sends the same requests again has to do besides is under "No row" in
+  [When the catalog's database is put
   back](#when-the-catalogs-database-is-put-back).
 
 To go back to 1.0.4 was not tried. By the code it reads what 1.0.5 has written,
