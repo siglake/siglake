@@ -4968,14 +4968,14 @@ gone: where it runs and has the table's row locked, the next two parts say
 what is different.
 
 **A database that has something locked.** No statement that a program sends to
-the catalog's database waits for a lock there for longer than five seconds:
-the database then ends it, undone, and it is asked again. A commit that meets
-this was not made and is tried again after half a second, with its rows in the
-log meanwhile. So a table's row that another session holds stops that table's
-commits for as long as it is held, and leaves nothing behind that is made
-later. The commits of the other tables go on: one that waits is sent over a
-connection of its own. A program has at most four connections to the database,
-where that answers.
+the catalog's database waits for a lock there for longer than five seconds: the
+database then ends it, undone, and it is asked again. A commit that meets this
+was not made and is tried again after half a second, with its rows in the log
+meanwhile. So a table's row that another session holds stops that table's
+commits for as long as it is held, and leaves nothing behind that is made later.
+The commits of the other tables go on: one that waits is sent over a connection
+of its own. A program has at most four connections to the database, where that
+answers. (With `SIGLAKE_CATALOG_LOCK_SECS` at 0, below, neither is so.)
 
 - While the row is held the log says `commit of metadata version … has failed
   for … s, and is still tried`, once a minute, with `another session of the
@@ -5000,12 +5000,14 @@ where that answers.
   a number of seconds up to 3600, or 0 for no bound, as it was up to 1.0.4. With
   0 the rest is as it was too: the commits of the server's other tables wait
   behind the one that waits, and each server leaves a statement and a connection
-  in the database every ten seconds or so until the lock goes. Leave it unless
-  something of yours holds a lock there for longer by right. With more than 5, a
-  commit that nobody waits for any more can be made that much later, and with 0
-  for as long as the lock is held. And with more than 5, or 0, a server that
-  ends itself no longer waits for as long as the commits of its other tables may
-  take.
+  in the database every ten seconds or so until the lock goes. (In a run, with
+  one table's row locked for a minute, another table of the server had its next
+  version only when the lock went, and after 45 seconds the server had four
+  connections waiting there.) Leave it unless something of yours holds a lock
+  there for longer by right. With more than 5, a commit that nobody waits for
+  any more can be made that much later, and with 0 for as long as the lock is
+  held. And with more than 5, or 0, a server that ends itself no longer waits
+  for as long as the commits of its other tables may take.
 - A `lock_timeout` for the role of servers and compactors, which was the advice
   for 1.0.4, is not needed any more and does no harm: what each statement says
   takes its place.

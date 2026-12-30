@@ -38,8 +38,9 @@
   its start where the catalog is locked for longer than that. In 1.0.4 it
   outlasted a lock of between five and ten seconds. A server or a compactor has
   one connection to that database in ordinary work, as before, and up to four
-  while something holds a lock: see that a limit of the role or of a pooler
-  leaves room for them. See "Changed".
+  while something holds a lock (more where `SIGLAKE_CATALOG_LOCK_SECS` is 0):
+  see that a limit of the role or of a pooler leaves room for them. See
+  "Changed".
 - **Some starts are refused that went on before**: on a table that its catalog
   no longer has while its files are there, and on one of which a later version
   was made than the catalog names. On the second `siglake upkeep` is refused as
@@ -141,7 +142,8 @@
   a statement of it may wait for a lock in the catalog's database: 5 unless
   told, 3600 at the most, and 0 for no bound, as before: a commit then waits
   for as long as the lock is held, that of a server that was killed as well,
-  and the commits of the server's other tables wait behind it.
+  the commits of the server's other tables wait behind it, and each server
+  leaves one more connection waiting in the database every ten seconds or so.
 - **Figures**, each of which stays at nothing in ordinary work, but for the
   last:
   - `siglake_tables_set_back`, how many tables of the program its catalog names
@@ -182,7 +184,8 @@
   one thing behind the other. Now a commit that meets a lock waits on a
   connection of its own. A program has four connections at the most where the
   database answers: the one it asks over, and up to three for what waits for a
-  lock, each closed after it.
+  lock, each closed after it. With `SIGLAKE_CATALOG_LOCK_SECS` at 0 all of this
+  is as it was.
 - **A commit of rows takes two questions and answers of the catalog's
   database** where it took six.
 - **The merges of a table that are put in together no longer fail together.**
