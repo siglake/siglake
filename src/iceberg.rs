@@ -2204,7 +2204,7 @@ impl std::fmt::Display for NotOurs {
         let (whose, then) = match self.whose() {
             Whose::Older => (
                 "it is the older of the two: most likely the table was set back, or the catalog was asked in a copy of its database that lags".to_string(),
-                "The next start goes by the record that is there then. Where SIGLAKE_CATALOG names a copy of the database, let it name the database itself. If every start ends so, another server is running under this log's name, which each log has in its file log-name",
+                "The next start commits onto this version, and what was committed after it stays out of the table: do not start this server again before you know which of the two it is. If the database was put back, see \"When the catalog's database is put back\" in docs/running.md. If SIGLAKE_CATALOG names a copy of the database, let it name the database itself. If every start ends so, another server is running under this log's name, which each log has in its file log-name",
             ),
             Whose::Anothers => (
                 format!("it was written after this server looked at the table, at {looked}: most likely by another server that is running under this log's name"),
@@ -11673,12 +11673,13 @@ pub(crate) mod tests {
             (err.whose(), format!("{err}"))
         };
         let every_start = "If every start ends so, another server is running under this log's name, which each log has in its file log-name";
+        let stays_out = " The next start commits onto this version, and what was committed after it stays out of the table: do not start this server again before you know which of the two it is. ";
         let hour = 3_600_000;
         for (what, found, left, whose, also) in [
             ("a killed server's, the log's first", looked - 5000, None, Whose::Killeds, every_start),
             ("a killed server's", looked - 5000, Some(looked - 9000), Whose::Killeds, every_start),
-            ("set back to one of this server's own", looked + 5000, Some(looked + 9000), Whose::Older, every_start),
-            ("set back to one from before it started", looked - 9000, Some(looked - 5000), Whose::Older, every_start),
+            ("set back to one of this server's own", looked + 5000, Some(looked + 9000), Whose::Older, stays_out),
+            ("set back to one from before it started", looked - 9000, Some(looked - 5000), Whose::Older, stays_out),
             ("one that runs beside it", looked + 9000, Some(looked + 5000), Whose::Anothers, "If there is no other, the clock of a server that was killed was ahead, and the next start is safe"),
             ("one that runs beside it, before the first commit", looked + 9000, None, Whose::Anothers, "If there is no other,"),
             // By clocks that are an hour apart it is another than it seems.
