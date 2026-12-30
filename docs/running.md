@@ -5083,13 +5083,14 @@ the two that go on.
 
 Look at what a program of the table says: the line names the version that is
 there, with its rows, and has the command for the way back. (One that says that
-the catalog `names another table under the name` has none: see that point
-below.) **Run that command before anything is restarted**, but not where a new
-table was made in the old one's place since, on purpose: there it puts the old
-one back and leaves out every row of the new one. Where a table has more than
-one server, read "An earlier version" below before it: some of them may have to
-be killed first. A server names one table at a start, and the next is seen after
-it. `siglake_tables_set_back` counts the tables of a program that are so now.
+the catalog `names another table under the name` has none: "Another table under
+the name", below, has what to do.) **Run that command before anything is
+restarted**, but not where a new table was made in the old one's place since, on
+purpose: there it puts the old one back and leaves out every row of the new one.
+Where a table has more than one server, read "An earlier version" below before
+it: some of them may have to be killed first. A server names one table at a
+start, and the next is seen after it. `siglake_tables_set_back` counts the
+tables of a program that are so now.
 
 That no program says a line does not mean that no table was put back: a program
 asks only when it next commits to the table or looks it over, and a second
@@ -5159,7 +5160,8 @@ What the line can say, and what to do:
   start it again: it takes the new table then, and what a server took meanwhile
   is in its log, where it has one, and goes into the new table. (A server
   without a log that has rows does not end when it is told to: it has to be
-  killed, and those rows are lost.)
+  killed, and those rows are lost. "Another table under the name", below, has
+  what to do first.)
 
   Then run the `siglake create-table …` that the refusal names, with its
   `--shape`: without it a table of spans is made as one of logs. A server's own
@@ -5233,16 +5235,52 @@ What the line can say, and what to do:
   another table under the name …, which was made at …, after the one that this
   program has`, with the version and the rows of the old one, and has no
   command. The program had the old table and ran on while a new one was made in
-  its place. It commits nothing to the new one and deletes nothing. If the new
-  table is meant, end the program and start it again: it takes the new table
-  then, and what a server took meanwhile is in its log, where it has one, and
-  goes into the new table. (A server without a log that has rows does not end
-  when it is told to: it has to be killed, and those rows are lost.) If it is
-  not meant, as where the catalog had no row for the table and a server of a
-  release before 1.0.5, or one with `--make-over-old-files` left in its
-  settings, was started, start nothing again: go by the steps by hand below. The
-  old table's newest version is the one that the line names, or a later one that
-  was made by another program.
+  its place. It commits nothing to the new one and deletes nothing. What to do
+  goes by which of the two is to be kept.
+
+  **If it is the new one**, end the program and start it again: it takes the new
+  table then, and what a server took meanwhile is in its log, where it has one,
+  and goes into the new table.
+
+  A server without a log (`--no-wal`) has those rows in memory alone. They are
+  lost with it, and only their senders can put them into the new table. It goes
+  on answering requests for the table as taken, so turn the senders away from it
+  as soon as it says the line. Then tell it to stop: it takes nothing more,
+  commits what it has for its other tables, and does not end, since it waits
+  with these rows. Once `stopping for … s: waits for … batches of rows to be
+  committed` in its log has the same number each time and names nothing else,
+  kill it (SIGKILL). Then start it, and have the senders send again what it took
+  for this table since shortly before the time in the line: without a log a
+  server knows no request from before its start.
+
+  **If it is the old one**, have it back at once. That is so where the catalog
+  had lost the table, as after its database was put back, and a server was
+  started that makes a new one then by itself: one of a release before 1.0.5, or
+  one with `--make-over-old-files` left in its settings. Upkeep of a release
+  before 1.0.5 deletes the old one's files, and so does any upkeep where the new
+  one was made with that setting: at its next look every data file that is more
+  than a day older than the new table, and the others as they come to that age.
+
+  1. Kill (SIGKILL) every server and compactor of the table that does not say
+     this line within a minute, and keep them from being started again. One of a
+     release before 1.0.5 never says it. (Told to stop, a server first commits
+     what its log holds to the new table.) **Leave those that say the line at
+     work**: they go on by themselves once the old table is back, and a server
+     then commits to it what it took meanwhile, one without a log too.
+  2. Look in the table's `metadata/` at the files `<N>-….metadata.json` that
+     were stored before the time in the line, which is in UTC, and take the one
+     with the highest number. That is the version in the line, or a higher one
+     where another program had committed since. (The new table can have a file
+     of the same number. It was stored later.)
+  3. Run `siglake catalog point <namespace.table> <that file>`, the file written
+     as `siglake catalog where` writes the one that it names. It first sees that
+     the version is whole, and prints its number and its rows: for the version
+     in the line as many as the line says. Where it refuses the file, go by step
+     3 of the steps by hand, below.
+  4. Start the programs that were killed, and every reader again. What was
+     committed to the new table is out of the table then. "The files of another
+     table", below, says how to let go of the new one's files, and what becomes
+     of requests that are sent again.
 - **An earlier version that upkeep has deleted**, one that another replaced more
   than 32 minutes before (`--upkeep-keep-secs`; up to ten more until upkeep
   looks): so it is with any nightly backup. A start says `the catalog names …
@@ -5303,12 +5341,15 @@ How far this was tried: with the programs themselves, one run for each case, on
 tables of a few rows on a disk of the machine, and the table's row set back or
 taken out by hand. A compactor and a server that ran on while a new table was
 made in the old one's place took nothing of it, in two minutes and in one, and
-took it once they were started again. A server that had closed the table took
-the new one without a start. Rows left in a log went into the new table. After
-`Error: delete …` the same `siglake catalog point` a second time took 2 of 17
-rows out of the table again, and once the server had been started anew no line
-said so; with the file that `where` printed all 17 were there. Not tried: a
-table in a bucket, and a database that was in truth restored or failed over.
+took it once they were started again. When the old table was put back in place
+of the new one, the compactor went on with it. A server that had closed the
+table took the new one without a start. Rows left in a log went into the new
+table. After `Error: delete …` the same `siglake catalog point` a second time
+took 2 of 17 rows out of the table again, and once the server had been started
+anew no line said so; with the file that `where` printed all 17 were there. Not
+tried: a server without a log beside a table that was made anew, a table that a
+release before 1.0.5 made anew beside a program of this one, a table in a
+bucket, and a database that was in truth restored or failed over.
 
 ### By hand, and where a release before 1.0.5 was at work
 
