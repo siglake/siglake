@@ -4200,6 +4200,13 @@
     "new": ""
   },
   {
+    "name": "a-server-without-a-log-waits-as-it-stops",
+    "file": "src/commit.rs",
+    "by": "core: a_server_without_a_log_that_stops_waits_for_none_of_its_tables",
+    "old": "                        if cfg.log.is_some() {",
+    "new": "                        if true {"
+  },
+  {
     "name": "a-server-that-stops-waits-for-ever",
     "file": "src/commit.rs",
     "by": "core: a_stop_waits_for_what_is_out_and_no_longer_than_it_says",

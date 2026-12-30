@@ -8214,6 +8214,36 @@ mod tests {
         server.over();
     }
 
+    /// Without a log it ends at once: no start after it reads its rows back,
+    /// or stops at the other's commit where that is made late, and what it
+    /// took for as long as it waited would be lost.
+    #[test]
+    fn a_server_without_a_log_that_stops_waits_for_none_of_its_tables() {
+        use crate::catalog::{Catalog, Fate};
+        let server = Several::new("stops_bare", &["one", "two"]);
+        let catalogs = [Catalog::memory(), Catalog::memory()];
+        server.next_ask(&catalogs);
+        let (_, engine, tables, shard) = begun(&["--sink", "null", "--no-wal", "--tables-root", &server.root, "--new-tables"]);
+        let first = Started { engine, tables, shard, read_back: 0 };
+        for table in 0..2 {
+            server.send(&first, table, 1);
+        }
+        until("the tables are made", || [0, 1].map(|table| server.held(table, &catalogs[table])) == [1, 1]);
+        let answer = catalogs[1].lose_an_answer(Fate::Late);
+        server.send(&first, 1, 5);
+        server.rt.block_on(async { tokio::time::timeout(Duration::from_secs(60), answer.done()).await.expect("the commit is sent") });
+        // The first table leaves its catalog, and no commit of it can be made.
+        assert!(server.rt.block_on(catalogs[0].forget(&server.names[0])).unwrap());
+        server.send(&first, 0, 2);
+        until("it is to stop", || server.stopping(0));
+        let from = Instant::now();
+        until("it has stopped", || !server.stopped(0).is_empty());
+        assert!(from.elapsed() < Duration::from_secs(1), "{:?}", from.elapsed());
+        first.killed();
+        std::mem::forget(answer);
+        server.over();
+    }
+
     fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
         std::fs::create_dir_all(to).unwrap();
         for entry in std::fs::read_dir(from).unwrap() {

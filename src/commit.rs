@@ -626,7 +626,12 @@ pub fn spawn_committer(
                         eprintln!("commit failed: {err:#}");
                         #[cfg(test)]
                         tests::STOPPING.lock().unwrap().push(store.url.clone());
-                        cfg.sends.stop().await;
+                        // What is taken while this waits is read back from
+                        // the log. Without one it is lost with the rest, and
+                        // no start stops at a version that is made late.
+                        if cfg.log.is_some() {
+                            cfg.sends.stop().await;
+                        }
                         #[cfg(test)]
                         tests::stopped(&store.url, &err).await;
                         end();
