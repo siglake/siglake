@@ -9479,8 +9479,15 @@ pub(crate) mod tests {
     async fn four_old_files(name: &str) -> (Store, Arc<crate::stops::Watched>, Table, crate::merger::MergeConfig) {
         let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: name.to_string(), url: format!("memory:///{name}"), pointer: None, again: None };
         let (store, watched) = crate::stops::Watched::over(&store);
+        let (table, cfg) = old_files(&store, 1).await;
+        (store, watched, table, cfg)
+    }
+
+    /// The same of `merges` times four commits in `store`, of which each four
+    /// are a merge, and a merger that makes all of them at once.
+    pub(crate) async fn old_files(store: &Store, merges: usize) -> (Table, crate::merger::MergeConfig) {
         let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
-        for commit in 0..4usize {
+        for commit in 0..4 * merges {
             let source = source(&batch(commit * 10_000, 1000), "time-buckets,group-counts,seg3");
             let (data, index) = (format!("data/ab-00-{commit:06}.parquet"), format!("index/ab-00-{commit:06}.puffin"));
             store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
@@ -9491,8 +9498,30 @@ pub(crate) mod tests {
             table.append(&[file], None).await.unwrap();
         }
         let policy = Policy { target_rows: 1000, merge_factor: 2, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 4000, old_after_ns: -1, fold_late: false, max_file_bytes: 0 };
-        let cfg = crate::merger::MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
-        (store, watched, table, cfg)
+        (table, crate::merger::MergeConfig { policy, jobs: 1, old_jobs: merges, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None })
+    }
+
+    /// Another writer of the table puts the rows of these of its files, each
+    /// alone in its commit, in files of its own, in one change: so each of
+    /// those commits is gone from the table, and no row is.
+    pub(crate) async fn written_again_by_another(store: &Store, files: &[&str]) {
+        let mut other = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        let listed = other.list_files().await.unwrap();
+        let of = |name: &str| other.manifests().iter().zip(&listed).find(|(_, files)| files.iter().any(|file| file.path.ends_with(name))).map(|(manifest, files)| (manifest.clone(), files.to_vec())).expect("the file's commit");
+        let taken: Vec<(ManifestRef, Vec<LiveFile>)> = files.iter().map(|name| of(name)).collect();
+        let mut again = Vec::new();
+        for file in taken.iter().flat_map(|(_, files)| files) {
+            let index = file.index.clone().unwrap();
+            let mut theirs = Vec::new();
+            for url in [&file.path, &index.path] {
+                let at = url.strip_prefix(&store.url_for("")).unwrap();
+                theirs.push(at.replace("ab-", "cd-"));
+                store.store.copy(&store.key(at), &store.key(theirs.last().unwrap())).await.unwrap();
+            }
+            let index = IndexFile { path: store.url_for(&theirs[1]), ..index };
+            again.push(DataFile { path: store.url_for(&theirs[0]), size: file.size, rows: file.rows, min_ts_ns: file.min_ts_ns, max_ts_ns: file.max_ts_ns, sorted: file.sorted, day: file.day, stats: None, index: Some(index), index_blob: None });
+        }
+        other.replace(&taken, &again).await.unwrap();
     }
 
     /// The memory a merge of old files was let have is given back however
@@ -9568,6 +9597,54 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
             assert_eq!((places.old_need(), places.need()), (0, 0), "{way}");
         }
+    }
+
+    /// A merge that is under way when another writer takes a commit of it out
+    /// of the table is ended at the next look at the table: what it would
+    /// make could not be put there, and it holds its place and its memory for
+    /// nothing. It is no failure.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "fails: the merge goes on to its end, holding its memory, and only then does the table refuse it"]
+    async fn a_merge_a_commit_of_which_has_gone_is_ended_at_the_next_look() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Duration;
+        let mut all = Vec::new();
+        for (kind, old) in [("a merge of old files", true), ("a merge of fresh commits", false)] {
+            let (store, watched, mut table, mut cfg) = four_old_files(&format!("gone-{old}")).await;
+            if !old {
+                cfg.policy = Policy { target_rows: 4000, old_target_rows: 0, ..cfg.policy };
+            }
+            let metrics = Arc::new(crate::metrics::Metrics::default());
+            let mut merger = crate::merger::Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+            let places = crate::merger::Places::new(1, 1);
+            merger.share(&places);
+            watched.answers.send_replace(false);
+            merger.plan(&mut table).await;
+            assert_eq!([&metrics.old_merges_in_flight, &metrics.merges_in_flight].map(|count| count.load(Relaxed)), [u64::from(old), u64::from(!old)]);
+            let began = Instant::now();
+            while watched.reading() == 0 {
+                assert!(began.elapsed() < Duration::from_secs(60), "the rows are not asked for");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert!(places.need() > 0);
+            written_again_by_another(&store, &["ab-00-000002.parquet"]).await;
+            // A compactor's look: the newest version, and the merges that have
+            // ended.
+            assert!(table.refresh().await.unwrap());
+            let look = Instant::now();
+            merger.settle(&mut table, None).await;
+            while !merger.idle() && look.elapsed() < crate::stops::ENDS_WITHIN {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                merger.settle(&mut table, None).await;
+            }
+            let ended = (merger.idle(), places.need());
+            // One that goes on does so for as long as it takes.
+            watched.answers.send_replace(true);
+            merger.drain_all(&mut table).await;
+            all.push((kind, ended, watched.read(), metrics.merge_failures.load(Relaxed)));
+        }
+        let right = [("a merge of old files", (true, 0), 0, 0), ("a merge of fresh commits", (true, 0), 0, 0)];
+        assert_eq!(all, right, "whether it ended within {:?} of the look, and what memory was still counted; the reads of rows it was given; and the merges that failed", crate::stops::ENDS_WITHIN);
     }
 
     /// A merge of old files that is let go of while the thread that writes

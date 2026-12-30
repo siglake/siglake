@@ -2542,6 +2542,108 @@ mod tests {
         assert_eq!((under_way(&merger), merger.put_off), ((1, 0), Some(one)));
     }
 
+    /// Merges of old files that have all ended, of four commits each, and
+    /// what their table's merger is told next.
+    struct Batch {
+        store: Store,
+        table: Table,
+        merger: Merger,
+        metrics: Arc<Metrics>,
+        /// Of each, the names its sources' files end with and those of what
+        /// it made.
+        merges: Vec<([String; 4], Vec<String>)>,
+    }
+
+    /// The name of the file at `url`.
+    fn name_of(url: &str) -> String {
+        url.rsplit('/').next().unwrap().to_string()
+    }
+
+    impl Batch {
+        async fn of(store: Store, merges: usize) -> Batch {
+            let (mut table, cfg) = crate::merge::tests::old_files(&store, merges).await;
+            let metrics = Arc::new(Metrics::default());
+            let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+            // As a compactor makes them, all that are due at once.
+            merger.take(Scope::All, 1 << 40);
+            merger.keeps(true);
+            merger.plan(&mut table).await;
+            let began = Instant::now();
+            while merger.done_rx.len() < merges {
+                assert!(began.elapsed() < Duration::from_secs(120), "{} of the {merges} merges have ended", merger.done_rx.len());
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            // In the order of their commits.
+            let mut ended: Vec<Finished> = merger.done_rx.drain().collect();
+            let names = |task: &Task| -> [String; 4] { task.manifests.iter().flat_map(|(_, files)| files).map(|file| name_of(&file.path)).collect::<Vec<_>>().try_into().unwrap() };
+            ended.sort_by_key(|(task, ..)| names(task));
+            let made = |ended: &Finished| ended.2.as_ref().unwrap().iter().map(|merged| name_of(&merged.file.path)).collect();
+            let merges = ended.iter().map(|ended| (names(&ended.0), made(ended))).collect();
+            for ended in ended {
+                merger.done_tx.send(ended).unwrap();
+            }
+            Batch { store, table, merger, metrics, merges }
+        }
+
+        /// Another writer takes a commit of each of these merges out of the
+        /// table, and puts its rows there in a file of its own.
+        async fn loses(&self, merges: &[usize]) {
+            let files: Vec<&str> = merges.iter().map(|&merge| self.merges[merge].0[1].as_str()).collect();
+            crate::merge::tests::written_again_by_another(&self.store, &files).await;
+        }
+
+        /// The files the newest version names, in the order of their names,
+        /// and their rows.
+        async fn holds(&self) -> (Vec<String>, u64) {
+            let mut table = Table::open(self.store.clone(), crate::iceberg::TableOptions::default()).await.unwrap().unwrap();
+            let listed = table.list_files().await.unwrap();
+            let mut names: Vec<String> = listed.iter().flat_map(|files| files.iter()).map(|file| name_of(&file.path)).collect();
+            names.sort();
+            (names, listed.iter().flat_map(|files| files.iter()).map(|file| file.rows).sum())
+        }
+
+        /// Those it is to name where the merges `lost` have each lost a
+        /// commit to another writer, and all the others are in it.
+        fn but(&self, lost: &[usize]) -> Vec<String> {
+            let mut names = Vec::new();
+            for (n, (sources, made)) in self.merges.iter().enumerate() {
+                match lost.contains(&n) {
+                    true => names.extend(sources.iter().enumerate().map(|(of, name)| if of == 1 { name.replace("ab-", "cd-") } else { name.clone() })),
+                    false => names.extend(made.iter().cloned()),
+                }
+            }
+            names.sort();
+            names
+        }
+    }
+
+    fn in_memory(name: &str) -> Store {
+        Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: name.to_string(), url: format!("memory:///{name}"), pointer: None, again: None }
+    }
+
+    /// Of merges that go to the table together the one that has lost a commit
+    /// to another writer is refused alone: the others are put in, none of them
+    /// is made again, and what is left of that one is free for the next plan.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "fails: every merge of the batch is counted as failed, and is made again"]
+    async fn of_merges_put_in_together_one_that_has_lost_a_commit_is_refused_alone() {
+        let mut all = Vec::new();
+        for (merges, lost) in [(2, 0), (2, 1), (4, 2)] {
+            let mut batch = Batch::of(in_memory(&format!("one-of-{merges}-lost-{lost}")), merges).await;
+            batch.loses(&[lost]).await;
+            batch.merger.settle(&mut batch.table, None).await;
+            assert!(batch.merger.idle() && batch.merger.reading().is_empty());
+            let [put_in, failed, changes] = [&batch.metrics.old_merges, &batch.metrics.merge_failures, &batch.metrics.merge_commits].map(|count| count.load(Relaxed));
+            let holds = batch.holds().await == (batch.but(&[lost]), 4000 * merges as u64);
+            // And once the wait of what failed is over, what is made again.
+            tokio::time::sleep(batch.merger.waits() + Duration::from_millis(5)).await;
+            batch.merger.plan(&mut batch.table).await;
+            all.push((merges, put_in, failed, changes, holds, batch.merger.old_under_way));
+        }
+        let right = [(2, 1, 1, 1, true, 1), (2, 1, 1, 1, true, 1), (4, 3, 1, 1, true, 1)];
+        assert_eq!(all, right, "so many merges, of which one has lost a commit: those put in, those that failed, the changes of the table, whether it holds what it is to, and the merges begun after that");
+    }
+
     /// Of two tables of a process that plan at the same moment, with nothing
     /// under way, one begins the merge that is let through whatever it
     /// needs, and the other's waits for it. The first is held once its

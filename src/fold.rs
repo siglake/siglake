@@ -2018,6 +2018,40 @@ mod tests {
         }
     }
 
+    /// A fold a commit of which another writer has taken out of the table is
+    /// ended at the next look at the table, and its part of the room and of
+    /// the scratch disk is given back: what it would make could not be put in
+    /// the table. It is no failure.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "fails: the fold goes on to its end, with its room, its scratch and its memory, and only then does the table refuse it"]
+    async fn a_fold_a_commit_of_which_has_gone_is_ended_at_the_next_look() {
+        let mut due = Due::a_fold().await;
+        *due.watched.answers_of.lock().unwrap() = "late-ab12-01-".to_string();
+        due.watched.answers.send_replace(false);
+        let (groups, files) = (crate::stops::count("a row group of a fold", due.dir.to_str().unwrap()), crate::stops::count("a file of a fold", &due.how.room.name()));
+        due.begin().await;
+        until("the first file's rows are not put by", || groups.came() == 2 && due.watched.reading() == 1).await;
+        assert!(due.is_counted(), "{:?}", due.counts());
+        // Another writer drops the first commit, as one past its time.
+        let mut other = Table::open(due.table.store().clone(), TableOptions::default()).await.unwrap().unwrap();
+        let first = (other.manifests()[0].clone(), other.list_files().await.unwrap()[0].to_vec());
+        other.drop_files(&[first]).await.unwrap();
+        // A compactor's look: the newest version, and the merges that have ended.
+        assert!(due.table.refresh().await.unwrap());
+        let look = Instant::now();
+        due.merger.settle(&mut due.table, None).await;
+        while !due.merger.idle() && look.elapsed() < ENDS_WITHIN {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            due.merger.settle(&mut due.table, None).await;
+        }
+        let ended = (due.merger.idle(), due.counts());
+        // One that goes on does so for as long as it takes.
+        due.watched.answers.send_replace(true);
+        due.merger.drain_all(&mut due.table).await;
+        assert_eq!((ended, files.came(), due.metrics.merge_failures.load(Relaxed)), ((true, [0; 4]), 0, 0), "ended within {ENDS_WITHIN:?} of the look, with what still counted of the room, the disk and the memory; the files it made; and the folds that failed: {:?}", due.merger.told);
+        std::fs::remove_dir_all(&due.dir).unwrap();
+    }
+
     /// Where the store does not take a file of a fold, the fold's thread makes
     /// no other: it is told before what the store may have of the first is
     /// deleted, however long that takes.
