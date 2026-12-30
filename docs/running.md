@@ -5408,15 +5408,16 @@ What the line can say, and what to do:
   again a day later for the younger files: the other table is gone with them. To
   have the other back, kill every server and compactor of the table (SIGKILL:
   one that is told to stop first commits what its log holds to the table as it
-  is), keep them from being started again, run the `siglake catalog point` of
-  the line, and start them and every reader again. What was committed since the
-  table was made anew is then out of it. Upkeep then says the same line of the
-  table that was left, where anything was committed to that. Do not run its
-  `point`, which would take the choice back: once you have seen that the old
-  table is back, let go of the other's files by the `siglake upkeep …` that the
-  line has, and again a day later. A request whose rows went out of the table so
-  is still answered as taken for ten to twenty minutes after the first time:
-  what to do is said after step 6 below.
+  is), keep them from being started again (for pods see "In Kubernetes", above),
+  run the `siglake catalog point` of the line, and start them and every reader
+  again. What was committed since the table was made anew is then out of it.
+  Upkeep then says the same line of the table that was left, where anything was
+  committed to that. Do not run its `point`, which would take the choice back:
+  once you have seen that the old table is back, let go of the other's files by
+  the `siglake upkeep …` that the line has, and again a day later. A request
+  whose rows went out of the table so is still answered as taken, after the
+  start too, and is not taken: what to do, best before that start, is said after
+  step 6 below.
 
 **What is not seen.** A start sees an earlier version by one file alone, the
 list `metadata/current.files.json.zst`. Where the server was killed between its
@@ -5595,14 +5596,30 @@ what does the harm. So look before anything is started on such a database:
    A reader that ran on can go on answering from the other line, beside others
    that say the same version and answer rightly.
 
-A request that a sender sends again to the same server within ten to twenty
-minutes of the first is answered as taken before, and is not taken, though its
-rows are out of the table ("Requests sent again"). Where rows are to be sent
-again, start the server once with `--remember-requests 0`: in a run it then took
-such a request. By the code it takes every other request that comes again as
-well, whose rows are then in the table twice. So send only what is out of the
-table, let no other sender in meanwhile, and start the server without the
-setting afterwards.
+A request that a sender sends again to the same server is answered as taken
+before (`its rows are in the table once`), and is not taken, though its rows are
+out of the table now ("Requests sent again"). Neither `siglake catalog point`
+nor a start of the server changes that: it knows a request for ten to twenty
+minutes from when it took it or, once it was started again, from when the rows
+were committed or read back from its log. (A server with `--no-wal` knows none
+after a start.) Where rows are to be sent again, there are three ways:
+- **To another server of the table**, which did not take them the first time. It
+  takes them at once. It takes those as well that the first server still has in
+  its log, and they are in the table twice then.
+- **To the same server, without its `seen`.** End it, delete the directory
+  `seen` in its log directory (`<wal-dir>/seen`, or
+  `<wal-dir>/tables/<namespace.table>/seen`), and start it: best between the
+  stop or the kill and the start that the steps above have anyway. What its log
+  still holds it knows from there, and does not take twice. (A pod that was
+  stopped is started again before anybody can do this: take another way there.)
+- **To the same server, started once with `--remember-requests 0`.** It then
+  knows nothing from before, not even what it reads back from its log. Start it
+  without the setting afterwards.
+
+Each was seen in a run, the second with `seen` moved away and not deleted. By
+the code a request whose rows the table still has is taken in each of them too,
+and they are in the table twice then. So send only what is out of the table, and
+let no other sender in meanwhile.
 
 The time there is for this, by the code: what only the lost versions name is
 deleted once it is a day older than the oldest version kept
