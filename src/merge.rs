@@ -9483,10 +9483,11 @@ pub(crate) mod tests {
         for way in ["made", "failed", "refused", "without a place", "closed", "left", "panicked", "not begun"] {
             let (store, watched, mut table, mut cfg) = four_old_files(&format!("ends-{}", way.replace(' ', "-"))).await;
             if way == "not begun" {
-                // The runtime merges run on has ended, and takes no task.
+                // The runtime merges run on has ended, threads and all, and
+                // takes no task.
                 let gone = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
                 cfg.runtime = gone.handle().clone();
-                gone.shutdown_background();
+                std::thread::spawn(move || drop(gone)).join().unwrap();
             }
             let metrics = Arc::new(crate::metrics::Metrics::default());
             let mut merger = crate::merger::Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);

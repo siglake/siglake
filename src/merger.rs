@@ -2663,7 +2663,9 @@ mod tests {
                 assert!(ended.iter().all(|ended| ended.is_ok()));
                 watching.join().unwrap()
             });
-            assert_eq!(most, begin * need, "the most that {tables} tables were counted to need at one moment");
+            // What they come to is looked at in each round: the watching
+            // thread may have had no turn while any of it was counted.
+            assert!(most <= begin * need, "{most} counted at one moment for {tables} tables, with room for {}", begin * need);
         }
     }
 
