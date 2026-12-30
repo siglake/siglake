@@ -3145,10 +3145,13 @@ in their turns while questions wait for one, and as many as those are let in;
 `siglake_query_spare_threads_let_in` says how many are, of
 `siglake_query_spare_threads`. `/healthz` says no from the same number of
 questions on, with them or without. **They are to be tried, and not for
-production in this release**: one that was let in may stay so after the long
-turns have ended. `siglake_query_spare_threads_let_in` does not go back to 0
-then, and fewer threads sleep than were asked for. No question was lost or
-answered wrongly in the runs that showed it. Give a reader few of them, and
+production in this release**: with what 1.0.5 mends they have been run in tests
+alone, and not in a reader at its ordinary work. In 1.0.3 and 1.0.4 a spare
+thread could go to sleep in the place of another that was at work, most often
+where processors were few. Fewer threads slept then than were asked for, and
+`siglake_query_spare_threads_let_in` could stay above 0 after the long turns had
+ended. 1.0.5 mends that. No question was lost or answered wrongly in the runs
+that showed it. Give a reader few of them, and
 only one that has memory to spare. What they are worth, and what they cost, on
 16 processors:
 
