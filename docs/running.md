@@ -5120,9 +5120,11 @@ What the line can say, and what to do:
   does not say the line within a minute. Then run the command, which is
   `siglake catalog point` here too, and the others go on by themselves within
   seconds. A server that was stopped meanwhile with rows that are not in the
-  table ended with status 1 and has them in its log, and none starts before the
-  command was run. A server that says the line and has no log waits with its
-  rows in memory, also when it is told to stop: do not kill it before.
+  table ended with status 1 and has them in its log. Start it, or any other,
+  only once the command was run: before it a start is refused where the list
+  is still of the later version, and only there. A server that says the line
+  and has no log waits with its rows in memory, also when it is told to stop:
+  do not kill it before.
 
   The command takes the table to the version that it names. What another
   program has committed since to the one that the catalog names now is then
