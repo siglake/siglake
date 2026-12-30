@@ -10230,7 +10230,9 @@ mod tests {
     /// versions since name the one that its try made, whether each names
     /// twenty before it or, with old ones kept for no time, one. Where upkeep
     /// has retired those it is told that this is not known, counted, and
-    /// nothing it stored goes. So too without a catalog.
+    /// nothing it stored goes. So too without a catalog. And the table holds
+    /// it once, whatever its writer is told: one that made it again would
+    /// say that it is made as well.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_writer_whose_answer_was_lost_is_told_that_its_commit_is_made_or_that_it_is_not_known() {
         use Change::*;
@@ -10274,6 +10276,7 @@ mod tests {
             if (lost.made, lost.in_doubt, counts, lost.left.is_empty()) != (known, !known, true, true) {
                 wrong.push(format!("{change:?}, in a catalog {in_catalog}, {newer} versions later, old ones kept for {keep:?}: {}, counted {before:?} and {counted:?}, gone from the store {:?}", lost.told, lost.left));
             }
+            wrong.extend(lost.wrong().await.into_iter().map(|said| format!("{change:?}, in a catalog {in_catalog}, {newer} versions later, old ones kept for {keep:?}: {said}")));
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
