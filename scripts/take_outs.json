@@ -2090,6 +2090,13 @@
     "new": "                Err(_) if others > 0 && began.elapsed() < IN_TURN && false => {"
   },
   {
+    "name": "a-step-that-is-done-in-the-middle-of-a-look-is-not-waited-for",
+    "file": "query/src/asked.rs",
+    "by": "reader: a_step_that_looks_for_room_as_the_one_before_it_is_done_is_not_refused",
+    "old": "                let others = self.in_turn.load(SeqCst);\n                let tried = room.tried(bytes)?;\n",
+    "new": "                let tried = room.tried(bytes)?;\n                let others = self.in_turn.load(SeqCst);\n"
+  },
+  {
     "name": "a-question-begun-again-waits-holding-what-it-had",
     "file": "query/src/lib.rs",
     "by": "reader: a_question_refused_for_what_others",
