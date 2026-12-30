@@ -1125,8 +1125,10 @@ mod tests {
         assert!(owed[0]["alike"].as_u64().unwrap() >= u64::from(crate::merger::ALIKE_PLAIN) && owed[0]["failures"].as_u64() == report["merge_failures"].as_u64(), "{report}");
         assert_eq!((owed[0]["what"].as_str(), owed[0]["commits"].as_u64()), (Some("a merge"), Some(4)), "{report}");
         assert!(owed[0]["first_file"].as_str().unwrap().contains("data/gone-") && owed[0]["way"].as_str() == Some("the store refuses the request: no such object"), "{report}");
-        // The command itself: its status is not zero.
+        // The command itself: its status is not zero. It ends as one that waits for every name of the process that is put off.
+        let one = crate::sink::one_at_a_time().blocking_lock();
         let stopped = run_compact(args).unwrap_err();
+        drop(one);
         assert!(format!("{stopped:#}").contains("1 merges owed"), "{stopped:#}");
         std::fs::remove_dir_all(&dir).ok();
     }

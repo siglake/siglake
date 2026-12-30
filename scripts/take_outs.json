@@ -5200,5 +5200,17 @@
     "by": "core: no_table_is_made_over_one_that_its_catalog_has_under_another_name requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none",
     "old": "let other = pointer.catalog.another_at(&pointer.table, &store.url).await?;",
     "new": "let other = pointer.catalog.another_at(&pointer.table, &store.url).await?.filter(|_| false);"
+  },
+  {
+    "name": "a-manifest-list-that-does-not-come-makes-a-version-unreadable",
+    "file": "src/iceberg.rs",
+    "by": "core: no_table_is_made_over_one_that_its_catalog_no_longer_has",
+    "old": [
+      "Err(err) if err.chain().any(|cause| cause.is::<object_store::Error>()) => return Err(err),",
+      "                Err(_) => continue,"
+    ],
+    "new": [
+      "Err(_) => continue,"
+    ]
   }
 ]

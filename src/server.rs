@@ -4286,9 +4286,12 @@ mod tests {
         use clap::Parser;
         let dir = scratch("ahead");
         let root = format!("file://{}", dir.join("root").display());
+        // A program that ends waits for every name of the process that is put off, a test's among them that counts such waits.
+        let one = crate::sink::one_at_a_time().blocking_lock();
         run_make_table(AskedToMake::parse_from(["make-table", "acme.logs", "--tables-root", &root]).make).unwrap();
         // Made once more, it is left as it is.
         run_make_table(AskedToMake::parse_from(["make-table", "acme.logs", "--tables-root", &root]).make).unwrap();
+        drop(one);
         assert!(dir.join("root/acme/logs/metadata").is_dir());
         assert!(run_make_table(AskedToMake::parse_from(["make-table", "Acme.logs", "--tables-root", &root]).make).is_err());
         // One table open at most, so that a name that is no table's would
@@ -4386,10 +4389,12 @@ mod tests {
         use clap::Parser;
         let dir = scratch("kinds");
         let root = format!("file://{}", dir.join("root").display());
+        let one = crate::sink::one_at_a_time().blocking_lock();
         run_make_workspace(AskedForAWorkspace::parse_from(["make-workspace", "acme", "--tables-root", &root]).make).unwrap();
         // A table of spans under a name of its own, with a list of indexes of its own.
         let own = "time-buckets,group-counts,seg3,fields,minutes,keys";
         run_make_table(AskedToMake::parse_from(["make-table", "acme.checkout_spans", "--tables-root", &root, "--shape", "traces", "--index", own]).make).unwrap();
+        drop(one);
         let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--no-wal", "--tables-root", &root]);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let send = |signal, table, workspace, body| send(&rt, &shard, signal, table, workspace, body);
@@ -4400,7 +4405,9 @@ mod tests {
         assert_eq!(send(Signal::Traces, Some("acme.checkout_spans"), None, spans(2)), Ok(()));
         // A table of logs of its own is sent a record whose body is not
         // UTF-8: the door takes it, since its framing is right.
+        let one = crate::sink::one_at_a_time().blocking_lock();
         run_make_table(AskedToMake::parse_from(["make-table", "acme.batch_logs", "--tables-root", &root]).make).unwrap();
+        drop(one);
         let mut malformed = Vec::new();
         for field in [1, 5, 2, 2, 1] {
             // A string of three bytes that are no text, as a body, in a record, a scope's and a resource's.

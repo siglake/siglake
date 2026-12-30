@@ -9488,6 +9488,16 @@ pub(crate) mod tests {
         // No older version is said to be the newest, nor none, for a store that does not answer.
         let silent = Store { store: crate::faults::failing(store.store.clone(), "get=1"), ..store.clone() };
         assert!(!Table::not_in_catalog(&silent).await.unwrap_err().is::<NotInCatalog>());
+        // Whichever of its answers it is that does not come, a version's metadata or the manifest list of one.
+        let mut whole = 0;
+        for seed in 0..64 {
+            let halting = Store { store: crate::faults::failing(store.store.clone(), &format!("get=0.15,seed={seed}")), ..store.clone() };
+            if let Ok(old) = Table::not_in_catalog(&halting).await {
+                assert_eq!(old.unwrap().to_string(), said, "seed {seed}");
+                whole += 1;
+            }
+        }
+        assert!(0 < whole && whole < 64, "{whole}");
         // Nor are its files another's to be deleted, where its row went while upkeep looked over the store.
         assert!(anothers_files(&store, Vec::new()).await.unwrap_err().is::<NotInCatalog>());
         assert!(all_under(&dir) == before && catalog.current(&name).await.unwrap().is_none());
