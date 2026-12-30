@@ -42,6 +42,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Subcommand};
 use serde_json::json;
 use tokio::sync::RwLock;
+use tokio_postgres::error::Severity;
 use tokio_postgres::{Client, NoTls};
 
 use object_store::ObjectStoreExt;
@@ -193,17 +194,23 @@ impl std::fmt::Display for NotSent {
 /// too long. It may have been where no answer came, and where the answer is
 /// one that can come after the change was made ([`says_no`]).
 pub fn may_have_been_made(err: &anyhow::Error) -> bool {
-    let answered = |of: &tokio_postgres::Error| of.code().is_some_and(|state| says_no(state.code()));
+    let answered = |of: &tokio_postgres::Error| of.as_db_error().is_some_and(|said| says_no(said.parsed_severity(), said.code().code()));
     !err.is::<NotSent>() && !err.chain().any(|cause| cause.downcast_ref::<tokio_postgres::Error>().is_some_and(answered))
 }
 
-/// Whether the error a database answers a statement with, by its code, says
-/// that the statement was not done. Not so those of a connection that broke
-/// (class 08), of a database that is stopping (57P) or in which something
-/// broke (58, XX), and the one that says that it is not known (40003): a
-/// go-between that lost its database answers with such errors too.
-fn says_no(state: &str) -> bool {
-    state != "40003" && !["08", "57P", "58", "XX"].iter().any(|class| state.starts_with(class))
+/// Whether what a database answers a statement with, by how grave it calls
+/// it and by its code, says that the statement was not done. Of an error it
+/// does: the database has taken back what the statement did before it says
+/// so. Not of what ends the connection or the database itself: one that
+/// cannot write its own log as it makes the change gives the code of a full
+/// disk or of a permission, and may find the change made when it is back.
+/// Nor where the answer does not say how grave it is. And of the errors not
+/// those of a connection that broke (class 08), of a database that is
+/// stopping (57P) or in which something broke (58, XX), and the one that
+/// says that it is not known (40003): a go-between that lost its database
+/// answers with such errors too.
+fn says_no(severity: Option<Severity>, state: &str) -> bool {
+    severity == Some(Severity::Error) && state != "40003" && !["08", "57P", "58", "XX"].iter().any(|class| state.starts_with(class))
 }
 
 /// A catalog of tables.
@@ -1176,10 +1183,16 @@ mod tests {
         assert!(away(&err) && !may_have_been_made(&err), "{err:#}");
         assert!(may_have_been_made(&anyhow::Error::new(Away::said("no answer"))));
         for refused in ["25006", "42501", "53100", "55P03", "57014", "40001"] {
-            assert!(says_no(refused), "{refused}");
+            assert!(says_no(Some(Severity::Error), refused), "{refused}");
         }
         for unsaid in ["08006", "08P01", "40003", "57P01", "57P02", "57P03", "58030", "XX000"] {
-            assert!(!says_no(unsaid), "{unsaid}");
+            assert!(!says_no(Some(Severity::Error), unsaid), "{unsaid}");
+        }
+        // The same codes from a database that falls over as it makes the
+        // change, from one or a go-between that ends the connection, and
+        // from one that does not say how grave it is.
+        for (severity, state) in [(Some(Severity::Panic), "53100"), (Some(Severity::Panic), "53000"), (Some(Severity::Panic), "42501"), (Some(Severity::Fatal), "57014"), (None, "25006")] {
+            assert!(!says_no(severity, state), "{severity:?} {state}");
         }
     }
 

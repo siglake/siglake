@@ -3509,5 +3509,19 @@
     "by": "core: a_commit_that_fails_is_said_each_minute",
     "old": "            Some((first, said)) if now.duration_since(*said) >= Self::SAID_EVERY => {",
     "new": "            Some((first, said)) => {"
+  },
+  {
+    "name": "what-a-database-says-as-it-falls-over-is-a-no",
+    "file": "src/catalog.rs",
+    "by": "core: a_swap_that_was_never_sent_or_was_refused_was_not_made",
+    "old": "    severity == Some(Severity::Error) && state != \"40003\" && ![\"08\", \"57P\", \"58\", \"XX\"].iter().any(|class| state.starts_with(class))",
+    "new": "    let _ = severity;\n    state != \"40003\" && ![\"08\", \"57P\", \"58\", \"XX\"].iter().any(|class| state.starts_with(class))"
+  },
+  {
+    "name": "every-error-of-the-database-is-a-no",
+    "file": "src/catalog.rs",
+    "by": "core: a_swap_that_was_never_sent_or_was_refused_was_not_made",
+    "old": "    severity == Some(Severity::Error) && state != \"40003\" && ![\"08\", \"57P\", \"58\", \"XX\"].iter().any(|class| state.starts_with(class))",
+    "new": "    let _ = state;\n    severity == Some(Severity::Error)"
   }
 ]
