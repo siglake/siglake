@@ -219,6 +219,10 @@ pub(crate) struct LostAnswer {
 
 #[cfg(test)]
 impl LostAnswer {
+    pub(crate) fn of(fate: Fate) -> LostAnswer {
+        LostAnswer { fate, ..Default::default() }
+    }
+
     /// In the place of the answer: what was asked is done, and this is what
     /// is said of it once the test has had its time.
     pub(crate) async fn instead(&self) -> Away {
@@ -456,7 +460,7 @@ impl Catalog {
     /// ([`LostAnswer`]).
     #[cfg(test)]
     pub(crate) fn lose_an_answer(&self, fate: Fate) -> Arc<LostAnswer> {
-        let answer = Arc::new(LostAnswer { fate, ..Default::default() });
+        let answer = Arc::new(LostAnswer::of(fate));
         *self.lost.lock().expect("the answer to lose") = Some(answer.clone());
         answer
     }

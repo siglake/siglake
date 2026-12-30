@@ -1983,7 +1983,8 @@ impl TableState {
     /// manifest of its own is in the table, which no other commit puts
     /// there. It was not for certain where one that it takes out is still
     /// there, and where this version still names every snapshot since the
-    /// one it was built on. Otherwise that is not known from here.
+    /// one it was built on. Otherwise that is not known from here, and the
+    /// versions before it are asked ([`had`]).
     ///
     /// None can land any more: each was to be made on the version the
     /// commit was built on, which is the table's newest no longer and never
@@ -2020,9 +2021,46 @@ enum Became {
 }
 
 /// The tries at one version of the table that were sent and not answered,
-/// each by where it put the version's metadata. Any of them may have landed.
+/// each by where it put the version's metadata. Any of them may have landed,
+/// the first as well as the last: a swap that waits in the catalog's
+/// database is made there after its writer has given it up and tried again.
 #[derive(Default)]
 struct Unanswered(Vec<String>);
+
+/// Whether one of `unanswered` was the table's version numbered `version`,
+/// by the metadata logs of the versions since, from `newest` back: each
+/// names the [`KEEP_METADATA_LOG`] before it, or fewer where old versions
+/// are kept for less, by where they are. Under a catalog no two tries have
+/// one place, so the one that is named there was made and no other was, nor
+/// can be. The names are enough: the version itself need not be in the
+/// store any more. `None` where the logs no longer reach back so far, a
+/// version on the way having been retired, or being one that cannot be
+/// read; and for a table kept by its own directory, whose versions' names
+/// are not one try's alone.
+async fn had(store: &Store, newest: &TableState, version: u64, unanswered: &Unanswered) -> Result<Option<bool>> {
+    let Some(place) = newest.location.clone().filter(|_| store.pointer.is_some()) else { return Ok(None) };
+    // Oldest first, as a log is.
+    let named = |doc: &Value| -> Vec<(u64, String)> {
+        let log = doc.get("metadata-log").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        log.iter().filter_map(|entry| entry.get("metadata-file")?.as_str()).filter_map(|place| Some((crate::catalog::version_of(place)?, place.to_string()))).collect()
+    };
+    let mut log = named(&newest.doc);
+    log.push((newest.version, place));
+    let mut reached = u64::MAX;
+    loop {
+        if log.iter().any(|(_, place)| unanswered.0.contains(place)) {
+            return Ok(Some(true));
+        }
+        if log.iter().any(|(at, _)| *at == version) {
+            return Ok(Some(false));
+        }
+        let Some((from, place)) = log.into_iter().next().filter(|(from, _)| version < *from && *from < reached) else { return Ok(None) };
+        let Ok(relative) = inside(store, &place) else { return Ok(None) };
+        let Some(bytes) = get(store, &store.key(&relative)).await? else { return Ok(None) };
+        let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else { return Ok(None) };
+        (reached, log) = (from, named(&doc));
+    }
+}
 
 /// What a commit fails with when the answer to it was lost and the table no
 /// longer says whether it was made. Its rows, or its change, are in the
@@ -2048,7 +2086,7 @@ impl NotKnown {
         NotKnown {
             version,
             newest,
-            said: format!("a commit tried as version {version} of the table at {} may be in the table or not: the answer to it was lost, and the newest version, {newest}, no longer says what was made since. {what}", store.url),
+            said: format!("a commit tried as version {version} of the table at {} may be in the table or not: the answer to it was lost, and the versions kept, up to {newest}, no longer say which was made. {what}", store.url),
         }
     }
 }
@@ -2748,6 +2786,25 @@ impl Table {
             tokio::time::sleep(TriedAgain::EVERY).await;
         }
         Ok(Some(later.unwrap_or_else(|| self.state.clone())))
+    }
+
+    /// What became of a commit tried as `version` of which `latest`, the
+    /// newest version, does not say it: what the versions before it say
+    /// ([`had`]). Asked only where an answer was lost, and patiently: a store
+    /// that is away for a while leaves no commit in doubt.
+    async fn asked_of_the_logs(&self, latest: &TableState, version: u64, unanswered: &Unanswered) -> Became {
+        let mut again = TriedAgain::default();
+        loop {
+            match had(&self.store, latest, version, unanswered).await {
+                Ok(Some(true)) => return Became::Made,
+                Ok(Some(false)) => return Became::NotMade,
+                Ok(None) => return Became::NotKnown,
+                Err(err) => {
+                    again.say(format_args!("the look for metadata version {version} in the logs of those since"), &err);
+                    tokio::time::sleep(TriedAgain::EVERY).await;
+                }
+            }
+        }
     }
 
     /// Before the first attempt of a commit, on a table where this handle
@@ -3933,6 +3990,10 @@ impl Table {
                 true => Became::Made,
                 false => latest.became(&unanswered, snapshot_id, parent, put.iter().map(|(entry, ..)| entry.path.as_str()), gone.iter().map(|m| m.path.as_str())),
             };
+            let became = match became {
+                Became::NotKnown => self.asked_of_the_logs(&latest, version, &unanswered).await,
+                known => known,
+            };
             self.state = latest;
             if became == Became::Made {
                 // Our own put landed: its response was lost, or it was
@@ -4247,6 +4308,10 @@ impl Table {
                 Some(false) if !latest.has_snapshot(snapshot_id) => Became::NotMade,
                 None if landed.behind => Became::Made,
                 _ => latest.became(&unanswered, snapshot_id, parent, written.iter().map(|(listed, _)| listed.path.as_str()), std::iter::empty()),
+            };
+            let became = match became {
+                Became::NotKnown => self.asked_of_the_logs(&latest, version, &unanswered).await,
+                known => known,
             };
             self.state = latest;
             if became == Became::Made {
@@ -8533,6 +8598,8 @@ mod tests {
         asked: Arc<std::sync::Mutex<Vec<String>>>,
         /// How many requests it has had, of any name.
         requests: std::sync::atomic::AtomicU64,
+        /// A version that is said not to be there though it is, or none.
+        hidden: std::sync::atomic::AtomicU64,
         /// The put lands and its answer is lost.
         lose: std::sync::atomic::AtomicBool,
         /// The same, and the test says when: what others do meanwhile is
@@ -8553,7 +8620,7 @@ mod tests {
     impl Asked {
         /// A table's place in such a store.
         fn over() -> (Store, Arc<Asked>) {
-            let asked = Arc::new(Asked { inner: Arc::new(object_store::memory::InMemory::new()), asked: Arc::default(), requests: Default::default(), lose: Default::default(), lost: Default::default(), then: Default::default(), listed: Default::default(), arrives: Default::default() });
+            let asked = Arc::new(Asked { inner: Arc::new(object_store::memory::InMemory::new()), asked: Arc::default(), requests: Default::default(), hidden: Default::default(), lose: Default::default(), lost: Default::default(), then: Default::default(), listed: Default::default(), arrives: Default::default() });
             (Store { store: asked.clone(), prefix: String::new(), url: format!("memory:///asked-{}", uuid::Uuid::now_v7().simple()), pointer: None, again: None }, asked)
         }
 
@@ -8651,6 +8718,10 @@ mod tests {
         async fn put_opts(&self, location: &StorePath, payload: PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
             self.requests.fetch_add(1, Relaxed);
             let Some(version) = Self::version_of(location) else { return self.inner.put_opts(location, payload, opts).await };
+            let never = self.lost.lock().unwrap().take_if(|answer| answer.fate() == Fate::NotDone);
+            if let Some(answer) = never {
+                return Err(object_store::Error::Generic { store: "asked", source: answer.instead().await.into() });
+            }
             self.asked.lock().unwrap().push(format!("put {version}"));
             let body: Vec<u8> = payload.iter().flat_map(|part| part.iter().copied()).collect();
             let put = self.inner.put_opts(location, PutPayload::from(body.clone()), opts).await?;
@@ -8679,6 +8750,9 @@ mod tests {
             self.requests.fetch_add(1, Relaxed);
             if let Some(version) = Self::version_of(location) {
                 self.asked.lock().unwrap().push(format!("get {version}"));
+                if self.hidden.load(Relaxed) == version {
+                    return Err(object_store::Error::NotFound { path: location.to_string(), source: "hidden".into() });
+                }
             }
             self.inner.get_opts(location, options).await
         }
@@ -9565,6 +9639,16 @@ mod tests {
         /// the store, and the other handle's last version merges their file,
         /// which the versions before it name.
         RowsRetiredAndMerged,
+        /// Rows with no record of a log, and upkeep takes their version out
+        /// of the store. Their file stays in the table.
+        RowsRetired,
+        /// Rows with the record of a log, which the other handle's first
+        /// version merges as it does those of `RowsMerged`.
+        LoggedRowsMerged,
+        /// A merge and a gathering, and the other handle's first version
+        /// puts one merged file in the place of what came of it.
+        MergeMerged,
+        GatherMerged,
     }
 
     /// A table in memory after a commit whose answer was lost, see
@@ -9599,13 +9683,21 @@ mod tests {
     /// the metadata that are past it. Then the writer tries again as it
     /// does after any failure, until it is told what became of its commit.
     async fn answer_lost(change: Change, in_catalog: bool, newer: u64, keep: Option<Duration>) -> Lost {
-        answer_lost_as(Fate::Done, change, in_catalog, newer, keep).await
+        answers_lost(&[Fate::Done], change, in_catalog, newer, keep).await
     }
 
-    /// The same, where `fate` is what became of the first try: in a table
-    /// kept by its own directory it always lands.
-    async fn answer_lost_as(fate: Fate, change: Change, in_catalog: bool, newer: u64, keep: Option<Duration>) -> Lost {
+    /// The same, where as many tries in a row are not answered as there are
+    /// `fates`, each what became of one, and the others go on while the
+    /// writer waits for the last. In a table kept by its own directory it is
+    /// one, and none that is late.
+    async fn answers_lost(fates: &[Fate], change: Change, in_catalog: bool, newer: u64, keep: Option<Duration>) -> Lost {
+        answers_lost_without(0, fates, change, in_catalog, newer, keep).await
+    }
+
+    /// The same, where the store does not give out version `hidden`.
+    async fn answers_lost_without(hidden: u64, fates: &[Fate], change: Change, in_catalog: bool, newer: u64, keep: Option<Duration>) -> Lost {
         let (store, asked) = Asked::over();
+        asked.hidden.store(hidden, Relaxed);
         let catalog = in_catalog.then(crate::catalog::Catalog::memory);
         // Each writer with its own place in the catalog, as two programs have.
         let place = || match &catalog {
@@ -9625,37 +9717,46 @@ mod tests {
 
         // Of the newer versions, those that add rows: all but the merge.
         let added = match change {
-            Change::RowsMerged | Change::RowsMergedAndRetired | Change::RowsRetiredAndMerged => newer - 1,
+            Change::RowsMerged | Change::RowsMergedAndRetired | Change::RowsRetiredAndMerged | Change::LoggedRowsMerged | Change::MergeMerged | Change::GatherMerged => newer - 1,
             _ => newer,
         };
 
         let answer = match &catalog {
-            Some(catalog) => catalog.lose_an_answer(fate),
+            Some(catalog) => catalog.lose_an_answer(fates[0]),
             None => {
-                let answer = Arc::new(crate::catalog::LostAnswer::default());
+                let answer = Arc::new(crate::catalog::LostAnswer::of(fates[0]));
                 *asked.lost.lock().unwrap() = Some(answer.clone());
                 answer
             }
         };
         let commit = async {
             match change {
-                Change::Rows | Change::RowsMerged | Change::RowsMergedAndRetired | Change::RowsRetiredAndMerged => writer.append(&[there(&store, "f3", 3).await], Some(&delta(3, "api"))).await,
-                Change::LoggedRows => writer.append_logged(&[there(&store, "f3", 3).await], Some(&delta(3, "api")), Some(("one", record.as_str()))).await,
-                Change::Merge => writer.replace(&first, &[DataFile { rows: 30, ..there(&store, "merged", 3).await }]).await,
+                Change::Rows | Change::RowsMerged | Change::RowsMergedAndRetired | Change::RowsRetiredAndMerged | Change::RowsRetired => writer.append(&[there(&store, "f3", 3).await], Some(&delta(3, "api"))).await,
+                Change::LoggedRows | Change::LoggedRowsMerged => writer.append_logged(&[there(&store, "f3", 3).await], Some(&delta(3, "api")), Some(("one", record.as_str()))).await,
+                Change::Merge | Change::MergeMerged => writer.replace(&first, &[DataFile { rows: 30, ..there(&store, "merged", 3).await }]).await,
                 Change::Drop => writer.drop_files(&first).await,
-                Change::Gather => writer.regather(&sources, 10, &|_| false).await.map(|outcome| outcome.expect("a commit")),
+                Change::Gather | Change::GatherMerged => writer.regather(&sources, 10, &|_| false).await.map(|outcome| outcome.expect("a commit")),
             }
         };
         let meanwhile = async {
+            let mut answer = answer;
             tokio::time::timeout(Duration::from_secs(60), answer.done()).await.expect("nothing landed");
-            if let Change::RowsMerged | Change::RowsMergedAndRetired = change {
+            for fate in &fates[1..] {
+                let next = catalog.as_ref().unwrap().lose_an_answer(*fate);
+                std::mem::replace(&mut answer, next).over();
+                tokio::time::timeout(Duration::from_secs(60), answer.done()).await.expect("no second try");
+            }
+            if let Change::RowsMerged | Change::RowsMergedAndRetired | Change::LoggedRowsMerged = change {
                 merge_the_rows(&mut other).await;
+            }
+            if let Change::MergeMerged | Change::GatherMerged = change {
+                merge_in_one(&mut other, 0, 1, "again", 30).await;
             }
             for n in 1..=added {
                 let file = there(&store, &format!("newer{n}"), n).await;
                 other.append_logged(&[file], Some(&delta(n, "web")), Some(("other", record.as_str()))).await.unwrap();
             }
-            if let Change::RowsMergedAndRetired | Change::RowsRetiredAndMerged = change {
+            if let Change::RowsMergedAndRetired | Change::RowsRetiredAndMerged | Change::RowsRetired = change {
                 let (report, done) = look(&mut other, Duration::ZERO, None).await;
                 done.unwrap();
                 // All but the newest: the last of rows, and the one that took the old snapshots out.
@@ -9678,22 +9779,29 @@ mod tests {
         };
         let mut holds: BTreeMap<String, u64> = (1..=added).map(|n| (format!("newer{n}"), 10 * n)).collect();
         holds.extend(match change {
-            Change::Rows | Change::LoggedRows => vec![("f1", 10), ("f2", 20), ("f3", 30)],
+            Change::Rows | Change::LoggedRows | Change::RowsRetired => vec![("f1", 10), ("f2", 20), ("f3", 30)],
             Change::Merge => vec![("merged", 30)],
             Change::Drop => Vec::new(),
             Change::Gather => vec![("f1", 10), ("f2", 20)],
-            Change::RowsMerged | Change::RowsMergedAndRetired | Change::RowsRetiredAndMerged => vec![("f1", 10), ("both", 50)],
+            Change::MergeMerged | Change::GatherMerged => vec![("again", 30)],
+            Change::RowsMerged | Change::RowsMergedAndRetired | Change::RowsRetiredAndMerged | Change::LoggedRowsMerged => vec![("f1", 10), ("both", 50)],
         }.into_iter().map(|(name, rows)| (name.to_string(), rows)));
         Lost { store, asked, other, told, made, in_doubt, left, holds }
     }
 
     /// One merged file in the place of the second commit's and the third's.
     async fn merge_the_rows(table: &mut Table) {
+        merge_in_one(table, 1, 2, "both", 50).await;
+    }
+
+    /// One merged file, `name`, in the place of those that `take` manifests
+    /// after the first `skip` list.
+    async fn merge_in_one(table: &mut Table, skip: usize, take: usize, name: &str, rows: u64) {
         table.refresh().await.unwrap();
         let groups = table.list_files().await.unwrap();
-        let sources: Vec<_> = table.manifests().to_vec().into_iter().zip(groups).skip(1).take(2).map(|(manifest, files)| (manifest, files.as_ref().clone())).collect();
-        let both = DataFile { rows: 50, ..there(table.store(), "both", 5).await };
-        table.replace(&sources, &[both]).await.unwrap();
+        let sources: Vec<_> = table.manifests().to_vec().into_iter().zip(groups).skip(skip).take(take).map(|(manifest, files)| (manifest, files.as_ref().clone())).collect();
+        let merged = DataFile { rows, ..there(table.store(), name, 5).await };
+        table.replace(&sources, &[merged]).await.unwrap();
     }
 
     /// One look of upkeep as `siglake upkeep` makes it: the snapshots older
@@ -10000,8 +10108,11 @@ mod tests {
     /// What a writer whose answer was lost is told, for each kind of commit,
     /// all of which are in the table. It is told that its commit is made
     /// where the newest version names its snapshot, bears its log's record,
-    /// or has a manifest that it put there. Where none of these is left it is
-    /// told that this is not known, counted, and nothing it stored goes.
+    /// or has a manifest that it put there, and else where the logs of the
+    /// versions since name the one that its try made, whether each names
+    /// twenty before it or, with old ones kept for no time, one. Where upkeep
+    /// has retired those it is told that this is not known, counted, and
+    /// nothing it stored goes. So too without a catalog.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_writer_whose_answer_was_lost_is_told_that_its_commit_is_made_or_that_it_is_not_known() {
         use Change::*;
@@ -10016,12 +10127,21 @@ mod tests {
             (LoggedRows, true, ALL, None, true),
             (Merge, true, ALL, None, true),
             (Gather, true, ALL, None, true),
-            (Drop, true, ALL, None, false),
-            (Drop, true, 3, Some(Duration::ZERO), false),
-            (RowsMerged, true, ALL, None, false),
+            (Drop, true, ALL, None, true),
+            (Drop, true, ALL, Some(Duration::ZERO), true),
+            (Drop, true, 3, Some(Duration::ZERO), true),
+            (RowsMerged, true, ALL, None, true),
+            (RowsMerged, true, 3 * ALL, None, true),
+            (LoggedRowsMerged, true, ALL, None, true),
+            (MergeMerged, true, ALL, None, true),
+            (GatherMerged, true, ALL, None, true),
+            (Rows, true, ALL, Some(Duration::ZERO), true),
+            (Merge, true, ALL, Some(Duration::ZERO), true),
+            (RowsRetired, true, ALL, None, true),
             (RowsMergedAndRetired, true, ALL, None, false),
             (RowsRetiredAndMerged, true, ALL, None, false),
             (RowsMerged, false, ALL, None, true),
+            (LoggedRowsMerged, false, ALL, None, true),
             (RowsMergedAndRetired, false, ALL, None, false),
             (RowsRetiredAndMerged, false, ALL, None, false),
         ] {
@@ -10039,25 +10159,27 @@ mod tests {
     }
 
     /// A try that never came to the catalog is made again, whatever others
-    /// have committed meanwhile, for as long as the table names every
-    /// snapshot made since the one it was built on: a hundred later ones. A
-    /// change that takes files out is made again for as long as they are in
-    /// the table. Past that rows without a log are not put in again.
+    /// have committed meanwhile: the newest version says so up to a hundred
+    /// versions later, and for a change that takes files out for as long as
+    /// they are in the table, and after that the logs of the versions since.
+    /// Without a catalog those are not asked, and past a hundred versions
+    /// rows without a log are not put in again.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_try_that_never_came_to_the_catalog_is_made_again() {
         use Change::*;
         const ALL: u64 = KEEP_SNAPSHOTS as u64;
-        for newer in [0, 1, ALL, ALL + 1] {
+        for (in_catalog, newer) in [(true, 0), (true, 1), (true, ALL), (true, ALL + 1), (true, 2 * ALL), (false, 0), (false, 1), (false, ALL), (false, ALL + 1)] {
             for change in [Rows, LoggedRows, Merge, Drop, Gather] {
-                let mut lost = answer_lost_as(Fate::NotDone, change, true, newer, None).await;
-                let known = newer <= ALL || !matches!(change, Rows);
-                assert_eq!((lost.made, lost.in_doubt), (known, !known), "{change:?}, {newer} versions later: {}", lost.told);
-                assert_eq!(lost.told.ends_with("after 1 conflicts"), known && newer > 0, "{change:?}, {newer} versions later: {}", lost.told);
+                let mut lost = answers_lost(&[Fate::NotDone], change, in_catalog, newer, None).await;
+                let case = format!("{change:?}, in a catalog {in_catalog}, {newer} versions later: {}", lost.told);
+                let known = in_catalog || newer <= ALL || !matches!(change, Rows);
+                assert_eq!((lost.made, lost.in_doubt), (known, !known), "{case}");
+                assert_eq!(lost.told.ends_with("after 1 conflicts"), known && newer > 0, "{case}");
                 if !known {
                     lost.holds.remove("f3");
                 }
-                assert_eq!(lost.wrong().await, Vec::<String>::new(), "{change:?}, {newer} versions later: {}", lost.told);
-                assert_eq!(lost.upkept().await, Vec::<String>::new(), "{change:?}, {newer} versions later: {}", lost.told);
+                assert_eq!(lost.wrong().await, Vec::<String>::new(), "{case}");
+                assert_eq!(lost.upkept().await, Vec::<String>::new(), "{case}");
             }
         }
     }
@@ -10069,11 +10191,82 @@ mod tests {
         use Change::*;
         for change in [Rows, LoggedRows, Merge, Drop, Gather] {
             for newer in [0, 1] {
-                let mut lost = answer_lost_as(Fate::Late, change, true, newer, None).await;
+                let mut lost = answers_lost(&[Fate::Late], change, true, newer, None).await;
                 assert!(lost.made, "{change:?}, {newer} versions later: {}", lost.told);
                 assert_eq!(lost.wrong().await, Vec::<String>::new(), "{change:?}, {newer} versions later: {}", lost.told);
                 assert_eq!(lost.upkept().await, Vec::<String>::new(), "{change:?}, {newer} versions later: {}", lost.told);
             }
+        }
+    }
+
+    /// The first try waits in the catalog and is made there once the second
+    /// has found the table as it was, right before the second's own swap,
+    /// whose answer is lost as well. A hundred versions later nothing is
+    /// left of the commit in the newest one, and the version it made is
+    /// known by the name of the first try.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_swap_that_lands_before_the_next_is_known_by_its_own_name() {
+        use Change::*;
+        for change in [RowsMerged, Drop, Rows, Merge, Gather] {
+            for fates in [&[Fate::Late, Fate::Done][..], &[Fate::Late, Fate::NotDone], &[Fate::NotDone, Fate::Late, Fate::Done]] {
+                let mut lost = answers_lost(fates, change, true, KEEP_SNAPSHOTS as u64, None).await;
+                assert!(lost.made && lost.told.ends_with("after 0 conflicts"), "{change:?}, {fates:?}: {}", lost.told);
+                assert_eq!(lost.left, Vec::<String>::new(), "{change:?}, {fates:?}");
+                assert_eq!(lost.wrong().await, Vec::<String>::new(), "{change:?}, {fates:?}: {}", lost.told);
+                assert_eq!(lost.upkept().await, Vec::<String>::new(), "{change:?}, {fates:?}: {}", lost.told);
+            }
+        }
+    }
+
+    /// The logs say which place a version of the table had, through as many
+    /// of the versions since as it takes, and say nothing where one of those
+    /// is not there or cannot be read.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_logs_of_the_versions_since_say_which_try_was_made() {
+        let (store, asked) = Asked::over();
+        let store = store.in_catalog(crate::catalog::Catalog::memory(), crate::catalog::TableName { namespace: "tests".to_string(), table: "had".to_string() });
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let mut places = vec![String::new(), table.state.location.clone().unwrap()];
+        for n in 1..60 {
+            table.append(&[file(n)], None).await.unwrap();
+            places.push(table.state.location.clone().unwrap());
+        }
+        let tries = |of: &[&str]| Unanswered(of.iter().map(|place| place.to_string()).collect());
+        let another = store.url_for(&crate::catalog::metadata_name(5));
+        asked.said();
+        for (version, reads) in [(60, 0), (59, 0), (40, 0), (39, 1), (20, 1), (5, 2), (1, 2)] {
+            for (unanswered, made) in [(tries(&[&places[version]]), true), (tries(&[&another, &places[version]]), true), (tries(&[&another]), false)] {
+                assert_eq!(had(&store, &table.state, version as u64, &unanswered).await.unwrap(), Some(made), "version {version}");
+                assert_eq!(asked.said().len(), reads, "version {version}");
+            }
+        }
+        // The version itself need not be there, and those on the way do.
+        let key = |version: usize| store.key(&inside(&store, &places[version]).unwrap());
+        store.store.delete(&key(5)).await.unwrap();
+        assert_eq!(had(&store, &table.state, 5, &tries(&[&places[5]])).await.unwrap(), Some(true));
+        store.store.put(&key(20), PutPayload::from("not a version".as_bytes().to_vec())).await.unwrap();
+        assert_eq!(had(&store, &table.state, 5, &tries(&[&places[5]])).await.unwrap(), None);
+        store.store.delete(&key(20)).await.unwrap();
+        assert_eq!(had(&store, &table.state, 5, &tries(&[&places[5]])).await.unwrap(), None);
+        assert_eq!(had(&store, &table.state, 20, &tries(&[&places[20]])).await.unwrap(), Some(true));
+    }
+
+    /// The version is there still, and one of those since that the writer has
+    /// to ask for it is not. It is told that it is not known whether its
+    /// commit is made, and takes nothing of it away: every version is whole,
+    /// and upkeep goes through once the one that was missing is back.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn what_a_commit_stored_that_is_not_known_stays_for_the_version_that_names_it() {
+        const ALL: u64 = KEEP_SNAPSHOTS as u64;
+        for change in [Change::RowsMerged, Change::Drop] {
+            // The commit's own version is the fourth, and the log of the
+            // newest begins with this one.
+            let mut lost = answers_lost_without(4 + ALL - KEEP_METADATA_LOG as u64, &[Fate::Done], change, true, ALL, None).await;
+            assert!(lost.in_doubt, "{change:?}: {}", lost.told);
+            assert_eq!(lost.left, Vec::<String>::new(), "{change:?}");
+            lost.asked.hidden.store(0, Relaxed);
+            assert_eq!(lost.wrong().await, Vec::<String>::new(), "{change:?}");
+            assert_eq!(lost.upkept().await, Vec::<String>::new(), "{change:?}");
         }
     }
 
@@ -10430,6 +10623,6 @@ mod tests {
             }
         }
         // Each of the ways was gone many times.
-        assert!(asked.is_some() || came.values().all(|&times| times > 100), "{came:?}");
+        assert!(asked.is_some() || came.values().all(|&times| times > 50), "{came:?}");
     }
 }

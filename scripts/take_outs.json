@@ -3107,7 +3107,7 @@
   {
     "name": "what-rows-that-may-be-in-the-table-stored-stays",
     "file": "src/iceberg.rs",
-    "by": "core: a_writer_whose_answer_was_lost_is_told_that_its_commit_is_made_or_that_it_is_not_known",
+    "by": "core: what_a_commit_stored_that_is_not_known_stays_for_the_version_that_names_it",
     "old": [
       "                discard_attempts(&self.store, snapshot_id, conflicts, &tag).await;",
       "                self.looks = LOOKS_AFTER_ANOTHER;",
@@ -3122,7 +3122,7 @@
   {
     "name": "what-a-change-that-may-be-in-the-table-stored-stays",
     "file": "src/iceberg.rs",
-    "by": "core: upkeep_goes_on_after_a_drop_and_a_gathering_whose_answer_was_lost_for_a_hundred_versions",
+    "by": "core: what_a_commit_stored_that_is_not_known_stays_for_the_version_that_names_it",
     "old": [
       "                discard_attempts(&self.store, snapshot_id, conflicts, &tag).await;",
       "                self.looks = LOOKS_AFTER_ANOTHER;",
@@ -3201,5 +3201,40 @@
       "            if known || rows > 0 {",
       "                metrics.commits"
     ]
+  },
+  {
+    "name": "a-commit-is-not-looked-for-in-the-logs-of-the-versions-since",
+    "file": "src/iceberg.rs",
+    "by": "core: a_writer_whose_answer_was_lost_is_told_that_its_commit_is_made_or_that_it_is_not_known a_try_that_never_came_to_the_catalog_is_made_again merges_and_a_fold_put_in_together",
+    "old": "let Some(place) = newest.location.clone().filter(|_| store.pointer.is_some()) else { return Ok(None) };",
+    "new": "let Some(place) = newest.location.clone().filter(|_| false) else { return Ok(None) };"
+  },
+  {
+    "name": "a-commit-is-looked-for-in-the-newest-versions-log-alone",
+    "file": "src/iceberg.rs",
+    "by": "core: a_writer_whose_answer_was_lost_is_told_that_its_commit_is_made_or_that_it_is_not_known",
+    "old": "filter(|(from, _)| version < *from && *from < reached) else { return Ok(None) };",
+    "new": "filter(|(from, _)| version < *from && *from < reached && reached == 0) else { return Ok(None) };"
+  },
+  {
+    "name": "of-the-tries-not-answered-the-last-alone-is-remembered",
+    "file": "src/iceberg.rs",
+    "by": "core: a_swap_that_lands_before_the_next_is_known_by_its_own_name",
+    "old": "        unanswered.0.push(location.clone());",
+    "new": "        unanswered.0 = vec![location.clone()];"
+  },
+  {
+    "name": "a-merge-of-which-it-is-not-known-is-said-to-be-tried-again",
+    "file": "src/merger.rs",
+    "by": "core: merges_and_a_fold_put_in_together",
+    "old": "    if err.is::<crate::iceberg::NotKnown>() {",
+    "new": "    if false && err.is::<crate::iceberg::NotKnown>() {"
+  },
+  {
+    "name": "a-commit-the-logs-say-nothing-of-is-not-taken-for-one-that-was-not-made",
+    "file": "src/iceberg.rs",
+    "by": "core: a_writer_whose_answer_was_lost_is_told_that_its_commit_is_made_or_that_it_is_not_known a_server_without_a_log_goes_on",
+    "old": "                Ok(None) => return Became::NotKnown,",
+    "new": "                Ok(None) => return Became::NotMade,"
   }
 ]

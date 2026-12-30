@@ -1680,6 +1680,100 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Three merges of old files and a fold go to the table in one change,
+    /// and the answer to it is lost. Another writer commits a hundred times
+    /// before the merger is told that much. Where the change was made each
+    /// of the four is made, once, and where it never came to the catalog it
+    /// is made again. Where the other writer has dropped it all and upkeep
+    /// has retired its version, that is not known: the four are said to have
+    /// failed, and none of their rows is in the table again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn merges_and_a_fold_put_in_together_are_settled_when_their_answer_is_lost_for_a_hundred_versions() {
+        use crate::catalog::{Catalog, Fate, TableName};
+        const HERE: i64 = 20_000 * DAY_NS;
+        for (fate, retired) in [(Fate::Done, false), (Fate::NotDone, false), (Fate::Done, true)] {
+            let case = format!("{fate:?}, retired {retired}");
+            let ((dir, store), how, catalog) = (a_store(), how(), Catalog::memory());
+            let one = || store.clone().in_catalog(catalog.clone(), TableName { namespace: "tests".to_string(), table: "together".to_string() });
+            let options = || TableOptions { index: Some(how.index), ..TableOptions::default() };
+            let mut table = Table::open_or_create(one(), options()).await.unwrap();
+            for n in 0..10i64 {
+                let file = stored_file(&store, &how, &format!("ab12-{n:02}-000000"), &batch(n as usize * 450, 450)).await.0;
+                let from = if n < 9 { HERE + n * 1_000_000_000 } else { HERE + 100 * DAY_NS };
+                table.append(&[DataFile { min_ts_ns: from, max_ts_ns: from + 999, ..file }], None).await.unwrap();
+            }
+            for n in 0..2 {
+                let file = stored_file(&store, &how, &format!("late-ab12-{n:02}-000000"), &batch(n * 1_010, 1_010)).await.0;
+                table.append(&[file], None).await.unwrap();
+            }
+            let policy = Policy { target_rows: 100, old_target_rows: 1000, old_after_ns: DAY_NS, fold_late: true, ..Policy::default() };
+            let cfg = MergeConfig { policy, jobs: 1, old_jobs: 4, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: Some(how.clone()) };
+            let metrics = Arc::new(Metrics::default());
+            let mut merger = Merger::new(cfg, one(), Shape::Otel, false, metrics.clone(), None);
+            // As a compactor makes them, all that is due at once.
+            merger.take(crate::merger::Scope::All, 1 << 40);
+            merger.keeps(true);
+            let begun = Instant::now();
+            merger.plan(&mut table).await;
+            while merger.done_rx.len() < 4 {
+                assert!(begun.elapsed() < Duration::from_secs(60), "{case}: {} of the four have ended: {:?}", merger.done_rx.len(), merger.told);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let mut other = Table::open(one(), options()).await.unwrap().unwrap();
+            let first = merger.done_rx.recv_async().await.unwrap();
+            let answer = catalog.lose_an_answer(fate);
+            let small = |n: i64| DataFile { path: store.url_for(&format!("data/cd34-{n:03}-000000.parquet")), size: 4096, rows: 1, min_ts_ns: HERE + 100 * DAY_NS, max_ts_ns: HERE + 100 * DAY_NS + 999, sorted: true, day: None, stats: None, index: None, index_blob: None };
+            let meanwhile = async {
+                answer.done().await;
+                if retired {
+                    other.refresh().await.unwrap();
+                    let groups = other.list_files().await.unwrap();
+                    let all: Vec<_> = other.manifests().to_vec().into_iter().zip(groups).filter(|(_, files)| !files.is_empty()).map(|(manifest, files)| (manifest, files.as_ref().clone())).collect();
+                    other.drop_files(&all).await.unwrap();
+                }
+                for n in 0..100 {
+                    let file = small(n);
+                    store.store.put(&store.key(&format!("data/cd34-{n:03}-000000.parquet")), vec![0u8; file.size as usize].into()).await.unwrap();
+                    other.append(&[file], None).await.unwrap();
+                }
+                if retired {
+                    retire(&mut other).await;
+                }
+                answer.over();
+            };
+            tokio::join!(merger.settle(&mut table, Some(first)), meanwhile);
+            let made = [&metrics.old_merges, &metrics.folds, &metrics.merge_commits, &metrics.merge_failures].map(|count| count.load(Relaxed));
+            let mut files: Vec<(String, u64)> = table.list_files().await.unwrap().iter().flat_map(|files| files.iter().map(|file| (file.path.rsplit('/').next().unwrap().to_string(), file.rows)).collect::<Vec<_>>()).filter(|(name, _)| !name.starts_with("cd34-")).collect();
+            files.sort();
+            if retired {
+                assert_eq!((made, files), ([0, 0, 0, 4], Vec::new()), "{case}: {:?}", merger.told);
+                assert!(merger.told.len() == 4 && merger.told.iter().all(|said| said.contains("as far as can be told, and is not made again as it was") && said.contains("may be in the table or not")), "{case}: {:?}", merger.told);
+            } else {
+                assert_eq!((made, merger.told.len()), ([3, 1, 1, 0], 0), "{case}: {:?}", merger.told);
+                // Every row once, and of the files they came in those two
+                // alone that were not due.
+                assert_eq!(files.iter().map(|(_, rows)| rows).sum::<u64>(), 10 * 450 + 2 * 1_010, "{case}: {files:?}");
+                let came_in: Vec<_> = files.iter().filter(|(name, _)| name.starts_with("ab12-") || name.starts_with("late-ab12-")).collect();
+                assert_eq!(came_in, [&("ab12-09-000000.parquet".to_string(), 450), &("late-ab12-01-000000.parquet".to_string(), 1_010)], "{case}: {files:?}");
+                retire(&mut other).await;
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// The old snapshots leave the metadata, and every version but the
+    /// newest the store, as upkeep does it with a keep of nought.
+    async fn retire(table: &mut Table) {
+        table.refresh().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        table.expire(crate::metrics::unix_ms() as i64).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let keep = crate::upkeep::UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: None, retention: None };
+        let mut report = crate::upkeep::Report::default();
+        crate::upkeep::run(table.store(), Shape::Otel, &keep, false, &mut report).await.unwrap();
+        assert_eq!(report.versions_retired, table.version() - 1);
+    }
+
     /// Late rows that are more in full than there is room for stay in the
     /// file they are in, and keep no others from their days.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

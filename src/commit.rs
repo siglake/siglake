@@ -692,12 +692,13 @@ mod tests {
     /// A server without a write-ahead log goes on where the answer to a
     /// commit of rows is lost and the table no longer says whether it was
     /// made: here another writer has merged them into another file, and
-    /// taken the old snapshots out of the metadata. The rows are not put in
-    /// again, are counted apart from those committed, and what comes after
-    /// them goes into the table.
+    /// upkeep has retired their version. The rows are not put in again, are
+    /// counted apart from those committed, and what comes after them goes
+    /// into the table.
     #[test]
     fn a_server_without_a_log_goes_on_after_rows_of_which_it_is_not_known_whether_they_are_in_the_table() {
         use crate::catalog::{Catalog, Fate, TableName};
+        use object_store::ObjectStoreExt;
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
         let catalog = Catalog::memory();
         let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: String::new(), url: "memory:///goes-on".to_string(), pointer: None, again: None };
@@ -743,6 +744,9 @@ mod tests {
             }
         };
         let held = runtime.block_on(async {
+            for name in ["before", "in-doubt", "merged", "others-1", "others-2"] {
+                store.store.put(&store.key(&format!("data/{name}.parquet")), vec![0u8; 4].into()).await.unwrap();
+            }
             send.send(stored("before", 10)).unwrap();
             committed(10).await;
             let answer = catalog.lose_an_answer(Fate::Done);
@@ -756,6 +760,14 @@ mod tests {
             for name in ["others-1", "others-2"] {
                 other.append(&[file(name, 1)], None).await.unwrap();
             }
+            // By the clock of the machine: the runtime's stands still.
+            std::thread::sleep(Duration::from_millis(20));
+            other.expire(unix_ms() as i64).await.unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            let keep = crate::upkeep::UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: None, retention: None };
+            let mut report = crate::upkeep::Report::default();
+            crate::upkeep::run(&place(), Shape::Otel, &keep, false, &mut report).await.unwrap();
+            assert_eq!(report.versions_retired, other.version() - 1);
             answer.over();
             send.send(stored("after", 40)).unwrap();
             committed(50).await;
