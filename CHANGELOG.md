@@ -273,11 +273,13 @@
   of a server that keeps its log are known by the log's entry in the table, as
   before; those of a server with `--no-wal` are let go of ("Moving from
   1.0.4").
-- **Upkeep goes on past an old version whose manifest list is gone**, so a
-  table in a catalog that has the first of those two faults mends itself, once
-  what keeps it is of this release. Upkeep failed at that version at every
-  look, and every version from there on stayed in the store. Now it says so
-  once (`upkeep: version ... has no manifest list in the store: ...`) and
+- **Upkeep goes on past an old version whose manifest list is gone, where that
+  version was a merge, a drop or a gathering.** A table in a catalog that the
+  first of those two faults left with such a version is mended by it, once what
+  keeps it is of this release. Rows that the fault put in twice stay twice, and
+  a table that it left unreadable stays so. Upkeep failed at that version at
+  every look, and every version from there on stayed in the store. Now it says
+  so once (`upkeep: version ... has no manifest list in the store: ...`) and
   counts it: the metadata of that version and of the one before it are taken
   away, and nothing that either named is deleted with them. What no later
   version names goes with the files that no version names, at the default a day
