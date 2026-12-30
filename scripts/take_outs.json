@@ -4282,5 +4282,12 @@
     "by": "core: where_no_other_connection_is_to_be_had_a_change_waits_on_the_one_there_is",
     "old": "tokio::time::timeout(CONNECT_WITHIN, connect(&url, Some(place)))",
     "new": "tokio::time::timeout(CONNECT_WITHIN * 3600, connect(&url, Some(place)))"
+  },
+  {
+    "name": "what-was-said-of-a-merge-that-has-ended-ends-the-next",
+    "file": "src/merger.rs",
+    "by": "core: a_merge_is_not_ended_for_what_was_said_of_the_one_before_it",
+    "old": "said.retain(|path| busy.contains(path));",
+    "new": "let _ = (&said, busy);"
   }
 ]

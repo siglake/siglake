@@ -1038,8 +1038,17 @@ impl Merger {
     /// does not name may have come after it. `table` holds one where its
     /// catalog is read from a copy that is behind what was written. A commit
     /// that has gone from a version is in none of those after it, so what the
-    /// newest said stands meanwhile.
+    /// newest said stands meanwhile, of the merges it was said of. Once those
+    /// have ended it is forgotten, whatever the version: a table that is back
+    /// at one that names the commit still, as after its catalog was put back,
+    /// may plan a merge of it again, which would end as it begins, be planned
+    /// again without a wait, and so on.
     fn look_at_those_under_way(&mut self, table: &Table) {
+        let busy = &self.busy;
+        self.gone.send_if_modified(|said| {
+            said.retain(|path| busy.contains(path));
+            false
+        });
         if table.version() < self.looked_at {
             return;
         }
@@ -3028,6 +3037,38 @@ mod tests {
         watched.answers.send_replace(true);
         merger.drain_all(&mut table).await;
         assert_eq!([&metrics.old_merges, &metrics.merge_failures, &metrics.merges_overtaken].map(|count| count.load(Relaxed)), [1, 0, 0], "{:?}", merger.told);
+    }
+
+    /// A merge is ended for a commit that another writer took, and then the
+    /// table is at a version from before that, where the commit stands. What
+    /// was said of the merge that has ended is not said of the next one of the
+    /// same commits: that is under way until a look at a version that does not
+    /// name them all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_is_not_ended_for_what_was_said_of_the_one_before_it() {
+        let (store, watched) = crate::stops::Watched::over(&in_memory("said-of-another"));
+        let (mut table, cfg) = crate::merge::tests::old_files(&store, 1).await;
+        let mut before = Table::open(store.clone(), crate::iceberg::TableOptions::default()).await.unwrap().unwrap();
+        let metrics = Arc::new(Metrics::default());
+        let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+        merger.take(Scope::All, 1 << 40);
+        merger.keeps(true);
+        watched.answers.send_replace(false);
+        merger.plan(&mut table).await;
+        assert_eq!(merger.old_under_way, 1);
+        crate::merge::tests::written_again_by_another(&store, &["ab-00-000001.parquet"]).await;
+        assert!(table.refresh().await.unwrap() && table.version() > before.version());
+        for overtaken in [1, 2] {
+            merger.settle(&mut table, None).await;
+            let ended = tokio::time::timeout(crate::stops::ENDS_WITHIN, merger.done_rx.recv_async()).await.expect("the merge goes on").unwrap();
+            assert!(ended.2.as_ref().is_err_and(|err| err.is::<Overtaken>()));
+            merger.settle(&mut table, Some(ended)).await;
+            assert_eq!((merger.old_under_way, metrics.merges_overtaken.load(Relaxed)), (0, overtaken));
+            // By the older version the same merge is due.
+            merger.plan(&mut before).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!((merger.old_under_way, merger.done_rx.len()), (1, 0), "the merges under way, and those of them that have ended");
+        }
     }
 
     /// What is counted once merges are in the table is counted of those that
