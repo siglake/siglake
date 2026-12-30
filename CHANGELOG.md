@@ -400,6 +400,75 @@
 
   The mend, in 1.0.5: a program does not go down to a lower version than the one
   it holds.
+- **Where `SIGLAKE_CATALOG` sends what is only read to a copy that lags, a
+  commit can delete its own list of manifests.** Let it name the database that
+  takes the writes, as "What it needs" in
+  [docs/running.md](docs/running.md#what-it-needs) asks: asked directly, the
+  database does not lead to this. It takes a commit that was made and whose
+  answer was lost, and a copy that half a second later or more still names the
+  version before. The program then takes its commit for not made, tries again,
+  finds it once the copy has caught up, and deletes what its earlier tries had
+  stored. Until that is mended no server or compactor can open the table
+  (`manifest list … is missing` or `table aggregates … are missing`), by the
+  code only the one whose commit it was, as a rule, can still commit to it, and
+  other engines cannot read it. No row is lost by it, in the tests and by the
+  code. Siglake's readers go on answering by the table's list of files, but not
+  with `--no-file-list`, nor for a table that has no such list (more than
+  200,000 files listed one by one). The program itself says only `commit of
+  metadata version … failed, and is tried again each half second`, as after any
+  lost answer. Where a copy is asked, take then, before anything is stopped, the
+  file that `siglake catalog where` prints, and see whether the `manifest-list`
+  of its current snapshot is in the store. If not, the table is in this state.
+  If it is, look again once `where` prints a later version than the one in that
+  line, as after the next commit of rows: by the code the list can still be
+  deleted until then, and no wait of some minutes is sure to be long enough.
+
+  **Copy two files to mend it, and until then stop none of the table's servers
+  and compactors.** Of each of the two that are missing the last try's is still
+  in the store, and holds the same. Its name is the missing one's, which the
+  error gives, but for the number after the snapshot's id: that is higher.
+  Where it is 1, and 0 in the missing one, copy
+  `metadata/snap-<id>-1-….avro` to `metadata/snap-<id>-0-….avro` and, where
+  there is one, `metadata/agg-<id>-1-….json` to `metadata/agg-<id>-0-….json`.
+  Copy both at once: an error names only the first that it misses. By the code
+  no program has to be stopped for it, and those that wait for the table go on
+  by themselves.
+
+  The next commit of rows or of a merge by the program whose commit it was
+  makes the table whole as well, but it may not come: a compactor can have no
+  merge due, and a server of several tables closes a table that no request has
+  named for five minutes, and then cannot open it again. Where it has come,
+  copy the two files all the same. Without them upkeep deletes nothing more of
+  the table, by the code from 32 to 42 minutes after the lost answer on, and
+  says so at every look: `version … names …, which is not in the store`. A
+  server counts that in `siglake_upkeep_failures`; `siglake upkeep` prints it
+  as `error` and ends with 0. **Do not go back to the version before**, though
+  step 3 of "When the catalog's database is put back" in
+  [docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back)
+  leads there: if the commit was one of rows, that takes them out of the table,
+  and no log has them any more.
+
+  It was seen in tests of the next release and of this one's code, with a
+  Postgres as the catalog and the old answers put in by the test: one could be
+  enough, after rows and after a merge, and the table was whole after the same
+  program's next commit, and after the two copies. A server of this release with
+  one table was then run so, each case once or twice. It lost the answer to a
+  commit of 3 rows after 12 and ran on, and its write-ahead log held the 3 no
+  longer. A reader started then answered 15, and one that found no list of files
+  did not answer. After the server's next commit both answered whole, and it
+  could be started again. After two such commits `siglake upkeep --keep-secs 0`
+  came to that version and said that the table is damaged; after the two copies
+  it went through, and both readers counted every row. Stopped before its next
+  commit, it ended at its start with the first of the two errors. After the two
+  copies it started, with all 15 rows. With the catalog put back to the version
+  before, and no copies, it started with 12: it was the going back that lost the
+  three. A server with `--tables-root` and one table, told to close it after 3
+  seconds without a request, did so after such an answer was lost, answered 503
+  to both later requests for it, and ran on. Neither a compactor nor a database
+  with a copy that lags was run so. By the code it can be worse where an older
+  answer can follow a newer one, as where reads go now to a copy and now to the
+  database itself: that program may then not be able to commit either, readers
+  may fail, and there may be nothing to copy that fits. The mend comes in 1.0.5.
 - **The rows of a commit that outlives its server.** A server that keeps its
   log and is killed while a commit of it waits in the catalog's database can
   leave that commit's rows in the table twice. The next start asks the table
