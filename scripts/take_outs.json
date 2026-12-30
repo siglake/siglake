@@ -3186,8 +3186,8 @@
     "name": "a-server-goes-on-after-rows-that-may-be-in-the-table",
     "file": "src/commit.rs",
     "by": "core: a_server_without_a_log_goes_on_after_rows_of_which_it_is_not_known_whether_they_are_in_the_table",
-    "old": "Err(err) if err.is::<NotKnown>() => {",
-    "new": "Err(err) if false && err.is::<NotKnown>() => {"
+    "old": "Err(err) if record.is_none() && err.is::<NotKnown>() => {",
+    "new": "Err(err) if false && record.is_none() && err.is::<NotKnown>() => {"
   },
   {
     "name": "rows-that-may-be-in-the-table-are-not-counted-as-committed",

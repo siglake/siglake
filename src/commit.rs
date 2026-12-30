@@ -507,7 +507,9 @@ pub fn spawn_committer(
                     // No log bears these rows, and whether they are in the
                     // table cannot be told. They are let go of as committed
                     // rows are, and counted apart ([`Metrics::rows_in_doubt`]).
-                    Err(err) if err.is::<NotKnown>() => {
+                    // Rows a log bears are never let go of so, whatever is
+                    // said of their commit: the log is what still has them.
+                    Err(err) if record.is_none() && err.is::<NotKnown>() => {
                         eprintln!("rows may be lost: {err:#}. The server goes on");
                         known = false;
                     }
