@@ -1933,7 +1933,8 @@ pub enum CatalogAction {
     /// database was put back. The file, and every file the version names,
     /// is seen to be in the store first. Where the catalog has the table at
     /// another version, kill every server and compactor of it before
-    /// (SIGKILL), and start every reader again after: what is committed on
+    /// (SIGKILL), but those that say that they go on once the catalog names
+    /// this version, and start every reader again after: what is committed on
     /// the version that the catalog names until then is out of the table,
     /// and a server that is told to stop first commits what its log holds.
     Point {
