@@ -9376,6 +9376,16 @@ mod tests {
         Drop,
         /// The first two commits' files are listed in one manifest.
         Gather,
+        /// Rows with no record of a log. The other handle's first version
+        /// puts one merged file in the place of theirs and the one before.
+        RowsMerged,
+        /// The same, and then upkeep takes their version out of the store,
+        /// and their file with it.
+        RowsMergedAndRetired,
+        /// Rows with no record of a log. Upkeep takes their version out of
+        /// the store, and the other handle's last version merges their file,
+        /// which the versions before it name.
+        RowsRetiredAndMerged,
     }
 
     /// A table in memory after a commit whose answer was lost, see
@@ -9421,8 +9431,13 @@ mod tests {
         other.keep_snapshots_for(keep);
         let first = first_two(&mut writer).await;
         let sources: Vec<ManifestRef> = first.iter().map(|(manifest, _)| manifest.clone()).collect();
-        let (rows, merged) = (there(&store, "f3", 3).await, DataFile { rows: 30, ..there(&store, "merged", 3).await });
         let record = format!("{}|0/1:1", now_ms());
+
+        // Of the newer versions, those that add rows: all but the merge.
+        let added = match change {
+            Change::RowsMerged | Change::RowsMergedAndRetired | Change::RowsRetiredAndMerged => newer - 1,
+            _ => newer,
+        };
 
         let answer = match &catalog {
             Some(catalog) => catalog.lose_an_answer(),
@@ -9434,18 +9449,30 @@ mod tests {
         };
         let commit = async {
             match change {
-                Change::Rows => writer.append(&[rows], Some(&delta(3, "api"))).await,
-                Change::LoggedRows => writer.append_logged(&[rows], Some(&delta(3, "api")), Some(("one", record.as_str()))).await,
-                Change::Merge => writer.replace(&first, &[merged]).await,
+                Change::Rows | Change::RowsMerged | Change::RowsMergedAndRetired | Change::RowsRetiredAndMerged => writer.append(&[there(&store, "f3", 3).await], Some(&delta(3, "api"))).await,
+                Change::LoggedRows => writer.append_logged(&[there(&store, "f3", 3).await], Some(&delta(3, "api")), Some(("one", record.as_str()))).await,
+                Change::Merge => writer.replace(&first, &[DataFile { rows: 30, ..there(&store, "merged", 3).await }]).await,
                 Change::Drop => writer.drop_files(&first).await,
                 Change::Gather => writer.regather(&sources, 10, &|_| false).await.map(|outcome| outcome.expect("a commit")),
             }
         };
         let meanwhile = async {
             tokio::time::timeout(Duration::from_secs(60), answer.done()).await.expect("nothing landed");
-            for n in 1..=newer {
+            if let Change::RowsMerged | Change::RowsMergedAndRetired = change {
+                merge_the_rows(&mut other).await;
+            }
+            for n in 1..=added {
                 let file = there(&store, &format!("newer{n}"), n).await;
                 other.append_logged(&[file], Some(&delta(n, "web")), Some(("other", record.as_str()))).await.unwrap();
+            }
+            if let Change::RowsMergedAndRetired | Change::RowsRetiredAndMerged = change {
+                let (report, done) = look(&mut other, Duration::ZERO, None).await;
+                done.unwrap();
+                // All but the newest: the last of rows, and the one that took the old snapshots out.
+                assert_eq!(report.versions_retired, other.version() - 1);
+            }
+            if let Change::RowsRetiredAndMerged = change {
+                merge_the_rows(&mut other).await;
             }
             answer.over();
         };
@@ -9454,14 +9481,41 @@ mod tests {
             Ok(outcome) => format!("it is made, as of version {}, after {} conflicts", outcome.version, outcome.conflicts),
             Err(err) => format!("it failed: {err:#}"),
         };
-        let mut holds: BTreeMap<String, u64> = (1..=newer).map(|n| (format!("newer{n}"), 10 * n)).collect();
+        let mut holds: BTreeMap<String, u64> = (1..=added).map(|n| (format!("newer{n}"), 10 * n)).collect();
         holds.extend(match change {
             Change::Rows | Change::LoggedRows => vec![("f1", 10), ("f2", 20), ("f3", 30)],
             Change::Merge => vec![("merged", 30)],
             Change::Drop => Vec::new(),
             Change::Gather => vec![("f1", 10), ("f2", 20)],
+            Change::RowsMerged | Change::RowsMergedAndRetired | Change::RowsRetiredAndMerged => vec![("f1", 10), ("both", 50)],
         }.into_iter().map(|(name, rows)| (name.to_string(), rows)));
         Lost { store, asked, other, told, holds }
+    }
+
+    /// One merged file in the place of the second commit's and the third's.
+    async fn merge_the_rows(table: &mut Table) {
+        table.refresh().await.unwrap();
+        let groups = table.list_files().await.unwrap();
+        let sources: Vec<_> = table.manifests().to_vec().into_iter().zip(groups).skip(1).take(2).map(|(manifest, files)| (manifest, files.as_ref().clone())).collect();
+        let both = DataFile { rows: 50, ..there(table.store(), "both", 5).await };
+        table.replace(&sources, &[both]).await.unwrap();
+    }
+
+    /// One look of upkeep as `siglake upkeep` makes it: the snapshots older
+    /// than `kept` leave the metadata, and then their versions the store,
+    /// and with `orphans_after` the files no version names.
+    async fn look(table: &mut Table, kept: Duration, orphans_after: Option<Duration>) -> (crate::upkeep::Report, Result<()>) {
+        // Versions made within one millisecond are dated one after another,
+        // ahead of the clock: until it is past the newest.
+        let past = |table: &Table| tokio::time::sleep(Duration::from_millis((table.state.i64_field("last-updated-ms") - now_ms()).max(0) as u64 + 20));
+        table.refresh().await.unwrap();
+        past(table).await;
+        table.expire(now_ms() - kept.as_millis() as i64).await.unwrap();
+        past(table).await;
+        let keep = crate::upkeep::UpkeepConfig { keep: kept, interval: Duration::ZERO, orphans_after, retention: None };
+        let mut report = crate::upkeep::Report::default();
+        let done = crate::upkeep::run(table.store(), Shape::Otel, &keep, false, &mut report).await;
+        (report, done)
     }
 
     impl Lost {
@@ -9470,7 +9524,16 @@ mod tests {
         /// a version still in the store names and that is not there.
         async fn wrong(&self) -> Vec<String> {
             let mut wrong = Vec::new();
-            let newest = read_snapshot_from_manifests(&self.store, Shape::Otel).await.unwrap().unwrap();
+            let newest = match read_snapshot_from_manifests(&self.store, Shape::Otel).await {
+                Ok(newest) => newest.unwrap(),
+                Err(err) => {
+                    wrong.push(format!("the newest version is not read by its manifests: {err:#}"));
+                    match read_snapshot(&self.store, Shape::Otel).await {
+                        Ok(newest) => newest.unwrap(),
+                        Err(err) => return [wrong, vec![format!("nor by its list of files: {err:#}")], self.gone().await].concat(),
+                    }
+                }
+            };
             let mut named: BTreeMap<String, u64> = BTreeMap::new();
             for file in &newest.files {
                 *named.entry(file.path.rsplit('/').next().unwrap().trim_end_matches(".parquet").to_string()).or_default() += 1;
@@ -9481,11 +9544,17 @@ mod tests {
                     wrong.push(format!("version {} names the file {name} {times} times", newest.version));
                 }
             }
-            wrong.extend(named.keys().map(|name| format!("version {} names the file {name}, which has left the table", newest.version)));
+            wrong.extend(named.iter().map(|(name, times)| format!("version {} names the file {name} {times} times, which has left the table", newest.version)));
             let (rows, committed) = (newest.files.iter().map(|file| file.rows).sum::<u64>(), self.holds.values().sum::<u64>());
             if (newest.rows, rows) != (committed, committed) {
                 wrong.push(format!("version {} says {} rows and its files hold {rows}, where {committed} were committed", newest.version, newest.rows));
             }
+            [wrong, self.gone().await].concat()
+        }
+
+        /// What a version in the store names that is not there.
+        async fn gone(&self) -> Vec<String> {
+            let mut wrong = Vec::new();
             for version in versions(&self.store).await.unwrap() {
                 let refs = version_refs(&self.store, Shape::Otel, version, true).await.unwrap().unwrap();
                 let mut gone = Vec::new();
@@ -9500,23 +9569,16 @@ mod tests {
             wrong
         }
 
-        /// Upkeep that keeps an old version for no time, as `siglake upkeep`
-        /// is told to: the old snapshots leave the metadata, and then their
-        /// versions the store. Two looks, and what is wrong after them.
+        /// Two looks of upkeep, and what is wrong after them.
         async fn upkept(&mut self) -> Vec<String> {
-            // Versions made within one millisecond are dated one after
-            // another, ahead of the clock: until it is past the newest.
-            let past = |table: &Table| tokio::time::sleep(Duration::from_millis((table.state.i64_field("last-updated-ms") - now_ms()).max(0) as u64 + 20));
-            self.other.refresh().await.unwrap();
-            past(&self.other).await;
-            self.other.expire(now_ms()).await.unwrap();
-            past(&self.other).await;
             let mut wrong = Vec::new();
-            let keep = crate::upkeep::UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: Some(Duration::ZERO), retention: None };
-            for look in ["first", "second"] {
-                let mut report = crate::upkeep::Report::default();
-                if let Err(err) = crate::upkeep::run(&self.store, Shape::Otel, &keep, false, &mut report).await {
-                    wrong.push(format!("the {look} look of upkeep retired {} versions and failed: {err:#}", report.versions_retired));
+            for which in ["first", "second"] {
+                let (report, done) = look(&mut self.other, Duration::ZERO, Some(Duration::ZERO)).await;
+                if let Err(err) = done {
+                    wrong.push(format!("the {which} look of upkeep retired {} versions and failed: {err:#}", report.versions_retired));
+                }
+                if report.files_in_doubt > 0 {
+                    wrong.push(format!("the {which} look of upkeep retired {} versions and left {} files in doubt", report.versions_retired, report.files_in_doubt));
                 }
             }
             let left = versions(&self.store).await.unwrap();
@@ -9526,12 +9588,32 @@ mod tests {
             wrong.extend(self.wrong().await);
             wrong
         }
+
+        /// What is in the store, by its names.
+        async fn names(&self) -> Vec<String> {
+            self.asked.inner.list(None).map(|object| object.unwrap().location.to_string()).collect().await
+        }
+
+        /// The metadata of `version` and of those before it is taken away by
+        /// hand, by the names in the store: how many files that was.
+        async fn taken_away_up_to(&self, version: u64) -> usize {
+            let names: Vec<String> = self.names().await.into_iter().filter(|name| crate::catalog::version_of(name).is_some_and(|of| of <= version)).collect();
+            for name in &names {
+                self.asked.inner.delete(&StorePath::from(name.as_str())).await.unwrap();
+            }
+            names.len()
+        }
     }
 
     /// The table is as it should be after each of `changes` whose answer was
     /// lost while `newer` versions were made, and with `upkeep` after that
     /// has run too.
     async fn known_again(changes: &[Change], in_catalog: bool, newer: u64, keep: Option<Duration>, upkeep: bool) {
+        let wrong = wrong_after(changes, in_catalog, newer, keep, upkeep).await;
+        assert!(wrong.is_empty(), "{wrong}");
+    }
+
+    async fn wrong_after(changes: &[Change], in_catalog: bool, newer: u64, keep: Option<Duration>, upkeep: bool) -> String {
         let mut wrong = String::new();
         for change in changes {
             let mut lost = answer_lost(*change, in_catalog, newer, keep).await;
@@ -9543,7 +9625,7 @@ mod tests {
                 wrong += &format!("\n{change:?}, {newer} versions later; the writer was told: {}\n  {}", lost.told, said.join("\n  "));
             }
         }
-        assert!(wrong.is_empty(), "{wrong}");
+        wrong
     }
 
     /// A commit's swap in the catalog lands and its answer is lost, and a
@@ -9615,15 +9697,119 @@ mod tests {
                 known_again(&changes, true, newer, None, upkeep).await;
             }
         }
+        for upkeep in [false, true] {
+            known_again(&[Change::RowsMerged], true, KEEP_SNAPSHOTS as u64 - 1, None, upkeep).await;
+        }
     }
 
     /// In a table kept by its own directory the second try finds its own
-    /// document at the version's name, however many versions follow it.
+    /// document at the version's name, however many versions follow it, for
+    /// as long as upkeep leaves that version in the store.
     #[tokio::test(flavor = "current_thread")]
     async fn without_a_catalog_a_commit_whose_answer_is_lost_is_known_by_its_version() {
-        let changes = [Change::Rows, Change::LoggedRows, Change::Merge, Change::Drop, Change::Gather];
+        let changes = [Change::Rows, Change::LoggedRows, Change::Merge, Change::Drop, Change::Gather, Change::RowsMerged];
         for upkeep in [false, true] {
             known_again(&changes, false, KEEP_SNAPSHOTS as u64, None, upkeep).await;
+        }
+    }
+
+    /// Upkeep goes on after a drop and a gathering so lost, as after a merge.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "known in 1.0.4, to be turned on with the mend: a commit in a catalog whose answer is lost is known by its snapshot alone, and is taken for another's once later versions no longer name that"]
+    async fn upkeep_goes_on_after_a_drop_and_a_gathering_whose_answer_was_lost_for_a_hundred_versions() {
+        known_again(&[Change::Drop, Change::Gather], true, KEEP_SNAPSHOTS as u64, None, true).await;
+    }
+
+    /// Rows without a log are in the table once where another writer has
+    /// merged their file before their own writer looks again: in the merged
+    /// file, and not in the first one beside it, whether that is still in
+    /// the store or upkeep has taken it out. And upkeep goes on.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "known in 1.0.4, to be turned on with the mend: a commit in a catalog whose answer is lost is known by its snapshot alone, and is taken for another's once later versions no longer name that"]
+    async fn rows_without_a_log_that_are_merged_while_their_answer_is_lost_are_in_the_table_once() {
+        let changes = [Change::RowsMerged, Change::RowsMergedAndRetired, Change::RowsRetiredAndMerged];
+        let newer = KEEP_SNAPSHOTS as u64;
+        let mut wrong = String::new();
+        for (when, upkeep) in [("before upkeep", false), ("after upkeep", true)] {
+            let said = wrong_after(&changes, true, newer, None, upkeep).await;
+            if !said.is_empty() {
+                wrong += &format!("\n{when}:{said}");
+            }
+        }
+        let mut lost = answer_lost(Change::RowsMerged, true, newer, None).await;
+        lost.upkept().await;
+        lost.taken_away_up_to(4).await;
+        let said = lost.upkept().await;
+        if !said.is_empty() {
+            wrong += &format!("\nafter upkeep, once the metadata up to version 4 is taken away by hand:\n  {}", said.join("\n  "));
+        }
+        assert!(wrong.is_empty(), "{wrong}");
+    }
+
+    /// So in a table kept by its own directory, where upkeep has retired the
+    /// version they were committed in: its name is free again, and says
+    /// nothing of them.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "known since 1.0.2, not mended yet: once upkeep has retired the version of a commit whose answer is lost, it is known by its snapshot alone, and is made again once later versions no longer name that"]
+    async fn without_a_catalog_rows_without_a_log_are_in_the_table_once_when_their_version_was_retired() {
+        known_again(&[Change::RowsMergedAndRetired, Change::RowsRetiredAndMerged], false, KEEP_SNAPSHOTS as u64, None, true).await;
+    }
+
+    /// Where upkeep stops at a version that is not the table's newest and
+    /// names what is gone, it goes on once the metadata of that version and
+    /// of those before it is taken away by hand, as the guide has it
+    /// ("Upkeep that deletes nothing"): at the first look, by the handle that
+    /// failed and by a new one, and with the table whole all the while.
+    #[tokio::test(flavor = "current_thread")]
+    async fn upkeep_goes_on_once_the_metadata_up_to_the_version_it_stops_at_is_taken_away() {
+        for change in [Change::Merge, Change::Drop, Change::Gather] {
+            for orphans_after in [None, Some(Duration::ZERO)] {
+                let mut lost = answer_lost(change, true, KEEP_SNAPSHOTS as u64, None).await;
+                // Left so by a commit that is not known again; where it is,
+                // its manifest list is taken away here.
+                versions(&lost.store).await.unwrap();
+                let refs = version_refs(&lost.store, Shape::Otel, 4, true).await.unwrap().unwrap();
+                for list in refs.objects.keys().filter(|name| name.starts_with("metadata/snap-")) {
+                    lost.asked.inner.delete(&lost.store.key(list)).await.unwrap();
+                }
+                let said = lost.upkept().await;
+                assert!(said[0].contains("retired 2 versions and failed: version 4 of") && said[1].contains("retired 0 versions and failed: version 4 of"), "{said:?}");
+                assert_eq!(lost.taken_away_up_to(4).await, 2);
+
+                // The versions after it name it in their metadata logs. While
+                // they are kept, a look finds nothing to do and nothing wrong.
+                let hour = Duration::from_secs(3600);
+                let (report, done) = look(&mut lost.other, hour, orphans_after.map(|_| hour)).await;
+                done.unwrap();
+                assert_eq!((report.versions_retired, report.orphans), (0, 0));
+                let newest = lost.other.version();
+                assert_eq!(versions(&lost.store).await.unwrap(), (5..=newest).collect::<Vec<u64>>());
+                assert_eq!(lost.wrong().await, Vec::<String>::new());
+
+                let (report, done) = look(&mut lost.other, Duration::ZERO, orphans_after).await;
+                done.unwrap();
+                assert_eq!((report.versions_retired, report.failed_deletes, report.files_in_doubt), (newest - 5, 0, 0));
+                assert_eq!(versions(&lost.store).await.unwrap(), [newest]);
+                assert_eq!(lost.wrong().await, Vec::<String>::new());
+
+                // What the versions taken away alone named goes as files no
+                // version names, where upkeep looks for those.
+                let refs = version_refs(&lost.store, Shape::Otel, newest, true).await.unwrap().unwrap();
+                let read = read_snapshot_from_manifests(&lost.store, Shape::Otel).await.unwrap().unwrap();
+                let list = format!("metadata/v{newest}.files.json.zst");
+                let named = |name: &str| refs.objects.contains_key(name) || read.files.iter().any(|file| file.path.ends_with(name)) || name == list || name == CURRENT_LIST || crate::catalog::version_of(name) == Some(newest);
+                let left: Vec<String> = lost.names().await.into_iter().filter(|name| !named(name)).collect();
+                assert_eq!(left.is_empty(), orphans_after.is_some(), "{left:?}");
+
+                // A new handle opens the table, adds to it and keeps it.
+                let mut anew = Table::open(lost.store.clone(), TableOptions::default()).await.unwrap().unwrap();
+                anew.append(&[there(&lost.store, "after", 7).await], Some(&delta(7, "api"))).await.unwrap();
+                lost.holds.insert("after".to_string(), 70);
+                let (_, done) = look(&mut anew, Duration::ZERO, orphans_after).await;
+                done.unwrap();
+                assert_eq!(versions(&lost.store).await.unwrap(), [anew.version()]);
+                assert_eq!(lost.wrong().await, Vec::<String>::new());
+            }
         }
     }
 }
