@@ -5518,8 +5518,8 @@
     "name": "a-new-table-is-left-out-by-the-command-of-the-line",
     "file": "src/iceberg.rs",
     "by": "core: another_table_that_was_made_in_its_place_is_not_called_a_catalog_put_back",
-    "old": " in docs/running.md first\");",
-    "new": " in docs/running.md first: siglake catalog point {table} {file}\");"
+    "old": " in docs/running.md\");",
+    "new": " in docs/running.md: siglake catalog point {table} {file}\");"
   },
   {
     "name": "the-file-of-a-new-table-is-read-at-every-try",

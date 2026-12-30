@@ -5806,7 +5806,8 @@ impl std::fmt::Display for SetBack {
         let Newest { version, rows, file } = held;
         if let Some(since) = since {
             let since = said_at((*since as i64).saturating_mul(1_000_000_000));
-            return write!(f, "the catalog at {catalog} names another table under the name {table}, which was made at {since}, after the one that this program has (version {version}, with {rows} rows). Nothing is committed to it and nothing is deleted, and what a server has taken since stays in its log, where it has one, and goes into the new table at its next start. If the new table is meant, end this program and start it again. If it is not, see \"When the catalog's database is put back\" in docs/running.md first");
+            let file = if file.is_empty() { String::new() } else { format!(", at {file}") };
+            return write!(f, "the catalog at {catalog} names another table under the name {table}, which was made at {since}, after the one that this program has (version {version}, with {rows} rows{file}). This program commits nothing to the new table and deletes nothing, and what a server has taken since stays in its log, where it has one, and goes into the new table at its next start. If the new table is meant, end this program and start it again. If it is not, leave this program running and have the old one back at once, since upkeep of the new table may delete the old one's files: see \"When the catalog's database is put back\" in docs/running.md");
         }
         write!(f, "the catalog at {catalog} names version {named} of the table {table}, ")?;
         match (had, apart) {
@@ -10243,7 +10244,7 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(5)).await;
         let mut anew = Table::open_or_create(store.clone(), TableOptions { over_old: true, ..TableOptions::default() }).await.unwrap();
         let made = said_at(anew.uuid().unwrap().get_timestamp().unwrap().to_unix().0 as i64 * 1_000_000_000);
-        let another = format!("the catalog at {} names another table under the name {name}, which was made at {made}, after the one that this program has (version 4, with 150 rows). Nothing is committed to it and nothing is deleted, and what a server has taken since stays in its log, where it has one, and goes into the new table at its next start. If the new table is meant, end this program and start it again. If it is not, see \"When the catalog's database is put back\" in docs/running.md first", catalog.place());
+        let another = format!("the catalog at {} names another table under the name {name}, which was made at {made}, after the one that this program has (version 4, with 150 rows, at {at}). This program commits nothing to the new table and deletes nothing, and what a server has taken since stays in its log, where it has one, and goes into the new table at its next start. If the new table is meant, end this program and start it again. If it is not, leave this program running and have the old one back at once, since upkeep of the new table may delete the old one's files: see \"When the catalog's database is put back\" in docs/running.md", catalog.place());
         let put_back = |named: &str, version: u64, file: &str| {
             let said = format!("the catalog at {} names version {named}: its database was put back to an earlier time, or a copy of it that lags answers. ", catalog.place());
             let way = format!(". To have it name version {version}, without what others have committed since to the one it names now: siglake catalog point {name} {file}. ");
@@ -10281,7 +10282,7 @@ pub(crate) mod tests {
         let second = first.iter().find(|file| of_the_new(file)).unwrap().clone();
         let (kept, away) = (dir.join(&second), dir.join("away"));
         assert!(catalog.swap(&name, Some(&old), &store.url_for(&second)).await.unwrap());
-        let another = another.replace("version 4, with 150 rows", "version 6, with 170 rows");
+        let another = another.replace(&format!("version 4, with 150 rows, at {at}"), &format!("version 6, with 170 rows, at {old}"));
         let put_back = put_back(&format!("2 of the table {name}, and this program has version 6, with 170 rows"), 6, &old);
         let long_ago = |table: &Table| table.behind.by_name.lock().unwrap().as_mut().unwrap().2 -= Behind::LIST_READ_EVERY;
         assert_eq!(said_set_back(table.refresh().await.err()), another);
@@ -10301,6 +10302,10 @@ pub(crate) mod tests {
         long_ago(&table);
         table.state.doc["table-uuid"] = json!("2cd22b57-5127-4198-92ba-e4e67c79821b");
         put_back(table.refresh().await.err());
+        // Where no file is known of the version held, none is said.
+        let held = Newest { version: 4, rows: 150, file: String::new() };
+        let line = SetBack { catalog: catalog.place(), table: name.to_string(), named: 1, apart: false, since: Some(0), held, had: true, start: false }.to_string();
+        assert!(line.contains("which was made at 1970-01-01T00:00:00Z, after the one that this program has (version 4, with 150 rows). This program"), "{line}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
