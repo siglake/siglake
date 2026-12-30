@@ -113,7 +113,14 @@ impl Claims {
     }
 
     /// Everything that is asked and claimed, but for the claims that are
-    /// anybody's: every claim in the answer is a wall, to be planned around.
+    /// anybody's, and for those of this start's own that it does not hold: the
+    /// answer to such a claim was lost, or it was let go of and the catalog
+    /// did not hear of it. Nobody merges those and nobody renews them, and
+    /// this start may claim them at once: planned around, they would be left
+    /// for as long as it runs. So it is not to be asked while this start
+    /// claims, whose claim is not held before its answer is there.
+    ///
+    /// Every claim in the answer is a wall, to be planned around.
     /// To be asked at every look, as it is by this that a claim comes to be
     /// anybody's. Where the catalog does not answer, no other could renew
     /// either, and how long a claim has stood begins anew.
@@ -124,11 +131,15 @@ impl Claims {
         let before = std::mem::take(&mut *run_out);
         let mut standing = answer?;
         let now = self.clock.now();
+        let held = self.held.lock().expect("the claims held");
         standing.claims.retain(|claim| {
-            if claim.left_ms > 0 || claim.by == self.by {
+            let commit = (claim.table.clone(), claim.manifest.clone());
+            if claim.by == self.by {
+                return held.commits.contains_key(&commit);
+            }
+            if claim.left_ms > 0 {
                 return true;
             }
-            let commit = (claim.table.clone(), claim.manifest.clone());
             let since = before.get(&commit).filter(|(was, _)| was.stood() == claim.stood()).map_or(now, |(_, since)| *since);
             run_out.insert(commit, (claim.clone(), since));
             began.saturating_sub(since) < STANDS
@@ -470,6 +481,26 @@ mod tests {
         .await;
     }
 
+    /// What a start has claimed and does not know of, as the answer was lost,
+    /// and what it let go of without the catalog's hearing of it, is a wall to
+    /// the others until it has run out, and none to the start itself: it may
+    /// be alone, and has it at once where it asks for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_a_start_does_not_know_it_has_claimed_is_no_wall_to_itself() {
+        Here::in_both(async |here: Arc<Here>| {
+            let (table, clock) = (fresh("said"), Turned::new());
+            let (a, b) = (start(&here, "a", &clock), start(&here, "b", &clock));
+            assert!(a.claim(&table, &task(&["m1", "m2"])).await.unwrap());
+            assert!(here.catalog.claim(&table, a.who(), &task(&["m3", "m4"]), &[], a.lease_ms()).await.unwrap());
+            a.held.lock().unwrap().commits.remove(&(table.clone(), "m2".to_string()));
+            let walls = async |of: &Arc<Claims>| commits(&of.look().await.unwrap(), &table);
+            assert_eq!((walls(&a).await, walls(&b).await), (names(&["m1"]), names(&["m1", "m2", "m3", "m4"])));
+            assert!(a.claim(&table, &task(&["m2", "m3"])).await.unwrap() && !b.claim(&table, &task(&["m4"])).await.unwrap());
+            assert_eq!(walls(&a).await, names(&["m1", "m2", "m3"]));
+        })
+        .await;
+    }
+
     /// The next of a sequence that a seed gives (splitmix64), below `most`.
     fn next(drawn: &mut u64, most: u64) -> u64 {
         *drawn = drawn.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -607,8 +638,12 @@ mod tests {
                             (commit.clone(), (*by, *until, since))
                         })
                         .collect();
-                    let theirs: Vec<Commit> = right.keys().filter(|commit| one.saw.get(*commit).is_none_or(|(_, _, since)| now - since < stands)).cloned().collect();
-                    assert_eq!(walls, theirs, "{said}");
+                    // Its own are walls where it knows of them, and the
+                    // others' but where it has seen them stand so for long.
+                    let own = |commit: &Commit| right[commit].0 == one.number;
+                    let is_wall = |commit: &&Commit| if own(commit) { one.has.contains(*commit) } else { one.saw.get(*commit).is_none_or(|(_, _, since)| now - since < stands) };
+                    assert_eq!(walls, right.keys().filter(is_wall).cloned().collect::<Vec<_>>(), "{said}");
+                    *met.entry("its own and no wall").or_default() += right.keys().filter(|commit| own(commit) && !is_wall(commit)).count();
                 }
                 16..=17 => {
                     let secs = 10 * (1 + next(&mut drawn, 6)) as i64;
@@ -667,7 +702,7 @@ mod tests {
             for seed in seeds {
                 turns_by_chance(&here, seed, turns, &mut met).await;
             }
-            for what in ["had", "had and not known", "refused", "taken from another", "came back short", "two at once"] {
+            for what in ["had", "had and not known", "its own and no wall", "refused", "taken from another", "came back short", "two at once"] {
                 assert!(met.get(what).is_some_and(|times| *times > 0), "{what}: {met:?}");
             }
         })
