@@ -309,8 +309,9 @@
   to be started again; that of another server that runs under this log's name,
   where both are to be stopped until each has a log of its own; or an older
   one, where the table was set back or a copy of the catalog's database was
-  asked. What to do is under "A server that stops at another record of its log"
-  in [docs/running.md](docs/running.md#what-to-watch).
+  asked. What to do is under "What to watch" in
+  [docs/running.md](docs/running.md#what-to-watch), at "A server that stops at
+  another record of its log".
 
   It was seen with the program itself and the catalog in a Postgres 17. With
   the bound, a server was killed while its commit waited for a lock, and was
@@ -421,12 +422,11 @@
   stopped at the record of another server under its log's name can still put
   rows in twice at its next start, which the other had committed before it, and
   so can the start of a server whose log directory was put back from an earlier
-  copy: by the code it was so in every release before. What to do is in the
-  guide under "The name of a log"
-  ([docs/running.md](docs/running.md#the-name-of-a-log)). Nor does a server
-  stop where another writer, with a clock thirty days ahead, has taken its
-  record out of the table meanwhile. And nothing takes out rows that are there
-  twice already.
+  copy: by the code it was so in every release before. What to do is under "The
+  name of a log" in [docs/running.md](docs/running.md#the-name-of-a-log). Nor
+  does a server stop where another writer, with a clock thirty days ahead, has
+  taken its record out of the table meanwhile. And nothing takes out rows that
+  are there twice already.
 - **A database that hangs as it commits**, and not on a lock, is not ended by
   the bound. By the code, and not tried: a server has up to two more
   connections there for each table that is open, and a compactor one more for

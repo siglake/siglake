@@ -291,8 +291,7 @@ Measured and supported today:
   been run.
 - What is acknowledged is in the table, for as long as the catalog's
   database keeps what it has answered: one that is put back to an earlier
-  state can take rows out again, though a program that sees it stops there and
-  says so
+  state can take rows out again, though a program that sees it commits nothing there and says so
   ([docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back)).
   A request sent again to the server that took it is there once: a server
   remembers what it took for ten minutes at the least, through a restart. Of

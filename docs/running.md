@@ -6929,8 +6929,11 @@ Before it:
    table under `<wal-dir>/tables/`. Two servers have the same one where the
    directory of the one was copied for the other, as with a volume or an image.
    Up to 1.0.4 both ran on. From 1.0.5 each ends itself after the other's next
-   commit. "A log's directory is for one server" under [The name of a
-   log](#the-name-of-a-log) says how to give one of them a log of its own.
+   commit. Before the move, stop both in order, see that neither log has a file
+   `.wal` left, and start one of the two on an empty `--wal-dir`. It does not
+   know then the requests that it took before. Where files are left, see "A
+   log's directory is for one server" under [The name of a
+   log](#the-name-of-a-log).
 2. **See that whatever starts the servers again does so after a status that is
    not 0**, and not only after a signal: where a server of 1.0.4 that could not
    go on ended itself by a signal, one of 1.0.5 ends with status 1. (A crash of
@@ -6990,7 +6993,9 @@ that keeps the table, then the other writers, and with them every job that runs
 
 To go back to 1.0.4 was not tried. By the code it reads what 1.0.5 has written,
 and has the faults again that the changelog names under it. Stop each server in
-order first, so that nothing is left in its log.
+order first, so that nothing is left in its log. Take `--make-over-old-files`,
+`--go-on-from-older-version` and `--wal-stop-at-another-record` out of its
+settings: 1.0.4 does not know them, and does not start with them.
 
 ## Moving to 1.0.3
 
