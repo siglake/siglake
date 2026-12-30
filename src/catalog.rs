@@ -1280,14 +1280,9 @@ impl Catalog {
     /// another than `table`.
     pub async fn another_at(&self, table: &TableName, place: &str) -> Result<Option<TableName>> {
         let place = place.trim_end_matches('/');
-        for namespace in self.namespaces().await? {
-            for (other, at) in self.tables(&namespace).await? {
-                if other != *table && location_of(&at).is_some_and(|at| at.trim_end_matches('/') == place) {
-                    return Ok(Some(other));
-                }
-            }
-        }
-        Ok(None)
+        // Two statements, however many the namespaces: each workspace is one.
+        let all = self.currents(&self.namespaces().await?).await?;
+        Ok(all.into_iter().find(|(other, at)| other != table && location_of(at).is_some_and(|at| at.trim_end_matches('/') == place)).map(|(other, _)| other))
     }
 
     /// Every table the catalog keeps, by namespace and then by name.

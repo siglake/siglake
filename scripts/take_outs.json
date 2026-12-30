@@ -4751,7 +4751,7 @@
     "file": "src/iceberg.rs",
     "by": "core: no_table_is_made_over_one_that_its_catalog_no_longer_has",
     "old": [
-      "                    if !over_old {",
+      "                    if !over_old || old.other.is_some() {",
       "                        return Err(old.into());",
       "                    }",
       ""
@@ -5121,8 +5121,8 @@
     "name": "a-table-is-made-over-one-that-has-another-name",
     "file": "src/iceberg.rs",
     "by": "core: no_table_is_made_over_one_that_its_catalog_has_under_another_name",
-    "old": "    if let Some(other) = pointer.catalog.another_at(&pointer.table, &store.url).await? {",
-    "new": "    if let Some(other) = None::<crate::catalog::TableName> {"
+    "old": "if !over_old || old.other.is_some() {",
+    "new": "if !over_old {"
   },
   {
     "name": "a-server-of-several-makes-every-lost-table-anew",
@@ -5193,5 +5193,12 @@
     "by": "core: a_command_that_is_named_for_a_table_says_its_root_its_name_and_its_kind",
     "old": "newest, told: told_of(&doc).unwrap_or_default() }",
     "new": "newest, told: told_of(&doc).filter(|_| false).unwrap_or_default() }"
+  },
+  {
+    "name": "a-table-that-has-another-name-is-said-to-be-lost",
+    "file": "src/iceberg.rs",
+    "by": "core: no_table_is_made_over_one_that_its_catalog_has_under_another_name requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none",
+    "old": "let other = pointer.catalog.another_at(&pointer.table, &store.url).await?;",
+    "new": "let other = pointer.catalog.another_at(&pointer.table, &store.url).await?.filter(|_| false);"
   }
 ]

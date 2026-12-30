@@ -2853,7 +2853,7 @@ impl Table {
                 // Another node made it while this one looked.
                 Lies::Made => continue,
                 Lies::Old(old, lists) => {
-                    if !over_old {
+                    if !over_old || old.other.is_some() {
                         return Err(old.into());
                     }
                     // A reader that finds a list of files by a version's number takes it for that version's.
@@ -3025,7 +3025,7 @@ impl Table {
             },
             false => None,
         };
-        NotInCatalog { catalog: pointer.catalog.place(), table: pointer.table.to_string(), url: store.url.clone(), held: Some(self.state.version), newest, told: None }.into()
+        NotInCatalog { catalog: pointer.catalog.place(), table: pointer.table.to_string(), url: store.url.clone(), held: Some(self.state.version), newest, told: None, other: None }.into()
     }
 
     /// The newest version of the table past the one this handle holds, when
@@ -5497,6 +5497,9 @@ pub struct NotInCatalog {
     /// What a command is told of such a table ([`told_of`]), where that is
     /// known.
     told: Option<String>,
+    /// The name that the catalog has the table under, where it has it under
+    /// another: then none of this name is made there, whoever says so.
+    other: Option<crate::catalog::TableName>,
 }
 
 /// What a command is told of the table that `doc` describes, which takes one
@@ -5644,7 +5647,10 @@ impl NotInCatalog {
 
 impl std::fmt::Display for NotInCatalog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let NotInCatalog { catalog, table, url, held, newest, told } = self;
+        let NotInCatalog { catalog, table, url, held, newest, told, other } = self;
+        if let Some(other) = other {
+            return write!(f, "the catalog at {catalog} has the table at {url} as {other}: no table {table} is made over it, with --make-over-old-files or without. If {other} is its name, say so: --catalog-table {other}, or SIGLAKE_CATALOG_TABLE={other} for a command without that setting. If it is to be {table} from now on, kill every program that writes it (SIGKILL) and then: siglake catalog where {other}; siglake catalog forget {other}; siglake catalog point {table} and the metadata_location that the first of them said");
+        }
         match held {
             Some(held) => write!(f, "the catalog at {catalog} no longer has the table {table}, which this program had at version {held}: nothing is committed to it. Its files are still at {url}")?,
             None => write!(f, "the catalog at {catalog} has no table {table}, and the files of one lie at {url}: no table is made over them, and nothing of them is deleted")?,
@@ -5829,16 +5835,16 @@ async fn lies_there(store: &Store) -> Result<Lies> {
     }
     // Two tables at one place delete each other's files, whoever says that
     // the second is to be made.
-    if let Some(other) = pointer.catalog.another_at(&pointer.table, &store.url).await? {
-        let (catalog, table) = (pointer.catalog.place(), &pointer.table);
-        bail!("the catalog at {catalog} has the table at {} as {other}: no table {table} is made over it, with --make-over-old-files or without. To give it this name, kill every program that writes it (SIGKILL) and then: siglake catalog where {other}; siglake catalog forget {other}; siglake catalog point {table} and the metadata_location that the first of them said", store.url);
-    }
-    let newest = newest_whole(store, files, None).await?.newest();
+    let other = pointer.catalog.another_at(&pointer.table, &store.url).await?;
+    let newest = match &other {
+        Some(_) => None,
+        None => newest_whole(store, files, None).await?.newest(),
+    };
     let told = match &newest {
         Some(newest) => get(store, &store.key(&inside(store, &newest.file)?)).await?.and_then(|bytes| told_of(&serde_json::from_slice(&bytes).ok()?)),
         None => None,
     };
-    Ok(Lies::Old(NotInCatalog { catalog: pointer.catalog.place(), table: pointer.table.to_string(), url: store.url.clone(), held: None, newest: Some(newest), told }, lists))
+    Ok(Lies::Old(NotInCatalog { catalog: pointer.catalog.place(), table: pointer.table.to_string(), url: store.url.clone(), held: None, newest: Some(newest), told, other }, lists))
 }
 
 /// The version of a catalog's table whose metadata is `bytes`: with the

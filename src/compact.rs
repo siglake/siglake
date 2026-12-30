@@ -686,7 +686,8 @@ async fn compact_table(
             // Not one that is still to be made, where its files are there.
             Ok(None) if unopened.due() => match Table::not_in_catalog(&store).await {
                 Ok(Some(old)) => unopened.say(format_args!("the table{called} has no compactor"), &old.into()),
-                _ => unopened.0 = Some(Instant::now()),
+                Ok(None) => unopened.0 = Some(Instant::now()),
+                Err(err) => unopened.say(format_args!("the table{called} has no compactor"), &err),
             },
             Ok(None) => {}
             Err(err) if crate::catalog::waited_out(&err) => unopened.say(format_args!("the table{called} could not be opened"), &err),

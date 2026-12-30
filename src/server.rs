@@ -7891,9 +7891,9 @@ mod tests {
         let at = several.rt.block_on(catalogs[0].current(&several.names[0])).unwrap().unwrap();
         assert!(several.rt.block_on(catalogs[0].forget(&several.names[0])).unwrap());
         let said = || SAID_OF_UNOPENED.lock().unwrap().iter().filter(|(dir, _)| *dir == wal).map(|(_, said)| said.clone()).collect::<Vec<_>>();
-        let before = crate::iceberg::tests::all_under(&several.dir.join("root/gone_from_one/lost"));
         let mut lines = 0;
-        for makes in [true, false] {
+        let mut shut = |makes: bool, why: &str| {
+            let before = crate::iceberg::tests::all_under(&several.dir.join("root/gone_from_one/lost"));
             let flags = ["--sink", "null", "--tables-root", &several.root, "--wal-dir", wal.to_str().unwrap(), "--new-tables"];
             let (_, engine, tables, shard) = begun(&flags[..flags.len() - usize::from(!makes)]);
             let server = Started { engine, tables, shard, read_back: 0 };
@@ -7904,9 +7904,12 @@ mod tests {
             }
             lines += 1;
             assert_eq!(said().len(), lines, "{:?}", said());
-            assert!(said()[lines - 1].starts_with(&format!("the table {name} is not opened, and requests for it are answered 503: the catalog at memory has no table {name}, and the files of one lie at {}", lost.url)), "{:?}", said());
+            assert!(said()[lines - 1].starts_with(&format!("the table {name} is not opened, and requests for it are answered 503: the catalog at memory {why}")), "{:?}", said());
             assert!(crate::iceberg::tests::all_under(&several.dir.join("root/gone_from_one/lost")) == before);
             several.ends(server);
+        };
+        for makes in [true, false] {
+            shut(makes, &format!("has no table {name}, and the files of one lie at {}", lost.url));
         }
 
         // Had back, it is written by a server at work. Killed with rows of it
@@ -7931,6 +7934,19 @@ mod tests {
         assert_eq!(last.read_back, 4);
         several.ends(last);
         assert_eq!((several.held(0, &catalogs[0]), several.held(1, &catalogs[1])), (11, 11));
+
+        // And so where the catalog has it under another name.
+        let called = crate::catalog::TableName { table: "called".to_string(), ..several.names[0].clone() };
+        let now = several.rt.block_on(catalogs[0].current(&several.names[0])).unwrap().unwrap();
+        let has = |name: &crate::catalog::TableName, not: &crate::catalog::TableName| {
+            assert!(several.rt.block_on(catalogs[0].forget(not)).unwrap());
+            assert!(several.rt.block_on(catalogs[0].swap(name, None, &now)).unwrap());
+        };
+        has(&called, &several.names[0]);
+        for makes in [true, false] {
+            shut(makes, &format!("has the table at {} as {called}: no table {name} is made over it", lost.url));
+        }
+        has(&several.names[0], &called);
 
         // `siglake create-table` makes none there either, unless it is told to.
         assert!(several.rt.block_on(catalogs[0].forget(&several.names[0])).unwrap());
