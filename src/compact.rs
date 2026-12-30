@@ -328,6 +328,7 @@ fn done(metrics: &Metrics) -> serde_json::Map<String, serde_json::Value> {
         ("left_merges", count(&metrics.left_merges)),
         ("merge_commits", count(&metrics.merge_commits)),
         ("merge_failures", count(&metrics.merge_failures)),
+        ("merges_overtaken", count(&metrics.merges_overtaken)),
         ("merges_bound_by_bytes", count(&metrics.merges_bound_by_bytes)),
         ("merges_refused_for_positions", count(&metrics.merges_refused_for_positions)),
         ("commit_conflicts", count(&metrics.commit_conflicts)),
@@ -1236,6 +1237,54 @@ mod tests {
         }
         waiting.await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A compactor whose merge has lost a commit to another writer ends it at
+    /// its next look, though it is not told that a merge has ended and though
+    /// it no longer keeps the table by then, as one does not whose name ran
+    /// out while it was held up. It says so in its report, as no failure.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_compactor_ends_a_merge_whose_commit_another_writer_took() {
+        const NAME: &str = "a-compactor-ends-a-merge";
+        let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: NAME.to_string(), url: format!("memory:///{NAME}"), pointer: None, again: None };
+        let (store, watched) = crate::stops::Watched::over(&store);
+        let store = store.in_catalog(Catalog::memory(), TableName { namespace: "tests".to_string(), table: "ends".to_string() });
+        let (mut table, _) = crate::merge::tests::old_files(&store, 1).await;
+        // A day later, so that those before are old.
+        let newer = crate::iceberg::DataFile { path: store.url_for("data/ef-0.parquet"), size: 4096, rows: 10, min_ts_ns: 1_800_000_000_000_000_000, max_ts_ns: 1_800_000_000_000_000_999, sorted: true, day: None, stats: None, index: None, index_blob: None };
+        table.append(&[newer], None).await.unwrap();
+        watched.answers.send_replace(false);
+        let args = Cli::parse_from(["x", "--table", "null", "--name", "c1", "--target-rows", "1000", "--old-target-rows", "4000", "--look-secs", "0.05", "--lease-secs", "0.4", "--until-idle-secs", "0.3", "--upkeep=false"]).args;
+        let metrics = Arc::new(Metrics::default());
+        let compactor = tokio::spawn({
+            let (store, metrics) = (store.clone(), metrics.clone());
+            async move { compact(store, &args, metrics).await.unwrap() }
+        });
+        let began = Instant::now();
+        while watched.reading() == 0 {
+            assert!(began.elapsed() < Duration::from_secs(60) && !compactor.is_finished(), "the compactor begins no merge");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The table is another's to keep from here on, and it knows. Then the
+        // other merges some of the same commits.
+        table.let_go("c1").await.unwrap();
+        while !table.keep_as("c2", Duration::from_secs(600)).await.unwrap() {
+            assert!(began.elapsed() < Duration::from_secs(60), "the table is kept for good");
+            table.let_go("c1").await.unwrap();
+        }
+        while metrics.compactor_tables_kept.load(Relaxed) > 0 {
+            assert!(began.elapsed() < Duration::from_secs(60), "the compactor takes the table for its own yet");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        crate::merge::tests::written_again_by_another(&store, &["ab-00-000003.parquet"]).await;
+        let took = Instant::now();
+        while metrics.merges_overtaken.load(Relaxed) == 0 {
+            assert!(took.elapsed() < Duration::from_secs(10), "the merge goes on");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!((watched.reading(), watched.read()), (0, 0));
+        let report = tokio::time::timeout(Duration::from_secs(60), compactor).await.expect("the compactor does not stop").unwrap();
+        assert_eq!((report["merges_overtaken"].as_u64(), report["merge_failures"].as_u64(), report["old_merges"].as_u64()), (Some(1), Some(0), Some(0)), "{report}");
     }
 
     /// A compactor of a namespace keeps every table the catalog has under

@@ -2025,7 +2025,6 @@ mod tests {
     /// the scratch disk is given back: what it would make could not be put in
     /// the table. It is no failure.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "fails: the fold goes on to its end, with its room, its scratch and its memory, and only then does the table refuse it"]
     async fn a_fold_a_commit_of_which_has_gone_is_ended_at_the_next_look() {
         let mut due = Due::a_fold().await;
         *due.watched.answers_of.lock().unwrap() = "late-ab12-01-".to_string();
@@ -2051,6 +2050,7 @@ mod tests {
         due.watched.answers.send_replace(true);
         due.merger.drain_all(&mut due.table).await;
         assert_eq!((ended, files.came(), due.metrics.merge_failures.load(Relaxed)), ((true, [0; 4]), 0, 0), "ended within {ENDS_WITHIN:?} of the look, with what still counted of the room, the disk and the memory; the files it made; and the folds that failed: {:?}", due.merger.told);
+        assert!(due.metrics.merges_overtaken.load(Relaxed) == 1 && matches!(due.merger.told.as_slice(), [said] if said.starts_with("a fold of late rows is ended where it was: another writer has taken a commit of it out of the table")), "{:?}", due.merger.told);
         std::fs::remove_dir_all(&due.dir).unwrap();
     }
 

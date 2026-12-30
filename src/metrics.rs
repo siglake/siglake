@@ -329,9 +329,14 @@ counters! {
     merges,
     merge_commits,
     /// Merges that failed, or whose files the table could not take. Of
-    /// several put in it together of which some had lost a commit to another
-    /// writer these are those some, and the others go in without them.
+    /// several put in it together that is only those a commit of which
+    /// another writer had taken: the others go in without them.
     merge_failures,
+    /// Merges ended where they were because another writer had taken a
+    /// commit of theirs out of the table: what they were making could not
+    /// have been put there. None of them has failed, and one given up for its
+    /// table being closed is not counted here.
+    merges_overtaken,
     /// Merges that failed and wait to be made again (gauge): each is kept
     /// out of the plans for a while, longer each time it fails, while the
     /// table's other merges go on.

@@ -3879,5 +3879,67 @@
       "            break;",
       ""
     ]
+  },
+  {
+    "name": "a-merge-that-has-lost-a-commit-goes-on-to-its-end",
+    "file": "src/merger.rs",
+    "by": "core: a_merge_a_commit_of_which_has_gone_is_ended_at_the_next_look a_fold_a_commit_of_which_has_gone_is_ended_at_the_next_look",
+    "old": "Ok(_) = gone.wait_for(|gone| commits.iter().any(|commit| gone.contains(commit)))",
+    "new": "Ok(_) = gone.wait_for(|_| false)"
+  },
+  {
+    "name": "a-merge-is-ended-for-a-commit-that-another-has-lost",
+    "file": "src/merger.rs",
+    "by": "core: a_merge_under_way_is_ended_for_a_commit_of_its_own_and_for_nothing_else",
+    "old": "Ok(_) = gone.wait_for(|gone| commits.iter().any(|commit| gone.contains(commit)))",
+    "new": "Ok(_) = gone.wait_for(|gone| !gone.is_empty())"
+  },
+  {
+    "name": "a-plan-does-not-look-at-the-merges-under-way",
+    "file": "src/merger.rs",
+    "by": "core: a_merge_under_way_is_ended_for_a_commit_of_its_own_and_for_nothing_else",
+    "old": [
+      "        self.look_at_those_under_way(table);",
+      "        // What the table no longer names waits for nothing.",
+      ""
+    ],
+    "new": [
+      "        // What the table no longer names waits for nothing.",
+      ""
+    ]
+  },
+  {
+    "name": "a-compactor-that-keeps-its-table-no-longer-does-not-look-at-its-merges",
+    "file": "src/merger.rs",
+    "by": "core: a_compactor_ends_a_merge_whose_commit_another_writer_took",
+    "old": [
+      "        self.look_at_those_under_way(table);",
+      "    }",
+      ""
+    ],
+    "new": [
+      "    }",
+      ""
+    ]
+  },
+  {
+    "name": "a-merge-ended-for-a-lost-commit-is-over-with-its-threads-still-there",
+    "file": "src/merger.rs",
+    "by": "core: a_merge_ended_for_a_lost_commit_is_under_way_until_its_threads_have_ended",
+    "old": [
+      "                ended.recv().await;",
+      ""
+    ],
+    "new": [
+      "                ended.close();",
+      ""
+    ]
+  },
+  {
+    "name": "a-merge-ended-for-a-lost-commit-is-one-that-failed",
+    "file": "src/merger.rs",
+    "by": "core: a_merge_a_commit_of_which_has_gone_is_ended_at_the_next_look",
+    "old": "Err(err) if err.is::<Overtaken>() => {",
+    "new": "Err(err) if err.is::<Overtaken>() && self.stops => {"
   }
 ]
