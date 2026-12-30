@@ -12188,6 +12188,8 @@ pub(crate) mod tests {
         close: Arc<tokio::sync::Notify>,
         /// It takes no more connections.
         shut: Arc<std::sync::atomic::AtomicBool>,
+        /// It takes them and says nothing.
+        mute: Arc<std::sync::atomic::AtomicBool>,
         /// How often the database has said that it is ready for the next
         /// request: once a round trip.
         pub(crate) ready: Arc<std::sync::atomic::AtomicU64>,
@@ -12197,20 +12199,31 @@ pub(crate) mod tests {
         /// Every connection is closed on both sides, as the kernel closes a
         /// killed program's, and none is taken from here on.
         pub(crate) fn shut(&self) {
-            self.shut.store(true, Relaxed);
+            self.takes_no_more(false);
             self.close.notify_waiters();
+        }
+
+        /// None is taken from here on, or is taken and told nothing, and
+        /// those there are stay.
+        pub(crate) fn takes_no_more(&self, says_nothing: bool) {
+            self.mute.store(says_nothing, Relaxed);
+            self.shut.store(true, Relaxed);
         }
 
         pub(crate) async fn to(url: &str) -> Way {
             let (who, place) = url.split_once('@').expect("who asks");
             let (at, database) = place.split_once('/').expect("a database");
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let way = Way { url: format!("{who}@{}/{database}", listener.local_addr().unwrap()), cuts: Arc::default(), cut: Arc::default(), close: Arc::default(), shut: Arc::default(), ready: Arc::default() };
-            let (at, cuts, cut, close, shut, ready) = (at.to_string(), way.cuts.clone(), way.cut.clone(), way.close.clone(), way.shut.clone(), way.ready.clone());
+            let way = Way { url: format!("{who}@{}/{database}", listener.local_addr().unwrap()), cuts: Arc::default(), cut: Arc::default(), close: Arc::default(), shut: Arc::default(), mute: Arc::default(), ready: Arc::default() };
+            let (at, cuts, cut, close, shut, mute, ready) = (at.to_string(), way.cuts.clone(), way.cut.clone(), way.close.clone(), way.shut.clone(), way.mute.clone(), way.ready.clone());
             tokio::spawn(async move {
+                let mut told_nothing = Vec::new();
                 loop {
                     let (client, _) = listener.accept().await.unwrap();
                     if shut.load(Relaxed) {
+                        if mute.load(Relaxed) {
+                            told_nothing.push(client);
+                        }
                         continue;
                     }
                     let database = tokio::net::TcpStream::connect(&at).await.unwrap();
@@ -12399,9 +12412,9 @@ pub(crate) mod tests {
 
     /// A commit whose row another session holds is ended in the database once
     /// it has waited as long as it may, and tried again until the row is let
-    /// go of: made once, with nothing in doubt, over the one connection, and
-    /// never more than one statement of it waits there. An ordinary commit
-    /// is a round trip for each question it has, two for one of rows.
+    /// go of: made once, with nothing in doubt, and never more than one
+    /// statement of it waits there, on a second connection. An ordinary
+    /// commit is a round trip for each question it has, two for one of rows.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_commit_that_waits_for_a_lock_is_ended_there_and_tried_again() {
         use crate::catalog::{Catalog, TableName, LOCK_WAIT};
@@ -12439,7 +12452,7 @@ pub(crate) mod tests {
         let (told, (seen, longest)) = tokio::join!(writer.append(&files, counted.as_ref()), held);
         let outcome = told.unwrap();
         assert_eq!((outcome.version, outcome.conflicts), (3, 0));
-        assert_eq!(seen, [(1, 0), (1, 1)].into());
+        assert!(seen.contains(&(2, 1)) && seen.iter().all(|&(sessions, waiting)| sessions <= 2 && waiting <= 1), "{seen:?}");
         assert!(longest < LOCK_WAIT.as_secs_f64() + 0.5, "{longest} s");
         assert!(crate::catalog::locks_waited_out() >= ended + 2);
         let other = Table::open(place.clone(), TableOptions::default()).await.unwrap().unwrap();
@@ -12476,7 +12489,8 @@ pub(crate) mod tests {
         let pid: i32 = holder.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
         holder.batch_execute("BEGIN").await.unwrap();
         assert_eq!(holder.query("SELECT 1 FROM iceberg_tables WHERE table_namespace = $1 AND table_name = $2 FOR UPDATE", &[&name.namespace, &name.table]).await.unwrap().len(), 1);
-        let waiting = || async { looker.query_one("SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))", &[&pid]).await.unwrap().get::<_, i64>(0) };
+        // Not one that is about to ask again on a connection of its own.
+        let waiting = || async { looker.query_one("SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND clock_timestamp() - query_start > interval '0.3 s'", &[&pid]).await.unwrap().get::<_, i64>(0) };
         let settings: String = looker.query_one("SELECT 'Postgres ' || current_setting('server_version') || ', client_connection_check_interval ' || current_setting('client_connection_check_interval') || ', lock_timeout ' || current_setting('lock_timeout') || ', statement_timeout ' || current_setting('statement_timeout')", &[]).await.unwrap().get(0);
 
         let swap = tokio::spawn({
@@ -12490,7 +12504,7 @@ pub(crate) mod tests {
         })
         .await
         .expect("the swap waits for the row");
-        way.close.notify_one();
+        way.close.notify_waiters();
         let told = tokio::time::timeout(Duration::from_secs(4), swap).await.expect("the client is told at once").unwrap();
         let told = told.expect_err("the connection was closed before an answer");
         assert!(crate::catalog::may_have_been_made(&told), "{told:#}");

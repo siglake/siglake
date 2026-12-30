@@ -4247,5 +4247,40 @@
     "by": "core: a_connection_that_answers_others_is_kept_where_one_waited_in_vain",
     "old": ".expect(\"the last answer\").is_none_or(|heard| heard < sent) {",
     "new": ".expect(\"the last answer\").is_none_or(|heard| heard < sent || heard >= sent) {"
+  },
+  {
+    "name": "a-change-waits-for-its-lock-where-all-ask",
+    "file": "src/catalog.rs",
+    "by": "core: while_five_tables_are_locked_a_sixth_goes_on_and_the_connections_are_few",
+    "old": "        let answer = if self.lock_wait <= SHARED_LOCK_WAIT {",
+    "new": "        let answer = if true {"
+  },
+  {
+    "name": "as-many-connections-as-changes-that-wait",
+    "file": "src/catalog.rs",
+    "by": "core: while_five_tables_are_locked_a_sixth_goes_on_and_the_connections_are_few",
+    "old": "aside: Arc::new(Semaphore::new(ASIDE)), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default(), #[cfg(test)] sent: Default::default() })\n    }\n\n    /// A catalog that lives",
+    "new": "aside: Arc::new(Semaphore::new(ASIDE + 9)), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default(), #[cfg(test)] sent: Default::default() })\n    }\n\n    /// A catalog that lives"
+  },
+  {
+    "name": "a-place-is-free-before-its-connection-has-ended",
+    "file": "src/catalog.rs",
+    "by": "core: while_five_tables_are_locked_a_sixth_goes_on_and_the_connections_are_few",
+    "old": "        tokio::spawn(async move {\n            let _place = place;\n            if",
+    "new": "        drop(place);\n        tokio::spawn(async move {\n            if"
+  },
+  {
+    "name": "a-change-that-finds-no-other-connection-gives-up",
+    "file": "src/catalog.rs",
+    "by": "core: where_no_other_connection_is_to_be_had_a_change_waits_on_the_one_there_is",
+    "old": "            _ => self.ask(sql, left).await,\n",
+    "new": "            _ => return None,\n"
+  },
+  {
+    "name": "a-place-is-lost-to-a-database-that-says-nothing",
+    "file": "src/catalog.rs",
+    "by": "core: where_no_other_connection_is_to_be_had_a_change_waits_on_the_one_there_is",
+    "old": "tokio::time::timeout(CONNECT_WITHIN, connect(&url, Some(place)))",
+    "new": "tokio::time::timeout(CONNECT_WITHIN * 3600, connect(&url, Some(place)))"
   }
 ]

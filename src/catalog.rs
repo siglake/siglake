@@ -45,7 +45,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Subcommand};
 use serde_json::json;
-use tokio::sync::RwLock;
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio_postgres::error::{Severity, SqlState};
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
@@ -237,6 +237,8 @@ pub struct Catalog {
     kept: Kept,
     /// When a try to connect to its database last ran out of time.
     silent: Mutex<Option<std::time::Instant>>,
+    /// The places of the changes that wait for a lock ([`ASIDE`]).
+    aside: Arc<Semaphore>,
     #[cfg(test)]
     lost: Mutex<Option<Arc<LostAnswer>>>,
     /// Swaps that wait in the database, see [`Fate::Late`].
@@ -354,6 +356,22 @@ const TRY_AGAIN_AFTER: Duration = Duration::from_secs(1);
 /// its answer would be given up ([`ends_within`]).
 pub const LOCK_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 });
 
+/// How long a change waits for a lock on the connection that all tables of a
+/// program are asked over, where what is asked for the others waits behind
+/// it. Where that was not enough it is sent again on a connection of its
+/// own, and has [`LOCK_WAIT`] there.
+const SHARED_LOCK_WAIT: Duration = Duration::from_millis(100);
+
+/// The most connections of their own that changes of a program have at once.
+/// One more waits for its turn, for no longer than it may wait for its lock.
+const ASIDE: usize = 3;
+
+/// The most connections that a program has to the catalog's database: the
+/// one it asks over, and those of the changes that wait for a lock. One that
+/// the database gives no answer on is let go of and counts no more, but for
+/// those of the changes, whose places are not given again until it has.
+pub const CONNECTIONS: usize = 1 + ASIDE;
+
 /// How long an answer is awaited where a statement waits for a lock for
 /// `lock_wait`: long enough to be told that it did.
 fn answers_within(lock_wait: Duration) -> Duration {
@@ -469,6 +487,8 @@ struct Asked<'a> {
     client: Arc<Connection>,
     slot: &'a RwLock<Option<Arc<Connection>>>,
     lock_wait: Duration,
+    url: &'a str,
+    aside: &'a Arc<Semaphore>,
 }
 
 /// A row of an answer, each value as the database writes it.
@@ -488,14 +508,27 @@ impl Row {
     }
 }
 
+/// The rows of an answer, and how many rows its statement changed. Of the
+/// last statement: the one before it says how long to wait.
+fn read(answer: Vec<SimpleQueryMessage>) -> (Vec<Row>, u64) {
+    let (mut rows, mut changed) = (Vec::new(), 0);
+    for said in answer {
+        match said {
+            SimpleQueryMessage::RowDescription(_) => rows.clear(),
+            SimpleQueryMessage::Row(row) => rows.push(Row(row)),
+            SimpleQueryMessage::CommandComplete(rows) => changed = rows,
+            _ => {}
+        }
+    }
+    (rows, changed)
+}
+
 impl Asked<'_> {
-    /// One request, one transaction, one answer: the rows of `sql`, and how
-    /// many it changed. All of it goes at once, with its values written in.
-    async fn ask(&self, sql: &str, values: &[Value<'_>]) -> Result<(Vec<Row>, u64)> {
-        // What cannot be written is not sent, and a swap of it was not made.
-        let sql = bounded(&written(sql, values).context(NotSent)?, self.lock_wait);
-        let (within, sent) = (answers_within(self.lock_wait), std::time::Instant::now());
-        let answer = answered(within, self.client.simple_query(&sql)).await;
+    /// One request, one transaction, one answer, over the connection that
+    /// all share.
+    async fn ask(&self, sql: &str, lock_wait: Duration) -> Result<Vec<SimpleQueryMessage>> {
+        let (within, sent) = (answers_within(lock_wait), std::time::Instant::now());
+        let answer = answered(within, self.client.simple_query(&bounded(sql, lock_wait))).await;
         let silent = answer.as_ref().is_err_and(|err| err.is::<Away>());
         if !silent {
             *self.client.heard.lock().expect("the last answer") = Some(std::time::Instant::now());
@@ -507,32 +540,57 @@ impl Asked<'_> {
                 *slot = None;
             }
         }
-        let answer = told(answer, self.lock_wait)?;
-        // Of the last statement: the one before it says how long to wait.
-        let (mut rows, mut changed) = (Vec::new(), 0);
-        for said in answer {
-            match said {
-                SimpleQueryMessage::RowDescription(_) => rows.clear(),
-                SimpleQueryMessage::Row(row) => rows.push(Row(row)),
-                SimpleQueryMessage::CommandComplete(rows) => changed = rows,
-                _ => {}
-            }
-        }
-        Ok((rows, changed))
+        answer
     }
 
+    /// The same over a connection of its own, for what waits for a lock and
+    /// would have the other tables wait behind it. `None`: it did not come to
+    /// that within the time it may wait, as where all the places are taken
+    /// ([`ASIDE`]). Where the database takes no other connection, or takes it
+    /// and says nothing, it waits on the shared one after all.
+    async fn ask_aside(&self, sql: &str) -> Option<Result<Vec<SimpleQueryMessage>>> {
+        let until = tokio::time::Instant::now() + self.lock_wait;
+        let place = tokio::time::timeout_at(until, self.aside.clone().acquire_owned()).await.ok()?.ok()?;
+        let url = self.url.to_string();
+        // Within its own time, whoever waits for it: its place goes with it.
+        let own = home().spawn(async move { tokio::time::timeout(CONNECT_WITHIN, connect(&url, Some(place))).await });
+        let own = tokio::time::timeout_at(until, own).await.ok()?;
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        Some(match own {
+            Ok(Ok(Ok(own))) => answered(answers_within(left), own.simple_query(&bounded(sql, left))).await,
+            _ => self.ask(sql, left).await,
+        })
+    }
+
+    /// The rows that are asked for. What another session has locked of them
+    /// it has locked of every table's, so nothing is won by asking aside.
     async fn query(&self, sql: &str, values: &[Value<'_>]) -> Result<Vec<Row>> {
-        Ok(self.ask(sql, values).await?.0)
+        let sql = written(sql, values)?;
+        Ok(read(told(self.ask(&sql, self.lock_wait).await, self.lock_wait)?).0)
     }
 
     async fn query_opt(&self, sql: &str, values: &[Value<'_>]) -> Result<Option<Row>> {
         Ok(self.query(sql, values).await?.into_iter().next())
     }
 
+    /// A change, and how many rows it changed. One that meets a lock was not
+    /// made there, and is sent again aside.
     async fn execute(&self, sql: &str, values: &[Value<'_>]) -> Result<u64> {
-        Ok(self.ask(sql, values).await?.1)
+        // What cannot be written is not sent, and a swap of it was not made.
+        let sql = written(sql, values).context(NotSent)?;
+        let answer = if self.lock_wait <= SHARED_LOCK_WAIT {
+            self.ask(&sql, self.lock_wait).await
+        } else {
+            match self.ask(&sql, SHARED_LOCK_WAIT).await {
+                Err(locked) if ended_for(&locked) == Some(&SqlState::LOCK_NOT_AVAILABLE) => self.ask_aside(&sql).await.unwrap_or(Err(locked)),
+                answer => answer,
+            }
+        };
+        Ok(read(told(answer, self.lock_wait)?).1)
     }
-
 }
 
 /// An answer, with what is to be said where it is that the statement waited
@@ -572,8 +630,10 @@ fn home() -> &'static tokio::runtime::Handle {
 /// A connection to the database at `url`: in the clear unless the URL asks
 /// for more than `sslmode=prefer`, and then over TLS with the server's
 /// certificate and name checked. Its socket belongs to the runtime this is
-/// run on, so it is run at [`home`].
-async fn connect(url: &str) -> Result<Client> {
+/// run on, so it is run at [`home`]. The `place` that it takes is its own until
+/// it has ended, and not only until nobody asks over it: what was asked last
+/// may wait in the database still.
+async fn connect(url: &str, place: Option<OwnedSemaphorePermit>) -> Result<Client> {
     use tokio_postgres::config::SslMode;
     let mut config: tokio_postgres::Config = url.parse().context("read the catalog's URL")?;
     // Unless the URL says: a machine that does not answer is given up, the
@@ -590,6 +650,7 @@ async fn connect(url: &str) -> Result<Client> {
     if matches!(config.get_ssl_mode(), SslMode::Disable | SslMode::Prefer) {
         let (client, connection) = config.connect(NoTls).await?;
         tokio::spawn(async move {
+            let _place = place;
             if let Err(err) = connection.await {
                 lost(err);
             }
@@ -619,6 +680,7 @@ async fn connect(url: &str) -> Result<Client> {
         .with_no_client_auth();
     let (client, connection) = config.connect(tokio_postgres_rustls::MakeRustlsConnect::new(tls)).await?;
     tokio::spawn(async move {
+        let _place = place;
         if let Err(err) = connection.await {
             lost(err);
         }
@@ -686,12 +748,12 @@ impl Catalog {
     /// The same, where a statement waits for a lock for `lock_wait`, or for
     /// as long as the database lets it with nothing.
     pub fn postgres_waiting(url: &str, lock_wait: Duration) -> Arc<Catalog> {
-        Arc::new(Catalog { kept: Kept::Postgres { url: url.to_string(), client: RwLock::new(None), lock_wait }, silent: Default::default(), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default(), #[cfg(test)] sent: Default::default() })
+        Arc::new(Catalog { kept: Kept::Postgres { url: url.to_string(), client: RwLock::new(None), lock_wait }, silent: Default::default(), aside: Arc::new(Semaphore::new(ASIDE)), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default(), #[cfg(test)] sent: Default::default() })
     }
 
     /// A catalog that lives and dies with the program.
     pub fn memory() -> Arc<Catalog> {
-        Arc::new(Catalog { kept: Kept::Memory { tables: Mutex::new(HashMap::new()), keepers: Mutex::new(HashMap::new()), compactors: Mutex::new(HashMap::new()), away: Default::default() }, silent: Default::default(), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default(), #[cfg(test)] sent: Default::default() })
+        Arc::new(Catalog { kept: Kept::Memory { tables: Mutex::new(HashMap::new()), keepers: Mutex::new(HashMap::new()), compactors: Mutex::new(HashMap::new()), away: Default::default() }, silent: Default::default(), aside: Arc::new(Semaphore::new(ASIDE)), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default(), #[cfg(test)] sent: Default::default() })
     }
 
     /// For tests: whether a catalog held in memory is away from now on, as
@@ -783,13 +845,14 @@ impl Catalog {
         Ok(NAMED.get_or_init(|| Some(Catalog::postgres_waiting(&url, lock_wait))).clone())
     }
 
-    async fn client<'a>(&self, url: &str, slot: &'a RwLock<Option<Arc<Connection>>>, lock_wait: Duration) -> Result<Asked<'a>> {
+    async fn client<'a>(&'a self, url: &'a str, slot: &'a RwLock<Option<Arc<Connection>>>, lock_wait: Duration) -> Result<Asked<'a>> {
+        let over = |client: &Arc<Connection>| Asked { client: client.clone(), slot, lock_wait, url, aside: &self.aside };
         if let Some(client) = slot.read().await.as_ref().filter(|client| !client.is_closed()) {
-            return Ok(Asked { client: client.clone(), slot, lock_wait });
+            return Ok(over(client));
         }
         let mut held = slot.write().await;
         if let Some(client) = held.as_ref().filter(|client| !client.is_closed()) {
-            return Ok(Asked { client: client.clone(), slot, lock_wait });
+            return Ok(over(client));
         }
         // One connects at a time, and for a second after a try that ran out
         // of time none tries: whoever asks then is told what it found. With
@@ -804,7 +867,7 @@ impl Catalog {
         let made = async {
             let to = url.to_string();
             let client = home()
-                .spawn(async move { tokio::time::timeout(CONNECT_WITHIN, connect(&to)).await })
+                .spawn(async move { tokio::time::timeout(CONNECT_WITHIN, connect(&to, None)).await })
                 .await
                 .context("the catalog's thread")?
                 .unwrap_or_else(|_| Err(anyhow::Error::new(Away::said(format!("no connection in {} s", CONNECT_WITHIN.as_secs())))))
@@ -828,8 +891,9 @@ impl Catalog {
         };
         match made.await {
             Ok(client) => {
-                *held = Some(client.clone());
-                Ok(Asked { client, slot, lock_wait })
+                let asked = over(&client);
+                *held = Some(client);
+                Ok(asked)
             }
             Err(err) => {
                 if began.elapsed() >= TRY_AGAIN_AFTER {
@@ -1558,7 +1622,7 @@ pub(crate) mod tests {
         holds.batch_execute(&format!("BEGIN; {row}")).await.unwrap();
         // Of the table: what keeps changes out, and not those who only hold a row.
         locks.batch_execute("BEGIN; LOCK TABLE iceberg_tables IN SHARE MODE").await.unwrap();
-        first_in_turn.batch_execute("SET lock_timeout = 3500").await.unwrap();
+        first_in_turn.batch_execute("SET lock_timeout = 3300").await.unwrap();
         let begun = std::time::Instant::now();
         let turn = tokio::spawn(async move { first_in_turn.batch_execute(&row).await.unwrap_err() });
         let lets_go = tokio::spawn(async move {
@@ -1616,6 +1680,104 @@ pub(crate) mod tests {
         assert_eq!(catalog.current(&table).await.unwrap().as_deref(), Some("a"));
         assert_eq!(others().await, 1);
         drop_database(url, &own).await;
+    }
+
+    /// In a real database, with the rows of five tables held: their changes
+    /// wait for them on no more connections than a program may have, those
+    /// of a sixth table go on, and each of the five is told that its wait was
+    /// in vain, be it for the row or for its turn. A change that nobody
+    /// waits for any more has its place until the database has ended it. Let
+    /// go of, all are made, over the one connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn while_five_tables_are_locked_a_sixth_goes_on_and_the_connections_are_few() {
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let (url, run) = (url.trim(), format!("aside_{}", uuid::Uuid::now_v7().simple()));
+        let catalog = Catalog::postgres(&format!("{url}{}application_name={run}", if url.contains('?') { '&' } else { '?' }));
+        let (held, free): (Vec<_>, _) = ((0..5).map(|_| fresh(&run)).collect(), fresh("free"));
+        for table in held.iter().chain([&free]) {
+            assert!(catalog.swap(table, None, "a").await.unwrap());
+        }
+        let (holder, looker) = (crate::iceberg::tests::session(url).await, crate::iceberg::tests::session(url).await);
+        let sessions = || async { looker.query_one("SELECT count(*) FROM pg_stat_activity WHERE application_name = $1", &[&run]).await.unwrap().get::<_, i64>(0) as usize };
+        assert_eq!((sessions().await, CONNECTIONS), (1, 4));
+        holder.batch_execute("BEGIN").await.unwrap();
+        assert_eq!(holder.query("SELECT 1 FROM iceberg_tables WHERE table_namespace = $1 FOR UPDATE", &[&run]).await.unwrap().len(), 5);
+
+        let swap = |table: &TableName| {
+            let (catalog, table) = (catalog.clone(), table.clone());
+            tokio::spawn(async move {
+                let from = std::time::Instant::now();
+                (catalog.swap(&table, Some("a"), "b").await, from.elapsed())
+            })
+        };
+        // Of those that wait, the first three are left alone after a while,
+        // and two more come: their places are not free yet.
+        let left: Vec<_> = held[..3].iter().map(swap).collect();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(sessions().await, CONNECTIONS);
+        left.iter().for_each(|swap| swap.abort());
+        let before = locks_waited_out();
+        let waiting: Vec<_> = held.iter().map(swap).collect();
+        let (from, mut at, mut most, mut slowest) = (std::time::Instant::now(), "a".to_string(), 0, Duration::ZERO);
+        for n in 0.. {
+            let (asked, next) = (std::time::Instant::now(), format!("s{n}"));
+            assert!(catalog.swap(&free, Some(&at), &next).await.unwrap());
+            (at, slowest, most) = (next, slowest.max(asked.elapsed()), most.max(sessions().await));
+            if from.elapsed() > LOCK_WAIT * 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(most, CONNECTIONS);
+        assert!(slowest < Duration::from_millis(900), "{slowest:?}");
+        for swap in waiting {
+            let (told, took) = swap.await.unwrap();
+            let err = told.unwrap_err();
+            assert!(waited_out(&err) && !may_have_been_made(&err), "{err:#}");
+            assert!(took >= LOCK_WAIT && took < LOCK_WAIT * 3 / 2, "{took:?}");
+        }
+        assert!(locks_waited_out() >= before + 5);
+        holder.batch_execute("ROLLBACK").await.unwrap();
+        for table in &held {
+            assert!(catalog.swap(table, Some("a"), "b").await.unwrap());
+            assert!(catalog.forget(table).await.unwrap());
+        }
+        assert!(catalog.forget(&free).await.unwrap());
+        let from = std::time::Instant::now();
+        while sessions().await != 1 {
+            assert!(from.elapsed() < Duration::from_secs(5), "{} are left", sessions().await);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// In a real database that takes no other connection of a program, or
+    /// takes it and says nothing: a change that meets a lock waits for it on
+    /// the one there is, for as long as it may, and is made there where it is
+    /// let go of before that. The place it had for another is free again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn where_no_other_connection_is_to_be_had_a_change_waits_on_the_one_there_is() {
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        for says_nothing in [false, true] {
+            let way = crate::iceberg::tests::Way::to(url.trim()).await;
+            let (catalog, table) = (Catalog::postgres(&way.url), fresh("alone"));
+            assert!(catalog.swap(&table, None, "a").await.unwrap());
+            way.takes_no_more(says_nothing);
+            let holder = crate::iceberg::tests::session(url.trim()).await;
+            for (held_for, made) in [(LOCK_WAIT * 2, false), (LOCK_WAIT / 2, true)] {
+                holder.batch_execute("BEGIN").await.unwrap();
+                assert_eq!(holder.query("SELECT 1 FROM iceberg_tables WHERE table_namespace = $1 AND table_name = $2 FOR UPDATE", &[&table.namespace, &table.table]).await.unwrap().len(), 1);
+                let from = std::time::Instant::now();
+                let lets_go = async {
+                    tokio::time::sleep(held_for).await;
+                    holder.batch_execute("ROLLBACK").await.unwrap();
+                };
+                let ((told, took), ()) = tokio::join!(async { (catalog.swap(&table, Some("a"), "b").await, from.elapsed()) }, lets_go);
+                assert!(took >= held_for.min(LOCK_WAIT) && took < held_for.min(LOCK_WAIT) + Duration::from_millis(700), "{says_nothing}: {took:?}");
+                assert_eq!(told.is_ok_and(|swapped| swapped), made, "{says_nothing}");
+            }
+            assert!(catalog.forget(&table).await.unwrap());
+            assert_eq!(catalog.aside.available_permits(), ASIDE, "{says_nothing}");
+        }
     }
 
     /// A name no other test, and no earlier run of this one, has used: the
