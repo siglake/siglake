@@ -4598,5 +4598,33 @@
     "by": "core: what_a_start_does_not_know_it_has_claimed_is_no_wall_to_itself turns_by_chance_leave_each_commit_to_one",
     "old": "return held.commits.contains_key(&commit);",
     "new": "return true;"
+  },
+  {
+    "name": "the-commits-wait-behind-a-renewal",
+    "file": "src/catalog.rs",
+    "by": "core: what_asks_and_claims_wait_for_is_waited_for_no_longer_than_it_may_and_by_no_commit",
+    "old": "let renewed = client.change(&renew, &[Text(CATALOG_NAME), Text(&by.name), Number(by.start), Texts(&namespaces), Texts(&tables), Texts(&manifests), Number(lease_ms)]).await;",
+    "new": "let renewed = client.query(&renew, &[Text(CATALOG_NAME), Text(&by.name), Number(by.start), Texts(&namespaces), Texts(&tables), Texts(&manifests), Number(lease_ms)]).await.map(|rows| (rows, 0));"
+  },
+  {
+    "name": "the-commits-wait-behind-a-look",
+    "file": "src/catalog.rs",
+    "by": "core: what_asks_and_claims_wait_for_is_waited_for_no_longer_than_it_may_and_by_no_commit",
+    "old": "client.change(&all, &[Text(CATALOG_NAME)]).await,",
+    "new": "client.query(&all, &[Text(CATALOG_NAME)]).await.map(|rows| (rows, 0)),"
+  },
+  {
+    "name": "the-commits-wait-behind-an-ask",
+    "file": "src/catalog.rs",
+    "by": "core: what_asks_and_claims_wait_for_is_waited_for_no_longer_than_it_may_and_by_no_commit",
+    "old": "let asked = client.change(&ask, &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table), Text(keeper), Number(rows as i64), Text(settings), Number(most_bytes as i64), Number(SCHEME), Number(lease_ms)]).await;",
+    "new": "let asked = client.query(&ask, &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table), Text(keeper), Number(rows as i64), Text(settings), Number(most_bytes as i64), Number(SCHEME), Number(lease_ms)]).await.map(|rows| (rows, 0));"
+  },
+  {
+    "name": "a-claim-that-waited-in-vain-is-said-to-be-anothers",
+    "file": "src/catalog.rs",
+    "by": "core: what_asks_and_claims_wait_for_is_waited_for_no_longer_than_it_may_and_by_no_commit",
+    "old": "Err(err) if code_of(&err) == Some(&SqlState::NOT_NULL_VIOLATION) => Ok(false),",
+    "new": "Err(err) if waited_out(&err) || code_of(&err) == Some(&SqlState::NOT_NULL_VIOLATION) => Ok(false),"
   }
 ]

@@ -2675,7 +2675,7 @@ pub(crate) mod said {
             here.database.as_ref().unwrap().gone().await;
         }
 
-        async fn in_a_database() -> Option<Arc<Here>> {
+        pub(crate) async fn in_a_database() -> Option<Arc<Here>> {
             let database = Database::new().await?;
             Some(Arc::new(Here { catalog: Catalog::postgres(&database.url), database: Some(database) }))
         }
@@ -2704,6 +2704,20 @@ pub(crate) mod said {
 
         pub(crate) fn in_memory(&self) -> bool {
             self.database.is_none()
+        }
+
+        /// The test is done with its database.
+        pub(crate) async fn gone(&self) {
+            self.database.as_ref().unwrap().gone().await
+        }
+
+        /// Another session of the database, which has locked or changed what
+        /// `said` does and is not done with it.
+        pub(crate) async fn another_session(&self, said: &str) -> Client {
+            let other = session(std::env::var("SIGLAKE_TEST_CATALOG").unwrap().trim()).await;
+            other.batch_execute(&format!("SET search_path = {}, pg_catalog", self.database.as_ref().unwrap().schema)).await.unwrap();
+            other.batch_execute(&format!("BEGIN; {said}")).await.unwrap();
+            other
         }
 
         /// The commits of `table` that are claimed, each with who by.
@@ -2858,6 +2872,141 @@ pub(crate) mod said {
             assert_eq!(here.held(&table).await, right);
             here.database.as_ref().unwrap().gone().await;
         }
+    }
+
+    /// In the database, with one claim locked by another session and then with
+    /// the two tables: whatever asks or claims, or reads or takes out what is,
+    /// waits for no longer than it may, is ended there and says so. It was not
+    /// done, and a claim is not said to be another's for it. Meanwhile the
+    /// commits of another table go on, over the connection that all of a
+    /// program ask over. Let go of, everything is as it was, and is done.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_asks_and_claims_wait_for_is_waited_for_no_longer_than_it_may_and_by_no_commit() {
+        let Some(here) = Here::in_a_database().await else { return };
+        let lock_wait = Duration::from_secs(1);
+        let catalog = Catalog::postgres_waiting(&here.database.as_ref().unwrap().url, lock_wait);
+        let (table, busy, a, b) = (fresh("said"), fresh("said"), Claimant::new("a"), Claimant::new("b"));
+        for table in [&table, &busy] {
+            assert!(catalog.swap(table, None, "0").await.unwrap());
+        }
+        assert_eq!(catalog.ask(&table, "a", 1, "", 9, MINUTE).await.unwrap(), 9);
+        assert!(catalog.claim(&table, &a, &task(&["m1", "m2"]), &[], MINUTE).await.unwrap());
+        let said = async || {
+            let mut said = here.standing().await;
+            said.asks.iter_mut().for_each(|ask| ask.left_ms = 0);
+            said.claims.iter_mut().for_each(|claim| claim.left_ms = 0);
+            said
+        };
+        let (before, own) = (said().await, ["m1", "m2"].map(|manifest| (table.clone(), manifest.to_string())));
+        let ask = |what: &'static str| {
+            let (catalog, table, a, own) = (catalog.clone(), table.clone(), a.clone(), own.clone());
+            async move {
+                match what {
+                    "claim" => catalog.claim(&table, &a, &task(&["m1", "m2", "m3"]), &[], 2 * MINUTE).await.map(|had| assert!(had)),
+                    "renew" => catalog.renew(&a, &own, 2 * MINUTE).await.map(|renewed| assert_eq!(renewed.len(), 2)),
+                    "look" => catalog.standing().await.map(|standing| assert_eq!((standing.asks.len(), standing.claims.len()), (1, 3))),
+                    "ask" => catalog.ask(&table, "a", 2, "", 8, 2 * MINUTE).await.map(|bound| assert_eq!(bound, 8)),
+                    "ask for less" => catalog.ask_for_less(&table, 7).await.map(|there| assert!(there)),
+                    "ask no more" => catalog.ask_no_more(&table, "a").await.map(|own| assert!(own)),
+                    "let go" => catalog.let_go(&table, &a, &names(&["m1", "m2", "m3"])).await.map(|own| assert_eq!(own, 3)),
+                    _ => catalog.forget(&table).await.map(|there| assert!(there)),
+                }
+            }
+        };
+        let all = ["claim", "renew", "look", "ask", "ask for less", "ask no more", "let go", "forget"];
+        let mut at = 0;
+        // Of those that wait for one row each has it to itself. For a table
+        // three wait at once, as many as may.
+        for (locks, asks) in [
+            ("SELECT 1 FROM siglake_claims WHERE manifest = 'm2' FOR UPDATE", vec![&["claim"][..], &["renew"], &["let go"], &["forget"]]),
+            ("LOCK TABLE siglake_asks, siglake_claims IN ACCESS EXCLUSIVE MODE", all.chunks(ASIDE).collect()),
+        ] {
+            let other = here.another_session(locks).await;
+            if asks[0].len() == 1 {
+                // What is another's is told to be at once, locked or not.
+                assert!(!catalog.claim(&table, &b, &task(&["m2", "m3"]), &[], MINUTE).await.unwrap());
+            }
+            for together in asks {
+                let from = std::time::Instant::now();
+                let waiting: Vec<_> = together.iter().map(|what| tokio::spawn({ let ask = ask(*what); async move { (ask.await, from.elapsed()) } })).collect();
+                let mut slowest = Duration::ZERO;
+                while !waiting.iter().all(|one| one.is_finished()) {
+                    let asked = std::time::Instant::now();
+                    assert!(catalog.swap(&busy, Some(&at.to_string()), &(at + 1).to_string()).await.unwrap());
+                    (at, slowest) = (at + 1, slowest.max(asked.elapsed()));
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert!(slowest < lock_wait * 3 / 4, "{together:?}: a commit waited {slowest:?}");
+                for (what, one) in together.iter().zip(waiting) {
+                    let (told, took) = one.await.unwrap();
+                    let err = told.expect_err(what);
+                    let said = format!("{err:#}");
+                    assert!(took >= lock_wait && took < lock_wait * 2, "{what}, {locks}: {took:?}");
+                    assert!(waited_out(&err) && away(&err) && !may_have_been_made(&err), "{what}: {said}");
+                    assert!(said.contains("another session of the catalog's database has it locked, and this waited for 1 s"), "{what}: {said}");
+                }
+            }
+            other.batch_execute("ROLLBACK").await.unwrap();
+            assert_eq!(said().await, before, "{locks}");
+            assert_eq!(catalog.current(&table).await.unwrap().as_deref(), Some("0"));
+        }
+        for what in all {
+            ask(what).await.unwrap();
+        }
+        assert_eq!(here.standing().await, Standing::default());
+        here.gone().await;
+    }
+
+    /// Whatever a name, or a setting, has in it, it is asked and claimed by
+    /// that. What no text of the database can have in it is refused, and
+    /// nothing is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn whatever_a_name_has_in_it_it_is_asked_and_claimed_by_it() {
+        Here::in_both(async |here: Arc<Here>| {
+            let odd = |name: &str| format!("{name} it's \\ $1 ''\\' \"x\" {{}},\n--ä");
+            let table = TableName { namespace: odd("n"), table: odd("t") };
+            let (a, b) = (Claimant::new(&odd("a")), Claimant::new(&odd("b")));
+            let manifests = [odd("m1"), odd("m2")];
+            let commits = manifests.clone().map(|manifest| (manifest, 1000));
+            let own = manifests.clone().map(|manifest| (table.clone(), manifest));
+            assert!(here.catalog.swap(&table, None, "a").await.unwrap());
+            assert!(here.catalog.claim(&table, &a, &commits, &[], MINUTE).await.unwrap());
+            assert!(!here.catalog.claim(&table, &b, &commits, &[], MINUTE).await.unwrap());
+            let mut renewed = here.catalog.renew(&a, &own, MINUTE).await.unwrap();
+            renewed.sort();
+            assert_eq!(renewed, own);
+            here.turn(MINUTE).await;
+            assert!(here.catalog.claim(&table, &b, &commits, &here.standing().await.claims, MINUTE).await.unwrap());
+            assert_eq!(here.catalog.ask(&table, &a.name, 1, &odd("settings"), 7, MINUTE).await.unwrap(), 7);
+            assert!(here.catalog.ask_for_less(&table, 5).await.unwrap());
+            let standing = here.standing().await;
+            assert_eq!(standing.asks, [Ask { table: table.clone(), keeper: a.name.clone(), rows: 1, settings: odd("settings"), most_bytes: 5, scheme: SCHEME, left_ms: standing.asks[0].left_ms }]);
+            assert_eq!(standing.claims.iter().map(|claim| (claim.table.clone(), claim.manifest.clone())).collect::<Vec<_>>(), own);
+            assert!(standing.claims.iter().all(|claim| claim.by == b));
+            assert_eq!(here.catalog.let_go(&table, &a, &manifests).await.unwrap(), 0);
+            assert_eq!(here.catalog.let_go(&table, &b, &manifests[..1]).await.unwrap(), 1);
+            assert!(here.catalog.forget(&table).await.unwrap());
+            assert_eq!(here.standing().await, Standing::default());
+            if here.in_memory() {
+                return;
+            }
+            here.sent();
+            let (none, nobody) = ("a\0b".to_string(), Claimant::new("a\0b"));
+            let nowhere = TableName { namespace: "said".to_string(), table: none.clone() };
+            for refused in [
+                here.catalog.claim(&table, &a, &[(none.clone(), 1), ("m1".to_string(), 1)], &[], MINUTE).await.map(drop),
+                here.catalog.claim(&nowhere, &a, &commits, &[], MINUTE).await.map(drop),
+                here.catalog.renew(&nobody, &own, MINUTE).await.map(drop),
+                here.catalog.let_go(&table, &a, &[none.clone()]).await.map(drop),
+                here.catalog.ask(&table, "a", 1, &none, 0, MINUTE).await.map(drop),
+                here.catalog.ask_no_more(&table, &none).await.map(drop),
+            ] {
+                let err = refused.unwrap_err();
+                assert!(format!("{err:#}").contains("takes in no text") && !away(&err) && !may_have_been_made(&err), "{err:#}");
+            }
+            assert_eq!(here.sent(), Some(0));
+        })
+        .await;
     }
 
     /// Whoever is told that one of the two tables is there while the database

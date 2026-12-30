@@ -481,6 +481,29 @@ mod tests {
         .await;
     }
 
+    /// In the database, where another session has one claim of a start's
+    /// locked: its renewal is ended there, is not one that another has taken
+    /// anything by, and is tried again until it goes through.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_renewal_that_waited_for_a_lock_in_vain_is_tried_again() {
+        let Some(here) = Here::in_a_database().await else { return };
+        let (table, clock) = (fresh("said"), Turned::new());
+        let a = start(&here, "a", &clock);
+        let _renewed = a.renewed();
+        assert!(a.claim(&table, &task(&["m1", "m2"])).await.unwrap());
+        let until = async || here.standing().await.claims.iter().map(|claim| claim.until_ms).collect::<Vec<_>>();
+        let (before, waited) = (until().await, crate::catalog::locks_waited_out());
+        let other = here.another_session("SELECT 1 FROM siglake_claims WHERE manifest = 'm2' FOR UPDATE").await;
+        pass(&here, &clock, 35, true).await;
+        assert!(crate::catalog::locks_waited_out() >= waited + 2);
+        assert_eq!((until().await, a.taken().len(), a.held.lock().unwrap().commits.len()), (before, 0, 2));
+        other.batch_execute("ROLLBACK").await.unwrap();
+        pass(&here, &clock, 5, true).await;
+        let whole = LEASE.as_millis() as i64;
+        assert!(here.standing().await.claims.iter().all(|claim| claim.left_ms > whole - 5000));
+        here.gone().await;
+    }
+
     /// What a start has claimed and does not know of, as the answer was lost,
     /// and what it let go of without the catalog's hearing of it, is a wall to
     /// the others until it has run out, and none to the start itself: it may
