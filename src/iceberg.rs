@@ -10747,7 +10747,7 @@ mod tests {
                 let free: Vec<usize> = (0..self.writers.len()).filter(|&n| self.writers[n].borrow().is_some()).collect();
                 let writer = free[self.draw(free.len())];
                 let mut table = self.writers[writer].take().unwrap();
-                let kind = ["rows", "rows", "rows of a log", "rows of a log", "merge", "merge", "merge", "gather", "upkeep", "drop", "many"][self.draw(if deep == 0 { 11 } else { 10 })];
+                let kind = ["rows", "rows", "rows of a log", "rows of a log", "merge", "merge", "merge", "gather", "upkeep", "drop", "many"][self.draw(if deep < 2 { 11 } else { 10 })];
                 let what = format!("{}writer {writer}, {kind}", "  ".repeat(deep));
                 self.said.borrow_mut().push(format!("{what} begins at version {}", table.version()));
                 let told = self.commit(writer, &mut table, kind, deep).await;
@@ -10774,9 +10774,10 @@ mod tests {
                     }
                     return format!("retired {}", report.versions_retired);
                 }
-                // More than one version's log of those before it names.
+                // More than one version's log of those before it names, or
+                // more than a version names snapshots.
                 "many" => {
-                    for _ in 0..KEEP_METADATA_LOG + 5 {
+                    for _ in 0..[KEEP_METADATA_LOG, KEEP_SNAPSHOTS][self.draw(2)] + 5 {
                         let (name, file) = self.file(1, None).await;
                         table.append(&[file], None).await.unwrap();
                         self.rows.borrow_mut().insert(name, Some(true));
@@ -10852,8 +10853,36 @@ mod tests {
 
         /// What the writer of `commit` is told in the end, where the answer
         /// to a try of it is lost by chance, and that to the next, and
-        /// others have their turns before the writer is told that much.
+        /// others have their turns before the writer is told that much. That
+        /// it is not known is wrong where every answer came, and where each
+        /// version since the try is still in the store.
         async fn told<T>(&self, deep: usize, commit: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+            let mut lost = 0;
+            let told = self.in_the_end(deep, commit, &mut lost).await;
+            if let Some(not_known) = told.as_ref().err().and_then(|err| err.downcast_ref::<NotKnown>()) {
+                if lost == 0 || self.all_since(not_known.version).await {
+                    self.wrong.borrow_mut().push(format!("{lost} answers were lost, and it could be told: {not_known}"));
+                }
+            }
+            told
+        }
+
+        /// Whether the table's newest version is in the store and each one
+        /// before it as far as `version`, found one by one: the last line of
+        /// a version's log says where the one before it is.
+        async fn all_since(&self, version: u64) -> bool {
+            let place = self.store.pointer.as_ref().unwrap();
+            let mut at = place.catalog.current(&place.table).await.unwrap().unwrap();
+            while crate::catalog::version_of(&at).unwrap() > version {
+                let Some(bytes) = get(&self.store, &self.store.key(&inside(&self.store, &at).unwrap())).await.unwrap() else { return false };
+                let doc: Value = serde_json::from_slice(&bytes).unwrap();
+                at = doc["metadata-log"].as_array().unwrap().last().unwrap()["metadata-file"].as_str().unwrap().to_string();
+            }
+            true
+        }
+
+        /// [`ByChance::told`], and how many of the answers were `lost`.
+        async fn in_the_end<T>(&self, deep: usize, commit: impl std::future::Future<Output = Result<T>>, lost: &mut usize) -> Result<T> {
             let mut commit = std::pin::pin!(commit);
             let mut next = self.loses();
             while let Some(answer) = next {
@@ -10865,6 +10894,7 @@ mod tests {
                     }
                     () = answer.done() => self.said.borrow_mut().push(format!("{}an answer is lost, {:?}", "  ".repeat(deep), answer.fate())),
                 }
+                *lost += 1;
                 if deep < 2 {
                     for _ in 0..self.draw(4) {
                         self.turn(deep + 1).await;
@@ -10963,8 +10993,10 @@ mod tests {
             for what in ["lost, Done", "lost, NotDone", "lost, Late", "not known", "taken", "conflicts", "after 0"] {
                 *came.entry(what).or_default() += said.iter().filter(|said| said.contains(what)).count();
             }
+            *came.entry("many while another waits").or_default() += said.iter().filter(|said| said.starts_with("  ") && said.contains("many: up to")).count();
         }
-        // Each of the ways was gone many times.
-        assert!(asked.is_some() || came.values().all(|&times| times > 50), "{came:?}");
+        // Each of the ways was gone many times; that a commit is not known
+        // comes of upkeep alone here, which retired the versions since.
+        assert!(asked.is_some() || came.iter().all(|(&what, &times)| times > if what == "not known" { 30 } else { 100 }), "{came:?}");
     }
 }
