@@ -4912,7 +4912,8 @@ struct Try {
 ///
 /// A try that was sent and not answered is noted in `unanswered`: it may have
 /// landed, and the caller is to find out before it goes by its not having
-/// ([`TableState::became`]).
+/// ([`TableState::became`]). One that was never sent, or that the catalog
+/// answered it did not make, has not ([`crate::catalog::may_have_been_made`]).
 async fn put_version(store: &Store, held: Option<&TableState>, version: u64, body: Vec<u8>, unanswered: &mut Unanswered) -> Result<Try> {
     let Some(pointer) = &store.pointer else {
         let key = Table::metadata_key(store, version);
@@ -4941,7 +4942,7 @@ async fn put_version(store: &Store, held: Option<&TableState>, version: u64, bod
     store.store.put(&key, PutPayload::from(body)).await.with_context(|| format!("put {key}"))?;
     let location = store.url_for(&relative);
     let swapped = pointer.swap(base, &location).await;
-    if swapped.is_err() {
+    if swapped.as_ref().is_err_and(crate::catalog::may_have_been_made) {
         unanswered.0.push(location.clone());
     }
     if swapped? {
@@ -10279,6 +10280,16 @@ mod tests {
         }
     }
 
+    /// Where the catalog could not be asked where the table is, nothing was
+    /// sent for the commit: it was not made, whatever has become of the
+    /// table since, and is made then.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_commit_that_was_never_sent_is_made_again_however_late() {
+        let mut lost = answers_lost(&[Fate::NotAsked(0)], Change::RowsRetired, true, KEEP_SNAPSHOTS as u64 + 1, None).await;
+        assert!(lost.made && lost.told.ends_with("after 1 conflicts"), "{}", lost.told);
+        assert_eq!((lost.wrong().await, lost.upkept().await), Default::default());
+    }
+
     /// A swap that waits in the catalog and is made there after its writer
     /// was told that the answer is lost, right before the writer's next one.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -10654,6 +10665,29 @@ mod tests {
         assert!(others.forget(&name).await.unwrap());
     }
 
+    /// A swap that the database refuses is not one that may have been made:
+    /// here the connection takes no changes, as that to a database that
+    /// another has taken over from. Nor is one that there is no connection
+    /// for. In a real catalog, where `SIGLAKE_TEST_CATALOG` names one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_the_database_refuses_is_not_one_that_may_have_been_made() {
+        use crate::catalog::{Catalog, TableName};
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let url = url.trim();
+        let name = TableName { namespace: "refused".to_string(), table: format!("t_{}", uuid::Uuid::now_v7().simple()) };
+        let (store, others) = (Asked::over().0, Catalog::postgres(url));
+        let table = Table::open_or_create(store.clone().in_catalog(others.clone(), name.clone()), TableOptions::default()).await.unwrap();
+        let reads = Catalog::postgres(&format!("{url}{}options=-c%20default_transaction_read_only%3Don", if url.contains('?') { '&' } else { '?' }));
+        let mut unanswered = Unanswered::default();
+        let body = table.state.doc.to_string().into_bytes();
+        let err = put_version(&store.clone().in_catalog(reads, name.clone()), Some(&table.state), 2, body, &mut unanswered).await.err().expect("a refusal");
+        let said = format!("{err:#}");
+        assert!(said.contains("read-only transaction") && !crate::catalog::away(&err), "{said}");
+        assert_eq!(unanswered.0, Vec::<String>::new(), "{said}");
+        assert_eq!(others.current(&name).await.unwrap(), table.state.location);
+        assert!(others.forget(&name).await.unwrap());
+    }
+
     /// What a Postgres does with a swap whose client goes away while the swap
     /// waits for the table's row, which another session holds: it is made all
     /// the same once the row is let go of, with nobody there to be told. The
@@ -10695,7 +10729,9 @@ mod tests {
         .expect("the swap waits for the row");
         way.close.notify_one();
         let told = tokio::time::timeout(Duration::from_secs(4), swap).await.expect("the client is told at once").unwrap();
-        let told = format!("{:#}", told.expect_err("the connection was closed before an answer"));
+        let told = told.expect_err("the connection was closed before an answer");
+        assert!(crate::catalog::may_have_been_made(&told), "{told:#}");
+        let told = format!("{told:#}");
 
         // It waits on without its client, and whoever asks sees the table as
         // it was: so does a server that starts now.
@@ -10894,7 +10930,7 @@ mod tests {
                     }
                     () = answer.done() => self.said.borrow_mut().push(format!("{}an answer is lost, {:?}", "  ".repeat(deep), answer.fate())),
                 }
-                *lost += 1;
+                *lost += usize::from(!matches!(answer.fate(), Fate::NotAsked(_)));
                 if deep < 2 {
                     for _ in 0..self.draw(4) {
                         self.turn(deep + 1).await;
@@ -10907,7 +10943,7 @@ mod tests {
         }
 
         fn loses(&self) -> Option<Arc<crate::catalog::LostAnswer>> {
-            let fate = *[Some(Fate::Done), Some(Fate::Done), Some(Fate::NotDone), Some(Fate::Late), None, None].get(self.draw(6))?;
+            let fate = *[Some(Fate::Done), Some(Fate::Done), Some(Fate::NotDone), Some(Fate::Late), Some(Fate::NotAsked(self.draw(3) as u32)), None, None].get(self.draw(7))?;
             fate.map(|fate| self.catalog.lose_an_answer(fate))
         }
     }
@@ -10990,7 +11026,7 @@ mod tests {
         for seed in asked.clone().unwrap_or(0..200) {
             let (said, wrong) = answers_lost_by_chance(seed).await;
             assert!(wrong.is_empty(), "seed {seed}:\n{}\nwrong:\n{}", said.join("\n"), wrong.join("\n"));
-            for what in ["lost, Done", "lost, NotDone", "lost, Late", "not known", "taken", "conflicts", "after 0"] {
+            for what in ["lost, Done", "lost, NotDone", "lost, Late", "lost, NotAsked", "not known", "taken", "conflicts", "after 0"] {
                 *came.entry(what).or_default() += said.iter().filter(|said| said.contains(what)).count();
             }
             *came.entry("many while another waits").or_default() += said.iter().filter(|said| said.starts_with("  ") && said.contains("many: up to")).count();

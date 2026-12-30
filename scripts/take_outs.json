@@ -3139,7 +3139,7 @@
     "file": "src/iceberg.rs",
     "by": "core: rows_without_a_log_are_in_the_table_once_when_their_answer_is_lost_for_a_hundred_versions",
     "old": [
-      "    if swapped.is_err() {",
+      "    if swapped.as_ref().is_err_and(crate::catalog::may_have_been_made) {",
       "        unanswered.0.push(location.clone());",
       "    }",
       ""
@@ -3289,5 +3289,32 @@
       ""
     ],
     "new": ""
+  },
+  {
+    "name": "a-try-that-was-never-sent-is-noted-as-not-answered",
+    "file": "src/iceberg.rs",
+    "by": "core: a_commit_that_was_never_sent_is_made_again_however_late",
+    "old": "    if pointer.catalog.current(&pointer.table).await?.as_deref() != base {",
+    "new": [
+      "    let asked = pointer.catalog.current(&pointer.table).await;",
+      "    if asked.is_err() {",
+      "        unanswered.0.push(store.url_for(&crate::catalog::metadata_name(version)));",
+      "    }",
+      "    if asked?.as_deref() != base {"
+    ]
+  },
+  {
+    "name": "a-swap-there-was-no-connection-for-may-have-been-made",
+    "file": "src/catalog.rs",
+    "by": "core: a_swap_that_was_never_sent_or_was_refused_was_not_made",
+    "old": "    !err.is::<NotSent>() && !err.chain()",
+    "new": "    !err.chain()"
+  },
+  {
+    "name": "a-swap-the-database-refused-may-have-been-made",
+    "file": "src/iceberg.rs",
+    "by": "core: a_commit_the_database_refuses_is_not_one_that_may_have_been_made",
+    "old": "    if swapped.as_ref().is_err_and(crate::catalog::may_have_been_made) {",
+    "new": "    if swapped.is_err() {"
   }
 ]

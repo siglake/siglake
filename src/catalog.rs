@@ -176,6 +176,36 @@ pub fn away(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| cause.is::<Away>() || cause.downcast_ref::<tokio_postgres::Error>().is_some_and(lost))
 }
 
+/// Said of a swap that was never sent: there was no connection for it.
+#[derive(Debug)]
+struct NotSent;
+
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the swap was not sent")
+    }
+}
+
+/// Whether a swap that failed with `err` may have been made all the same.
+/// Not where there was no connection to send it over, nor where the
+/// database answered that it was not: that it takes no changes for now, or
+/// none from this program, that it has no room, that the row was held for
+/// too long. It may have been where no answer came, and where the answer is
+/// one that can come after the change was made ([`says_no`]).
+pub fn may_have_been_made(err: &anyhow::Error) -> bool {
+    let answered = |of: &tokio_postgres::Error| of.code().is_some_and(|state| says_no(state.code()));
+    !err.is::<NotSent>() && !err.chain().any(|cause| cause.downcast_ref::<tokio_postgres::Error>().is_some_and(answered))
+}
+
+/// Whether the error a database answers a statement with, by its code, says
+/// that the statement was not done. Not so those of a connection that broke
+/// (class 08), of a database that is stopping (57P) or in which something
+/// broke (58, XX), and the one that says that it is not known (40003): a
+/// go-between that lost its database answers with such errors too.
+fn says_no(state: &str) -> bool {
+    state != "40003" && !["08", "57P", "58", "XX"].iter().any(|class| state.starts_with(class))
+}
+
 /// A catalog of tables.
 pub struct Catalog {
     kept: Kept,
@@ -203,6 +233,10 @@ pub(crate) enum Fate {
     /// It waits there, as behind another's lock, and is done right before
     /// the next that anybody asks for.
     Late,
+    /// It was never sent: the question of where the table is, which comes
+    /// before it, did not come to the catalog. So many questions are
+    /// answered first.
+    NotAsked(u32),
 }
 
 /// For tests: an answer that does not come. What was asked is done, or what
@@ -213,6 +247,8 @@ pub(crate) enum Fate {
 #[derive(Default)]
 pub(crate) struct LostAnswer {
     fate: Fate,
+    /// The questions answered before the one that is not.
+    answered: std::sync::atomic::AtomicU32,
     done: tokio::sync::Notify,
     over: tokio::sync::Notify,
 }
@@ -238,6 +274,12 @@ impl LostAnswer {
 
     pub(crate) fn fate(&self) -> Fate {
         self.fate
+    }
+
+    /// Whether a question of where a table is, asked now, is the one that is
+    /// not answered.
+    fn is_of_this_question(&self) -> bool {
+        matches!(self.fate, Fate::NotAsked(before) if self.answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == before)
     }
 
     /// Whoever waits for the answer waits no longer.
@@ -456,8 +498,8 @@ impl Catalog {
         }
     }
 
-    /// For tests: the answer to the next commit's swap is lost
-    /// ([`LostAnswer`]).
+    /// For tests: the answer to the next commit's swap is lost, or that to a
+    /// question before it ([`LostAnswer`]).
     #[cfg(test)]
     pub(crate) fn lose_an_answer(&self, fate: Fate) -> Arc<LostAnswer> {
         let answer = Arc::new(LostAnswer::of(fate));
@@ -591,7 +633,13 @@ impl Catalog {
     /// such table.
     pub async fn current(&self, table: &TableName) -> Result<Option<String>> {
         #[cfg(test)]
-        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let lost = self.lost.lock().expect("the answer to lose").take_if(|answer| answer.is_of_this_question());
+            if let Some(answer) = lost {
+                return Err(anyhow::Error::new(answer.instead().await));
+            }
+        }
         match &self.kept {
             Kept::Memory { tables, away, .. } => Self::there(away).map(|()| tables.lock().expect("the catalog").get(table).cloned()),
             Kept::Postgres { url, client } => {
@@ -624,7 +672,7 @@ impl Catalog {
                 Ok(true)
             }
             Kept::Postgres { url, client } => {
-                let client = self.client(url, client).await?;
+                let client = self.client(url, client).await.context(NotSent)?;
                 let changed = match expected {
                     Some(expected) => client
                         .execute(
@@ -950,11 +998,11 @@ impl Pointer {
             if let Some((table, expected, next)) = late {
                 self.catalog.swap(&table, expected.as_deref(), &next).await?;
             }
-            let lost = self.catalog.lost.lock().expect("the answer to lose").take();
+            let lost = self.catalog.lost.lock().expect("the answer to lose").take_if(|answer| !matches!(answer.fate, Fate::NotAsked(_)));
             if let Some(answer) = lost {
                 match answer.fate {
                     Fate::Done => drop(self.catalog.swap(&self.table, expected, next).await?),
-                    Fate::NotDone => {}
+                    Fate::NotDone | Fate::NotAsked(_) => {}
                     Fate::Late => *self.catalog.late.lock().expect("the late swap") = Some((self.table.clone(), expected.map(str::to_owned), next.to_owned())),
                 }
                 return Err(anyhow::Error::new(answer.instead().await));
@@ -1104,6 +1152,23 @@ mod tests {
         assert!(TableName::parse("logs").is_err());
         assert_eq!(TableName::of_location("s3://bucket/runs/h1b-12131934/").unwrap().to_string(), "default.h1b_12131934");
         assert_eq!(without_password("postgres://siglake:secret@db:5432/catalog"), "postgres://db:5432/catalog");
+    }
+
+    /// Of a swap that no connection could be had for, and of one that the
+    /// database said it did not make, nothing is in doubt. Of one whose
+    /// connection broke, or whose database is going down, it is.
+    #[tokio::test]
+    async fn a_swap_that_was_never_sent_or_was_refused_was_not_made() {
+        let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let err = Catalog::postgres(&format!("postgres://nobody@{nobody}/none")).swap(&fresh("tests"), Some("a"), "b").await.unwrap_err();
+        assert!(away(&err) && !may_have_been_made(&err), "{err:#}");
+        assert!(may_have_been_made(&anyhow::Error::new(Away::said("no answer"))));
+        for refused in ["25006", "42501", "53100", "55P03", "57014", "40001"] {
+            assert!(says_no(refused), "{refused}");
+        }
+        for unsaid in ["08006", "08P01", "40003", "57P01", "57P02", "57P03", "58030", "XX000"] {
+            assert!(!says_no(unsaid), "{unsaid}");
+        }
     }
 
     /// A name no other test, and no earlier run of this one, has used: the
