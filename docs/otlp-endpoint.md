@@ -321,7 +321,11 @@ that nothing else waits for and one look, and no record is read before its
 request is acknowledged.
 
 **Sent again.** *Exactly once is for one server: several servers do not
-share what they remember, as the end of this part says.* A sender that has
+share what they remember, as the end of this part says. And it is of
+requests: a commit that still waits in the catalog's database when its
+server is killed can put its rows in the table twice whatever the server
+remembers ([When the catalog is away](running.md#when-the-catalog-is-away)).*
+A sender that has
 no answer to a request sends it again,
 and does not know whether the first was taken: the server may have been
 killed with the request in its log and no answer given, or the answer lost

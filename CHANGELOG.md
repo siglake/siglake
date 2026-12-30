@@ -226,6 +226,136 @@
 
 ### Not in it yet
 
+- **The rows of a commit that outlives its server.** A server that keeps its
+  log and is killed while a commit of it waits in the catalog's database can
+  leave that commit's rows in the table twice. The next start asks the table
+  once which rows of the log it holds, and reads the others back. If the old
+  commit is made after that, its rows are committed a second time. Every
+  release since 1.0.0 has it, by reading; tests show it in this one, in two
+  halves: a server with its catalog in memory (7 rows acknowledged, 14 in
+  the table), and a commit that a Postgres made after its client had gone.
+  The entry after this one is another fault, of a program that goes on
+  running.
+
+  It takes a database that answers reads and holds back the table's row for
+  longer than the server takes to start again: a session left open with a
+  lock on it, or a database that hangs as it commits. Siglake holds the row
+  no longer than one commit takes. But while the row is held a server that
+  is told to stop does not leave, and is killed when its grace is over.
+
+  What is doubled is one commit for each table whose commit was waiting: as
+  a rule what the server took in one commit interval, five seconds unless
+  told, and more where the commit before it had been held up, or where it
+  was the first after a start that read a long log back. Nothing says so.
+  Commits that wait are safe, and the server goes on taking rows: leave it
+  running until the database takes writes again. If it was killed, see that
+  none of its statements is left in the database before it is started again.
+
+  The first test starts a server twice in one program, on one directory of its
+  log and with the catalog kept in memory. Seven rows are taken and
+  acknowledged, their commit is sent, and no answer to it comes. That server
+  is not killed: it waits for the answer and does nothing more. A second one
+  starts on the log and reads the seven rows back, and the first commit is
+  made right before the second server's own. The table then held 14 rows in
+  two files. Where the first commit was made before the second start, or
+  never, it held 7. The second test sent the statement by which this release
+  commits, once, to a Postgres 17.12 with no limit set on how long a statement
+  or its wait for a lock may take, which is how it comes. It waited for the
+  table's row, which another session held, the connections it had come by were
+  closed, three seconds later it still waited, and when the row was let go it
+  was made. The two were not run as one. Nothing was tried with a database
+  that hangs as it commits, with a standby, with a pooler in between or with
+  another version of Postgres, and nothing with a table without a catalog,
+  where the same lines decide.
+
+  A commit holds the rows its server had ready when it began, and each
+  later try of it sends the same: what comes in while it waits is in the
+  next commit, and is not doubled. Of several statements that a server left
+  for one table one at the most is made. Both by the code.
+
+  To keep from it:
+
+  - **Do not kill or restart a server because its commits stand still**, nor
+    begin an upgrade then. It takes rows into its log meanwhile, up to
+    `--max-uncommitted-mb`, and commits them when the database takes writes
+    again ("When the catalog is away" in
+    [docs/running.md](docs/running.md#when-the-catalog-is-away)). But go on
+    to the next two points soon, in their order: by the code each try leaves
+    its statement and its connection in the database until the row is let go,
+    one more every ten seconds or so from each server, and a database takes
+    only so many connections. That was not tried.
+  - **If a server was killed all the same, end what it left before the row
+    is let go**, and best before it starts again. In `pg_stat_activity` the
+    commit that waited was `active` and waited for a `Lock`, its text
+    beginning `UPDATE iceberg_tables SET metadata_location`. Ask as the role
+    that the servers use or as a superuser: another role may not be shown the
+    text. As a rule several wait: by the code a server that has had no answer
+    for ten seconds sends its commit again on a new connection, and the
+    statement before it stays. Note first what `pg_blocking_pids` says of
+    each: the next step needs that, and it cannot be asked of a statement
+    that has ended. `pg_terminate_backend` and `pg_cancel_backend` were each
+    tried once on such a statement whose program had gone: it ended, and was
+    not made when the row was let go. Take the first: a program has one
+    connection for all its tables, and by reasoning the second leaves what
+    was sent on it behind that statement to be made. End every statement of
+    that form, not the first alone: by the code one of those that are left is
+    made when the row is let go, and a server that still runs sends its own
+    again. Where the killed server has started again already, as a pod does by
+    itself, it is not too late while they still wait for a `Lock`: that is by
+    reasoning, and was not tried.
+  - **Only then end what holds the row.** In the trial one commit waited, and
+    `pg_blocking_pids` of it named the session that held the row, which was
+    `idle in transaction`. Of several that wait it may name another of them,
+    which was not tried: what holds the row is the session it named that is
+    none of these commits itself. See whose session it is first: what it has
+    not committed is lost with it. With that session ended
+    (`pg_terminate_backend`) the commit that waited was made within 0.3
+    seconds, although its program had gone. By the code a server that still
+    runs needs no restart then.
+  - **A `lock_timeout` for the role that servers and compactors use** closes
+    it where a lock holds the row, but for a start within seconds of the
+    kill. With `ALTER ROLE … SET lock_timeout = '5s'` the statement that
+    waited was ended after 5.1 seconds and was not made. A role's setting
+    holds for the connections made after it, and a program makes no new
+    one while it has one: set it before the programs are started on this
+    release, or start them again at a time when commits are made. By the
+    code no statement of a server or a compactor waits for a lock by right
+    for longer than another's commit takes, and a commit that the database
+    ends so is tried again half a second later. It costs something where a
+    lock shuts reads out too, as `VACUUM FULL` takes one. By the code a
+    reader under the same role then goes on answering for the tables it
+    holds, but fails a question about one it has let go of
+    (`--tables-kept`), which without the setting it answers from the version
+    it last saw; and a server that starts with rows in its log can end,
+    where without the setting it stays up and waits. Where the database
+    hangs as it commits, and not on a lock, the setting does not help: that
+    is by reasoning, and was not tried.
+
+  To see that it happened, by the code: the log of the run that was killed
+  says of a commit that it `failed, and is tried again each half second`, if
+  it had waited ten seconds by then, and from there to its end, every ten
+  seconds or so, `the catalog did not answer in 10 s: its connection is let
+  go`; the next start says `replayed … wal segments`; and on a table with one
+  writer `siglake_commit_conflicts` counts one. For as long as versions are
+  kept (32 minutes unless told) the table's metadata shows more. The start
+  prints the version it found (`iceberg table … at metadata version …`). In
+  the versions after that one (`metadata/<version>-….metadata.json`) look at
+  the property `siglake.wal.<name>` of this log ("The name of a log" in
+  [docs/running.md](docs/running.md#the-name-of-a-log)): one version sets it
+  with a time before the start, and a later one sets it anew, with a time
+  after the start, and names a segment that the first named. The rows that the
+  first of the two adds are the ones that are there twice. That is nearly a
+  proof and not one: an entry may name the segments of an earlier commit again
+  while their files are not deleted yet. Once those versions are gone only the
+  rows tell. On the table the first test leaves, a question that grouped the
+  rows by their times, trace, span, service, severity and body and counted
+  them gave the seven rows, each twice; it cannot tell them from rows that a
+  sender sent alike.
+
+  There is no way to mend such a table in this release. No command takes a
+  file or a commit out by its name, and once a merge has taken the two
+  files their rows lie in one file with others. The rows go when the
+  table's retention takes them, and stay where it has none.
 - **A commit that its writer does not know again.** A program that is cut off
   from the catalog just as it commits, for minutes, while others go on
   committing to the same table, can take its own commit for another's when it

@@ -278,6 +278,8 @@ Measured and supported today:
   server that took it is there once: a server remembers what it took for
   ten minutes at the least, through a restart. Of several servers each
   remembers its own, so a request sent again to another may be there twice.
+  So may the rows of a commit that still waited in the catalog's database
+  when its server was killed ([CHANGELOG.md](CHANGELOG.md), 1.0.4).
 - Rows leave a table by retention only. There is no delete by query yet.
 
 Not in 1.0, from 0.x: a live tail, which was planned for 1.0.2 and is
