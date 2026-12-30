@@ -9680,6 +9680,10 @@ mod tests {
         /// puts one merged file in the place of what came of it.
         MergeMerged,
         GatherMerged,
+        /// A merge and a drop that are not made, and the other handle's first
+        /// version puts one merged file in the place of their sources.
+        MergeTaken,
+        DropTaken,
     }
 
     /// A table in memory after a commit whose answer was lost, see
@@ -9754,7 +9758,7 @@ mod tests {
 
         // Of the newer versions, those that add rows: all but the merge.
         let added = match change {
-            Change::RowsMerged | Change::RowsMergedAndRetired | Change::RowsRetiredAndMerged | Change::LoggedRowsMerged | Change::RecordTakenOutMerged | Change::MergeMerged | Change::GatherMerged => newer - 1,
+            Change::RowsMerged | Change::RowsMergedAndRetired | Change::RowsRetiredAndMerged | Change::LoggedRowsMerged | Change::RecordTakenOutMerged | Change::MergeMerged | Change::GatherMerged | Change::MergeTaken | Change::DropTaken => newer - 1,
             _ => newer,
         };
 
@@ -9771,8 +9775,8 @@ mod tests {
                 Change::Rows | Change::RowsMerged | Change::RowsMergedAndRetired | Change::RowsRetiredAndMerged | Change::RowsRetired => writer.append(&[there(&store, "f3", 3).await], Some(&delta(3, "api"))).await,
                 Change::LoggedRows | Change::LoggedRowsMerged => writer.append_logged(&[there(&store, "f3", 3).await], Some(&delta(3, "api")), Some(("one", record.as_str()))).await,
                 Change::RecordTakenOut | Change::RecordTakenOutMerged => writer.append_logged(&[there(&store, "f3", 3).await], Some(&delta(3, "api")), Some(("one", old.as_str()))).await,
-                Change::Merge | Change::MergeMerged => writer.replace(&first, &[DataFile { rows: 30, ..there(&store, "merged", 3).await }]).await,
-                Change::Drop => writer.drop_files(&first).await,
+                Change::Merge | Change::MergeMerged | Change::MergeTaken => writer.replace(&first, &[DataFile { rows: 30, ..there(&store, "merged", 3).await }]).await,
+                Change::Drop | Change::DropTaken => writer.drop_files(&first).await,
                 Change::Gather | Change::GatherMerged => writer.regather(&sources, 10, &|_| false).await.map(|outcome| outcome.expect("a commit")),
             }
         };
@@ -9789,6 +9793,9 @@ mod tests {
             }
             if let Change::MergeMerged | Change::GatherMerged = change {
                 merge_in_one(&mut other, 0, 1, "again", 30).await;
+            }
+            if let Change::MergeTaken | Change::DropTaken = change {
+                merge_in_one(&mut other, 0, 2, "again", 30).await;
             }
             for n in 1..=added {
                 let file = there(&store, &format!("newer{n}"), n).await;
@@ -9821,7 +9828,7 @@ mod tests {
             Change::Merge => vec![("merged", 30)],
             Change::Drop => Vec::new(),
             Change::Gather => vec![("f1", 10), ("f2", 20)],
-            Change::MergeMerged | Change::GatherMerged => vec![("again", 30)],
+            Change::MergeMerged | Change::GatherMerged | Change::MergeTaken | Change::DropTaken => vec![("again", 30)],
             Change::RowsMerged | Change::RowsMergedAndRetired | Change::RowsRetiredAndMerged | Change::LoggedRowsMerged | Change::RecordTakenOutMerged => vec![("f1", 10), ("both", 50)],
         }.into_iter().map(|(name, rows)| (name.to_string(), rows)));
         Lost { store, asked, other, told, made, in_doubt, left, holds }
@@ -10315,6 +10322,23 @@ mod tests {
         let mut lost = answers_lost(&[Fate::NotAsked(0)], Change::RowsRetired, true, KEEP_SNAPSHOTS as u64 + 1, None).await;
         assert!(lost.made && lost.told.ends_with("after 1 conflicts"), "{}", lost.told);
         assert_eq!((lost.wrong().await, lost.upkept().await), Default::default());
+    }
+
+    /// A change of files that never came to the catalog, and all of whose
+    /// sources another has merged since: its writer is told that they are
+    /// taken, and not that nothing is known, as the logs of the versions
+    /// since say so. What it stored for the try goes.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_change_that_never_came_and_whose_files_another_took_is_told_that_they_are_taken() {
+        for change in [Change::MergeTaken, Change::DropTaken] {
+            for newer in [1, KEEP_SNAPSHOTS as u64 + 1] {
+                let mut lost = answers_lost(&[Fate::NotDone], change, true, newer, None).await;
+                let case = format!("{change:?}, {newer} versions later: {}, gone from the store {:?}", lost.told, lost.left);
+                assert!(lost.told.contains("are no longer part of the table: another writer has replaced their files") && !lost.in_doubt, "{case}");
+                assert!(!lost.left.is_empty() && lost.left.iter().all(|name| name.starts_with("metadata/snap-") || name.starts_with("metadata/agg-")), "{case}");
+                assert_eq!((lost.wrong().await, lost.upkept().await), Default::default(), "{case}");
+            }
+        }
     }
 
     /// A swap that waits in the catalog and is made there after its writer

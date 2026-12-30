@@ -3330,5 +3330,31 @@
     "by": "core: a_store_that_does_not_give_a_version_out_is_asked_again_and_not_for_ever_where_it_says_that_one_may_not",
     "old": "                    if TriedAgain::EVERY * refused > REFUSED_FOR {",
     "new": "                    if false {"
+  },
+  {
+    "name": "a-change-the-logs-say-was-not-made-is-not-known",
+    "file": "src/iceberg.rs",
+    "by": "core: a_change_that_never_came_and_whose_files_another_took_is_told_that_they_are_taken",
+    "old": "                Became::NotKnown => self.asked_of_the_logs(&latest, version, &unanswered).await,",
+    "new": [
+      "                Became::NotKnown => match self.asked_of_the_logs(&latest, version, &unanswered).await {",
+      "                    Became::NotMade => Became::NotKnown,",
+      "                    said => said,",
+      "                },"
+    ]
+  },
+  {
+    "name": "the-logs-are-not-asked-for-a-change-of-files",
+    "file": "src/iceberg.rs",
+    "by": "core: a_writer_whose_answer_was_lost_is_told_that_its_commit_is_made_or_that_it_is_not_known",
+    "old": "                Became::NotKnown => self.asked_of_the_logs(&latest, version, &unanswered).await,",
+    "new": "                Became::NotKnown => Became::NotKnown,"
+  },
+  {
+    "name": "the-logs-are-not-asked-for-rows",
+    "file": "src/iceberg.rs",
+    "by": "core: a_writer_whose_answer_was_lost_is_told_that_its_commit_is_made_or_that_it_is_not_known",
+    "old": "                Became::NotKnown => match self.asked_of_the_logs(&latest, version, &unanswered).await {",
+    "new": "                Became::NotKnown => match Became::NotKnown {"
   }
 ]
