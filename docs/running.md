@@ -4960,8 +4960,15 @@ So look before anything is started on such a database:
    and each commit's is one more than the last. By the code a commit that failed
    can leave a file here too. So of the newest file, and of the two at a fall
    (below), see that the `manifest-list` of its current snapshot is in the store
-   (a version from before the first rows has none). Where that is gone, the
-   commit was given up or made again since: leave the file out, and look again.
+   (a version from before the first rows has none). **Where the newest file's is
+   gone and `where` printed that file, its commit was made: do not leave it
+   out**, since to go back can take acknowledged rows out of the table. No
+   server can open the table then (`manifest list … is missing`, or `table
+   aggregates … are missing`). Copy what is gone from the same snapshot's file
+   with a higher number, as the changelog says under 1.0.4 ("Not in it yet", the
+   entry on a copy that lags), and go on with this step. Where another file's is
+   gone, the commit was given up or made again since: leave the file out, and
+   look again.
    But upkeep deletes such lists too: where no file stored before it has its
    list in the store either, there is nothing left to go back to: leave the
    catalog as it is. Leave it so too where upkeep has looked at a table made

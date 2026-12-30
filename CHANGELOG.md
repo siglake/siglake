@@ -442,11 +442,11 @@
   the table, by the code from 32 to 42 minutes after the lost answer on, and
   says so at every look: `version … names …, which is not in the store`. A
   server counts that in `siglake_upkeep_failures`; `siglake upkeep` prints it
-  as `error` and ends with 0. **Do not go back to the version before**, though
-  step 3 of "When the catalog's database is put back" in
-  [docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back)
-  leads there: if the commit was one of rows, that takes them out of the table,
-  and no log has them any more.
+  as `error` and ends with 0. **Do not go back to the version before**: if the
+  commit was one of rows, that takes them out of the table, and no log has them
+  any more. (Step 3 of "When the catalog's database is put back" in
+  [docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back) has
+  this exception.)
 
   It was seen in tests of the next release and of this one's code, with a
   Postgres as the catalog and the old answers put in by the test: one could be
