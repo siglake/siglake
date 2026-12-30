@@ -3369,7 +3369,7 @@
     "file": "src/iceberg.rs",
     "by": "core: the_rows_of_a_tables_first_commit_are_in_it_once_when_its_answer_is_lost",
     "old": "                None => return false,\n            }\n        }\n        false",
-    "new": "                None => at = None,\n            }\n        }\n        false"
+    "new": "                None => return parent.is_none(),\n            }\n        }\n        false"
   },
   {
     "name": "a-commit-is-known-by-the-first-of-its-manifests-alone",
