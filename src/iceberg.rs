@@ -5539,8 +5539,8 @@ pub struct Newest {
 pub struct AnothersFiles {
     table: String,
     url: String,
-    /// The other's newest version that is whole. `None` where so many of its
-    /// newest cannot be read that no more were asked for.
+    /// The other's newest version that is whole. `None` where none of its
+    /// newest can be read.
     newest: Option<Newest>,
     /// What a command is told of the table ([`told_of`]).
     told: String,
@@ -5611,10 +5611,7 @@ impl Line {
 /// its place for itself a few, which tries that were cut off have left.
 pub(crate) async fn anothers_files(store: &Store, unnamed: Vec<String>) -> Result<Option<AnothersFiles>> {
     let Some(pointer) = &store.pointer else { return Ok(None) };
-    // Taken out of the catalog since the look began, it has nothing deleted either.
-    let Some(at) = pointer.current().await? else { return Err(no_table_at(store).await) };
-    let bytes = get(store, &store.key(&inside(store, &at.location)?)).await?.with_context(|| format!("the catalog names {} for {}, which is not in the store", at.location, pointer.table))?;
-    let doc: Value = serde_json::from_slice(&bytes).with_context(|| format!("parse {}", at.location))?;
+    let doc = doc_now(store, pointer).await?;
     if doc["properties"][MADE_OVER_PROPERTY] == "true" {
         return Ok(None);
     }
@@ -5625,6 +5622,14 @@ pub(crate) async fn anothers_files(store: &Store, unnamed: Vec<String>) -> Resul
         Looked::AtAll => return Ok(None),
     };
     Ok(Some(AnothersFiles { table: pointer.table.to_string(), url: store.url.clone(), newest, told: told_of(&doc).unwrap_or_default() }))
+}
+
+/// The metadata of the version that the catalog names now. Taken out of the
+/// catalog since a look began, a table has nothing deleted.
+async fn doc_now(store: &Store, pointer: &crate::catalog::Pointer) -> Result<Value> {
+    let Some(at) = pointer.current().await? else { return Err(no_table_at(store).await) };
+    let bytes = get(store, &store.key(&inside(store, &at.location)?)).await?.with_context(|| format!("the catalog names {} for {}, which is not in the store", at.location, pointer.table))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("parse {}", at.location))
 }
 
 /// What is said by a program that finds no table at the store's place.
@@ -5709,7 +5714,8 @@ enum Looked {
     Whole(Newest),
     /// All were looked at, and none can be read.
     AtAll,
-    /// None of the newest can be read, and no more were looked at.
+    /// None that is there can be read, or none of the newest: no more were
+    /// looked at then.
     NoFurther,
 }
 
@@ -5720,6 +5726,23 @@ impl Looked {
             Looked::AtAll | Looked::NoFurther => None,
         }
     }
+}
+
+/// Whether a version's metadata is of another table than the one whose
+/// `table-uuid` is `own`, and has a snapshot.
+fn is_anothers(metadata: &[u8], own: &Value) -> bool {
+    serde_json::from_slice::<Value>(metadata).is_ok_and(|doc| doc["table-uuid"] != *own && doc["snapshots"].as_array().is_some_and(|all| !all.is_empty()))
+}
+
+/// Which of `unnamed`, metadata files as [`anothers_files`] is given them,
+/// are of another table's versions: for whoever lets go of its files. While
+/// its versions are there and their files are not, no look could tell that
+/// from a table that is to be left.
+pub(crate) async fn anothers_versions(store: &Store, unnamed: Vec<String>) -> Result<Vec<String>> {
+    let Some(pointer) = &store.pointer else { return Ok(Vec::new()) };
+    let own = &doc_now(store, pointer).await?["table-uuid"];
+    let asked = unnamed.into_iter().map(|relative| async move { Ok::<_, anyhow::Error>(get(store, &store.key(&relative)).await?.filter(|bytes| is_anothers(bytes, own)).map(|_| relative)) });
+    Ok(stream::iter(asked).buffered(16).try_collect::<Vec<_>>().await?.into_iter().flatten().collect())
 }
 
 /// Of the metadata files of a catalog's table, the newest version that can
@@ -5737,7 +5760,7 @@ impl Looked {
 async fn newest_whole(store: &Store, files: Vec<String>, own: Option<&Value>) -> Result<Looked> {
     /// How many are read at the most.
     const TRIES: usize = 16;
-    let anothers = |bytes: &[u8]| own.is_none_or(|own| serde_json::from_slice::<Value>(bytes).is_ok_and(|doc| doc["table-uuid"] != *own && doc["snapshots"].as_array().is_some_and(|all| !all.is_empty())));
+    let anothers = |bytes: &[u8]| own.is_none_or(|own| is_anothers(bytes, own));
     let mut files: Vec<(u64, String)> = files.into_iter().filter(|name| !name.starts_with('v')).filter_map(|name| Some((crate::catalog::version_of(&name)?, name))).collect();
     // The later of one number first: the names tell the time.
     files.sort_unstable_by(|a, b| b.cmp(a));
@@ -5776,7 +5799,7 @@ async fn newest_whole(store: &Store, files: Vec<String>, own: Option<&Value>) ->
             return Ok(Looked::NoFurther);
         }
     }
-    Ok(Looked::AtAll)
+    Ok(if tries == 0 { Looked::AtAll } else { Looked::NoFurther })
 }
 
 /// What lies where a table is about to be made.
@@ -5825,7 +5848,13 @@ async fn lies_there(store: &Store) -> Result<Lies> {
             }
         }
     }
-    if !old {
+    // Two tables at one place delete each other's files, whoever says that
+    // the second is to be made: over one that nothing is in yet, too.
+    let other = match files.is_empty() {
+        true => None,
+        false => pointer.catalog.another_at(&pointer.table, &store.url).await?,
+    };
+    if !old && other.is_none() {
         return Ok(Lies::Nothing);
     }
     // Made by another node since the catalog was asked, it may have gone on
@@ -5833,9 +5862,6 @@ async fn lies_there(store: &Store) -> Result<Lies> {
     if pointer.current().await?.is_some() {
         return Ok(Lies::Made);
     }
-    // Two tables at one place delete each other's files, whoever says that
-    // the second is to be made.
-    let other = pointer.catalog.another_at(&pointer.table, &store.url).await?;
     let newest = match &other {
         Some(_) => None,
         None => newest_whole(store, files, None).await?.newest(),
@@ -9560,6 +9586,14 @@ pub(crate) mod tests {
         crate::catalog::point(&catalog, &another, &at[1], "us-west-2").await.unwrap();
         assert_eq!(Table::open_or_create(renamed, TableOptions::default()).await.unwrap().total_rows(), 160);
         assert!(catalog.forget(&another).await.unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+
+        // Nor over one that nothing is in yet.
+        let (dir, store, catalog, name) = cataloged();
+        drop(Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap());
+        let refused = Table::open_or_create(Store { pointer: None, ..store.clone() }.in_catalog(catalog.clone(), another.clone()), TableOptions::default()).await.err().expect("made");
+        assert!(refused.to_string().contains(&format!("has the table at {} as {name}: ", store.url)), "{refused:#}");
+        assert!(catalog.forget(&name).await.unwrap());
         std::fs::remove_dir_all(&dir).ok();
     }
 

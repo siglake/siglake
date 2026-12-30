@@ -732,7 +732,7 @@ async fn sweep_by(store: &Store, shape: Shape, older: Duration, anothers: bool, 
         kept.extend(refs.objects.into_keys().chain(through.into_keys()));
     }
     let horizon_ms = horizon_ms - older.as_millis() as i64;
-    let (mut gone, mut bytes, mut unnamed) = (Vec::new(), 0, Vec::new());
+    let (mut gone, mut bytes, mut unnamed, mut later) = (Vec::new(), 0, Vec::new(), HashMap::new());
     let own: HashSet<String> = versions.iter().map(|version| iceberg::version_objects(store, *version).0).collect();
     for (path, (size, stored_ms)) in held.others {
         if path.ends_with(".metadata.json") && !own.contains(&path) {
@@ -746,11 +746,19 @@ async fn sweep_by(store: &Store, shape: Shape, older: Duration, anothers: bool, 
                 bytes += size;
                 gone.push(path);
             }
-            Some(false) => {}
+            Some(false) => {
+                later.insert(path, size);
+            }
             None => report.unknown += 1,
         }
     }
-    if !gone.is_empty() && !anothers {
+    if anothers {
+        // Last, so that a look that is cut off leaves what says whose the files are.
+        for path in iceberg::anothers_versions(store, unnamed.into_iter().filter(|path| later.contains_key(path)).collect()).await? {
+            bytes += later[&path];
+            gone.push(path);
+        }
+    } else if !gone.is_empty() {
         if let Some(other) = iceberg::anothers_files(store, unnamed).await? {
             return Err(other.into());
         }
@@ -1114,7 +1122,8 @@ mod tests {
     /// Of another table the version that is said is its newest, however many
     /// it has: whoever goes back to an older one has the rows committed since
     /// deleted. Where so many of its newest cannot be read that no more are
-    /// asked for, its files are left all the same, and none is said.
+    /// asked for, or the one that is there cannot, its files are left all the
+    /// same, and none is said.
     #[tokio::test(flavor = "current_thread")]
     async fn the_newest_of_many_versions_of_another_table_is_said() {
         use crate::iceberg::tests::{made_anew_by_an_older_release, of_three_commits, there};
@@ -1154,6 +1163,22 @@ mod tests {
         }
         let said = look(&store).await;
         assert!(said.contains(" The other's newest versions cannot be read. ") && !said.contains("catalog point"), "{said}");
+        assert!(dir.join("data/f1.parquet").exists());
+        // Let go of by hand it is gone, its versions too, and the looks after that are good ones. What the table itself has
+        // under a later number is left: a commit may be about to name it.
+        let kept = std::fs::read(at.strip_prefix("file://").unwrap()).unwrap();
+        std::fs::copy(anews.strip_prefix("file://").unwrap(), dir.join(crate::catalog::metadata_name(90))).unwrap();
+        run(&store, Shape::Otel, &UpkeepConfig { anothers: true, ..all.clone() }, false, &mut Report::default()).await.unwrap();
+        let left = |from: u64| std::fs::read_dir(dir.join("metadata")).unwrap().filter(|entry| crate::catalog::version_of(entry.as_ref().unwrap().file_name().to_str().unwrap()).is_some_and(|version| version >= from)).count();
+        assert_eq!((dir.join("data/f1.parquet").exists(), dir.join("data/new.parquet").exists(), left(3), left(90)), (false, true, 1, 1));
+        let orphan = || std::fs::File::create(dir.join("data/f1.parquet")).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        orphan();
+        run(&store, Shape::Otel, &all, false, &mut Report::default()).await.unwrap();
+        assert!(!dir.join("data/f1.parquet").exists());
+        orphan();
+        std::fs::write(at.strip_prefix("file://").unwrap(), kept).unwrap();
+        // The one version that is there cannot be read either.
+        assert_eq!(look(&store).await, said);
         assert!(dir.join("data/f1.parquet").exists());
         assert!(catalog.forget(&name).await.unwrap());
         std::fs::remove_dir_all(&dir).ok();

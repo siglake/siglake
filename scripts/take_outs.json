@@ -4911,8 +4911,14 @@
     "name": "another-tables-files-stay-where-somebody-lets-go-of-them",
     "file": "src/upkeep.rs",
     "by": "core: upkeep_leaves_the_files_of_a_table_that_its_catalog_has_lost",
-    "old": "if !gone.is_empty() && !anothers {",
-    "new": "if !gone.is_empty() {"
+    "old": [
+      "    if anothers {",
+      "        // Last, so"
+    ],
+    "new": [
+      "    if false {",
+      "        // Last, so"
+    ]
   },
   {
     "name": "another-tables-files-stay-where-a-table-was-made-over-them-on-purpose",
@@ -4930,8 +4936,8 @@
     "name": "a-node-that-lost-its-turn-to-make-the-table-stops-upkeep",
     "file": "src/iceberg.rs",
     "by": "core: upkeep_leaves_the_files_of_a_table_that_its_catalog_has_lost",
-    "old": "doc[\"table-uuid\"] != *own && doc[\"snapshots\"].as_array().is_some_and(|all| !all.is_empty())));",
-    "new": "doc[\"table-uuid\"] != *own));"
+    "old": "doc[\"table-uuid\"] != *own && doc[\"snapshots\"].as_array().is_some_and(|all| !all.is_empty()))",
+    "new": "doc[\"table-uuid\"] != *own)"
   },
   {
     "name": "a-look-over-a-table-gone-from-its-catalog-is-a-good-one",
@@ -5115,7 +5121,7 @@
     "file": "src/iceberg.rs",
     "by": "core: no_table_is_made_over_one_that_its_catalog_no_longer_has",
     "old": "let Some(at) = pointer.current().await? else { return Err(no_table_at(store).await) };",
-    "new": "let Some(at) = pointer.current().await? else { return Ok(None) };"
+    "new": "let Some(at) = pointer.current().await? else { return Ok(Value::Null) };"
   },
   {
     "name": "a-table-is-made-over-one-that-has-another-name",
@@ -5198,8 +5204,8 @@
     "name": "a-table-that-has-another-name-is-said-to-be-lost",
     "file": "src/iceberg.rs",
     "by": "core: no_table_is_made_over_one_that_its_catalog_has_under_another_name requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none",
-    "old": "let other = pointer.catalog.another_at(&pointer.table, &store.url).await?;",
-    "new": "let other = pointer.catalog.another_at(&pointer.table, &store.url).await?.filter(|_| false);"
+    "old": "false => pointer.catalog.another_at(&pointer.table, &store.url).await?,",
+    "new": "false => pointer.catalog.another_at(&pointer.table, &store.url).await?.filter(|_| false),"
   },
   {
     "name": "a-manifest-list-that-does-not-come-makes-a-version-unreadable",
@@ -5212,5 +5218,38 @@
     "new": [
       "Err(_) => continue,"
     ]
+  },
+  {
+    "name": "another-tables-one-version-that-cannot-be-read-is-no-table",
+    "file": "src/iceberg.rs",
+    "by": "core: the_newest_of_many_versions_of_another_table_is_said",
+    "old": "Ok(if tries == 0 { Looked::AtAll } else { Looked::NoFurther })",
+    "new": "Ok(Looked::AtAll)"
+  },
+  {
+    "name": "a-table-is-made-over-an-empty-one-that-has-another-name",
+    "file": "src/iceberg.rs",
+    "by": "core: no_table_is_made_over_one_that_its_catalog_has_under_another_name",
+    "old": "    if !old && other.is_none() {",
+    "new": "    if !old {"
+  },
+  {
+    "name": "another-table-that-was-let-go-of-stops-every-look",
+    "file": "src/upkeep.rs",
+    "by": "core: the_newest_of_many_versions_of_another_table_is_said upkeep_leaves_the_files_of_a_table_that_its_catalog_has_lost",
+    "old": [
+      "            bytes += later[&path];",
+      "            gone.push(path);"
+    ],
+    "new": [
+      "            bytes += later[&path];"
+    ]
+  },
+  {
+    "name": "letting-go-of-another-table-takes-the-tables-own-tries",
+    "file": "src/iceberg.rs",
+    "by": "core: the_newest_of_many_versions_of_another_table_is_said",
+    "old": ".filter(|bytes| is_anothers(bytes, own)).map(|_| relative)",
+    "new": ".map(|_| relative)"
   }
 ]
