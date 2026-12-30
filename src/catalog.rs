@@ -34,16 +34,20 @@
 //! certificate checked against the machine's authorities and those of the
 //! file `SIGLAKE_CATALOG_CA` names, which is how a database whose
 //! certificate is signed by its provider's own authority is reached.
+//! `SIGLAKE_CATALOG_LOCK_SECS` is how long a statement waits there for what
+//! another session has locked ([`LOCK_WAIT`]).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Subcommand};
 use serde_json::json;
 use tokio::sync::RwLock;
-use tokio_postgres::error::Severity;
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::error::{Severity, SqlState};
+use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
 use object_store::ObjectStoreExt;
 
@@ -136,7 +140,7 @@ pub fn metadata_name(version: u64) -> String {
 enum Kept {
     /// A Postgres database. The connection is made when first needed and
     /// again when it is lost.
-    Postgres { url: String, client: RwLock<Option<Arc<Client>>> },
+    Postgres { url: String, client: RwLock<Option<Arc<Client>>>, lock_wait: Duration },
     Memory { tables: Mutex<HashMap<TableName, String>>, keepers: Mutex<HashMap<TableName, (String, i64)>>, compactors: Mutex<HashMap<(String, String), i64>>, away: std::sync::atomic::AtomicBool },
 }
 
@@ -165,16 +169,31 @@ impl std::fmt::Display for Away {
 impl std::error::Error for Away {}
 
 /// Whether `err` is of the catalog being away, or was caused by it: its
-/// database not reached, the connection to it lost, or the database
-/// stopping or starting. Not what the URL says wrongly, who it says we
-/// are, or what the database answers.
+/// database not reached, the connection to it lost, the database stopping
+/// or starting, or a statement ended there because it waited for too long
+/// ([`waited_out`]). Not what the URL says wrongly, who it says we are, or
+/// what else the database answers.
 pub fn away(err: &anyhow::Error) -> bool {
     let lost = |of: &tokio_postgres::Error| {
         of.is_closed()
             || std::error::Error::source(of).is_some_and(|cause| cause.is::<std::io::Error>())
             || of.code().is_some_and(|state| matches!(state.code(), "57P01" | "57P02" | "57P03"))
     };
-    err.chain().any(|cause| cause.is::<Away>() || cause.downcast_ref::<tokio_postgres::Error>().is_some_and(lost))
+    waited_out(err) || err.chain().any(|cause| cause.is::<Away>() || cause.downcast_ref::<tokio_postgres::Error>().is_some_and(lost))
+}
+
+/// Whether `err` is of a statement that the catalog's database ended before
+/// it was done, since it had waited for as long as it may ([`LOCK_WAIT`]):
+/// nothing of it was done, and it is asked again.
+pub fn waited_out(err: &anyhow::Error) -> bool {
+    ended_for(err).is_some()
+}
+
+/// The same, with what it was ended for: a lock of another session's, or all
+/// that it waited for together.
+fn ended_for(err: &anyhow::Error) -> Option<&SqlState> {
+    let codes = err.chain().filter_map(|cause| cause.downcast_ref::<tokio_postgres::Error>()?.code());
+    codes.into_iter().find(|code| [&SqlState::LOCK_NOT_AVAILABLE, &SqlState::QUERY_CANCELED].contains(code))
 }
 
 /// Said of a swap that was never sent: there was no connection for it.
@@ -310,16 +329,115 @@ impl LostAnswer {
 /// the catalog is away ([`Away`]), which every one of them knows what to do
 /// about. What a catalog is asked is a row by its key, answered in
 /// milliseconds.
-const CONNECT_WITHIN: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 5 });
-const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 5 } else { 10 });
+const CONNECT_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+const ANSWER_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 10 });
 /// After a try to connect that ran out of time, none tries for this long.
-const TRY_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+const TRY_AGAIN_AFTER: Duration = Duration::from_secs(1);
+
+/// How long a statement waits in the database for what another session has
+/// locked there, unless `SIGLAKE_CATALOG_LOCK_SECS` says otherwise. Past it
+/// the database ends the statement, says so, and nothing of it was done.
+///
+/// It bounds what is left behind. A statement that nobody waits for any
+/// more goes on waiting in the database, with its connection, for as long as
+/// the lock is held, and is then done: whoever asked has let that connection
+/// go and asked again on another, once every ten seconds, or has been killed
+/// and started anew. So the answer is awaited for longer than a lock is
+/// ([`answers_within`]).
+///
+/// That is of one lock. A statement can wait for several, one after the
+/// other: for its table's, for its turn at a row that others wait for too,
+/// and then for that row. So it is ended as a whole as well, just before
+/// its answer would be given up ([`ends_within`]).
+pub const LOCK_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 });
+
+/// How long an answer is awaited where a statement waits for a lock for
+/// `lock_wait`: long enough to be told that it did.
+fn answers_within(lock_wait: Duration) -> Duration {
+    ANSWER_WITHIN.max(lock_wait.saturating_add(ANSWER_WITHIN / 2))
+}
+
+/// How long a statement may take in all: it is ended before nobody waits
+/// for its answer any more.
+fn ends_within(lock_wait: Duration) -> Duration {
+    answers_within(lock_wait) - ANSWER_WITHIN / 10
+}
+
+/// The statements of this process that waited for as long as one may, and
+/// were ended for it.
+static WAITED_OUT: AtomicU64 = AtomicU64::new(0);
+
+pub fn locks_waited_out() -> u64 {
+    WAITED_OUT.load(Ordering::Relaxed)
+}
+
+/// What `SIGLAKE_CATALOG_LOCK_SECS` says.
+fn lock_wait(said: Option<&str>) -> Result<Duration> {
+    let Some(said) = said.map(str::trim).filter(|said| !said.is_empty()) else { return Ok(LOCK_WAIT) };
+    match said.parse::<f64>() {
+        Ok(secs) if (0.0..=3600.0).contains(&secs) => Ok(Duration::from_secs_f64(secs)),
+        _ => bail!("SIGLAKE_CATALOG_LOCK_SECS is a number of seconds up to 3600, or 0 for no bound, not {said:?}"),
+    }
+}
+
+/// A value of a statement, written into its text.
+enum Value<'a> {
+    Text(&'a str),
+    Number(i64),
+    Texts(&'a [String]),
+}
+
+use Value::{Number, Text, Texts};
+
+/// `said` as a text of the database's language, whatever its setting of
+/// `standard_conforming_strings`, as libpq writes one.
+fn quoted(said: &str) -> Result<String> {
+    if said.contains('\0') {
+        bail!("{said:?} has a byte in it that the catalog's database takes in no text");
+    }
+    let doubled = said.replace('\'', "''");
+    Ok(match said.contains('\\') {
+        true => format!(" E'{}'", doubled.replace('\\', "\\\\")),
+        false => format!("'{doubled}'"),
+    })
+}
+
+/// `sql` with each `$1`, `$2` in it written out.
+fn written(sql: &str, values: &[Value<'_>]) -> Result<String> {
+    let mut out = String::with_capacity(sql.len() + 256);
+    let mut parts = sql.split('$');
+    out.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        let digits = part.bytes().take_while(u8::is_ascii_digit).count();
+        let value = part[..digits].parse::<usize>().ok().and_then(|n| values.get(n.checked_sub(1)?)).with_context(|| format!("a value for ${part}"))?;
+        match value {
+            Text(said) => out.push_str(&quoted(said)?),
+            Number(said) => out.push_str(&format!("({said})")),
+            Texts(all) => out.push_str(&format!("ARRAY[{}]::text[]", all.iter().map(|said| quoted(said)).collect::<Result<Vec<_>>>()?.join(","))),
+        }
+        out.push_str(&part[digits..]);
+    }
+    Ok(out)
+}
+
+/// `sql`, which waits for no lock for longer than `lock_wait`, and ends
+/// within [`ends_within`]: that is set for the transaction that the
+/// statements of one request are, and is gone with it. A database's connection may be another's before and after, where
+/// a pooler hands them round between transactions, so neither what a
+/// connection is opened with nor a setting of its session would do. With
+/// nothing to wait for it is `sql` as it is.
+fn bounded(sql: &str, lock_wait: Duration) -> String {
+    match lock_wait.is_zero() {
+        true => sql.to_string(),
+        false => format!("SELECT set_config('lock_timeout', '{}ms', true), set_config('statement_timeout', '{}ms', true); {sql}", lock_wait.as_millis().max(1), ends_within(lock_wait).as_millis()),
+    }
+}
 
 /// What the database answers, unless that takes longer than it may.
-async fn answered<T>(asked: impl std::future::Future<Output = Result<T, tokio_postgres::Error>>) -> Result<T> {
-    match tokio::time::timeout(ANSWER_WITHIN, asked).await {
+async fn answered<T>(within: Duration, asked: impl std::future::Future<Output = Result<T, tokio_postgres::Error>>) -> Result<T> {
+    match tokio::time::timeout(within, asked).await {
         Ok(answer) => Ok(answer?),
-        Err(_) => Err(anyhow::Error::new(Away::said(format!("the catalog did not answer in {} s", ANSWER_WITHIN.as_secs())))),
+        Err(_) => Err(anyhow::Error::new(Away::said(format!("the catalog did not answer in {} s", within.as_secs())))),
     }
 }
 
@@ -329,39 +447,83 @@ async fn answered<T>(asked: impl std::future::Future<Output = Result<T, tokio_po
 struct Asked<'a> {
     client: Arc<Client>,
     slot: &'a RwLock<Option<Arc<Client>>>,
+    lock_wait: Duration,
 }
 
-type Param<'a> = &'a (dyn tokio_postgres::types::ToSql + Sync);
+/// A row of an answer, each value as the database writes it.
+struct Row(tokio_postgres::SimpleQueryRow);
+
+impl Row {
+    fn text(&self, column: usize) -> Option<String> {
+        self.0.get(column).map(str::to_string)
+    }
+
+    fn said(&self, column: usize) -> String {
+        self.text(column).unwrap_or_default()
+    }
+
+    fn number(&self, column: usize) -> Result<i64> {
+        self.0.get(column).and_then(|said| said.parse().ok()).context("the catalog's database did not answer with a number")
+    }
+}
 
 impl Asked<'_> {
-    async fn within<T>(&self, asked: impl std::future::Future<Output = Result<T, tokio_postgres::Error>>) -> Result<T> {
-        let answer = answered(asked).await;
+    /// One request, one transaction, one answer: the rows of `sql`, and how
+    /// many it changed. All of it goes at once, with its values written in.
+    async fn ask(&self, sql: &str, values: &[Value<'_>]) -> Result<(Vec<Row>, u64)> {
+        // What cannot be written is not sent, and a swap of it was not made.
+        let sql = bounded(&written(sql, values).context(NotSent)?, self.lock_wait);
+        let within = answers_within(self.lock_wait);
+        let answer = answered(within, self.client.simple_query(&sql)).await;
         if answer.as_ref().is_err_and(|err| err.is::<Away>()) {
             let mut slot = self.slot.write().await;
             // Unless another has taken its place already.
             if slot.as_ref().is_some_and(|held| Arc::ptr_eq(held, &self.client)) {
-                eprintln!("the catalog did not answer in {} s: its connection is let go", ANSWER_WITHIN.as_secs());
+                eprintln!("the catalog did not answer in {} s: its connection is let go", within.as_secs());
                 *slot = None;
             }
         }
-        answer
+        let answer = told(answer, self.lock_wait)?;
+        // Of the last statement: the one before it says how long to wait.
+        let (mut rows, mut changed) = (Vec::new(), 0);
+        for said in answer {
+            match said {
+                SimpleQueryMessage::RowDescription(_) => rows.clear(),
+                SimpleQueryMessage::Row(row) => rows.push(Row(row)),
+                SimpleQueryMessage::CommandComplete(rows) => changed = rows,
+                _ => {}
+            }
+        }
+        Ok((rows, changed))
     }
 
-    async fn query(&self, sql: &str, params: &[Param<'_>]) -> Result<Vec<tokio_postgres::Row>> {
-        self.within(self.client.query(sql, params)).await
+    async fn query(&self, sql: &str, values: &[Value<'_>]) -> Result<Vec<Row>> {
+        Ok(self.ask(sql, values).await?.0)
     }
 
-    async fn query_opt(&self, sql: &str, params: &[Param<'_>]) -> Result<Option<tokio_postgres::Row>> {
-        self.within(self.client.query_opt(sql, params)).await
+    async fn query_opt(&self, sql: &str, values: &[Value<'_>]) -> Result<Option<Row>> {
+        Ok(self.query(sql, values).await?.into_iter().next())
     }
 
-    async fn execute(&self, sql: &str, params: &[Param<'_>]) -> Result<u64> {
-        self.within(self.client.execute(sql, params)).await
+    async fn execute(&self, sql: &str, values: &[Value<'_>]) -> Result<u64> {
+        Ok(self.ask(sql, values).await?.1)
     }
 
-    async fn batch_execute(&self, sql: &str) -> Result<()> {
-        self.within(self.client.batch_execute(sql)).await
-    }
+}
+
+/// An answer, with what is to be said where it is that the statement waited
+/// for too long, which is counted here.
+fn told<T>(answer: Result<T>, lock_wait: Duration) -> Result<T> {
+    answer.map_err(|err| {
+        let said = match ended_for(&err) {
+            Some(code) if *code == SqlState::LOCK_NOT_AVAILABLE && lock_wait.is_zero() => "another session of the catalog's database has it locked".to_string(),
+            Some(code) if *code == SqlState::LOCK_NOT_AVAILABLE => format!("another session of the catalog's database has it locked, and this waited for {} s", lock_wait.as_secs_f64()),
+            Some(_) => "the catalog's database ended this before it was done".to_string(),
+            None => return err,
+        };
+        WAITED_OUT.fetch_add(1, Ordering::Relaxed);
+        err.context(said)
+    })
 }
 
 impl std::fmt::Debug for Catalog {
@@ -494,7 +656,13 @@ impl Catalog {
     /// A catalog in the Postgres database at `url`. Nothing is asked of the
     /// database until the catalog is first used.
     pub fn postgres(url: &str) -> Arc<Catalog> {
-        Arc::new(Catalog { kept: Kept::Postgres { url: url.to_string(), client: RwLock::new(None) }, silent: Default::default(), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default() })
+        Self::postgres_waiting(url, LOCK_WAIT)
+    }
+
+    /// The same, where a statement waits for a lock for `lock_wait`, or for
+    /// as long as the database lets it with nothing.
+    pub fn postgres_waiting(url: &str, lock_wait: Duration) -> Arc<Catalog> {
+        Arc::new(Catalog { kept: Kept::Postgres { url: url.to_string(), client: RwLock::new(None), lock_wait }, silent: Default::default(), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default() })
     }
 
     /// A catalog that lives and dies with the program.
@@ -553,7 +721,7 @@ impl Catalog {
     /// has it. One held in memory is itself.
     pub fn another(self: &Arc<Catalog>) -> Arc<Catalog> {
         match &self.kept {
-            Kept::Postgres { url, .. } => Catalog::postgres(url),
+            Kept::Postgres { url, lock_wait, .. } => Catalog::postgres_waiting(url, *lock_wait),
             Kept::Memory { .. } => self.clone(),
         }
     }
@@ -586,17 +754,18 @@ impl Catalog {
         if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) {
             bail!("SIGLAKE_CATALOG is a postgres:// URL, not {:?}", without_password(&url));
         }
+        let lock_wait = lock_wait(std::env::var("SIGLAKE_CATALOG_LOCK_SECS").ok().as_deref())?;
         // One for the program: its tables share the connection.
-        Ok(NAMED.get_or_init(|| Some(Catalog::postgres(&url))).clone())
+        Ok(NAMED.get_or_init(|| Some(Catalog::postgres_waiting(&url, lock_wait))).clone())
     }
 
-    async fn client<'a>(&self, url: &str, slot: &'a RwLock<Option<Arc<Client>>>) -> Result<Asked<'a>> {
+    async fn client<'a>(&self, url: &str, slot: &'a RwLock<Option<Arc<Client>>>, lock_wait: Duration) -> Result<Asked<'a>> {
         if let Some(client) = slot.read().await.as_ref().filter(|client| !client.is_closed()) {
-            return Ok(Asked { client: client.clone(), slot });
+            return Ok(Asked { client: client.clone(), slot, lock_wait });
         }
         let mut held = slot.write().await;
         if let Some(client) = held.as_ref().filter(|client| !client.is_closed()) {
-            return Ok(Asked { client: client.clone(), slot });
+            return Ok(Asked { client: client.clone(), slot, lock_wait });
         }
         // One connects at a time, and for a second after a try that ran out
         // of time none tries: whoever asks then is told what it found. With
@@ -620,12 +789,15 @@ impl Catalog {
             // only then: one that may read the catalog and nothing else is not
             // asked to make anything. Two making them at once: one of them is
             // told they are there already, and they are.
-            if let Err(missing) = answered(client.batch_execute(THERE)).await {
-                if missing.is::<Away>() {
-                    return Err(missing.context(format!("ask the catalog at {}", without_password(url))));
+            let within = answers_within(lock_wait);
+            let (there, create) = (bounded(THERE, lock_wait), bounded(CREATE, lock_wait));
+            if let Err(missing) = answered(within, client.batch_execute(&there)).await {
+                // Nor where one of them is locked: it is there.
+                if missing.is::<Away>() || waited_out(&missing) {
+                    return told(Err(missing), lock_wait).with_context(|| format!("ask the catalog at {}", without_password(url)));
                 }
-                if let Err(first) = answered(client.batch_execute(CREATE)).await {
-                    answered(client.batch_execute(CREATE)).await.map_err(|_| first).context("make the catalog's tables")?;
+                if let Err(first) = answered(within, client.batch_execute(&create)).await {
+                    answered(within, client.batch_execute(&create)).await.map_err(|_| first).context("make the catalog's tables")?;
                 }
             }
             anyhow::Ok(Arc::new(client))
@@ -633,7 +805,7 @@ impl Catalog {
         match made.await {
             Ok(client) => {
                 *held = Some(client.clone());
-                Ok(Asked { client, slot })
+                Ok(Asked { client, slot, lock_wait })
             }
             Err(err) => {
                 if began.elapsed() >= TRY_AGAIN_AFTER {
@@ -650,8 +822,8 @@ impl Catalog {
     pub async fn reached(&self) -> Result<()> {
         match &self.kept {
             Kept::Memory { .. } => Ok(()),
-            Kept::Postgres { url, client } => {
-                let client = self.client(url, client).await?;
+            Kept::Postgres { url, client, lock_wait } => {
+                let client = self.client(url, client, *lock_wait).await?;
                 client.query("SELECT 1", &[]).await.context("ask the catalog whether it is there")?;
                 Ok(())
             }
@@ -674,16 +846,16 @@ impl Catalog {
         }
         match &self.kept {
             Kept::Memory { tables, away, .. } => Self::there(away).map(|()| tables.lock().expect("the catalog").get(table).cloned()),
-            Kept::Postgres { url, client } => {
-                let client = self.client(url, client).await?;
+            Kept::Postgres { url, client, lock_wait } => {
+                let client = self.client(url, client, *lock_wait).await?;
                 let row = client
                     .query_opt(
                         "SELECT metadata_location FROM iceberg_tables WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3 AND (iceberg_type = 'TABLE' OR iceberg_type IS NULL)",
-                        &[&CATALOG_NAME, &table.namespace, &table.table],
+                        &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table)],
                     )
                     .await
                     .with_context(|| format!("ask the catalog for {table}"))?;
-                Ok(row.and_then(|row| row.get::<_, Option<String>>(0)))
+                Ok(row.and_then(|row| row.text(0)))
             }
         }
     }
@@ -703,27 +875,27 @@ impl Catalog {
                 tables.insert(table.clone(), next.to_string());
                 Ok(true)
             }
-            Kept::Postgres { url, client } => {
-                let client = self.client(url, client).await.context(NotSent)?;
+            Kept::Postgres { url, client, lock_wait } => {
+                let client = self.client(url, client, *lock_wait).await.context(NotSent)?;
                 let changed = match expected {
                     Some(expected) => client
                         .execute(
                             "UPDATE iceberg_tables SET metadata_location = $1, previous_metadata_location = $2 WHERE catalog_name = $3 AND table_namespace = $4 AND table_name = $5 AND (iceberg_type = 'TABLE' OR iceberg_type IS NULL) AND metadata_location = $2",
-                            &[&next, &expected, &CATALOG_NAME, &table.namespace, &table.table],
+                            &[Text(next), Text(expected), Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table)],
                         )
                         .await,
                     None => {
                         client
                             .execute(
                                 "INSERT INTO iceberg_namespace_properties (catalog_name, namespace, property_key, property_value) VALUES ($1, $2, 'exists', 'true') ON CONFLICT DO NOTHING",
-                                &[&CATALOG_NAME, &table.namespace],
+                                &[Text(CATALOG_NAME), Text(&table.namespace)],
                             )
                             .await
                             .with_context(|| format!("note the namespace of {table} in the catalog"))?;
                         client
                             .execute(
                                 "INSERT INTO iceberg_tables (catalog_name, table_namespace, table_name, metadata_location, previous_metadata_location, iceberg_type) VALUES ($1, $2, $3, $4, NULL, 'TABLE') ON CONFLICT DO NOTHING",
-                                &[&CATALOG_NAME, &table.namespace, &table.table, &next],
+                                &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table), Text(next)],
                             )
                             .await
                     }
@@ -740,16 +912,16 @@ impl Catalog {
                 let all: std::collections::BTreeSet<String> = tables.lock().expect("the catalog").keys().map(|name| name.namespace.clone()).collect();
                 Ok(all.into_iter().collect())
             }
-            Kept::Postgres { url, client } => {
-                let client = self.client(url, client).await?;
+            Kept::Postgres { url, client, lock_wait } => {
+                let client = self.client(url, client, *lock_wait).await?;
                 let rows = client
                     .query(
                         "SELECT DISTINCT table_namespace FROM iceberg_tables WHERE catalog_name = $1 AND (iceberg_type = 'TABLE' OR iceberg_type IS NULL) AND metadata_location IS NOT NULL ORDER BY table_namespace",
-                        &[&CATALOG_NAME],
+                        &[Text(CATALOG_NAME)],
                     )
                     .await
                     .context("list the namespaces of the catalog")?;
-                Ok(rows.iter().map(|row| row.get(0)).collect())
+                Ok(rows.iter().map(|row| row.said(0)).collect())
             }
         }
     }
@@ -761,16 +933,16 @@ impl Catalog {
     pub async fn currents(&self, namespaces: &[String]) -> Result<Vec<(TableName, String)>> {
         match &self.kept {
             Kept::Memory { tables, away, .. } => Self::there(away).map(|()| tables.lock().expect("the catalog").iter().filter(|(name, _)| namespaces.contains(&name.namespace)).map(|(name, at)| (name.clone(), at.clone())).collect()),
-            Kept::Postgres { url, client } => {
-                let client = self.client(url, client).await?;
+            Kept::Postgres { url, client, lock_wait } => {
+                let client = self.client(url, client, *lock_wait).await?;
                 let rows = client
                     .query(
                         "SELECT table_namespace, table_name, metadata_location FROM iceberg_tables WHERE catalog_name = $1 AND table_namespace = ANY($2) AND (iceberg_type = 'TABLE' OR iceberg_type IS NULL) AND metadata_location IS NOT NULL",
-                        &[&CATALOG_NAME, &namespaces],
+                        &[Text(CATALOG_NAME), Texts(namespaces)],
                     )
                     .await
                     .context("ask the catalog where its tables are")?;
-                Ok(rows.iter().map(|row| (TableName { namespace: row.get(0), table: row.get(1) }, row.get(2))).collect())
+                Ok(rows.iter().map(|row| (TableName { namespace: row.said(0), table: row.said(1) }, row.said(2))).collect())
             }
         }
     }
@@ -783,16 +955,16 @@ impl Catalog {
                 all.sort_by(|a, b| a.0.table.cmp(&b.0.table));
                 Ok(all)
             }
-            Kept::Postgres { url, client } => {
-                let client = self.client(url, client).await?;
+            Kept::Postgres { url, client, lock_wait } => {
+                let client = self.client(url, client, *lock_wait).await?;
                 let rows = client
                     .query(
                         "SELECT table_name, metadata_location FROM iceberg_tables WHERE catalog_name = $1 AND table_namespace = $2 AND (iceberg_type = 'TABLE' OR iceberg_type IS NULL) AND metadata_location IS NOT NULL ORDER BY table_name",
-                        &[&CATALOG_NAME, &namespace],
+                        &[Text(CATALOG_NAME), Text(namespace)],
                     )
                     .await
                     .with_context(|| format!("list the tables of {namespace} in the catalog"))?;
-                Ok(rows.iter().map(|row| (TableName { namespace: namespace.to_string(), table: row.get(0) }, row.get(1))).collect())
+                Ok(rows.iter().map(|row| (TableName { namespace: namespace.to_string(), table: row.said(0) }, row.said(1))).collect())
             }
         }
     }
@@ -805,17 +977,17 @@ impl Catalog {
                 all.sort_by(|a, b| (&a.namespace, &a.table).cmp(&(&b.namespace, &b.table)));
                 Ok(all)
             }
-            Kept::Postgres { url, client } => {
-                let client = self.client(url, client).await?;
+            Kept::Postgres { url, client, lock_wait } => {
+                let client = self.client(url, client, *lock_wait).await?;
                 let rows = client
                     .query(
                         "SELECT table_namespace, table_name FROM iceberg_tables WHERE catalog_name = $1 AND (iceberg_type = 'TABLE' OR iceberg_type IS NULL) AND metadata_location IS NOT NULL",
-                        &[&CATALOG_NAME],
+                        &[Text(CATALOG_NAME)],
                     )
                     .await
                     .context("list the tables of the catalog")?;
                 // Put in order here: the database's own order is its collation's.
-                let mut all: Vec<TableName> = rows.iter().map(|row| TableName { namespace: row.get(0), table: row.get(1) }).collect();
+                let mut all: Vec<TableName> = rows.iter().map(|row| TableName { namespace: row.said(0), table: row.said(1) }).collect();
                 all.sort_by(|a, b| (&a.namespace, &a.table).cmp(&(&b.namespace, &b.table)));
                 Ok(all)
             }
@@ -830,14 +1002,14 @@ impl Catalog {
                 keepers.lock().expect("the catalog").remove(table);
                 Ok(tables.lock().expect("the catalog").remove(table).is_some())
             }
-            Kept::Postgres { url, client } => {
-                let client = self.client(url, client).await?;
+            Kept::Postgres { url, client, lock_wait } => {
+                let client = self.client(url, client, *lock_wait).await?;
                 client
-                    .execute("DELETE FROM siglake_keepers WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3", &[&CATALOG_NAME, &table.namespace, &table.table])
+                    .execute("DELETE FROM siglake_keepers WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3", &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table)])
                     .await
                     .with_context(|| format!("take the keeper of {table} out of the catalog"))?;
                 let gone = client
-                    .execute("DELETE FROM iceberg_tables WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3", &[&CATALOG_NAME, &table.namespace, &table.table])
+                    .execute("DELETE FROM iceberg_tables WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3", &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table)])
                     .await
                     .with_context(|| format!("take {table} out of the catalog"))?;
                 Ok(gone == 1)
@@ -861,8 +1033,8 @@ impl Catalog {
                 }
                 Ok(keepers.get(table).map(|(holder, until)| (holder.clone(), until - now)))
             }
-            Kept::Postgres { url, client } => {
-                let client = self.client(url, client).await?;
+            Kept::Postgres { url, client, lock_wait } => {
+                let client = self.client(url, client, *lock_wait).await?;
                 client
                     .execute(
                         &format!(
@@ -870,18 +1042,18 @@ impl Catalog {
                              ON CONFLICT (catalog_name, table_namespace, table_name) DO UPDATE SET writer = EXCLUDED.writer, until_ms = EXCLUDED.until_ms \
                              WHERE k.writer = EXCLUDED.writer OR k.until_ms <= {DB_NOW_MS}"
                         ),
-                        &[&CATALOG_NAME, &table.namespace, &table.table, &writer, &lease_ms],
+                        &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table), Text(writer), Number(lease_ms)],
                     )
                     .await
                     .with_context(|| format!("ask the catalog to keep {table}"))?;
                 let row = client
                     .query_opt(
                         &format!("SELECT writer, until_ms - {DB_NOW_MS} FROM siglake_keepers WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3"),
-                        &[&CATALOG_NAME, &table.namespace, &table.table],
+                        &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table)],
                     )
                     .await
                     .with_context(|| format!("ask the catalog who keeps {table}"))?;
-                Ok(row.map(|row| (row.get(0), row.get(1))))
+                row.map(|row| Ok((row.said(0), row.number(1)?))).transpose()
             }
         }
     }
@@ -909,31 +1081,34 @@ impl Catalog {
                 all.sort();
                 Ok(all)
             }
-            Kept::Postgres { url, client } => {
-                let client = self.client(url, client).await?;
+            Kept::Postgres { url, client, lock_wait } => {
+                let client = self.client(url, client, *lock_wait).await?;
                 let said = format!(
                     "INSERT INTO siglake_compactors (catalog_name, name, table_namespace, until_ms) \
                      SELECT $1::varchar, $2::varchar, namespace, {DB_NOW_MS} + $4::bigint FROM unnest($3::text[]) AS namespace \
                      ON CONFLICT (catalog_name, name, table_namespace) DO UPDATE SET until_ms = EXCLUDED.until_ms"
                 );
-                if client.execute(&said, &[&CATALOG_NAME, &name, &of, &lease_ms]).await.is_err() {
+                let first = client.execute(&said, &[Text(CATALOG_NAME), Text(name), Texts(&of), Number(lease_ms)]).await;
+                if first.as_ref().is_err_and(waited_out) {
+                    first.context("tell the catalog of this compactor")?;
+                } else if first.is_err() {
                     // The table is not there yet, as far as can be told: made, and said again.
                     // Two compactors that start together both make it, and the database
                     // tells one of them so: by then it is there.
-                    if let Err(first) = client.batch_execute(COMPACTORS).await {
-                        client.batch_execute(COMPACTORS).await.map_err(|_| anyhow!(first)).context("make the catalog's table of compactors")?;
+                    if let Err(first) = client.execute(COMPACTORS, &[]).await {
+                        client.execute(COMPACTORS, &[]).await.map_err(|_| first).context("make the catalog's table of compactors")?;
                     }
-                    client.execute(&said, &[&CATALOG_NAME, &name, &of, &lease_ms]).await.context("tell the catalog of this compactor")?;
+                    client.execute(&said, &[Text(CATALOG_NAME), Text(name), Texts(&of), Number(lease_ms)]).await.context("tell the catalog of this compactor")?;
                 }
                 client
-                    .execute(&format!("DELETE FROM siglake_compactors WHERE catalog_name = $1 AND until_ms <= {DB_NOW_MS}"), &[&CATALOG_NAME])
+                    .execute(&format!("DELETE FROM siglake_compactors WHERE catalog_name = $1 AND until_ms <= {DB_NOW_MS}"), &[Text(CATALOG_NAME)])
                     .await
                     .context("forget the compactors that are gone")?;
                 let rows = client
-                    .query("SELECT name, table_namespace FROM siglake_compactors WHERE catalog_name = $1 ORDER BY name, table_namespace", &[&CATALOG_NAME])
+                    .query("SELECT name, table_namespace FROM siglake_compactors WHERE catalog_name = $1 ORDER BY name, table_namespace", &[Text(CATALOG_NAME)])
                     .await
                     .context("ask the catalog for its compactors")?;
-                Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+                Ok(rows.iter().map(|row| (row.said(0), row.said(1))).collect())
             }
         }
     }
@@ -946,10 +1121,10 @@ impl Catalog {
             Kept::Memory { compactors, .. } => {
                 compactors.lock().expect("the catalog").retain(|(compactor, _), _| compactor != name);
             }
-            Kept::Postgres { url, client } => {
-                let client = self.client(url, client).await?;
+            Kept::Postgres { url, client, lock_wait } => {
+                let client = self.client(url, client, *lock_wait).await?;
                 // No table of compactors is no compactor to take off it.
-                let _ = client.execute("DELETE FROM siglake_compactors WHERE catalog_name = $1 AND name = $2", &[&CATALOG_NAME, &name]).await;
+                let _ = client.execute("DELETE FROM siglake_compactors WHERE catalog_name = $1 AND name = $2", &[Text(CATALOG_NAME), Text(name)]).await;
             }
         }
         Ok(())
@@ -967,12 +1142,12 @@ impl Catalog {
                 }
                 Ok(held)
             }
-            Kept::Postgres { url, client } => {
-                let client = self.client(url, client).await?;
+            Kept::Postgres { url, client, lock_wait } => {
+                let client = self.client(url, client, *lock_wait).await?;
                 let gone = client
                     .execute(
                         "DELETE FROM siglake_keepers WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3 AND writer = $4",
-                        &[&CATALOG_NAME, &table.namespace, &table.table, &writer],
+                        &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table), Text(writer)],
                     )
                     .await
                     .with_context(|| format!("give up {table} in the catalog"))?;
@@ -1156,7 +1331,7 @@ pub fn run_catalog(args: CatalogArgs) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1209,6 +1384,174 @@ mod tests {
         for (severity, state) in [(Some(Severity::Panic), "53100"), (Some(Severity::Panic), "53000"), (Some(Severity::Panic), "42501"), (Some(Severity::Fatal), "57014"), (None, "25006")] {
             assert!(!says_no(severity, state), "{severity:?} {state}");
         }
+    }
+
+    #[test]
+    fn a_value_is_written_into_a_statement_as_the_database_reads_it() {
+        assert_eq!(quoted("s3://b/t").unwrap(), "'s3://b/t'");
+        assert_eq!(quoted("it's").unwrap(), "'it''s'");
+        assert_eq!(quoted(r"a\'; b").unwrap(), r" E'a\\''; b'");
+        assert!(quoted("a\0b").is_err());
+        // What one value says is not read for the place of another.
+        let all = ["x".to_string(), "y'".to_string()];
+        assert_eq!(written("a = $1 AND b = ANY($2) AND c > $3::bigint AND d = $1", &[Text("$2"), Texts(&all), Number(-7)]).unwrap(), "a = '$2' AND b = ANY(ARRAY['x','y''']::text[]) AND c > (-7)::bigint AND d = '$2'");
+        assert_eq!(written("a = ANY($1)", &[Texts(&[])]).unwrap(), "a = ANY(ARRAY[]::text[])");
+        assert!(written("a = $2", &[Text("x")]).is_err());
+        assert!(written("a = $0", &[Text("x")]).is_err());
+    }
+
+    #[test]
+    fn a_statement_waits_for_a_lock_for_as_long_as_is_said() {
+        for unsaid in [None, Some(""), Some(" ")] {
+            assert_eq!(lock_wait(unsaid).unwrap(), LOCK_WAIT);
+        }
+        assert_eq!(lock_wait(Some("2.5")).unwrap(), Duration::from_millis(2500));
+        assert_eq!(lock_wait(Some("0")).unwrap(), Duration::ZERO);
+        for wrong in ["-1", "3601", "NaN", "5s", "inf"] {
+            assert!(format!("{:#}", lock_wait(Some(wrong)).unwrap_err()).contains(&format!("{wrong:?}")), "{wrong}");
+        }
+        assert_eq!(bounded("SELECT 1", Duration::ZERO), "SELECT 1");
+        assert_eq!(bounded("SELECT 1", Duration::from_secs(7)), "SELECT set_config('lock_timeout', '7000ms', true), set_config('statement_timeout', '9000ms', true); SELECT 1");
+        // Nothing would be no bound at all.
+        assert!(bounded("SELECT 1", Duration::from_micros(3)).contains("'1ms'"));
+        // Whoever asked is there to be told of it.
+        for secs in [0, 1, 5, 60] {
+            let (lock, whole, answer) = (Duration::from_secs(secs), ends_within(Duration::from_secs(secs)), answers_within(Duration::from_secs(secs)));
+            assert!(answer >= ANSWER_WITHIN && whole < answer && whole >= lock + Duration::from_secs(2), "{secs}: {whole:?} of {answer:?}");
+        }
+    }
+
+    /// A database of a test's own beside the one at `url`: what is locked in
+    /// it keeps no other test waiting.
+    pub(crate) async fn own_database(url: &str) -> String {
+        let name = format!("own_{}", uuid::Uuid::now_v7().simple());
+        crate::iceberg::tests::session(url).await.batch_execute(&format!("CREATE DATABASE {name}")).await.unwrap();
+        let (place, settings) = url.split_once('?').map_or((url, String::new()), |(place, settings)| (place, format!("?{settings}")));
+        format!("{}/{name}{settings}", place.rsplit_once('/').unwrap().0)
+    }
+
+    pub(crate) async fn drop_database(url: &str, own: &str) {
+        let name = own.split('?').next().unwrap().rsplit('/').next().unwrap();
+        crate::iceberg::tests::session(url).await.batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)")).await.unwrap();
+    }
+
+    /// In a real database, where `SIGLAKE_TEST_CATALOG` names one, with
+    /// everything in it locked and then with one row: whatever the catalog
+    /// asks waits for no longer than it may, is ended there and says so.
+    /// That is told as a catalog that is away, and a swap of it was not
+    /// made. The connection stays, and has no setting left on it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn whatever_is_asked_waits_for_a_lock_no_longer_than_it_may() {
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let (url, own) = (url.trim(), own_database(url.trim()).await);
+        let lock_wait = Duration::from_millis(500);
+        let catalog = Catalog::postgres_waiting(&own, lock_wait);
+        let (table, new) = (fresh("one"), fresh("one"));
+        assert!(catalog.swap(&table, None, "a").await.unwrap());
+        assert!(catalog.keep(&table, "w", 60_000).await.unwrap().is_some());
+        catalog.compactors("c", &[], 60_000).await.unwrap();
+        let slot = match &catalog.kept {
+            Kept::Postgres { client, .. } => client,
+            Kept::Memory { .. } => unreachable!(),
+        };
+        let connection = slot.read().await.clone().unwrap();
+        let holder = crate::iceberg::tests::session(&own).await;
+
+        // Each with what it waits for: every row, or the row that a swap
+        // changes, or the one that another is putting in.
+        let everything = "LOCK TABLE iceberg_tables, iceberg_namespace_properties, siglake_keepers, siglake_compactors IN ACCESS EXCLUSIVE MODE".to_string();
+        let row = |of: &str| format!("SELECT 1 FROM {of} FOR UPDATE");
+        let put = format!("INSERT INTO iceberg_tables VALUES ('{CATALOG_NAME}', '{}', '{}', 'x', NULL, 'TABLE')", new.namespace, new.table);
+        let mut waited = 0;
+        for (locked_by, asks) in [(everything, &["current", "currents", "namespaces", "tables", "every", "swap", "new", "keep", "give up", "forget", "compactors", "anew"][..]), (row("siglake_keepers"), &["keep", "give up"]), (row("iceberg_tables"), &["swap", "forget"]), (row("siglake_compactors"), &["compactors"]), (put, &["new"])] {
+            holder.batch_execute(&format!("BEGIN; {locked_by}")).await.unwrap();
+            for ask in asks {
+                let (from, before) = (std::time::Instant::now(), locks_waited_out());
+                let err = match *ask {
+                    "current" => catalog.current(&table).await.map(drop),
+                    "currents" => catalog.currents(&[table.namespace.clone()]).await.map(drop),
+                    "namespaces" => catalog.namespaces().await.map(drop),
+                    "tables" => catalog.tables(&table.namespace).await.map(drop),
+                    "every" => catalog.every_table().await.map(drop),
+                    "swap" => catalog.swap(&table, Some("a"), "b").await.map(drop),
+                    "new" => catalog.swap(&new, None, "b").await.map(drop),
+                    "keep" => catalog.keep(&table, "w", 60_000).await.map(drop),
+                    "give up" => catalog.give_up(&table, "w").await.map(drop),
+                    "forget" => catalog.forget(&table).await.map(drop),
+                    "compactors" => catalog.compactors("c", &[], 60_000).await.map(drop),
+                    _ => catalog.another().reached().await,
+                }
+                .expect_err(ask);
+                let (took, said) = (from.elapsed(), format!("{err:#}"));
+                assert!(took >= lock_wait && took < lock_wait * 2, "{ask}, {locked_by}: {took:?}");
+                assert!(said.contains("another session of the catalog's database has it locked, and this waited for 0.5 s"), "{ask}: {said}");
+                assert!(waited_out(&err) && away(&err) && !may_have_been_made(&err), "{ask}: {said}");
+                assert!(locks_waited_out() > before, "{ask}");
+                waited += 1;
+            }
+            let others = holder.query_one("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND state <> 'idle'", &[]).await.unwrap();
+            assert_eq!(others.get::<_, i64>(0), 0, "{locked_by}");
+            holder.batch_execute("ROLLBACK").await.unwrap();
+        }
+        assert_eq!(waited, 18);
+        // Let go of, all of it is as it was, over the same connection.
+        assert_eq!(catalog.current(&table).await.unwrap().as_deref(), Some("a"));
+        assert_eq!(catalog.current(&new).await.unwrap(), None);
+        assert!(catalog.swap(&table, Some("a"), "b").await.unwrap());
+        assert_eq!(catalog.keep(&table, "w", 60_000).await.unwrap().unwrap().0, "w");
+        assert!(slot.read().await.as_ref().is_some_and(|held| Arc::ptr_eq(held, &connection)));
+        for setting in ["lock_timeout", "statement_timeout"] {
+            assert_eq!(connection.query_one(&format!("SHOW {setting}"), &[]).await.unwrap().get::<_, String>(0), "0");
+        }
+        // And whatever a name has in it, it is that name.
+        let odd = TableName { namespace: r"it's \ $1 'x".to_string(), table: "ä\n--".to_string() };
+        assert!(catalog.swap(&odd, None, r"a\'b").await.unwrap());
+        assert_eq!(catalog.current(&odd).await.unwrap().as_deref(), Some(r"a\'b"));
+        assert_eq!(catalog.tables(&odd.namespace).await.unwrap(), [(odd.clone(), r"a\'b".to_string())]);
+        assert!(catalog.forget(&odd).await.unwrap());
+        // But for one that no text of the database can have: that is not
+        // sent, and the swap is known not to have been made.
+        let none = catalog.swap(&TableName { table: "a\0b".to_string(), ..odd }, Some("a"), "b").await.unwrap_err();
+        assert!(!may_have_been_made(&none) && !away(&none), "{none:#}");
+        drop_database(url, &own).await;
+    }
+
+    /// In a real database: a swap that waits for its table, then for its turn
+    /// at a row, and then for the row, for less than it may for each but for
+    /// longer than its answer is awaited in all, is ended there before that.
+    /// It is told so, and nothing of it is left behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_that_waits_for_one_lock_after_another_ends_before_its_answer_is_given_up() {
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let (url, own) = (url.trim(), own_database(url.trim()).await);
+        let catalog = Catalog::postgres(&own);
+        let table = fresh("queued");
+        assert!(catalog.swap(&table, None, "a").await.unwrap());
+        let session = || crate::iceberg::tests::session(&own);
+        let (holds, first_in_turn, locks, looker) = (session().await, session().await, session().await, session().await);
+        let row = format!("SELECT 1 FROM iceberg_tables WHERE table_name = '{}' FOR UPDATE", table.table);
+        holds.batch_execute(&format!("BEGIN; {row}")).await.unwrap();
+        // Of the table: what keeps changes out, and not those who only hold a row.
+        locks.batch_execute("BEGIN; LOCK TABLE iceberg_tables IN SHARE MODE").await.unwrap();
+        first_in_turn.batch_execute("SET lock_timeout = 3500").await.unwrap();
+        let begun = std::time::Instant::now();
+        let turn = tokio::spawn(async move { first_in_turn.batch_execute(&row).await.unwrap_err() });
+        let lets_go = tokio::spawn(async move {
+            tokio::time::sleep(LOCK_WAIT * 17 / 20).await;
+            locks.batch_execute("ROLLBACK").await.unwrap();
+        });
+        let err = catalog.swap(&table, Some("a"), "b").await.unwrap_err();
+        let took = begun.elapsed();
+        assert!(took > LOCK_WAIT * 2 && took < ANSWER_WITHIN, "{took:?}");
+        assert!(waited_out(&err) && away(&err) && !may_have_been_made(&err), "{err:#}");
+        assert!(format!("{err:#}").contains("the catalog's database ended this before it was done"), "{err:#}");
+        assert_eq!(turn.await.unwrap().code(), Some(&SqlState::LOCK_NOT_AVAILABLE));
+        lets_go.await.unwrap();
+        let waits = looker.query_one("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'", &[]).await.unwrap();
+        assert_eq!(waits.get::<_, i64>(0), 0);
+        holds.batch_execute("ROLLBACK").await.unwrap();
+        assert!(catalog.swap(&table, Some("a"), "b").await.unwrap());
+        drop_database(url, &own).await;
     }
 
     /// A name no other test, and no earlier run of this one, has used: the

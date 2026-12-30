@@ -166,7 +166,7 @@ pub fn spawn_committer(
     // startup and not after rows have been acknowledged.
     let mut table = match (&store, cfg.catalog) {
         (Some(store), true) => {
-            let mut table = rt.block_on(Table::open_or_create(store.clone(), TableOptions { shape: cfg.shape, partition: cfg.partition, sorted: cfg.sorted, positions: cfg.positions, fields: cfg.fields, minutes: cfg.minutes, attributes: cfg.attributes, index: cfg.index }))?;
+            let mut table = rt.block_on(Table::open_or_create_once_let(store.clone(), TableOptions { shape: cfg.shape, partition: cfg.partition, sorted: cfg.sorted, positions: cfg.positions, fields: cfg.fields, minutes: cfg.minutes, attributes: cfg.attributes, index: cfg.index }))?;
             // A reader takes the table's word for what its indexes hold.
             if table.index_positions() != cfg.positions {
                 anyhow::bail!(

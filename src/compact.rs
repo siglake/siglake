@@ -672,9 +672,13 @@ async fn compact_table(
 
     // The table is its first writer's to make.
     let options = TableOptions { shape, partition, ..Default::default() };
+    let mut unopened = Unasked::default();
     let mut table = loop {
-        if let Some(table) = Table::open(store.clone(), options).await? {
-            break table;
+        match Table::open(store.clone(), options).await {
+            Ok(Some(table)) => break table,
+            Ok(None) => {}
+            Err(err) if crate::catalog::waited_out(&err) => unopened.say(format_args!("the table{called} could not be opened"), &err),
+            Err(err) => return Err(err),
         }
         tokio::select! {
             _ = tokio::time::sleep(look) => {}
@@ -1086,6 +1090,32 @@ mod tests {
         // The command itself: its status is not zero.
         let stopped = run_compact(args).unwrap_err();
         assert!(format!("{stopped:#}").contains("1 merges owed"), "{stopped:#}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Where `SIGLAKE_TEST_CATALOG` names a database: a compactor that
+    /// starts while another session has the catalog's tables locked, for
+    /// longer than a statement waits there, waits for them and then works.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compactor_that_starts_while_the_catalog_is_locked_waits_for_it() {
+        use crate::catalog::tests::{drop_database, own_database};
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let (url, own) = (url.trim(), own_database(url.trim()).await);
+        let dir = std::env::temp_dir().join(format!("siglake-compact-locked-{}", uuid::Uuid::now_v7().simple()));
+        let location = format!("file://{}", dir.display());
+        let store = Store::open(&location.parse().unwrap(), "us-west-2").unwrap().unwrap();
+        let store = store.in_catalog(Catalog::postgres(&own), crate::catalog::TableName { namespace: "locked".to_string(), table: "logs".to_string() });
+        Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let holder = crate::iceberg::tests::session(&own).await;
+        holder.batch_execute("BEGIN; LOCK TABLE iceberg_tables IN ACCESS EXCLUSIVE MODE").await.unwrap();
+        let args = Cli::parse_from(["x", "--table", &location, "--name", "c1", "--look-secs", "0.02", "--until-idle-secs", "0.05", "--upkeep=false"]).args;
+        let work = tokio::spawn(async move { compact(store, &args, Arc::new(Metrics::default())).await });
+        tokio::time::sleep(crate::catalog::LOCK_WAIT * 5 / 2).await;
+        assert!(!work.is_finished(), "{:?}", work.await);
+        holder.batch_execute("ROLLBACK").await.unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(30), work).await.expect("the compactor did not stop").unwrap().unwrap();
+        assert_eq!(report["compactor"].as_str(), Some("c1"), "{report}");
+        drop_database(url, &own).await;
         std::fs::remove_dir_all(&dir).ok();
     }
 

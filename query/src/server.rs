@@ -688,6 +688,7 @@ fn prometheus(engine: &Engine, served: &Served, tables: bool, answers: bool) -> 
         }
     }
     let _ = writeln!(text, "siglake_query_file_lists_passed_over {}", siglake::iceberg::lists_passed_over());
+    let _ = writeln!(text, "siglake_query_catalog_locks_waited_out {}", siglake::catalog::locks_waited_out());
     let held = engine.questions_memory();
     let _ = writeln!(text, "siglake_query_questions_memory_bytes {held}");
     let _ = writeln!(text, "siglake_query_questions_memory_limit_bytes {}", engine.questions_memory_limit());

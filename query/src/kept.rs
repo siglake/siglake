@@ -1822,6 +1822,63 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Where `SIGLAKE_TEST_CATALOG` names a database: while another session
+    /// has the catalog's tables locked, for longer than a statement waits
+    /// there, the reader answers for the table it has read as it does with
+    /// the catalog away, at once and from the version it last saw. It goes on
+    /// from the newest when they are let go of, and leaves nothing waiting
+    /// in the database meanwhile, over the one connection it has.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_answers_while_the_catalog_is_locked() {
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let session = |url: String| async move {
+            let (session, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(connection);
+            session
+        };
+        // A database of the test's own: the others have theirs to themselves.
+        let name = format!("own_reader_{}", std::process::id());
+        let own = format!("{}/{name}", url.trim().rsplit_once('/').unwrap().0);
+        let first = session(url.trim().to_string()).await;
+        first.batch_execute(&format!("CREATE DATABASE {name}")).await.unwrap();
+        let dir = scratch("locked");
+        let lock_wait = std::time::Duration::from_secs(1);
+        let made_by = Catalog::postgres(&own);
+        made(Some(&made_by), &dir, "acme.logs", siglake::batch::Shape::Otel).await;
+        let reads = Catalog::postgres_waiting(&format!("{own}?application_name=reader"), lock_wait);
+        let engine = Engine::with_catalog(&[], &Options::default(), Some(reads)).unwrap();
+        let sql = "select count(*) from acme.logs";
+        engine.run(sql).await.unwrap();
+        let following = engine.follow(std::time::Duration::from_millis(100));
+
+        let (holder, looker) = (session(own.clone()).await, session(own.clone()).await);
+        holder.batch_execute("BEGIN; LOCK TABLE iceberg_tables IN ACCESS EXCLUSIVE MODE").await.unwrap();
+        let (from, before) = (std::time::Instant::now(), siglake::catalog::locks_waited_out());
+        let mut most = 0.0f64;
+        while from.elapsed() < lock_wait * 4 {
+            let asked = std::time::Instant::now();
+            engine.run(sql).await.unwrap_or_else(|why| panic!("{:?}: {why}", from.elapsed()));
+            assert!(asked.elapsed() < lock_wait / 2, "{:?}", asked.elapsed());
+            let seen = looker.query("SELECT extract(epoch FROM clock_timestamp() - query_start)::float8, cardinality(pg_blocking_pids(pid)) > 0 FROM pg_stat_activity WHERE application_name = 'reader'", &[]).await.unwrap();
+            assert_eq!(seen.len(), 1);
+            most = most.max(seen.iter().filter(|row| row.get(1)).map(|row| row.get(0)).fold(0.0, f64::max));
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(most > 0.5 && most < 1.5, "{most} s");
+        assert!(siglake::catalog::locks_waited_out() >= before + 2);
+        // One it has not read is told to ask again, as with the catalog away.
+        let unread = engine.run_within("select count(*) from acme.others", Within::default()).await.err().expect("no table was read by that name");
+        assert!(matches!(unread, Unanswered::Away(_)), "{unread}");
+        holder.batch_execute("ROLLBACK").await.unwrap();
+        let unread = engine.run_within("select count(*) from acme.others", Within::default()).await.err().expect("there is no such table");
+        assert!(!matches!(unread, Unanswered::Away(_)), "{unread}");
+        engine.run(sql).await.unwrap();
+        following.abort();
+        drop((engine, holder, looker, made_by));
+        first.batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)")).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_name_only_called_for_rows_is_not_asked_of_the_catalog() {
         let acme = || Within { workspaces: Some(vec!["acme".to_string()].into()), ..Within::default() };

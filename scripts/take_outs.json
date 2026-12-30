@@ -3981,5 +3981,131 @@
     "by": "core: a_merge_under_way_is_ended_for_a_commit_of_its_own_and_for_nothing_else",
     "old": "gone.remove(&manifest.path);",
     "new": "let _ = manifest;"
+  },
+  {
+    "name": "a-statement-waits-for-a-lock-without-end",
+    "file": "src/catalog.rs",
+    "by": "core: whatever_is_asked_waits_for_a_lock_no_longer_than_it_may a_commit_that_waits_for_a_lock_is_ended_there a_commit_that_was_ended_in_the_database a_statement_waits_for_a_lock_for_as_long_as_is_said",
+    "old": "    match lock_wait.is_zero() {\n        true => sql.to_string(),",
+    "new": "    match lock_wait.is_zero() || !sql.is_empty() {\n        true => sql.to_string(),"
+  },
+  {
+    "name": "no-bound-on-a-lock-is-the-least-one",
+    "file": "src/catalog.rs",
+    "by": "core: of_two_tries_that_wait_in_the_database a_swap_that_waits_in_the_database a_commit_that_waits_in_the_database_when_its_server_is_killed a_statement_waits_for_a_lock_for_as_long_as_is_said",
+    "old": "    match lock_wait.is_zero() {\n        true => sql.to_string(),",
+    "new": "    match lock_wait.is_zero() && sql.is_empty() {\n        true => sql.to_string(),"
+  },
+  {
+    "name": "the-wait-for-a-lock-is-the-sessions",
+    "file": "src/catalog.rs",
+    "by": "core: whatever_is_asked_waits_for_a_lock_no_longer_than_it_may",
+    "old": "set_config('lock_timeout', '{}ms', true), set",
+    "new": "set_config('lock_timeout', '{}ms', false), set"
+  },
+  {
+    "name": "a-lock-waited-out-is-not-the-catalog-away",
+    "file": "src/catalog.rs",
+    "by": "core: whatever_is_asked_waits_for_a_lock_no_longer_than_it_may",
+    "old": "    waited_out(err) || err.chain().any(|cause| cause.is::<Away>()",
+    "new": "    err.chain().any(|cause| cause.is::<Away>()"
+  },
+  {
+    "name": "a-reader-is-not-told-of-a-lock-as-of-a-catalog-away",
+    "file": "src/catalog.rs",
+    "by": "reader: a_reader_answers_while_the_catalog_is_locked",
+    "old": "    waited_out(err) || err.chain().any(|cause| cause.is::<Away>() || cause",
+    "new": "    err.chain().any(|cause| cause.is::<Away>() || cause"
+  },
+  {
+    "name": "a-lock-waited-out-is-not-counted",
+    "file": "src/catalog.rs",
+    "by": "core: whatever_is_asked_waits_for_a_lock_no_longer_than_it_may a_commit_that_waits_for_a_lock_is_ended_there",
+    "old": "WAITED_OUT.fetch_add(1, Ordering::Relaxed);",
+    "new": "WAITED_OUT.fetch_add(0, Ordering::Relaxed);"
+  },
+  {
+    "name": "a-server-that-starts-does-not-wait-for-a-lock",
+    "file": "src/commit.rs",
+    "by": "core: a_server_that_starts_while_the_catalog_is_locked_waits_for_it",
+    "old": "Table::open_or_create_once_let(store.clone()",
+    "new": "Table::open_or_create(store.clone()"
+  },
+  {
+    "name": "a-compactor-that-starts-does-not-wait-for-a-lock",
+    "file": "src/compact.rs",
+    "by": "core: a_compactor_that_starts_while_the_catalog_is_locked_waits_for_it",
+    "old": "            Err(err) if crate::catalog::waited_out(&err) => unopened.say(",
+    "new": "            Err(err) if !crate::catalog::away(&err) => unopened.say("
+  },
+  {
+    "name": "a-catalog-that-is-locked-is-made-anew",
+    "file": "src/catalog.rs",
+    "by": "core: whatever_is_asked_waits_for_a_lock_no_longer_than_it_may",
+    "old": "                if missing.is::<Away>() || waited_out(&missing) {",
+    "new": "                if missing.is::<Away>() {"
+  },
+  {
+    "name": "a-compactor-that-waited-for-a-lock-asks-twice",
+    "file": "src/catalog.rs",
+    "by": "core: whatever_is_asked_waits_for_a_lock_no_longer_than_it_may",
+    "old": "                if first.as_ref().is_err_and(waited_out) {",
+    "new": "                if first.as_ref().is_err_and(|err| err.is::<Away>()) {"
+  },
+  {
+    "name": "an-answer-is-awaited-no-longer-than-a-lock",
+    "file": "src/catalog.rs",
+    "by": "core: a_statement_waits_for_a_lock_for_as_long_as_is_said",
+    "old": "    ANSWER_WITHIN.max(lock_wait.saturating_add(ANSWER_WITHIN / 2))",
+    "new": "    ANSWER_WITHIN.max(lock_wait)"
+  },
+  {
+    "name": "a-change-is-counted-with-the-statement-before-it",
+    "file": "src/catalog.rs",
+    "by": "core: a_swap_lands_only_on_what_was_expected whatever_is_asked_waits_for_a_lock_no_longer_than_it_may",
+    "old": "SimpleQueryMessage::CommandComplete(rows) => changed = rows,",
+    "new": "SimpleQueryMessage::CommandComplete(rows) => changed += rows,"
+  },
+  {
+    "name": "a-row-of-the-statement-before-is-an-answer",
+    "file": "src/catalog.rs",
+    "by": "core: whatever_is_asked_waits_for_a_lock_no_longer_than_it_may",
+    "old": "SimpleQueryMessage::RowDescription(_) => rows.clear(),",
+    "new": "SimpleQueryMessage::RowDescription(_) => {}"
+  },
+  {
+    "name": "a-quote-in-a-name-ends-it",
+    "file": "src/catalog.rs",
+    "by": "core: a_value_is_written_into_a_statement_as_the_database_reads_it",
+    "old": "    let doubled = said.replace('\\'', \"''\");",
+    "new": "    let doubled = said.to_string();"
+  },
+  {
+    "name": "a-backslash-in-a-name-is-left-to-the-database",
+    "file": "src/catalog.rs",
+    "by": "core: a_value_is_written_into_a_statement_as_the_database_reads_it",
+    "old": "    Ok(match said.contains('\\\\') {",
+    "new": "    Ok(match said.is_empty() {"
+  },
+  {
+    "name": "a-statement-is-not-ended-as-a-whole",
+    "file": "src/catalog.rs",
+    "by": "core: a_statement_that_waits_for_one_lock_after_another_ends_before",
+    "old": "lock_wait.as_millis().max(1), ends_within(lock_wait).as_millis()),",
+    "new": "lock_wait.as_millis().max(1), 0),"
+  },
+  {
+    "name": "a-statement-ended-as-a-whole-is-not-the-catalog-away",
+    "file": "src/catalog.rs",
+    "by": "core: a_statement_that_waits_for_one_lock_after_another_ends_before",
+    "old": "[&SqlState::LOCK_NOT_AVAILABLE, &SqlState::QUERY_CANCELED].contains(code)",
+    "new": "[&SqlState::LOCK_NOT_AVAILABLE].contains(code)"
+  },
+  {
+    "name": "a-swap-that-cannot-be-written-is-in-doubt",
+    "file": "src/catalog.rs",
+    "by": "core: whatever_is_asked_waits_for_a_lock_no_longer_than_it_may",
+    "old": "written(sql, values).context(NotSent)?",
+    "new": "written(sql, values)?"
   }
 ]

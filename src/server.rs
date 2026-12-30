@@ -7602,14 +7602,28 @@ mod tests {
     /// has read the log and waits for the row as well when it is let go of.
     #[test]
     fn a_commit_that_waits_in_the_database_when_its_server_is_killed_leaves_its_rows_once() {
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        a_server_is_killed_while_its_row_is_held(&url, Duration::ZERO);
+    }
+
+    /// And where a statement waits there no longer than it may: the killed
+    /// server's is ended before the row is let go of, so that it is never
+    /// made. The next server waits for the row with the rows it read back,
+    /// commits them when it has it, and has nothing to stop for.
+    #[test]
+    fn a_commit_that_was_ended_in_the_database_after_its_server_was_killed_is_not_made() {
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        a_server_is_killed_while_its_row_is_held(&url, crate::catalog::LOCK_WAIT);
+    }
+
+    fn a_server_is_killed_while_its_row_is_held(url: &str, lock_wait: Duration) {
         use crate::catalog::Catalog;
         use crate::iceberg::tests::{session, Way};
-        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let way = rt.block_on(Way::to(url.trim()));
         // The servers' sessions are told from other tests' by their name.
         let run = format!("waits_{}", uuid::Uuid::now_v7().simple());
-        let named = |url: &str| Catalog::postgres(&format!("{url}{}application_name={run}", if url.contains('?') { '&' } else { '?' }));
+        let named = |url: &str| Catalog::postgres_waiting(&format!("{url}{}application_name={run}", if url.contains('?') { '&' } else { '?' }), lock_wait);
         let others = named(url.trim());
         let table = Restarts::kept_by(&run, named(&way.url));
         let first = table.start();
@@ -7637,17 +7651,56 @@ mod tests {
         table.next_asks(others.clone());
         let next = table.start();
         assert_eq!(next.read_back, 7);
-        wait(2);
-        rt.block_on(holder.batch_execute("ROLLBACK")).unwrap();
-        table.stops(next, 1);
-        assert_eq!(table.held(), (7, 1));
+        if lock_wait.is_zero() {
+            wait(2);
+            rt.block_on(holder.batch_execute("ROLLBACK")).unwrap();
+            table.stops(next, 1);
+            assert_eq!(table.held(), (7, 1));
+        } else {
+            // Of the killed server nothing waits any more by then, and what
+            // the next one sends has waited out its time as well.
+            std::thread::sleep(lock_wait * 2);
+            assert_eq!(table.held(), (0, 0));
+            rt.block_on(holder.batch_execute("ROLLBACK")).unwrap();
+            table.holds(7);
+            table.ends(next);
+        }
         let last = table.start();
         assert_eq!(last.read_back, 0);
         table.send(&last, 5);
         table.ends(last);
-        assert_eq!((table.held().0, table.stopped().len()), (12, 1));
+        assert_eq!((table.held().0, table.stopped().len()), (12, usize::from(lock_wait.is_zero())));
         assert!(rt.block_on(others.forget(&table.name)).unwrap());
         table.over();
+    }
+
+    /// A server that starts with rows in its log while something has all of
+    /// the catalog locked, for longer than a statement waits there, waits for
+    /// it, and commits them when it is let go of.
+    #[test]
+    fn a_server_that_starts_while_the_catalog_is_locked_waits_for_it() {
+        use crate::catalog::tests::{drop_database, own_database};
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let own = rt.block_on(own_database(url.trim()));
+        let table = Restarts::kept_by("locked", crate::catalog::Catalog::postgres(&own));
+        table.ends(table.start());
+        let from = rt.block_on(async {
+            let holder = crate::iceberg::tests::session(&own).await;
+            holder.batch_execute("BEGIN; LOCK TABLE iceberg_tables IN ACCESS EXCLUSIVE MODE").await.unwrap();
+            tokio::spawn(async move {
+                tokio::time::sleep(crate::catalog::LOCK_WAIT * 5 / 2).await;
+                holder.batch_execute("ROLLBACK").await.unwrap();
+            });
+            Instant::now()
+        });
+        let server = table.start();
+        assert!(from.elapsed() > crate::catalog::LOCK_WAIT * 2, "{:?}", from.elapsed());
+        table.send(&server, 7);
+        table.ends(server);
+        assert_eq!((table.held().0, table.stopped().len()), (7, 0));
+        table.over();
+        rt.block_on(drop_database(url.trim(), &own));
     }
 
     /// Two servers are killed one after the other, each with a commit that

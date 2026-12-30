@@ -2619,6 +2619,22 @@ impl Table {
         Self::open_or_create(store, options).await.map(Some)
     }
 
+    /// The same as [`Table::open_or_create`], asked again for as long as the
+    /// catalog's database has locked what it asks for: a start waits for
+    /// that, as it did when a statement waited there without end.
+    pub async fn open_or_create_once_let(store: Store, options: TableOptions) -> Result<Table> {
+        let mut again = TriedAgain::default();
+        loop {
+            match Self::open_or_create(store.clone(), options).await {
+                Err(err) if crate::catalog::waited_out(&err) => {
+                    again.say(format_args!("the opening of the table at {}", store.url), &err);
+                    tokio::time::sleep(TriedAgain::EVERY).await;
+                }
+                opened => return opened,
+            }
+        }
+    }
+
     /// Open the table at the store's location, creating it if it is not there.
     pub async fn open_or_create(store: Store, options: TableOptions) -> Result<Table> {
         let TableOptions { shape, partition, sorted, positions, fields, minutes, attributes, index } = options;
@@ -11935,6 +11951,9 @@ pub(crate) mod tests {
         close: Arc<tokio::sync::Notify>,
         /// It takes no more connections.
         shut: Arc<std::sync::atomic::AtomicBool>,
+        /// How often the database has said that it is ready for the next
+        /// request: once a round trip.
+        pub(crate) ready: Arc<std::sync::atomic::AtomicU64>,
     }
 
     impl Way {
@@ -11949,8 +11968,8 @@ pub(crate) mod tests {
             let (who, place) = url.split_once('@').expect("who asks");
             let (at, database) = place.split_once('/').expect("a database");
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let way = Way { url: format!("{who}@{}/{database}", listener.local_addr().unwrap()), cuts: Arc::default(), cut: Arc::default(), close: Arc::default(), shut: Arc::default() };
-            let (at, cuts, cut, close, shut) = (at.to_string(), way.cuts.clone(), way.cut.clone(), way.close.clone(), way.shut.clone());
+            let way = Way { url: format!("{who}@{}/{database}", listener.local_addr().unwrap()), cuts: Arc::default(), cut: Arc::default(), close: Arc::default(), shut: Arc::default(), ready: Arc::default() };
+            let (at, cuts, cut, close, shut, ready) = (at.to_string(), way.cuts.clone(), way.cut.clone(), way.close.clone(), way.shut.clone(), way.ready.clone());
             tokio::spawn(async move {
                 loop {
                     let (client, _) = listener.accept().await.unwrap();
@@ -11958,7 +11977,7 @@ pub(crate) mod tests {
                         continue;
                     }
                     let database = tokio::net::TcpStream::connect(&at).await.unwrap();
-                    let (between, close) = (Self::between(client, database, cuts.clone(), cut.clone()), close.clone());
+                    let (between, close) = (Self::between(client, database, cuts.clone(), cut.clone(), ready.clone()), close.clone());
                     tokio::spawn(async move {
                         tokio::select! {
                             _ = between => {}
@@ -11970,13 +11989,14 @@ pub(crate) mod tests {
             way
         }
 
-        async fn between(client: tokio::net::TcpStream, database: tokio::net::TcpStream, cuts: Arc<std::sync::atomic::AtomicBool>, cut: Arc<crate::catalog::LostAnswer>) {
+        async fn between(client: tokio::net::TcpStream, database: tokio::net::TcpStream, cuts: Arc<std::sync::atomic::AtomicBool>, cut: Arc<crate::catalog::LostAnswer>, ready: Arc<std::sync::atomic::AtomicU64>) {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let ((mut asks, mut told), (mut answers, mut asked)) = (client.into_split(), database.into_split());
             let there = tokio::io::copy(&mut asks, &mut asked);
             let back = async {
                 let mut bytes = vec![0u8; 1 << 16];
                 while let Ok(read @ 1..) = answers.read(&mut bytes).await {
+                    ready.fetch_add(bytes[..read].windows(5).filter(|said| said == b"Z\0\0\0\x05").count() as u64, Relaxed);
                     if bytes[..read].windows(9).any(|said| said == b"UPDATE 1\0") && cuts.swap(false, Relaxed) {
                         cut.instead().await;
                         break;
@@ -12070,7 +12090,9 @@ pub(crate) mod tests {
         let url = url.trim();
         let (store, asked) = Asked::over();
         let name = TableName { namespace: "waits".to_string(), table: format!("t_{}", uuid::Uuid::now_v7().simple()) };
-        let (catalog, others) = (Catalog::postgres(url), Catalog::postgres(url));
+        // With no bound on the wait: with one the first is ended, and the
+        // second has nobody before it.
+        let (catalog, others) = (Catalog::postgres_waiting(url, Duration::ZERO), Catalog::postgres(url));
         let place = store.clone().in_catalog(others.clone(), name.clone());
         let mut writer = Table::open_or_create(store.clone().in_catalog(catalog, name.clone()), TableOptions::default()).await.unwrap();
         writer.append(&[there(&store, "f1", 1).await], Some(&delta(1, "api"))).await.unwrap();
@@ -12138,18 +12160,77 @@ pub(crate) mod tests {
         assert!(others.forget(&name).await.unwrap());
     }
 
+    /// A commit whose row another session holds is ended in the database once
+    /// it has waited as long as it may, and tried again until the row is let
+    /// go of: made once, with nothing in doubt, over the one connection, and
+    /// never more than one statement of it waits there. An ordinary commit
+    /// is a round trip for each question it has, two for one of rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_that_waits_for_a_lock_is_ended_there_and_tried_again() {
+        use crate::catalog::{Catalog, TableName, LOCK_WAIT};
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let (url, run) = (url.trim(), format!("held_{}", uuid::Uuid::now_v7().simple()));
+        let way = Way::to(url).await;
+        let (store, asked) = Asked::over();
+        let name = TableName { namespace: "held".to_string(), table: run.clone() };
+        let catalog = Catalog::postgres(&format!("{}{}application_name={run}", way.url, if url.contains('?') { '&' } else { '?' }));
+        let place = store.clone().in_catalog(catalog, name.clone());
+        let mut writer = Table::open_or_create(place.clone(), TableOptions::default()).await.unwrap();
+        let before = way.ready.load(Relaxed);
+        writer.append(&[there(&store, "f1", 1).await], Some(&delta(1, "api"))).await.unwrap();
+        assert_eq!(way.ready.load(Relaxed) - before, 2);
+
+        let (holder, looker) = (session(url).await, session(url).await);
+        holder.batch_execute("BEGIN").await.unwrap();
+        assert_eq!(holder.query("SELECT 1 FROM iceberg_tables WHERE table_namespace = $1 AND table_name = $2 FOR UPDATE", &[&name.namespace, &name.table]).await.unwrap().len(), 1);
+        let ended = crate::catalog::locks_waited_out();
+        let files = [there(&store, "f2", 2).await];
+        let held = async {
+            // Three times as long as a statement waits, and what is seen of
+            // the server's sessions meanwhile.
+            let (from, mut seen, mut longest) = (Instant::now(), BTreeSet::new(), 0.0f64);
+            while from.elapsed() < LOCK_WAIT * 3 {
+                let rows = looker.query("SELECT cardinality(pg_blocking_pids(pid)) > 0, extract(epoch FROM clock_timestamp() - query_start)::float8 FROM pg_stat_activity WHERE application_name = $1", &[&run]).await.unwrap();
+                let waits = rows.iter().filter(|row| row.get::<_, bool>(0)).inspect(|row| longest = longest.max(row.get(1))).count();
+                seen.insert((rows.len(), waits));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            holder.batch_execute("ROLLBACK").await.unwrap();
+            (seen, longest)
+        };
+        let counted = Some(delta(2, "api"));
+        let (told, (seen, longest)) = tokio::join!(writer.append(&files, counted.as_ref()), held);
+        let outcome = told.unwrap();
+        assert_eq!((outcome.version, outcome.conflicts), (3, 0));
+        assert_eq!(seen, [(1, 0), (1, 1)].into());
+        assert!(longest < LOCK_WAIT.as_secs_f64() + 0.5, "{longest} s");
+        assert!(crate::catalog::locks_waited_out() >= ended + 2);
+        let other = Table::open(place.clone(), TableOptions::default()).await.unwrap().unwrap();
+        let mut end = Lost { store: place.clone(), asked, other, told: String::new(), made: true, in_doubt: false, left: Vec::new(), holds: [("f1".to_string(), 10), ("f2".to_string(), 20)].into() };
+        assert_eq!((end.wrong().await, end.upkept().await), Default::default());
+        assert!(place.pointer.as_ref().unwrap().catalog.forget(&name).await.unwrap());
+    }
+
     /// What a Postgres does with a swap whose client goes away while the swap
     /// waits for the table's row, which another session holds: it is made all
     /// the same once the row is let go of, with nobody there to be told. The
     /// client is this program's own, its connection closed on both sides as
-    /// the kernel closes a killed program's. One table, one swap.
+    /// the kernel closes a killed program's. One table, one swap. So it is
+    /// where a statement waits without end. Where it waits no longer than
+    /// it may, it is ended there without its client too, and is not made.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_swap_that_waits_in_the_database_is_made_there_after_its_client_has_gone() {
+        for (lock_wait, made) in [(Duration::ZERO, true), (crate::catalog::LOCK_WAIT, false)] {
+            a_swap_whose_client_goes(lock_wait, made).await;
+        }
+    }
+
+    async fn a_swap_whose_client_goes(lock_wait: Duration, made: bool) {
         use crate::catalog::{Catalog, TableName};
         let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
         let way = Way::to(url.trim()).await;
         let name = TableName { namespace: "outlived".to_string(), table: format!("t_{}", uuid::Uuid::now_v7().simple()) };
-        let (catalog, others) = (Catalog::postgres(&way.url), Catalog::postgres(url.trim()));
+        let (catalog, others) = (Catalog::postgres_waiting(&way.url, lock_wait), Catalog::postgres(url.trim()));
         assert!(others.swap(&name, None, "a").await.unwrap());
 
         // What a session sees of the others stands still in a transaction:
@@ -12178,19 +12259,19 @@ pub(crate) mod tests {
         assert!(crate::catalog::may_have_been_made(&told), "{told:#}");
         let told = format!("{told:#}");
 
-        // It waits on without its client, and whoever asks sees the table as
-        // it was: so does a server that starts now.
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        assert_eq!((waiting().await, others.current(&name).await.unwrap().as_deref()), (1, Some("a")));
+        // It waits on without its client, or not, and whoever asks sees the
+        // table as it was: so does a server that starts now.
+        tokio::time::sleep(crate::catalog::LOCK_WAIT + Duration::from_secs(1)).await;
+        assert_eq!((waiting().await, others.current(&name).await.unwrap().as_deref()), (i64::from(made), Some("a")));
         holder.batch_execute("ROLLBACK").await.unwrap();
-        let landed = tokio::time::timeout(Duration::from_secs(10), async {
+        let landed = tokio::time::timeout(Duration::from_secs(if made { 10 } else { 2 }), async {
             while others.current(&name).await.unwrap().as_deref() != Some("b") {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await;
-        eprintln!("{settings}: its client told \"{told}\", the swap was made {}", if landed.is_ok() { "after the row was let go of" } else { "not at all in 10 s" });
-        assert!(landed.is_ok());
+        eprintln!("{settings}, a statement's own {lock_wait:?}: its client told \"{told}\", the swap was made {}", if landed.is_ok() { "after the row was let go of" } else { "not at all" });
+        assert_eq!(landed.is_ok(), made);
         assert!(others.forget(&name).await.unwrap());
     }
 
