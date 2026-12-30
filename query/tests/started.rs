@@ -763,16 +763,18 @@ fn a_reader_told_to_end_does_not_wait_for_a_long_questions_thread_at_work() {
     let told = asked(reader.at, "GET /metrics HTTP/1.1", &[host.as_str()], "");
     assert!(told.contains("siglake_query_long_questions{by=\"rows\"} 1\n"), "{told}");
     // Its thread is at work still, on a machine that has a processor for it
-    // and on one that has not: a step that is over leaves it asleep.
+    // and on one that has not: a step that is over leaves it asleep. It is at
+    // the last look as well, or the reader would have nothing to wait for.
     let pid = reader.child.as_ref().unwrap().id();
     if cfg!(target_os = "linux") {
-        let looks = 25;
-        let at_work = (0..looks).filter(|_| {
-            std::thread::sleep(Duration::from_millis(20));
-            has_work(pid, "siglake-long")
-        });
-        let at_work = at_work.count();
-        assert!(at_work > looks / 2, "a thread of the long questions had work at {at_work} of {looks} looks in half a second: the question's step is over");
+        let looks: Vec<bool> = (0..25)
+            .map(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                has_work(pid, "siglake-long")
+            })
+            .collect();
+        let at_work = looks.iter().filter(|at_work| **at_work).count();
+        assert!(at_work > looks.len() / 2 && looks[looks.len() - 1], "a thread of the long questions had work at {at_work} of these looks in half a second: the question's step is over: {looks:?}");
     }
     let asked = Instant::now();
     assert!(Command::new("kill").arg("-TERM").arg(pid.to_string()).status().unwrap().success());
