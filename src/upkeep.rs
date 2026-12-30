@@ -1032,7 +1032,8 @@ mod tests {
         use crate::iceberg::tests::{all_under, named_before, of_three_commits, there};
         let (dir, store, catalog, name, table) = of_three_commits().await;
         let (at, older) = (catalog.current(&name).await.unwrap().unwrap(), named_before(&table, 2));
-        let pause = || std::thread::sleep(Duration::from_millis(5));
+        // Of commits within one millisecond each is dated one after the last, ahead of the clock: all are past after this.
+        let pause = || std::thread::sleep(Duration::from_millis(100));
         let rows = async || iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().rows;
         let said = |now: u64, was: u64| format!("the catalog at {} names version {now} of {name} now, and does not show that it was made from version {was}, by which this look over the store went: nothing more is deleted by it", catalog.place());
 
@@ -1040,6 +1041,7 @@ mod tests {
         // old one is named again before its first question, its second, and so on to the last, right
         // before it deletes.
         assert!(catalog.forget(&name).await.unwrap());
+        pause();
         drop(Table::open_or_create(store.clone(), TableOptions { over_old: true, ..TableOptions::default() }).await.unwrap());
         pause();
         let anew = catalog.current(&name).await.unwrap().unwrap();
