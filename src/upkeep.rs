@@ -1112,6 +1112,60 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// In a real database, where `SIGLAKE_TEST_CATALOG` names one: another
+    /// session has the catalog's tables locked from the first question of a
+    /// look on, from its second, and so on to the last, right before it
+    /// deletes. The look waits for as long as a statement may and fails: that
+    /// it could not be asked is never taken for the answer that nothing has
+    /// changed. Once the lock is let go of the next deletes what is due.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_look_that_cannot_ask_for_a_lock_deletes_nothing() {
+        use crate::catalog::tests::{drop_database, own_database};
+        use crate::iceberg::tests::{all_under, session, there};
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let own = own_database(url.trim()).await;
+        let catalog = crate::catalog::Catalog::postgres_waiting(&own, Duration::from_millis(500));
+        let name = crate::catalog::TableName { namespace: "tests".into(), table: "locked".into() };
+        let dir = std::env::temp_dir().join(format!("siglake-look-locked-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&crate::sink::SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap().in_catalog(catalog.clone(), name.clone());
+        // Older than every version of the table, so that it is due.
+        let _nobodys = there(&store, "nobodys", 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        table.append(&[there(&store, "f1", 7).await], None).await.unwrap();
+        let orphans = UpkeepConfig { orphans_after: Some(Duration::ZERO), keep: Duration::from_secs(3600), interval: Duration::ZERO, retention: None, anothers: false };
+        let (at, before) = (catalog.current(&name).await.unwrap().unwrap(), all_under(&dir));
+
+        let holder = session(&own).await;
+        holder.batch_execute("BEGIN; LOCK TABLE iceberg_tables IN ACCESS EXCLUSIVE MODE").await.unwrap();
+        let metrics = Metrics::default();
+        run_counted(&store, Shape::Otel, &orphans, &metrics).await;
+        assert_eq!((metrics.upkeep_runs.load(Relaxed), metrics.upkeep_failures.load(Relaxed)), (0, 1));
+        let mut answered = 0;
+        loop {
+            assert!(all_under(&dir) == before, "after {answered} questions");
+            answered += 1;
+            catalog.lag(answered, &at);
+            let asked = || catalog.asked.load(std::sync::atomic::Ordering::SeqCst);
+            let before = asked();
+            let mut report = Report::default();
+            match run(&store, Shape::Otel, &orphans, false, &mut report).await {
+                Err(err) => assert!(crate::catalog::waited_out(&err), "after {answered} questions: {err:#}"),
+                Ok(()) => {
+                    assert_eq!((asked() - before, report.orphans), (u64::from(answered), 1), "a look that deletes has each of its questions answered");
+                    break;
+                }
+            }
+        }
+        holder.batch_execute("ROLLBACK").await.unwrap();
+        catalog.lag(0, "");
+        assert!(answered >= 3 && !dir.join("data/nobodys.parquet").exists() && dir.join("data/f1.parquet").exists(), "{answered} questions");
+        assert_eq!(iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().rows, 70);
+        drop((table, holder));
+        drop_database(url.trim(), &own).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// What a look says where two tables' files lie at one place: that one of
     /// the two was made over the other, and not which, the other's newest
     /// version, and what is done to keep this one or to have the other back.

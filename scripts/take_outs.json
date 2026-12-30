@@ -5353,5 +5353,12 @@
     "by": "core: a_table_is_not_opened_at_an_older_version_than_was_made_of_it",
     "old": "pointer.catalog.another_at(&pointer.table, &store.url).await.with_context(not)? {",
     "new": "pointer.catalog.another_at(&pointer.table, &store.url).await.with_context(not)?.filter(|_| false) {"
+  },
+  {
+    "name": "a-look-that-cannot-ask-for-a-lock-goes-on",
+    "file": "src/iceberg.rs",
+    "by": "core: a_look_that_cannot_ask_for_a_lock_deletes_nothing",
+    "old": "        let Some(now) = pointer.current().await? else { return Err(no_table_at(store).await) };\n        if now.location == at.location {",
+    "new": "        let now = match pointer.current().await {\n            Err(err) if crate::catalog::waited_out(&err) => return Ok(()),\n            now => now?,\n        };\n        let Some(now) = now else { return Err(no_table_at(store).await) };\n        if now.location == at.location {"
   }
 ]
