@@ -5155,13 +5155,16 @@ What the line can say, and what to do:
   table under the name`. Where it cannot read which table that is, it says that
   the catalog's database was put back, and the command in that line would put
   the old table back and leave out every row of the new one. (A server of
-  several tables that has said `closed the table …` of it since the last request
-  for it has let go of it, and can run on.) End one that was left running and
-  start it again: it takes the new table then, and what a server took meanwhile
-  is in its log, where it has one, and goes into the new table. (A server
-  without a log that has rows does not end when it is told to: it has to be
-  killed, and those rows are lost. "Another table under the name", below, has
-  what to do first.)
+  several tables that has said `closed the table …` of it, and is sent no
+  request for it between that line and the `forget`, has let go of it and can
+  run on. But not where requests are to be sent again: it still knows those that
+  it took, for ten to twenty minutes, and answers them as taken without taking
+  their rows.) One that was left running all the same is to be ended and, once
+  the new table is made, started again: it takes the new table then, and what a
+  server took meanwhile is in its log, where it has one, and goes into the new
+  table. (A server without a log that has rows does not end when it is told to:
+  it has to be killed, and those rows are lost. "Another table under the name",
+  below, has what to do first.)
 
   Then run the `siglake create-table …` that the refusal names, with its
   `--shape`: without it a table of spans is made as one of logs. A server's own
@@ -5176,10 +5179,11 @@ What the line can say, and what to do:
 
   The start with `--make-over-old-files` forgets the requests whose rows are in
   the old table, so that one that is sent again to fill the new one is taken.
-  `siglake create-table` cannot: where everything is to be sent again, delete
-  the directory `seen` in the log directory that each server had for the old
-  table, `<wal-dir>/tables/<namespace.table>/seen`, before that server is
-  started.
+  `siglake create-table` cannot: where everything is to be sent again, end each
+  server that had the old table, one that has closed it too, delete the
+  directory `seen` in its log directory for that table
+  (`<wal-dir>/tables/<namespace.table>/seen`, or `<wal-dir>/seen` for a server's
+  own), and only then start it. While it runs, to delete that does not help.
 - **An earlier version.** The programs that say the line commit nothing on it
   and may stay at work: what a server takes is in its log. A compactor finds the
   later version by itself before it commits, where it has had it or the table's
