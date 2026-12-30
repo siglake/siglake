@@ -4981,7 +4981,9 @@ where that answers.
 - `SIGLAKE_CATALOG_LOCK_SECS`, in the environment of each program, is that time:
   a number of seconds up to 3600, or 0 for none, as it was up to 1.0.4. Leave
   it unless something of yours holds a lock there for longer by right. With
-  more a commit that nobody waits for any more can be made that much later.
+  more a commit that nobody waits for any more can be made that much later, and
+  with more than 5, or 0, a server that ends itself no longer waits for as long
+  as the commits of its other tables may take.
 - A `lock_timeout` for the role of servers and compactors, which was the advice
   for 1.0.4, is not needed any more and does no harm: what each statement says
   takes its place.
@@ -5228,8 +5230,12 @@ what does the harm. So look before anything is started on such a database:
    holds before it ends, onto the earlier version. Killed (SIGKILL) it has those
    rows in its log and reads them back at its next start; one with `--no-wal`
    loses them, and one with `--wal-sync none` can lose the last of them. A
-   commit of it that still waits in the database is to be ended there before the
-   next start ([When the catalog is away](#when-the-catalog-is-away) says how).
+   commit of it that still waits in the database can be made after that. One of
+   1.0.5 that waits for a lock ends there by itself: wait ten seconds before you
+   go on, or five more than `SIGLAKE_CATALOG_LOCK_SECS` says where that was set
+   higher. One of an earlier release waits for as long as the lock is held: end
+   it there, as the changelog says under 1.0.4 ("Not in it yet", the entry on
+   the rows of a commit that outlives its server).
    A database that is to be restored is best kept from the programs until they
    are gone: with it away none of them can commit, and a pod that is told to
    stop is killed when its grace is over. While no server, no compactor and no
@@ -6855,7 +6861,9 @@ that keeps the table, then the other writers, and with them every job that runs
   Where a release before 1.0.5 has made a table anew over an old one, upkeep
   says then, or up to a day after the move where nothing was set, that `the
   files of another table lie at …`, and fails at each look until you have
-  chosen one of the two: "The files of another table" in the same section.
+  chosen one of the two: "The files of another table" in the same section. Do
+  not run `siglake upkeep` with `--orphan-secs 0` to have it over with: for that
+  command 0 is no age at all, and not "never" as for the servers' setting.
 - A `lock_timeout` that was given to the programs' role for 1.0.4 can stay or
   go ([When the catalog is away](#when-the-catalog-is-away)).
 - Put alerts on `siglake_tables_set_back` and, for a server with `--no-wal`, on

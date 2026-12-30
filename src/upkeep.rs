@@ -833,7 +833,9 @@ pub struct UpkeepArgs {
     #[arg(long, default_value_t = 1920.0)]
     pub keep_secs: f64,
     /// Also delete files no version names, once they are this many seconds
-    /// older than the oldest version kept. Not given: they are left.
+    /// older than the oldest version kept. Not given: they are left. Zero
+    /// asks for no such age and deletes them, where --upkeep-orphan-secs 0
+    /// of a server or a compactor leaves them.
     #[arg(long)]
     pub orphan_secs: Option<f64>,
     /// With --orphan-secs, the files of another table too that lie at the
