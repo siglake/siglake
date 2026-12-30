@@ -7982,13 +7982,26 @@ mod tests {
     /// taken itself. So it goes each time the other has committed.
     #[test]
     fn of_two_servers_on_copies_of_one_log_the_second_to_commit_stops() {
-        let table = Restarts::new("copies");
+        two_servers_on_copies_of_one_log(Restarts::new("copies"), None);
+    }
+
+    /// The same of two that begin their logs in one millisecond: what the
+    /// first commits is not taken for the second's own.
+    #[test]
+    fn of_two_servers_on_copies_of_one_log_begun_in_one_millisecond_the_second_loses_no_row() {
+        two_servers_on_copies_of_one_log(Restarts::new("copies_at_once"), Some(crate::metrics::unix_ms()));
+    }
+
+    fn two_servers_on_copies_of_one_log(table: Restarts, begun_at: Option<u64>) {
         let first = table.start();
         table.send(&first, 7);
         table.holds(7);
         table.ends(first);
         copy_dir(&table.dir.join("wal"), &table.dir.join("copy"));
+        let chosen = || crate::wal::BEGUN_AT.lock().unwrap();
+        chosen().extend(begun_at.map(|at| (table.dir.clone(), at)));
         let (one, other) = (table.start(), table.start_on("copy"));
+        chosen().retain(|(under, _)| *under != table.dir);
         table.send(&one, 5);
         table.holds(12);
         table.send(&other, 3);

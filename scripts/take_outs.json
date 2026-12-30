@@ -4710,5 +4710,12 @@
     "by": "core: a_table_that_is_said_to_be_there_and_is_not_found_is_asked_for_again",
     "old": "made(|| client.execute(COMPACTORS, &[])).await.context",
     "new": "client.execute(COMPACTORS, &[]).await.context"
+  },
+  {
+    "name": "the-files-of-a-log-are-named-by-its-millisecond-alone",
+    "file": "src/wal.rs",
+    "by": "core: logs_that_begin_in_one_millisecond_name_their_files_apart of_two_servers_on_copies_of_one_log_begun_in_one_millisecond_the_second_loses_no_row",
+    "old": "    unix_ms * 1_000_000 + uuid::Uuid::now_v7().as_u128() as u64 % 1_000_000\n",
+    "new": "    unix_ms * 1_000_000\n"
   }
 ]
