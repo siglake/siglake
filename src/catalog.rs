@@ -181,6 +181,39 @@ pub struct Catalog {
     kept: Kept,
     /// When a try to connect to its database last ran out of time.
     silent: Mutex<Option<std::time::Instant>>,
+    #[cfg(test)]
+    lost: Mutex<Option<Arc<LostAnswer>>>,
+}
+
+/// For tests: an answer that does not come. What was asked is done, and
+/// whoever asked is told, when the test says so, that the connection was
+/// lost: between the two the test does what others do meanwhile.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct LostAnswer {
+    done: tokio::sync::Notify,
+    over: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl LostAnswer {
+    /// In the place of the answer: what was asked is done, and this is what
+    /// is said of it once the test has had its time.
+    pub(crate) async fn instead(&self) -> Away {
+        self.done.notify_one();
+        self.over.notified().await;
+        Away::said("the connection was lost before the answer came")
+    }
+
+    /// Until what was asked is done.
+    pub(crate) async fn done(&self) {
+        self.done.notified().await
+    }
+
+    /// Whoever waits for the answer waits no longer.
+    pub(crate) fn over(&self) {
+        self.over.notify_one()
+    }
 }
 
 /// How long the database may take over a connection, and over an answer
@@ -375,12 +408,12 @@ impl Catalog {
     /// A catalog in the Postgres database at `url`. Nothing is asked of the
     /// database until the catalog is first used.
     pub fn postgres(url: &str) -> Arc<Catalog> {
-        Arc::new(Catalog { kept: Kept::Postgres { url: url.to_string(), client: RwLock::new(None) }, silent: Default::default() })
+        Arc::new(Catalog { kept: Kept::Postgres { url: url.to_string(), client: RwLock::new(None) }, silent: Default::default(), #[cfg(test)] lost: Default::default() })
     }
 
     /// A catalog that lives and dies with the program.
     pub fn memory() -> Arc<Catalog> {
-        Arc::new(Catalog { kept: Kept::Memory { tables: Mutex::new(HashMap::new()), keepers: Mutex::new(HashMap::new()), compactors: Mutex::new(HashMap::new()), away: Default::default() }, silent: Default::default() })
+        Arc::new(Catalog { kept: Kept::Memory { tables: Mutex::new(HashMap::new()), keepers: Mutex::new(HashMap::new()), compactors: Mutex::new(HashMap::new()), away: Default::default() }, silent: Default::default(), #[cfg(test)] lost: Default::default() })
     }
 
     /// For tests: whether a catalog held in memory is away from now on, as
@@ -391,6 +424,15 @@ impl Catalog {
         if let Kept::Memory { away, .. } = &self.kept {
             away.store(gone, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+
+    /// For tests: the answer to the next commit's swap is lost, the swap
+    /// having been made ([`LostAnswer`]).
+    #[cfg(test)]
+    pub(crate) fn lose_an_answer(&self) -> Arc<LostAnswer> {
+        let answer = Arc::new(LostAnswer::default());
+        *self.lost.lock().expect("the answer to lose") = Some(answer.clone());
+        answer
     }
 
     fn there(away: &std::sync::atomic::AtomicBool) -> Result<()> {
@@ -862,6 +904,14 @@ impl Pointer {
     }
 
     pub async fn swap(&self, expected: Option<&str>, next: &str) -> Result<bool> {
+        #[cfg(test)]
+        {
+            let lost = self.catalog.lost.lock().expect("the answer to lose").take();
+            if let Some(answer) = lost {
+                assert!(self.catalog.swap(&self.table, expected, next).await?, "the swap whose answer was to be lost was not made");
+                return Err(anyhow::Error::new(answer.instead().await));
+            }
+        }
         self.catalog.swap(&self.table, expected, next).await
     }
 
