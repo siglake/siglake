@@ -5268,11 +5268,14 @@ request the client has given up on.
   meanwhile is not made again as it was, and its line says that: its other
   commits wait as after any failure and are then put together with what
   is beside them. What several merges made goes to the table in one
-  change, which the table refuses whole when it misses a commit of any:
-  each merge of them that lost a commit has that line, and the others,
-  which lost none, are said to be tried again and are. Each failure is a line in the
-  log that says what failed (which kind of merge, its files, commits and
-  rows, and the first file), how many times running, when it is tried
+  change. Where another writer has taken a commit of one of them, that
+  one has that line and the others are put in without it. A merge still
+  under way when that happens is ended at the next look at the table and
+  is no failure: `siglake_merges_overtaken` counts it, its line says that
+  it is ended where it was, and its other commits wait for nothing. Each
+  failure is a line in the log that says what failed (which kind of
+  merge, its files, commits and rows, and the first file), how many times
+  running, when it is tried
   next, and what the store or the merge said. After five failures in the
   same way the line says that it will not go through until what it fails
   for is mended; it is tried every five minutes all the same, and nothing
@@ -5293,7 +5296,8 @@ request the client has given up on.
   keeps its table plans nothing and owes nothing: the commits of the
   merges it had failed at are left to whoever plans them next, the
   table's keeper where they are among what it takes. A merge it had
-  under way is put in the table if it goes through; if it fails once
+  under way is put in the table if it goes through, and is ended where it
+  is if the new keeper has taken a commit of it; if it fails once
   the compactor no longer keeps the table, the log says that it is not
   tried again here, and the compactor does not owe it. A merge that
   fails as a compactor hands its table to another, as a compactor that
