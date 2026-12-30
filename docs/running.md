@@ -5085,12 +5085,13 @@ Look at what a program of the table says: the line names the version that is
 there, with its rows, and has the command for the way back. (One that says that
 the catalog `names another table under the name` has none: "Another table under
 the name", below, has what to do.) **Run that command before anything is
-restarted**, but not where a new table was made in the old one's place since, on
-purpose: there it puts the old one back and leaves out every row of the new one.
-Where a table has more than one server, read "An earlier version" below before
-it: some of them may have to be killed first. A server names one table at a
-start, and the next is seen after it. `siglake_tables_set_back` counts the
-tables of a program that are so now.
+restarted**, but not where the program that says the line was left running from
+before a new table was made in the old one's place on purpose: there it puts the
+old one back and leaves out every row of the new one. Where a table has more
+than one server, read "An earlier version" below before it: some of them may
+have to be killed first. A server names one table at a start, and the next is
+seen after it. `siglake_tables_set_back` counts the tables of a program that are
+so now.
 
 That no program says a line does not mean that no table was put back: a program
 asks only when it next commits to the table or looks it over, and a second
@@ -5184,23 +5185,33 @@ What the line can say, and what to do:
   directory `seen` in its log directory for that table
   (`<wal-dir>/tables/<namespace.table>/seen`, or `<wal-dir>/seen` for a server's
   own), and only then start it. While it runs, to delete that does not help.
-- **An earlier version.** The programs that say the line commit nothing on it
-  and may stay at work: what a server takes is in its log. A compactor finds the
-  later version by itself before it commits, where it has had it or the table's
-  list of files is still of it. **A second server of the same table may not have
-  read it, and then commits rows on the earlier one.** With the first such
-  commit the list by which it, its upkeep or a start would see the later version
-  is gone: only a program that has that version still says so. Where a table has
-  more than one server, first kill (SIGKILL) each that does not say the line
-  within a minute: its log keeps what it has not committed. (With `--no-wal`
-  those rows are lost, and told to stop it would commit them to the version that
-  is left out.) Then run the command, which is `siglake catalog point` here too,
-  and the others go on by themselves within seconds. A server that was stopped
-  meanwhile with rows that are not in the table ended with status 1 and has them
-  in its log. Start it, or any other, only once the command was run: before it a
-  start is refused where the list is still of the later version, and only there.
-  A server that says the line and has no log waits with its rows in memory, also
-  when it is told to stop: do not kill it before.
+- **An earlier version.** Where a new table was made in the old one's place on
+  purpose, and the program that says the line was left running from before that,
+  run no command and kill nothing else: end that program and start it again
+  ("Another table under the name", below; it says this line only where it cannot
+  read which table the catalog names). Otherwise the programs that say the line
+  commit nothing on the version that the catalog names, and may stay at work:
+  what a server takes is in its log. A compactor finds the later version by
+  itself before it commits, where it has had it or the table's list of files is
+  still of it. **A second server of the same table may not have read it, and
+  then commits rows on the earlier one.** With the first such commit the list by
+  which it, its upkeep or a start would see the later version is gone: only a
+  program that has that version still says so. Where a table has more than one
+  server, first kill (SIGKILL) each that does not say the line within a minute,
+  and **keep whatever starts it again from doing so until the command was run**:
+  its log keeps what it has not committed. (By the code, one that is started
+  before that can go on from the earlier version and commit those rows there:
+  they are then in neither the table nor the log. With `--no-wal` they are lost
+  at the kill, and told to stop it would commit them to the version that is left
+  out.) Then run the command, which is `siglake catalog point` here too, and the
+  others go on by themselves within seconds. (Where it ends with `Error: delete
+  …`, do not run it again as it is: that would take out of the table what they
+  have committed since. "No row", above, says what to do first.) A server that
+  was stopped meanwhile with rows that are not in the table ended with status 1
+  and has them in its log. Start it, or any other, only once the command was
+  run: before it a start is refused where the list is still of the later
+  version, and only there. A server that says the line and has no log waits with
+  its rows in memory, also when it is told to stop: do not kill it before.
 
   The command takes the table to the version that it names. What another program
   has committed since to the one that the catalog names now is then out of the

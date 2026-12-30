@@ -390,8 +390,10 @@
   Until that is mended: have one server for a table where the catalog's
   database may be put back. Where there are more and it was put back, first
   kill (SIGKILL) each server that does not say within a minute that the catalog
-  names an earlier version than it has: its log keeps the rows that it has not
-  committed (with `--no-wal` they are lost). Then run the command that the
+  names an earlier version than it has, and keep it from being started again
+  until the command below was run: its log keeps the rows that it has not
+  committed (with `--no-wal` they are lost), and by the code a start before
+  that can commit them to the earlier version. Then run the command that the
   others' line has. A server that says the line and has no log is not to be
   killed before. The steps are under "When the catalog's database is put back"
   in [docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back).
