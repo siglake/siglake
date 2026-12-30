@@ -694,7 +694,8 @@ mod tests {
     /// made: here another writer has merged them into another file, and
     /// upkeep has retired their version. The rows are not put in again, are
     /// counted apart from those committed, and what comes after them goes
-    /// into the table.
+    /// into the table. Nor are their file's bytes kept for a merge that
+    /// nobody plans.
     #[test]
     fn a_server_without_a_log_goes_on_after_rows_of_which_it_is_not_known_whether_they_are_in_the_table() {
         use crate::catalog::{Catalog, Fate, TableName};
@@ -716,7 +717,7 @@ mod tests {
             minutes: false,
             attributes: Default::default(),
             index: None,
-            merge: None,
+            merge: Some(MergeConfig { policy: Default::default(), jobs: 1, old_jobs: 1, fetches: 1, keep_bytes: 1 << 20, left_after: None, quiet: None, runtime: runtime.handle().clone(), fold: None }),
             upkeep: None,
             compactor: false,
             writer: None,
@@ -729,7 +730,7 @@ mod tests {
         let committer = spawn_committer(runtime.handle(), cfg, Some(place()), input, metrics.clone()).unwrap();
         let rows = crate::room::tests::said_by_resources(Shape::Otel, b"a", 10, 10);
         let made = crate::parquet_out::encode(&rows, &crate::parquet_out::writer_properties(&Default::default(), Shape::Otel).unwrap(), 0, Vec::new()).unwrap();
-        let stored = |name: &str, rows: u64| StoredFile { relative_path: format!("data/{name}.parquet"), size: 4, index: None, index_tail: 0, index_blob: None, summary: None, metadata: made.metadata.clone(), rows, min_ts_ns: 0, max_ts_ns: 0, day: None, tokens: crate::pipeline::BatchTokens::new(Vec::new(), 1, None), kept: None, waits: None };
+        let stored = |name: &str, rows: u64| StoredFile { relative_path: format!("data/{name}.parquet"), size: 4, index: None, index_tail: 0, index_blob: None, summary: None, metadata: made.metadata.clone(), rows, min_ts_ns: 0, max_ts_ns: 0, day: None, tokens: crate::pipeline::BatchTokens::new(Vec::new(), 1, None), kept: Some((vec![0u8; 4].into(), None)), waits: None };
         let file = |name: &str, rows: u64| DataFile { path: store.url_for(&format!("data/{name}.parquet")), size: 4, rows, min_ts_ns: 0, max_ts_ns: 0, sorted: true, day: None, stats: None, index: None, index_blob: None };
         let committed = |rows: u64| {
             let metrics = metrics.clone();
@@ -771,6 +772,7 @@ mod tests {
             answer.over();
             send.send(stored("after", 40)).unwrap();
             committed(50).await;
+            assert_eq!(metrics.merge_held_bytes.load(Relaxed), 8);
             drop(send);
             committer.join().await.unwrap();
             crate::iceberg::read_snapshot_from_manifests(&place(), Shape::Otel).await.unwrap().unwrap()

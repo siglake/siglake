@@ -587,7 +587,7 @@
   {
     "name": "the-record-does-not-say-yes",
     "file": "src/iceberg.rs",
-    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on a_writer_whose_answer_was_lost_is_told",
     "old": "                Some(true) => Became::Made,",
     "new": "                Some(true) if latest.has_snapshot(snapshot_id) => Became::Made,"
   },
@@ -3363,5 +3363,62 @@
     "by": "core: without_a_catalog_a_name_taken_and_free_again_may_have_been_the_commits_own",
     "old": "            None => return Ok(Put::Gone),",
     "new": "            None => return Ok(Put::Not),"
+  },
+  {
+    "name": "the-oldest-snapshot-named-is-the-tables-first",
+    "file": "src/iceberg.rs",
+    "by": "core: the_rows_of_a_tables_first_commit_are_in_it_once_when_its_answer_is_lost",
+    "old": "                None => return false,\n            }\n        }\n        false",
+    "new": "                None => at = None,\n            }\n        }\n        false"
+  },
+  {
+    "name": "a-commit-is-known-by-the-first-of-its-manifests-alone",
+    "file": "src/iceberg.rs",
+    "by": "core: a_commit_of_several_manifests_is_known_by_any_of_them",
+    "old": "        if put.any(|path| here.contains(path)) {",
+    "new": "        if put.next().is_some_and(|path| here.contains(path)) {"
+  },
+  {
+    "name": "an-answer-lost-at-one-version-is-carried-to-the-next",
+    "file": "src/iceberg.rs",
+    "by": "core: an_answer_lost_at_one_version_leaves_no_doubt_at_the_next",
+    "old": [
+      "            let (statistics_ns, statistics_bytes) = statistics.as_ref().map_or((0, 0), |s| (s.4, s.1 as u64));",
+      "            let begun = Known::now();",
+      "            let (mut again, mut unanswered) = (TriedAgain::default(), Unanswered::default());"
+    ],
+    "new": [
+      "            let (statistics_ns, statistics_bytes) = statistics.as_ref().map_or((0, 0), |s| (s.4, s.1 as u64));",
+      "            let begun = Known::now();",
+      "            let (mut again, mut unanswered) = (TriedAgain::default(), Unanswered((0..conflicts).map(|_| crate::catalog::metadata_name(version)).collect()));"
+    ]
+  },
+  {
+    "name": "an-answer-lost-at-one-version-is-carried-to-the-next-of-a-change-of-files",
+    "file": "src/iceberg.rs",
+    "by": "core: an_answer_lost_at_one_version_leaves_no_doubt_at_the_next",
+    "old": [
+      "            let metadata_bytes = body.len() as u64;",
+      "            let begun = Known::now();",
+      "            let (mut again, mut unanswered) = (TriedAgain::default(), Unanswered::default());"
+    ],
+    "new": [
+      "            let metadata_bytes = body.len() as u64;",
+      "            let begun = Known::now();",
+      "            let (mut again, mut unanswered) = (TriedAgain::default(), Unanswered((0..conflicts).map(|_| crate::catalog::metadata_name(version)).collect()));"
+    ]
+  },
+  {
+    "name": "the-bytes-of-rows-that-may-not-be-in-the-table-are-kept-for-a-merge",
+    "file": "src/commit.rs",
+    "by": "core: a_server_without_a_log_goes_on_after_rows_of_which_it_is_not_known_whether_they_are_in_the_table",
+    "old": [
+      "                if known {",
+      "                    merger.keep(&mut batch);"
+    ],
+    "new": [
+      "                if known || rows > 0 {",
+      "                    merger.keep(&mut batch);"
+    ]
   }
 ]
