@@ -4731,5 +4731,19 @@
     "by": "core: logs_that_begin_in_one_millisecond_name_their_files_apart of_two_servers_on_copies_of_one_log_begun_in_one_millisecond_the_second_loses_no_row",
     "old": "    unix_ms * 1_000_000 + uuid::Uuid::now_v7().as_u128() as u64 % 1_000_000\n",
     "new": "    unix_ms * 1_000_000\n"
+  },
+  {
+    "name": "a-footer-let-go-of-is-held-as-a-scan-reads-it",
+    "file": "query/src/parquet_io.rs",
+    "by": "reader: a_file_a_merge_copied_and_wrote_again_answers_as_files_with_no_copy",
+    "old": "            gone.push((std::mem::take(&mut footer.whole), std::mem::take(&mut footer.views)));\n",
+    "new": "            gone.push((if true { footer.whole.clone() } else { std::mem::take(&mut footer.whole) }, std::mem::take(&mut footer.views)));\n"
+  },
+  {
+    "name": "a-footer-kept-packed-is-read-from-the-store-again",
+    "file": "query/src/parquet_io.rs",
+    "by": "reader: a_file_a_merge_copied_and_wrote_again_answers_as_files_with_no_copy",
+    "old": "            if let Some(packed) = packed {\n                let started = Instant::now();\n                if let Ok(metadata) = unpack(&packed) {\n",
+    "new": "            if let Some(packed) = packed.filter(|_| false) {\n                let started = Instant::now();\n                if let Ok(metadata) = unpack(&packed) {\n"
   }
 ]

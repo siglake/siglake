@@ -1583,10 +1583,14 @@ pub(crate) mod tests {
 
         // By one reader, which before each question lets go of every
         // footer but what it has packed of it: the footer the question
-        // reads is made of that, and what it says of the copies with it.
+        // reads is made of that, and what it says of the copies with it. It
+        // asks for no footer ahead: one asked for so is read by a task that
+        // is not its question's to wait for, and may have its turn once the
+        // footer was let go of for the next, which then finds it held.
+        let options = Options { footers_ahead: false, ..options };
         let engine = Engine::with_catalog(&[("logs".to_string(), merged_at.clone())], &options, None).unwrap();
         answered(&engine, &questions[0].0).await;
-        for ((sql, _, _), wanted) in questions.iter().zip(&wanted) {
+        for (n, ((sql, _, _), wanted)) in questions.iter().zip(&wanted).enumerate() {
             for (_, table) in engine.tables() {
                 let waited = std::time::Instant::now();
                 while table.footers.packed().0 == 0 {
@@ -1598,7 +1602,10 @@ pub(crate) mod tests {
             }
             let (answer, _) = answered(&engine, sql).await;
             assert_eq!(&answer, wanted, "from a footer that was packed: {sql}");
-            assert!(engine.tables().iter().all(|(_, table)| table.footers.held().0 == 1), "{sql}");
+            for (_, table) in engine.tables() {
+                let made = (table.footers.unpacked.load(std::sync::atomic::Ordering::Relaxed), table.footers.read.load(std::sync::atomic::Ordering::Relaxed));
+                assert_eq!((table.footers.held().0, made), (1, (n as u64 + 1, 1)), "{sql}");
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
