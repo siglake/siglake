@@ -2004,6 +2004,9 @@ pub(crate) async fn point(catalog: &Arc<Catalog>, table: &TableName, location: &
         bail!("the catalog at {} came to say something else of {table} meanwhile, and is left as it is: a server or a compactor of the table is running", catalog.place());
     }
     crate::iceberg::lists_of_no_version(&store, relative).await?;
+    if let Err(err) = crate::iceberg::list_again(&store).await {
+        eprintln!("the catalog names version {version} of {table} now. The list of its files was not written, which its next server does: {err:#}");
+    }
     Ok(json!({"table": table.to_string(), "metadata_location": location, "version": version, "rows": rows, "before": was, "version_before": was.as_deref().and_then(version_of)}))
 }
 
@@ -2155,7 +2158,7 @@ pub(crate) mod tests {
         // Another line, made from version 2, comes to the same number: which
         // of the two the table goes on with, the other's lists are gone.
         assert!(catalog.swap(&name, Some(&at[3]), &at[1]).await.unwrap());
-        let mut other = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let mut other = Table::open_or_create(store.clone(), TableOptions { from_older: true, ..TableOptions::default() }).await.unwrap();
         for n in [4, 5, 6] {
             other.append(&[there(&store, &format!("f{n}"), 1).await], None).await.unwrap();
         }
@@ -2163,7 +2166,7 @@ pub(crate) mod tests {
         // The list of a gathered manifest's files is of no version.
         std::fs::write(dir.join("metadata/m-g0.files.json.zst"), b"of a gathered manifest").unwrap();
         assert_eq!(to(&at[3]).await.unwrap()["version_before"], json!(5));
-        assert_eq!(lists(), ["m-g0.files.json.zst", "v1.files.json.zst", "v2.files.json.zst", "v3.files.json.zst"]);
+        assert_eq!(lists(), ["current.files.json.zst", "m-g0.files.json.zst", "v1.files.json.zst", "v2.files.json.zst", "v3.files.json.zst", "v4.files.json.zst"]);
         assert_eq!(rows().await, Some((4, 150)));
 
         // Not whole: a file of rows is gone, though the version before it needs it not.
@@ -3763,6 +3766,7 @@ pub(crate) mod said {
                 attributes: Default::default(),
                 index: None,
                 over_old: false,
+                from_older: false,
                 merge: None,
                 upkeep: Some(crate::upkeep::UpkeepConfig { keep: hour, interval: std::time::Duration::ZERO, orphans_after: None, retention: None, anothers: false }),
                 compactor: false,
@@ -3782,8 +3786,13 @@ pub(crate) mod said {
             send.send(file).unwrap();
             drop(send);
             runtime.block_on(committer.join()).unwrap();
-            // One of those that ask where the table is, is the look's own: by which version it goes.
-            let (sent, each) = (sent(), [("INSERT siglake_keepers", 1), ("SELECT iceberg_tables", 6), ("SELECT siglake_keepers", 1), ("SELECT the three", 1), ("UPDATE iceberg_tables", 1)]);
+            // Three of those that ask where the table is are of the look, before anything of it: whether the catalog
+            // names an older version than the server has, by which version the look goes, and whether a later was made.
+            // The look goes on beside the commit: where that is made between the last of them and the list of files that
+            // is read for it, the list is of a later version, and it is asked once more whether that is named now.
+            let sent = sent();
+            let beside = sent.iter().any(|(kind, count)| kind == "SELECT iceberg_tables" && *count == 9);
+            let each = [("INSERT siglake_keepers", 1), ("SELECT iceberg_tables", 8 + usize::from(beside)), ("SELECT siglake_keepers", 1), ("SELECT the three", 1), ("UPDATE iceberg_tables", 1)];
             // The first makes the catalog's tables, and its own in it.
             let made = [("CREATE the three", 1), ("INSERT iceberg_namespace_properties", 1), ("INSERT iceberg_tables", 1)];
             assert_eq!(sent, right(&if start == 0 { [made.as_slice(), &each].concat() } else { each.to_vec() }), "the server's start {start}");

@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 
 use crate::aggregates::TableAggregates;
 use crate::batch::{Partition, Shape};
-use crate::iceberg::{ColumnStats, DataFile, IndexFile, NotKnown, Table, TableOptions};
+use crate::iceberg::{ColumnStats, DataFile, IndexFile, NotKnown, SetBack, Table, TableOptions};
 use crate::merger::{MergeConfig, Merger};
 use crate::metrics::{unix_ms, Metrics};
 use crate::sink::{Store, StoredFile};
@@ -52,6 +52,8 @@ pub struct CommitConfig {
     pub index: Option<crate::index::IndexSet>,
     /// See [`crate::iceberg::TableOptions::over_old`].
     pub over_old: bool,
+    /// See [`crate::iceberg::TableOptions::from_older`].
+    pub from_older: bool,
     /// Put the files of commits together into larger ones behind ingest.
     pub merge: Option<MergeConfig>,
     /// Take old versions of the table out of the store as it goes.
@@ -234,9 +236,34 @@ pub struct CommitterHandle {
     /// What the table said of this server's write-ahead log as the
     /// committer opened it ([`crate::wal::record`]).
     logged: Option<String>,
+    /// See [`Table::went_back`].
+    went_back: bool,
+    /// Said once the table is to be closed, see [`CommitterHandle::stops`].
+    stops: Arc<AtomicBool>,
+    /// See [`CommitterHandle::is_set_back`].
+    set_back: Arc<AtomicBool>,
 }
 
 impl CommitterHandle {
+    /// Whether the table was opened at an older version than was made of it
+    /// ([`Table::went_back`]).
+    pub fn went_back(&self) -> bool {
+        self.went_back
+    }
+
+    /// The table is to be closed. From here on the committer does not wait
+    /// for a catalog that names an older version than it has: it commits
+    /// nothing there, and ends with the rows in the log.
+    pub fn stops(&self) {
+        self.stops.store(true, Relaxed);
+    }
+
+    /// Whether the catalog named an older version of the table than the
+    /// committer has, when it was last asked.
+    pub fn is_set_back(&self) -> bool {
+        self.set_back.load(Relaxed)
+    }
+
     /// The log segments this server's last commit before this start put in
     /// the table, as the table records them.
     pub fn logged(&self) -> Option<&str> {
@@ -260,11 +287,13 @@ pub fn spawn_committer(
     files: flume::Receiver<StoredFile>,
     metrics: Arc<Metrics>,
 ) -> Result<CommitterHandle> {
+    let stops = Arc::new(AtomicBool::new(false));
+    let mut set_back = Arc::new(AtomicBool::new(false));
     // Open the table before taking any data, so a bad location fails at
     // startup and not after rows have been acknowledged.
     let mut table = match (&store, cfg.catalog) {
         (Some(store), true) => {
-            let options = TableOptions { shape: cfg.shape, partition: cfg.partition, sorted: cfg.sorted, positions: cfg.positions, fields: cfg.fields, minutes: cfg.minutes, attributes: cfg.attributes, index: cfg.index, over_old: cfg.over_old };
+            let options = TableOptions { shape: cfg.shape, partition: cfg.partition, sorted: cfg.sorted, positions: cfg.positions, fields: cfg.fields, minutes: cfg.minutes, attributes: cfg.attributes, index: cfg.index, over_old: cfg.over_old, from_older: cfg.from_older };
             let mut table = match cfg.one_of_several {
                 true => rt.block_on(Table::open_or_create(store.clone(), options)),
                 false => rt.block_on(Table::open_or_create_once_let(store.clone(), options)),
@@ -306,12 +335,14 @@ pub fn spawn_committer(
             table.keep_snapshots_for(cfg.upkeep.as_ref().map(|upkeep| upkeep.keep));
             table.write_as(cfg.writer.as_deref());
             table.sends_by(cfg.sends.clone());
+            set_back = table.waits_until(stops.clone());
             Some(table)
         }
         _ => None,
     };
     // What the log is read back by is what each commit of rows then holds
     // the table to.
+    let went_back = table.as_ref().is_some_and(Table::went_back);
     let logged = match (&mut table, &cfg.log) {
         (Some(table), Some(log)) => {
             if !log.stop_at_another {
@@ -360,7 +391,9 @@ pub fn spawn_committer(
         let quiet = cfg.merge.as_ref().and_then(|merge| merge.quiet);
         let (mut rows_at, mut settled) = (Instant::now(), false);
         let elsewhere = cfg.compactor;
-        while !closed {
+        // Set where the server is to stop and the catalog names an older version than it has.
+        let mut held_back: Option<(anyhow::Error, u64)> = None;
+        'commits: while !closed {
             let lost_now = metrics.commit_conflicts.load(Relaxed);
             pace = next_pace(pace, cfg.interval, lost_now - lost);
             lost = lost_now;
@@ -421,7 +454,12 @@ pub fn spawn_committer(
                     // objects to delete. Held for three looks, so a look
                     // that is late does not lose it, and a server that has
                     // gone is replaced within that time.
-                    match table.keep_as(&keeper, (cfg.interval * 3).max(Duration::from_secs(30))).await {
+                    let asked = match table.is_set_back().await {
+                        Ok(()) => table.keep_as(&keeper, (cfg.interval * 3).max(Duration::from_secs(30))).await,
+                        // Nothing is deleted by a version older than this server's.
+                        Err(err) => Err(err),
+                    };
+                    match asked {
                         Ok(true) => {
                             // The keeper also merges what writers that have
                             // left the table had waiting: planned below,
@@ -483,7 +521,7 @@ pub fn spawn_committer(
                                 merger.keeps(false);
                             }
                         }
-                        Err(err) => eprintln!("could not ask who keeps the table, so no look over the store this time: {err:#}"),
+                        Err(err) => table.say_left("could not ask who keeps the table, so no look over the store this time", &err),
                     }
                     // A keeper with no rows of its own coming plans at no
                     // other time.
@@ -623,6 +661,13 @@ pub fn spawn_committer(
                         eprintln!("rows may be lost: {err:#}. The server goes on");
                         known = false;
                     }
+                    // Told to stop while the catalog names an older version
+                    // than this server has: nothing is committed there, and
+                    // the log keeps the rows.
+                    Err(err) if record.is_some() && err.is::<SetBack>() => {
+                        held_back = Some((err, rows));
+                        break 'commits;
+                    }
                     Err(err) => {
                         // The table cannot be advanced, or bears what is not
                         // this server's. Stop loudly: the files are in the
@@ -696,6 +741,13 @@ pub fn spawn_committer(
                 metrics.files_committed.fetch_add(count, Relaxed);
             }
         }
+        if let Some((_, rows)) = &mut held_back {
+            // What the workers still have goes the same way.
+            while let Ok(file) = files.recv_async().await {
+                pending.push(file);
+            }
+            *rows += pending.iter().map(|file| file.rows).sum::<u64>();
+        }
         // The last commit is made. Merges under way are finished and put
         // in the table: what they have stored is not left unnamed. One
         // that still waits for its place has stored nothing, and is left.
@@ -724,12 +776,15 @@ pub fn spawn_committer(
             match published.await {
                 Ok(true) => eprintln!("the file list under its fixed name was not the newest version's: written again"),
                 Ok(false) => {}
-                Err(err) => eprintln!("the file list under its fixed name was not checked: {err:#}"),
+                Err(err) => table.say_left("the file list under its fixed name was not checked", &err),
             }
         }
-        Ok(waited)
+        match held_back {
+            Some((err, rows)) => Err(err.context(format!("{rows} rows are not in the table and stay in the write-ahead log, from which the next start reads them"))),
+            None => Ok(waited),
+        }
     });
-    Ok(CommitterHandle { task, logged })
+    Ok(CommitterHandle { task, logged, went_back, stops, set_back })
 }
 
 #[cfg(test)]
@@ -923,6 +978,7 @@ pub(crate) mod tests {
             attributes: Default::default(),
             index: None,
             over_old: false,
+            from_older: false,
             merge: Some(MergeConfig { policy: Default::default(), jobs: 1, old_jobs: 1, fetches: 1, keep_bytes: 1 << 20, left_after: None, quiet: None, runtime: runtime.handle().clone(), fold: None }),
             upkeep: None,
             compactor: false,

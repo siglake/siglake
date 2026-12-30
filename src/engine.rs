@@ -229,6 +229,14 @@ pub struct EngineArgs {
     /// that has only those does not start with it. Take it out again after.
     #[arg(long)]
     pub make_over_old_files: bool,
+
+    /// Go on from the version of a table that the catalog names where a later
+    /// one was made, without what was committed in that: after the catalog's
+    /// database was put back to an earlier time. Without this such a table is
+    /// not opened, and `siglake catalog point` has the catalog name the later
+    /// one again. It is for every table that is opened: give it for one start.
+    #[arg(long)]
+    pub go_on_from_older_version: bool,
     /// Uploads in flight before workers block.
     #[arg(long, default_value_t = 32)]
     pub max_uploads: usize,
@@ -563,6 +571,7 @@ impl EngineArgs {
             attributes: index.attributes_of(),
             index: Some(index),
             over_old: self.make_over_old_files,
+            from_older: self.go_on_from_older_version,
         }
     }
 
@@ -825,6 +834,7 @@ impl Engine {
                 attributes: index.attributes_of(),
                 index: Some(index),
                 over_old: args.make_over_old_files,
+                from_older: args.go_on_from_older_version,
                 merge: merge_rt.as_ref().map(|rt| MergeConfig {
                     policy: args.merge_policy(),
                     jobs: args.merge_jobs,
@@ -910,6 +920,18 @@ impl Engine {
         self.committer.logged()
     }
 
+    /// Whether the table was opened at an older version than was made of it
+    /// ([`crate::iceberg::Table::went_back`]).
+    pub fn went_back(&self) -> bool {
+        self.committer.went_back()
+    }
+
+    /// Whether nothing is committed to the table for now, since its catalog
+    /// names an older version than this server has.
+    pub fn is_set_back(&self) -> bool {
+        self.committer.is_set_back()
+    }
+
     /// Whether files are merged behind ingest here (`--merge`, with a store
     /// and a catalog): only then is any file kept for its merge, whatever
     /// `--merge-keep-mb` says.
@@ -921,6 +943,7 @@ impl Engine {
     pub fn shutdown(self) -> Result<()> {
         // Workers flush and exit; that drops the last uploader handle once
         // in-flight uploads finish, which ends the committer's input.
+        self.committer.stops();
         self.pipeline.shutdown();
         let (store, committer) = (self.store, self.committer);
         let (done, left) = self.io.runtime().block_on(closed(store.as_ref(), committer));
@@ -1135,6 +1158,7 @@ mod tests {
                 attributes: Default::default(),
                 index: None,
                 over_old: false,
+                from_older: false,
                 merge,
                 upkeep: None,
                 compactor: false,

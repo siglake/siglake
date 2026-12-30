@@ -59,6 +59,7 @@ macro_rules! counters {
                 snapshot.file_lists_passed_over = crate::iceberg::lists_passed_over();
                 [snapshot.commits_in_doubt, snapshot.rows_in_doubt] = crate::iceberg::in_doubt();
                 snapshot.commits_past_another_record = crate::iceberg::past_another_record();
+                [snapshot.tables_set_back, snapshot.catalog_set_backs] = crate::iceberg::set_back();
                 snapshot.catalog_locks_waited_out = crate::catalog::locks_waited_out();
                 // And these by the allocator.
                 snapshot.heap_committed_bytes = crate::heap::committed_bytes();
@@ -212,6 +213,12 @@ counters! {
     /// (`--wal-stop-at-another-record=false`): their rows may be in the
     /// table twice ([`crate::iceberg::NotOurs`]).
     commits_past_another_record,
+    /// Tables of which the catalog names an older version than this program
+    /// has, or one made without it, when it was last asked (gauge): nothing
+    /// is committed to them until that is over ([`crate::iceberg::SetBack`]).
+    /// And how often it came to that.
+    tables_set_back,
+    catalog_set_backs,
     /// What was asked of the catalog's database and ended there undone, since
     /// it waited for longer than it may, as a rule for what another session
     /// has locked ([`crate::catalog::LOCK_WAIT`]). It is asked again.

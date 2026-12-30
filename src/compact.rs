@@ -74,7 +74,7 @@ use serde_json::json;
 use tokio::task::JoinHandle;
 
 use crate::batch::{Partition, Shape};
-use crate::iceberg::{writer_name, Table, TableOptions};
+use crate::iceberg::{writer_name, SetBack, Table, TableOptions};
 use crate::merge::Policy;
 use crate::catalog::{Catalog, TableName};
 use crate::merger::{MergeConfig, Merger, Owed, Places, Scope};
@@ -690,7 +690,7 @@ async fn compact_table(
                 Err(err) => unopened.say(format_args!("the table{called} has no compactor"), &err),
             },
             Ok(None) => {}
-            Err(err) if crate::catalog::waited_out(&err) => unopened.say(format_args!("the table{called} could not be opened"), &err),
+            Err(err) if crate::catalog::waited_out(&err) || err.is::<SetBack>() => unopened.say(format_args!("the table{called} could not be opened"), &err),
             Err(err) => return Err(err),
         }
         tokio::select! {
@@ -775,8 +775,10 @@ async fn compact_table(
     loop {
         looks += 1;
         // Set while the catalog does not have the table: nothing is begun on
-        // it then, and the looks over the store fail.
-        let mut gone = false;
+        // it then, and the looks over the store fail. And while it names an
+        // older version than this compactor has: then no look is begun
+        // either, which would go by that version.
+        let (mut gone, mut set_back) = (false, false);
         // What other writers have committed since the last look.
         match table.refresh().await {
             Ok(new) => {
@@ -788,7 +790,7 @@ async fn compact_table(
                 }
             }
             Err(err) => {
-                gone = err.is::<crate::iceberg::NotInCatalog>();
+                (gone, set_back) = (err.is::<crate::iceberg::NotInCatalog>(), err.is::<SetBack>());
                 unread.say(format_args!("the newest version of the table{called} could not be read"), &err);
             }
         }
@@ -808,6 +810,8 @@ async fn compact_table(
                     merger.keeps(keeps);
                     kept.set(keeps);
                 }
+                // Said at the look before it.
+                Err(err) if set_back && err.is::<SetBack>() => {}
                 Err(err) => unkept.say(format_args!("could not ask who keeps the table{called}"), &err),
             }
         }
@@ -818,7 +822,7 @@ async fn compact_table(
         }
         if let (true, true, false, Some(cfg)) = (gone, merger.keeping(), leaving, upkeep.as_ref()) {
             look_over_store(&table, cfg, &metrics, &mut look_over, &mut looked_over);
-        } else if merger.keeping() && !leaving {
+        } else if merger.keeping() && !leaving && !set_back {
             merger.plan(&mut table).await;
             if let Some(quiet) = quiet {
                 // And once more after whatever a merge has put in the
@@ -1135,13 +1139,16 @@ mod tests {
 
     /// A compactor whose table goes from the catalog makes none, begins
     /// nothing on it and deletes nothing, and its looks over the store fail;
-    /// so where another program makes the table anew over the old one's
-    /// files, as releases before this one did. With the table back it goes
-    /// on. One that is started while the table is gone waits for it.
+    /// so does one that begins on a table that another program has made anew
+    /// over the old one's files, as releases before this one did, and one that
+    /// had the old one makes none, since the catalog names an older version.
+    /// With the table back it goes on. One that is started while the table is
+    /// gone waits for it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_compactor_deletes_nothing_of_a_table_that_its_catalog_has_lost() {
-        use crate::iceberg::tests::{all_under, made_anew_by_an_older_release, of_three_commits};
+        use crate::iceberg::tests::{all_under, made_anew_by_an_older_release, named_before, of_three_commits};
         let (dir, store, catalog, name, table) = of_three_commits().await;
+        let older = named_before(&table, 2);
         drop(table);
         let at = catalog.current(&name).await.unwrap().unwrap();
         let location = format!("file://{}", dir.display());
@@ -1181,14 +1188,32 @@ mod tests {
         assert!(!late.is_finished() && looks(&late_counts) == (0, 0) && said().len() == 2);
 
         made_anew_by_an_older_release(&dir, &store).await;
-        let (_, failed) = looks(&counts);
-        until("looks fail", &|| looks(&counts).1 >= failed + 3).await;
+        until("looks fail", &|| looks(&late_counts).1 >= 3).await;
+        let had = looks(&counts);
+        until("looks fail", &|| looks(&late_counts).1 >= 6).await;
+        assert_eq!((looks(&counts), looks(&late_counts).0), (had, 0));
         let now = all_under(&dir);
         assert!(before.keys().filter(|file| !file.ends_with("metadata/v1.files.json.zst")).all(|file| now.contains_key(file)), "a file of the table that the catalog lost was deleted");
         crate::catalog::point(&catalog, &name, &at, "us-west-2").await.unwrap();
         let (good, _) = looks(&counts);
         until("looks are good again", &|| looks(&counts).0 >= good + 3).await;
         assert_eq!(crate::iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().rows, 150);
+        late.abort();
+
+        // While the catalog names an older version the one at work makes no
+        // look, and one that is started waits and says why.
+        assert!(catalog.swap(&name, Some(&at), &older).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (before, had) = (all_under(&dir), looks(&counts));
+        let (late, late_counts) = begin(store.clone());
+        // The one at work says it too, before it or after.
+        let line = format!("the table could not be opened, and that is tried again at each look: the catalog at {} names version 2 of the table {name}, and version 4 was made, with 150 rows: ", catalog.place());
+        until("it is said", &|| said().iter().any(|said| said.starts_with(&line))).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!late.is_finished() && all_under(&dir) == before);
+        assert_eq!((looks(&counts), looks(&late_counts)), (had, (0, 0)));
+        assert!(catalog.swap(&name, Some(&older), &at).await.unwrap());
+        until("looks are good again", &|| looks(&counts).0 >= had.0 + 3).await;
         work.abort();
         late.abort();
         assert!(catalog.forget(&name).await.unwrap());

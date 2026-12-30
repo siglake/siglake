@@ -2989,11 +2989,12 @@ mod tests {
         assert_eq!([&metrics.old_merges, &metrics.merge_failures, &metrics.merges_overtaken].map(|count| count.load(Relaxed)), [1, 0, 1], "{:?}", merger.told);
     }
 
-    /// A catalog that is read from a copy of its database, and the copy behind
-    /// what was written: the table goes back to a version that does not name
-    /// the commits of a merge under way yet. They have not gone, and the merge
-    /// goes on: at the look at that version, at a plan by it, and at every
-    /// plan after the table is at its newest again.
+    /// A table read at a version that does not name the commits of a merge
+    /// under way yet. They have not gone, and the merge goes on: at the look at
+    /// that version, at a plan by it, and at every plan after the table is at
+    /// its newest again. A catalog that is read from a copy of its database,
+    /// and the copy behind what was written, does not lead there: the table
+    /// stays at the version it has.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_merge_under_way_goes_on_when_the_table_is_read_at_a_version_from_before_its_commits() {
         use crate::catalog::{Catalog, TableName};
@@ -3018,21 +3019,27 @@ mod tests {
             assert!(began.elapsed() < Duration::from_secs(60), "the rows are not asked for");
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        // A commit that comes to nothing by the older version leaves the
-        // table at it.
+        // Nothing is committed by the older version, and the table is not
+        // read at it.
         catalog.answer_with(before);
-        assert!(table.expire(crate::metrics::unix_ms() as i64).await.unwrap().is_none());
-        catalog.answer_with(None);
-        assert_eq!((table.version(), table.manifests().len()), (version, 1));
+        assert!(table.expire(crate::metrics::unix_ms() as i64).await.unwrap_err().is::<crate::iceberg::SetBack>());
+        assert!(table.refresh().await.unwrap_err().is::<crate::iceberg::SetBack>());
+        assert_eq!(table.version(), newest);
+        // This one is at that version still.
+        assert_eq!((first.version(), first.manifests().len()), (version, 1));
         let mut looks = Vec::new();
-        for look in ["at the older version", "at the newest again", "and once more"] {
-            merger.settle(&mut table, None).await;
-            merger.plan(&mut table).await;
+        for look in ["at the older version", "while the catalog names the older version", "at the newest again", "and once more"] {
+            let table = if look == "at the older version" { &mut first } else { &mut table };
+            merger.settle(table, None).await;
+            merger.plan(table).await;
             tokio::time::sleep(Duration::from_millis(50)).await;
-            looks.push((look, merger.done_rx.len(), metrics.merges_overtaken.load(Relaxed)));
-            table.refresh().await.unwrap();
+            looks.push((merger.done_rx.len(), metrics.merges_overtaken.load(Relaxed)));
+            if look.starts_with("while") {
+                catalog.answer_with(None);
+            }
         }
-        assert_eq!(looks, [("at the older version", 0, 0), ("at the newest again", 0, 0), ("and once more", 0, 0)], "merges that have ended, and those said to be overtaken: {:?}", merger.told);
+        assert!(!table.refresh().await.unwrap());
+        assert_eq!(looks, [(0, 0); 4], "merges that have ended, and those said to be overtaken: {:?}", merger.told);
         assert_eq!((table.version(), merger.old_under_way, watched.reading()), (newest, 1, 4));
         watched.answers.send_replace(true);
         merger.drain_all(&mut table).await;

@@ -774,6 +774,7 @@ async fn sweep_by(store: &Store, shape: Shape, older: Duration, anothers: bool, 
 /// version names when the configuration says to and no version lies apart.
 pub async fn run(store: &Store, shape: Shape, cfg: &UpkeepConfig, dry_run: bool, report: &mut Report) -> Result<()> {
     let (mut held, mut line) = (None, Line::begun(store).await?);
+    iceberg::not_set_back(store).await?;
     retire_by(store, shape, cfg.keep, dry_run, report, &mut held, &mut line).await?;
     // The look keeps what the oldest version and the newest name. A version
     // apart names files of its own, which its writer may be about to commit
@@ -1077,7 +1078,8 @@ mod tests {
             assert!(all_under(&dir) == before, "{said}");
             said
         };
-        let mut second = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let from_older = || TableOptions { from_older: true, ..TableOptions::default() };
+        let mut second = Table::open_or_create(store.clone(), from_older()).await.unwrap();
         for n in 0..4 {
             second.append(&[there(&store, &format!("g{n}"), 1).await], None).await.unwrap();
         }
@@ -1090,7 +1092,7 @@ mod tests {
 
         // Commits on the look's own line stop none, however many: here more than one version's log names.
         assert!(catalog.swap(&name, None, &at).await.unwrap());
-        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let mut table = Table::open_or_create(store.clone(), from_older()).await.unwrap();
         for n in 0..45 {
             table.append(&[there(&store, &format!("h{n}"), 1).await], None).await.unwrap();
         }

@@ -810,6 +810,11 @@ impl OpenTable {
     fn refused(&self) -> bool {
         self.lanes.iter().any(|lane| lane.lock().expect("a table's lanes").as_ref().is_some_and(|lane| lane.sender.refused().is() || lane.sender.behind().is_some_and(|behind| behind.refuses())))
     }
+
+    /// Whether its catalog names an older version than this server has.
+    fn is_set_back(&self) -> bool {
+        self.engine.lock().expect("a table's engine").as_ref().is_some_and(Engine::is_set_back)
+    }
 }
 
 /// A table that requests name, as the server has it: open, being opened
@@ -873,6 +878,8 @@ struct Tables {
     /// many requests carry it.
     make: bool,
     asked: std::sync::Mutex<HashMap<String, (FoundOf, Instant)>>,
+    /// When it was last said of a table that it is not opened.
+    said_shut: std::sync::Mutex<HashMap<String, Instant>>,
     /// The thread that closes tables, and what it is told.
     told: std::sync::Mutex<Told>,
     wake: std::sync::Condvar,
@@ -1059,9 +1066,10 @@ fn held(whole: &str) -> String {
 enum FoundOf {
     Table,
     Nothing,
-    /// The files of a table lie at its place, and the catalog does not have
-    /// it ([`crate::iceberg::NotInCatalog`]). When that was last said.
-    OldFiles { said: Instant },
+    /// A table that is not opened: its files lie at its place and the catalog
+    /// does not have it ([`crate::iceberg::NotInCatalog`]), or names an older
+    /// version of it than was made ([`crate::iceberg::SetBack`]).
+    Shut,
 }
 
 /// A table that a look at the log's tables could not open.
@@ -1246,12 +1254,12 @@ impl Tables {
             return Ok(named);
         }
         // What takes a listing to find is looked for by one request at a time: the others go by what was found before.
-        if let Some((FoundOf::OldFiles { .. }, at)) = self.asked.lock().expect("the names asked after").get_mut(key) {
+        if let Some((FoundOf::Shut, at)) = self.asked.lock().expect("the names asked after").get_mut(key) {
             *at = Instant::now();
         }
         let (tables, named) = (self.clone(), name.clone());
         Ok(match tokio::task::spawn_blocking(move || tables.there(&named)).await?? {
-            (_, Some(old)) => self.old_files(key, &old),
+            (_, Some(old)) => self.shut(key, &old),
             (true, None) => self.found(key, FoundOf::Table),
             (false, None) => self.found(key, FoundOf::Nothing),
         })
@@ -1278,23 +1286,21 @@ impl Tables {
         named
     }
 
-    /// The files of the table `key` are there and the catalog does not have
-    /// it: said, and then once a minute for as long as requests name it.
-    fn old_files(&self, key: &str, old: &crate::iceberg::NotInCatalog) -> FoundOf {
-        let before = self.asked.lock().expect("the names asked after").get(key).and_then(|(named, _)| match named {
-            FoundOf::OldFiles { said } if said.elapsed() < Duration::from_secs(60) => Some(*said),
-            _ => None,
-        });
-        let said = before.unwrap_or_else(|| {
-            let line = format!("the table {key} is not opened, and requests for it are answered 503: {old}");
+    /// The table `key` is not opened, for what `why` says: said, and then once
+    /// a minute for as long as requests name it.
+    fn shut(&self, key: &str, why: &dyn std::fmt::Display) -> FoundOf {
+        let mut said = self.said_shut.lock().expect("the tables said not to be opened");
+        said.retain(|_, at| at.elapsed() < Duration::from_secs(60));
+        if !said.contains_key(key) {
+            let line = format!("the table {key} is not opened, and requests for it are answered 503: {why}");
             #[cfg(test)]
             if let Some((dir, _)) = &self.wal {
                 SAID_OF_UNOPENED.lock().expect("what the looks said").push((dir.clone(), line.clone()));
             }
             eprintln!("{line}");
-            Instant::now()
-        });
-        self.found(key, FoundOf::OldFiles { said })
+            said.insert(key.to_string(), Instant::now());
+        }
+        self.found(key, FoundOf::Shut)
     }
 
     /// Open the table `name`, making it if it is new, and read into it what
@@ -1757,7 +1763,7 @@ impl Tables {
                     // have: its senders are told to send again, and not
                     // that there is no such table, for which they would
                     // let the rows go.
-                    if matches!(self.found_of(&key), Some(FoundOf::OldFiles { .. })) {
+                    if matches!(self.found_of(&key), Some(FoundOf::Shut)) {
                         return Err(UNOPENED);
                     }
                     // Before any table gives way to it: a name that is
@@ -1765,7 +1771,7 @@ impl Tables {
                     if !self.make {
                         match self.known(name, &key).await {
                             Ok(FoundOf::Table) => {}
-                            Ok(FoundOf::OldFiles { .. }) => return Err(UNOPENED),
+                            Ok(FoundOf::Shut) => return Err(UNOPENED),
                             Ok(FoundOf::Nothing) => return Err(Refusal(StatusCode::NOT_FOUND, "no table of that name: create it with siglake create-table, or start the server with --new-tables".into())),
                             Err(err) => {
                                 eprintln!("whether there is a table {key} could not be asked: {err:#}");
@@ -1841,11 +1847,11 @@ impl Tables {
             Ok(Ok(table)) if !leaving => Some(Arc::new(table)),
             Ok(Ok(_)) => None,
             Ok(Err(err)) => {
-                match err.downcast_ref::<crate::iceberg::NotInCatalog>() {
-                    Some(old) => {
-                        self.old_files(&key, old);
+                match err.is::<crate::iceberg::NotInCatalog>() || err.is::<crate::iceberg::SetBack>() {
+                    true => {
+                        self.shut(&key, &format_args!("{err:#}"));
                     }
-                    None => eprintln!("the table {key} could not be opened: {}", reason(&err)),
+                    false => eprintln!("the table {key} could not be opened: {}", reason(&err)),
                 }
                 None
             }
@@ -1903,11 +1909,14 @@ impl Tables {
             // closed after another: one whose files the store refuses is
             // left for when it takes them. And one whose senders are told to
             // send again, which names no request as its last, is left to
-            // its merges, which its close would end where they are.
+            // its merges, which its close would end where they are. Nor one
+            // to which nothing is committed for now: what its log holds goes
+            // into it once that is over, whether a request names it by then
+            // or not, and without a log its close would wait for that.
             let mut without: Vec<(u64, String)> = open
                 .iter()
                 .filter_map(|(key, slot)| match slot {
-                    Slot::Open(table) if table.refused() => None,
+                    Slot::Open(table) if table.refused() || table.is_set_back() => None,
                     Slot::Open(table) => Some((now.saturating_sub(table.used.load(Relaxed)), key.clone())),
                     Slot::Opening(_) | Slot::Closing(_) => None,
                 })
@@ -2101,6 +2110,8 @@ fn make_table(name: &TableName, root: &SinkSpec, mut engine: EngineArgs) -> Resu
     engine.sink = root.child(&format!("{}/{}", name.namespace, name.table));
     engine.catalog_table = Some(name.to_string());
     anyhow::ensure!(!engine.no_catalog, "a table has metadata: not with --no-catalog");
+    // Only a server has the requests to forget whose rows leave the table then.
+    anyhow::ensure!(!engine.go_on_from_older_version, "--go-on-from-older-version is for the start of the server that writes the table, and not for a command that makes one");
     let Some(store) = engine.table_store()? else { anyhow::bail!("--tables-root is where the tables are, not null") };
     // Ended as a program that commits and ends is: the names a commit writes again are written first.
     let (was, version, retention) = crate::sink::one_shot(async {
@@ -2219,6 +2230,11 @@ fn replay(engine: &Engine, dir: &std::path::Path, shape: crate::batch::Shape, me
     // What the server took for this table before it stopped is remembered:
     // the requests whose rows it had committed, by the keys kept beside the
     // log, and below those the log still holds, by the keys in it.
+    // Not where the table goes on from an older version: some of those rows
+    // have left it, and are not to be answered for as if it had them.
+    if engine.went_back() && crate::seen::forget(dir)? > 0 {
+        eprintln!("the requests whose rows were committed are not remembered, since some of those rows have left the table: one that is sent again is taken again");
+    }
     if let Some(seen) = seen {
         seen.load(dir);
     }
@@ -3444,6 +3460,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
                 evict: Duration::from_secs_f64(args.table_evict_secs.max(0.0)),
                 make: args.new_tables,
                 asked: Default::default(),
+                said_shut: Default::default(),
                 told: Default::default(),
                 wake: std::sync::Condvar::new(),
                 closer: Default::default(),
@@ -7955,6 +7972,14 @@ mod tests {
         }
         has(&several.names[0], &called);
 
+        // And so where the catalog names an older version of it than was made.
+        let newest = several.rt.block_on(catalogs[0].current(&several.names[0])).unwrap().unwrap();
+        assert!(several.rt.block_on(catalogs[0].swap(&several.names[0], Some(&newest), &at)).unwrap());
+        for makes in [true, false] {
+            shut(makes, &format!("names version 2 of the table {name}, and version 3 was made, with 11 rows"));
+        }
+        several.rt.block_on(crate::catalog::point(&catalogs[0], &several.names[0], &newest, "us-west-2")).unwrap();
+
         // `siglake create-table` makes none there either, unless it is told to.
         assert!(several.rt.block_on(catalogs[0].forget(&several.names[0])).unwrap());
         let make = |flags: &[&str]| {
@@ -7965,6 +7990,7 @@ mod tests {
             make_table(&several.names[0], &asked.tables_root, asked.engine)
         };
         assert!(make(&[]).unwrap_err().is::<crate::iceberg::NotInCatalog>());
+        assert!(make(&["--make-over-old-files", "--go-on-from-older-version"]).unwrap_err().to_string().starts_with("--go-on-from-older-version is for the start of the server that writes the table"));
         // It is told so for the one table: a server of several, which would be told so for each that is lost, does not start.
         let refused = {
             use clap::Parser;
@@ -8015,6 +8041,38 @@ mod tests {
         assert_eq!(rows(), 2);
         assert!(several.rt.block_on(named.current(&several.names[0])).unwrap().is_none());
         crate::sink::KEPT_IN.lock().unwrap().retain(|(of, ..)| *of != url);
+        several.over();
+    }
+
+    /// A table that is set back is not closed for want of requests: what its
+    /// log holds goes into it once the catalog names the later version again,
+    /// though no request has named it since. Then it is closed as any other.
+    #[test]
+    fn a_table_that_is_set_back_is_not_closed_for_want_of_requests() {
+        let several = Several::new("quiet_set_back", &["back", "other"]);
+        let catalogs = [crate::catalog::Catalog::memory(), crate::catalog::Catalog::memory()];
+        several.next_ask(&catalogs);
+        let wal = several.dir.join("wal");
+        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--tables-root", &several.root, "--new-tables", "--wal-dir", wal.to_str().unwrap(), "--table-idle-secs", "2"]);
+        let server = Started { engine, tables, shard, read_back: 0 };
+        let named = || several.rt.block_on(catalogs[0].current(&several.names[0])).unwrap().unwrap();
+        several.send(&server, 0, 7);
+        until("the 7 rows are committed", || several.held(0, &catalogs[0]) == 7);
+        let before = named();
+        several.send(&server, 0, 5);
+        until("the 5 rows are committed", || several.held(0, &catalogs[0]) == 12);
+        let at = named();
+        assert!(several.rt.block_on(catalogs[0].swap(&several.names[0], Some(&at), &before)).unwrap());
+        several.send(&server, 0, 3);
+        several.send(&server, 1, 1);
+        assert_eq!(closed(&metrics, 1), 1, "the other table is closed");
+        // This one would have been by now, twice over.
+        std::thread::sleep(Duration::from_secs(4));
+        assert_eq!((metrics.tables_closed.load(Relaxed), metrics.tables_open.load(Relaxed), several.held(0, &catalogs[0])), (1, 1, 7));
+        assert!(several.rt.block_on(catalogs[0].swap(&several.names[0], Some(&before), &at)).unwrap());
+        until("the 3 rows are committed", || several.held(0, &catalogs[0]) == 15);
+        assert_eq!(closed(&metrics, 2), 2);
+        several.ends(server);
         several.over();
     }
 
@@ -8279,14 +8337,16 @@ mod tests {
     }
 
     /// A table that was set back under a server that runs, by hand or by a
-    /// database that went on from a copy a little behind: the server left
-    /// another record there, and stops. What it had committed since is gone
-    /// from the table with the versions that are; what it takes from then on
-    /// is not, and the next start goes on. Set back to before the log's first
-    /// commit the table has no record of it, and nothing stops.
+    /// database that went on from a copy a little behind: nothing is committed
+    /// on the older version, by the server at work, by its stop or by the next
+    /// start, which is refused. What was taken meanwhile is in the log. Once
+    /// the catalog names the later version again all of it is in the table,
+    /// whether the server ran on or was started again. A start that is told to
+    /// goes on from the older one, without what was committed since, and has
+    /// forgotten the requests that brought it.
     #[test]
-    fn a_server_whose_table_was_set_back_stops_once_and_the_next_start_goes_on() {
-        for to in [0, 1] {
+    fn a_server_whose_table_was_set_back_commits_nothing_until_it_is_told_from_where() {
+        for (to, way) in [(0, "at work"), (1, "at work"), (0, "after its stop"), (1, "after its stop"), (0, "on from the older"), (1, "on from the older")] {
             let table = Restarts::new("back");
             let server = table.start();
             let at = || table.rt.block_on(table.catalog.current(&table.name)).unwrap();
@@ -8301,18 +8361,82 @@ mod tests {
             assert!(table.rt.block_on(table.catalog.swap(&table.name, Some(&places[3]), &places[to])).unwrap());
             table.catalog.go_away(false);
             table.send(&server, 2);
-            if to == 0 {
+            std::thread::sleep(Duration::from_millis(1200));
+            let nothing_done = || assert_eq!((at().as_ref(), table.held().0, table.stopped().len()), (Some(&places[to]), [0, 7][to], 0), "{way}");
+            nothing_done();
+            // One that comes as the server is told to stop is among them.
+            table.send(&server, 1);
+            let forward = || assert!(table.rt.block_on(table.catalog.swap(&table.name, Some(&places[to]), &places[3])).unwrap());
+            if way == "at work" {
+                forward();
+                table.holds(18);
                 table.ends(server);
-            } else {
-                table.stops(server, 1, Whose::Older);
-                assert_eq!(table.held().0, 7);
                 let next = table.start();
-                assert_eq!(next.read_back, 2);
+                assert_eq!(next.read_back, 0);
                 table.ends(next);
+                table.over();
+                continue;
             }
-            assert_eq!((table.held().0, table.stopped().len()), (if to == 0 { 2 } else { 9 }, to));
+            drop((server.shard, server.tables));
+            let said = format!("{:#}", server.engine.shutdown().unwrap_err());
+            assert!(said.starts_with(&format!("3 rows are not in the table and stay in the write-ahead log, from which the next start reads them: the catalog at memory names version {} of the table {}, and this program has version 4, with 15 rows: ", to + 1, table.name)), "{said}");
+            nothing_done();
+            let said = table.refused();
+            assert!(said.contains(&format!("names version {} of the table {}, and version 4 was made, with 15 rows: ", to + 1, table.name)) && said.contains(&format!("siglake catalog point {} {}", table.name, places[3])), "{said}");
+            nothing_done();
+            let kept = table.dir.join("wal/seen/0000000000000-9999999999.keys");
+            std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+            std::fs::write(&kept, [7; 16]).unwrap();
+            let next = match way {
+                "after its stop" => {
+                    forward();
+                    table.start()
+                }
+                _ => table.start_with("wal", &["--go-on-from-older-version"]),
+            };
+            assert_eq!((next.read_back, kept.exists()), (3, way == "after its stop"), "{way}");
+            table.ends(next);
+            assert_eq!((table.held().0, table.stopped().len()), (if way == "after its stop" { 18 } else { [3, 10][to] }, 0), "{way}");
+            // And the start after that needs no telling.
+            let next = table.start();
+            assert_eq!(next.read_back, 0);
+            table.ends(next);
             table.over();
         }
+    }
+
+    /// Nor does a server's upkeep go by the older version, by which the files
+    /// of the later one are nobody's: also where no list says that a later one
+    /// was made. Each look fails, and none is counted as good.
+    #[test]
+    fn a_servers_upkeep_deletes_nothing_while_its_table_is_set_back() {
+        let table = Restarts::new("looks");
+        let first = table.start();
+        for (rows, all) in [(7, 7), (5, 12)] {
+            table.send(&first, rows);
+            table.holds(all);
+        }
+        table.ends(first);
+        let wal = table.dir.join("wal");
+        let (metrics, engine, tables, shard) = begun(&["--sink", &table.url, "--wal-dir", wal.to_str().unwrap(), "--upkeep-interval-secs", "0.05", "--upkeep-orphan-secs", "0.001", "--upkeep-keep-secs", "3600"]);
+        until("a look is made", || metrics.upkeep_runs.load(Relaxed) > 0);
+        let (at, metadata) = (table.rt.block_on(table.catalog.current(&table.name)).unwrap().unwrap(), table.dir.join("table/metadata"));
+        let older = std::fs::read_dir(&metadata).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).find(|name| name.starts_with("00002-")).unwrap();
+        std::fs::remove_file(table.dir.join("table").join(crate::iceberg::CURRENT_LIST)).unwrap();
+        assert!(table.rt.block_on(table.catalog.swap(&table.name, Some(&at), &format!("{}/metadata/{older}", table.url))).unwrap());
+        // A look that was under way goes to its end.
+        std::thread::sleep(Duration::from_millis(300));
+        let under = || crate::iceberg::tests::all_under(&table.dir.join("table"));
+        let looks = || (metrics.upkeep_runs.load(Relaxed), metrics.upkeep_failures.load(Relaxed));
+        let (before, had) = (under(), looks());
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(under() == before && before.keys().filter(|name| name.to_str().unwrap().contains("/data/")).count() >= 2);
+        assert_eq!(looks().0, had.0);
+        assert!(table.rt.block_on(table.catalog.swap(&table.name, Some(&format!("{}/metadata/{older}", table.url)), &at)).unwrap());
+        until("a look is made again", || looks().0 > had.0 + 1);
+        table.ends(Started { engine, tables, shard, read_back: 0 });
+        assert_eq!(table.held().0, 12);
+        table.over();
     }
 
     /// Two servers on two copies of one log: the second to commit finds the

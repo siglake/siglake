@@ -881,6 +881,11 @@ struct FileList {
     /// what the table says of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     packs: Vec<PackRef>,
+    /// Where the version's metadata is, relative to the table's location, for
+    /// a table kept in a catalog: two versions can have one number there. No
+    /// release before 1.0.5 says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metadata: Option<String>,
     /// In the order of the manifest list.
     manifests: Vec<ListedManifest>,
 }
@@ -1351,6 +1356,15 @@ impl ListedFile {
 }
 
 impl FileList {
+    /// Whether the list is of the version whose metadata is at `location`, as
+    /// far as it says.
+    fn is_of(&self, store: &Store, location: Option<&str>) -> bool {
+        match (&self.metadata, location) {
+            (Some(of), Some(location)) => *of == shorten(store, location),
+            _ => true,
+        }
+    }
+
     fn encode(&self) -> Result<Vec<u8>> {
         list_frame(&serde_json::to_vec(self)?)
     }
@@ -1686,7 +1700,7 @@ async fn read_snapshot_named(store: &Store, pointer: &crate::catalog::Pointer, s
     let Some(at) = at? else { return Ok(None) };
     if lists {
         // No bytes say that the version has no list, and decode as none: the check says so, and the decoding is what holds.
-        let this_version = |bytes: &Bytes| Some(bytes).filter(|bytes| !no_list(bytes)).and_then(|bytes| sound(store, format_args!("a file list of version {}", at.version), FileList::decode(bytes))).filter(|list| readable(list.format) && list.version == at.version);
+        let this_version = |bytes: &Bytes| Some(bytes).filter(|bytes| !no_list(bytes)).and_then(|bytes| sound(store, format_args!("a file list of version {}", at.version), FileList::decode(bytes))).filter(|list| readable(list.format) && list.version == at.version && list.is_of(store, Some(&at.location)));
         // A failure to read the list under the fixed name is not the table's.
         let list = match first.ok().flatten().as_ref().and_then(this_version) {
             Some(list) => Some(list),
@@ -1872,6 +1886,21 @@ struct TableState {
 }
 
 impl TableState {
+    /// Whether this version, which is not older than `held`, was made without
+    /// it: it is of another table made at the place, or it has snapshots from
+    /// before the one of `held` and not that one. Where all of those have left
+    /// its metadata it cannot be told, and is not said. A version of another
+    /// place with the same snapshot is no other line: a try that was not
+    /// answered is made again under a new name.
+    fn leaves_out(&self, held: &TableState) -> bool {
+        if self.doc["table-uuid"] != held.doc["table-uuid"] {
+            return true;
+        }
+        let snapshots = self.doc["snapshots"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let before = |of: &Value| of["sequence-number"].as_i64().is_some_and(|number| number <= held.i64_field("last-sequence-number"));
+        snapshots.iter().any(before) && !snapshots.iter().any(|of| of["snapshot-id"] == held.snapshot_id())
+    }
+
     /// Whether the version this is of is in the store as it is here: the
     /// same document. One that upkeep has retired is not, and neither is
     /// what has been put at its name since.
@@ -2313,11 +2342,14 @@ pub struct TableOptions {
     /// Make the table where the files of one lie that its catalog does not
     /// have ([`NotInCatalog`]), which is refused otherwise.
     pub over_old: bool,
+    /// Go on from the version that the catalog names where a later one was
+    /// made ([`SetBack`]), which is refused otherwise.
+    pub from_older: bool,
 }
 
 impl Default for TableOptions {
     fn default() -> Self {
-        TableOptions { shape: Shape::Otel, partition: Partition::None, sorted: true, positions: false, fields: false, minutes: false, attributes: crate::index::Attributes::None, index: None, over_old: false }
+        TableOptions { shape: Shape::Otel, partition: Partition::None, sorted: true, positions: false, fields: false, minutes: false, attributes: crate::index::Attributes::None, index: None, over_old: false, from_older: false }
     }
 }
 
@@ -2532,6 +2564,13 @@ pub struct Table {
     goes_past: Option<GoesPast>,
     /// What this handle's server has on its way, see [`Table::sends_by`].
     sends: Option<Arc<crate::commit::Sends>>,
+    /// Set once this handle's server is to stop, see [`Table::waits_until`].
+    stops: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Whether the catalog named an older version than this handle holds,
+    /// when it was last asked.
+    behind: Behind,
+    /// See [`Table::went_back`].
+    went_back: bool,
 }
 
 /// Manifests to stand in a snapshot's list where others stood, see
@@ -2766,7 +2805,7 @@ impl Table {
 
     /// Open the table at the store's location, creating it if it is not there.
     pub async fn open_or_create(store: Store, options: TableOptions) -> Result<Table> {
-        let TableOptions { shape, partition, sorted, positions, fields, minutes, attributes, index, over_old } = options;
+        let TableOptions { shape, partition, sorted, positions, fields, minutes, attributes, index, over_old, from_older } = options;
         let partition_fields: Value = match partition {
             Partition::None => json!([]),
             Partition::Day => serde_json::from_str(DAY_PARTITION_SPEC).expect("the spec is JSON"),
@@ -2813,10 +2852,27 @@ impl Table {
                 if stored != partition_fields {
                     bail!("the table at {} is not divided the way --partition {partition} divides it", store.url);
                 }
+                let mut went_back = false;
+                if let (Some(pointer), Some(location)) = (&store.pointer, &state.location) {
+                    if let Some(later) = made_later(&store, state.version, &state.doc).await {
+                        // A list is written once its version is named: one named since is what it is of.
+                        if !still_named(pointer, location).await? {
+                            continue;
+                        }
+                        if !from_older {
+                            return Err(SetBack { catalog: pointer.catalog.place(), table: pointer.table.to_string(), named: state.version, apart: false, held: later, start: true }.into());
+                        }
+                        lists_of_no_version(&store, &inside(&store, location)?).await?;
+                        eprintln!("the table {} is gone on with from version {}, as --go-on-from-older-version says, without what the versions after it had, up to {}: upkeep deletes the files that only they name", pointer.table, state.version, later.version);
+                        went_back = true;
+                    } else if from_older {
+                        eprintln!("--go-on-from-older-version is given, and no later version of the table {} was made than the catalog names: nothing is left out. With that setting left in place the table is gone on with from an older version the next time that its catalog names one, without the rows committed since", pointer.table);
+                    }
+                }
                 if over_old && store.pointer.is_some() {
                     eprintln!("--make-over-old-files is given, and the table at {} is there: nothing is made. With that setting left in place the table is made anew the next time that its catalog does not have it, and its files are deleted", store.url);
                 }
-                let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None, own: None, goes_past: None, sends: None };
+                let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None, own: None, goes_past: None, sends: None, stops: None, behind: Behind::default(), went_back };
                 table.take_file_list().await;
                 return Ok(table);
             }
@@ -2878,7 +2934,7 @@ impl Table {
                         eprintln!("{said}");
                     }
                     let state = TableState { version: 1, doc, manifests: Vec::new(), aggregates: None, location: made.location };
-                    let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None, own: None, goes_past: None, sends: None };
+                    let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None, own: None, goes_past: None, sends: None, stops: None, behind: Behind::default(), went_back: false };
                     table.publish().await;
                     return Ok(table);
                 }
@@ -2994,12 +3050,15 @@ impl Table {
     pub async fn refresh(&mut self) -> Result<bool> {
         if let Some(pointer) = &self.store.pointer {
             // One question of the catalog when there is no later version.
-            let Some(at) = pointer.current().await? else { return Err(self.no_longer_there(self.state.version, false).await) };
-            let later = at.version > self.state.version;
-            if later {
-                self.state = Self::load_at(&self.store, pointer, at).await?;
-            }
-            return Ok(later);
+            return match self.named_now(pointer).await? {
+                Named::Nothing => Err(self.no_longer_there(self.state.version, false).await),
+                Named::Held => Ok(false),
+                Named::Another(named) => {
+                    let later = named.version > self.state.version;
+                    self.state = named;
+                    Ok(later)
+                }
+            };
         }
         // By the names in its own directory: the version this handle holds
         // may have been retired since, and the newest is found all the same.
@@ -3040,9 +3099,15 @@ impl Table {
     /// `sure` asks for the same where no next name was found: a commit does
     /// not need it, its own look after its put saying as much.
     async fn later(&self, sure: bool) -> Result<Option<TableState>> {
+        if let Some(pointer) = &self.store.pointer {
+            return Ok(match self.named_now(pointer).await? {
+                Named::Another(named) if named.version > self.state.version => Some(named),
+                _ => None,
+            });
+        }
         let begun = Known::now();
         let later = Self::load_after(&self.store, self.state.version).await?;
-        if self.store.pointer.is_some() || (later.is_none() && !sure) {
+        if later.is_none() && !sure {
             return Ok(later);
         }
         if self.state.stands(&self.store).await? {
@@ -3059,12 +3124,148 @@ impl Table {
         }
     }
 
+    /// Try to make `body` the version after the one this handle holds, until
+    /// it is known whether it landed: every commit passes here. Where it did
+    /// not, the table's newest version comes with the answer, and where it
+    /// did, none does.
+    ///
+    /// Nothing is concluded from a catalog that still names the version held:
+    /// it may have refused a try that is made on a later one all the same, or
+    /// have made one whose answer is out, and be read in a copy that lags. The
+    /// try is made again as it is, which the catalog refuses for as long as
+    /// it has another version. Nor is a commit made on an older version, or
+    /// on another line of versions, than this handle holds ([`SetBack`]).
+    async fn put_and_see(&self, version: u64, body: Vec<u8>, unanswered: &mut Unanswered, of: CommitOf) -> Result<(Try, Option<TableState>)> {
+        let (mut again, mut same) = (TriedAgain::default(), TriedAgain::default());
+        loop {
+            let landed = match put_version(&self.store, Some(&self.state), version, body.clone(), unanswered, self.sends.as_ref()).await {
+                Ok(landed) => landed,
+                Err(err) => {
+                    again.say(format_args!("commit of metadata version {version}"), &err);
+                    tokio::time::sleep(TriedAgain::EVERY).await;
+                    continue;
+                }
+            };
+            if landed.landed {
+                return Ok((landed, None));
+            }
+            let latest = self.newest_since(version, of).await?;
+            if self.store.pointer.is_some() && latest.location == self.state.location {
+                same.say(format_args!("commit of metadata version {version}"), &anyhow!("the catalog did not take it, and names the version that it was made from"));
+                tokio::time::sleep(TriedAgain::EVERY).await;
+                continue;
+            }
+            return Ok((landed, Some(latest)));
+        }
+    }
+
+    /// The table's newest version after a try at `version` that did not land,
+    /// waited for while it cannot be read. While the catalog names an older
+    /// one than this handle holds it is waited for as well, by a server: what
+    /// that has of rows is in its log or, without one, nowhere else. It waits
+    /// no longer once it is to stop, but for rows without a log.
+    async fn newest_since(&self, version: u64, of: CommitOf) -> Result<TableState> {
+        let mut again = TriedAgain::default();
+        loop {
+            match self.retaken(version).await {
+                Ok(Some(state)) => return Ok(state),
+                Ok(None) => return Err(self.no_longer_there(version, !matches!(of, CommitOf::Other)).await),
+                Err(err) if err.is::<SetBack>() => {
+                    let waits = self.stops.as_ref().is_some_and(|stops| matches!(of, CommitOf::Rows) || !stops.load(Relaxed));
+                    if !waits {
+                        return Err(err);
+                    }
+                    self.behind.say(&err);
+                }
+                Err(err) => again.say(format_args!("reload of table metadata"), &err),
+            }
+            tokio::time::sleep(TriedAgain::EVERY).await;
+        }
+    }
+
+    /// A commit is not made, for what `err` says. Where that is an older
+    /// version in the catalog, what its tries had stored is deleted, but not
+    /// where one was not answered: that may be a version all the same.
+    async fn given_up(&self, err: anyhow::Error, unanswered: &Unanswered, snapshot_id: i64, conflicts: u32, tag: &str) -> anyhow::Error {
+        if err.is::<SetBack>() && unanswered.0.is_empty() {
+            discard_attempts(&self.store, snapshot_id, conflicts + 1, tag).await;
+        }
+        err
+    }
+
+    /// What the catalog names now, to a handle that has a version already.
+    /// An error where that is an older version than this handle's, or one
+    /// that was not made from it.
+    async fn named_now(&self, pointer: &crate::catalog::Pointer) -> Result<Named> {
+        let Some(at) = pointer.current().await? else { return Ok(Named::Nothing) };
+        let version = at.version;
+        let named = if Some(&at.location) == self.state.location.as_ref() {
+            Named::Held
+        } else if version < self.state.version {
+            return Err(self.set_back(pointer, version, false));
+        } else {
+            let named = Self::load_at(&self.store, pointer, at).await?;
+            if named.leaves_out(&self.state) {
+                return Err(self.set_back(pointer, version, true));
+            }
+            Named::Another(named)
+        };
+        if self.behind.is(false) {
+            eprintln!("the catalog at {} names version {version} of the table {} now, and it is gone on with", pointer.catalog.place(), pointer.table);
+        }
+        Ok(named)
+    }
+
+    fn set_back(&self, pointer: &crate::catalog::Pointer, named: u64, apart: bool) -> anyhow::Error {
+        self.behind.is(true);
+        let held = Newest { version: self.state.version, rows: self.total_rows(), file: self.state.metadata_url(&self.store) };
+        SetBack { catalog: pointer.catalog.place(), table: pointer.table.to_string(), named, apart, held, start: false }.into()
+    }
+
+    /// Says why a step was left, which others are for the same reason: that
+    /// the table is set back is said once for all of them, and then each
+    /// minute.
+    pub(crate) fn say_left(&self, what: &str, err: &anyhow::Error) {
+        match err.is::<SetBack>() {
+            true => self.behind.say(err),
+            false => eprintln!("{what}: {err:#}"),
+        }
+    }
+
+    /// Whether the catalog names an older version of the table than this
+    /// handle holds, or none made from it. Asked by whoever deletes what no
+    /// version names, which goes by the version that the catalog names.
+    pub(crate) async fn is_set_back(&self) -> Result<()> {
+        match &self.store.pointer {
+            Some(pointer) => self.named_now(pointer).await.map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether this handle was opened at an older version than was made of the
+    /// table, because somebody said so ([`TableOptions::from_older`]).
+    pub fn went_back(&self) -> bool {
+        self.went_back
+    }
+
+    /// From now on this handle waits while the catalog names an older version
+    /// than it holds, until `stops` says that its server is to stop. What it
+    /// returns says whether that was so when the catalog was last asked.
+    pub fn waits_until(&mut self, stops: Arc<std::sync::atomic::AtomicBool>) -> Arc<std::sync::atomic::AtomicBool> {
+        self.stops = Some(stops);
+        self.behind.so.clone()
+    }
+
     /// The newest version after a try at `version` that did not land: the
     /// name was taken, or what this handle put at it was taken away again,
     /// or is believed made and is not the newest ([`put_after`]).
-    async fn retaken(&self, version: u64) -> Result<Option<TableState>> {
-        if self.store.pointer.is_some() {
-            return Self::load_latest(&self.store, Some(version)).await;
+    async fn retaken(&self, _version: u64) -> Result<Option<TableState>> {
+        if let Some(pointer) = &self.store.pointer {
+            return Ok(match self.named_now(pointer).await? {
+                Named::Nothing => None,
+                Named::Held => Some(self.state.clone()),
+                Named::Another(named) => Some(named),
+            });
         }
         // Nothing later, and the version held stands: what had the name has
         // left it again, and the try is made once more from here. After a
@@ -3123,6 +3324,7 @@ impl Table {
             }
             Ok(None) => self.looks -= 1,
             // The attempt finds out for itself.
+            Err(err) if err.is::<SetBack>() => {}
             Err(err) => eprintln!("looking for a later version of the table failed: {err:#}"),
         }
     }
@@ -3185,41 +3387,20 @@ impl Table {
             let body = doc.to_string().into_bytes();
             let metadata_bytes = body.len() as u64;
             let begun = Known::now();
-            let mut again = TriedAgain::default();
             // Whether a try that was not answered landed is not asked. Made
             // once more it is the same change, and nothing is taken away.
-            let landed = loop {
-                match put_version(&self.store, Some(base), version, body.clone(), &mut Unanswered::default(), self.sends.as_ref()).await {
-                    Ok(landed) => break landed,
-                    Err(err) => {
-                        again.say(format_args!("commit of metadata version {version}"), &err);
-                        tokio::time::sleep(TriedAgain::EVERY).await;
-                    }
-                }
-            };
+            let (landed, latest) = self.put_and_see(version, body, &mut Unanswered::default(), CommitOf::Other).await?;
             let outcome = CommitOutcome { version, snapshot_id, conflicts, metadata_bytes, ..Default::default() };
-            if landed.landed {
+            let Some(latest) = latest else {
                 let (manifests, aggregates) = (base.manifests.clone(), base.aggregates.clone());
                 self.state = TableState { version, doc, manifests, aggregates, location: landed.location };
                 self.known.set(begun);
                 let (file_list_ns, file_list_bytes) = self.publish().await;
                 return Ok(Some(CommitOutcome { file_list_ns, file_list_bytes, ..outcome }));
-            }
-
-            // Version taken. Reload and see who took it.
-            let mut again = TriedAgain::default();
-            let latest = loop {
-                match self.retaken(version).await {
-                    Ok(Some(state)) => break state,
-                    Ok(None) => return Err(self.no_longer_there(version, false).await),
-                    Err(err) => {
-                        again.say(format_args!("reload of table metadata"), &err);
-                        tokio::time::sleep(TriedAgain::EVERY).await;
-                    }
-                }
             };
-            // Our own put landed and only its response was lost, when the
-            // version is the document we sent.
+
+            // Taken by another, or by this put, whose answer was lost: the
+            // version is then the document we sent.
             let ours = latest.version == version && latest.doc == doc;
             self.state = latest;
             if ours {
@@ -3403,39 +3584,19 @@ impl Table {
             let body = doc.to_string().into_bytes();
             let metadata_bytes = body.len() as u64;
             let begun = Known::now();
-            let mut again = TriedAgain::default();
             // Whether a try that was not answered landed is not asked. Made
             // once more it is the same change, and nothing is taken away.
-            let landed = loop {
-                match put_version(&self.store, Some(base), version, body.clone(), &mut Unanswered::default(), self.sends.as_ref()).await {
-                    Ok(landed) => break landed,
-                    Err(err) => {
-                        again.say(format_args!("commit of metadata version {version}"), &err);
-                        tokio::time::sleep(TriedAgain::EVERY).await;
-                    }
-                }
-            };
+            let (landed, latest) = self.put_and_see(version, body, &mut Unanswered::default(), CommitOf::Other).await?;
             let outcome = CommitOutcome { version, snapshot_id, conflicts, metadata_bytes, ..Default::default() };
-            if landed.landed {
+            let Some(latest) = latest else {
                 let (manifests, aggregates) = (base.manifests.clone(), base.aggregates.clone());
                 self.state = TableState { version, doc, manifests, aggregates, location: landed.location };
                 self.known.set(begun);
                 let (file_list_ns, file_list_bytes) = self.publish().await;
                 return Ok(Some(CommitOutcome { file_list_ns, file_list_bytes, ..outcome }));
-            }
+            };
             // Version taken: by this put, when only its response was lost,
             // or by another's commit, on top of which the change is made.
-            let mut again = TriedAgain::default();
-            let latest = loop {
-                match self.retaken(version).await {
-                    Ok(Some(state)) => break state,
-                    Ok(None) => return Err(self.no_longer_there(version, false).await),
-                    Err(err) => {
-                        again.say(format_args!("reload of table metadata"), &err);
-                        tokio::time::sleep(TriedAgain::EVERY).await;
-                    }
-                }
-            };
             let ours = latest.version == version && latest.doc == doc;
             self.state = latest;
             if ours {
@@ -3505,13 +3666,6 @@ impl Table {
     /// The newest version after `known`, when there is one: another
     /// writer's. One small request when there is none.
     async fn load_after(store: &Store, known: u64) -> Result<Option<TableState>> {
-        if let Some(pointer) = &store.pointer {
-            // One question of the catalog when there is none.
-            return match pointer.current().await? {
-                Some(at) if at.version > known => Self::load_at(store, pointer, at).await.map(Some),
-                _ => Ok(None),
-            };
-        }
         let key = Self::metadata_key(store, known + 1);
         let (first, hint) = tokio::join!(get(store, &key), read_hint(store));
         match first? {
@@ -3717,6 +3871,7 @@ impl Table {
             positions: index_positions(&self.state.doc),
             fields: index_fields(&self.state.doc),
             packs: term_packs(&self.state.doc),
+            metadata: self.state.location.as_deref().map(|location| shorten(store, location)),
             manifests,
         };
         let body = Bytes::from(match self.in_doubt() {
@@ -3824,7 +3979,7 @@ impl Table {
         let beside = self.seal_gathered().await? > 0;
         // One of files in doubt ([`Word::Doubted`]) has none, and is not written again for want of it.
         let in_doubt = self.in_doubt();
-        let this_version = |bytes: &[u8]| (has_sum(bytes) || in_doubt) && FileList::decode(bytes).is_ok_and(|list| readable(list.format) && list.version == self.state.version);
+        let this_version = |bytes: &[u8]| (has_sum(bytes) || in_doubt) && FileList::decode(bytes).is_ok_and(|list| readable(list.format) && list.version == self.state.version && list.is_of(&self.store, self.state.location.as_deref()));
         let key = current_list_key(&self.store);
         if self.store.again.is_none() {
             // In S3 and in a directory, as it has been done since 1.0.0:
@@ -4243,18 +4398,13 @@ impl Table {
             let body = doc.to_string().into_bytes();
             let metadata_bytes = body.len() as u64;
             let begun = Known::now();
-            let (mut again, mut unanswered) = (TriedAgain::default(), Unanswered::default());
-            let landed = loop {
-                match put_version(&self.store, Some(base), version, body.clone(), &mut unanswered, self.sends.as_ref()).await {
-                    Ok(landed) => break landed,
-                    Err(err) => {
-                        again.say(format_args!("commit of metadata version {version}"), &err);
-                        tokio::time::sleep(TriedAgain::EVERY).await;
-                    }
-                }
+            let mut unanswered = Unanswered::default();
+            let (landed, latest) = match self.put_and_see(version, body, &mut unanswered, CommitOf::Other).await {
+                Ok(seen) => seen,
+                Err(err) => return Err(self.given_up(err, &unanswered, snapshot_id, conflicts, &tag).await),
             };
             let outcome = CommitOutcome { version, snapshot_id, conflicts, aggregate_ns, aggregate_bytes, statistics_ns: 0, statistics_bytes: 0, metadata_bytes, list_bytes, file_list_ns: 0, file_list_bytes: 0 };
-            if landed.landed {
+            let Some(latest) = latest else {
                 self.state = TableState { version, doc, manifests, aggregates, location: landed.location };
                 self.known.set(begun);
                 for (entry, _, live) in &put {
@@ -4268,20 +4418,9 @@ impl Table {
                 let (file_list_ns, file_list_bytes) = self.publish().await;
                 discard_attempts(&self.store, snapshot_id, conflicts, &tag).await;
                 return Ok(CommitOutcome { file_list_ns, file_list_bytes, ..outcome });
-            }
-
-            // Version taken. Reload and see who took it.
-            let mut again = TriedAgain::default();
-            let latest = loop {
-                match self.retaken(version).await {
-                    Ok(Some(state)) => break state,
-                    Ok(None) => return Err(self.no_longer_there(version, false).await),
-                    Err(err) => {
-                        again.say(format_args!("reload of table metadata"), &err);
-                        tokio::time::sleep(TriedAgain::EVERY).await;
-                    }
-                }
             };
+
+            // Taken by another, or by this put, whose answer was lost.
             // A put believed made has no other witness here than its
             // snapshot, which may have left: it is taken for made.
             let became = match landed.behind {
@@ -4576,17 +4715,13 @@ impl Table {
             let metadata_bytes = body.len() as u64;
             let (statistics_ns, statistics_bytes) = statistics.as_ref().map_or((0, 0), |s| (s.4, s.1 as u64));
             let begun = Known::now();
-            let (mut again, mut unanswered) = (TriedAgain::default(), Unanswered::default());
-            let landed = loop {
-                match put_version(&self.store, Some(base), version, body.clone(), &mut unanswered, self.sends.as_ref()).await {
-                    Ok(landed) => break landed,
-                    Err(err) => {
-                        again.say(format_args!("commit of metadata version {version}"), &err);
-                        tokio::time::sleep(TriedAgain::EVERY).await;
-                    }
-                }
+            let mut unanswered = Unanswered::default();
+            let of = if log.is_some() { CommitOf::LoggedRows } else { CommitOf::Rows };
+            let (landed, latest) = match self.put_and_see(version, body, &mut unanswered, of).await {
+                Ok(seen) => seen,
+                Err(err) => return Err(self.given_up(err, &unanswered, snapshot_id, conflicts, &tag).await),
             };
-            if landed.landed {
+            let Some(latest) = latest else {
                 self.state = TableState { version, doc, manifests, aggregates, location: landed.location };
                 self.leaves(log);
                 self.known.set(begun);
@@ -4598,20 +4733,9 @@ impl Table {
                 let (file_list_ns, file_list_bytes) = self.publish().await;
                 discard_attempts(&self.store, snapshot_id, conflicts, &tag).await;
                 return Ok(CommitOutcome { version, snapshot_id, conflicts, aggregate_ns, aggregate_bytes, statistics_ns, statistics_bytes, metadata_bytes, list_bytes, file_list_ns, file_list_bytes });
-            }
-
-            // Version taken. Reload and see who took it.
-            let mut again = TriedAgain::default();
-            let latest = loop {
-                match self.retaken(version).await {
-                    Ok(Some(state)) => break state,
-                    Ok(None) => return Err(self.no_longer_there(version, true).await),
-                    Err(err) => {
-                        again.say(format_args!("reload of table metadata"), &err);
-                        tokio::time::sleep(TriedAgain::EVERY).await;
-                    }
-                }
             };
+
+            // Taken by another, or by this put, whose answer was lost.
             // In the table by its snapshot or, for a commit that bears a
             // log's record, by that: every version made after it bears the
             // record, whoever made it and though the snapshot has left,
@@ -4701,7 +4825,7 @@ async fn manifest_read(store: &Store, manifest: &ManifestRef, shape: Shape) -> R
 /// not by the tries, each of which may wait ten seconds for an answer. A
 /// catalog that is away for an hour fails seven thousand times, for each
 /// table.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct TriedAgain {
     /// When it first failed, and when that was last said.
     failed: Option<(Instant, Instant)>,
@@ -5252,6 +5376,24 @@ fn inside(store: &Store, url: &str) -> Result<String> {
     Some(shorten(store, url)).filter(|path| !path.contains("://")).with_context(|| format!("{url} is outside the table location {}", store.url))
 }
 
+/// What a catalog names, to a handle that has a version of the table.
+enum Named {
+    /// It has no such table.
+    Nothing,
+    Held,
+    Another(TableState),
+}
+
+/// What a commit is of, for how it waits ([`Table::newest_since`]).
+#[derive(Debug, Clone, Copy)]
+enum CommitOf {
+    /// Rows that a log has as well, and rows that none has.
+    LoggedRows,
+    Rows,
+    /// Files in the place of others, and what is no change of the files.
+    Other,
+}
+
 /// What a try at a metadata version came to.
 struct Try {
     landed: bool,
@@ -5529,6 +5671,99 @@ pub struct Newest {
     file: String,
 }
 
+/// The catalog names an older version of a table than there was, or one that
+/// was not made from it: its database was put back to an earlier time, or goes
+/// on from a copy that had not got all, or a copy that lags answers. A version
+/// made on the one it names would leave out the rows committed since, though
+/// they were acknowledged, and none is made.
+#[derive(Debug)]
+pub struct SetBack {
+    catalog: String,
+    table: String,
+    named: u64,
+    /// The version named is not older, and was made without the one held.
+    apart: bool,
+    /// The later version: that of a program at work, or the one that the list
+    /// of the table's files is of.
+    held: Newest,
+    /// Said by a program that opens the table, and has not had it.
+    start: bool,
+}
+
+impl std::fmt::Display for SetBack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let SetBack { catalog, table, named, apart, held, start } = self;
+        let Newest { version, rows, file } = held;
+        write!(f, "the catalog at {catalog} names version {named} of the table {table}, ")?;
+        match (start, apart) {
+            (true, _) => write!(f, "and version {version} was made, with {rows} rows")?,
+            (false, false) => write!(f, "and this program has version {version}, with {rows} rows")?,
+            (false, true) => write!(f, "which was made without version {version} that this program has, with {rows} rows")?,
+        }
+        write!(f, ": its database was put back to an earlier time, or a copy of it that lags answers. Nothing is committed on version {named} and nothing is deleted")?;
+        if !start {
+            write!(f, ", and what a server has taken since stays in its log, where it has one. This program goes on by itself once the catalog names version {version} again or one made from it")?;
+        }
+        match file.is_empty() {
+            true => write!(f, ". No metadata file of version {version} could be read")?,
+            false => write!(f, ". To have it name version {version}: siglake catalog point {table} {file}")?,
+        }
+        write!(f, ". To go on from version {named} instead, without what only version {version} has, stop every program that writes the table and start its server once with --go-on-from-older-version, which is for every table of that server")
+    }
+}
+
+impl std::error::Error for SetBack {}
+
+/// How many tables this program holds a later version of than their catalog
+/// names, and how often it came to that.
+static SET_BACK: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
+
+pub fn set_back() -> [u64; 2] {
+    [SET_BACK.0.load(Relaxed), SET_BACK.1.load(Relaxed)]
+}
+
+/// Whether that is so of one handle's table, as it was last found, and when
+/// it was said: once, and then each minute, whoever of the handle's comes on
+/// it.
+#[derive(Debug, Default)]
+struct Behind {
+    so: Arc<std::sync::atomic::AtomicBool>,
+    said: std::sync::Mutex<TriedAgain>,
+}
+
+impl Behind {
+    /// It is so now, or is not. Whether it was.
+    fn is(&self, now: bool) -> bool {
+        let was = self.so.swap(now, Relaxed);
+        match (was, now) {
+            (false, true) => {
+                SET_BACK.0.fetch_add(1, Relaxed);
+                SET_BACK.1.fetch_add(1, Relaxed);
+            }
+            (true, false) => {
+                SET_BACK.0.fetch_sub(1, Relaxed);
+                *self.said.lock().unwrap_or_else(|held| held.into_inner()) = TriedAgain::default();
+            }
+            _ => {}
+        }
+        was
+    }
+
+    fn say(&self, err: &anyhow::Error) {
+        match self.said.lock().unwrap_or_else(|held| held.into_inner()).due(Instant::now()) {
+            Some(Duration::ZERO) => eprintln!("{err:#}"),
+            Some(since) => eprintln!("for {} s now: {err:#}", since.as_secs()),
+            None => {}
+        }
+    }
+}
+
+impl Drop for Behind {
+    fn drop(&mut self) {
+        self.is(false);
+    }
+}
+
 /// The files of another table lie at a table's place, and nobody has said
 /// that one of the two is to be made over the other: an earlier release did
 /// it, which made one wherever the catalog had none. Which was made over
@@ -5696,6 +5931,55 @@ async fn metadata_files(store: &Store) -> Result<(Vec<String>, Vec<StorePath>)> 
             _ => {}
         }
     }
+}
+
+/// Whether a catalog still names what is at `location`, asked after a while:
+/// a copy of its database may be a moment behind.
+async fn still_named(pointer: &crate::catalog::Pointer, location: &str) -> Result<bool> {
+    tokio::time::sleep(TriedAgain::EVERY).await;
+    Ok(pointer.current().await?.is_some_and(|at| at.location == location))
+}
+
+/// For upkeep, which goes by the version that the catalog names and deletes
+/// what none has: an error where a later one was made ([`SetBack`]).
+pub(crate) async fn not_set_back(store: &Store) -> Result<()> {
+    let Some(pointer) = &store.pointer else { return Ok(()) };
+    let Some(at) = pointer.current().await? else { return Ok(()) };
+    let Some(bytes) = get(store, &store.key(&inside(store, &at.location)?)).await? else { return Ok(()) };
+    let doc: Value = serde_json::from_slice(&bytes).with_context(|| format!("parse {}", at.location))?;
+    match made_later(store, at.version, &doc).await {
+        Some(held) if still_named(pointer, &at.location).await? => Err(SetBack { catalog: pointer.catalog.place(), table: pointer.table.to_string(), named: at.version, apart: false, held, start: true }.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Of a table whose newest version is `newest` by its catalog: the later one
+/// that the list of files under the fixed name is of, if it is of one. That
+/// name is written once a version is made, and by nobody who only tried, so
+/// it is gone by alone, and where there is none, or none that can be read,
+/// nothing is said. Nor of another table's, over which this one was made:
+/// `doc` is the newest version's metadata.
+async fn made_later(store: &Store, newest: u64, doc: &Value) -> Option<Newest> {
+    let bytes = get(store, &current_list_key(store)).await.ok().flatten()?;
+    let list = FileList::decode(&bytes).ok().filter(|list| readable(list.format) && list.version > newest)?;
+    let (version, rows) = (list.version, list.rows);
+    let files = match list.metadata {
+        Some(file) => vec![file],
+        None => metadata_files(store).await.map(|(files, _)| files).unwrap_or_default().into_iter().filter(|name| !name.starts_with('v') && crate::catalog::version_of(name) == Some(version)).map(|name| format!("metadata/{name}")).collect(),
+    };
+    let mut file = String::new();
+    for relative in files {
+        let Ok(Some(bytes)) = get(store, &store.key(&relative)).await else { continue };
+        let Ok(later) = serde_json::from_slice::<Value>(&bytes) else { continue };
+        if later["current-snapshot-id"].as_i64().unwrap_or(-1) != list.snapshot_id {
+            continue;
+        }
+        if later["table-uuid"] != doc["table-uuid"] {
+            return None;
+        }
+        file = store.url_for(&relative);
+    }
+    Some(Newest { version, rows, file })
 }
 
 /// The version that a list of files is of by its name: none for the one
@@ -5951,6 +6235,18 @@ pub(crate) async fn lists_of_no_version(store: &Store, relative: &str) -> Result
             Err(err) => return Err(anyhow!(err).context(format!("delete {name}"))),
         }
     }
+    Ok(())
+}
+
+/// Write the list of a table's files under the fixed name again, once its
+/// catalog was told to name another version. A start sees by it that a later
+/// one was made than the catalog names ([`SetBack`]), and what lies there can
+/// be the list of a table that was made over this one.
+pub(crate) async fn list_again(store: &Store) -> Result<()> {
+    let MadeAs { shape, partition, .. } = Table::made_as(store).await?.context("the catalog has no such table")?;
+    let table = Table::open(store.clone(), TableOptions { shape, partition, ..TableOptions::default() }).await?;
+    table.context("the catalog has no such table")?.republish().await?;
+    store.rewrites_settled().await;
     Ok(())
 }
 
@@ -9035,7 +9331,7 @@ pub(crate) mod tests {
             index: Some(ListedIndex::Sized(format!("index/f{n}.puffin"), 900 + n)),
         };
         let manifests = vec![ListedManifest { path: "metadata/m1.avro".to_string(), files: (1..=3).map(listed).collect(), apart: None }];
-        let files = FileList { format: FILE_LIST_FORMAT, version: 7, snapshot_id: 99, shape: options.shape.to_string(), rows: 6000, positions: true, fields: vec!["body".to_string()], packs: Vec::new(), manifests };
+        let files = FileList { format: FILE_LIST_FORMAT, version: 7, snapshot_id: 99, shape: options.shape.to_string(), rows: 6000, positions: true, fields: vec!["body".to_string()], packs: Vec::new(), metadata: None, manifests };
         let files = files.encode().unwrap();
         let read = crate::damaged::damaged(&files, &[], 7, |bytes| Ok(serde_json::to_value(FileList::decode(bytes)?)?));
         assert!(read.stopped.is_empty() && read.cut_and_read.is_empty() && read.refused > 0, "a file list: {}", read.said());
@@ -9679,6 +9975,307 @@ pub(crate) mod tests {
         let said = not_in_catalog(&Table::open_or_create(store.clone(), TableOptions::default()).await.err().expect("made"));
         assert!(said.contains("The newest version there is 3, with 120 rows"), "{said}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn said_set_back(err: Option<anyhow::Error>) -> String {
+        let err = err.expect("it was committed on the older version");
+        assert!(err.is::<SetBack>(), "{err:#}");
+        format!("{err:#}")
+    }
+
+    /// While the catalog names an older version of a table than a handle
+    /// has, no commit of it is made on that one: not of rows, nor of a merge,
+    /// a property or an expiry. Each says both versions and what to do. Once
+    /// the catalog names the handle's version again, all are made. So it is
+    /// where the catalog names a version made without the handle's, whatever
+    /// its number; and one that was made from the handle's is gone on from,
+    /// as the same change is that was made under two names.
+    #[tokio::test(flavor = "current_thread")]
+    async fn nothing_is_committed_on_a_version_older_than_the_one_held() {
+        let (dir, store, catalog, name, mut table) = of_three_commits().await;
+        let (at, before) = (catalog.current(&name).await.unwrap().unwrap(), named_before(&table, 2));
+        let (more, merged) = (there(&store, "f4", 2).await, there(&store, "merged", 15).await);
+        let sources: Vec<(ManifestRef, Vec<LiveFile>)> = table.manifests().to_vec().into_iter().zip(table.list_files().await.unwrap()).map(|(manifest, files)| (manifest, files.to_vec())).collect();
+        assert!(catalog.swap(&name, Some(&at), &before).await.unwrap());
+        let (times, lists) = (set_back(), || all_under(&dir).into_keys().filter(|name| name.to_str().unwrap().contains("/snap-")).count());
+        let had = lists();
+        for (n, err) in [
+            table.append(std::slice::from_ref(&more), None).await.err(),
+            table.append_logged(std::slice::from_ref(&more), None, Some(("log", "1|a"))).await.err(),
+            table.replace(&sources, std::slice::from_ref(&merged)).await.err(),
+            table.set_retention(Retention::Forever).await.err(),
+            table.expire(i64::MAX).await.err(),
+            table.refresh().await.err(),
+            table.is_set_back().await.err(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                said_set_back(err),
+                format!("the catalog at {} names version 2 of the table {name}, and this program has version 4, with 150 rows: its database was put back to an earlier time, or a copy of it that lags answers. Nothing is committed on version 2 and nothing is deleted, and what a server has taken since stays in its log, where it has one. This program goes on by itself once the catalog names version 4 again or one made from it. To have it name version 4: siglake catalog point {name} {at}. To go on from version 2 instead, without what only version 4 has, stop every program that writes the table and start its server once with --go-on-from-older-version, which is for every table of that server", catalog.place()),
+                "{n}"
+            );
+            assert_eq!(catalog.current(&name).await.unwrap().as_ref(), Some(&before), "{n}");
+        }
+        assert_eq!(lists(), had, "a commit that was not made left its manifest list");
+        // It came to that once, and is so of one table more, which the server's figures say.
+        let now = crate::metrics::Metrics::default().snapshot();
+        assert!(now.tables_set_back >= 1 && now.catalog_set_backs > times[1], "{times:?}");
+        let one = Behind::default();
+        assert_eq!([true, true, false, false].map(|now| one.is(now)), [false, true, true, false]);
+
+        // A second line, up to the same number and past it.
+        let mut other = Table::open_or_create(store.clone(), TableOptions { from_older: true, ..TableOptions::default() }).await.unwrap();
+        assert_eq!((other.version(), other.total_rows()), (2, 70));
+        for version in 3..=6 {
+            other.append(&[there(&store, &format!("other{version}"), 1).await], None).await.unwrap();
+            assert_eq!(other.version(), version);
+            let said = said_set_back(table.append(std::slice::from_ref(&more), None).await.err());
+            let named = match version {
+                3 => "names version 3 of the table".to_string(),
+                _ => format!("names version {version} of the table {name}, which was made without version 4 that this program has, with 150 rows"),
+            };
+            assert!(said.contains(&named), "{named:?} is not in {said:?}");
+        }
+        assert_eq!(catalog.current(&name).await.unwrap(), other.state.location);
+
+        // Another table's versions are not this one's, whatever they have. A
+        // version without rows is before every one that has some.
+        let (mut another, mut none) = (table.state.clone(), table.state.clone());
+        (another.doc["table-uuid"], another.doc["snapshots"]) = (json!("2cd22b57-5127-4198-92ba-e4e67c79821b"), json!([]));
+        (none.doc["snapshots"], none.doc["last-sequence-number"], none.doc["current-snapshot-id"]) = (json!([]), json!(0), json!(-1));
+        assert!(another.leaves_out(&table.state) && !table.state.leaves_out(&none) && !table.state.leaves_out(&table.state));
+
+        // Back to the first line.
+        assert!(catalog.swap(&name, other.state.location.as_deref(), &at).await.unwrap());
+        assert!(!table.refresh().await.unwrap());
+        table.is_set_back().await.unwrap();
+        assert_eq!(table.append(std::slice::from_ref(&more), None).await.unwrap().version, 5);
+        // A version of the same number and the same snapshot under another name is the same.
+        let (again, at) = (crate::catalog::metadata_name(5), catalog.current(&name).await.unwrap().unwrap());
+        std::fs::copy(dir.join(inside(&store, &at).unwrap()), dir.join(&again)).unwrap();
+        assert!(catalog.swap(&name, Some(&at), &store.url_for(&again)).await.unwrap());
+        table.expire(i64::MAX).await.unwrap().unwrap();
+        // And a later one of the line is what the next is made on, the handle's own snapshot gone from it or not.
+        let mut third = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        third.append(&[there(&store, "f5", 1).await], None).await.unwrap();
+        third.expire(i64::MAX).await.unwrap().unwrap();
+        assert_eq!(table.append(&[there(&store, "f6", 1).await], None).await.unwrap().version, 9);
+        assert_eq!(read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap().rows, 190);
+        assert!(catalog.forget(&name).await.unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A server's handle waits while the catalog names an older version, and
+    /// goes on once it does no more. Told to stop it waits no longer, but
+    /// with rows that no log has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_servers_commit_waits_while_the_catalog_names_an_older_version() {
+        for (logged, stops) in [(true, false), (true, true), (false, true)] {
+            let (dir, store, catalog, name, mut table) = of_three_commits().await;
+            let (at, before) = (catalog.current(&name).await.unwrap().unwrap(), named_before(&table, 3));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            table.waits_until(stop.clone());
+            assert!(catalog.swap(&name, Some(&at), &before).await.unwrap());
+            let more = there(&store, "f4", 2).await;
+            let commit = tokio::spawn(async move { table.append_logged(&[more], None, logged.then_some(("log", "1|a"))).await });
+            tokio::time::sleep(TriedAgain::EVERY * 3 / 2).await;
+            assert!(!commit.is_finished());
+            stop.store(stops, Relaxed);
+            tokio::time::sleep(TriedAgain::EVERY * 3).await;
+            assert_eq!(commit.is_finished(), logged && stops);
+            assert_eq!(catalog.current(&name).await.unwrap(), Some(before.clone()));
+            assert!(catalog.swap(&name, Some(&before), &at).await.unwrap());
+            let rows = match commit.await.unwrap() {
+                Ok(outcome) => {
+                    assert_eq!(outcome.version, 5);
+                    170
+                }
+                Err(err) => {
+                    said_set_back(Some(err));
+                    assert!(logged && stops);
+                    150
+                }
+            };
+            assert_eq!(read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap().rows, rows);
+            assert!(catalog.forget(&name).await.unwrap());
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// A commit whose answer is lost was made, and the catalog is then asked in
+    /// a copy that is two versions behind: its writer is told that the table
+    /// was set back, and gives up. What the commit stored stays, since the
+    /// version that was made needs it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_may_have_been_committed_keeps_its_files_where_its_writer_gives_up() {
+        for merge in [false, true] {
+            let (dir, store, catalog, name, mut table) = of_three_commits().await;
+            let (more, merged, before) = (there(&store, "f4", 2).await, there(&store, "merged", 15).await, named_before(&table, 3));
+            let sources: Vec<(ManifestRef, Vec<LiveFile>)> = table.manifests().to_vec().into_iter().zip(table.list_files().await.unwrap()).map(|(manifest, files)| (manifest, files.to_vec())).collect();
+            let answer = catalog.lose_an_answer(crate::catalog::Fate::Done);
+            let meanwhile = async {
+                answer.done().await;
+                catalog.lag(u32::MAX, &before);
+                answer.over();
+            };
+            let commit = async {
+                match merge {
+                    true => table.replace(&sources, &[merged]).await,
+                    false => table.append(&[more], None).await,
+                }
+            };
+            let (outcome, ()) = tokio::join!(commit, meanwhile);
+            said_set_back(outcome.err());
+            catalog.lag(0, "");
+            assert_eq!(crate::catalog::version_of(&catalog.current(&name).await.unwrap().unwrap()), Some(5));
+            assert_eq!(read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap().rows, if merge { 150 } else { 170 });
+            assert!(catalog.forget(&name).await.unwrap());
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// A table is not opened to be written at an older version than was made
+    /// of it, which the list of its newest files says: that name is written
+    /// once a version is made. What tries at later versions have left says
+    /// nothing, nor does a list that is not there or is another table's. Told
+    /// to go on from the older version it does, and is told so once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_table_is_not_opened_at_an_older_version_than_was_made_of_it() {
+        let (dir, store, catalog, name, table) = of_three_commits().await;
+        let (at, before) = (catalog.current(&name).await.unwrap().unwrap(), named_before(&table, 2));
+        let open = async |from_older| Table::open_or_create(store.clone(), TableOptions { from_older, ..TableOptions::default() }).await;
+        // A try at version 5 and one at 9, whole and never made.
+        for version in [5, 9] {
+            std::fs::copy(dir.join(inside(&store, &at).unwrap()), dir.join(crate::catalog::metadata_name(version))).unwrap();
+        }
+        assert_eq!(open(false).await.unwrap().version(), 4);
+
+        assert!(catalog.swap(&name, Some(&at), &before).await.unwrap());
+        let current = dir.join(CURRENT_LIST);
+        let list = std::fs::read(&current).unwrap();
+        let lists = |list: &[u8], change: &dyn Fn(&mut FileList)| {
+            let mut list = FileList::decode(list).unwrap();
+            change(&mut list);
+            std::fs::write(&current, list.encode().unwrap()).unwrap();
+        };
+        let says = |file: &str| format!("the catalog at {} names version 2 of the table {name}, and version 4 was made, with 150 rows: its database was put back to an earlier time, or a copy of it that lags answers. Nothing is committed on version 2 and nothing is deleted{file}. To go on from version 2 instead, without what only version 4 has, stop every program that writes the table and start its server once with --go-on-from-older-version, which is for every table of that server", catalog.place());
+        let way = format!(". To have it name version 4: siglake catalog point {name} {at}");
+        assert_eq!(said_set_back(open(false).await.err()), says(&way));
+        assert!(Table::open(store.clone(), TableOptions::default()).await.err().unwrap().is::<SetBack>());
+        // Nor does upkeep go by that version, to which the later one's files are nobody's.
+        let (all, files) = (crate::upkeep::UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: Some(Duration::ZERO), retention: None, anothers: false }, all_under(&dir));
+        assert_eq!(said_set_back(crate::upkeep::run(&store, Shape::Otel, &all, false, &mut Default::default()).await.err()), says(&way));
+        assert!(all_under(&dir) == files);
+        // The list of a release that did not say whose it is. A try at the same version is not taken for it.
+        let mut tried = table.state.doc.clone();
+        tried["current-snapshot-id"] = json!(4242);
+        std::fs::write(dir.join(crate::catalog::metadata_name(4)), tried.to_string()).unwrap();
+        lists(&list, &|list| list.metadata = None);
+        assert_eq!(said_set_back(open(false).await.err()), says(&way));
+        // The version's metadata is gone from the store.
+        let kept = std::fs::read(dir.join(inside(&store, &at).unwrap())).unwrap();
+        std::fs::remove_file(dir.join(inside(&store, &at).unwrap())).unwrap();
+        assert_eq!(said_set_back(open(false).await.err()), says(". No metadata file of version 4 could be read"));
+        // Another table's, over which this one was made.
+        let of_another = String::from_utf8(kept.clone()).unwrap().replace(table.state.doc["table-uuid"].as_str().unwrap(), "2cd22b57-5127-4198-92ba-e4e67c79821b");
+        std::fs::write(dir.join(inside(&store, &at).unwrap()), of_another).unwrap();
+        assert_eq!(open(false).await.unwrap().version(), 2);
+        std::fs::write(dir.join(inside(&store, &at).unwrap()), kept).unwrap();
+        // None, one that cannot be read, and one of an earlier version.
+        std::fs::write(&current, b"no list").unwrap();
+        assert_eq!(open(false).await.unwrap().version(), 2);
+        lists(&list, &|list| list.version = 1);
+        assert_eq!(open(false).await.unwrap().version(), 2);
+        std::fs::remove_file(&current).unwrap();
+        assert_eq!(open(false).await.unwrap().version(), 2);
+
+        // One that is written between the two questions is of a version made since: no error.
+        std::fs::write(&current, &list).unwrap();
+        catalog.lag(1, &before);
+        assert!(catalog.swap(&name, Some(&before), &at).await.unwrap());
+        assert_eq!(open(false).await.unwrap().version(), 4);
+
+        // Told to go on, and then as any other.
+        assert!(catalog.swap(&name, Some(&at), &before).await.unwrap());
+        assert!(open(false).await.err().unwrap().is::<SetBack>());
+        assert_eq!(open(true).await.unwrap().version(), 2);
+        assert!(!dir.join("metadata/v3.files.json.zst").exists() && !dir.join("metadata/v4.files.json.zst").exists());
+        let mut on = open(false).await.unwrap();
+        on.append(&[there(&store, "f7", 1).await], None).await.unwrap();
+        assert_eq!(read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().rows, 80);
+        assert_eq!(open(false).await.unwrap().version(), 3);
+        // A copy that lags for a moment stops no look of upkeep.
+        catalog.lag(1, named_before(&on, 1).as_str());
+        not_set_back(&store).await.unwrap();
+        // And back to the later one.
+        crate::catalog::point(&catalog, &name, &at, "us-west-2").await.unwrap();
+        assert_eq!(open(false).await.unwrap().total_rows(), 150);
+        assert!(catalog.swap(&name, Some(&at), &before).await.unwrap());
+        assert_eq!(said_set_back(open(false).await.err()), says(&way), "the list is still that of the version made since");
+        assert!(catalog.forget(&name).await.unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Two versions of one number: a list of files says which it is of, and
+    /// one of the other is read by nobody, under the fixed name or its own.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_list_of_another_version_of_the_same_number_is_not_read() {
+        let (dir, store, catalog, name, mut table) = of_three_commits().await;
+        let (at, before) = (catalog.current(&name).await.unwrap().unwrap(), named_before(&table, 3));
+        let first = std::fs::read(dir.join("metadata/v4.files.json.zst")).unwrap();
+        assert_eq!(FileList::decode(&first).unwrap().metadata, Some(inside(&store, &at).unwrap()));
+        assert!(catalog.swap(&name, Some(&at), &before).await.unwrap());
+        let mut other = Table::open_or_create(store.clone(), TableOptions { from_older: true, ..TableOptions::default() }).await.unwrap();
+        other.append(&[there(&store, "f4", 1).await], None).await.unwrap();
+        for list in ["metadata/v4.files.json.zst", CURRENT_LIST] {
+            std::fs::write(dir.join(list), &first).unwrap();
+        }
+        assert_eq!(read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().rows, 130);
+        // Nor by who opens the table to write it, and it is written again.
+        let mut next = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        assert_eq!(next.list_files().await.unwrap().iter().flat_map(|files| files.iter()).map(|file| file.rows).sum::<u64>(), 130);
+        assert!(next.republish().await.unwrap() && !next.republish().await.unwrap());
+        assert_eq!(FileList::decode(&std::fs::read(dir.join(CURRENT_LIST)).unwrap()).unwrap().rows, 130);
+        assert!(catalog.swap(&name, next.state.location.as_deref(), &at).await.unwrap());
+        assert!(!table.refresh().await.unwrap());
+        assert!(catalog.forget(&name).await.unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The answer to a commit is lost, which was made, and the catalog is
+    /// then asked in a copy that does not have it yet: nothing is concluded
+    /// from that. The commit is found once the copy has it, and is in the
+    /// table once, of rows with a log and without and of a merge.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_made_is_not_given_up_for_a_catalog_that_lags() {
+        for what in ["rows", "logged", "merge"] {
+            let (dir, store, catalog, name, mut table) = of_three_commits().await;
+            let before = catalog.current(&name).await.unwrap().unwrap();
+            let (more, merged) = (there(&store, "f4", 2).await, there(&store, "merged", 15).await);
+            let sources: Vec<(ManifestRef, Vec<LiveFile>)> = table.manifests().to_vec().into_iter().zip(table.list_files().await.unwrap()).map(|(manifest, files)| (manifest, files.to_vec())).collect();
+            let answer = catalog.lose_an_answer(crate::catalog::Fate::Done);
+            let meanwhile = async {
+                answer.done().await;
+                catalog.lag(5, &before);
+                answer.over();
+            };
+            let commit = async {
+                match what {
+                    "merge" => table.replace(&sources, &[merged]).await,
+                    "logged" => table.append_logged(&[more], None, Some(("log", "1|a"))).await,
+                    _ => table.append(&[more], None).await,
+                }
+            };
+            let (outcome, ()) = tokio::join!(commit, meanwhile);
+            assert_eq!(outcome.unwrap_or_else(|err| panic!("{what}: {err:#}")).version, 5, "{what}");
+            assert_eq!(crate::catalog::version_of(&catalog.current(&name).await.unwrap().unwrap()), Some(5), "{what}");
+            let read = read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap();
+            assert_eq!((read.rows, read.files.len()), if what == "merge" { (150, 1) } else { (170, 4) }, "{what}");
+            assert!(catalog.forget(&name).await.unwrap());
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     /// A table that another node makes while this one looks at its place has
@@ -12041,7 +12638,9 @@ pub(crate) mod tests {
     /// list it names, which is what it asked before it went past any that
     /// has not: of a table in a catalog and of one by its own directory,
     /// where nothing is due, where all is, and with the look for files no
-    /// version names.
+    /// version names. In a catalog a look asks two things besides: for the
+    /// metadata of the version named and for the list under the fixed name,
+    /// which says whether a later one was made.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_look_of_upkeep_over_a_table_with_its_lists_asks_for_nothing_more() {
         let mut all = Vec::new();
@@ -12078,10 +12677,10 @@ pub(crate) mod tests {
         }
         let all: Vec<(bool, &str, u64, u64, &str)> = all.iter().map(|(in_catalog, what, retired, requests, of)| (*in_catalog, *what, *retired, *requests, of.as_str())).collect();
         assert_eq!(all, [
-            (true, "nothing is due", 0, 7, "5 get, 1 list"),
-            (true, "all is due", 8, 50, "8 delete, 14 get, 4 list"),
-            (true, "nothing is left", 0, 2, "1 get, 1 list"),
-            (true, "files no version names", 0, 12, "4 get, 5 list"),
+            (true, "nothing is due", 0, 9, "6 get, 1 list"),
+            (true, "all is due", 8, 52, "8 delete, 15 get, 4 list"),
+            (true, "nothing is left", 0, 4, "2 get, 1 list"),
+            (true, "files no version names", 0, 14, "5 get, 5 list"),
             (false, "nothing is due", 0, 6, "3 get, 1 list"),
             (false, "all is due", 8, 49, "8 delete, 11 get, 4 list"),
             (false, "nothing is left", 0, 2, "1 list"),
