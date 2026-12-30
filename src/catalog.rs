@@ -226,6 +226,10 @@ pub struct Catalog {
     /// How often it was asked where a table is, and for a swap.
     #[cfg(test)]
     pub(crate) asked: std::sync::atomic::AtomicU64,
+    /// What it answers for now when it is asked where a table is, see
+    /// [`Catalog::answer_with`].
+    #[cfg(test)]
+    behind: Mutex<Option<String>>,
 }
 
 /// What became of a swap whose answer was lost.
@@ -490,12 +494,12 @@ impl Catalog {
     /// A catalog in the Postgres database at `url`. Nothing is asked of the
     /// database until the catalog is first used.
     pub fn postgres(url: &str) -> Arc<Catalog> {
-        Arc::new(Catalog { kept: Kept::Postgres { url: url.to_string(), client: RwLock::new(None) }, silent: Default::default(), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default() })
+        Arc::new(Catalog { kept: Kept::Postgres { url: url.to_string(), client: RwLock::new(None) }, silent: Default::default(), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default() })
     }
 
     /// A catalog that lives and dies with the program.
     pub fn memory() -> Arc<Catalog> {
-        Arc::new(Catalog { kept: Kept::Memory { tables: Mutex::new(HashMap::new()), keepers: Mutex::new(HashMap::new()), compactors: Mutex::new(HashMap::new()), away: Default::default() }, silent: Default::default(), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default() })
+        Arc::new(Catalog { kept: Kept::Memory { tables: Mutex::new(HashMap::new()), keepers: Mutex::new(HashMap::new()), compactors: Mutex::new(HashMap::new()), away: Default::default() }, silent: Default::default(), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default() })
     }
 
     /// For tests: whether a catalog held in memory is away from now on, as
@@ -528,6 +532,14 @@ impl Catalog {
     #[cfg(test)]
     pub(crate) fn lose_none(&self) {
         *self.lost.lock().expect("the answer to lose") = None;
+    }
+
+    /// From now on every question of where a table is is answered with
+    /// `before`, as by a copy of the database that is behind it, and with
+    /// where it is once that is none. A swap is of the database itself.
+    #[cfg(test)]
+    pub(crate) fn answer_with(&self, before: Option<String>) {
+        *self.behind.lock().expect("where the table was") = before;
     }
 
     fn there(away: &std::sync::atomic::AtomicBool) -> Result<()> {
@@ -655,6 +667,9 @@ impl Catalog {
             let lost = self.lost.lock().expect("the answer to lose").take_if(|answer| answer.is_of_this_question());
             if let Some(answer) = lost {
                 return Err(anyhow::Error::new(answer.instead().await));
+            }
+            if let Some(before) = self.behind.lock().expect("where the table was").clone() {
+                return Ok(Some(before));
             }
         }
         match &self.kept {

@@ -210,6 +210,8 @@ pub(crate) struct Merger {
     /// last looked ([`Merger::look_at_those_under_way`]): the merges they are
     /// of end where they are ([`Overtaken`]).
     gone: tokio::sync::watch::Sender<HashSet<String>>,
+    /// The newest version of the table that was looked at for that.
+    looked_at: u64,
 }
 
 /// What a merge ends with that was still waiting for its place when its
@@ -501,7 +503,9 @@ impl Made {
 /// Where another writer has taken commits of some of them out of the table
 /// it refuses the change and names every commit that is gone ([`Taken`]). It
 /// does so only where no try at the change was made: one whose answer was
-/// lost is known by then not to have been. Those merges have lost, and no
+/// lost is known by then not to have been. (Were one made after all no row
+/// would be there twice: a change goes in only where every commit it takes
+/// out still stands, and takes them all.) Those merges have lost, and no
 /// other has, and the others are put in by a change without them. That may be
 /// refused in its turn, for a commit that went meanwhile: each time there is
 /// one merge less at the least, so there are no more tries than merges.
@@ -594,7 +598,7 @@ impl Merger {
         let least_for_positions = POSITIONS_BOUND_LEAST;
         #[cfg(test)]
         let least_for_positions = BOUND_LEAST_HERE.get();
-        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, stops: false, changed: false, scope: Scope::Own, rows_under_way: 0, old_rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), old_busy: HashMap::new(), under_way: 0, old_under_way: 0, folds_under_way: 0, fold_last: false, catch_up: Default::default(), waiting_said: Default::default(), old_slot, at_work: None, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), needs: Default::default(), room: Default::default(), slots, done_tx, done_rx, after: HashMap::new(), failed: 0, put_off: None, retry: None, looked_again: Instant::now(), bound_for_positions: 0, least_for_positions, in_full: HashMap::new(), behind: None, without_place: Default::default(), #[cfg(test)] read_anew: 0, #[cfg(test)] told: Vec::new(), leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0, gone: Default::default() }
+        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, stops: false, changed: false, scope: Scope::Own, rows_under_way: 0, old_rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), old_busy: HashMap::new(), under_way: 0, old_under_way: 0, folds_under_way: 0, fold_last: false, catch_up: Default::default(), waiting_said: Default::default(), old_slot, at_work: None, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), needs: Default::default(), room: Default::default(), slots, done_tx, done_rx, after: HashMap::new(), failed: 0, put_off: None, retry: None, looked_again: Instant::now(), bound_for_positions: 0, least_for_positions, in_full: HashMap::new(), behind: None, without_place: Default::default(), #[cfg(test)] read_anew: 0, #[cfg(test)] told: Vec::new(), leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0, gone: Default::default(), looked_at: 0 }
     }
 
     /// Take the places for merged files being built, and for merges of old
@@ -1029,7 +1033,17 @@ impl Merger {
     /// commit out of the table has nothing more to do: it is let go of
     /// ([`Overtaken`]). Every other goes on, however much newer the version
     /// is. Neither the store nor the catalog is asked anything for this.
-    fn look_at_those_under_way(&self, table: &Table) {
+    ///
+    /// A version older than one already looked at says nothing: a commit it
+    /// does not name may have come after it. `table` holds one where its
+    /// catalog is read from a copy that is behind what was written. A commit
+    /// that has gone from a version is in none of those after it, so what the
+    /// newest said stands meanwhile.
+    fn look_at_those_under_way(&mut self, table: &Table) {
+        if table.version() < self.looked_at {
+            return;
+        }
+        self.looked_at = table.version();
         if self.busy.is_empty() {
             return;
         }
@@ -2964,6 +2978,56 @@ mod tests {
         watched.answers.send_replace(true);
         merger.drain_all(&mut table).await;
         assert_eq!([&metrics.old_merges, &metrics.merge_failures, &metrics.merges_overtaken].map(|count| count.load(Relaxed)), [1, 0, 1], "{:?}", merger.told);
+    }
+
+    /// A catalog that is read from a copy of its database, and the copy behind
+    /// what was written: the table goes back to a version that does not name
+    /// the commits of a merge under way yet. They have not gone, and the merge
+    /// goes on: at the look at that version, at a plan by it, and at every
+    /// plan after the table is at its newest again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_under_way_goes_on_when_the_table_is_read_at_a_version_from_before_its_commits() {
+        use crate::catalog::{Catalog, TableName};
+        let (catalog, name) = (Catalog::memory(), TableName { namespace: "tests".to_string(), table: "behind".to_string() });
+        let (store, watched) = crate::stops::Watched::over(&in_memory("copy-behind"));
+        let store = store.in_catalog(catalog.clone(), name.clone());
+        // The version with nothing in it but one commit, of rows of the day
+        // that is left as it is.
+        let there = DataFile { path: store.url_for("data/ef-0.parquet"), size: 4096, rows: 10, min_ts_ns: 100 * DAY, max_ts_ns: 100 * DAY + 999, sorted: true, day: None, stats: None, index: None, index_blob: None };
+        let mut first = Table::open_or_create(store.clone(), crate::iceberg::TableOptions::default()).await.unwrap();
+        first.append(&[there], None).await.unwrap();
+        let (before, version) = (catalog.current(&name).await.unwrap(), first.version());
+        let (mut table, cfg) = crate::merge::tests::old_files(&store, 1).await;
+        let (newest, metrics) = (table.version(), Arc::new(Metrics::default()));
+        let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+        merger.take(Scope::All, 1 << 40);
+        merger.keeps(true);
+        watched.answers.send_replace(false);
+        merger.plan(&mut table).await;
+        let began = Instant::now();
+        while watched.reading() < 4 {
+            assert!(began.elapsed() < Duration::from_secs(60), "the rows are not asked for");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // A commit that comes to nothing by the older version leaves the
+        // table at it.
+        catalog.answer_with(before);
+        assert!(table.expire(crate::metrics::unix_ms() as i64).await.unwrap().is_none());
+        catalog.answer_with(None);
+        assert_eq!((table.version(), table.manifests().len()), (version, 1));
+        let mut looks = Vec::new();
+        for look in ["at the older version", "at the newest again", "and once more"] {
+            merger.settle(&mut table, None).await;
+            merger.plan(&mut table).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            looks.push((look, merger.done_rx.len(), metrics.merges_overtaken.load(Relaxed)));
+            table.refresh().await.unwrap();
+        }
+        assert_eq!(looks, [("at the older version", 0, 0), ("at the newest again", 0, 0), ("and once more", 0, 0)], "merges that have ended, and those said to be overtaken: {:?}", merger.told);
+        assert_eq!((table.version(), merger.old_under_way, watched.reading()), (newest, 1, 4));
+        watched.answers.send_replace(true);
+        merger.drain_all(&mut table).await;
+        assert_eq!([&metrics.old_merges, &metrics.merge_failures, &metrics.merges_overtaken].map(|count| count.load(Relaxed)), [1, 0, 0], "{:?}", merger.told);
     }
 
     /// What is counted once merges are in the table is counted of those that

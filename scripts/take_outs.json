@@ -3948,5 +3948,38 @@
     "by": "core: work_let_go_of_tells_its_thread_first_and_gives_back_what_it_holds_last a_fold_ended_for_a_lost_commit_is_under_way_until_its_room_is_given_back",
     "old": "self.holds.insert(0, Arc::new(held));",
     "new": "self.holds.push(Arc::new(held));"
+  },
+  {
+    "name": "a-version-older-than-one-looked-at-ends-the-merges-under-way",
+    "file": "src/merger.rs",
+    "by": "core: a_merge_under_way_goes_on_when_the_table_is_read_at_a_version_from_before_its_commits",
+    "old": "if table.version() < self.looked_at {",
+    "new": "if table.version() < self.looked_at && self.stops {"
+  },
+  {
+    "name": "a-version-that-nothing-was-under-way-at-is-not-one-looked-at",
+    "file": "src/merger.rs",
+    "by": "core: a_merge_under_way_goes_on_when_the_table_is_read_at_a_version_from_before_its_commits",
+    "old": [
+      "        self.looked_at = table.version();",
+      "        if self.busy.is_empty() {",
+      "            return;",
+      "        }",
+      ""
+    ],
+    "new": [
+      "        if self.busy.is_empty() {",
+      "            return;",
+      "        }",
+      "        self.looked_at = table.version();",
+      ""
+    ]
+  },
+  {
+    "name": "a-merge-under-way-is-ended-by-every-look",
+    "file": "src/merger.rs",
+    "by": "core: a_merge_under_way_is_ended_for_a_commit_of_its_own_and_for_nothing_else",
+    "old": "gone.remove(&manifest.path);",
+    "new": "let _ = manifest;"
   }
 ]

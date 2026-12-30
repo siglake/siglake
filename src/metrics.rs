@@ -328,9 +328,9 @@ counters! {
     /// snapshots that did it.
     merges,
     merge_commits,
-    /// Merges that failed, or whose files the table could not take. Of
-    /// several put in it together that is only those a commit of which
-    /// another writer had taken: the others go in without them.
+    /// Merges that failed, or whose files the table could not take. Where
+    /// another writer had taken commits of some of several put in it
+    /// together, that is only those: the others go in without them.
     merge_failures,
     /// Merges ended where they were because another writer had taken a
     /// commit of theirs out of the table: what they were making could not
