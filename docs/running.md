@@ -256,10 +256,11 @@ new one in its place ([When the catalog's database is put
 back](#when-the-catalogs-database-is-put-back)). A server of a release before
 1.0.5 makes one all the same, and so does one that has
 `--make-over-old-files` in its settings, and upkeep then deletes the old one's
-files. To drop a table, end what sends to it, wait until the server's log has none of its rows, `forget` it and
-delete its files. For another name, kill the table's programs, `forget` the one
-name and `point` the other at the same file. `siglake catalog register` does not
-take a table back: that is for one kept by the names in its own directory.
+files. To drop a table, end what sends to it, wait until the server's log has
+none of its rows, `forget` it and delete its files. For another name, kill the
+table's programs, `forget` the one name and `point` the other at the same file.
+`siglake catalog register` does not take a table back: that is for one kept by
+the names in its own directory.
 
 In release 1.0.0 ingest was `siglake serve` and a reader was started by
 its program's name, `siglake-query serve`. `siglake serve` is still taken
