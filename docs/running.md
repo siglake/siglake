@@ -5090,10 +5090,11 @@ the name", below, has what to do.) **Run that command before anything is
 restarted**, but not where the program that says the line was left running from
 before a new table was made in the old one's place on purpose: there it puts the
 old one back and leaves out every row of the new one. Where a table has more
-than one server, read "An earlier version" below before it: some of them may
-have to be killed first. A server names one table at a start, and the next is
-seen after it. `siglake_tables_set_back` counts the tables of a program that are
-so now.
+than one server, read "An earlier version" below before it: one of a release
+before 1.0.5 has to be killed first, and one of this release may say a line
+after it whose command is not to be run. A server names one table at a start,
+and the next is seen after it. `siglake_tables_set_back` counts the tables of a
+program that are so now.
 
 That no program says a line does not mean that no table was put back: a program
 asks only when it next commits to the table or looks it over, and a second
@@ -5195,42 +5196,84 @@ What the line can say, and what to do:
   purpose, and the program that says the line was left running from before that,
   run no command and kill nothing else: end that program and start it again
   ("Another table under the name", below; it says this line only where it cannot
-  read which table the catalog names). Otherwise the programs that say the line
-  commit nothing on the version that the catalog names, and may stay at work:
-  what a server takes is in its log. A compactor finds the later version by
-  itself before it commits, where it has had it or the table's list of files is
-  still of it. **A second server of the same table may not have read it, and
-  then commits rows on the earlier one.** With the first such commit the list by
-  which it, its upkeep or a start would see the later version is gone: only a
-  program that has that version still says so. Where a table has more than one
-  server, first kill (SIGKILL) each that does not say the line within a minute,
-  and **keep whatever starts it again from doing so until the command was run**:
-  its log keeps what it has not committed. (By the code, one that is started
-  before that can go on from the earlier version and commit those rows there:
-  they are then in neither the table nor the log. With `--no-wal` they are lost
-  at the kill, and told to stop it would commit them to the version that is left
-  out.) Then run the command, which is `siglake catalog point` here too, and the
-  others go on by themselves within seconds. (Where it ends with `Error: delete
-  …`, do not run it again as it is: that would take out of the table what they
-  have committed since. "No row", above, says what to do first.) A server that
-  was stopped meanwhile with rows that are not in the table ended with status 1
-  and has them in its log. Start it, or any other, only once the command was
-  run: before it a start is refused where the list is still of the later
-  version, and only there. A server that says the line and has no log waits with
-  its rows in memory, also when it is told to stop: do not kill it before.
+  tell that the table which the catalog names was made later). Otherwise, where
+  nobody has run the command for this table since (where somebody has, see "A
+  second server", next), first kill what the table has of a release before
+  1.0.5, as is said below. Then **run the command of the line at once, with the
+  servers of this release at work, and start none before it.** It is `siglake
+  catalog point` here too. The programs that say the line commit nothing on the
+  version that the catalog names, and go on by themselves within seconds after
+  the command. (One can say once then that `commit of metadata version … failed,
+  and is tried again each half second`. That was the try under way, and is no
+  fault of the command.) What a server takes meanwhile is in its log; one that
+  has no log waits with its rows in memory, also when it is told to stop: do not
+  kill it before. A compactor finds the later version by itself before it
+  commits, where it has had it or the table's list of files is still of it.
+
+  **A second server of the same table may not have read the later version, and
+  then commits rows on the earlier one** without a word. With the first such
+  commit the list by which it, its upkeep or a start would see the later version
+  is gone: only a program that has that version still says so. What the second
+  server commits before the command is out of the table after it, so do not wait
+  to see whether it says the line. Do not kill it either: what it has not
+  committed is in its log, and where something starts it again before the
+  command, it commits that on the earlier version too, and those rows are then
+  in neither the table nor the log. After the command it commits nothing more,
+  and says the line itself at its next commit. **Do not run the command that
+  this line has**: it would take out of the table what the others have committed
+  since. After the first command stop each server that had not said the line
+  before it, and start it again. Where it has rows in its log that are not in
+  the table it ends with status 1 and says how many, and its start puts them in.
+  (With `--no-wal` one that has such rows does not end then. It has to be
+  killed, and by the code they are lost.)
+
+  **A server or a compactor of a release before 1.0.5 never says the line.**
+  Kill it (SIGKILL) before the command, and keep whatever starts it again from
+  doing so until the command was run. Its log keeps what it has not committed,
+  and its next start reads that; with `--no-wal` those rows are lost. Told to
+  stop, it would first commit them to the version that is left out.
+
+  Where the command says that the catalog `came to say something else`, a server
+  has committed meanwhile and nothing was changed: run it again. (Where that
+  comes each time, kill the server that says no line, keep it from being started
+  again until the command was run, and start it then.) Where it ends with
+  `Error: delete …`, do not run it again as it is: that would take out of the
+  table what the others have committed since. "No row", above, says what to do
+  first. A server that was stopped before the command with rows that are not in
+  the table ended with status 1 and has them in its log: start it, or any other,
+  only once the command was run. Before it a start is refused where the list is
+  still of the later version of the same table, and only there.
+
+  **In Kubernetes** a killed server is started again in its pod within seconds,
+  and a pod that is deleted or scaled away is told to stop first, and then
+  commits what its log holds. So where all the table's programs are of this
+  release, kill and delete none before the command: run it at once, and then
+  start every pod of the table again, those of the compactor and the readers
+  too. Where one is of a release before 1.0.5, or a server commits so often that
+  the command changes nothing each time, take all of them down for it. Keep the
+  database from the pods, scale the servers and the compactor to 0 (the
+  autoscaler leaves a set alone that is at 0), and wait until no pod of them is
+  left: with the database away none can commit, and one that waits for it is
+  killed when its grace is over. Give the database back, run the command, and
+  scale them up again, the servers to as many as there were: a pod's log is read
+  when that pod is started again. (This paragraph is by the code, the manifests
+  and what Kubernetes says of itself: it was not tried with pods.)
 
   The command takes the table to the version that it names. What another program
   has committed since to the one that the catalog names now is then out of the
   table: **no command puts two lines of versions together.** Where two programs
-  name two different versions, each says its own, and one that goes on saying a
-  line after the command has the other version: stop it and start it again. (A
-  server without a log that has rows does not end when it is told to: here it
-  has to be killed, and the rows that it has in memory are lost.) **Then start
-  every reader of the table again.** One that ran on takes only a version with a
-  higher number than it has, and can go on answering from the versions that were
-  left out. And a server that took a request whose rows are out of the table now
-  still answers it as taken, for ten to twenty minutes after the first time:
-  what to do is said after step 6 below.
+  name two different versions, each says its own, and one that says a line after
+  the command has the other version. **Then start every reader of the table
+  again.** One that ran on takes only a version with a higher number than it
+  has, and can go on answering from the versions that were left out.
+
+  A request whose rows are out of the table now is still answered as taken by
+  the server that took it, and is not taken: neither the command nor a start
+  changes that for ten to twenty minutes. Where such rows are to be sent again,
+  the time for it is between the stop and the start of that server: delete the
+  directory `seen` in its log directory then (`<wal-dir>/seen`, or
+  `<wal-dir>/tables/<namespace.table>/seen`). What to have sent again, and two
+  other ways, are said after step 6 below.
 
   Where the earlier version is the one to keep, first run the command for each
   table that is to go forward. Then stop every program that writes the others
