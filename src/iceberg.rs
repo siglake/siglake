@@ -2062,6 +2062,10 @@ async fn had(store: &Store, newest: &TableState, version: u64, unanswered: &Unan
     }
 }
 
+/// For how long a version is asked for that the store says this program may
+/// not read: credentials are renewed within less.
+const REFUSED_FOR: Duration = Duration::from_secs(60);
+
 /// What a commit fails with when the answer to it was lost and the table no
 /// longer says whether it was made. Its rows, or its change, are in the
 /// table or are not. Nothing it stored is taken away: a version still kept
@@ -2791,9 +2795,12 @@ impl Table {
     /// What became of a commit tried as `version` of which `latest`, the
     /// newest version, does not say it: what the versions before it say
     /// ([`had`]). Asked only where an answer was lost, and patiently: a store
-    /// that is away for a while leaves no commit in doubt.
+    /// that is away for a while leaves no commit in doubt. One that says that
+    /// this program may not read a version is asked for [`REFUSED_FOR`] and
+    /// no longer: a store may say so of what is not there, to whoever may
+    /// not list what is, and the version may have been retired.
     async fn asked_of_the_logs(&self, latest: &TableState, version: u64, unanswered: &Unanswered) -> Became {
-        let mut again = TriedAgain::default();
+        let (mut again, mut refused) = (TriedAgain::default(), 0);
         loop {
             match had(&self.store, latest, version, unanswered).await {
                 Ok(Some(true)) => return Became::Made,
@@ -2801,6 +2808,10 @@ impl Table {
                 Ok(None) => return Became::NotKnown,
                 Err(err) => {
                     again.say(format_args!("the look for metadata version {version} in the logs of those since"), &err);
+                    refused += u32::from(matches!(err.downcast_ref(), Some(object_store::Error::PermissionDenied { .. } | object_store::Error::Unauthenticated { .. })));
+                    if TriedAgain::EVERY * refused > REFUSED_FOR {
+                        return Became::NotKnown;
+                    }
                     tokio::time::sleep(TriedAgain::EVERY).await;
                 }
             }
@@ -8604,6 +8615,9 @@ mod tests {
         requests: std::sync::atomic::AtomicU64,
         /// A version that is said not to be there though it is, or none.
         hidden: std::sync::atomic::AtomicU64,
+        /// A version that is not given out so many times more: as one that
+        /// this program may not read, or as by a store that fails.
+        refuses: std::sync::Mutex<(u64, u32, bool)>,
         /// The put lands and its answer is lost.
         lose: std::sync::atomic::AtomicBool,
         /// The same, and the test says when: what others do meanwhile is
@@ -8624,7 +8638,7 @@ mod tests {
     impl Asked {
         /// A table's place in such a store.
         fn over() -> (Store, Arc<Asked>) {
-            let asked = Arc::new(Asked { inner: Arc::new(object_store::memory::InMemory::new()), asked: Arc::default(), requests: Default::default(), hidden: Default::default(), lose: Default::default(), lost: Default::default(), then: Default::default(), listed: Default::default(), arrives: Default::default() });
+            let asked = Arc::new(Asked { inner: Arc::new(object_store::memory::InMemory::new()), asked: Arc::default(), requests: Default::default(), hidden: Default::default(), refuses: Default::default(), lose: Default::default(), lost: Default::default(), then: Default::default(), listed: Default::default(), arrives: Default::default() });
             (Store { store: asked.clone(), prefix: String::new(), url: format!("memory:///asked-{}", uuid::Uuid::now_v7().simple()), pointer: None, again: None }, asked)
         }
 
@@ -8756,6 +8770,14 @@ mod tests {
                 self.asked.lock().unwrap().push(format!("get {version}"));
                 if self.hidden.load(Relaxed) == version {
                     return Err(object_store::Error::NotFound { path: location.to_string(), source: "hidden".into() });
+                }
+                let mut refuses = self.refuses.lock().unwrap();
+                if refuses.0 == version && refuses.1 > 0 {
+                    refuses.1 -= 1;
+                    return Err(match refuses.2 {
+                        true => object_store::Error::PermissionDenied { path: location.to_string(), source: "403".into() },
+                        false => object_store::Error::Generic { store: "asked", source: "503".into() },
+                    });
                 }
             }
             self.inner.get_opts(location, options).await
@@ -9705,8 +9727,13 @@ mod tests {
 
     /// The same, where the store does not give out version `hidden`.
     async fn answers_lost_without(hidden: u64, fates: &[Fate], change: Change, in_catalog: bool, newer: u64, keep: Option<Duration>) -> Lost {
+        answers_lost_where(|asked| asked.hidden.store(hidden, Relaxed), fates, change, in_catalog, newer, keep).await
+    }
+
+    /// The same, where the store does as it is told first.
+    async fn answers_lost_where(told: impl FnOnce(&Asked), fates: &[Fate], change: Change, in_catalog: bool, newer: u64, keep: Option<Duration>) -> Lost {
         let (store, asked) = Asked::over();
-        asked.hidden.store(hidden, Relaxed);
+        told(&asked);
         let catalog = in_catalog.then(crate::catalog::Catalog::memory);
         // Each writer with its own place in the catalog, as two programs have.
         let place = || match &catalog {
@@ -10430,6 +10457,32 @@ mod tests {
             lost.asked.hidden.store(0, Relaxed);
             assert_eq!(lost.wrong().await, Vec::<String>::new(), "{change:?}");
             assert_eq!(lost.upkept().await, Vec::<String>::new(), "{change:?}");
+        }
+    }
+
+    /// While the store does not answer for a version that has to be asked, it
+    /// is asked again, and the commit is not in doubt. One that says that the
+    /// writer may not read it may say so for good, of a version that upkeep
+    /// has retired: after a minute it is not known whether the commit is
+    /// made, and what it stored stays.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_store_that_does_not_give_a_version_out_is_asked_again_and_not_for_ever_where_it_says_that_one_may_not() {
+        const ALL: u64 = KEEP_SNAPSHOTS as u64;
+        for change in [Change::RowsMerged, Change::Drop] {
+            for (times, may_not, known) in [(1, false, true), (1_000, false, true), (1, true, true), (100, true, true), (u32::MAX, true, false)] {
+                let case = format!("{change:?}, not given out {times} times, may not: {may_not}");
+                let begun = tokio::time::Instant::now();
+                // The version that the log of the newest begins with.
+                let first = 4 + ALL - KEEP_METADATA_LOG as u64;
+                let lost = answers_lost_where(|asked| *asked.refuses.lock().unwrap() = (first, times, may_not), &[Fate::Done], change, true, ALL, None);
+                let mut lost = tokio::time::timeout(Duration::from_secs(3600), lost).await.unwrap_or_else(|_| panic!("{case}: asked for ever"));
+                let took = begun.elapsed();
+                assert_eq!((lost.made, lost.in_doubt, lost.left.len()), (known, !known, 0), "{case}: {}", lost.told);
+                let waited = TriedAgain::EVERY * if known { times } else { 120 };
+                assert!(took >= waited && took < waited + Duration::from_secs(5), "{case}: {took:?}");
+                *lost.asked.refuses.lock().unwrap() = Default::default();
+                assert_eq!((lost.wrong().await, lost.upkept().await), Default::default(), "{case}");
+            }
         }
     }
 
