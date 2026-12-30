@@ -1684,15 +1684,17 @@ mod tests {
     /// and the answer to it is lost. Another writer commits a hundred times
     /// before the merger is told that much. Where the change was made each
     /// of the four is made, once, and where it never came to the catalog it
-    /// is made again. Where the other writer has dropped it all and upkeep
-    /// has retired its version, that is not known: the four are said to have
-    /// failed, and none of their rows is in the table again.
+    /// is made again. Where the other writer has dropped it all, the newest
+    /// version has nothing left of it, and the logs of those since still say
+    /// that it was made: so the merger is told, and none of the rows is in
+    /// the table again. Where upkeep has retired those as well that is not
+    /// known, and the four are said to have failed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn merges_and_a_fold_put_in_together_are_settled_when_their_answer_is_lost_for_a_hundred_versions() {
         use crate::catalog::{Catalog, Fate, TableName};
         const HERE: i64 = 20_000 * DAY_NS;
-        for (fate, retired) in [(Fate::Done, false), (Fate::NotDone, false), (Fate::Done, true)] {
-            let case = format!("{fate:?}, retired {retired}");
+        for (fate, dropped, retired) in [(Fate::Done, false, false), (Fate::NotDone, false, false), (Fate::Done, true, false), (Fate::Done, true, true)] {
+            let case = format!("{fate:?}, dropped {dropped}, retired {retired}");
             let ((dir, store), how, catalog) = (a_store(), how(), Catalog::memory());
             let one = || store.clone().in_catalog(catalog.clone(), TableName { namespace: "tests".to_string(), table: "together".to_string() });
             let options = || TableOptions { index: Some(how.index), ..TableOptions::default() };
@@ -1725,7 +1727,7 @@ mod tests {
             let small = |n: i64| DataFile { path: store.url_for(&format!("data/cd34-{n:03}-000000.parquet")), size: 4096, rows: 1, min_ts_ns: HERE + 100 * DAY_NS, max_ts_ns: HERE + 100 * DAY_NS + 999, sorted: true, day: None, stats: None, index: None, index_blob: None };
             let meanwhile = async {
                 answer.done().await;
-                if retired {
+                if dropped {
                     other.refresh().await.unwrap();
                     let groups = other.list_files().await.unwrap();
                     let all: Vec<_> = other.manifests().to_vec().into_iter().zip(groups).filter(|(_, files)| !files.is_empty()).map(|(manifest, files)| (manifest, files.as_ref().clone())).collect();
@@ -1750,6 +1752,11 @@ mod tests {
                 assert!(merger.told.len() == 4 && merger.told.iter().all(|said| said.contains("as far as can be told, and is not made again as it was") && said.contains("may be in the table or not")), "{case}: {:?}", merger.told);
             } else {
                 assert_eq!((made, merger.told.len()), ([3, 1, 1, 0], 0), "{case}: {:?}", merger.told);
+                if dropped {
+                    assert_eq!(files, Vec::new(), "{case}");
+                    std::fs::remove_dir_all(&dir).unwrap();
+                    continue;
+                }
                 // Every row once, and of the files they came in those two
                 // alone that were not due.
                 assert_eq!(files.iter().map(|(_, rows)| rows).sum::<u64>(), 10 * 450 + 2 * 1_010, "{case}: {files:?}");
