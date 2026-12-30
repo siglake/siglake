@@ -229,7 +229,9 @@ impl Claims {
 }
 
 /// The task that renews a start's claims: it ends when this is dropped, and
-/// what is claimed then runs out.
+/// what is claimed then runs out. A renewal that is under way at that moment
+/// may go through yet: of what is let go of after it nothing is left all the
+/// same, as a renewal claims nothing that is not there.
 #[must_use]
 pub struct Renewed(tokio::task::JoinHandle<()>);
 
@@ -292,6 +294,17 @@ mod tests {
         }
     }
 
+    /// The task that renews `claims` is told to end, and has.
+    async fn ended(renewed: Renewed, claims: &Arc<Claims>) {
+        drop(renewed);
+        let began = std::time::Instant::now();
+        // It has them for as long as it runs.
+        while Arc::strong_count(claims) > 1 {
+            assert!(began.elapsed() < Duration::from_secs(20), "the task goes on");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     fn commits(standing: &Standing, table: &TableName) -> Vec<String> {
         standing.claims.iter().filter(|claim| claim.table == *table).map(|claim| claim.manifest.clone()).collect()
     }
@@ -318,7 +331,7 @@ mod tests {
                 assert!(least > whole - 35_000 && least <= whole - 25_000, "{least} ms of {whole} before them at the least");
                 assert!(!b.claim(&table, &task(&["m2", "m3"])).await.unwrap());
                 assert!(a.taken().is_empty());
-                drop(renewed);
+                ended(renewed, &a).await;
                 pass(&here, &clock, lease.as_secs(), false).await;
                 assert!(here.standing().await.claims.iter().all(|claim| claim.left_ms <= 0));
             }
@@ -348,7 +361,7 @@ mod tests {
                 assert_eq!(left().await, vec![("a".to_string(), 120); 4], "after {away} seconds without the catalog");
             }
             assert!(a.taken().is_empty());
-            drop(renewed);
+            ended(renewed, &a).await;
 
             pass(&here, &clock, 120, false).await;
             b.look().await.unwrap();
@@ -361,7 +374,7 @@ mod tests {
             assert_eq!(left().await, [("a", 120), ("b", 90), ("b", 90)].map(|(name, left)| (name.to_string(), left)));
             pass(&here, &clock, 60, true).await;
             assert!(a.taken().is_empty());
-            drop(renewed);
+            ended(renewed, &a).await;
         })
         .await;
     }
