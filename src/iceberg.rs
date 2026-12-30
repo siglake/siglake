@@ -5762,7 +5762,7 @@ impl std::fmt::Display for SetBack {
         }
         match file.is_empty() {
             true => write!(f, ". No metadata file of version {version} could be read")?,
-            false => write!(f, ". To have it name version {version}: siglake catalog point {table} {file}")?,
+            false => write!(f, ". To have it name version {version}, without what others have committed since to the one it names now: siglake catalog point {table} {file}")?,
         }
         write!(f, ". To go on from version {named} instead, without what only version {version} has, stop every program that writes the table and start its server once with --go-on-from-older-version, which is for every table of that server")
     }
@@ -10081,7 +10081,7 @@ pub(crate) mod tests {
         {
             assert_eq!(
                 said_set_back(err),
-                format!("the catalog at {} names version 2 of the table {name}, and this program has version 4, with 150 rows: its database was put back to an earlier time, or a copy of it that lags answers. Nothing is committed on version 2 and nothing is deleted, and what a server has taken since stays in its log, where it has one. This program goes on by itself once the catalog names version 4 again or one made from it. To have it name version 4: siglake catalog point {name} {at}. To go on from version 2 instead, without what only version 4 has, stop every program that writes the table and start its server once with --go-on-from-older-version, which is for every table of that server", catalog.place()),
+                format!("the catalog at {} names version 2 of the table {name}, and this program has version 4, with 150 rows: its database was put back to an earlier time, or a copy of it that lags answers. Nothing is committed on version 2 and nothing is deleted, and what a server has taken since stays in its log, where it has one. This program goes on by itself once the catalog names version 4 again or one made from it. To have it name version 4, without what others have committed since to the one it names now: siglake catalog point {name} {at}. To go on from version 2 instead, without what only version 4 has, stop every program that writes the table and start its server once with --go-on-from-older-version, which is for every table of that server", catalog.place()),
                 "{n}"
             );
             assert_eq!(catalog.current(&name).await.unwrap().as_ref(), Some(&before), "{n}");
@@ -10229,7 +10229,7 @@ pub(crate) mod tests {
             std::fs::write(&current, list.encode().unwrap()).unwrap();
         };
         let says = |file: &str| format!("the catalog at {} names version 2 of the table {name}, and version 4 was made, with 150 rows: its database was put back to an earlier time, or a copy of it that lags answers. Nothing is committed on version 2 and nothing is deleted{file}. To go on from version 2 instead, without what only version 4 has, stop every program that writes the table and start its server once with --go-on-from-older-version, which is for every table of that server", catalog.place());
-        let way = format!(". To have it name version 4: siglake catalog point {name} {at}");
+        let way = format!(". To have it name version 4, without what others have committed since to the one it names now: siglake catalog point {name} {at}");
         assert_eq!(said_set_back(open(false).await.err()), says(&way));
         assert!(Table::open(store.clone(), TableOptions::default()).await.err().unwrap().is::<SetBack>());
         // Nor does upkeep go by that version, to which the later one's files are nobody's.
