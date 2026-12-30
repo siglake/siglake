@@ -1515,6 +1515,7 @@ mod tests {
                 writer: None,
                 log: None,
                 sends: Default::default(),
+                one_of_several: false,
                 merge_places: Some(places.clone()),
                 behind: Some(behind.clone()),
             };
@@ -1619,6 +1620,7 @@ mod tests {
                 writer: Some("a".into()),
                 log: None,
                 sends: Default::default(),
+                one_of_several: false,
                 merge_places: Some(places.clone()),
                 behind: Some(behind.clone()),
             };

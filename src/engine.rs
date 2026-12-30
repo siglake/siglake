@@ -834,6 +834,7 @@ impl Engine {
                 writer: args.writer_name(),
                 log,
                 sends: shared.map_or_else(Default::default, |shared| shared.sends.clone()),
+                one_of_several: shared.is_some(),
                 merge_places: Some(places.clone()),
                 behind: behind.clone(),
             },
@@ -1126,6 +1127,7 @@ mod tests {
                 writer: None,
                 log: None,
                 sends: Default::default(),
+                one_of_several: false,
                 merge_places: None,
                 behind: None,
             };

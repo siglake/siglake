@@ -65,6 +65,11 @@ pub struct CommitConfig {
     pub log: Option<Log>,
     /// What the tables of one server have on their way together.
     pub sends: Arc<Sends>,
+    /// The table is one of several of its server, which has the others to
+    /// see to while this one is opened, and opens it again later where that
+    /// fails. A server of one table has nothing to do before it is open: it
+    /// waits for as long as something has the catalog locked.
+    pub one_of_several: bool,
     /// The places for merges and for merges of old files that the tables
     /// of one server share ([`crate::engine::Shared`]). The merger's own,
     /// when `None`.
@@ -254,7 +259,11 @@ pub fn spawn_committer(
     // startup and not after rows have been acknowledged.
     let mut table = match (&store, cfg.catalog) {
         (Some(store), true) => {
-            let mut table = rt.block_on(Table::open_or_create_once_let(store.clone(), TableOptions { shape: cfg.shape, partition: cfg.partition, sorted: cfg.sorted, positions: cfg.positions, fields: cfg.fields, minutes: cfg.minutes, attributes: cfg.attributes, index: cfg.index }))?;
+            let options = TableOptions { shape: cfg.shape, partition: cfg.partition, sorted: cfg.sorted, positions: cfg.positions, fields: cfg.fields, minutes: cfg.minutes, attributes: cfg.attributes, index: cfg.index };
+            let mut table = match cfg.one_of_several {
+                true => rt.block_on(Table::open_or_create(store.clone(), options)),
+                false => rt.block_on(Table::open_or_create_once_let(store.clone(), options)),
+            }?;
             // A reader takes the table's word for what its indexes hold.
             if table.index_positions() != cfg.positions {
                 anyhow::bail!(
@@ -891,6 +900,7 @@ pub(crate) mod tests {
             writer: None,
             log: None,
             sends: Default::default(),
+            one_of_several: false,
             merge_places: None,
             behind: None,
         };

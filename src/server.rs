@@ -7787,6 +7787,98 @@ mod tests {
         rt.block_on(drop_database(url.trim(), &own));
     }
 
+    /// A server of several tables does not wait so with the opening of one.
+    /// Something has the changes of the catalog locked and not its questions,
+    /// as the making of an index has: a request for a new table is told to
+    /// send again once a statement has waited as long as it may, one for a
+    /// table that is open is answered meanwhile, and a server that is told to
+    /// stop with such a request under way ends.
+    #[test]
+    fn a_server_of_several_tables_goes_on_while_the_catalog_takes_no_new_one() {
+        use crate::catalog::tests::{drop_database, own_database};
+        use crate::catalog::LOCK_WAIT;
+        use crate::iceberg::tests::session;
+        use std::io::{Read, Write};
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let server = Several::new("takes_no_new", &["open", "new", "newer"]);
+        let own = server.rt.block_on(own_database(url.trim()));
+        let catalog = crate::catalog::Catalog::postgres(&own);
+        server.next_ask(&[catalog.clone(), catalog.clone(), catalog.clone()]);
+        let started = server.start();
+        server.send(&started, 0, 1);
+        until("the table is made", || server.held(0, &catalog) == 1);
+
+        // Requests over connections of their own to the server's one ingest
+        // thread: the status each is answered with, and after how long.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (conns, taken) = mpsc::unbounded_channel();
+        let ingests = ingest_thread(0, started.shard.clone(), taken).unwrap();
+        let asks = |table: usize, rows: usize| {
+            let mut sender = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            conns.send(stream).unwrap();
+            let (name, body, from) = (server.names[table].to_string(), logs(rows), Instant::now());
+            std::thread::spawn(move || {
+                write!(sender, "POST /v1/logs HTTP/1.1\r\nhost: here\r\n{TABLE_HEADER}: {name}\r\ncontent-type: application/x-protobuf\r\ncontent-length: {}\r\n\r\n", body.len()).unwrap();
+                sender.write_all(&body).unwrap();
+                let mut said = [0; 12];
+                let status = sender.read_exact(&mut said).map_or("none".to_string(), |()| String::from_utf8_lossy(&said[9..]).to_string());
+                (status, from.elapsed())
+            })
+        };
+        // The lock is let go of when the test says so, and by itself after a
+        // time, so that nothing here waits for ever. Whether it was held
+        // until the test said so is told then.
+        let locked_for = LOCK_WAIT * 6;
+        let lock = || {
+            server.rt.block_on(async {
+                let holder = session(&own).await;
+                holder.batch_execute("BEGIN; LOCK TABLE iceberg_tables IN SHARE MODE").await.unwrap();
+                let (let_go, told) = tokio::sync::oneshot::channel::<()>();
+                let held = tokio::spawn(async move {
+                    let held = tokio::time::timeout(locked_for, told).await.is_ok();
+                    holder.batch_execute("ROLLBACK").await.unwrap();
+                    held
+                });
+                (let_go, held)
+            })
+        };
+        let looker = server.rt.block_on(session(&own));
+        let waits = || {
+            let question = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0";
+            until("a statement waits for the lock", || server.rt.block_on(looker.query_one(question, &[])).unwrap().get::<_, i64>(0) > 0);
+        };
+
+        let (let_go, held) = lock();
+        let new = asks(1, 1);
+        waits();
+        let (open, new) = (asks(0, 2).join().unwrap(), new.join().unwrap());
+        drop(let_go);
+        let first = server.rt.block_on(held).unwrap();
+        until("the rows it answered for are in the table", || server.held(0, &catalog) == 3);
+
+        let (let_go, held) = lock();
+        let newer = asks(2, 1);
+        waits();
+        let told = Instant::now();
+        drop(conns);
+        ingests.join().unwrap();
+        drop(started.shard);
+        started.tables.unwrap().shutdown().unwrap();
+        started.engine.shutdown().unwrap();
+        let ended = told.elapsed();
+        let newer = newer.join().unwrap();
+        drop(let_go);
+        let second = server.rt.block_on(held).unwrap();
+
+        let soon = |took: Duration| took < locked_for / 2;
+        let right = [&open.0, &new.0, &newer.0] == ["200", "503", "503"] && soon(open.1) && soon(new.1) && soon(ended) && first && second;
+        assert!(right, "an open table's request {open:?}, a new one's {new:?} and {newer:?}, the stop after {ended:?}; the lock held until then: {first}, {second}");
+        server.rt.block_on(drop_database(url.trim(), &own));
+        server.over();
+    }
+
     /// Two servers are killed one after the other, each with a commit that
     /// waits in the database, and the third has read the log by then:
     /// whichever of the two is made, it is one alone, and the third stops by

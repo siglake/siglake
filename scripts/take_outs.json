@@ -4032,6 +4032,13 @@
     "new": "Table::open_or_create(store.clone()"
   },
   {
+    "name": "a-table-of-several-waits-for-a-lock-without-end",
+    "file": "src/commit.rs",
+    "by": "core: a_server_of_several_tables_goes_on_while_the_catalog_takes_no_new_one",
+    "old": "Table::open_or_create(store.clone()",
+    "new": "Table::open_or_create_once_let(store.clone()"
+  },
+  {
     "name": "a-compactor-that-starts-does-not-wait-for-a-lock",
     "file": "src/compact.rs",
     "by": "core: a_compactor_that_starts_while_the_catalog_is_locked_waits_for_it",

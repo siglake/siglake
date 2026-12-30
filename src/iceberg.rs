@@ -2716,8 +2716,10 @@ impl Table {
     }
 
     /// The same as [`Table::open_or_create`], asked again for as long as the
-    /// catalog's database has locked what it asks for: a start waits for
-    /// that, as it did when a statement waited there without end.
+    /// catalog's database has locked what it asks for. It is for the start of
+    /// a server of one table, which waits for that where it would end
+    /// otherwise. It has no end of its own and hears no stop: a server of
+    /// several tables asks once, and again later.
     pub async fn open_or_create_once_let(store: Store, options: TableOptions) -> Result<Table> {
         let mut again = TriedAgain::default();
         loop {

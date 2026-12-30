@@ -3551,6 +3551,7 @@ pub(crate) mod said {
                 compactor: false,
                 writer: Some("server".to_string()),
                 log: None,
+                one_of_several: false,
                 merge_places: None,
                 behind: None,
                 sends: Default::default(),
