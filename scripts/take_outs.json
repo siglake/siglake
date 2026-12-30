@@ -4240,5 +4240,12 @@
     "by": "core: a_server_whose_commit_failed_exits_with_a_status_and_by_no_signal",
     "old": "    unsafe { libc::_exit(1) }",
     "new": "    std::process::exit(1)"
+  },
+  {
+    "name": "a-connection-that-answers-others-is-let-go-of",
+    "file": "src/catalog.rs",
+    "by": "core: a_connection_that_answers_others_is_kept_where_one_waited_in_vain",
+    "old": ".expect(\"the last answer\").is_none_or(|heard| heard < sent) {",
+    "new": ".expect(\"the last answer\").is_none_or(|heard| heard < sent || heard >= sent) {"
   }
 ]

@@ -140,7 +140,7 @@ pub fn metadata_name(version: u64) -> String {
 enum Kept {
     /// A Postgres database. The connection is made when first needed and
     /// again when it is lost.
-    Postgres { url: String, client: RwLock<Option<Arc<Client>>>, lock_wait: Duration },
+    Postgres { url: String, client: RwLock<Option<Arc<Connection>>>, lock_wait: Duration },
     Memory { tables: Mutex<HashMap<TableName, String>>, keepers: Mutex<HashMap<TableName, (String, i64)>>, compactors: Mutex<HashMap<(String, String), i64>>, away: std::sync::atomic::AtomicBool },
 }
 
@@ -425,10 +425,11 @@ fn written(sql: &str, values: &[Value<'_>]) -> Result<String> {
 
 /// `sql`, which waits for no lock for longer than `lock_wait`, and ends
 /// within [`ends_within`]: that is set for the transaction that the
-/// statements of one request are, and is gone with it. A database's connection may be another's before and after, where
-/// a pooler hands them round between transactions, so neither what a
-/// connection is opened with nor a setting of its session would do. With
-/// nothing to wait for it is `sql` as it is.
+/// statements of one request are, and is gone with it. A database's
+/// connection may be another's before and after, where a pooler hands them
+/// round between transactions, so neither what a connection is opened with
+/// nor a setting of its session would do. With nothing to wait for it is
+/// `sql` as it is.
 fn bounded(sql: &str, lock_wait: Duration) -> String {
     match lock_wait.is_zero() {
         true => sql.to_string(),
@@ -444,12 +445,29 @@ async fn answered<T>(within: Duration, asked: impl std::future::Future<Output = 
     }
 }
 
+/// A connection to the catalog's database, and when it last gave an answer.
+struct Connection {
+    client: Client,
+    heard: Mutex<Option<std::time::Instant>>,
+}
+
+impl std::ops::Deref for Connection {
+    type Target = Client;
+
+    fn deref(&self) -> &Client {
+        &self.client
+    }
+}
+
 /// The connection as a catalog asks it: each answer within its time, and
-/// the connection let go when one is not, so that the next to ask makes
-/// another and does not wait on this one.
+/// the connection let go when none came to anybody meanwhile, so that the
+/// next to ask makes another and does not wait on this one. One that answers
+/// others is kept: what was asked waits behind theirs, as those of several
+/// tables do while all of them are locked, and would be left there with each
+/// connection let go of.
 struct Asked<'a> {
-    client: Arc<Client>,
-    slot: &'a RwLock<Option<Arc<Client>>>,
+    client: Arc<Connection>,
+    slot: &'a RwLock<Option<Arc<Connection>>>,
     lock_wait: Duration,
 }
 
@@ -476,9 +494,12 @@ impl Asked<'_> {
     async fn ask(&self, sql: &str, values: &[Value<'_>]) -> Result<(Vec<Row>, u64)> {
         // What cannot be written is not sent, and a swap of it was not made.
         let sql = bounded(&written(sql, values).context(NotSent)?, self.lock_wait);
-        let within = answers_within(self.lock_wait);
+        let (within, sent) = (answers_within(self.lock_wait), std::time::Instant::now());
         let answer = answered(within, self.client.simple_query(&sql)).await;
-        if answer.as_ref().is_err_and(|err| err.is::<Away>()) {
+        let silent = answer.as_ref().is_err_and(|err| err.is::<Away>());
+        if !silent {
+            *self.client.heard.lock().expect("the last answer") = Some(std::time::Instant::now());
+        } else if self.client.heard.lock().expect("the last answer").is_none_or(|heard| heard < sent) {
             let mut slot = self.slot.write().await;
             // Unless another has taken its place already.
             if slot.as_ref().is_some_and(|held| Arc::ptr_eq(held, &self.client)) {
@@ -762,7 +783,7 @@ impl Catalog {
         Ok(NAMED.get_or_init(|| Some(Catalog::postgres_waiting(&url, lock_wait))).clone())
     }
 
-    async fn client<'a>(&self, url: &str, slot: &'a RwLock<Option<Arc<Client>>>, lock_wait: Duration) -> Result<Asked<'a>> {
+    async fn client<'a>(&self, url: &str, slot: &'a RwLock<Option<Arc<Connection>>>, lock_wait: Duration) -> Result<Asked<'a>> {
         if let Some(client) = slot.read().await.as_ref().filter(|client| !client.is_closed()) {
             return Ok(Asked { client: client.clone(), slot, lock_wait });
         }
@@ -803,7 +824,7 @@ impl Catalog {
                     answered(within, client.batch_execute(&create)).await.map_err(|_| first).context("make the catalog's tables")?;
                 }
             }
-            anyhow::Ok(Arc::new(client))
+            anyhow::Ok(Arc::new(Connection { client, heard: Default::default() }))
         };
         match made.await {
             Ok(client) => {
@@ -1555,6 +1576,45 @@ pub(crate) mod tests {
         assert_eq!(waits.get::<_, i64>(0), 0);
         holds.batch_execute("ROLLBACK").await.unwrap();
         assert!(catalog.swap(&table, Some("a"), "b").await.unwrap());
+        drop_database(url, &own).await;
+    }
+
+    /// In a real database, while all of it is locked: of three who ask on the
+    /// one connection each waits behind the one before, and the third for
+    /// longer than its answer is awaited. It is told so, and the connection,
+    /// which answered the others, is kept: what is left on it is ended there
+    /// in its turn, and nothing is left with a connection that nobody has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connection_that_answers_others_is_kept_where_one_waited_in_vain() {
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let (url, own) = (url.trim(), own_database(url.trim()).await);
+        let catalog = Catalog::postgres(&own);
+        let table = fresh("queued");
+        assert!(catalog.swap(&table, None, "a").await.unwrap());
+        let Kept::Postgres { client: slot, .. } = &catalog.kept else { unreachable!() };
+        let connection = slot.read().await.clone().unwrap();
+        let (locks, looker) = (crate::iceberg::tests::session(&own).await, crate::iceberg::tests::session(&own).await);
+        let mut mine: Vec<i32> = Vec::new();
+        for session in [&locks, &looker] {
+            mine.push(session.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0));
+        }
+        let others = || async { looker.query_one("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> ALL($1)", &[&mine]).await.unwrap().get::<_, i64>(0) };
+        locks.batch_execute("BEGIN; LOCK TABLE iceberg_tables IN ACCESS EXCLUSIVE MODE").await.unwrap();
+        let begun = std::time::Instant::now();
+        let ask = || async {
+            let err = catalog.current(&table).await.unwrap_err();
+            (waited_out(&err), away(&err), begun.elapsed().as_millis() as u64)
+        };
+        let (one, two, three) = tokio::join!(ask(), ask(), ask());
+        let mut told = [one, two, three];
+        told.sort_by_key(|(.., at)| *at);
+        assert_eq!(told.map(|(waited_out, away, _)| (waited_out, away)), [(true, true), (true, true), (false, true)], "{told:?}");
+        assert!(told[2].2 < (ANSWER_WITHIN + Duration::from_millis(500)).as_millis() as u64, "{told:?}");
+        assert_eq!(others().await, 1);
+        assert!(slot.read().await.as_ref().is_some_and(|held| Arc::ptr_eq(held, &connection)));
+        locks.batch_execute("ROLLBACK").await.unwrap();
+        assert_eq!(catalog.current(&table).await.unwrap().as_deref(), Some("a"));
+        assert_eq!(others().await, 1);
         drop_database(url, &own).await;
     }
 
