@@ -1261,6 +1261,20 @@ impl Catalog {
         }
     }
 
+    /// The name of a table that the catalog has at `place`, where that is
+    /// another than `table`.
+    pub async fn another_at(&self, table: &TableName, place: &str) -> Result<Option<TableName>> {
+        let place = place.trim_end_matches('/');
+        for namespace in self.namespaces().await? {
+            for (other, at) in self.tables(&namespace).await? {
+                if other != *table && location_of(&at).is_some_and(|at| at.trim_end_matches('/') == place) {
+                    return Ok(Some(other));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Every table the catalog keeps, by namespace and then by name.
     pub async fn every_table(&self) -> Result<Vec<TableName>> {
         match &self.kept {
@@ -1923,6 +1937,35 @@ pub enum CatalogAction {
     },
 }
 
+/// Have `catalog` name the newest version of the table that is kept by the
+/// names in the directory of `store`, under a name as a catalog's have.
+async fn register(catalog: &Catalog, table: &TableName, store: Store) -> Result<serde_json::Value> {
+    // The table as its directory has it, whatever the catalog says.
+    let store = Store { pointer: None, ..store };
+    let Some(newest) = crate::iceberg::versions_to_the_newest(&store).await?.last().copied() else { bail!("{} holds no table kept by its own directory", store.url) };
+    if catalog.current(table).await?.is_some() {
+        bail!("the catalog at {} has a table {table} already", catalog.place());
+    }
+    if let Some(other) = catalog.another_at(table, &store.url).await? {
+        bail!("the catalog at {} has the table at {} as {other}: one table is not kept under two names", catalog.place(), store.url);
+    }
+    // In a catalog once, it has gone on there, and the names in its directory
+    // stand where they stood then.
+    if let Some(later) = crate::iceberg::newest_of_a_catalog(&store).await?.filter(|later| *later > newest) {
+        bail!("the table at {} was kept in a catalog since, up to version {later}, and the names in its own directory say version {newest}: siglake catalog point puts it back", store.url);
+    }
+    let from = store.key(&format!("metadata/v{newest}.metadata.json"));
+    let document = store.store.get(&from).await.with_context(|| format!("get {from}"))?.bytes().await?;
+    let relative = metadata_name(newest);
+    store.store.put(&store.key(&relative), document.into()).await.with_context(|| format!("put {relative}"))?;
+    let location = store.url_for(&relative);
+    if !catalog.swap(table, None, &location).await? {
+        let _ = store.store.delete(&store.key(&relative)).await;
+        bail!("the catalog at {} has a table {table} already", catalog.place());
+    }
+    Ok(json!({"table": table.to_string(), "metadata_location": location, "version": newest}))
+}
+
 /// Have `catalog` name the metadata file at `location` for `table`, and say
 /// what it named before.
 pub(crate) async fn point(catalog: &Arc<Catalog>, table: &TableName, location: &str, region: &str) -> Result<serde_json::Value> {
@@ -1939,12 +1982,8 @@ pub(crate) async fn point(catalog: &Arc<Catalog>, table: &TableName, location: &
     let Some(store) = Store::open(&sink, region)? else { bail!("give the location of a metadata file, not null") };
     let store = store.in_catalog(catalog.clone(), table.clone());
     // Two tables at one place would delete each other's files.
-    for namespace in catalog.namespaces().await? {
-        for (other, at) in catalog.tables(&namespace).await? {
-            if other != *table && location_of(&at) == Some(place) {
-                bail!("the catalog at {} has the table at {place} as {other}: one table is not kept under two names", catalog.place());
-            }
-        }
+    if let Some(other) = catalog.another_at(table, place).await? {
+        bail!("the catalog at {} has the table at {place} as {other}: one table is not kept under two names", catalog.place());
     }
     let was = catalog.current(table).await?;
     if let Some(was) = was.as_deref().filter(|was| location_of(was) != Some(place)) {
@@ -1980,26 +2019,11 @@ pub fn run_catalog(args: CatalogArgs) -> Result<()> {
             }
             CatalogAction::Register { sink, region, name } => {
                 let Some(store) = Store::open(&sink, &region)? else { bail!("give the table's location, not null") };
-                // The table as its directory has it, whatever the catalog says.
-                let store = Store { pointer: None, ..store };
                 let table = match name {
                     Some(name) => TableName::parse(&name)?,
                     None => TableName::of_location(&store.url)?,
                 };
-                let Some(newest) = crate::iceberg::versions_to_the_newest(&store).await?.last().copied() else { bail!("{} holds no table kept by its own directory", store.url) };
-                if catalog.current(&table).await?.is_some() {
-                    bail!("the catalog at {} has a table {table} already", catalog.place());
-                }
-                let from = store.key(&format!("metadata/v{newest}.metadata.json"));
-                let document = store.store.get(&from).await.with_context(|| format!("get {from}"))?.bytes().await?;
-                let relative = metadata_name(newest);
-                store.store.put(&store.key(&relative), document.into()).await.with_context(|| format!("put {relative}"))?;
-                let location = store.url_for(&relative);
-                if !catalog.swap(&table, None, &location).await? {
-                    let _ = store.store.delete(&store.key(&relative)).await;
-                    bail!("the catalog at {} has a table {table} already", catalog.place());
-                }
-                println!("{}", json!({"table": table.to_string(), "metadata_location": location, "version": newest}));
+                println!("{}", register(&catalog, &table, store).await?);
             }
             CatalogAction::Point { name, metadata_location, region } => {
                 println!("{}", point(&catalog, &TableName::parse(&name)?, &metadata_location, &region).await?);
@@ -2036,6 +2060,44 @@ pub(crate) mod tests {
         assert_eq!(location_of("file:///data/t/metadata/v3.metadata.json"), Some("file:///data/t"));
         assert_eq!(location_of("s3://bucket/root/acme/logs/00012.metadata.json"), None);
         assert_eq!(location_of("s3://bucket/metadata/old/00012.metadata.json"), None);
+    }
+
+    /// A table kept by the names in its own directory is put into a catalog
+    /// once. Its directory goes on naming the version it had then, and once
+    /// the table has gone on in the catalog and has been taken out of it,
+    /// that one is not put back for the newest; nor is the table put there
+    /// under a second name.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_table_that_went_on_in_a_catalog_is_not_registered_as_it_was() {
+        use crate::iceberg::{read_snapshot, tests::{all_under, there}, Table, TableOptions};
+        let dir = std::env::temp_dir().join(format!("siglake-catalog-register-{}", uuid::Uuid::now_v7().simple()));
+        let catalog = Catalog::for_tests();
+        let [name, second] = ["r", "s"].map(|of| TableName { namespace: "tests".to_string(), table: format!("{of}_{}", uuid::Uuid::now_v7().simple()) });
+        let own = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(own.clone(), TableOptions::default()).await.unwrap();
+        table.append(&[there(&own, "f1", 7).await], None).await.unwrap();
+        assert_eq!(register(&catalog, &name, own.clone()).await.unwrap()["version"], json!(2));
+        // Taken out again with nothing committed since, it is put there as before.
+        assert!(catalog.forget(&name).await.unwrap());
+        assert_eq!(register(&catalog, &name, own.clone()).await.unwrap()["version"], json!(2));
+
+        let store = own.clone().in_catalog(catalog.clone(), name.clone());
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        table.append(&[there(&own, "f2", 5).await], None).await.unwrap();
+        let (at, before) = (catalog.current(&name).await.unwrap().unwrap(), all_under(&dir));
+        let said = format!("{:#}", register(&catalog, &second, own.clone()).await.unwrap_err());
+        assert!(said.contains(&format!("has the table at {} as {name}: one table is not kept under two names", own.url)), "{said}");
+        assert!(catalog.forget(&name).await.unwrap());
+        for name in [&name, &second] {
+            let said = format!("{:#}", register(&catalog, name, own.clone()).await.unwrap_err());
+            assert!(said.contains("was kept in a catalog since, up to version 3, and the names in its own directory say version 2: siglake catalog point puts it back"), "{said}");
+            assert!(catalog.current(name).await.unwrap().is_none());
+        }
+        assert!(all_under(&dir) == before);
+        point(&catalog, &name, &at, "us-west-2").await.unwrap();
+        assert_eq!(read_snapshot(&store, crate::batch::Shape::Otel).await.unwrap().unwrap().rows, 120);
+        assert!(catalog.forget(&name).await.unwrap());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// `siglake catalog point`: a catalog is told to name a version of a

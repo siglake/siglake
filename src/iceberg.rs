@@ -5747,6 +5747,12 @@ async fn lies_there(store: &Store) -> Result<Lies> {
     if pointer.current().await?.is_some() {
         return Ok(Lies::Made);
     }
+    // Two tables at one place delete each other's files, whoever says that
+    // the second is to be made.
+    if let Some(other) = pointer.catalog.another_at(&pointer.table, &store.url).await? {
+        let (catalog, table) = (pointer.catalog.place(), &pointer.table);
+        bail!("the catalog at {catalog} has the table at {} as {other}: no table {table} is made over it, with --make-over-old-files or without. To give it this name, kill every program that writes it (SIGKILL) and then: siglake catalog where {other}; siglake catalog forget {other}; siglake catalog point {table} and the metadata_location that the first of them said", store.url);
+    }
     let newest = Some(newest_whole(store, files, None).await?.newest());
     Ok(Lies::Old(NotInCatalog { catalog: pointer.catalog.place(), table: pointer.table.to_string(), url: store.url.clone(), held: None, newest }, lists))
 }
@@ -5792,6 +5798,12 @@ pub(crate) async fn whole_at(store: &Store, relative: &str) -> Result<u64> {
         bail!("version {version} of the table at {} is not whole: files that it names and that are not in the store: {}{}", store.url, named.len().max(1), first.map_or(String::new(), |first| format!(", {first} among them")));
     }
     Ok(state.total("total-records"))
+}
+
+/// The highest version that the names of a catalog's metadata files have at
+/// the store's place.
+pub(crate) async fn newest_of_a_catalog(store: &Store) -> Result<Option<u64>> {
+    Ok(metadata_files(store).await?.0.iter().filter(|name| !name.starts_with('v')).filter_map(|name| crate::catalog::version_of(name)).max())
 }
 
 /// Take away the lists of files that a table of a catalog has under the
@@ -9383,6 +9395,34 @@ pub(crate) mod tests {
         // Nor are its files another's to be deleted, where its row went while upkeep looked over the store.
         assert!(anothers_files(&store, Vec::new()).await.unwrap_err().is::<NotInCatalog>());
         assert!(all_under(&dir) == before && catalog.current(&name).await.unwrap().is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Where the catalog has the table that lies at a place, under another
+    /// name, none of this name is made there, whoever says that one is to be
+    /// made over old files: each of two would have the other's files
+    /// deleted. How the name is changed is said.
+    #[tokio::test(flavor = "current_thread")]
+    async fn no_table_is_made_over_one_that_its_catalog_has_under_another_name() {
+        let (dir, store, catalog, name, mut table) = of_three_commits().await;
+        let at = catalog.current(&name).await.unwrap().unwrap();
+        let another = crate::catalog::TableName { namespace: "others".to_string(), table: format!("t_{}", uuid::Uuid::now_v7().simple()) };
+        let renamed = Store { pointer: None, ..store.clone() }.in_catalog(catalog.clone(), another.clone());
+        let before = all_under(&dir);
+        for over_old in [false, true] {
+            let said = format!("{:#}", Table::open_or_create(renamed.clone(), TableOptions { over_old, ..TableOptions::default() }).await.err().expect("made"));
+            for part in [format!("has the table at {} as {name}: no table {another} is made over it, with --make-over-old-files or without", store.url), format!("siglake catalog forget {name}; siglake catalog point {another} ")] {
+                assert!(said.contains(&part), "{part:?} is not in {said:?}");
+            }
+        }
+        assert!(all_under(&dir) == before && catalog.current(&another).await.unwrap().is_none());
+        table.append(&[there(&store, "f4", 1).await], None).await.unwrap();
+        // As it says.
+        let at = [at, catalog.current(&name).await.unwrap().unwrap()];
+        assert!(catalog.forget(&name).await.unwrap());
+        crate::catalog::point(&catalog, &another, &at[1], "us-west-2").await.unwrap();
+        assert_eq!(Table::open_or_create(renamed, TableOptions::default()).await.unwrap().total_rows(), 160);
+        assert!(catalog.forget(&another).await.unwrap());
         std::fs::remove_dir_all(&dir).ok();
     }
 
