@@ -483,7 +483,8 @@ fn named(newest: &VersionRefs, cutoff_ms: i64, assume_expired: bool) -> HashSet<
 /// the look for files no version names. That the table may still name its
 /// snapshot holds nothing up, since nobody can read that.
 ///
-/// Not so one that put rows in. The writer of those had no log and put the
+/// Not so one that put rows in. The writer of those had no log, or was of
+/// 1.0.0 or 1.0.1, which knew a commit by its snapshot alone, and put the
 /// same files in the table a second time, which may have left it in between
 /// and be named again by a version that is kept. Nor the newest, by which
 /// all else is held.
@@ -547,7 +548,7 @@ async fn retire_by(store: &Store, shape: Shape, keep: Duration, dry_run: bool, r
                 break;
             }
             if !next.exchanged {
-                bail!("version {} of {} names objects that are not in the store, its manifest list among them, and is not gone past: it added {} rows, whose files a writer without a log may have put in the table a second time since", next.version, store.url, next.added_rows);
+                bail!("version {} of {} names objects that are not in the store, its manifest list among them, and is not gone past: it added {} rows, and their writer may have put the same files in the table a second time since", next.version, store.url, next.added_rows);
             }
             unlisted.push(next);
             continue;

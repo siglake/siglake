@@ -10666,12 +10666,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// Rows that a writer without a log committed, and whose version has lost
-    /// its list, were put in the table a second time by that writer, of the
-    /// same file. That may have left the table in between, and a version that
-    /// is kept may name it again. Upkeep does not go past such a version: it
-    /// stops there, as it always has, says what is so, and deletes nothing
-    /// that a version it keeps names.
+    /// Rows whose version has lost its list were put in the table a second
+    /// time, of the same file, by the writer that committed them: one without
+    /// a log, or one of 1.0.0 or 1.0.1, which knew a commit by its snapshot
+    /// alone. That file may have left the table in between, and a version
+    /// that is kept may name it again. Upkeep does not go past such a
+    /// version: it stops there, as it always has, says what is so, and
+    /// deletes nothing that a version it keeps names.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn upkeep_does_not_go_past_rows_that_may_be_in_the_table_a_second_time() {
         for its_files in [false, true] {
@@ -10899,7 +10900,12 @@ pub(crate) mod tests {
                     let its: Vec<u64> = all.iter().filter(|refs| refs.manifest_list.as_ref() == Some(&list)).map(|refs| refs.version).collect();
                     if what == "rows again" {
                         // The file that its commit added, which the version
-                        // right before it does not name.
+                        // right before it does not name. Where that one has
+                        // left, this is the oldest. Upkeep takes the oldest
+                        // away like any other, rows or not, since a look
+                        // that was cut short leaves a sound table so: what
+                        // was put in again could go with it, as it always
+                        // could, and none is drawn.
                         let before: BTreeSet<String> = match all.iter().find(|refs| refs.version + 1 == its[0]) {
                             Some(refs) => names_of(&store, refs.version).await,
                             None => continue,
