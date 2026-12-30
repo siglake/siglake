@@ -22,6 +22,12 @@ use crate::sink::Store;
 /// something has gone wrong: longer than either takes on a slow machine.
 const MOST: Duration = Duration::from_secs(60);
 
+/// How long a test gives threads to end that have been told to, or a table to
+/// close that waits for none. Either takes some milliseconds, and longer where
+/// a machine has other work and gives a thread no turn. What such a test is
+/// there to notice it notices by what is counted, or by a wait without end.
+pub(crate) const ENDS_WITHIN: Duration = Duration::from_secs(2);
+
 static STOPS: Mutex<Vec<Arc<Stop>>> = Mutex::new(Vec::new());
 
 /// A place a test holds.

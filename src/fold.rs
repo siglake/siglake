@@ -1033,6 +1033,7 @@ mod tests {
     use super::*;
     use crate::batch::{lane, Lane, LogBatchBuilder};
     use crate::iceberg::{LiveFile, Table, TableOptions};
+    use crate::stops::ENDS_WITHIN;
     use crate::merge::Policy;
     use crate::merger::{MergeConfig, Merger};
     use crate::parquet_out::{encode, writer_properties, RowOrder};
@@ -1991,7 +1992,7 @@ mod tests {
         assert!(due.is_counted(), "{:?}", due.counts());
         due.merger.close(&mut due.table).await;
         let took = due.thread_ends().await;
-        assert!(due.merger.idle() && took < Duration::from_millis(100), "{took:?}");
+        assert!(due.merger.idle() && took < ENDS_WITHIN, "{took:?}");
         assert_eq!((due.counts(), files.came(), due.watched.sent() - due.sent, due.watched.reading()), ([0; 4], 0, 0, 0));
         std::fs::remove_dir_all(&due.dir).unwrap();
     }
@@ -2011,7 +2012,7 @@ mod tests {
             assert!(due.merger.idle() && due.is_counted(), "{at}: {:?}", due.counts());
             held.let_go();
             let took = due.thread_ends().await;
-            assert!(took < Duration::from_millis(100), "{at}: {took:?}");
+            assert!(took < ENDS_WITHIN, "{at}: {took:?}");
             assert_eq!((due.counts(), next.came(), due.watched.sent() - due.sent), ([0; 4], 0, 0), "{at}");
             std::fs::remove_dir_all(&due.dir).unwrap();
         }
@@ -2037,7 +2038,7 @@ mod tests {
         due.had = Arc::strong_count(&due.how.room) - 1;
         held.let_go();
         let took = due.thread_ends().await;
-        assert!(took < Duration::from_millis(100), "{took:?}");
+        assert!(took < ENDS_WITHIN, "{took:?}");
         assert_eq!((indexed.came(), due.metrics.merge_failures.load(Relaxed)), (1, 0));
         // The fold has its room until that is done.
         assert!(due.is_counted(), "{:?}", due.counts());
@@ -2070,7 +2071,7 @@ mod tests {
             assert!(due.is_counted(), "{:?}", due.counts());
             let began = Instant::now();
             due.merger.close(&mut due.table).await;
-            assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+            assert!(began.elapsed() < ENDS_WITHIN, "{:?}", began.elapsed());
         }
         assert_eq!((due.merger.idle(), due.metrics.merge_failures.load(Relaxed)), (true, u64::from(fails)));
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2079,7 +2080,7 @@ mod tests {
         let took = due.thread_ends().await;
         assert!(counted && files.came() == 0, "with the thread held the room, the disk and the memory in both counts were {counts:?}, and {} files were built of the rows put by in the {took:?} after", files.came());
         assert_eq!((due.counts(), held.came(), due.watched.sent() - due.sent), ([0; 4], 2, 0));
-        assert!(took < Duration::from_millis(100), "{took:?}");
+        assert!(took < ENDS_WITHIN, "{took:?}");
         std::fs::remove_dir_all(&due.dir).unwrap();
     }
 

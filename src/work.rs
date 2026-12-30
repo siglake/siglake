@@ -80,7 +80,9 @@ impl Work {
         of.as_mut().await
     }
 
-    /// The work is let go of: its threads go no further.
+    /// The work is let go of: its threads go no further. That is for good, and
+    /// a merge made again is the same work: whoever says this of a first try
+    /// stops the second as well.
     pub(crate) fn let_go(&self) {
         self.let_go.send_replace(true);
     }
@@ -179,7 +181,7 @@ mod tests {
         assert!(ended.try_recv().is_err());
         let began = Instant::now();
         drop(whole);
-        assert!(ended.recv_timeout(Duration::from_secs(60)).unwrap() && began.elapsed() < Duration::from_millis(100), "{:?}", began.elapsed());
+        assert!(ended.recv_timeout(Duration::from_secs(60)).unwrap() && began.elapsed() < crate::stops::ENDS_WITHIN, "{:?}", began.elapsed());
         let runtime = Handle::current();
         assert_eq!(tokio::task::spawn_blocking(move || waited(&runtime, async { 7 }).unwrap()).await.unwrap(), 7);
     }

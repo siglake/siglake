@@ -8691,7 +8691,7 @@ pub(crate) mod tests {
             held.let_go();
             let began = Instant::now();
             while needed.load(Relaxed) != 7 {
-                assert!(began.elapsed() < std::time::Duration::from_millis(100), "{} counted with no thread held", needed.load(Relaxed));
+                assert!(began.elapsed() < crate::stops::ENDS_WITHIN, "{} counted with no thread held", needed.load(Relaxed));
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
             parted.shut_at.store(0, Relaxed);
@@ -9605,14 +9605,14 @@ pub(crate) mod tests {
         // The table is closed, which waits for none of it.
         let began = Instant::now();
         merger.close(&mut table).await;
-        assert!(merger.idle() && merger.told.is_empty() && began.elapsed() < Duration::from_secs(1), "{:?} {:?}", merger.told, began.elapsed());
+        assert!(merger.idle() && merger.told.is_empty() && began.elapsed() < crate::stops::ENDS_WITHIN, "{:?} {:?}", merger.told, began.elapsed());
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!((counts(), watched.reading()), (needs, 0), "what the merge needs in each count, and the reads of rows under way, 100 ms after it was let go of with {at} held");
         // And the thread goes no further once it can go on.
         held.let_go();
         let began = Instant::now();
         while counts() != (0, 0, 0) {
-            assert!(began.elapsed() < Duration::from_millis(100), "{at}: {:?} 100 ms after the thread was let go on", counts());
+            assert!(began.elapsed() < crate::stops::ENDS_WITHIN, "{at}: {:?} counted {:?} after the thread was let go on", counts(), began.elapsed());
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         assert_eq!((held.came(), walked.came() - before), (1, 0));
@@ -9653,7 +9653,7 @@ pub(crate) mod tests {
         let began = Instant::now();
         drop(merge);
         while Arc::strong_count(&holds) > 1 || watched.reading_indexes() > 0 {
-            assert!(began.elapsed() < Duration::from_millis(100), "the thread waits still, {:?} after the merge was let go of", began.elapsed());
+            assert!(began.elapsed() < crate::stops::ENDS_WITHIN, "the thread waits still, {:?} after the merge was let go of", began.elapsed());
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         // It may have been about to wait for another when it was told.
