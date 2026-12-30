@@ -5111,10 +5111,13 @@ What the line can say, and what to do:
   siglake catalog point <namespace.table> <metadata file>
   ```
 
-  It first sees that the version is whole. (Where it ends with `Error: delete
-  …` the catalog names the version already, and a list of files could not be
-  deleted: run the same command again.) Then start every reader of the table
-  again as well.
+  It first sees that the version is whole. (Where it ends with `Error: delete …`
+  the catalog names the version already, and a list of files could not be
+  deleted. Programs that waited go on from there within seconds, and the same
+  command would take back what they have committed since. So stop every server
+  and compactor of the table, ask `siglake catalog where <namespace.table>`, and
+  run the command again with the file that it prints.) Then start every reader
+  of the table again as well.
 
   For a new table in the old one's place, first end every server and compactor
   that has had the old one, and start none of them before the new one is made,
