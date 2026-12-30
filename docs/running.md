@@ -5320,7 +5320,9 @@ What the line can say, and what to do:
   nothing, and ends with the line that names the newest version and the command.
   **Start no server between the two**, above all none that still has
   `--make-over-old-files` in its settings, which makes the table anew as well.
-  After the command start the servers, the compactors and every reader again.
+  (Where the command ends with `Error: delete …`, do not run it again as it is:
+  "No row", above, says what to do first.) After it start the servers, the
+  compactors and every reader again.
 - **Under another name.** Where the line says that the catalog has the place
   under another name, give the program that name (`--catalog-table`, or
   `SIGLAKE_CATALOG_TABLE`). Or change the name in the catalog, which is the one
@@ -7078,8 +7080,8 @@ that keeps the table, then the other writers, and with them every job that runs
   version kept, and the others as they come to that age. (A version is kept for
   32 minutes after the next one is made, `--upkeep-keep-secs`.) After it those
   rows cannot be had back: `siglake catalog point` refuses the version that had
-  them, which `is not in the store` or `is not whole`. It was seen in a run,
-  with shorter times than these.
+  them, which `is not in the store` or `is not whole`. (The first was seen in a
+  run, with shorter times than these.)
 
   Where a release before 1.0.5 has made a table anew over an old one, upkeep
   says once the setting is out, or up to a day after the move where nothing was
