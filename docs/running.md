@@ -6904,11 +6904,21 @@ Then move the program that runs the table's upkeep, the compactor or the server
 that keeps the table, then the other writers, and with them every job that runs
 `siglake upkeep`. Readers can be moved at any time. And after it:
 
-- Where `--upkeep-orphan-secs 0` was set as 1.0.4 advised, take it out again.
+- Where `--upkeep-orphan-secs 0` was set as 1.0.4 advised, take it out only once
+  every table has been seen to hold its rows: step 3 of [the steps by
+  hand](#by-hand-and-where-a-release-before-105-was-at-work) says how to see
+  whether one was put back. Of a table that was put back to an earlier version
+  and written on from there, upkeep cannot tell the files that only the lost
+  versions name from what failed tries have left. It deletes them, and says
+  nothing of it: at its next look those that are more than a day older than the
+  oldest version kept, and the others as they come to that age. Those rows
+  cannot be had back after it.
+
   Where a release before 1.0.5 has made a table anew over an old one, upkeep
-  says then, or up to a day after the move where nothing was set, that `the
-  files of another table lie at …`, and fails at each look until you have
-  chosen one of the two: "The files of another table" in the same section. Do
+  says once the setting is out, or up to a day after the move where nothing was
+  set, that `the files of another table lie at …`, and fails at each look until
+  you have chosen one of the two: "The files of another table" under [When the
+  catalog's database is put back](#when-the-catalogs-database-is-put-back). Do
   not run `siglake upkeep` with `--orphan-secs 0` to have it over with: for that
   command 0 is no age at all, and not "never" as for the servers' setting.
 - A `lock_timeout` that was given to the programs' role for 1.0.4 can stay or
