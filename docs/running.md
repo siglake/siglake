@@ -4976,7 +4976,9 @@ meanwhile. So a table's row that another session holds stops that table's
 commits for as long as it is held, and leaves nothing behind that is made later.
 The commits of the other tables go on: one that waits is sent over a connection
 of its own. A program has at most four connections to the database, where that
-answers. (With `SIGLAKE_CATALOG_LOCK_SECS` at 0, below, neither is so.)
+answers. (All this is at the default. With `SIGLAKE_CATALOG_LOCK_SECS` at 0,
+below, nothing ends the statement, the other tables wait too, and the
+connections are more.)
 
 - While the row is held the log says `commit of metadata version … has failed
   for … s, and is still tried`, once a minute, with `another session of the
@@ -5097,13 +5099,14 @@ That no program says a line does not mean that no table was put back: a program
 asks only when it next commits to the table or looks it over, and a second
 server may not know of the later version. So where the database was put back,
 look at each table also while its programs run: read which version the list
-`metadata/current.files.json.zst` is of, and only then ask `siglake catalog
-where`. If the list is of a higher version than `where` prints, the catalog
-names an earlier version than was made, and `siglake upkeep`, run as below, is
-refused and has the line. If it is not, a program may have written the list over
-since: steps 2 and 3 by hand, below, tell. (Asked the other way round, a commit
-in between looks like a table that was put back, and a metadata file of a higher
-number alone can be a commit under way.)
+`metadata/current.files.json.zst` is of (`zstd -dc` shows it, under `version`),
+and only then ask `siglake catalog where`. If the list is of a higher version
+than `where` prints, the catalog names an earlier version than was made, and
+`siglake upkeep`, run as below, is refused and has the line. If it is not, a
+program may have written the list over since: steps 2 and 3 by hand, below,
+tell. (Asked the other way round, a commit in between looks like a table that
+was put back, and a metadata file of a higher number alone can be a commit under
+way.)
 
 **Where no program of the table is at work, start none in order to look.** Ask
 first what the catalog names, with `siglake catalog where <namespace.table>`:
@@ -5367,9 +5370,10 @@ table took the new one without a start. Rows left in a log went into the new
 table. After `Error: delete …` the same `siglake catalog point` a second time
 took 2 of 17 rows out of the table again, and once the server had been started
 anew no line said so; with the file that `where` printed all 17 were there. Not
-tried: a server without a log beside a table that was made anew, a table that a
-release before 1.0.5 made anew beside a program of this one, a table in a
-bucket, and a database that was in truth restored or failed over.
+tried: a server without a log, a killed server that is started again before the
+command was run, a table that a release before 1.0.5 made anew beside a program
+of this one, a table in a bucket, and a database that was in truth restored or
+failed over.
 
 ### By hand, and where a release before 1.0.5 was at work
 
@@ -7069,9 +7073,9 @@ that keeps the table, then the other writers, and with them every job that runs
   start at the default, those go that are more than a day older than the oldest
   version kept, and the others as they come to that age. (A version is kept for
   32 minutes after the next one is made, `--upkeep-keep-secs`.) After it those
-  rows cannot be had back: `siglake catalog point` says of the version that had
-  them that it `is not in the store`. It was seen in a run, with shorter times
-  than these.
+  rows cannot be had back: `siglake catalog point` refuses the version that had
+  them, which `is not in the store` or `is not whole`. It was seen in a run,
+  with shorter times than these.
 
   Where a release before 1.0.5 has made a table anew over an old one, upkeep
   says once the setting is out, or up to a day after the move where nothing was
