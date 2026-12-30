@@ -4469,9 +4469,9 @@
   {
     "name": "of-two-that-make-the-tables-at-once-one-has-failed",
     "file": "src/catalog.rs",
-    "by": "core: the_first_to_claim_make_the_tables_and_all_of_them_have_what_they_claim",
-    "old": "client.execute(table, &[]).await.map_err(|_| with_the_right(first, name))?;",
-    "new": "return Err(with_the_right(first, name));"
+    "by": "core: a_table_that_is_said_to_be_there_and_is_not_found_is_asked_for_again",
+    "old": "if !there || pause > LONGEST_PAUSE {",
+    "new": "if !there || pause > std::time::Duration::ZERO {"
   },
   {
     "name": "a-renewal-claims-what-another-has-taken",
@@ -4584,5 +4584,12 @@
     "by": "core: claims_stand_for_as_long_as_they_are_renewed_whatever_their_holder_does",
     "old": "(self.lease / 4).min(STANDS)",
     "new": "(self.lease / 4)"
+  },
+  {
+    "name": "a-table-that-is-said-to-be-there-is-asked-for-once-more-and-no-more",
+    "file": "src/catalog.rs",
+    "by": "core: a_table_that_is_said_to_be_there_and_is_not_found_is_asked_for_again",
+    "old": "if !there || pause > LONGEST_PAUSE {",
+    "new": "if !there || pause > std::time::Duration::from_millis(10) {"
   }
 ]

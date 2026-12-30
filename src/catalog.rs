@@ -794,6 +794,10 @@ const READY: u8 = 2;
 /// of commits that no plan sees any more or of a table that is gone.
 const LONG_AGO_MS: i64 = 24 * 3600 * 1000;
 
+/// The longest pause before one of those tables that is said to be there and
+/// is not found is made once more. Each is twice the one before it.
+const LONGEST_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The scheme by which compactors share a table's merges, which an ask
 /// names: one that knows another alone leaves the table to those that know
 /// this one.
@@ -1489,9 +1493,18 @@ impl Catalog {
             self.of_the_said(client.execute(&clear, &[Text(CATALOG_NAME), Number(LONG_AGO_MS)]).await, "DELETE FROM siglake_asks and siglake_claims what has run out long ago")?;
         } else {
             for (table, name) in [(ASKS, "CREATE TABLE siglake_asks"), (CLAIMS, "CREATE TABLE siglake_claims")] {
-                // Of two that make it at once one is told that it is there.
-                if let Err(first) = client.execute(table, &[]).await {
-                    client.execute(table, &[]).await.map_err(|_| with_the_right(first, name))?;
+                let mut pause = std::time::Duration::from_millis(10);
+                while let Err(err) = client.execute(table, &[]).await {
+                    // Of several that make it at once all but one are told
+                    // that it is there, which may be a moment before the
+                    // database finds it for them: tried again at once, they
+                    // are told so again.
+                    let there = code_of(&err).is_some_and(|code| [&SqlState::UNIQUE_VIOLATION, &SqlState::DUPLICATE_OBJECT, &SqlState::DUPLICATE_TABLE].contains(&code));
+                    if !there || pause > LONGEST_PAUSE {
+                        return Err(with_the_right(err, name));
+                    }
+                    tokio::time::sleep(pause).await;
+                    pause *= 2;
                 }
             }
         }
@@ -2845,6 +2858,33 @@ pub(crate) mod said {
             assert_eq!(here.held(&table).await, right);
             here.database.as_ref().unwrap().gone().await;
         }
+    }
+
+    /// Whoever is told that one of the two tables is there while the database
+    /// does not find it asks again, and not at once alone: that is so for a
+    /// moment of a table that another has just made. Here the name is that of
+    /// a type, and is taken for as long as the test wants it to be.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_table_that_is_said_to_be_there_and_is_not_found_is_asked_for_again() {
+        let Some(here) = Here::in_a_database().await else { return };
+        let database = here.database.as_ref().unwrap();
+        let (table, a) = (fresh("said"), Claimant::new("a"));
+        here.catalog.reached().await.unwrap();
+        database.own.batch_execute(&format!("CREATE TYPE {}.siglake_claims AS ENUM ()", database.schema)).await.unwrap();
+        database.sent.errors.lock().unwrap().clear();
+        let claim = tokio::spawn({
+            let (catalog, table, a) = (here.catalog.clone(), table.clone(), a.clone());
+            async move { catalog.claim(&table, &a, &task(&["m1"]), &[], MINUTE).await }
+        });
+        let began = std::time::Instant::now();
+        while database.sent.errors.lock().unwrap().len() < 3 {
+            assert!(began.elapsed() < ANSWER_WITHIN && !claim.is_finished(), "it is asked for again: {:?}", database.sent.errors.lock().unwrap());
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        database.own.batch_execute(&format!("DROP TYPE {}.siglake_claims", database.schema)).await.unwrap();
+        assert!(claim.await.unwrap().unwrap());
+        assert_eq!(here.held(&table).await, by(&a, &["m1"]));
+        database.gone().await;
     }
 
     /// The claims of one start, of whatever tables, are claimed again by one
