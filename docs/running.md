@@ -2807,10 +2807,11 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   [When the catalog is away](#when-the-catalog-is-away)).
 - **A catalog that names an earlier version** of a table than a program has:
   `siglake_tables_set_back` is how many of its tables are so now, and
-  `siglake_catalog_set_backs` how often it came to that. Nothing is committed
-  to them until it is over. Put an alert on the first: what to do is under
-  [When the catalog's database is put
-  back](#when-the-catalogs-database-is-put-back).
+  `siglake_catalog_set_backs` how often it came to that. Nothing is committed to
+  them until it is over. A table that was made anew while the program had the
+  old one is counted here too, and its line says that the catalog `names another
+  table under the name`. Put an alert on the first: what to do is under [When
+  the catalog's database is put back](#when-the-catalogs-database-is-put-back).
 - **A merge that names an index**: `siglake_merge_failures` that rises with
   `read the index …` or `the index … says that it holds the values of …` in
   the log, the same one at each try. What the store holds of that index is
@@ -5081,12 +5082,13 @@ and says what to do. Not every one can see it: "What is not seen", below, has
 the two that go on.
 
 Look at what a program of the table says: the line names the version that is
-there, with its rows, and has the command for the way back. **Run that command
-before anything is restarted**, but not where a new table was made in the old
-one's place since, on purpose: there it puts the old one back and leaves out
-every row of the new one ("No row", below). Where a table has more than one
-server, read "An earlier version" below before it: some of them may have to be
-killed first. A server names one table at a start, and the next is seen after
+there, with its rows, and has the command for the way back. (One that says that
+the catalog `names another table under the name` has none: see that point
+below.) **Run that command before anything is restarted**, but not where a new
+table was made in the old one's place since, on purpose: there it puts the old
+one back and leaves out every row of the new one. Where a table has more than
+one server, read "An earlier version" below before it: some of them may have to
+be killed first. A server names one table at a start, and the next is seen after
 it. `siglake_tables_set_back` counts the tables of a program that are so now.
 
 That no program says a line does not mean that no table was put back: a program
@@ -5148,14 +5150,16 @@ What the line can say, and what to do:
   For a new table in the old one's place, first end every server and compactor
   that has had the old one, and start none of them before the new one is made,
   but for the server whose start makes it. One that runs on with the old one
-  open takes nothing of the new one. It says that the catalog's database was put
-  back, and the command in that line would put the old table back and leave out
-  every row of the new one. (A server of several tables that has said `closed
-  the table …` of it since the last request for it has let go of it, and can run
-  on.) End one that was left running and start it again: it takes the new table
-  then, and what a server took meanwhile is in its log, where it has one, and
-  goes into the new table. (A server without a log that has rows does not end
-  when it is told to: it has to be killed, and those rows are lost.)
+  open takes nothing of the new one. It says that the catalog `names another
+  table under the name`. Where it cannot read which table that is, it says that
+  the catalog's database was put back, and the command in that line would put
+  the old table back and leave out every row of the new one. (A server of
+  several tables that has said `closed the table …` of it since the last request
+  for it has let go of it, and can run on.) End one that was left running and
+  start it again: it takes the new table then, and what a server took meanwhile
+  is in its log, where it has one, and goes into the new table. (A server
+  without a log that has rows does not end when it is told to: it has to be
+  killed, and those rows are lost.)
 
   Then run the `siglake create-table …` that the refusal names, with its
   `--shape`: without it a table of spans is made as one of logs. A server's own
@@ -5225,6 +5229,20 @@ What the line can say, and what to do:
   And one that was ended before it said that the table `is gone on with` may
   have forgotten the requests already. If the table is put forward after all,
   a request of before that is sent again has its rows in the table twice.
+- **Another table under the name.** The line says that the catalog `names
+  another table under the name …, which was made at …, after the one that this
+  program has`, with the version and the rows of the old one, and has no
+  command. The program had the old table and ran on while a new one was made in
+  its place. It commits nothing to the new one and deletes nothing. If the new
+  table is meant, end the program and start it again: it takes the new table
+  then, and what a server took meanwhile is in its log, where it has one, and
+  goes into the new table. (A server without a log that has rows does not end
+  when it is told to: it has to be killed, and those rows are lost.) If it is
+  not meant, as where the catalog had no row for the table and a server of a
+  release before 1.0.5, or one with `--make-over-old-files` left in its
+  settings, was started, start nothing again: go by the steps by hand below. The
+  old table's newest version is the one that the line names, or a later one that
+  was made by another program.
 - **An earlier version that upkeep has deleted**, one that another replaced more
   than 32 minutes before (`--upkeep-keep-secs`; up to ten more until upkeep
   looks): so it is with any nightly backup. A start says `the catalog names …
@@ -5285,14 +5303,12 @@ How far this was tried: with the programs themselves, one run for each case, on
 tables of a few rows on a disk of the machine, and the table's row set back or
 taken out by hand. A compactor and a server that ran on while a new table was
 made in the old one's place took nothing of it, in two minutes and in one, and
-took it once they were started again. The command in the compactor's line put
-the old table back, and the rows of the new one were out of it. A server that
-had closed the table took the new one without a start. Rows left in a log went
-into the new table. After `Error: delete …` the same `siglake catalog point` a
-second time took 2 of 17 rows out of the table again, and once the server had
-been started anew no line said so; with the file that `where` printed all 17
-were there. Not tried: a table in a bucket, and a database that was in truth
-restored or failed over.
+took it once they were started again. A server that had closed the table took
+the new one without a start. Rows left in a log went into the new table. After
+`Error: delete …` the same `siglake catalog point` a second time took 2 of 17
+rows out of the table again, and once the server had been started anew no line
+said so; with the file that `where` printed all 17 were there. Not tried: a
+table in a bucket, and a database that was in truth restored or failed over.
 
 ### By hand, and where a release before 1.0.5 was at work
 

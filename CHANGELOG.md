@@ -113,8 +113,8 @@
   place: for `siglake create-table`, or for one start of the server whose own
   table it is (`--sink`). End every server and compactor that has had the old
   table first, and start the others after the new one is made: one that runs on
-  takes nothing of the new table, and the command in its line would put the old
-  one back. Upkeep deletes the old one's files then: at its next look the data
+  takes nothing of the new table, and says so until it is ended and started
+  again. Upkeep deletes the old one's files then: at its next look the data
   files that are more than a day older than the new table, at the defaults, and
   the others as they come to that age. It is never for more than one table:
   `create-workspace` does not take it, and neither does a server that has only
@@ -245,8 +245,13 @@
   tables"). Now one that has the later version commits nothing and deletes
   nothing. It says both versions, at once and once a minute, with the command
   that puts the table forward, keeps what it takes in its log, and goes on by
-  itself once the catalog names its version again. Told to stop while it is so,
-  a server with a log ends with status 1 and says how many rows are in the log
+  itself once the catalog names its version again. Where the catalog names
+  another table under the name, made later than the one that the program had,
+  as after `--make-over-old-files`, the line says that and when it was made,
+  and has no command, since the one that puts a table forward would put the old
+  table back in the new one's place. The program waits there too, and takes the
+  new table once it is ended and started again. Told to stop while it is so, a
+  server with a log ends with status 1 and says how many rows are in the log
   and not in the table; one without a log waits, with its rows in memory. A
   compactor, `siglake upkeep` and the start of a server find the later version
   by the table's list of files where that names it, and a start is then
