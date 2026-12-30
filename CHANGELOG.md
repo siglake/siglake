@@ -684,21 +684,23 @@
 
   How often a reader at its ordinary work does this is not known. In a trial
   one question made for it was asked a thousand times, one after another, of a
-  trial build of the reader's library inside a test program, and not of a
-  reader that was started: sixteen parts that each ask for 96 MiB at a time,
-  with the mark (`--memory-full-mib`) set by hand above what the program held.
-  With sixteen threads and the mark 1,000 MiB above, it was given up so 141
-  times, with four threads and 500 MiB 32 times, and with the mend not once in
-  a thousand of either. It was found by a test of the reader that failed so
-  once in several thousand runs. 1.0.3 has it too, by reading; in 1.0.2 and
-  before no step asks for room so.
+  trial build of the reader's library inside a test program, which has the
+  system's allocator and not the reader's own, and not of a reader that was
+  started: sixteen parts that each ask for 96 MiB at a time, with the mark
+  (`--memory-full-mib`) set by hand above what the program held. With sixteen
+  threads and the mark 1,000 MiB above, it was given up so 141 times, with
+  four threads and 500 MiB 32 times, and with the mend not once in a thousand
+  of either. Those figures are that program's, with the mend as without it,
+  and not a reader's: what a started reader does at the same marks was not
+  tried. It was found by a test of the reader that failed so once in several
+  thousand runs. 1.0.3 has it too, by reading; in 1.0.2 and before no step
+  asks for room so.
 
   The mend, in 1.0.5: who has room is read before the look, so that a part that
   is done in the middle of it is waited for all the same. It does not follow
   that the question is then answered. Once a part has waited its five seconds,
   and where the reader itself holds too much for even one part, it is given up
-  as before: with sixteen threads and only 500 MiB the same question was given
-  up about every second time, with the mend as without it.
+  as before.
 - **A server's merge threads joined when it stops.** A server that has no
   table of its own (`--sink null --tables-root ...`, as
   [README.md](README.md) starts it) lets go of its merge threads just as they
