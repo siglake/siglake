@@ -2204,15 +2204,15 @@ impl std::fmt::Display for NotOurs {
         let (whose, then) = match self.whose() {
             Whose::Older => (
                 "it is the older of the two: most likely the table was set back, or the catalog was asked in a copy of its database that lags".to_string(),
-                "If the table was set back (its database was put back, or a copy that was behind took its place), the next start goes on from this version, and what was committed after it stays out of the table. Then kill the servers and compactors that use that database, do not stop them (one that is told to stop may commit first), and keep them from being started again: see \"When the catalog's database is put back\" in docs/running.md. If SIGLAKE_CATALOG can lead to a copy that only lags, let it name the database itself. If it is neither, the next start is safe where no other server runs under this log's name. If every start ends so, another server is running under this log's name, which each log has in its file log-name",
+                "If the table was set back (its database was put back, or a copy that was behind took its place), the next start goes on from this version, and what was committed after it stays out of the table. Then kill the servers and compactors that use that database, do not stop them (one that is told to stop may commit first), and keep them from being started again: see \"When the catalog's database is put back\" in docs/running.md. If SIGLAKE_CATALOG can lead to a copy that only lags, let it name the database itself. If it is neither, the next start is safe where no server has run on a copy of this log, and this log was not put back from one. If every start ends so, another server is running under this log's name, which each log has in its file log-name",
             ),
             Whose::Anothers => (
                 format!("it was written after this server looked at the table, at {looked}: most likely by another server that is running under this log's name"),
-                "Starting this server again ends so for as long as the other runs: look for the servers whose logs have this name in their file log-name, and stop them all. If there is no other, the clock of a server that was killed was ahead, and the next start is safe",
+                "Do not start this server again while the other runs: look for the servers whose logs have this name in their file log-name, and stop them all. Rows that this log has in common with theirs may be in the table already, and the next start may put them in a second time: see \"The name of a log\" in docs/running.md. If there was no other, the clock of a server that was killed was ahead, and the next start is safe where this log was not put back from a copy",
             ),
             Whose::Killeds => (
                 format!("it was written before this server looked at the table, at {looked}: most likely by a server that was killed, whose commit was made late"),
-                "The next start is safe, and goes by the record that is there then. If every start ends so, another server is running under this log's name, which each log has in its file log-name",
+                "The next start goes by the record that is there then, and is safe where no server has run on a copy of this log, and this log was not put back from one. If every start ends so, another server is running under this log's name, which each log has in its file log-name",
             ),
         };
         write!(
@@ -11676,12 +11676,12 @@ pub(crate) mod tests {
         let stays_out = " the next start goes on from this version, and what was committed after it stays out of the table. Then kill the servers and compactors that use that database, do not stop them ";
         let hour = 3_600_000;
         for (what, found, left, whose, also) in [
-            ("a killed server's, the log's first", looked - 5000, None, Whose::Killeds, every_start),
+            ("a killed server's, the log's first", looked - 5000, None, Whose::Killeds, " and is safe where no server has run on a copy of this log, and this log was not put back from one. "),
             ("a killed server's", looked - 5000, Some(looked - 9000), Whose::Killeds, every_start),
             ("set back to one of this server's own", looked + 5000, Some(looked + 9000), Whose::Older, stays_out),
             ("set back to one from before it started", looked - 9000, Some(looked - 5000), Whose::Older, stays_out),
-            ("one that runs beside it", looked + 9000, Some(looked + 5000), Whose::Anothers, "If there is no other, the clock of a server that was killed was ahead, and the next start is safe"),
-            ("one that runs beside it, before the first commit", looked + 9000, None, Whose::Anothers, "If there is no other,"),
+            ("one that runs beside it", looked + 9000, Some(looked + 5000), Whose::Anothers, "the next start may put them in a second time: see \"The name of a log\" in docs/running.md. If there was no other, the clock of a server that was killed was ahead, and the next start is safe where this log was not put back from a copy"),
+            ("one that runs beside it, before the first commit", looked + 9000, None, Whose::Anothers, "Do not start this server again while the other runs: "),
             // By clocks that are an hour apart it is another than it seems.
             ("a killed server's, whose clock was an hour ahead", looked - 5000 + hour, Some(looked - 9000 + hour), Whose::Anothers, "the clock of a server that was killed was ahead, and the next start is safe"),
             ("one that runs beside it, whose clock is an hour behind", looked + 9000 - hour, Some(looked - 9000 - hour), Whose::Killeds, every_start),
