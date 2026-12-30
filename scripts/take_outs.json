@@ -4119,8 +4119,8 @@
     "name": "the-start-after-an-older-record-is-not-said-to-leave-rows-out",
     "file": "src/iceberg.rs",
     "by": "core: whose_record_it_is_is_told_by_its_time_and_by_whose_clock",
-    "old": "commits onto this version, and what was committed after it stays out of the table: do not start this server again before you know which of the two it is. If the",
-    "new": "goes by the record that is there then. If the"
+    "old": "goes on from this version, and what was committed after it stays out of the table. Then kill the servers and compactors that use that database, do not stop them (one that is told to stop may commit first), and keep them from being started again: see",
+    "new": "goes by the record that is there then: see"
   },
   {
     "name": "a-record-set-back-to-is-a-killed-servers",
