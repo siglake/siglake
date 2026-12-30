@@ -3667,7 +3667,7 @@
     "file": "src/upkeep.rs",
     "by": "core: a_look_cut_short_as_it_goes_past",
     "old": "        for old in unlisted.drain(..).rev() {",
-    "new": "        if !unlisted.is_empty() {\n            take_away(store, version, dry_run, held, report).await?;\n            report.versions_retired -= 1;\n        }\n        for old in unlisted.drain(..).rev() {"
+    "new": "        if !unlisted.is_empty() {\n            take_away(store, version, dry_run, held, line, report).await?;\n            report.versions_retired -= 1;\n        }\n        for old in unlisted.drain(..).rev() {"
   },
   {
     "name": "the-first-of-those-gone-past-goes-first",
@@ -5421,7 +5421,7 @@
     "file": "src/iceberg.rs",
     "by": "core: a_store_that_does_not_answer_does_not_say_that_no_later_version_was_made",
     "old": "        got => got.context(\"whether a later version of the table was made than the catalog names is not known\"),",
-    "new": "        got => Ok(got.unwrap_or_default()),"
+    "new": "        got => anyhow::Ok(got.unwrap_or_default()),"
   },
   {
     "name": "a-list-that-may-not-be-read-stops-a-start",
