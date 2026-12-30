@@ -59,8 +59,11 @@ pub struct Registry {
     own_bytes: AtomicU64,
     /// The tables that may hold something else than when they were last
     /// measured: those a question has named since, or still holds, and those
-    /// a later version was found of.
-    touched: Mutex<Vec<Arc<Kept>>>,
+    /// a later version was found of. They are not held by it: one that is let
+    /// go of may be among them, where what a question left to be done has
+    /// something of it still, and it is freed then, and not when the next
+    /// question has ended, which is when these are measured.
+    touched: Mutex<Vec<Weak<Kept>>>,
     /// How many have been let go of.
     let_go: AtomicU64,
     /// Where each that was let go of was last seen, for as long as the
@@ -171,14 +174,15 @@ impl Registry {
     /// `one` may hold something else from now on.
     pub(crate) fn touch(&self, one: &Arc<Kept>) {
         if !one.touched.swap(true, Relaxed) {
-            self.touched.lock().expect("the tables touched").push(one.clone());
+            self.touched.lock().expect("the tables touched").push(Arc::downgrade(one));
         }
     }
 
-    /// The tables touched since this was last asked. Each is measured by
-    /// whoever asks ([`Registry::measure`]).
+    /// The tables touched since this was last asked, but for those let go of
+    /// since. Each is measured by whoever asks ([`Registry::measure`]).
     pub(crate) fn touched(&self) -> Vec<Arc<Kept>> {
         let touched = std::mem::take(&mut *self.touched.lock().expect("the tables touched"));
+        let touched: Vec<Arc<Kept>> = touched.iter().filter_map(Weak::upgrade).collect();
         for one in &touched {
             one.touched.store(false, Relaxed);
         }
@@ -1348,6 +1352,37 @@ pub(crate) mod tests {
         assert_eq!(has(&engine).await.len(), 4);
         let (most, found, let_go) = engine.tables_kept();
         assert!((most, found) == (3, 3) && let_go > 12, "{let_go}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a question left to be done may have something of a table when
+    /// the table is let go of, as the packing of a footer has: it is freed
+    /// all the same, with its store's place, and not when a question that
+    /// is asked after that has ended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_let_go_of_is_freed_though_what_a_question_left_to_be_done_has_something_of_it() {
+        let dir = scratch("let-go-freed");
+        let catalog = Catalog::memory();
+        write(&mut written(&catalog, &dir, "one.logs").await, "only", 3).await;
+        made(Some(&catalog), &dir, "two.logs", siglake::batch::Shape::Otel).await;
+        let engine = Engine::with_catalog(&[], &Options { tables_kept: 1, ..Options::default() }, Some(catalog.clone())).unwrap();
+        count(&engine, "one.logs").await.unwrap();
+        let (one, store, left) = {
+            let one = engine.registry.all()[0].table.clone();
+            (Arc::downgrade(&one), one.url().clone(), one.footers.clone())
+        };
+        // A question of it ends with that left: it is to be measured again when the next one ends, which is when
+        // it is let go of, for the table itself no question holds then.
+        assert!(count(&engine, "one.logs").await.unwrap().contains(r#""n":3"#));
+        assert_eq!(has(&engine).await, ["one.logs"]);
+        assert_eq!(engine.registry.touched.lock().unwrap().len(), 1);
+        while one.strong_count() > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        count(&engine, "two.logs").await.unwrap();
+        assert_eq!(has(&engine).await, ["two.logs"]);
+        assert_eq!((one.strong_count(), engine.ctx.runtime_env().object_store(&store).is_ok()), (0, false));
+        drop(left);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
