@@ -39,13 +39,19 @@
   outlasted a lock of between five and ten seconds. See "Changed".
 - **Some starts are refused that went on before**: on a table that its catalog
   no longer has while its files are there, and on one of which a later version
-  was made than the catalog names. The line says what to run. A script that
-  empties a table with `siglake catalog forget` and a start has to run `siglake
-  create-table ... --make-over-old-files` in place of the start, with the
-  table's `--shape`, or to give the new table another place. Where a table was
-  put back on purpose, by hand in the database, and nothing has been committed
-  to it since, its next start may be refused as well:
-  `--go-on-from-older-version`, for one start, is the way on.
+  was made than the catalog names. On the second `siglake upkeep` is refused as
+  well, with status 1. The line says what to run. A server of several tables
+  that has rows of such a table in its log does not start for any of its tables
+  until that is seen to. A script that empties a table with `siglake catalog
+  forget` and a start has to end every server and compactor of the table before
+  the `forget`: one that runs on takes nothing of the new table. A server's own
+  table (`--sink`) is then made by one start with `--make-over-old-files`, and
+  the start after it is without. One that requests name is made by `siglake
+  create-table <namespace.table> --tables-root ... --make-over-old-files`, with
+  the table's `--shape`, before the servers are started. Or give the new table
+  another place. Where a table was put back on purpose, by hand in the
+  database, and nothing has been committed to it since, its next start may be
+  refused as well: `--go-on-from-older-version`, for one start, is the way on.
 - **Where a table was made anew under an older release, upkeep now fails and
   says so.** It says that `the files of another table lie at ...`, with that
   one's newest version and rows and the command for each of the two ways, and
@@ -97,8 +103,12 @@
   whether programs are running. Start every reader of the table again after it.
 - **`--make-over-old-files`** is for whoever means a new table in an old one's
   place: for `siglake create-table`, or for one start of the server whose own
-  table it is (`--sink`). Upkeep deletes the old one's files then, at the
-  defaults those that are a day older. It is never for more than one table:
+  table it is (`--sink`). End every server and compactor that has had the old
+  table first, and start the others after the new one is made: one that runs on
+  takes nothing of the new table, and the command in its line would put the old
+  one back. Upkeep deletes the old one's files then: at its next look the data
+  files that are more than a day older than the new table, at the defaults, and
+  the others as they come to that age. It is never for more than one table:
   `create-workspace` does not take it, and neither does a server that has only
   tables that requests name. Take it out of a unit file after that start: left
   there, the table is made anew the next time that its catalog does not have

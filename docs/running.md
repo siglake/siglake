@@ -5059,10 +5059,12 @@ the two that go on.
 
 Look at what a program of the table says: the line names the version that is
 there, with its rows, and has the command for the way back. **Run that command
-before anything is restarted.** Where a table has more than one server, read
-"An earlier version" below before it: some of them may have to be killed
-first. A server names one table at a start, and the next is seen after it.
-`siglake_tables_set_back` counts the tables of a program that are so now.
+before anything is restarted**, but not where a new table was made in the old
+one's place since, on purpose: there it puts the old one back and leaves out
+every row of the new one ("No row", below). Where a table has more than one
+server, read "An earlier version" below before it: some of them may have to be
+killed first. A server names one table at a start, and the next is seen after
+it. `siglake_tables_set_back` counts the tables of a program that are so now.
 
 **Where no program of the table is at work, start none in order to look.** Ask
 first what the catalog names, with `siglake catalog where <namespace.table>`:
@@ -5102,18 +5104,31 @@ What the line can say, and what to do:
   deleted: run the same command again.) Then start every reader of the table
   again as well.
 
-  For a new table in the old one's place run the `siglake create-table …` that
-  the line names, with its `--shape`: without it a table of spans is made as
-  one of logs. A server's own table (`--sink`) is made anew by one start with
-  `--make-over-old-files`; take that out again after it, or the table is made
-  anew the next time that its catalog does not have it. The old table's rows
-  are then gone: upkeep deletes its files, at the default once they are a day
-  older than the new table. Start every reader of the table again. That start
-  forgets the requests whose rows are in the old table, so that one that is
-  sent again to fill the new one is taken. `siglake create-table` cannot:
-  before everything is sent again, stop each server that had the old table and
-  delete the directory `seen` in its log directory for it,
-  `<wal-dir>/tables/<namespace.table>/seen`.
+  For a new table in the old one's place, first end every server and compactor
+  that has had the old one, and start none of them before the new one is made,
+  but for the server whose start makes it. One that runs on with the old one
+  open takes nothing of the new one. It says that the catalog's database was put
+  back, and the command in that line would put the old table back and leave out
+  every row of the new one. (A server of several tables that has said `closed
+  the table …` of it since the last request for it has let go of it, and can run
+  on.)
+
+  Then run the `siglake create-table …` that the refusal names, with its
+  `--shape`: without it a table of spans is made as one of logs. A server's own
+  table (`--sink`) is made anew by one start with `--make-over-old-files`; take
+  that out again after it, or the table is made anew the next time that its
+  catalog does not have it. The old table's rows are then gone for good: at its
+  next look, within ten minutes at the default, upkeep deletes every data file
+  of it that is more than a day older than the new table, and the others as they
+  come to that age. Rows that a server's log still holds go into the new table.
+  Start every reader of the table again.
+
+  The start with `--make-over-old-files` forgets the requests whose rows are in
+  the old table, so that one that is sent again to fill the new one is taken.
+  `siglake create-table` cannot: where everything is to be sent again, delete
+  the directory `seen` in the log directory that each server had for the old
+  table, `<wal-dir>/tables/<namespace.table>/seen`, before that server is
+  started.
 - **An earlier version.** The programs that say the line commit nothing on it
   and may stay at work: what a server takes is in its log. A compactor finds
   the later version by itself before it commits. **A second server of the same
@@ -6888,8 +6903,15 @@ that keeps the table, then the other writers, and with them every job that runs
   `error` that it prints as well as at its status ([What to
   watch](#what-to-watch)).
 - A script that empties a table by `siglake catalog forget` and a start of the
-  server runs `siglake create-table <namespace.table> … --make-over-old-files`
-  in place of the start, with the table's `--shape`.
+  server has to end every server and compactor of the table before the `forget`:
+  one that runs on takes nothing of the new table. A server's own table
+  (`--sink`) is then made by one start with `--make-over-old-files`, and the
+  start after it is without. One that requests name is made by `siglake
+  create-table <namespace.table> --tables-root … --make-over-old-files`, with
+  the table's `--shape`, before any start. Start the other programs and every
+  reader after that. What a script that sends the same requests again has to do
+  besides is under "No row" in [When the catalog's database is put
+  back](#when-the-catalogs-database-is-put-back).
 
 To go back to 1.0.4 was not tried. By the code it reads what 1.0.5 has written,
 and has the faults again that the changelog names under it. Stop each server in
