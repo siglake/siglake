@@ -226,6 +226,145 @@
 
 ### Not in it yet
 
+- **A table that its catalog no longer names is made anew over its old files,
+  and those are then deleted.** A program that makes tables asks the catalog for
+  the table's row. Where there is none it makes a new table in the same place,
+  version 1 and without a row, though the old one's files lie there. To upkeep
+  they are files that no version names. At its first look, ten minutes after the
+  start unless told (`--upkeep-interval-secs`), it deletes every data file,
+  index and manifest among them that was stored more than a day before the new
+  table was made (`--upkeep-orphan-secs`), and the younger ones later, as they
+  come to be a day older than the oldest version kept. The rows are gone with
+  them, and nothing in this release brings them back. Every release since 1.0.0
+  has it, by reading; it was seen in runs of this one.
+
+  The row is missing where the catalog's database was restored from a copy older
+  than the table; where an empty database stands in place of the old one, or
+  `SIGLAKE_CATALOG` names another (a program makes the catalog's own tables
+  there by itself, and does not say so); where the table is asked for by another
+  name than it had (`--catalog-table`, `SIGLAKE_CATALOG_TABLE`); and after
+  `siglake catalog forget`. The last was tried, and a row deleted by hand in the
+  database; the others are so by the code.
+
+  In the runs the table was made anew by a server that is given its place
+  (`--sink`), as it started, and by a server of several tables
+  (`--tables-root`), as it started without `--new-tables`, because rows of the
+  table were left in its log. A server that has the table open when the row goes
+  comes to the same: it took two more rows and acknowledged them, ended itself
+  at their commit (`commit failed: metadata version 5 exists but cannot be
+  read`), and made the table anew when it was started again. By the code a
+  server with `--new-tables` makes it too when a request names the table, and so
+  do `siglake create-table` and `siglake create-workspace`. A compactor makes no
+  table, by the code, but its upkeep deletes as a server's does once the table
+  has been made, and that of one that was running before may look sooner than
+  ten minutes after.
+
+  The runs, with the catalog in a Postgres and the table on a disk of the same
+  machine: 15 rows were committed in three commits, the server was stopped, the
+  row was taken out by `siglake catalog forget` or by a `DELETE`, and the server
+  was started again, told to look every 5 seconds and to delete what is 60
+  seconds older (`--upkeep-interval-secs 5 --upkeep-orphan-secs 60`). After the
+  first look all three data files were gone, with their indexes, manifests and
+  lists. Rows that waited in the log were put into the new table and were all
+  that it held. In one more run upkeep was left at its default times, and the
+  files were dated 25 hours back by hand, all but one data file. The first look
+  came ten minutes after the start and took the two old data files, 8 of the 15
+  rows, and every index, manifest and list of manifests. The young one stayed,
+  in no version that the catalog knows. A table in a bucket was not tried.
+
+  Nothing that was said is a warning. The log had `iceberg table … at metadata
+  version 1, 0 rows`, as it has a line like it for every table at every start,
+  and nothing of what was deleted, which is only counted
+  (`siglake_upkeep_orphans`). `siglake catalog where` named version 1. A reader
+  started then said that the table had no rows. One that had been running went
+  on saying 15 when the files were gone: what it counts proves nothing.
+
+  To keep from it:
+
+  - **Do not use `siglake catalog forget` on a table whose rows are wanted.** It
+    is no way to rename, move or mend one. `siglake catalog register` does not
+    take the table back, by the code: it takes one that is kept by the names in
+    its own directory, which a catalog's table is not.
+  - **Ask a database that was restored, moved or made new for each table before
+    a server is started on it or a table made**: `siglake catalog where
+    <namespace.table>`. For a table without a row it ended with 1 and said `the
+    catalog at … has no table …`. Start no server then, and make no table, until
+    the row is there again.
+  - **Where that is not certain, start servers and compactors with
+    `--upkeep-orphan-secs 0`**: by the code nothing is deleted then for being
+    named by no version. What failed tries have left in the store stays as well,
+    so take the setting out again afterwards. That was not tried.
+  - **Where a start says `version 1, 0 rows` of a table that had rows, kill that
+    server and every compactor, and start nothing on the table**: until upkeep's
+    first look the old files are all there. In a run a server was killed so, the
+    row was pointed at the old table's file by hand, and after the next start
+    the 15 rows were there again. So they were where the row was put back before
+    anything had been started. The steps are under "When the catalog's database
+    is put back" in
+    [docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back).
+
+  The mend, in 1.0.5: no table is made where the files of another lie.
+- **A catalog's database that is put back to an earlier state takes rows out of
+  its tables.** Which version of a table is its newest is said by the table's
+  row in the catalog and by nothing else. A database that was restored from a
+  copy, or that goes on from a copy which was behind, names an earlier one. A
+  server or a compactor takes that for another writer's commit and makes its
+  next one on it. The rows committed after that earlier version are then not in
+  the table, though every request was acknowledged, and they are no longer in
+  their server's log either: it lets go of rows as it commits them. Every
+  release since 1.0.0 has it, by reading; it was seen in a run of this one.
+
+  The run, with one server and the catalog in a Postgres: 7, 5 and 3 rows were
+  committed, one after another, and while the server ran the table's row was set
+  back by an `UPDATE` to the version with the first 7. That stands for a restore
+  or a failover: no database was restored in it or failed over. Two rows sent
+  next were acknowledged and committed on the earlier version. The table then
+  held 9 rows, and the 8 committed since the first 7 were out of it.
+
+  Nothing said so. The server's log had no line about it.
+  `siglake_commit_conflicts` counted one more, as it does whenever another
+  writer was first. Stopped and started again, the server printed the version
+  and the rows it found (`iceberg table … at metadata version 3, 9 rows`), which
+  it compares with nothing. A reader that had been running went on answering 15,
+  as it does by the code until the table has passed the version it knows, and
+  readers started since answered 9. The request of the 5 rows, sent again to the
+  same server, was answered 200 with the words that its rows are in the table
+  once, and they were not: a server knows what it took for ten to twenty minutes
+  ("Requests sent again" in
+  [docs/running.md](docs/running.md#requests-sent-again)) and does not look into
+  the table for it.
+
+  It is so silent only for a state that the table left less than some 32 to 42
+  minutes ago, unless upkeep is told otherwise. The metadata of a version is
+  deleted once another has stood in its place for that long
+  (`--upkeep-keep-secs`, and the time to upkeep's next look). A database put
+  back further names a file that is gone. By the code whatever starts on the
+  table or commits to it then says so (`the catalog names … for …, which is not
+  in the store`), nothing is committed or deleted, and what a server takes stays
+  in its log.
+
+  The table can be put forward again by hand to the version it was at. In two
+  runs the server was killed after the row had been set back, the row was set
+  forward by a second `UPDATE`, and the server started: every row was there, in
+  the second run with two that it had acknowledged between and had only in its
+  log. In a third the server was told to stop in place of being killed: it
+  committed those two onto the earlier version as it left, and said nothing of
+  it. Once something is committed there, the table has two lines of versions,
+  and no command makes one of them. By the code the files that only the later
+  versions name are deleted once they are a day older than the oldest version
+  kept, and files that both lines name 32 to 42 minutes after a merge on the
+  earlier one has replaced them. While no server, no compactor and no `siglake
+  upkeep` runs, nothing is deleted.
+
+  To keep from it: give the programs a database that keeps every change it has
+  answered, through a crash and through a failover, and start none of them on
+  one that was put back before its tables have been looked at. How, and the way
+  forward, is under "When the catalog's database is put back" in
+  [docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back). A
+  restart by itself brings no row back.
+
+  The mend, in 1.0.5: a program does not go down to a lower version than the one
+  it holds.
 - **The rows of a commit that outlives its server.** A server that keeps its
   log and is killed while a commit of it waits in the catalog's database can
   leave that commit's rows in the table twice. The next start asks the table
