@@ -4947,7 +4947,7 @@ itself: the check killed it after 60 seconds, and a pod is killed after
 its `terminationGracePeriodSeconds`, 300 in the manifests. What it took is
 in its log and is read back the same way. In this check the database was
 stopped, and a database that is stopped holds nothing of a server that has
-gone: where it runs and has the table's row locked, the next paragraph says
+gone: where it runs and has the table's row locked, the next two parts say
 what is different.
 
 **A database that has something locked.** No statement that a program sends to
@@ -5375,7 +5375,12 @@ request the client has given up on.
 - **A start** opens the server's table, or makes it, before anything is
   taken, and ends where the store or the catalog fails just then: it says
   why, nothing was acknowledged, and what is in the log stays there. The next
-  start goes on, so let what runs the server start it again.
+  start goes on, so let what runs the server start it again. (Where something
+  else has only locked the catalog, a server of one table waits for it: [When
+  the catalog is away](#when-the-catalog-is-away). And a start that is refused
+  since the catalog was put back is refused again until that is seen to: [When
+  the catalog's database is put
+  back](#when-the-catalogs-database-is-put-back).)
 - **A server** tries the upload of a file again until it is stored, and a
   commit likewise: the rows are acknowledged, and until they are committed
   they are in its log. While a store pushes back, the uploads to its
@@ -6836,10 +6841,11 @@ Before it:
    commit. "A log's directory is for one server" under [The name of a
    log](#the-name-of-a-log) says how to give one of them a log of its own.
 2. **See that whatever starts the servers again does so after a status that is
-   not 0**, and not only after a signal: where a server of 1.0.4 aborted, one of
-   1.0.5 ends with status 1. Of systemd, `Restart=on-failure` and `always` do
-   it, and `on-abnormal` and `on-abort` do not. Kubernetes starts a pod of a
-   StatefulSet or a Deployment again after either.
+   not 0**, and not only after a signal: where a server of 1.0.4 that could not
+   go on ended itself by a signal, one of 1.0.5 ends with status 1. (A crash of
+   the program is a signal still.) Of systemd, `Restart=on-failure` and
+   `always` do it, and `on-abnormal` and `on-abort` do not. Kubernetes starts a
+   pod of a StatefulSet or a Deployment again after either.
 3. **See that commits are being made.** Do not begin while they stand still, as
    while something holds a lock in the catalog's database. A server of 1.0.4
    that is killed then leaves its commit there for as long as the lock is held.
