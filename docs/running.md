@@ -4979,9 +4979,10 @@ where that answers.
   rises. It stays where it is in ordinary work. The statements that wait begin
   `SELECT set_config('lock_timeout'` in `pg_stat_activity`, with `UPDATE
   iceberg_tables SET metadata_location` after it, and `pg_blocking_pids` of one
-  of them names the session that has the lock. End that session
-  (`pg_terminate_backend`) once you have seen whose it is: what it has not
-  committed is lost with it. The programs need no restart.
+  of them names the session that has the lock (where it names another of these
+  statements, ask of that one). End that session (`pg_terminate_backend`) once
+  you have seen whose it is: what it has not committed is lost with it. The
+  programs need no restart.
 - Where the whole of the catalog's tables is locked, as by `VACUUM FULL` or a
   long migration, everything goes as with the catalog away: a server takes rows
   into its log, a compactor waits, and a reader answers from the versions it
@@ -4992,12 +4993,15 @@ where that answers.
   with an error, as it does with the catalog away. A request for a table that
   is not open yet is told to send again (503).
 - `SIGLAKE_CATALOG_LOCK_SECS`, in the environment of each program, is that time:
-  a number of seconds up to 3600, or 0 for no bound, as it was up to 1.0.4.
-  Leave it unless something of yours holds a lock there for longer by right.
-  With more, a commit that nobody waits for any more can be made that much
-  later, and with 0 for as long as the lock is held. And with more than 5, or
-  0, a server that ends itself no longer waits for as long as the commits of
-  its other tables may take.
+  a number of seconds up to 3600, or 0 for no bound, as it was up to 1.0.4. With
+  0 the rest is as it was too: the commits of the server's other tables wait
+  behind the one that waits, and each server leaves a statement and a connection
+  in the database every ten seconds or so until the lock goes. Leave it unless
+  something of yours holds a lock there for longer by right. With more than 5, a
+  commit that nobody waits for any more can be made that much later, and with 0
+  for as long as the lock is held. And with more than 5, or 0, a server that
+  ends itself no longer waits for as long as the commits of its other tables may
+  take.
 - A `lock_timeout` for the role of servers and compactors, which was the advice
   for 1.0.4, is not needed any more and does no harm: what each statement says
   takes its place.
@@ -5018,8 +5022,9 @@ says so (`commit failed: version … bears another record of the log …`) and e
 with status 1. **Start it again**, where nothing does so by itself: it goes by
 that record then, and every row is in the table once. [What to
 watch](#what-to-watch) has that line under "A server that stops at another
-record of its log". At the default, what a server that was killed has left in
-the database needs no ending by hand.
+record of its log", with the two other cases in which it comes: in those see to
+the cause before the server is started again. At the default, what a server that
+was killed has left in the database needs no ending by hand.
 
 Up to 1.0.4 such a commit waited for as long as the row was held, and was made
 when the row was let go. The next server had committed the same rows by then,

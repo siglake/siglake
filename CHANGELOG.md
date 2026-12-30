@@ -36,7 +36,10 @@
   metadata_location` further on. And a server that has a table of its own and
   others beside it (`--tables-root` with a `--sink` that is not `null`) ends
   its start where the catalog is locked for longer than that. In 1.0.4 it
-  outlasted a lock of between five and ten seconds. See "Changed".
+  outlasted a lock of between five and ten seconds. A server or a compactor has
+  one connection to that database in ordinary work, as before, and up to four
+  while something holds a lock: see that a limit of the role or of a pooler
+  leaves room for them. See "Changed".
 - **Some starts are refused that went on before**: on a table that its catalog
   no longer has while its files are there, and on one of which a later version
   was made than the catalog names. On the second `siglake upkeep` is refused as
@@ -135,7 +138,8 @@
 - **`SIGLAKE_CATALOG_LOCK_SECS`**, in the environment of a program, is how long
   a statement of it may wait for a lock in the catalog's database: 5 unless
   told, 3600 at the most, and 0 for no bound, as before: a commit then waits
-  for as long as the lock is held, that of a server that was killed as well.
+  for as long as the lock is held, that of a server that was killed as well,
+  and the commits of the server's other tables wait behind it.
 - **Figures**, each of which stays at nothing in ordinary work, but for the
   last:
   - `siglake_tables_set_back`, how many tables of the program its catalog names
