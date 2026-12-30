@@ -269,7 +269,11 @@ table's programs, note the file that `siglake catalog where` prints then,
 `forget` the one name, `point` the other at that file, and start the programs
 with the new name (`--catalog-table`, or `SIGLAKE_CATALOG_TABLE` for a command
 without that setting). A table that requests name (`--tables-root`) is looked
-for at the place that its name gives, and keeps its name.
+for at the place that its name gives, and keeps its name. Under another a server
+with `--tables-root` takes no row for it, and one that has rows of it left in
+its log starts for none of its tables. Where it was given one, note the file
+that `where` prints for the new name, `forget` that name, and `point` the old
+one at the file.
 
 `siglake catalog register` does not take a table back: that is for one kept by
 the names in its own directory.
