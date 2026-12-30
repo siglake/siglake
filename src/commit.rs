@@ -67,8 +67,9 @@ pub struct CommitConfig {
     pub sends: Arc<Sends>,
     /// The table is one of several of its server, which has the others to
     /// see to while this one is opened, and opens it again later where that
-    /// fails. A server of one table has nothing to do before it is open: it
-    /// waits for as long as something has the catalog locked.
+    /// fails, or, of the server's own table, ends its start. A server of one
+    /// table has nothing to do before it is open: it waits for as long as
+    /// something has the catalog locked.
     pub one_of_several: bool,
     /// The places for merges and for merges of old files that the tables
     /// of one server share ([`crate::engine::Shared`]). The merger's own,
