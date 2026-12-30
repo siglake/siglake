@@ -2246,7 +2246,7 @@ impl std::fmt::Display for NotOurs {
         let (whose, then) = match self.whose() {
             Whose::Older => (
                 "it is the older of the two: most likely the table was set back, or the catalog was asked in a copy of its database that lags".to_string(),
-                "If the table was set back (its database was put back, or a copy that was behind took its place), the next start goes on from this version, and what was committed after it stays out of the table. Then kill the servers and compactors that use that database, do not stop them (one that is told to stop may commit first), and keep them from being started again: see \"When the catalog's database is put back\" in docs/running.md. If SIGLAKE_CATALOG can lead to a copy that only lags, let it name the database itself. If it is neither, the next start is safe where no server has run on a copy of this log, and this log was not put back from one. If every start ends so, another server is running under this log's name, which each log has in its file log-name",
+                "If the table was set back (its database was put back, or a copy that was behind took its place), the next start is refused where it finds that a later version was made than the catalog names, and says how to go on. Where it does not find that, it goes on from this version, and what was committed after it stays out of the table. Then kill the servers and compactors that use that database, do not stop them (one that is told to stop may commit first), and keep them from being started again: see \"When the catalog's database is put back\" in docs/running.md. If SIGLAKE_CATALOG can lead to a copy that only lags, let it name the database itself. If it is neither, the next start is safe where no server has run on a copy of this log, and this log was not put back from one. If every start ends so, another server is running under this log's name, which each log has in its file log-name",
             ),
             Whose::Anothers => (
                 format!("it was written after this server looked at the table, at {looked}: most likely by another server that is running under this log's name"),
@@ -13155,7 +13155,7 @@ pub(crate) mod tests {
             (err.whose(), format!("{err}"))
         };
         let every_start = "If every start ends so, another server is running under this log's name, which each log has in its file log-name";
-        let stays_out = " the next start goes on from this version, and what was committed after it stays out of the table. Then kill the servers and compactors that use that database, do not stop them ";
+        let stays_out = " the next start is refused where it finds that a later version was made than the catalog names, and says how to go on. Where it does not find that, it goes on from this version, and what was committed after it stays out of the table. Then kill the servers and compactors that use that database, do not stop them ";
         let hour = 3_600_000;
         for (what, found, left, whose, also) in [
             ("a killed server's, the log's first", looked - 5000, None, Whose::Killeds, " and is safe where no server has run on a copy of this log, and this log was not put back from one. "),
