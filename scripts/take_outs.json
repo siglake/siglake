@@ -595,8 +595,8 @@
     "name": "the-record-does-not-say-no",
     "file": "src/iceberg.rs",
     "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
-    "old": "Some(false) if !latest.has_snapshot(snapshot_id) => Became::NotMade,",
-    "new": "Some(false) if landed.behind => Became::Made, Some(false) if !latest.has_snapshot(snapshot_id) => Became::NotMade,"
+    "old": "                None if landed.behind => Became::Made,",
+    "new": "                _ if landed.behind => Became::Made,"
   },
   {
     "name": "a-commit-without-a-record-is-made-again-where-it-is-behind",
@@ -3236,5 +3236,32 @@
     "by": "core: a_writer_whose_answer_was_lost_is_told_that_its_commit_is_made_or_that_it_is_not_known a_server_without_a_log_goes_on",
     "old": "                Ok(None) => return Became::NotKnown,",
     "new": "                Ok(None) => return Became::NotMade,"
+  },
+  {
+    "name": "a-record-that-is-not-there-says-no-though-the-snapshot-is",
+    "file": "src/iceberg.rs",
+    "by": "core: rows_whose_logs_record_was_taken_out_are_in_the_table_once_when_their_answer_is_lost",
+    "old": "                None if landed.behind => Became::Made,",
+    "new": [
+      "                None if landed.behind => Became::Made,",
+      "                Some(false) => Became::NotMade,"
+    ]
+  },
+  {
+    "name": "a-record-that-is-not-there-says-no-before-the-logs-are-asked",
+    "file": "src/iceberg.rs",
+    "by": "core: rows_whose_logs_record_was_taken_out_are_in_the_table_once_when_their_answer_is_lost",
+    "old": "                Became::NotKnown => match self.asked_of_the_logs(&latest, version, &unanswered).await {",
+    "new": [
+      "                Became::NotKnown if log.is_some() => Became::NotMade,",
+      "                Became::NotKnown => match self.asked_of_the_logs(&latest, version, &unanswered).await {"
+    ]
+  },
+  {
+    "name": "a-record-that-is-not-there-says-nothing",
+    "file": "src/iceberg.rs",
+    "by": "core: rows_whose_logs_record_was_taken_out_are_in_the_table_once_when_their_answer_is_lost",
+    "old": "                    Became::NotKnown if log.is_some() => Became::NotMade,",
+    "new": "                    Became::NotKnown if false => Became::NotMade,"
   }
 ]

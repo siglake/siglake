@@ -4299,18 +4299,21 @@ impl Table {
             // log's record, by that: every version made after it bears the
             // record, whoever made it and though the snapshot has left,
             // until the log's next commit puts its own in its place or a
-            // writer's clock says it is thirty days old. The record says
-            // no as well. A put believed made that bears none is taken for
-            // made.
+            // writer's clock says it is thirty days old. A clock may say so
+            // of a record just made: that it is not there says no only
+            // where nothing else says anything. A put believed made that
+            // bears none is taken for made.
             let recorded = log.map(|(log, record)| latest.doc["properties"][format!("{LOG_PROPERTY}{log}").as_str()].as_str() == Some(record));
             let became = match recorded {
                 Some(true) => Became::Made,
-                Some(false) if !latest.has_snapshot(snapshot_id) => Became::NotMade,
                 None if landed.behind => Became::Made,
                 _ => latest.became(&unanswered, snapshot_id, parent, written.iter().map(|(listed, _)| listed.path.as_str()), std::iter::empty()),
             };
             let became = match became {
-                Became::NotKnown => self.asked_of_the_logs(&latest, version, &unanswered).await,
+                Became::NotKnown => match self.asked_of_the_logs(&latest, version, &unanswered).await {
+                    Became::NotKnown if log.is_some() => Became::NotMade,
+                    said => said,
+                },
                 known => known,
             };
             self.state = latest;
@@ -9645,6 +9648,11 @@ mod tests {
         /// Rows with the record of a log, which the other handle's first
         /// version merges as it does those of `RowsMerged`.
         LoggedRowsMerged,
+        /// Rows with the record of a log, which is thirty days old by the
+        /// clock of the other handle: its first commit of rows takes it out.
+        RecordTakenOut,
+        /// The same, after its first version has merged them.
+        RecordTakenOutMerged,
         /// A merge and a gathering, and the other handle's first version
         /// puts one merged file in the place of what came of it.
         MergeMerged,
@@ -9714,10 +9722,11 @@ mod tests {
         let first = first_two(&mut writer).await;
         let sources: Vec<ManifestRef> = first.iter().map(|(manifest, _)| manifest.clone()).collect();
         let record = format!("{}|0/1:1", now_ms());
+        let old = format!("{}|0/1:1", now_ms() - LOG_RECORD_KEEP_MS - 60_000);
 
         // Of the newer versions, those that add rows: all but the merge.
         let added = match change {
-            Change::RowsMerged | Change::RowsMergedAndRetired | Change::RowsRetiredAndMerged | Change::LoggedRowsMerged | Change::MergeMerged | Change::GatherMerged => newer - 1,
+            Change::RowsMerged | Change::RowsMergedAndRetired | Change::RowsRetiredAndMerged | Change::LoggedRowsMerged | Change::RecordTakenOutMerged | Change::MergeMerged | Change::GatherMerged => newer - 1,
             _ => newer,
         };
 
@@ -9733,6 +9742,7 @@ mod tests {
             match change {
                 Change::Rows | Change::RowsMerged | Change::RowsMergedAndRetired | Change::RowsRetiredAndMerged | Change::RowsRetired => writer.append(&[there(&store, "f3", 3).await], Some(&delta(3, "api"))).await,
                 Change::LoggedRows | Change::LoggedRowsMerged => writer.append_logged(&[there(&store, "f3", 3).await], Some(&delta(3, "api")), Some(("one", record.as_str()))).await,
+                Change::RecordTakenOut | Change::RecordTakenOutMerged => writer.append_logged(&[there(&store, "f3", 3).await], Some(&delta(3, "api")), Some(("one", old.as_str()))).await,
                 Change::Merge | Change::MergeMerged => writer.replace(&first, &[DataFile { rows: 30, ..there(&store, "merged", 3).await }]).await,
                 Change::Drop => writer.drop_files(&first).await,
                 Change::Gather | Change::GatherMerged => writer.regather(&sources, 10, &|_| false).await.map(|outcome| outcome.expect("a commit")),
@@ -9746,7 +9756,7 @@ mod tests {
                 std::mem::replace(&mut answer, next).over();
                 tokio::time::timeout(Duration::from_secs(60), answer.done()).await.expect("no second try");
             }
-            if let Change::RowsMerged | Change::RowsMergedAndRetired | Change::LoggedRowsMerged = change {
+            if let Change::RowsMerged | Change::RowsMergedAndRetired | Change::LoggedRowsMerged | Change::RecordTakenOutMerged = change {
                 merge_the_rows(&mut other).await;
             }
             if let Change::MergeMerged | Change::GatherMerged = change {
@@ -9779,12 +9789,12 @@ mod tests {
         };
         let mut holds: BTreeMap<String, u64> = (1..=added).map(|n| (format!("newer{n}"), 10 * n)).collect();
         holds.extend(match change {
-            Change::Rows | Change::LoggedRows | Change::RowsRetired => vec![("f1", 10), ("f2", 20), ("f3", 30)],
+            Change::Rows | Change::LoggedRows | Change::RecordTakenOut | Change::RowsRetired => vec![("f1", 10), ("f2", 20), ("f3", 30)],
             Change::Merge => vec![("merged", 30)],
             Change::Drop => Vec::new(),
             Change::Gather => vec![("f1", 10), ("f2", 20)],
             Change::MergeMerged | Change::GatherMerged => vec![("again", 30)],
-            Change::RowsMerged | Change::RowsMergedAndRetired | Change::RowsRetiredAndMerged | Change::LoggedRowsMerged => vec![("f1", 10), ("both", 50)],
+            Change::RowsMerged | Change::RowsMergedAndRetired | Change::RowsRetiredAndMerged | Change::LoggedRowsMerged | Change::RecordTakenOutMerged => vec![("f1", 10), ("both", 50)],
         }.into_iter().map(|(name, rows)| (name.to_string(), rows)));
         Lost { store, asked, other, told, made, in_doubt, left, holds }
     }
@@ -9944,6 +9954,34 @@ mod tests {
     async fn rows_of_a_log_are_in_the_table_once_when_their_answer_is_lost_for_a_hundred_versions() {
         for upkeep in [false, true] {
             known_again(&[Change::LoggedRows], true, KEEP_SNAPSHOTS as u64, None, upkeep).await;
+        }
+    }
+
+    /// A record is no proof of the contrary: a writer whose clock is thirty
+    /// days ahead takes it out of the table with the old ones. The rows are
+    /// known all the same by their snapshot, by the manifest they came in,
+    /// and once they are merged and a hundred versions old by the logs of
+    /// the versions since. Where their own try never came, and nothing says
+    /// so for certain, they are put in, once.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn rows_whose_logs_record_was_taken_out_are_in_the_table_once_when_their_answer_is_lost() {
+        use Change::*;
+        const ALL: u64 = KEEP_SNAPSHOTS as u64;
+        for (change, newer) in [(RecordTakenOut, 1), (RecordTakenOutMerged, 2), (RecordTakenOut, ALL), (RecordTakenOutMerged, ALL)] {
+            let mut lost = answer_lost(change, true, newer, None).await;
+            let case = format!("{change:?}, {newer} versions later: {}", lost.told);
+            assert_eq!((lost.other.logged("one"), lost.other.logged("other").is_some()), (None, true), "{case}");
+            assert!(lost.made && lost.told.ends_with("after 0 conflicts"), "{case}");
+            assert_eq!((lost.wrong().await, lost.upkept().await), Default::default(), "{case}");
+        }
+        for change in [LoggedRows, RecordTakenOut] {
+            // The log of the newest begins with the version that is hidden,
+            // and the one the try was for is far before it.
+            let mut lost = answers_lost_without(4 + ALL - KEEP_METADATA_LOG as u64, &[Fate::NotDone], change, true, ALL + 1, None).await;
+            let case = format!("{change:?}, never made: {}", lost.told);
+            assert!(lost.made && lost.told.ends_with("after 1 conflicts"), "{case}");
+            lost.asked.hidden.store(0, Relaxed);
+            assert_eq!((lost.wrong().await, lost.upkept().await), Default::default(), "{case}");
         }
     }
 
