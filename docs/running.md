@@ -5083,6 +5083,18 @@ server, read "An earlier version" below before it: some of them may have to be
 killed first. A server names one table at a start, and the next is seen after
 it. `siglake_tables_set_back` counts the tables of a program that are so now.
 
+That no program says a line does not mean that no table was put back: a program
+asks only when it next commits to the table or looks it over, and a second
+server may not know of the later version. So where the database was put back,
+look at each table also while its programs run: read which version the list
+`metadata/current.files.json.zst` is of, and only then ask `siglake catalog
+where`. If the list is of a higher version than `where` prints, the catalog
+names an earlier version than was made, and `siglake upkeep`, run as below, is
+refused and has the line. If it is not, a program may have written the list over
+since: steps 2 and 3 by hand, below, tell. (Asked the other way round, a commit
+in between looks like a table that was put back, and a metadata file of a higher
+number alone can be a commit under way.)
+
 **Where no program of the table is at work, start none in order to look.** Ask
 first what the catalog names, with `siglake catalog where <namespace.table>`:
 
@@ -5094,14 +5106,17 @@ first what the catalog names, with `siglake catalog where <namespace.table>`:
   `<N>-….metadata.json` of a higher number. If there is one, see which version
   the list `metadata/current.files.json.zst` is of (`zstd -dc` shows it, under
   `version`). Where that is higher than what `where` printed, run the same
-  `siglake upkeep`, with the table's `--shape` and `--partition` where it is
-  not one of logs in one piece: it is refused, deletes nothing and says the
-  line. **Where the list is of no higher version, or is not there, start
-  nothing and go by the steps by hand below**: a start, a compactor and
-  `siglake upkeep` would each go on from the earlier version without a word.
+  `siglake upkeep`, with the table's `--shape` and `--partition` where it is not
+  one of logs in one piece: it is refused, deletes nothing and says the line.
+  **Where the list is of no higher version, or is empty or not there, start
+  nothing and go by the steps by hand below**: a start, a compactor and `siglake
+  upkeep` would each go on from the earlier version without a word.
 - There is no file of a higher number, but servers or compactors have run on
   that database since it was put back: the later versions may have been passed
   by then. Go by the steps by hand below, from step 2 on.
+- There is no file of a higher number, and nothing has run on that database
+  since it was put back: the table is as the catalog says, and its programs can
+  be started.
 
 What the line can say, and what to do:
 
@@ -5150,41 +5165,48 @@ What the line can say, and what to do:
   table, `<wal-dir>/tables/<namespace.table>/seen`, before that server is
   started.
 - **An earlier version.** The programs that say the line commit nothing on it
-  and may stay at work: what a server takes is in its log. A compactor finds
-  the later version by itself before it commits. **A second server of the same
-  table may not have read it, and then commits rows on the earlier one.** With
-  the first such commit the list by which it, its upkeep or a start would see
-  the later version is gone: only a program that has that version still says
-  so. Where a table has more than one server, first kill (SIGKILL) each that
-  does not say the line within a minute. Then run the command, which is
-  `siglake catalog point` here too, and the others go on by themselves within
-  seconds. A server that was stopped meanwhile with rows that are not in the
-  table ended with status 1 and has them in its log. Start it, or any other,
-  only once the command was run: before it a start is refused where the list
-  is still of the later version, and only there. A server that says the line
-  and has no log waits with its rows in memory, also when it is told to stop:
-  do not kill it before.
+  and may stay at work: what a server takes is in its log. A compactor finds the
+  later version by itself before it commits, where it has had it or the table's
+  list of files is still of it. **A second server of the same table may not have
+  read it, and then commits rows on the earlier one.** With the first such
+  commit the list by which it, its upkeep or a start would see the later version
+  is gone: only a program that has that version still says so. Where a table has
+  more than one server, first kill (SIGKILL) each that does not say the line
+  within a minute: its log keeps what it has not committed. (With `--no-wal`
+  those rows are lost, and told to stop it would commit them to the version that
+  is left out.) Then run the command, which is `siglake catalog point` here too,
+  and the others go on by themselves within seconds. A server that was stopped
+  meanwhile with rows that are not in the table ended with status 1 and has them
+  in its log. Start it, or any other, only once the command was run: before it a
+  start is refused where the list is still of the later version, and only there.
+  A server that says the line and has no log waits with its rows in memory, also
+  when it is told to stop: do not kill it before.
 
-  The command takes the table to the version that it names. What another
-  program has committed since to the one that the catalog names now is then
-  out of the table: **no command puts two lines of versions together.** Where
-  two programs name two different versions, each says its own, and one that
-  goes on saying a line after the command has the other version: stop it and
-  start it again. **Then start every reader of the table again.** One that ran
-  on takes only a version with a higher number than it has, and can go on
-  answering from the versions that were left out.
+  The command takes the table to the version that it names. What another program
+  has committed since to the one that the catalog names now is then out of the
+  table: **no command puts two lines of versions together.** Where two programs
+  name two different versions, each says its own, and one that goes on saying a
+  line after the command has the other version: stop it and start it again. (A
+  server without a log that has rows does not end when it is told to: here it
+  has to be killed, and the rows that it has in memory are lost.) **Then start
+  every reader of the table again.** One that ran on takes only a version with a
+  higher number than it has, and can go on answering from the versions that were
+  left out. And a server that took a request whose rows are out of the table now
+  still answers it as taken, for ten to twenty minutes after the first time:
+  what to do is said after step 6 below.
 
   Where the earlier version is the one to keep, first run the command for each
-  table that is to go forward. Then stop every program that writes the others,
-  and only then start their server with `--go-on-from-older-version`. That is
-  for every table the server opens, for as long as it runs: once the tables are
-  open take the setting out and start the server once more. What was committed
-  after the earlier version is out of the table then, and cannot be had back
-  once upkeep has deleted its files. Start every reader of the table again
-  here too. The requests that the server had committed are forgotten, so that
-  one that is sent again is taken. Another server of the same table still
-  remembers its own: delete the directory `seen` in its log directory before
-  it starts (`<wal-dir>/seen`, or `<wal-dir>/tables/<namespace.table>/seen`).
+  table that is to go forward. Then stop every program that writes the others
+  (one without a log as above), and only then start their server with
+  `--go-on-from-older-version`. That is for every table the server opens, for as
+  long as it runs: once the tables are open take the setting out and start the
+  server once more. What was committed after the earlier version is out of the
+  table then, and cannot be had back once upkeep has deleted its files. Start
+  every reader of the table again here too. The requests that the server had
+  committed are forgotten, so that one that is sent again is taken. Another
+  server of the same table still remembers its own: delete the directory `seen`
+  in its log directory before it starts (`<wal-dir>/seen`, or
+  `<wal-dir>/tables/<namespace.table>/seen`).
 
   A start with that setting which ends with `--go-on-from-older-version is
   given, and the table … is not gone on with …: nothing is changed` has left
@@ -5193,35 +5215,45 @@ What the line can say, and what to do:
   And one that was ended before it said that the table `is gone on with` may
   have forgotten the requests already. If the table is put forward after all,
   a request of before that is sent again has its rows in the table twice.
-- **An earlier version that upkeep has deleted**, one that another replaced
-  more than 32 minutes before (`--upkeep-keep-secs`; up to ten more until
-  upkeep looks): so it is with any nightly backup. A start says `the catalog
-  names … for …, which is not in the store`, and no command. Nothing is
-  committed or deleted then. A server that is still at work has the command in
-  its line. Where none is, end the table's compactors, run `siglake catalog
-  forget <namespace.table>`, and then `siglake upkeep --table <the table's
-  place>` with `SIGLAKE_CATALOG_TABLE=<namespace.table>` in its environment:
-  it opens nothing, and ends with the line that names the newest version and
-  the command. **Start no server between the two**, above all none of a
-  release before 1.0.5 and none that still has `--make-over-old-files` in its
-  settings: either makes the table anew. After the command start the servers,
-  the compactors and every reader again.
+- **An earlier version that upkeep has deleted**, one that another replaced more
+  than 32 minutes before (`--upkeep-keep-secs`; up to ten more until upkeep
+  looks): so it is with any nightly backup. A start says `the catalog names …
+  for …, which is not in the store`, and no command. Nothing is committed or
+  deleted then. A server or a compactor of 1.0.5 that has been at work since
+  before has the command in its line. Where no line has it, end the table's
+  compactors, and every server of a release before 1.0.5 that works on that
+  catalog: one that is started, or that runs with `--new-tables`, makes the
+  table anew after the next step. Run `siglake catalog forget
+  <namespace.table>`, and then `siglake upkeep --table <the table's place>` with
+  `SIGLAKE_CATALOG_TABLE=<namespace.table>` in its environment: it opens
+  nothing, and ends with the line that names the newest version and the command.
+  **Start no server between the two**, above all none that still has
+  `--make-over-old-files` in its settings, which makes the table anew as well.
+  After the command start the servers, the compactors and every reader again.
 - **Under another name.** Where the line says that the catalog has the place
   under another name, give the program that name (`--catalog-table`, or
-  `SIGLAKE_CATALOG_TABLE`). Or change the name: kill every program that writes
-  the table, and then run the three commands of the line in their order. The
-  second takes away what the first has said, so keep that.
+  `SIGLAKE_CATALOG_TABLE`). A table under `--tables-root` is looked for by its
+  own name alone: for one there, change the name. For that, or if you want the
+  new name: kill every program that writes the table, and then run the three
+  commands of the line in their order. The second takes away what the first has
+  said, so keep that.
 - **The files of another table** beside those of the table: a release before
   1.0.5 made the one over the other. Upkeep says so, names the other's newest
   version and its rows, and deletes nothing that no version of the table names
   while they lie there. The line has both ways. To keep the table as it is, run
-  the `siglake upkeep … --orphan-secs 86400 --of-another-table` that it has,
-  and again a day later for the younger files: the other table is gone with
-  them. To have the other back, kill every server and compactor of the table
-  (SIGKILL: one that is told to stop first commits what its log holds to the
-  table as it is), keep them from being started again, run the `siglake
-  catalog point` of the line, and start them and every reader again. What was
-  committed since the table was made anew is then out of it.
+  the `siglake upkeep … --orphan-secs 86400 --of-another-table` that it has, and
+  again a day later for the younger files: the other table is gone with them. To
+  have the other back, kill every server and compactor of the table (SIGKILL:
+  one that is told to stop first commits what its log holds to the table as it
+  is), keep them from being started again, run the `siglake catalog point` of
+  the line, and start them and every reader again. What was committed since the
+  table was made anew is then out of it. Upkeep then says the same line of the
+  table that was left, where anything was committed to that. Do not run its
+  `point`, which would take the choice back: once you have seen that the old
+  table is back, let go of the other's files by the `siglake upkeep …` that the
+  line has, and again a day later. A request whose rows went out of the table so
+  is still answered as taken for ten to twenty minutes after the first time:
+  what to do is said after step 6 below.
 
 **What is not seen.** A start sees an earlier version by one file alone, the
 list `metadata/current.files.json.zst`. Where the server was killed between its
@@ -5233,9 +5265,11 @@ Then, and for a version that `siglake catalog point` refuses, go by the steps
 below.
 
 The time there is for this: what only the later versions name is not deleted
-while the programs know of them. Once one goes on from the earlier version,
-what both lines name is deleted 32 to 42 minutes after a commit on it has
-replaced it, and the later version cannot be gone back to whole.
+while the programs know of them. Once one goes on from the earlier version, what
+both lines name is deleted 32 to 42 minutes after a commit on it has replaced
+it, and the later version cannot be gone back to whole. What only the later
+versions name goes then as well: at a look of upkeep what is more than a day
+older than the oldest version kept, and the rest as it comes to that age.
 
 ### By hand, and where a release before 1.0.5 was at work
 

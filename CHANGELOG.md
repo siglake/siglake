@@ -378,10 +378,10 @@
   database may be put back. Where there are more and it was put back, first
   kill (SIGKILL) each server that does not say within a minute that the catalog
   names an earlier version than it has: its log keeps the rows that it has not
-  committed. Then run the command that the others' line has. A server that says
-  the line and has no log is not to be killed before. The steps are under "When
-  the catalog's database is put back" in
-  [docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back).
+  committed (with `--no-wal` they are lost). Then run the command that the
+  others' line has. A server that says the line and has no log is not to be
+  killed before. The steps are under "When the catalog's database is put back"
+  in [docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back).
 - **A start, a compactor or upkeep that has no list to go by goes on from the
   earlier version without a word.** They see that a later version was made by
   the table's list of files alone (`metadata/current.files.json.zst`). There is
