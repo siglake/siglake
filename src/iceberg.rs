@@ -6065,7 +6065,11 @@ async fn made_later(store: &Store, newest: u64, doc: &Value, found: bool) -> Res
     let (version, rows) = (list.version, list.rows);
     let files = match list.metadata {
         Some(file) => vec![file],
-        None => metadata_files(store).await?.0.into_iter().filter(|name| !name.starts_with('v') && crate::catalog::version_of(name) == Some(version)).map(|name| format!("metadata/{name}")).collect(),
+        None => match metadata_files(store).await {
+            // It is looked for to say where it is. That there is one the list has said.
+            Err(err) if may_not_read(&err) => Vec::new(),
+            listed => listed?.0.into_iter().filter(|name| !name.starts_with('v') && crate::catalog::version_of(name) == Some(version)).map(|name| format!("metadata/{name}")).collect(),
+        },
     };
     let mut file = String::new();
     for relative in files {
@@ -10490,6 +10494,38 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The list of a release that did not say where its version's metadata is
+    /// has that looked for among the files there, which not every program may
+    /// list. It then goes on all the same beside a server of that release, and
+    /// where the catalog was put back it is only not said where the metadata is.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_store_that_may_not_be_listed_stops_no_commit() {
+        let (dir, store, catalog, name, mut older) = of_three_commits().await;
+        let asked = Asked::of(store.store.clone());
+        let mut table = Table::open(Store { store: asked.clone(), ..store.clone() }, TableOptions::default()).await.unwrap().unwrap();
+        asked.says.lock().unwrap().insert(store.key("metadata").to_string(), "refused");
+        assert!(may_not_read(&metadata_files(&table.store).await.unwrap_err()));
+        let mut as_an_older_release = async |n: &str| {
+            older.refresh().await.unwrap();
+            older.append(&[there(&store, n, 2).await], None).await.unwrap();
+            let mut list = FileList::decode(&std::fs::read(dir.join(CURRENT_LIST)).unwrap()).unwrap();
+            assert!(list.metadata.take().is_some());
+            std::fs::write(dir.join(CURRENT_LIST), list.encode().unwrap()).unwrap();
+        };
+        as_an_older_release("f4").await;
+        let expired = tokio::time::timeout(Duration::from_secs(60), table.expire(i64::MAX)).await.expect("it asks for good, and commits nothing");
+        assert_eq!((expired.unwrap().unwrap().version, table.total_rows()), (6, 170));
+
+        let before = catalog.current(&name).await.unwrap().unwrap();
+        as_an_older_release("f5").await;
+        let at = catalog.current(&name).await.unwrap().unwrap();
+        assert!(catalog.swap(&name, Some(&at), &before).await.unwrap());
+        let kept = tokio::time::timeout(Duration::from_secs(60), table.set_retention(Retention::For(Duration::from_secs(3600)))).await.expect("it asks for good");
+        let said = said_set_back(kept.err());
+        assert!(said.contains("names version 6 of the table") && said.contains("and version 7 was made, with 190 rows") && said.contains(". No metadata file of version 7 could be read. To go on from version 6"), "{said}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Two versions of one number: a list of files says which it is of, and
     /// one of the other is read by nobody, under the fixed name or its own.
     #[tokio::test(flavor = "current_thread")]
@@ -10859,6 +10895,10 @@ pub(crate) mod tests {
         fn list(&self, prefix: Option<&StorePath>) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
             self.requests.fetch_add(1, Relaxed);
             self.asked.lock().unwrap().push("list".to_string());
+            let refused = prefix.filter(|prefix| self.says.lock().unwrap().get(prefix.as_ref()) == Some(&"refused")).map(|prefix| prefix.to_string());
+            if let Some(path) = refused {
+                return futures_util::stream::once(async { Err(object_store::Error::PermissionDenied { path, source: "403".into() }) }).boxed();
+            }
             let (inner, gone, come) = (self.inner.clone(), std::mem::take(&mut *self.listed.lock().unwrap()), std::mem::take(&mut *self.arrives.lock().unwrap()));
             let after = futures_util::stream::once(async move {
                 for version in gone {

@@ -5457,5 +5457,12 @@
     "by": "core: a_later_version_that_was_found_is_not_given_up_for_a_refusal",
     "old": "            Some((held, read)) if read.elapsed() < Behind::LIST_READ_EVERY => held.clone(),",
     "new": "            Some((held, read)) if false && read.elapsed() < Behind::LIST_READ_EVERY => held.clone(),"
+  },
+  {
+    "name": "a-store-that-may-not-be-listed-stops-a-commit",
+    "file": "src/iceberg.rs",
+    "by": "core: a_store_that_may_not_be_listed_stops_no_commit",
+    "old": "            Err(err) if may_not_read(&err) => Vec::new(),",
+    "new": "            Err(err) if false && may_not_read(&err) => Vec::new(),"
   }
 ]
