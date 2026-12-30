@@ -6677,32 +6677,43 @@ database is put back](#when-the-catalogs-database-is-put-back).)
   caught up with what an outage had left waiting. A start on the copy can
   put others in twice, and to take in only what is missing was not tried.
 - If the table has no entry for the log, it does not say: an entry goes
-  thirty days after its log's last commit (below). A copy from before that
-  commit can then be read twice as well.
+  thirty days after its log's last commit (below), and a log that has
+  never committed has none. If it did commit once, a copy from before
+  its last commit can be read twice as well. So start on an empty
+  directory and keep the copy, unless you know that nothing of this log
+  was ever committed: its rows are nowhere else then, and you start on
+  the copy.
+
+An empty directory gets a new name. A request that the server took
+before is not known then, and is taken again if it is sent again.
 
 Of several tables each has a log and an entry of its own: start on the
-copy only where it is so of each whose log in the copy has a file `.wal`.
+copy only where it is so of each whose log in the copy has a file
+`.wal`.
 
 Where a server has run on a copy already, and the copy holds rows that
-must not be lost, stop the server on the log it was made from, in order,
-and see that no file `.wal` is left in that log. By the code every file
-that the copy had when it was made is then in the table, but for what
-that server said was damaged. Move those files out of the copy, to a
-place outside `--wal-dir`, each under the name of its own directory
-(files of two ingest threads can bear one name): they are the ones whose
-name begins with a time (thirteen digits, in milliseconds) from before
-the first start on the copy. The start after that reads what is left,
-which is that server's own. (Tried with one table and one such file.) If
-the other did not end in order, the logs do not tell which of these rows
-are in the table.
+must not be lost, see first that it does not run, and is not started
+again by whatever starts it, until the files below are moved: where it
+runs, kill it (SIGKILL: told to stop, it first commits what its log
+holds). Then stop the server on the log it was made from, in order, and
+see that no file `.wal` is left in that log. By the code every file that
+the copy had when it was made is then in the table, but for what that
+server said was damaged. Move those files out of the copy, to a place
+outside `--wal-dir`, each under the name of its own directory (files of
+two ingest threads can bear one name): they are the ones whose name
+begins with a time (thirteen digits, in milliseconds) from before the
+first start on the copy. The start after that reads what is left, which
+is that server's own. (Tried with one table and one such file.) If the
+other did not end in order, the logs do not tell which of these rows are
+in the table.
 
 Do this to the copy alone. In the log that it was made from, files
 written since can begin with the same time, and to move them out leaves
 their rows out of the table. Where it is that log's server that stopped,
-end the one on the copy in order, and start it again as it is: by the
-code, what it has left is what it took since its last commit, as a rule.
-Then, once neither log has a file `.wal`, give one of the two servers an
-empty `--wal-dir` before both run again.
+end the one on the copy in order, and start the one that stopped again
+as it is: by the code, what its log has left is what it took since its
+last commit, as a rule. Then, once neither log has a file `.wal`, give
+one of the two servers an empty `--wal-dir` before both run again.
 
 A start reads the name of the server's own log, and ends where it
 cannot. Of a table's log it reads the name only where that log holds a
