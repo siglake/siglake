@@ -2165,6 +2165,9 @@ pub(crate) mod tests {
         assert_eq!(rows().await, Some((5, 100)));
         // The list of a gathered manifest's files is of no version.
         std::fs::write(dir.join("metadata/m-g0.files.json.zst"), b"of a gathered manifest").unwrap();
+        // The other's list of the same number goes too, and not only where the table's own can be written in its place.
+        crate::iceberg::lists_of_no_version(&store, at[3].strip_prefix(&format!("{}/", store.url)).unwrap()).await.unwrap();
+        assert_eq!(lists(), ["m-g0.files.json.zst", "v1.files.json.zst", "v2.files.json.zst", "v3.files.json.zst"]);
         assert_eq!(to(&at[3]).await.unwrap()["version_before"], json!(5));
         assert_eq!(lists(), ["current.files.json.zst", "m-g0.files.json.zst", "v1.files.json.zst", "v2.files.json.zst", "v3.files.json.zst", "v4.files.json.zst"]);
         assert_eq!(rows().await, Some((4, 150)));

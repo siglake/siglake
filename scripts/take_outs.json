@@ -4819,11 +4819,8 @@
     "name": "a-compactor-started-while-its-table-is-gone-says-nothing",
     "file": "src/compact.rs",
     "by": "core: a_compactor_deletes_nothing_of_a_table_that_its_catalog_has_lost",
-    "old": [
-      "                Ok(Some(old)) => unopened.say(format_args!(\"the table{called} has no compactor\"), &old.into()),",
-      ""
-    ],
-    "new": ""
+    "old": "                Ok(Some(old)) => unopened.say(format_args!(\"the table{called} has no compactor\"), &old.into()),",
+    "new": "                Ok(Some(_)) => {}"
   },
   {
     "name": "requests-for-a-table-gone-from-the-catalog-are-told-that-there-is-none",

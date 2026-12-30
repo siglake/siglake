@@ -959,6 +959,10 @@ mod tests {
             assert_eq!((metrics.upkeep_runs.load(Relaxed), metrics.upkeep_failures.load(Relaxed)), (0, 1));
             let said = format!("{:#}", run(&store, Shape::Otel, &all(false), false, &mut Report::default()).await.unwrap_err());
             assert!(said.contains(&format!("has no table {name}, and the files of one lie at {}", store.url)), "{said}");
+            // Nor is it a good end where the table goes from its catalog right after the look's first question.
+            catalog.lag(1, &at);
+            let gone = format!("{:#}", retire(&store, Shape::Otel, Duration::ZERO, false, &mut Report::default()).await.unwrap_err());
+            assert!(gone.contains(&format!("has no table {name}, and the files of one lie at {}", store.url)), "{gone}");
             assert!(all_under(&dir) == before);
 
             match told {
