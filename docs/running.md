@@ -2745,12 +2745,15 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   after and writes both for that version; of a table of another kind than it is
   told, it takes nothing away. The rows committed since are then not in the
   table, and upkeep deletes their files once they are a day older than the
-  oldest version kept. Start readers of the table again after it. A table in a
-  catalog has no such state: the catalog says which file is its newest, and
-  whoever wants a file that is not there fails by its name. Where the
-  catalog's own database was put back, it names an older file that is there,
-  or no table, and the table's programs say so ([When the catalog's database is
-  put back](#when-the-catalogs-database-is-put-back)).
+  oldest version kept. Start readers of the table again after it. A server of
+  the table still answers for the requests of those rows as taken for up to
+  twenty minutes ([Requests sent again](#requests-sent-again)): before they are
+  sent again, stop it and delete the directory `seen` in its log directory. A
+  table in a catalog has no such state: the catalog says which file is its
+  newest, and whoever wants a file that is not there fails by its name. Where
+  the catalog's own database was put back, it names an older file that is
+  there, or no table, and the table's programs say so ([When the catalog's
+  database is put back](#when-the-catalogs-database-is-put-back)).
 - **The versions of a table without a catalog**:
   `siglake_looks_lost_after_put` counts the commits after which the
   version they began from was not in the store as it had been, and
@@ -4944,18 +4947,24 @@ a program that are so now.
   `--shape`: without it a table of spans is made as one of logs. A server's
   own table (`--sink`) is made anew by one start with `--make-over-old-files`;
   take that out again after it, or the table is made anew the next time that
-  its catalog does not have it.
+  its catalog does not have it. That start forgets the requests whose rows are
+  in the old table, so that one that is sent again to fill the new one is
+  taken. `siglake create-table` cannot: before everything is sent again, stop
+  each server that had the old table and delete the directory `seen` in its log
+  directory for it, `<wal-dir>/tables/<namespace.table>/seen`.
 - **An earlier version.** The programs that say the line commit nothing on it
   and may stay at work: what a server takes is in its log. A compactor finds
-  the later version by itself before it commits. A second server of the same
-  table may not have read it, and then commits rows on the earlier one until
-  it finds it: where a table has more than one server, first kill (SIGKILL)
-  each that does not say the line within a minute. Then run the command, which
-  is `siglake catalog point` here too, and the others go on by themselves
-  within seconds. A server that was stopped meanwhile with rows that are not
-  in the table ended with status 1 and has them in its log, and none starts
-  before the command was run. A server without a log waits with its rows in
-  memory, also when it is told to stop: do not kill it before.
+  the later version by itself before it commits. **A second server of the same
+  table may not have read it, and then commits rows on the earlier one.** With
+  the first such commit the list by which it, its upkeep or a start would see
+  the later version is gone: only a program that has that version still says
+  so. Where a table has more than one server, first kill (SIGKILL) each that
+  does not say the line within a minute. Then run the command, which is
+  `siglake catalog point` here too, and the others go on by themselves within
+  seconds. A server that was stopped meanwhile with rows that are not in the
+  table ended with status 1 and has them in its log, and none starts before the
+  command was run. A server that says the line and has no log waits with its
+  rows in memory, also when it is told to stop: do not kill it before.
 
   The command takes the table to the version that it names. What another
   program has committed since to the one that the catalog names now is then
