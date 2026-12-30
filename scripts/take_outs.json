@@ -4471,7 +4471,7 @@
     "file": "src/catalog.rs",
     "by": "core: a_table_that_is_said_to_be_there_and_is_not_found_is_asked_for_again",
     "old": "if !there || pause > LONGEST_PAUSE {",
-    "new": "if !there || pause > std::time::Duration::ZERO {"
+    "new": "if !there || pause > Duration::ZERO {"
   },
   {
     "name": "a-renewal-claims-what-another-has-taken",
@@ -4590,7 +4590,7 @@
     "file": "src/catalog.rs",
     "by": "core: a_table_that_is_said_to_be_there_and_is_not_found_is_asked_for_again",
     "old": "if !there || pause > LONGEST_PAUSE {",
-    "new": "if !there || pause > std::time::Duration::from_millis(10) {"
+    "new": "if !there || pause > Duration::from_millis(10) {"
   },
   {
     "name": "a-claim-that-its-own-start-does-not-know-of-is-a-wall-to-it",
@@ -4654,5 +4654,19 @@
     "by": "core: a_claim_that_is_refused_for_another_column_is_not_said_to_be_anothers",
     "old": " && said.column() == Some(\"holder\"))",
     "new": ")"
+  },
+  {
+    "name": "the-tables-of-a-catalog-are-made-by-one-try-alone",
+    "file": "src/catalog.rs",
+    "by": "core: a_table_that_is_said_to_be_there_and_is_not_found_is_asked_for_again",
+    "old": "made(|| answered(within, client.batch_execute(&create))).await.context",
+    "new": "answered(within, client.batch_execute(&create)).await.context"
+  },
+  {
+    "name": "the-table-of-compactors-is-made-by-one-try-alone",
+    "file": "src/catalog.rs",
+    "by": "core: a_table_that_is_said_to_be_there_and_is_not_found_is_asked_for_again",
+    "old": "made(|| client.execute(COMPACTORS, &[])).await.context",
+    "new": "client.execute(COMPACTORS, &[]).await.context"
   }
 ]
