@@ -901,6 +901,15 @@ fn code_of(err: &anyhow::Error) -> Option<&SqlState> {
     err.chain().find_map(|cause| cause.downcast_ref::<tokio_postgres::Error>()?.code())
 }
 
+/// Whether the database refused a claim for a commit that has become
+/// another's: it has no holder for that, and so none is to be had. A row that
+/// is refused for another column is no claim of anybody's, as where the table
+/// was made with a column more that is to be filled.
+fn is_anothers(err: &anyhow::Error) -> bool {
+    let said = err.chain().find_map(|cause| cause.downcast_ref::<tokio_postgres::Error>()?.as_db_error());
+    said.is_some_and(|said| *said.code() == SqlState::NOT_NULL_VIOLATION && said.column() == Some("holder"))
+}
+
 /// `err` with what was asked and, where it is that the database's user may
 /// not, what the user is to be given.
 fn with_the_right(err: anyhow::Error, asked: &str) -> anyhow::Error {
@@ -1574,7 +1583,7 @@ impl Catalog {
                 );
                 let (manifests, rows): (Vec<String>, Vec<String>) = commits.iter().map(|(manifest, rows)| (manifest.to_string(), rows.to_string())).unzip();
                 match client.execute(&claim, &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table), Text(&by.name), Number(by.start), Texts(&manifests), Texts(&rows), Texts(&gone), Number(lease_ms)]).await {
-                    Err(err) if code_of(&err) == Some(&SqlState::NOT_NULL_VIOLATION) => Ok(false),
+                    Err(err) if is_anothers(&err) => Ok(false),
                     claimed => Ok(self.of_the_said(claimed, &format!("INSERT INTO siglake_claims commits of {table}"))? == manifests.len() as u64),
                 }
             }
@@ -2720,6 +2729,25 @@ pub(crate) mod said {
             other
         }
 
+        /// The answer to `asks` where it comes to what another session has
+        /// changed and is not done with, and waits: that ends with `ends`. It
+        /// waits where all of the program ask, or `aside`, on a connection of
+        /// its own.
+        async fn met<T: Send + 'static>(&self, theirs: &str, ends: &str, aside: bool, asks: impl Future<Output = Result<T>> + Send + 'static) -> T {
+            let other = self.another_session(theirs).await;
+            let pid: i32 = other.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+            // What a session sees of the others stands still in a transaction.
+            let looker = session(std::env::var("SIGLAKE_TEST_CATALOG").unwrap().trim()).await;
+            let waits = async || looker.query_one("SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))", &[&pid]).await.unwrap().get::<_, i64>(0) > 0;
+            let asks = tokio::spawn(asks);
+            while (aside && self.catalog.aside.available_permits() == ASIDE) || !waits().await {
+                assert!(!asks.is_finished(), "it waits for the other's");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            other.batch_execute(ends).await.unwrap();
+            asks.await.unwrap().unwrap()
+        }
+
         /// The commits of `table` that are claimed, each with who by.
         async fn held(&self, table: &TableName) -> Vec<(String, Claimant)> {
             self.standing().await.claims.into_iter().filter(|claim| claim.table == *table).map(|claim| (claim.manifest, claim.by)).collect()
@@ -2816,37 +2844,81 @@ pub(crate) mod said {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_claim_of_which_a_commit_becomes_anothers_meanwhile_is_taken_back_whole() {
         let Some(here) = Here::in_a_database().await else { return };
-        let database = here.database.as_ref().unwrap();
         let (table, a, b) = (fresh("said"), Claimant::new("a"), Claimant::new("b"));
         assert!(here.catalog.claim(&table, &a, &task(&["m0"]), &[], MINUTE).await.unwrap());
-        // What a session sees of the others stands still in a transaction.
-        let looker = session(std::env::var("SIGLAKE_TEST_CATALOG").unwrap().trim()).await;
-        let pid: i32 = database.own.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
-        // It waits for the other's where all of the program ask, and then on a
-        // connection of its own.
+        let theirs = format!("INSERT INTO siglake_claims VALUES ('{CATALOG_NAME}', '{}', '{}', 'm2', 'b', {}, 1000, {DB_NOW_MS} + {MINUTE})", table.namespace, table.table, b.start);
         for (ends, had, aside) in [("COMMIT", false, false), ("ROLLBACK", true, false), ("COMMIT", false, true), ("ROLLBACK", true, true)] {
-            database.own.batch_execute("BEGIN").await.unwrap();
-            let theirs = format!("INSERT INTO {}.siglake_claims VALUES ($1, $2, $3, 'm2', $4, $5, 1000, (extract(epoch FROM now()) * 1000)::bigint + 60000)", database.schema);
-            assert_eq!(database.own.execute(&theirs, &[&CATALOG_NAME, &table.namespace, &table.table, &b.name, &b.start]).await.unwrap(), 1);
-            let claim = tokio::spawn({
-                let (catalog, table, a) = (here.catalog.clone(), table.clone(), a.clone());
-                async move { catalog.claim(&table, &a, &task(&["m3", "m2", "m1"]), &[], MINUTE).await.unwrap() }
-            });
-            let began = std::time::Instant::now();
-            let waits = async || looker.query_one("SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))", &[&pid]).await.unwrap().get::<_, i64>(0) > 0;
-            while (aside && here.catalog.aside.available_permits() == ASIDE) || !waits().await {
-                assert!(began.elapsed() < LOCK_WAIT / 2 && !claim.is_finished(), "the claim waits for the other's");
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            database.own.batch_execute(ends).await.unwrap();
-            assert_eq!(claim.await.unwrap(), had, "{ends}, aside: {aside}");
+            let (catalog, of, who) = (here.catalog.clone(), table.clone(), a.clone());
+            assert_eq!(here.met(&theirs, ends, aside, async move { catalog.claim(&of, &who, &task(&["m3", "m2", "m1"]), &[], MINUTE).await }).await, had, "{ends}, aside: {aside}");
             let mut right = by(&a, &["m0"]);
             right.extend(if had { by(&a, &["m1", "m2", "m3"]) } else { by(&b, &["m2"]) });
             assert_eq!(here.held(&table).await, right, "{ends}, aside: {aside}");
             assert_eq!(here.catalog.let_go(&table, &b, &names(&["m2"])).await.unwrap(), u64::from(!had));
             assert_eq!(here.catalog.let_go(&table, &a, &names(&["m1", "m2", "m3"])).await.unwrap(), if had { 3 } else { 0 });
         }
-        database.gone().await;
+        here.gone().await;
+    }
+
+    /// Of claims that have run out, where what their holder does and what one
+    /// does that has seen them stand so meet at one commit, whichever comes
+    /// second goes by what the first has done: a claim of it as it stood is
+    /// refused once the holder has renewed it, and nothing of it is left; and
+    /// once the other has it a renewal comes back short by that one and a
+    /// letting go leaves it. Where the first takes its own back the second
+    /// has what it asked for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn where_a_renewal_a_claim_and_a_letting_go_meet_the_second_goes_by_the_first() {
+        let Some(here) = Here::in_a_database().await else { return };
+        let (a, b) = (Claimant::new("a"), Claimant::new("b"));
+        for (ends, done, aside) in [("COMMIT", true, false), ("ROLLBACK", false, false), ("COMMIT", true, true), ("ROLLBACK", false, true)] {
+            let said = format!("{ends}, aside: {aside}");
+            for second in ["claim", "renew", "let go"] {
+                let table = fresh("said");
+                assert!(here.catalog.claim(&table, &a, &task(&["m1", "m2"]), &[], MINUTE).await.unwrap());
+                here.turn(MINUTE).await;
+                let stood: Vec<_> = here.standing().await.claims.into_iter().filter(|claim| claim.table == table).collect();
+                let of = format!("until_ms = {DB_NOW_MS} + {MINUTE} WHERE table_name = '{}'", table.table);
+                let (renewed, taken) = (format!("UPDATE siglake_claims SET {of}"), format!("UPDATE siglake_claims SET holder = 'b', start_number = {}, {of} AND manifest = 'm2'", b.start));
+                let (catalog, of, first, other) = (here.catalog.clone(), table.clone(), a.clone(), b.clone());
+                let right = match second {
+                    "claim" => {
+                        let had = here.met(&renewed, ends, aside, async move { catalog.claim(&of, &other, &task(&["m0", "m1", "m2"]), &stood, MINUTE).await }).await;
+                        assert_eq!(had, !done, "{said}");
+                        if done { by(&a, &["m1", "m2"]) } else { by(&b, &["m0", "m1", "m2"]) }
+                    }
+                    "renew" => {
+                        let own = ["m1", "m2"].map(|manifest| (table.clone(), manifest.to_string()));
+                        let mut had = here.met(&taken, ends, aside, async move { catalog.renew(&first, &own, 2 * MINUTE).await }).await;
+                        had.sort();
+                        assert_eq!(had.into_iter().map(|(_, manifest)| manifest).collect::<Vec<_>>(), if done { vec!["m1"] } else { vec!["m1", "m2"] }, "{said}");
+                        let left: Vec<_> = here.standing().await.claims.into_iter().filter(|claim| claim.table == table).map(|claim| claim.left_ms > MINUTE).collect();
+                        assert_eq!(left, [true, !done], "{said}");
+                        if done { [by(&a, &["m1"]), by(&b, &["m2"])].concat() } else { by(&a, &["m1", "m2"]) }
+                    }
+                    _ => {
+                        let gone = here.met(&taken, ends, aside, async move { catalog.let_go(&of, &first, &names(&["m1", "m2"])).await }).await;
+                        assert_eq!(gone, if done { 1 } else { 2 }, "{said}");
+                        if done { by(&b, &["m2"]) } else { Vec::new() }
+                    }
+                };
+                assert_eq!(here.held(&table).await, right, "{second}, {said}");
+            }
+        }
+        here.gone().await;
+    }
+
+    /// A claim that the database refuses for something else than its holder is
+    /// an error, and not one of another's: here the table has a column more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_claim_that_is_refused_for_another_column_is_not_said_to_be_anothers() {
+        let Some(here) = Here::in_a_database().await else { return };
+        let (table, a) = (fresh("said"), Claimant::new("a"));
+        assert_eq!(here.catalog.ask(&table, "a", 1, "", 0, MINUTE).await.unwrap(), 0);
+        let other = here.another_session("ALTER TABLE siglake_claims ADD COLUMN more BIGINT NOT NULL").await;
+        other.batch_execute("COMMIT").await.unwrap();
+        let err = here.catalog.claim(&table, &a, &task(&["m1"]), &[], MINUTE).await.unwrap_err();
+        assert!(format!("{err:#}").contains("\"more\"") && !away(&err) && !may_have_been_made(&err), "{err:#}");
+        here.gone().await;
     }
 
     /// Of programs that claim for the first time at the same moment, where the

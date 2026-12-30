@@ -33,7 +33,9 @@ pub const STANDS: Duration = Duration::from_secs(30);
 /// How long after a renewal that did not go through it is tried again, where
 /// a quarter of the lease is longer: so that once the catalog is back the
 /// next has gone through within [`STANDS`], though the one before it may take
-/// a quarter of a minute to be given up.
+/// a quarter of a minute to be given up. Where `SIGLAKE_CATALOG_LOCK_SECS` is
+/// a quarter of a minute itself or more that may take longer, and what has
+/// not been renewed by then may be merged twice.
 const AGAIN: Duration = Duration::from_secs(5);
 
 /// A commit: its table, and its manifest there.
@@ -209,12 +211,14 @@ impl Claims {
 
     /// Renew the claims every quarter of the lease from now on, in a task of
     /// its own, until what this gives back is dropped. Not more seldom than
-    /// each [`STANDS`]: where the catalog's clock is set on, all have run out
-    /// with nobody having been away. A renewal that does not go through is
+    /// each two thirds of [`STANDS`]: where the catalog's clock is set on, all
+    /// have run out with nobody having been away, and the holder's next
+    /// renewal is to be through, though it be a slow one, before another has
+    /// seen them stand so for that long. A renewal that does not go through is
     /// tried again, and sooner. The task is of the runtime this is called in,
     /// which is to be one that lives for as long as anything is merged.
     pub fn renewed(self: &Arc<Claims>) -> Renewed {
-        let (claims, every) = (self.clone(), (self.lease / 4).min(STANDS));
+        let (claims, every) = (self.clone(), (self.lease / 4).min(STANDS * 2 / 3));
         let (mut next, mut failed) = (self.clock.now() + every, false);
         Renewed(tokio::spawn(async move {
             loop {
@@ -322,12 +326,12 @@ mod tests {
 
     /// The claims of one that does nothing for ten minutes stand through all
     /// of them, never with less than three quarters of the lease before them,
-    /// and where the lease is a long one not with half a minute less than it.
+    /// and where the lease is a long one not with twenty seconds less than it.
     /// Once their renewing is ended they run out.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn claims_stand_for_as_long_as_they_are_renewed_whatever_their_holder_does() {
         Here::in_both(async |here: Arc<Here>| {
-            for lease in [LEASE, 5 * LEASE] {
+            for lease in [LEASE / 2, 5 * LEASE] {
                 let (table, other, clock) = (fresh("said"), fresh("said"), Turned::new());
                 let (a, b) = (start_for(&here, "a", &clock, lease), start(&here, "b", &Turned::new()));
                 let renewed = a.renewed();
@@ -339,7 +343,8 @@ mod tests {
                     assert_eq!((commits(&standing, &table).len(), commits(&standing, &other).len()), (2, 1));
                     least = standing.claims.iter().filter(|claim| claim.by == *a.who()).map(|claim| claim.left_ms).fold(least, i64::min);
                 }
-                assert!(least > whole - 35_000 && least <= whole - 25_000, "{least} ms of {whole} before them at the least");
+                let every = (whole / 4).min(20_000);
+                assert!(least > whole - every - 5000 && least <= whole - every + 5000, "{least} ms of {whole} before them at the least");
                 assert!(!b.claim(&table, &task(&["m2", "m3"])).await.unwrap());
                 assert!(a.taken().is_empty());
                 ended(renewed, &a).await;
@@ -380,9 +385,9 @@ mod tests {
             assert!(b.claim(&table, &task(&["m2", "m3"])).await.unwrap());
             assert_eq!(a.let_go(&table, &names(&["m3", "m4"])).await.unwrap(), 1, "the other has the one of them");
             let renewed = a.renewed();
-            pass(&here, &clock, 30, true).await;
+            pass(&here, &clock, 20, true).await;
             assert_eq!(a.taken().drain().collect::<Vec<_>>(), [(table.clone(), "m2".to_string())]);
-            assert_eq!(left().await, [("a", 120), ("b", 90), ("b", 90)].map(|(name, left)| (name.to_string(), left)));
+            assert_eq!(left().await, [("a", 120), ("b", 100), ("b", 100)].map(|(name, left)| (name.to_string(), left)));
             pass(&here, &clock, 60, true).await;
             assert!(a.taken().is_empty());
             ended(renewed, &a).await;
@@ -494,7 +499,7 @@ mod tests {
         let until = async || here.standing().await.claims.iter().map(|claim| claim.until_ms).collect::<Vec<_>>();
         let (before, waited) = (until().await, crate::catalog::locks_waited_out());
         let other = here.another_session("SELECT 1 FROM siglake_claims WHERE manifest = 'm2' FOR UPDATE").await;
-        pass(&here, &clock, 35, true).await;
+        pass(&here, &clock, 25, true).await;
         assert!(crate::catalog::locks_waited_out() >= waited + 2);
         assert_eq!((until().await, a.taken().len(), a.held.lock().unwrap().commits.len()), (before, 0, 2));
         other.batch_execute("ROLLBACK").await.unwrap();
