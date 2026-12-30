@@ -4472,5 +4472,117 @@
     "by": "core: the_first_to_claim_make_the_tables_and_all_of_them_have_what_they_claim",
     "old": "client.execute(table, &[]).await.map_err(|_| with_the_right(first, name))?;",
     "new": "return Err(with_the_right(first, name));"
+  },
+  {
+    "name": "a-renewal-claims-what-another-has-taken",
+    "file": "src/catalog.rs",
+    "by": "core: claims_are_renewed_by_one_question_which_says_whose_they_are_still",
+    "old": "WHERE k.catalog_name = $1 AND k.holder = $2 AND k.start_number = $3 ORDER BY",
+    "new": "WHERE k.catalog_name = $1 AND (k.holder = $2 AND k.start_number = $3 OR TRUE) ORDER BY"
+  },
+  {
+    "name": "a-renewal-is-of-every-start-of-a-name",
+    "file": "src/catalog.rs",
+    "by": "core: claims_are_renewed_by_one_question_which_says_whose_they_are_still",
+    "old": "WHERE k.catalog_name = $1 AND k.holder = $2 AND k.start_number = $3 ORDER BY",
+    "new": "WHERE k.catalog_name = $1 AND k.holder = $2 AND $3::bigint > 0 ORDER BY"
+  },
+  {
+    "name": "a-renewal-in-memory-is-of-every-start-of-a-name",
+    "file": "src/catalog.rs",
+    "by": "core: claims_are_renewed_by_one_question_which_says_whose_they_are_still",
+    "old": "said.claims.get_mut(commit).filter(|claim| claim.by == *by)",
+    "new": "said.claims.get_mut(commit).filter(|claim| claim.by.name == by.name)"
+  },
+  {
+    "name": "a-renewal-leaves-the-claims-their-time",
+    "file": "src/catalog.rs",
+    "by": "core: claims_are_renewed_by_one_question_which_says_whose_they_are_still",
+    "old": "SET until_ms = (SELECT {DB_NOW_MS}) + $7::bigint FROM own",
+    "new": "SET until_ms = k.until_ms + 0 * $7::bigint FROM own"
+  },
+  {
+    "name": "a-renewal-is-of-more-than-it-names",
+    "file": "src/catalog.rs",
+    "by": "core: claims_are_renewed_by_one_question_which_says_whose_they_are_still",
+    "old": " AND {one}.manifest = {other}.manifest\");",
+    "new": "\");"
+  },
+  {
+    "name": "claims-are-renewed-every-half-of-the-lease",
+    "file": "src/claims.rs",
+    "by": "core: claims_stand_for_as_long_as_they_are_renewed_whatever_their_holder_does",
+    "old": "(self.lease / 4).min(STANDS)",
+    "new": "(self.lease / 2).min(2 * STANDS)"
+  },
+  {
+    "name": "claims-are-renewed-for-good",
+    "file": "src/claims.rs",
+    "by": "core: claims_stand_for_as_long_as_they_are_renewed_whatever_their_holder_does",
+    "old": "        self.0.abort();",
+    "new": "        let _ = &self.0;"
+  },
+  {
+    "name": "a-renewal-that-failed-waits-for-its-next-turn",
+    "file": "src/claims.rs",
+    "by": "core: a_renewal_is_tried_again_and_what_another_has_taken_is_handed_over",
+    "old": "claims.clock.now() + AGAIN.min(every)",
+    "new": "claims.clock.now() + every"
+  },
+  {
+    "name": "what-another-has-taken-is-not-said",
+    "file": "src/claims.rs",
+    "by": "core: a_renewal_is_tried_again_and_what_another_has_taken_is_handed_over",
+    "old": "self.taken.0.send(commit).ok();",
+    "new": "drop(commit);"
+  },
+  {
+    "name": "what-is-let-go-of-is-renewed-still",
+    "file": "src/claims.rs",
+    "by": "core: a_renewal_is_tried_again_and_what_another_has_taken_is_handed_over",
+    "old": "held.commits.remove(&(table.clone(), manifest.clone()));",
+    "new": "let _ = (&mut *held, manifest);"
+  },
+  {
+    "name": "what-was-let-go-of-and-claimed-anew-is-said-to-be-taken",
+    "file": "src/claims.rs",
+    "by": "core: what_was_let_go_of_while_it_was_renewed_was_not_taken",
+    "old": "if held.commits.get(&commit) == Some(&claim) {",
+    "new": "if held.commits.get(&commit) >= Some(&claim) {"
+  },
+  {
+    "name": "a-claim-seen-to-have-run-out-is-anybodys-at-once",
+    "file": "src/claims.rs",
+    "by": "core: a_claim_that_has_run_out_is_a_wall_until_it_was_seen_to_stand_so",
+    "old": "now.saturating_sub(*since) >= STANDS",
+    "new": "now.saturating_sub(*since) >= STANDS / 1000"
+  },
+  {
+    "name": "a-claim-that-is-anybodys-is-said-to-be-a-wall",
+    "file": "src/claims.rs",
+    "by": "core: a_claim_that_has_run_out_is_a_wall_until_it_was_seen_to_stand_so",
+    "old": "began.saturating_sub(since) < STANDS",
+    "new": "began.saturating_sub(since) < STANDS * 1000"
+  },
+  {
+    "name": "a-claim-that-was-renewed-has-stood-since-it-first-ran-out",
+    "file": "src/claims.rs",
+    "by": "core: a_claim_that_has_run_out_is_a_wall_until_it_was_seen_to_stand_so",
+    "old": "was.stood() == claim.stood()",
+    "new": "was.by == claim.by"
+  },
+  {
+    "name": "a-look-that-is-not-answered-is-one-that-saw-it-stand",
+    "file": "src/claims.rs",
+    "by": "core: a_claim_that_has_run_out_is_a_wall_until_it_was_seen_to_stand_so",
+    "old": "        let mut standing = answer?;",
+    "new": "        let mut standing = answer.inspect_err(|_| run_out.clone_from(&before))?;"
+  },
+  {
+    "name": "claims-of-a-long-lease-are-renewed-by-its-quarter-alone",
+    "file": "src/claims.rs",
+    "by": "core: claims_stand_for_as_long_as_they_are_renewed_whatever_their_holder_does",
+    "old": "(self.lease / 4).min(STANDS)",
+    "new": "(self.lease / 4)"
   }
 ]

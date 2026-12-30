@@ -850,7 +850,7 @@ pub struct Claim {
 
 impl Claim {
     /// The claim as it stood: whoever made it, renewed since, it is another.
-    fn stood(&self) -> String {
+    pub(crate) fn stood(&self) -> String {
         format!("{} {} {}", self.by.start, self.until_ms, self.manifest)
     }
 }
@@ -1564,6 +1564,49 @@ impl Catalog {
                     Err(err) if code_of(&err) == Some(&SqlState::NOT_NULL_VIOLATION) => Ok(false),
                     claimed => Ok(self.of_the_said(claimed, &format!("INSERT INTO siglake_claims commits of {table}"))? == manifests.len() as u64),
                 }
+            }
+        }
+    }
+
+    /// Claim again, for `lease_ms` from now, those of `held` that `by` has
+    /// claimed, of whatever tables, by one statement. Says which they are. A
+    /// claim that had run out is its holder's again where nobody has taken
+    /// it. One that another has taken is not, nor one that is gone: it is
+    /// missing from the answer, and nothing is claimed for it.
+    pub async fn renew(&self, by: &Claimant, held: &[(TableName, String)], lease_ms: i64) -> Result<Vec<(TableName, String)>> {
+        match &self.kept {
+            Kept::Memory { said, away, .. } => {
+                Self::there(away)?;
+                let (now, mut said) = (self.now(), said.lock().expect("the catalog"));
+                let mut renewed = Vec::new();
+                for commit in held {
+                    if let Some(claim) = said.claims.get_mut(commit).filter(|claim| claim.by == *by) {
+                        claim.until_ms = now + lease_ms;
+                        renewed.push(commit.clone());
+                    }
+                }
+                Ok(renewed)
+            }
+            Kept::Postgres { url, client, lock_wait } => {
+                let client = self.client(url, client, *lock_wait).await?;
+                if !self.said_there(&client).await? {
+                    return Ok(Vec::new());
+                }
+                let same = |one: &str, other: &str| format!("{one}.table_namespace = {other}.table_namespace AND {one}.table_name = {other}.table_name AND {one}.manifest = {other}.manifest");
+                let renew = format!(
+                    "WITH own AS (SELECT k.table_namespace, k.table_name, k.manifest FROM siglake_claims AS k \
+                     JOIN unnest($4::text[], $5::text[], $6::text[]) AS held (table_namespace, table_name, manifest) ON {} \
+                     WHERE k.catalog_name = $1 AND k.holder = $2 AND k.start_number = $3 ORDER BY k.table_namespace, k.table_name, k.manifest FOR UPDATE OF k) \
+                     UPDATE siglake_claims AS k SET until_ms = (SELECT {DB_NOW_MS}) + $7::bigint FROM own WHERE k.catalog_name = $1 AND {} \
+                     RETURNING k.table_namespace, k.table_name, k.manifest",
+                    same("k", "held"),
+                    same("k", "own")
+                );
+                let of = |part: fn(&(TableName, String)) -> &String| held.iter().map(part).cloned().collect::<Vec<String>>();
+                let (namespaces, tables, manifests) = (of(|(table, _)| &table.namespace), of(|(table, _)| &table.table), of(|(_, manifest)| manifest));
+                let renewed = client.change(&renew, &[Text(CATALOG_NAME), Text(&by.name), Number(by.start), Texts(&namespaces), Texts(&tables), Texts(&manifests), Number(lease_ms)]).await;
+                let (renewed, _) = self.of_the_said(renewed, "UPDATE siglake_claims until when they are")?;
+                Ok(renewed.iter().map(|row| (TableName { namespace: row.said(0), table: row.said(1) }, row.said(2))).collect())
             }
         }
     }
@@ -2469,13 +2512,13 @@ pub(crate) mod tests {
 /// What is asked and claimed, in the catalog held in memory and in the
 /// database that `SIGLAKE_TEST_CATALOG` names, by the same tests.
 #[cfg(test)]
-mod said {
-    use super::tests::fresh;
+pub(crate) mod said {
+    pub(crate) use super::tests::fresh;
     use super::*;
     use crate::iceberg::tests::session;
     use std::future::Future;
 
-    const MINUTE: i64 = 60_000;
+    pub(crate) const MINUTE: i64 = 60_000;
 
     /// What goes over connections to a database: each message that asks for
     /// something, in turn, and each error that comes back.
@@ -2498,6 +2541,8 @@ mod said {
                 loop {
                     let (client, _) = listener.accept().await.unwrap();
                     let database = tokio::net::TcpStream::connect(&at).await.unwrap();
+                    client.set_nodelay(true).unwrap();
+                    database.set_nodelay(true).unwrap();
                     let ((asks, told), (answers, asked), sent) = (client.into_split(), database.into_split(), taken.clone());
                     tokio::spawn(async move {
                         // The first message of a client says no kind.
@@ -2562,7 +2607,7 @@ mod said {
 
     /// A schema of a test's own in the database the tests are given, in which
     /// the database's clock is one the test turns.
-    struct Database {
+    pub(crate) struct Database {
         /// The way to it, by which everything is taken down, and its name.
         url: String,
         sent: Arc<Sent>,
@@ -2603,14 +2648,14 @@ mod said {
     }
 
     /// A catalog, and what a test does to it from outside.
-    struct Here {
-        catalog: Arc<Catalog>,
+    pub(crate) struct Here {
+        pub(crate) catalog: Arc<Catalog>,
         database: Option<Database>,
     }
 
     impl Here {
         /// The same test in both catalogs, the second where there is one.
-        async fn in_both<F: Future<Output = ()>>(test: impl Fn(Arc<Here>) -> F) {
+        pub(crate) async fn in_both<F: Future<Output = ()>>(test: impl Fn(Arc<Here>) -> F) {
             test(Arc::new(Here { catalog: Catalog::memory(), database: None })).await;
             let Some(here) = Self::in_a_database().await else { return };
             test(here.clone()).await;
@@ -2623,11 +2668,29 @@ mod said {
         }
 
         /// The clock that asks and claims go by is so much further on.
-        async fn turn(&self, ms: i64) {
+        pub(crate) async fn turn(&self, ms: i64) {
             self.catalog.ahead.fetch_add(ms, Ordering::SeqCst);
             if let Some(database) = &self.database {
                 assert_eq!(database.own.execute(&format!("UPDATE {}.turned SET ms = ms + $1", database.schema), &[&ms]).await.unwrap(), 1);
             }
+        }
+
+        /// Whatever goes by that clock is not answered from now on, or is
+        /// again: the catalog in memory is away, and the database has a time
+        /// that is none.
+        pub(crate) async fn goes_away(&self, away: bool) {
+            match (&self.catalog.kept, &self.database) {
+                (Kept::Memory { away: is, .. }, _) => is.store(away, Ordering::SeqCst),
+                (_, Some(database)) => {
+                    let ms: i64 = if away { 400_000_000_000_000_000 } else { -400_000_000_000_000_000 };
+                    assert_eq!(database.own.execute(&format!("UPDATE {}.turned SET ms = ms + $1", database.schema), &[&ms]).await.unwrap(), 1);
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        pub(crate) fn in_memory(&self) -> bool {
+            self.database.is_none()
         }
 
         /// The commits of `table` that are claimed, each with who by.
@@ -2635,23 +2698,23 @@ mod said {
             self.standing().await.claims.into_iter().filter(|claim| claim.table == *table).map(|claim| (claim.manifest, claim.by)).collect()
         }
 
-        async fn standing(&self) -> Standing {
+        pub(crate) async fn standing(&self) -> Standing {
             self.catalog.standing().await.unwrap()
         }
 
         /// How many statements were sent since this was last asked. In
         /// memory there are none to count.
-        fn sent(&self) -> Option<usize> {
+        pub(crate) fn sent(&self) -> Option<usize> {
             self.database.as_ref().map(|database| database.sent.since().len())
         }
     }
 
     /// A task of these commits, each of a thousand rows.
-    fn task(commits: &[&str]) -> Vec<(String, u64)> {
+    pub(crate) fn task(commits: &[&str]) -> Vec<(String, u64)> {
         commits.iter().map(|commit| (commit.to_string(), 1000)).collect()
     }
 
-    fn names(commits: &[&str]) -> Vec<String> {
+    pub(crate) fn names(commits: &[&str]) -> Vec<String> {
         commits.iter().map(|commit| commit.to_string()).collect()
     }
 
@@ -2782,6 +2845,57 @@ mod said {
             assert_eq!(here.held(&table).await, right);
             here.database.as_ref().unwrap().gone().await;
         }
+    }
+
+    /// The claims of one start, of whatever tables, are claimed again by one
+    /// statement. Its answer is short by exactly those that another has taken
+    /// meanwhile, or that are gone, and those stay as they are. One that had
+    /// run out and that nobody took is its holder's again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn claims_are_renewed_by_one_question_which_says_whose_they_are_still() {
+        Here::in_both(async |here: Arc<Here>| {
+            let (one, other, forgotten) = (fresh("said"), fresh("said"), fresh("said"));
+            let (a, again, b) = (Claimant::new("a"), Claimant::new("a"), Claimant::new("b"));
+            let of = |table: &TableName, commits: &[&str]| commits.iter().map(|commit| (table.clone(), commit.to_string())).collect::<Vec<_>>();
+            let sorted = |mut commits: Vec<(TableName, String)>| {
+                commits.sort();
+                commits
+            };
+            for (table, commits) in [(&one, ["m1", "m2", "m3"]), (&other, ["m1", "m2", "m3"]), (&forgotten, ["m1", "m2", "m3"])] {
+                assert!(here.catalog.claim(table, &a, &task(&commits), &[], MINUTE).await.unwrap());
+            }
+            assert!(here.catalog.claim(&one, &b, &task(&["m4"]), &[], MINUTE).await.unwrap());
+            let held = [of(&one, &["m1", "m2", "m3"]), of(&other, &["m1", "m2", "m3"]), of(&forgotten, &["m1", "m2", "m3"])].concat();
+            here.turn(MINUTE / 2).await;
+            here.sent();
+            assert_eq!(sorted(here.catalog.renew(&a, &held, MINUTE).await.unwrap()), sorted(held.clone()));
+            assert!(here.sent().is_none_or(|sent| sent == 1));
+            let left = async || here.standing().await.claims.into_iter().map(|claim| (claim.by, claim.left_ms > MINUTE - 10_000)).collect::<Vec<_>>();
+            assert_eq!(left().await.into_iter().filter(|(by, whole)| *by == a && *whole).count(), 9);
+            assert!(left().await.contains(&(b.clone(), false)), "another's is not renewed with them");
+            // They have run out, but the ones the other claims. It takes one
+            // of them, and one of the tables is forgotten.
+            here.turn(MINUTE).await;
+            let gone: Vec<_> = here.standing().await.claims.into_iter().filter(|claim| claim.table == other && claim.manifest == "m2").collect();
+            assert!(here.catalog.claim(&other, &b, &task(&["m2"]), &gone, 10 * MINUTE).await.unwrap());
+            here.catalog.swap(&forgotten, None, "a").await.unwrap();
+            assert!(here.catalog.forget(&forgotten).await.unwrap());
+            // Not those of another start of the name, whatever it says it has.
+            assert_eq!(here.catalog.renew(&again, &held, MINUTE).await.unwrap(), []);
+            assert_eq!(left().await.into_iter().filter(|(by, whole)| *by == a && *whole).count(), 0);
+            let right = [of(&one, &["m1", "m2", "m3"]), of(&other, &["m1", "m3"])].concat();
+            assert_eq!(sorted(here.catalog.renew(&a, &held, MINUTE).await.unwrap()), sorted(right.clone()));
+            let standing = here.standing().await.claims;
+            let theirs: Vec<_> = standing.iter().filter(|claim| claim.by == a).map(|claim| (claim.table.clone(), claim.manifest.clone())).collect();
+            assert_eq!(theirs, sorted(right));
+            assert!(standing.iter().filter(|claim| claim.by == a).all(|claim| claim.left_ms > MINUTE - 10_000));
+            assert_eq!(standing.iter().filter(|claim| claim.by == b).map(|claim| (claim.manifest.as_str(), claim.left_ms > MINUTE)).collect::<Vec<_>>(), if one < other { [("m4", false), ("m2", true)] } else { [("m2", true), ("m4", false)] });
+            // Of what it names alone, though it has more.
+            here.turn(MINUTE / 2).await;
+            assert_eq!(here.catalog.renew(&a, &of(&one, &["m1"]), MINUTE).await.unwrap(), of(&one, &["m1"]));
+            assert_eq!(left().await.into_iter().filter(|(by, whole)| *by == a && *whole).count(), 1);
+        })
+        .await;
     }
 
     /// A claim stands until a time of the catalog's own clock, which may be

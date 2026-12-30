@@ -12,6 +12,7 @@ pub mod batch;
 pub mod behind;
 pub mod bench;
 pub mod catalog;
+pub mod claims;
 pub mod commit;
 pub mod commitbench;
 pub mod compact;
