@@ -10675,9 +10675,9 @@ mod tests {
     /// not without one. The connection of a writer is cut between the change
     /// of the table's row and the answer to it, and three versions are made
     /// before it has another: its rows are in the table, once, though no
-    /// log's record names them. The answer to a merge is lost for three
-    /// versions as well, and then that to a drop, where the old snapshots
-    /// are kept for no time and only the versions' logs still name it.
+    /// log's record names them. So it is with a merge, and with a drop where
+    /// the old snapshots are kept for no time: of that the newest version has
+    /// nothing left, and only the versions' logs still name it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_commit_is_known_again_whose_answer_was_lost_with_the_connection_to_the_catalog() {
         use crate::catalog::{Catalog, TableName};
@@ -10696,15 +10696,8 @@ mod tests {
         for (round, what) in ["rows", "merge", "drop"].into_iter().enumerate() {
             let first = first_two(&mut writer).await;
             let (before, sum) = (writer.version(), first.iter().flat_map(|(_, files)| files).map(|file| file.rows).sum::<u64>());
-            // The first is a connection that is cut, the others an answer
-            // that is lost on the way from one.
-            let answer = match what {
-                "rows" => {
-                    way.cuts.store(true, Relaxed);
-                    way.cut.clone()
-                }
-                _ => catalog.lose_an_answer(Fate::Done),
-            };
+            way.cuts.store(true, Relaxed);
+            let answer = way.cut.clone();
             let commit = async {
                 match what {
                     "rows" => writer.append(&[there(&store, "f3", 3).await], Some(&delta(3, "api"))).await,
@@ -10740,6 +10733,63 @@ mod tests {
         assert_eq!(end.wrong().await, Vec::<String>::new());
         assert_eq!(end.upkept().await, Vec::<String>::new());
         assert!(others.forget(&name).await.unwrap());
+    }
+
+    /// A writer that has given a swap up tries again, and both wait in the
+    /// database for the table's row, which another session holds for longer
+    /// than the writer waits for an answer. Once it is let go of the first
+    /// is made and the second is told that it is not. The version is the
+    /// first's, by its name, and the rows are in the table once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn of_two_tries_that_wait_in_the_database_the_first_is_made_and_the_second_is_not() {
+        use crate::catalog::{Catalog, TableName};
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let url = url.trim();
+        let (store, asked) = Asked::over();
+        let name = TableName { namespace: "waits".to_string(), table: format!("t_{}", uuid::Uuid::now_v7().simple()) };
+        let (catalog, others) = (Catalog::postgres(url), Catalog::postgres(url));
+        let place = store.clone().in_catalog(others.clone(), name.clone());
+        let mut writer = Table::open_or_create(store.clone().in_catalog(catalog, name.clone()), TableOptions::default()).await.unwrap();
+        writer.append(&[there(&store, "f1", 1).await], Some(&delta(1, "api"))).await.unwrap();
+
+        let (holder, looker) = (session(url).await, session(url).await);
+        let pid: i32 = holder.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+        holder.batch_execute("BEGIN").await.unwrap();
+        assert_eq!(holder.query("SELECT 1 FROM iceberg_tables WHERE table_namespace = $1 AND table_name = $2 FOR UPDATE", &[&name.namespace, &name.table]).await.unwrap().len(), 1);
+        let files = [there(&store, "f2", 2).await];
+        let meanwhile = async {
+            // The second waits behind the first, which waits for the holder.
+            let waiting = "WITH first AS (SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))) \
+                           SELECT count(*) FROM pg_stat_activity AS other WHERE pid IN (SELECT pid FROM first) OR EXISTS (SELECT 1 FROM first WHERE first.pid = ANY(pg_blocking_pids(other.pid)))";
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while looker.query_one(waiting, &[&pid]).await.unwrap().get::<_, i64>(0) < 2 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("two swaps wait for the row");
+            // The names are in the order in which they were given.
+            let mut tries: Vec<String> = asked.names().await.into_iter().filter(|name| crate::catalog::version_of(name) == Some(3)).collect();
+            tries.sort();
+            holder.batch_execute("ROLLBACK").await.unwrap();
+            tries
+        };
+        let counted = Some(delta(2, "api"));
+        let (told, tries) = tokio::join!(writer.append(&files, counted.as_ref()), meanwhile);
+        let outcome = told.unwrap();
+        assert_eq!((outcome.version, outcome.conflicts, tries.len()), (3, 0, 2), "{tries:?}");
+        assert_eq!(others.current(&name).await.unwrap(), Some(store.url_for(&tries[0])), "{tries:?}");
+        let other = Table::open(place.clone(), TableOptions::default()).await.unwrap().unwrap();
+        let mut end = Lost { store: place, asked, other, told: String::new(), made: true, in_doubt: false, left: Vec::new(), holds: [("f1".to_string(), 10), ("f2".to_string(), 20)].into() };
+        assert_eq!((end.wrong().await, end.upkept().await), Default::default());
+        assert!(others.forget(&name).await.unwrap());
+    }
+
+    /// A session of the database at `url`, for a test's own questions.
+    async fn session(url: &str) -> tokio_postgres::Client {
+        let (session, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        session
     }
 
     /// A swap that the database refuses is not one that may have been made:
@@ -10779,14 +10829,9 @@ mod tests {
         let (catalog, others) = (Catalog::postgres(&way.url), Catalog::postgres(url.trim()));
         assert!(others.swap(&name, None, "a").await.unwrap());
 
-        let session = || async {
-            let (session, connection) = tokio_postgres::connect(url.trim(), tokio_postgres::NoTls).await.unwrap();
-            tokio::spawn(connection);
-            session
-        };
         // What a session sees of the others stands still in a transaction:
         // another than the holder looks at who waits for it.
-        let (holder, looker) = (session().await, session().await);
+        let (holder, looker) = (session(url.trim()).await, session(url.trim()).await);
         let pid: i32 = holder.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
         holder.batch_execute("BEGIN").await.unwrap();
         assert_eq!(holder.query("SELECT 1 FROM iceberg_tables WHERE table_namespace = $1 AND table_name = $2 FOR UPDATE", &[&name.namespace, &name.table]).await.unwrap().len(), 1);
