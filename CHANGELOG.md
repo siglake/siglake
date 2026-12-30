@@ -48,15 +48,18 @@
   that has rows of such a table in its log does not start for any of its tables
   until that is seen to. A script that empties a table with `siglake catalog
   forget` and a start has to end every server and compactor of the table before
-  the `forget`: one that runs on takes nothing of the new table. A server's own
+  the `forget`: one that runs on takes nothing of the new table, and where its
+  line has a command, that one would put the old table back. A server's own
   table (`--sink`) is then made by one start with `--make-over-old-files`, and
   the start after it is without. One that requests name is made by `siglake
   create-table <namespace.table> --tables-root ... --make-over-old-files`, with
-  `--shape traces` or `--shape metrics` where it is not one of logs, before the
-  servers are started. Or give the new table another place. Where a table was
-  put back on purpose, by hand in the database, and nothing has been committed
-  to it since, its next start may be refused as well:
-  `--go-on-from-older-version`, for one start, is the way on.
+  what the old one had (`--shape traces` or `--shape metrics` where it is not
+  one of logs, `--partition day` where it is divided by days, and its `--index`
+  and `--retention-secs`, if any), before the servers are started. Or give the
+  new table another place. Where a table was put back on purpose, by hand in
+  the database, and nothing has been committed to it since, its next start may
+  be refused as well: `--go-on-from-older-version`, for one start, is the way
+  on.
 - **Where a table was made anew under an older release, upkeep now fails and
   says so.** It says that `the files of another table lie at ...`, with that
   one's newest version and rows and the command for each of the two ways, and

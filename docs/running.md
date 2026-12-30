@@ -5167,16 +5167,19 @@ What the line can say, and what to do:
   it has to be killed, and those rows are lost. "Another table under the name",
   below, has what to do first.)
 
-  Then run the `siglake create-table …` that the refusal names, with its
-  `--shape`: without it a table of spans is made as one of logs. A server's own
-  table (`--sink`) is made anew by one start with `--make-over-old-files`; take
-  that out again after it, or the table is made anew the next time that its
-  catalog does not have it. The old table's rows are then gone for good: at its
-  next look, within ten minutes at the default, upkeep deletes every data file
-  of it that is more than a day older than the new table, and the others as they
-  come to that age. Rows that a server's log still holds go into the new table:
-  where they are not wanted there, see before the `forget` that the log has none
-  (no file `.wal` is left). Start every reader of the table again.
+  Then run the `siglake create-table …` that the refusal names, with the
+  `--shape` and the `--partition` that it has there: without them a table of
+  spans is made as one of logs, and one that is divided by days as one that is
+  not. An `--index` or a `--retention-secs` that the old one had is not in it,
+  and is to be added. A server's own table (`--sink`) is made anew by one start
+  with `--make-over-old-files`; take that out again after it, or the table is
+  made anew the next time that its catalog does not have it. The old table's
+  rows are then gone for good: at its next look, within ten minutes at the
+  default, upkeep deletes every data file of it that is more than a day older
+  than the new table, and the others as they come to that age. Rows that a
+  server's log still holds go into the new table: where they are not wanted
+  there, see before the `forget` that the log has none (no file `.wal` is left).
+  Start every reader of the table again.
 
   The start with `--make-over-old-files` forgets the requests whose rows are in
   the old table, so that one that is sent again to fill the new one is taken.
@@ -7083,14 +7086,16 @@ that keeps the table, then the other writers, and with them every job that runs
   watch](#what-to-watch)).
 - A script that empties a table by `siglake catalog forget` and a start of the
   server has to end every server and compactor of the table before the `forget`:
-  one that runs on takes nothing of the new table. A server's own table
+  one that runs on takes nothing of the new table, and where its line has a
+  command, that one would put the old table back. A server's own table
   (`--sink`) is then made by one start with `--make-over-old-files`, and the
   start after it is without. One that requests name is made by `siglake
   create-table <namespace.table> --tables-root … --make-over-old-files`, with
-  `--shape traces` or `--shape metrics` where it is not one of logs, before any
-  start. Start the other programs and every reader after that. What a script
-  that sends the same requests again has to do besides is under "No row" in
-  [When the catalog's database is put
+  what the old one had (`--shape traces` or `--shape metrics` where it is not
+  one of logs, `--partition day` where it is divided by days, and its `--index`
+  and `--retention-secs`, if any), before any start. Start the other programs
+  and every reader after that. What a script that sends the same requests again
+  has to do besides is under "No row" in [When the catalog's database is put
   back](#when-the-catalogs-database-is-put-back).
 
 To go back to 1.0.4 was not tried. By the code it reads what 1.0.5 has written,
