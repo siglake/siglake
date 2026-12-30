@@ -10371,6 +10371,123 @@ mod tests {
         );
     }
 
+    /// A way to a database that is cut when a test says so: what a client
+    /// sends goes through, and so does what it is answered, until the
+    /// answer that says that one row was changed.
+    struct Way {
+        url: String,
+        cuts: Arc<std::sync::atomic::AtomicBool>,
+        /// That answer has come and gone no further, and the connection is
+        /// closed on both sides once the test has said so.
+        cut: Arc<crate::catalog::LostAnswer>,
+    }
+
+    impl Way {
+        async fn to(url: &str) -> Way {
+            let (who, place) = url.split_once('@').expect("who asks");
+            let (at, database) = place.split_once('/').expect("a database");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let way = Way { url: format!("{who}@{}/{database}", listener.local_addr().unwrap()), cuts: Arc::default(), cut: Arc::default() };
+            let (at, cuts, cut) = (at.to_string(), way.cuts.clone(), way.cut.clone());
+            tokio::spawn(async move {
+                loop {
+                    let (client, _) = listener.accept().await.unwrap();
+                    let database = tokio::net::TcpStream::connect(&at).await.unwrap();
+                    tokio::spawn(Self::between(client, database, cuts.clone(), cut.clone()));
+                }
+            });
+            way
+        }
+
+        async fn between(client: tokio::net::TcpStream, database: tokio::net::TcpStream, cuts: Arc<std::sync::atomic::AtomicBool>, cut: Arc<crate::catalog::LostAnswer>) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let ((mut asks, mut told), (mut answers, mut asked)) = (client.into_split(), database.into_split());
+            let there = tokio::spawn(async move { tokio::io::copy(&mut asks, &mut asked).await });
+            let mut bytes = vec![0u8; 1 << 16];
+            while let Ok(read @ 1..) = answers.read(&mut bytes).await {
+                if bytes[..read].windows(9).any(|said| said == b"UPDATE 1\0") && cuts.swap(false, Relaxed) {
+                    cut.instead().await;
+                    break;
+                }
+                if told.write_all(&bytes[..read]).await.is_err() {
+                    break;
+                }
+            }
+            there.abort();
+        }
+    }
+
+    /// In a real catalog, the Postgres that `SIGLAKE_TEST_CATALOG` names, and
+    /// not without one. The connection of a writer is cut between the change
+    /// of the table's row and the answer to it, and three versions are made
+    /// before it has another: its rows are in the table, once, though no
+    /// log's record names them. The answer to a merge is lost for three
+    /// versions as well, and then that to a drop, where the old snapshots
+    /// are kept for no time and only the versions' logs still name it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_is_known_again_whose_answer_was_lost_with_the_connection_to_the_catalog() {
+        use crate::catalog::{Catalog, TableName};
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let way = Way::to(url.trim()).await;
+        let (store, asked) = Asked::over();
+        let name = TableName { namespace: "lost".to_string(), table: format!("t_{}", uuid::Uuid::now_v7().simple()) };
+        let (catalog, others) = (Catalog::postgres(&way.url), Catalog::postgres(url.trim()));
+        let place = store.clone().in_catalog(others.clone(), name.clone());
+        let mut writer = Table::open_or_create(store.clone().in_catalog(catalog.clone(), name.clone()), TableOptions::default()).await.unwrap();
+        for n in 1..=2 {
+            writer.append(&[there(&store, &format!("f{n}"), n).await], Some(&delta(n, "api"))).await.unwrap();
+        }
+        let mut other = Table::open(place.clone(), TableOptions::default()).await.unwrap().unwrap();
+        let mut holds: BTreeMap<String, u64> = [("f1".to_string(), 10), ("f2".to_string(), 20), ("f3".to_string(), 30)].into();
+        for (round, what) in ["rows", "merge", "drop"].into_iter().enumerate() {
+            let first = first_two(&mut writer).await;
+            let (before, sum) = (writer.version(), first.iter().flat_map(|(_, files)| files).map(|file| file.rows).sum::<u64>());
+            // The first is a connection that is cut, the others an answer
+            // that is lost on the way from one.
+            let answer = match what {
+                "rows" => {
+                    way.cuts.store(true, Relaxed);
+                    way.cut.clone()
+                }
+                _ => catalog.lose_an_answer(Fate::Done),
+            };
+            let commit = async {
+                match what {
+                    "rows" => writer.append(&[there(&store, "f3", 3).await], Some(&delta(3, "api"))).await,
+                    "merge" => writer.replace(&first, &[there(&store, "merged", sum / 10).await]).await,
+                    _ => writer.drop_files(&first).await,
+                }
+            };
+            let meanwhile = async {
+                tokio::time::timeout(Duration::from_secs(60), answer.done()).await.expect("no row was changed");
+                // It is made, and its writer has not been told.
+                assert!(other.refresh().await.unwrap() && other.version() == before + 1, "{what}: version {}", other.version());
+                other.keep_snapshots_for((what == "drop").then_some(Duration::ZERO));
+                for n in 1..=3 {
+                    let file = there(&store, &format!("newer-{round}-{n}"), n).await;
+                    other.append(&[file], Some(&delta(n, "web"))).await.unwrap();
+                }
+                answer.over();
+            };
+            let (told, ()) = tokio::join!(commit, meanwhile);
+            let outcome = told.unwrap();
+            assert_eq!((outcome.version, outcome.conflicts), (before + 4, 0), "{what}");
+            holds.extend((1..=3).map(|n| (format!("newer-{round}-{n}"), 10 * n)));
+            match what {
+                "merge" => {
+                    holds.retain(|name, _| name != "f1" && name != "f2");
+                    holds.insert("merged".to_string(), sum);
+                }
+                "drop" => holds.retain(|name, _| name != "merged" && name != "f3"),
+                _ => {}
+            }
+        }
+        let mut end = Lost { store: place, asked, other, told: String::new(), made: true, in_doubt: false, left: Vec::new(), holds };
+        assert_eq!(end.wrong().await, Vec::<String>::new());
+        assert_eq!(end.upkept().await, Vec::<String>::new());
+        assert!(others.forget(&name).await.unwrap());
+    }
+
     /// Three writers of one table in a catalog that take turns by chance,
     /// see [`answers_lost_by_chance`].
     struct ByChance {
