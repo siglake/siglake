@@ -1014,11 +1014,11 @@ they are said to whom the lines that name tables are ([tokens](#tokens)).
 **Exactly once is for one server.** What follows holds for a request sent
 again to the server that took it. Several servers do not share what they
 remember, so behind a load balancer or a Kubernetes Service a request can
-still be in the table twice: the end of this section says when. And it is
-of requests: a commit that waits in the catalog's database when its server
-is killed can put its rows in the table twice whatever the server remembers
-("A server killed while a commit of it waits in the database" under
-[When the catalog is away](#when-the-catalog-is-away)).
+still be in the table twice: the end of this section says when. And a server
+does not look into the table for a request it remembers: where the catalog's
+database was put back, or the table, the rows of one that it answers for may
+be out of it ([When the catalog's database is put
+back](#when-the-catalogs-database-is-put-back)).
 
 A sender that had no answer to a request sends it again, and a server that
 had taken the first has its rows twice unless it knows the request. A
@@ -4866,58 +4866,99 @@ itself: the check killed it after 60 seconds, and a pod is killed after
 its `terminationGracePeriodSeconds`, 300 in the manifests. What it took is
 in its log and is read back the same way. In this check the database was
 stopped, and a database that is stopped holds nothing of a server that has
-gone: where it runs and holds a commit back, the next paragraph is the
-exception.
+gone: where it runs and has the table's row locked, the next paragraph says
+what is different.
 
-**A server killed while a commit of it waits in the database** can leave
-that commit's rows in the table twice. A database that answers reads and
-holds back the table's row, by a session left open with a lock on it or
-because it hangs as it commits, keeps the commit's statement when the
-server has gone, and makes it when the row is let go (tried with a lock on
-the row). A server that has started again by then and read its log back
-commits those rows a second time, and nothing says so. And while the row is
-held a server that is told to stop does not leave, and is killed when its
-grace is over. So:
+**A database that has something locked.** No statement that a program sends to
+the catalog's database waits for a lock there for longer than five seconds:
+the database then ends it, undone, and it is asked again. A commit that meets
+this was not made and is tried again after half a second, with its rows in the
+log meanwhile. So a table's row that another session holds stops that table's
+commits for as long as it is held, and leaves nothing behind that is made
+later. The commits of the other tables go on: one that waits is sent over a
+connection of its own. A program has at most four connections to the database,
+where that answers.
 
-- do not kill or restart a server because its commits stand still, nor begin
-  an upgrade then: it takes rows meanwhile, as above;
-- if a server was killed all the same, end what it left before the row is let
-  go, and best before it starts again: in `pg_stat_activity`, every statement
-  that begins `UPDATE iceberg_tables SET metadata_location` and waits for a
-  `Lock`, with `pg_terminate_backend`. Ask as the role that the servers use or
-  as a superuser: another role may not be shown the text. As a rule there are
-  several, by the code one more for every ten seconds or so that the commit
-  has waited. Note first what `pg_blocking_pids` says of each, for the next
-  step. By the code a server that still runs sends its own again;
-- only then end the session that holds the row, once you have seen whose it
-  is: the one that `pg_blocking_pids` named and that is none of these
-  statements itself;
-- give the role that servers and compactors use a `lock_timeout` of five
-  seconds (`ALTER ROLE … SET lock_timeout = '5s'`, before they are started):
-  it ended such a statement in a trial, and closes this where a lock holds
-  the row, but for a start within seconds of the kill. By reasoning it does
-  not help where the database hangs as it commits. The changelog says what it
-  costs a reader under the same role, and a server that starts.
+- While the row is held the log says `commit of metadata version … has failed
+  for … s, and is still tried`, once a minute, with `another session of the
+  catalog's database has it locked`, and `siglake_catalog_locks_waited_out`
+  rises. It stays where it is in ordinary work. The statements that wait begin
+  `SELECT set_config('lock_timeout'` in `pg_stat_activity`, with `UPDATE
+  iceberg_tables SET metadata_location` after it, and `pg_blocking_pids` of one
+  of them names the session that has the lock. End that session
+  (`pg_terminate_backend`) once you have seen whose it is: what it has not
+  committed is lost with it. The programs need no restart.
+- Where the whole of the catalog's tables is locked, as by `VACUUM FULL` or a
+  long migration, everything goes as with the catalog away: a server takes rows
+  into its log, a compactor waits, and a reader answers from the versions it
+  last saw. The start of a server of one table waits for the lock, and so does
+  a compactor. A server of several tables starts, and is not ready until the
+  tables with rows left in its log are open; one that has a table of its own
+  beside those that requests name (`--sink` and `--tables-root`) ends its start
+  with an error, as it does with the catalog away. A request for a table that
+  is not open yet is told to send again (503).
+- `SIGLAKE_CATALOG_LOCK_SECS`, in the environment of each program, is that time:
+  a number of seconds up to 3600, or 0 for none, as it was up to 1.0.4. Leave
+  it unless something of yours holds a lock there for longer by right. With
+  more a commit that nobody waits for any more can be made that much later.
+- A `lock_timeout` for the role of servers and compactors, which was the advice
+  for 1.0.4, is not needed any more and does no harm: what each statement says
+  takes its place.
 
-The changelog has the whole of it under 1.0.4 ("Not in it yet"), with what
-was tried, how to see that it happened, and that this release has no way to
-mend a table it happened to.
+The bound was tried with Postgres 17. A database that hangs as it commits, and
+not on a lock, is not bounded by it. By the code, not tried: a server has up to
+two more connections there for each table that is open then, and a compactor one
+more for itself, until the database is through with them.
+
+**A server that is killed while a commit of it waits in the database** leaves
+that commit there for some seconds at the most, where it waits for a lock: five
+for one, nine where it waits for one after another. If it is made all the same,
+after the next start has read the log back, that server finds it at its own next
+commit to the table: the table bears another record of its log than the one it
+went by. It puts none of the rows in again, says so (`commit failed: version …
+bears another record of the log …`) and ends with status 1. **Start it again**,
+where nothing does so by itself: it goes by that record then, and every row is
+in the table once. [What to watch](#what-to-watch) has that line under "A server
+that stops at another record of its log". What a server that was killed has left
+in the database needs no ending by hand.
+
+Up to 1.0.4 such a commit waited for as long as the row was held, and was made
+when the row was let go. The next server had committed the same rows by then,
+and they are in the table twice. The [changelog](../CHANGELOG.md) has the whole
+of it under 1.0.4 ("Not in it yet"), with how to see that it happened; no
+command mends such a table.
+
+While the row is held, or the database is away, a server that is told to stop
+goes on trying and does not leave by itself. If it is killed then no row is
+lost: they are in its log. With `--no-wal` they are lost.
 
 **One program cut off while the others commit** is not what the checks above
 are of: in each of them every program lost the catalog together. A program that
-alone is cut off or held up between a commit and its answer, for as long as
-the others need to make a hundred versions of the same table (some eight
-minutes for one server at the default, under one for ten) or for longer than
-versions are kept, takes that commit for another's when it is back. Rows
-that a server took through its log are in the table once all the same, unless
-it was killed while a commit of it waited, as above. After
-a merge of that program, upkeep of the table fails once the merge's version
-is as old as versions are kept: put an alert on `siglake_upkeep_failures`,
-and see "Upkeep that deletes nothing" under [What to watch](#what-to-watch)
-for the way out. The rows of a server started with `--no-wal` can be in the
-table twice, or leave the table so that it can no longer be read: do not
-start one on a table that another program commits to. The changelog has the
-whole of it under 1.0.4 ("Not in it yet").
+alone is cut off or held up between a commit and its answer has to find out
+whether the commit was made. It asks the table's newest version, and the
+versions before it for as long as upkeep has not deleted them, and mostly they
+tell. Where they no longer do, it does not guess. At the defaults that takes
+more than half an hour, or a store that refuses for a minute to give out an
+older version while it gives out the newest:
+
+- **A server with its log** knows its commits of rows by the log's record in the
+  table. They are in the table once.
+- **A merge, a drop of old rows or a gathering** is given up, nothing that it
+  stored is deleted, and it is planned anew from what the table holds. The log
+  says `a commit tried as version … of the table at … may be in the table or
+  not`, and `siglake_commits_in_doubt` counts it.
+- **A server with `--no-wal`** does not put the rows in again. **They are in the
+  table, or they are lost**, and their senders were told that they are taken.
+  The log says `rows may be lost: …`, with the times of the first and the last
+  of them and the manifest that lists their files, `siglake_rows_in_doubt`
+  counts them, and the server goes on. So put an alert on that figure, or keep
+  the log.
+
+Up to 1.0.4 such a program took its commit for another's. Upkeep of the table
+then failed at that version, and the rows of a server with `--no-wal` could be
+in the table twice. What of that a program of 1.0.5 mends by itself, and what
+it does not, is under "Upkeep that deletes nothing" in [What to
+watch](#what-to-watch).
 
 ## When the catalog's database is put back
 
@@ -5694,10 +5735,10 @@ holds, a compactor gives the tables it keeps up as it leaves, a reader sends
 the answers under way first. (With the catalog away a server cannot write
 it out, and waits: see above.) A server that was killed reads its log back
 when it starts with the same `--wal-dir` and writes those rows to the table;
-on Kubernetes the volume follows the pod's name. (One commit of a table can
-be in it twice after that: the one that still waited in the catalog's database
-when the server was killed, if it is made there after the start. See "A
-server killed while a commit of it waits in the database" under
+on Kubernetes the volume follows the pod's name. (Where one of its commits
+still waited in the catalog's database when it was killed, and is made there
+after the start, the server stops once more and is to be started again. See "A
+server that is killed while a commit of it waits in the database" under
 [When the catalog is away](#when-the-catalog-is-away).) It knows again the
 requests it had taken, those in the log and those it committed in the
 twenty minutes before, and does not take one of them twice ("Requests sent

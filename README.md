@@ -291,14 +291,13 @@ Measured and supported today:
   been run.
 - What is acknowledged is in the table, for as long as the catalog's
   database keeps what it has answered: one that is put back to an earlier
-  state takes rows out again
+  state can take rows out again, though a program that sees it stops there and
+  says so
   ([docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back)).
   A request sent again to the server that took it is there once: a server
   remembers what it took for ten minutes at the least, through a restart. Of
   several servers each remembers its own, so a request sent again to another
-  may be there twice. So may the rows of a commit that still waited in the
-  catalog's database when its server was killed
-  ([CHANGELOG.md](CHANGELOG.md), 1.0.4).
+  may be there twice.
 - Rows leave a table by retention only. There is no delete by query yet.
 
 Not in 1.0, from 0.x: a live tail, which was planned for 1.0.2 and is

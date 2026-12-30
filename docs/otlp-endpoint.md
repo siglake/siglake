@@ -287,7 +287,7 @@ are in the table, and can be asked, within a commit or two (five seconds a
 commit by default).
 
 What is acknowledged is in the table, for as long as the catalog's database
-keeps what it has answered: one that is put back to an earlier state takes rows
+keeps what it has answered: one that is put back to an earlier state can take rows
 out again ([running.md](running.md#when-the-catalogs-database-is-put-back)).
 What a sender sends again, having
 had no answer, is in the table **once** where it is sent again to the
@@ -324,10 +324,7 @@ that nothing else waits for and one look, and no record is read before its
 request is acknowledged.
 
 **Sent again.** *Exactly once is for one server: several servers do not
-share what they remember, as the end of this part says. And it is of
-requests: a commit that still waits in the catalog's database when its
-server is killed can put its rows in the table twice whatever the server
-remembers ([When the catalog is away](running.md#when-the-catalog-is-away)).*
+share what they remember, as the end of this part says.*
 A sender that has
 no answer to a request sends it again,
 and does not know whether the first was taken: the server may have been
