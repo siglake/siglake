@@ -10344,12 +10344,12 @@ pub(crate) mod tests {
             assert_eq!((compactor.expire(i64::MAX).await.unwrap().unwrap().version, compactor.total_rows()), (6, 170));
             std::fs::remove_dir_all(&dir).ok();
         }
-        // Where the catalog names the later one nothing is wrong. Its list stays as well.
+        // Where the catalog names the later one nothing is wrong, by a handle that has still to read it. Its list stays as well.
         let (dir, store, _, _, mut server) = of_three_commits().await;
         let mut compactor = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
         server.append(&[there(&store, "f4", 2).await], None).await.unwrap();
-        assert!(!compactor.seal().await.unwrap());
-        assert_eq!(FileList::decode(&std::fs::read(dir.join(CURRENT_LIST)).unwrap()).unwrap().version, 5);
+        assert!(!compactor.republish().await.unwrap());
+        assert_eq!((compactor.version(), FileList::decode(&std::fs::read(dir.join(CURRENT_LIST)).unwrap()).unwrap().version), (4, 5));
         assert_eq!(compactor.expire(i64::MAX).await.unwrap().unwrap().version, 6);
         std::fs::remove_dir_all(&dir).ok();
     }
