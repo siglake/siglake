@@ -4482,21 +4482,42 @@ async fn manifest_read(store: &Store, manifest: &ManifestRef, shape: Shape) -> R
 }
 
 /// A commit, or a reload after one, that failed and is tried again until
-/// it is made: said the first time and then once a minute. A catalog that
-/// is away for an hour fails seven thousand times, for each table.
+/// it is made: said the first time and then once a minute, by the clock and
+/// not by the tries, each of which may wait ten seconds for an answer. A
+/// catalog that is away for an hour fails seven thousand times, for each
+/// table.
 #[derive(Default)]
-struct TriedAgain(u32);
+struct TriedAgain {
+    /// When it first failed, and when that was last said.
+    failed: Option<(Instant, Instant)>,
+}
 
 impl TriedAgain {
     const EVERY: Duration = Duration::from_millis(500);
+    const SAID_EVERY: Duration = Duration::from_secs(60);
 
     fn say(&mut self, what: std::fmt::Arguments<'_>, err: &anyhow::Error) {
-        match self.0 {
-            0 => eprintln!("{what} failed, and is tried again each half second: {err:#}"),
-            tries if tries % 120 == 0 => eprintln!("{what} has failed for {} s, and is still tried: {err:#}", tries / 2),
-            _ => {}
+        match self.due(Instant::now()) {
+            Some(Duration::ZERO) => eprintln!("{what} failed, and is tried again each half second: {err:#}"),
+            Some(since) => eprintln!("{what} has failed for {} s, and is still tried: {err:#}", since.as_secs()),
+            None => {}
         }
-        self.0 += 1;
+    }
+
+    /// Of a try that failed at `now`: for how long they have, where that is
+    /// to be said again.
+    fn due(&mut self, now: Instant) -> Option<Duration> {
+        match &mut self.failed {
+            None => {
+                self.failed = Some((now, now));
+                Some(Duration::ZERO)
+            }
+            Some((first, said)) if now.duration_since(*said) >= Self::SAID_EVERY => {
+                *said = now;
+                Some(now.duration_since(*first))
+            }
+            Some(_) => None,
+        }
     }
 }
 
@@ -10809,6 +10830,18 @@ pub(crate) mod tests {
                     assert_eq!(end.wrong().await, Vec::<String>::new(), "{case}");
                 }
             }
+        }
+    }
+
+    /// A commit that fails is said once and then each minute, and for how
+    /// long it has: by the clock, whether a try is told no at once or waits
+    /// for an answer first.
+    #[test]
+    fn a_commit_that_fails_is_said_each_minute_however_long_a_try_takes() {
+        for (each, at) in [(500, vec![0, 60, 120, 180]), (10_500, vec![0, 63, 126, 189]), (90_000, vec![0, 90, 180])] {
+            let (mut again, begun) = (TriedAgain::default(), Instant::now());
+            let said: Vec<u64> = (0..).map(|n| Duration::from_millis(n * each)).take_while(|at| at.as_secs() < 200).filter_map(|at| again.due(begun + at)).map(|since| since.as_secs()).collect();
+            assert_eq!(said, at, "a try each {each} ms");
         }
     }
 

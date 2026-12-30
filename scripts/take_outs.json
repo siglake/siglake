@@ -3502,5 +3502,12 @@
       "                return Err(anyhow::Error::new(not_ours));"
     ],
     "new": "                return Err(anyhow::Error::new(not_ours));"
+  },
+  {
+    "name": "a-commit-that-fails-is-said-at-every-try",
+    "file": "src/iceberg.rs",
+    "by": "core: a_commit_that_fails_is_said_each_minute",
+    "old": "            Some((first, said)) if now.duration_since(*said) >= Self::SAID_EVERY => {",
+    "new": "            Some((first, said)) => {"
   }
 ]
