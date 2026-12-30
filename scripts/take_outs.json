@@ -4259,8 +4259,8 @@
     "name": "as-many-connections-as-changes-that-wait",
     "file": "src/catalog.rs",
     "by": "core: while_five_tables_are_locked_a_sixth_goes_on_and_the_connections_are_few",
-    "old": "aside: Arc::new(Semaphore::new(ASIDE)), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default(), #[cfg(test)] sent: Default::default() })\n    }\n\n    /// A catalog that lives",
-    "new": "aside: Arc::new(Semaphore::new(ASIDE + 9)), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default(), #[cfg(test)] sent: Default::default() })\n    }\n\n    /// A catalog that lives"
+    "old": "lock_wait }, silent: Default::default(), aside: Arc::new(Semaphore::new(ASIDE)),",
+    "new": "lock_wait }, silent: Default::default(), aside: Arc::new(Semaphore::new(ASIDE + 9)),"
   },
   {
     "name": "a-place-is-free-before-its-connection-has-ended",
@@ -4289,5 +4289,188 @@
     "by": "core: a_merge_is_not_ended_for_what_was_said_of_the_one_before_it",
     "old": "said.retain(|path| busy.contains(path));",
     "new": "let _ = (&said, busy);"
+  },
+  {
+    "name": "a-claim-takes-what-became-anothers-while-it-ran",
+    "file": "src/catalog.rs",
+    "by": "core: a_claim_of_which_a_commit_becomes_anothers_meanwhile_is_taken_back_whole",
+    "old": "SET holder = CASE WHEN {free} THEN EXCLUDED.holder END, start_number",
+    "new": "SET holder = EXCLUDED.holder, start_number"
+  },
+  {
+    "name": "a-claim-is-of-those-commits-of-a-task-that-are-free",
+    "file": "src/catalog.rs",
+    "by": "core: a_task_is_claimed_whole_or_not_at_all",
+    "old": "k.manifest = ANY($6::text[]) AND NOT ({free}))",
+    "new": "k.manifest = task.manifest AND NOT ({free}))"
+  },
+  {
+    "name": "a-claim-in-memory-is-had-where-one-commit-is-free",
+    "file": "src/catalog.rs",
+    "by": "core: a_task_is_claimed_whole_or_not_at_all",
+    "old": "if commits.keys().any(|manifest|",
+    "new": "if commits.keys().all(|manifest|"
+  },
+  {
+    "name": "a-claim-has-no-time-of-the-catalogs-in-it",
+    "file": "src/catalog.rs",
+    "by": "core: a_claim_stands_until_a_time_of_the_catalogs_own_clock",
+    "old": "task.row_count::bigint, (SELECT {DB_NOW_MS}) + $9::bigint",
+    "new": "task.row_count::bigint, $9::bigint"
+  },
+  {
+    "name": "a-claim-is-until-a-time-of-another-clock",
+    "file": "src/catalog.rs",
+    "by": "core: a_claim_stands_until_a_time_of_the_catalogs_own_clock",
+    "old": "task.row_count::bigint, (SELECT {DB_NOW_MS}) + $9::bigint",
+    "new": "task.row_count::bigint, (SELECT (extract(epoch FROM pg_catalog.clock_timestamp()) * 1000)::bigint) + $9::bigint"
+  },
+  {
+    "name": "a-claim-that-has-run-out-is-anybodys",
+    "file": "src/catalog.rs",
+    "by": "core: a_claim_stands_until_a_time_of_the_catalogs_own_clock",
+    "old": "(k.until_ms <= {DB_NOW_MS} AND k.start_number || ' ' || k.until_ms || ' ' || k.manifest = ANY($8::text[]))",
+    "new": "(k.until_ms <= {DB_NOW_MS} AND $8::text[] IS NOT NULL)"
+  },
+  {
+    "name": "a-claim-that-stands-is-had-by-who-says-it-ran-out",
+    "file": "src/catalog.rs",
+    "by": "core: a_claim_stands_until_a_time_of_the_catalogs_own_clock",
+    "old": "(k.until_ms <= {DB_NOW_MS} AND k.start_number || ' '",
+    "new": "(k.start_number || ' '"
+  },
+  {
+    "name": "two-starts-under-one-name-claim-as-one",
+    "file": "src/catalog.rs",
+    "by": "core: two_starts_under_one_name_do_not_share_their_claims",
+    "old": "(k.holder = $4 AND k.start_number = $5) OR",
+    "new": "(k.holder = $4 AND $5::bigint > 0) OR"
+  },
+  {
+    "name": "two-starts-under-one-name-have-one-number",
+    "file": "src/catalog.rs",
+    "by": "core: two_starts_under_one_name_do_not_share_their_claims",
+    "old": "start: uuid::Uuid::now_v7().as_u128() as i64 & i64::MAX }",
+    "new": "start: 1 }"
+  },
+  {
+    "name": "a-claim-is-let-go-of-by-anybody",
+    "file": "src/catalog.rs",
+    "by": "core: a_claim_is_let_go_of_by_its_holder_and_by_nobody_else",
+    "old": "AND holder = $4 AND start_number = $5\";",
+    "new": "AND (holder = $4 AND start_number = $5 OR TRUE)\";"
+  },
+  {
+    "name": "a-claim-is-let-go-of-by-another-start-of-its-name",
+    "file": "src/catalog.rs",
+    "by": "core: two_starts_under_one_name_do_not_share_their_claims",
+    "old": "AND holder = $4 AND start_number = $5\";",
+    "new": "AND holder = $4 AND $5::bigint > 0\";"
+  },
+  {
+    "name": "an-ask-that-is-renewed-forgets-the-least-bound",
+    "file": "src/catalog.rs",
+    "by": "core: an_ask_is_its_keepers_and_keeps_the_least_bound_that_anybody_said",
+    "old": "least_said(\"EXCLUDED.most_bytes\")",
+    "new": "\"EXCLUDED.most_bytes\""
+  },
+  {
+    "name": "a-bound-of-nought-is-the-least-of-all",
+    "file": "src/catalog.rs",
+    "by": "core: an_ask_is_its_keepers_and_keeps_the_least_bound_that_anybody_said",
+    "old": "NULLIF({said}, 0)), 0)",
+    "new": "{said}), 0)"
+  },
+  {
+    "name": "an-ask-is-taken-away-by-anybody",
+    "file": "src/catalog.rs",
+    "by": "core: an_ask_is_its_keepers_and_keeps_the_least_bound_that_anybody_said",
+    "old": "AND table_name = $3 AND keeper = $4\"",
+    "new": "AND table_name = $3 AND (keeper = $4 OR TRUE)\""
+  },
+  {
+    "name": "whether-there-are-asks-and-claims-is-asked-each-time",
+    "file": "src/catalog.rs",
+    "by": "core: all_asks_and_claims_are_read_by_one_question",
+    "old": "        if self.said.load(Ordering::Relaxed) != UNKNOWN {",
+    "new": "        if self.said.load(Ordering::Relaxed) == READY {"
+  },
+  {
+    "name": "what-has-run-out-is-told-by-the-readers-clock",
+    "file": "src/catalog.rs",
+    "by": "core: a_claim_stands_until_a_time_of_the_catalogs_own_clock",
+    "old": "= (row.number(5)?, row.number(6)?, row.number(9)?);",
+    "new": "= (row.number(5)?, row.number(5)? - now_ms(), row.number(9)?);"
+  },
+  {
+    "name": "what-is-asked-and-claimed-of-a-forgotten-table-stays",
+    "file": "src/catalog.rs",
+    "by": "core: what_is_asked_and_claimed_of_a_table_goes_with_it",
+    "old": "let mut gone = match self.said_there(&client).await? {",
+    "new": "let mut gone = match self.said_there(&client).await? && row.is_empty() {"
+  },
+  {
+    "name": "whoever-keeps-a-table-makes-those-of-asks-and-claims",
+    "file": "src/catalog.rs",
+    "by": "core: an_ordinary_start_commit_look_and_end_send_the_catalog_no_more_than_they_did",
+    "old": [
+      "                let client = self.client(url, client, *lock_wait).await?;",
+      "                client",
+      "                    .execute(",
+      "                        &format!(",
+      "                            \"INSERT INTO siglake_keepers AS k (catalog_name, table_namespace, table_name, writer, until_ms) VALUES ($1, $2, $3, $4, {DB_NOW_MS} + $5) \\",
+      ""
+    ],
+    "new": [
+      "                let client = self.client(url, client, *lock_wait).await?;",
+      "                self.said_ready(&client).await?;",
+      "                client",
+      "                    .execute(",
+      "                        &format!(",
+      "                            \"INSERT INTO siglake_keepers AS k (catalog_name, table_namespace, table_name, writer, until_ms) VALUES ($1, $2, $3, $4, {DB_NOW_MS} + $5) \\",
+      ""
+    ]
+  },
+  {
+    "name": "who-may-not-make-the-tables-is-not-told-what-to-grant",
+    "file": "src/catalog.rs",
+    "by": "core: a_user_who_may_not_is_told_what_to_grant_and_all_else_goes_on",
+    "old": "let may_not = code_of(&err) == Some(&SqlState::INSUFFICIENT_PRIVILEGE);",
+    "new": "let may_not = code_of(&err) == Some(&SqlState::NOT_NULL_VIOLATION);"
+  },
+  {
+    "name": "a-user-without-a-right-to-claims-forgets-no-table",
+    "file": "src/catalog.rs",
+    "by": "core: a_user_who_may_not_is_told_what_to_grant_and_all_else_goes_on",
+    "old": "[&SqlState::INSUFFICIENT_PRIVILEGE, &SqlState::UNDEFINED_TABLE].contains(&code)",
+    "new": "[&SqlState::UNDEFINED_TABLE].contains(&code)"
+  },
+  {
+    "name": "the-claims-are-of-one-connection",
+    "file": "src/catalog.rs",
+    "by": "core: asks_and_claims_hold_when_each_question_goes_by_another_connection",
+    "old": "CREATE TABLE IF NOT EXISTS siglake_claims (",
+    "new": "CREATE TEMP TABLE IF NOT EXISTS siglake_claims ("
+  },
+  {
+    "name": "what-ran-out-long-ago-stays-for-good",
+    "file": "src/catalog.rs",
+    "by": "core: what_ran_out_long_ago_is_cleared_by_the_next_to_begin",
+    "old": "&[Text(CATALOG_NAME), Number(LONG_AGO_MS)])",
+    "new": "&[Text(CATALOG_NAME), Number(LONG_AGO_MS * 100)])"
+  },
+  {
+    "name": "what-ran-out-just-now-is-cleared",
+    "file": "src/catalog.rs",
+    "by": "core: what_ran_out_long_ago_is_cleared_by_the_next_to_begin",
+    "old": "&[Text(CATALOG_NAME), Number(LONG_AGO_MS)])",
+    "new": "&[Text(CATALOG_NAME), Number(LONG_AGO_MS / 100)])"
+  },
+  {
+    "name": "of-two-that-make-the-tables-at-once-one-has-failed",
+    "file": "src/catalog.rs",
+    "by": "core: the_first_to_claim_make_the_tables_and_all_of_them_have_what_they_claim",
+    "old": "client.execute(table, &[]).await.map_err(|_| with_the_right(first, name))?;",
+    "new": "return Err(with_the_right(first, name));"
   }
 ]

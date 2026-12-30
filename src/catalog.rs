@@ -22,6 +22,14 @@
 //! table of its own, `siglake_keepers`: by the table's own directory that is
 //! a property of the table, and every renewal of it a new metadata version.
 //!
+//! And it keeps what the compactors of one table say to each other, in two
+//! tables more: `siglake_asks`, where the one that keeps a table asks for
+//! help with its merges, and `siglake_claims`, where whoever begins a merge
+//! says which of the table's commits it is of ([`Catalog::claim`]). Neither
+//! is there before something asks or claims. A merge is put in its table by
+//! the swap alone, which is right without them: they keep two from the same
+//! work, and no row in its place.
+//!
 //! Under a catalog a metadata file is named as Iceberg's catalogs name it,
 //! `metadata/<version>-<uuid>.metadata.json`: two committers trying for one
 //! version write two files, and the swap says which of them the table is.
@@ -37,8 +45,8 @@
 //! `SIGLAKE_CATALOG_LOCK_SECS` is how long a statement waits there for what
 //! another session has locked ([`LOCK_WAIT`]).
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -58,7 +66,7 @@ use crate::sink::{SinkSpec, Store};
 pub const CATALOG_NAME: &str = "siglake";
 
 /// A table's name in a catalog.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TableName {
     pub namespace: String,
     pub table: String,
@@ -141,7 +149,7 @@ enum Kept {
     /// A Postgres database. The connection is made when first needed and
     /// again when it is lost.
     Postgres { url: String, client: RwLock<Option<Arc<Connection>>>, lock_wait: Duration },
-    Memory { tables: Mutex<HashMap<TableName, String>>, keepers: Mutex<HashMap<TableName, (String, i64)>>, compactors: Mutex<HashMap<(String, String), i64>>, away: std::sync::atomic::AtomicBool },
+    Memory { tables: Mutex<HashMap<TableName, String>>, keepers: Mutex<HashMap<TableName, (String, i64)>>, compactors: Mutex<HashMap<(String, String), i64>>, said: Mutex<Said>, away: std::sync::atomic::AtomicBool },
 }
 
 fn now_ms() -> i64 {
@@ -239,6 +247,9 @@ pub struct Catalog {
     silent: Mutex<Option<std::time::Instant>>,
     /// The places of the changes that wait for a lock ([`ASIDE`]).
     aside: Arc<Semaphore>,
+    /// What this program knows of the tables of asks and claims:
+    /// [`UNKNOWN`], [`SEEN`] or [`READY`].
+    said: AtomicU8,
     #[cfg(test)]
     lost: Mutex<Option<Arc<LostAnswer>>>,
     /// Swaps that wait in the database, see [`Fate::Late`].
@@ -254,6 +265,10 @@ pub struct Catalog {
     /// The swaps sent to it, answered or not.
     #[cfg(test)]
     pub(crate) sent: std::sync::atomic::AtomicU64,
+    /// How far a test has turned the clock that asks and claims go by, of a
+    /// catalog held in memory.
+    #[cfg(test)]
+    ahead: std::sync::atomic::AtomicI64,
 }
 
 /// What became of a swap whose answer was lost.
@@ -576,9 +591,15 @@ impl Asked<'_> {
         Ok(self.query(sql, values).await?.into_iter().next())
     }
 
-    /// A change, and how many rows it changed. One that meets a lock was not
-    /// made there, and is sent again aside.
+    /// A change, and how many rows it changed.
     async fn execute(&self, sql: &str, values: &[Value<'_>]) -> Result<u64> {
+        Ok(self.change(sql, values).await?.1)
+    }
+
+    /// The same with the rows it answers with, or a question that is not to
+    /// have the commits wait behind it. One that meets a lock was not made
+    /// there, and is sent again aside.
+    async fn change(&self, sql: &str, values: &[Value<'_>]) -> Result<(Vec<Row>, u64)> {
         // What cannot be written is not sent, and a swap of it was not made.
         let sql = written(sql, values).context(NotSent)?;
         let answer = if self.lock_wait <= SHARED_LOCK_WAIT {
@@ -589,7 +610,7 @@ impl Asked<'_> {
                 answer => answer,
             }
         };
-        Ok(read(told(answer, self.lock_wait)?).1)
+        Ok(read(told(answer, self.lock_wait)?))
     }
 }
 
@@ -731,6 +752,162 @@ CREATE TABLE IF NOT EXISTS siglake_compactors (
     until_ms BIGINT NOT NULL,
     PRIMARY KEY (catalog_name, name, table_namespace));";
 
+/// The tables whose keepers ask other compactors for help, each until a
+/// time by the database's clock. Made, with that of the claims, by the first
+/// program that asks or claims.
+const ASKS: &str = "
+CREATE TABLE IF NOT EXISTS siglake_asks (
+    catalog_name VARCHAR(255) NOT NULL,
+    table_namespace VARCHAR(255) NOT NULL,
+    table_name VARCHAR(255) NOT NULL,
+    keeper VARCHAR(255) NOT NULL,
+    rows_waiting BIGINT NOT NULL,
+    settings TEXT NOT NULL,
+    most_bytes BIGINT NOT NULL,
+    scheme BIGINT NOT NULL,
+    until_ms BIGINT NOT NULL,
+    PRIMARY KEY (catalog_name, table_namespace, table_name))";
+
+/// The commits that are being merged, each by the one that claimed it, until
+/// a time by the database's clock. A holder that is none is refused: by that
+/// a claim is of all the commits of a task or of none ([`Catalog::claim`]).
+const CLAIMS: &str = "
+CREATE TABLE IF NOT EXISTS siglake_claims (
+    catalog_name VARCHAR(255) NOT NULL,
+    table_namespace VARCHAR(255) NOT NULL,
+    table_name VARCHAR(255) NOT NULL,
+    manifest TEXT NOT NULL,
+    holder VARCHAR(255) NOT NULL,
+    start_number BIGINT NOT NULL,
+    row_count BIGINT NOT NULL,
+    until_ms BIGINT NOT NULL,
+    PRIMARY KEY (catalog_name, table_namespace, table_name, manifest))";
+
+/// Nothing yet of the two tables above; that they are there; and that they
+/// are, and that what had run out long ago is out of them.
+const UNKNOWN: u8 = 0;
+const SEEN: u8 = 1;
+const READY: u8 = 2;
+
+/// What has run out for so long is taken out of the two tables by the next
+/// program that asks or claims for the first time: what one that died left,
+/// of commits that no plan sees any more or of a table that is gone.
+const LONG_AGO_MS: i64 = 24 * 3600 * 1000;
+
+/// The scheme by which compactors share a table's merges, which an ask
+/// names: one that knows another alone leaves the table to those that know
+/// this one.
+pub const SCHEME: i64 = 1;
+
+/// Who claims: a compactor by its name, and by a number made at each start.
+/// One that is started again under its name has not the merges its claims
+/// were for, and those are not its own any more: they run out.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Claimant {
+    pub name: String,
+    pub start: i64,
+}
+
+impl Claimant {
+    /// A start of `name`, with its number.
+    pub fn new(name: &str) -> Claimant {
+        Claimant { name: name.to_string(), start: uuid::Uuid::now_v7().as_u128() as i64 & i64::MAX }
+    }
+}
+
+/// What the one that keeps a table asks help with, as the catalog has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ask {
+    pub table: TableName,
+    pub keeper: String,
+    /// The rows that wait to be merged and that nobody has begun on.
+    pub rows: u64,
+    /// The settings its plan goes by: who goes by others leaves the table
+    /// alone.
+    pub settings: String,
+    /// The stored bytes the sources of one merged file may come to where a
+    /// merge of the table was refused for more, the least that anyone has
+    /// said; nought is no bound.
+    pub most_bytes: u64,
+    pub scheme: i64,
+    /// For how much longer it stood when the catalog was asked, by the
+    /// catalog's clock: nought or less has run out.
+    pub left_ms: i64,
+}
+
+/// A commit that is claimed, as the catalog has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claim {
+    pub table: TableName,
+    pub manifest: String,
+    pub by: Claimant,
+    pub rows: u64,
+    /// Until when, by the catalog's clock, and for how much longer that was
+    /// when the catalog was asked: nought or less has run out.
+    pub until_ms: i64,
+    pub left_ms: i64,
+}
+
+impl Claim {
+    /// The claim as it stood: whoever made it, renewed since, it is another.
+    fn stood(&self) -> String {
+        format!("{} {} {}", self.by.start, self.until_ms, self.manifest)
+    }
+}
+
+/// The asks and the claims of a whole catalog, by table and by manifest, as
+/// one answer has them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Standing {
+    pub asks: Vec<Ask>,
+    pub claims: Vec<Claim>,
+}
+
+/// The same held in memory: of a table its ask, and of a commit its claim,
+/// each with nothing yet in `left_ms`, and until when the ask is.
+#[derive(Default)]
+struct Said {
+    asks: BTreeMap<TableName, (Ask, i64)>,
+    claims: BTreeMap<(TableName, String), Claim>,
+}
+
+impl Said {
+    /// What ran out long before `now` is gone.
+    fn clear(&mut self, now: i64) {
+        self.asks.retain(|_, (_, until)| *until > now - LONG_AGO_MS);
+        self.claims.retain(|_, claim| claim.until_ms > now - LONG_AGO_MS);
+    }
+}
+
+/// The lesser of two bounds of which nought is none.
+fn least(one: u64, other: u64) -> u64 {
+    match (one, other) {
+        (0, bound) | (bound, 0) => bound,
+        (one, other) => one.min(other),
+    }
+}
+
+/// The same in a statement, of an ask that is there and of `said`.
+fn least_said(said: &str) -> String {
+    format!("COALESCE(LEAST(NULLIF(k.most_bytes, 0), NULLIF({said}, 0)), 0)")
+}
+
+/// The code of the database's own error in `err`.
+fn code_of(err: &anyhow::Error) -> Option<&SqlState> {
+    err.chain().find_map(|cause| cause.downcast_ref::<tokio_postgres::Error>()?.code())
+}
+
+/// `err` with what was asked and, where it is that the database's user may
+/// not, what the user is to be given.
+fn with_the_right(err: anyhow::Error, asked: &str) -> anyhow::Error {
+    let may_not = code_of(&err) == Some(&SqlState::INSUFFICIENT_PRIVILEGE);
+    err.context(match (may_not, asked.starts_with("CREATE")) {
+        (false, _) => asked.to_string(),
+        (true, true) => format!("{asked}: the catalog's user may not make a table in the database's schema: GRANT CREATE ON SCHEMA for it, or have siglake_asks and siglake_claims made by one who may and GRANT SELECT, INSERT, UPDATE, DELETE on both"),
+        (true, false) => format!("{asked}: the catalog's user may not: GRANT SELECT, INSERT, UPDATE, DELETE on siglake_asks and siglake_claims for it"),
+    })
+}
+
 /// Asks nothing but whether the three tables are there.
 const THERE: &str = "SELECT 1 FROM iceberg_tables LIMIT 0; SELECT 1 FROM iceberg_namespace_properties LIMIT 0; SELECT 1 FROM siglake_keepers LIMIT 0";
 
@@ -748,12 +925,12 @@ impl Catalog {
     /// The same, where a statement waits for a lock for `lock_wait`, or for
     /// as long as the database lets it with nothing.
     pub fn postgres_waiting(url: &str, lock_wait: Duration) -> Arc<Catalog> {
-        Arc::new(Catalog { kept: Kept::Postgres { url: url.to_string(), client: RwLock::new(None), lock_wait }, silent: Default::default(), aside: Arc::new(Semaphore::new(ASIDE)), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default(), #[cfg(test)] sent: Default::default() })
+        Arc::new(Catalog { kept: Kept::Postgres { url: url.to_string(), client: RwLock::new(None), lock_wait }, silent: Default::default(), aside: Arc::new(Semaphore::new(ASIDE)), said: AtomicU8::new(UNKNOWN), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default(), #[cfg(test)] sent: Default::default(), #[cfg(test)] ahead: Default::default() })
     }
 
     /// A catalog that lives and dies with the program.
     pub fn memory() -> Arc<Catalog> {
-        Arc::new(Catalog { kept: Kept::Memory { tables: Mutex::new(HashMap::new()), keepers: Mutex::new(HashMap::new()), compactors: Mutex::new(HashMap::new()), away: Default::default() }, silent: Default::default(), aside: Arc::new(Semaphore::new(ASIDE)), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default(), #[cfg(test)] sent: Default::default() })
+        Arc::new(Catalog { kept: Kept::Memory { tables: Mutex::new(HashMap::new()), keepers: Mutex::new(HashMap::new()), compactors: Mutex::new(HashMap::new()), said: Default::default(), away: Default::default() }, silent: Default::default(), aside: Arc::new(Semaphore::new(ASIDE)), said: AtomicU8::new(UNKNOWN), #[cfg(test)] lost: Default::default(), #[cfg(test)] late: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] behind: Default::default(), #[cfg(test)] sent: Default::default(), #[cfg(test)] ahead: Default::default() })
     }
 
     /// For tests: whether a catalog held in memory is away from now on, as
@@ -1082,12 +1259,16 @@ impl Catalog {
         }
     }
 
-    /// Take the table's row out of the catalog. Its files stay where they
-    /// are. Says whether there was one.
+    /// Take the table's row out of the catalog, and in the same change what
+    /// is asked and claimed of it, where that is kept. Its files stay where
+    /// they are. Says whether there was one.
     pub async fn forget(&self, table: &TableName) -> Result<bool> {
         match &self.kept {
-            Kept::Memory { tables, keepers, .. } => {
+            Kept::Memory { tables, keepers, said, .. } => {
                 keepers.lock().expect("the catalog").remove(table);
+                let mut said = said.lock().expect("the catalog");
+                said.asks.remove(table);
+                said.claims.retain(|(of, _), _| of != table);
                 Ok(tables.lock().expect("the catalog").remove(table).is_some())
             }
             Kept::Postgres { url, client, lock_wait } => {
@@ -1096,11 +1277,24 @@ impl Catalog {
                     .execute("DELETE FROM siglake_keepers WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3", &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table)])
                     .await
                     .with_context(|| format!("take the keeper of {table} out of the catalog"))?;
-                let gone = client
-                    .execute("DELETE FROM iceberg_tables WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3", &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table)])
-                    .await
-                    .with_context(|| format!("take {table} out of the catalog"))?;
-                Ok(gone == 1)
+                let row = "DELETE FROM iceberg_tables WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3";
+                let with_what_is_said = format!(
+                    "WITH own AS (SELECT manifest FROM siglake_claims WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3 ORDER BY manifest FOR UPDATE), \
+                     claims AS (DELETE FROM siglake_claims WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3 AND manifest IN (SELECT manifest FROM own)), \
+                     asks AS (DELETE FROM siglake_asks WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3) \
+                     {row}"
+                );
+                let mut gone = match self.said_there(&client).await? {
+                    true => client.execute(&with_what_is_said, &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table)]).await,
+                    false => client.execute(row, &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table)]).await,
+                };
+                // A user who has no right to those two may have it to the
+                // table, and what is said of it runs out. So it is where
+                // they have been taken away meanwhile.
+                if gone.as_ref().is_err_and(|err| code_of(err).is_some_and(|code| [&SqlState::INSUFFICIENT_PRIVILEGE, &SqlState::UNDEFINED_TABLE].contains(&code))) {
+                    gone = client.execute(row, &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table)]).await;
+                }
+                Ok(gone.with_context(|| format!("take {table} out of the catalog"))? == 1)
             }
         }
     }
@@ -1242,6 +1436,287 @@ impl Catalog {
                 Ok(gone == 1)
             }
         }
+    }
+}
+
+/// What compactors that share a table's merges say to each other. All of it
+/// is until a time by the catalog's clock, which each statement reads for
+/// itself, and each statement is a transaction: nothing of it is held by a
+/// connection. Each is sent as a change is, and waits for a lock on a
+/// connection of its own: a commit of the program needs nothing of these two
+/// tables, and is not to wait behind what is locked of them. The places for
+/// those that wait ([`ASIDE`]) are the commits' too.
+impl Catalog {
+    /// The time a catalog held in memory goes by here.
+    fn now(&self) -> i64 {
+        #[cfg(test)]
+        return now_ms() + self.ahead.load(Ordering::SeqCst);
+        #[cfg(not(test))]
+        now_ms()
+    }
+
+    /// Whether the tables of asks and claims are there, asked until they
+    /// are and not after.
+    async fn said_there(&self, client: &Asked<'_>) -> Result<bool> {
+        if self.said.load(Ordering::Relaxed) != UNKNOWN {
+            return Ok(true);
+        }
+        let there = client
+            .query("SELECT count(*) FROM (VALUES (to_regclass('siglake_asks')), (to_regclass('siglake_claims'))) AS said (is_there) WHERE is_there IS NOT NULL", &[])
+            .await
+            .context("ask the catalog whether it has asks and claims")?
+            .first()
+            .context("the catalog's database did not say")?
+            .number(0)?
+            == 2;
+        if there {
+            self.said.store(SEEN, Ordering::Relaxed);
+        }
+        Ok(there)
+    }
+
+    /// The same for one that asks or claims, which makes them where they are
+    /// not. Where they are, it takes out what has run out long ago, once.
+    async fn said_ready(&self, client: &Asked<'_>) -> Result<()> {
+        if self.said.load(Ordering::Relaxed) == READY {
+            return Ok(());
+        }
+        if self.said_there(client).await? {
+            let clear = format!(
+                "WITH asks AS (DELETE FROM siglake_asks WHERE catalog_name = $1 AND until_ms <= {DB_NOW_MS} - $2::bigint) \
+                 DELETE FROM siglake_claims WHERE catalog_name = $1 AND until_ms <= {DB_NOW_MS} - $2::bigint"
+            );
+            self.of_the_said(client.execute(&clear, &[Text(CATALOG_NAME), Number(LONG_AGO_MS)]).await, "DELETE FROM siglake_asks and siglake_claims what has run out long ago")?;
+        } else {
+            for (table, name) in [(ASKS, "CREATE TABLE siglake_asks"), (CLAIMS, "CREATE TABLE siglake_claims")] {
+                // Of two that make it at once one is told that it is there.
+                if let Err(first) = client.execute(table, &[]).await {
+                    client.execute(table, &[]).await.map_err(|_| with_the_right(first, name))?;
+                }
+            }
+        }
+        self.said.store(READY, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The answer to a statement on the two tables, with what was asked
+    /// where it is an error. Where they are gone they are looked for, or
+    /// made, again by the next.
+    fn of_the_said<T>(&self, answer: Result<T>, asked: &str) -> Result<T> {
+        if answer.as_ref().is_err_and(|err| code_of(err) == Some(&SqlState::UNDEFINED_TABLE)) {
+            self.said.store(UNKNOWN, Ordering::Relaxed);
+        }
+        answer.map_err(|err| with_the_right(err, asked))
+    }
+
+    /// Claim the commits of a task for `lease_ms` from now, each given by its
+    /// manifest with its rows: all of them, or none. Says whether `by` has
+    /// them. One that is its own already is claimed anew.
+    ///
+    /// A commit that another has claimed is not to be had, and one whose
+    /// claim has run out is not either, as its holder may be about to renew
+    /// it: but for those of `gone`, which are had as they stood there, once
+    /// they have run out. Which those are is for whoever asks to say.
+    ///
+    /// It is one statement. Where a commit is another's to begin with it
+    /// changes nothing. Where one became another's while the statement ran
+    /// it is refused for that row, and with it the database takes back all
+    /// it had done: so nothing is ever left of a claim that was not had, not
+    /// by a program that dies either.
+    ///
+    /// Where the answer is lost the commits may be claimed and nobody knows
+    /// it. They are to be let go of, or run out: they are renewed only by one
+    /// that names them.
+    pub async fn claim(&self, table: &TableName, by: &Claimant, commits: &[(String, u64)], gone: &[Claim], lease_ms: i64) -> Result<bool> {
+        // In the order of their names, each once.
+        let commits: BTreeMap<&String, u64> = commits.iter().map(|(manifest, rows)| (manifest, *rows)).collect();
+        let gone: Vec<String> = gone.iter().filter(|claim| claim.table == *table).map(Claim::stood).collect();
+        match &self.kept {
+            Kept::Memory { said, away, .. } => {
+                Self::there(away)?;
+                let (now, mut said) = (self.now(), said.lock().expect("the catalog"));
+                said.clear(now);
+                let free = |claim: &Claim| claim.by == *by || (claim.until_ms <= now && gone.contains(&claim.stood()));
+                if commits.keys().any(|manifest| said.claims.get(&(table.clone(), manifest.to_string())).is_some_and(|claim| !free(claim))) {
+                    return Ok(false);
+                }
+                for (manifest, rows) in commits {
+                    let claim = Claim { table: table.clone(), manifest: manifest.clone(), by: by.clone(), rows, until_ms: now + lease_ms, left_ms: 0 };
+                    said.claims.insert((table.clone(), manifest.clone()), claim);
+                }
+                Ok(true)
+            }
+            Kept::Postgres { url, client, lock_wait } => {
+                let client = self.client(url, client, *lock_wait).await?;
+                self.said_ready(&client).await?;
+                let free = format!("(k.holder = $4 AND k.start_number = $5) OR (k.until_ms <= {DB_NOW_MS} AND k.start_number || ' ' || k.until_ms || ' ' || k.manifest = ANY($8::text[]))");
+                let claim = format!(
+                    "INSERT INTO siglake_claims AS k (catalog_name, table_namespace, table_name, manifest, holder, start_number, row_count, until_ms) \
+                     SELECT $1::varchar, $2::varchar, $3::varchar, task.manifest, $4::varchar, $5::bigint, task.row_count::bigint, (SELECT {DB_NOW_MS}) + $9::bigint \
+                     FROM unnest($6::text[], $7::text[]) AS task (manifest, row_count) \
+                     WHERE NOT EXISTS (SELECT 1 FROM siglake_claims AS k WHERE k.catalog_name = $1 AND k.table_namespace = $2 AND k.table_name = $3 AND k.manifest = ANY($6::text[]) AND NOT ({free})) \
+                     ORDER BY task.manifest \
+                     ON CONFLICT (catalog_name, table_namespace, table_name, manifest) DO UPDATE \
+                     SET holder = CASE WHEN {free} THEN EXCLUDED.holder END, start_number = EXCLUDED.start_number, row_count = EXCLUDED.row_count, until_ms = EXCLUDED.until_ms"
+                );
+                let (manifests, rows): (Vec<String>, Vec<String>) = commits.iter().map(|(manifest, rows)| (manifest.to_string(), rows.to_string())).unzip();
+                match client.execute(&claim, &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table), Text(&by.name), Number(by.start), Texts(&manifests), Texts(&rows), Texts(&gone), Number(lease_ms)]).await {
+                    Err(err) if code_of(&err) == Some(&SqlState::NOT_NULL_VIOLATION) => Ok(false),
+                    claimed => Ok(self.of_the_said(claimed, &format!("INSERT INTO siglake_claims commits of {table}"))? == manifests.len() as u64),
+                }
+            }
+        }
+    }
+
+    /// Let go of the commits of a task that `by` has claimed, once what was
+    /// made of them is in the table or it is given up: no other's, whoever
+    /// has them now. Says how many it had.
+    pub async fn let_go(&self, table: &TableName, by: &Claimant, manifests: &[String]) -> Result<u64> {
+        match &self.kept {
+            Kept::Memory { said, away, .. } => {
+                Self::there(away)?;
+                let mut said = said.lock().expect("the catalog");
+                let before = said.claims.len();
+                said.claims.retain(|_, claim| claim.table != *table || claim.by != *by || !manifests.contains(&claim.manifest));
+                Ok((before - said.claims.len()) as u64)
+            }
+            Kept::Postgres { url, client, lock_wait } => {
+                let client = self.client(url, client, *lock_wait).await?;
+                if !self.said_there(&client).await? {
+                    return Ok(0);
+                }
+                // In the order in which they are claimed and renewed: two
+                // that come to the same rows wait for each other's in turn.
+                let own = "catalog_name = $1 AND table_namespace = $2 AND table_name = $3 AND holder = $4 AND start_number = $5";
+                let let_go = format!(
+                    "WITH own AS (SELECT manifest FROM siglake_claims WHERE {own} AND manifest = ANY($6::text[]) ORDER BY manifest FOR UPDATE) \
+                     DELETE FROM siglake_claims WHERE {own} AND manifest IN (SELECT manifest FROM own)"
+                );
+                self.of_the_said(client.execute(&let_go, &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table), Text(&by.name), Number(by.start), Texts(manifests)]).await, &format!("DELETE FROM siglake_claims commits of {table}"))
+            }
+        }
+    }
+
+    /// Ask, as the one that keeps the table, for help with `rows` rows that
+    /// wait, for `lease_ms` from now: in the place of whatever was asked for
+    /// it before. A bound on a merged file's bytes that is there already
+    /// stays where it is the lesser. Says what the bound is now, nought
+    /// where there is none.
+    pub async fn ask(&self, table: &TableName, keeper: &str, rows: u64, settings: &str, most_bytes: u64, lease_ms: i64) -> Result<u64> {
+        match &self.kept {
+            Kept::Memory { said, away, .. } => {
+                Self::there(away)?;
+                let (now, mut said) = (self.now(), said.lock().expect("the catalog"));
+                said.clear(now);
+                let most_bytes = least(most_bytes, said.asks.get(table).map_or(0, |(ask, _)| ask.most_bytes));
+                let ask = Ask { table: table.clone(), keeper: keeper.to_string(), rows, settings: settings.to_string(), most_bytes, scheme: SCHEME, left_ms: 0 };
+                said.asks.insert(table.clone(), (ask, now + lease_ms));
+                Ok(most_bytes)
+            }
+            Kept::Postgres { url, client, lock_wait } => {
+                let client = self.client(url, client, *lock_wait).await?;
+                self.said_ready(&client).await?;
+                let ask = format!(
+                    "INSERT INTO siglake_asks AS k (catalog_name, table_namespace, table_name, keeper, rows_waiting, settings, most_bytes, scheme, until_ms) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, {DB_NOW_MS} + $9::bigint) \
+                     ON CONFLICT (catalog_name, table_namespace, table_name) DO UPDATE SET keeper = EXCLUDED.keeper, rows_waiting = EXCLUDED.rows_waiting, settings = EXCLUDED.settings, \
+                     most_bytes = {}, scheme = EXCLUDED.scheme, until_ms = EXCLUDED.until_ms \
+                     RETURNING most_bytes",
+                    least_said("EXCLUDED.most_bytes")
+                );
+                let asked = client.change(&ask, &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table), Text(keeper), Number(rows as i64), Text(settings), Number(most_bytes as i64), Number(SCHEME), Number(lease_ms)]).await;
+                let (rows, _) = self.of_the_said(asked, &format!("INSERT INTO siglake_asks for {table}"))?;
+                rows.first().map_or(Ok(most_bytes), |row| Ok(row.number(0)? as u64))
+            }
+        }
+    }
+
+    /// Say in the ask for a table that a merge of it was refused, and is to
+    /// be of `most_bytes` at the most: whoever found it out says it, and it
+    /// is no more than what was said before. Says whether there is an ask.
+    pub async fn ask_for_less(&self, table: &TableName, most_bytes: u64) -> Result<bool> {
+        match &self.kept {
+            Kept::Memory { said, away, .. } => {
+                Self::there(away)?;
+                let mut said = said.lock().expect("the catalog");
+                Ok(said.asks.get_mut(table).map(|(ask, _)| ask.most_bytes = least(ask.most_bytes, most_bytes)).is_some())
+            }
+            Kept::Postgres { url, client, lock_wait } => {
+                let client = self.client(url, client, *lock_wait).await?;
+                if !self.said_there(&client).await? {
+                    return Ok(false);
+                }
+                let less = format!("UPDATE siglake_asks AS k SET most_bytes = {} WHERE k.catalog_name = $1 AND k.table_namespace = $2 AND k.table_name = $3", least_said("$4::bigint"));
+                let said = client.execute(&less, &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table), Number(most_bytes as i64)]).await;
+                Ok(self.of_the_said(said, &format!("UPDATE siglake_asks for {table}"))? == 1)
+            }
+        }
+    }
+
+    /// Take the ask for a table away, as the `keeper` that made it: not
+    /// another's that asks since. Says whether there was one of its own.
+    pub async fn ask_no_more(&self, table: &TableName, keeper: &str) -> Result<bool> {
+        match &self.kept {
+            Kept::Memory { said, away, .. } => {
+                Self::there(away)?;
+                let mut said = said.lock().expect("the catalog");
+                let own = said.asks.get(table).is_some_and(|(ask, _)| ask.keeper == keeper);
+                if own {
+                    said.asks.remove(table);
+                }
+                Ok(own)
+            }
+            Kept::Postgres { url, client, lock_wait } => {
+                let client = self.client(url, client, *lock_wait).await?;
+                if !self.said_there(&client).await? {
+                    return Ok(false);
+                }
+                let gone = client.execute("DELETE FROM siglake_asks WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3 AND keeper = $4", &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table), Text(keeper)]).await;
+                Ok(self.of_the_said(gone, &format!("DELETE FROM siglake_asks for {table}"))? == 1)
+            }
+        }
+    }
+
+    /// Every ask and every claim of the catalog, of all its tables: one
+    /// question, and before anything has asked or claimed another in its
+    /// place. What has run out is among them, and is told by `left_ms`: all
+    /// of an answer is measured by one reading of the catalog's clock.
+    pub async fn standing(&self) -> Result<Standing> {
+        let mut standing = Standing::default();
+        match &self.kept {
+            Kept::Memory { said, away, .. } => {
+                Self::there(away)?;
+                let (now, said) = (self.now(), said.lock().expect("the catalog"));
+                standing.asks.extend(said.asks.values().map(|(ask, until)| Ask { left_ms: until - now, ..ask.clone() }));
+                standing.claims.extend(said.claims.values().map(|claim| Claim { left_ms: claim.until_ms - now, ..claim.clone() }));
+            }
+            Kept::Postgres { url, client, lock_wait } => {
+                let client = self.client(url, client, *lock_wait).await?;
+                if !self.said_there(&client).await? {
+                    return Ok(standing);
+                }
+                // A claim is told from an ask by its manifest.
+                let all = format!(
+                    "WITH clock AS (SELECT {DB_NOW_MS} AS now_ms) \
+                     SELECT table_namespace, table_name, '' AS manifest, keeper, rows_waiting, until_ms, until_ms - now_ms, settings, most_bytes, scheme FROM siglake_asks, clock WHERE catalog_name = $1 \
+                     UNION ALL \
+                     SELECT table_namespace, table_name, manifest, holder, row_count, until_ms, until_ms - now_ms, '', 0, start_number FROM siglake_claims, clock WHERE catalog_name = $1"
+                );
+                let (rows, _) = self.of_the_said(client.change(&all, &[Text(CATALOG_NAME)]).await, "SELECT FROM siglake_asks and siglake_claims")?;
+                for row in rows {
+                    let table = TableName { namespace: row.said(0), table: row.said(1) };
+                    let (manifest, name, rows) = (row.said(2), row.said(3), row.number(4)?);
+                    let (until_ms, left_ms, number) = (row.number(5)?, row.number(6)?, row.number(9)?);
+                    match manifest.is_empty() {
+                        true => standing.asks.push(Ask { table, keeper: name, rows: rows as u64, settings: row.said(7), most_bytes: row.number(8)? as u64, scheme: number, left_ms }),
+                        false => standing.claims.push(Claim { table, manifest, by: Claimant { name, start: number }, rows: rows as u64, until_ms, left_ms }),
+                    }
+                }
+                standing.asks.sort_by(|a, b| a.table.cmp(&b.table));
+                standing.claims.sort_by(|a, b| (&a.table, &a.manifest).cmp(&(&b.table, &b.manifest)));
+            }
+        }
+        Ok(standing)
     }
 }
 
@@ -1988,5 +2463,752 @@ pub(crate) mod tests {
         if std::env::var("SIGLAKE_TEST_CATALOG").is_ok_and(|url| !url.trim().is_empty()) {
             keeps(Catalog::for_tests()).await;
         }
+    }
+}
+
+/// What is asked and claimed, in the catalog held in memory and in the
+/// database that `SIGLAKE_TEST_CATALOG` names, by the same tests.
+#[cfg(test)]
+mod said {
+    use super::tests::fresh;
+    use super::*;
+    use crate::iceberg::tests::session;
+    use std::future::Future;
+
+    const MINUTE: i64 = 60_000;
+
+    /// What goes over connections to a database: each message that asks for
+    /// something, in turn, and each error that comes back.
+    #[derive(Default)]
+    struct Sent {
+        messages: Mutex<Vec<String>>,
+        errors: Mutex<Vec<String>>,
+    }
+
+    impl Sent {
+        /// A way to the database at `url` over which this is taken down.
+        async fn to(url: &str) -> (String, Arc<Sent>) {
+            let (who, place) = url.split_once('@').expect("who asks");
+            let (at, database) = place.split_once('/').expect("a database");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let way = format!("{who}@{}/{database}", listener.local_addr().unwrap());
+            let (at, sent) = (at.to_string(), Arc::new(Sent::default()));
+            let taken = sent.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (client, _) = listener.accept().await.unwrap();
+                    let database = tokio::net::TcpStream::connect(&at).await.unwrap();
+                    let ((asks, told), (answers, asked), sent) = (client.into_split(), database.into_split(), taken.clone());
+                    tokio::spawn(async move {
+                        // The first message of a client says no kind.
+                        let there = Self::passed(asks, asked, false, |kind, said| match kind {
+                            // What it says who it is by, and that it ends.
+                            b'p' | b'X' => {}
+                            _ => sent.messages.lock().unwrap().push(format!("{}{}", char::from(kind), String::from_utf8_lossy(said).trim_end_matches('\0'))),
+                        });
+                        let back = Self::passed(answers, told, true, |kind, said| {
+                            if kind == b'E' {
+                                sent.errors.lock().unwrap().push(String::from_utf8_lossy(said).replace('\0', " "));
+                            }
+                        });
+                        tokio::select! {
+                            _ = there => {}
+                            _ = back => {}
+                        }
+                    });
+                }
+            });
+            (way, sent)
+        }
+
+        /// What comes from the one goes to the other, and each message whole
+        /// to `take`, with its kind.
+        async fn passed(mut from: tokio::net::tcp::OwnedReadHalf, mut to: tokio::net::tcp::OwnedWriteHalf, mut kinds: bool, take: impl Fn(u8, &[u8])) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut held, mut bytes) = (Vec::new(), vec![0u8; 1 << 16]);
+            while let Ok(read @ 1..) = from.read(&mut bytes).await {
+                // Taken down before it is passed on: whoever has an answer
+                // finds what it asked here.
+                held.extend_from_slice(&bytes[..read]);
+                loop {
+                    let head = if kinds { 1 } else { 0 };
+                    let Some(length) = held.get(head..head + 4) else { break };
+                    let end = head + u32::from_be_bytes(length.try_into().unwrap()) as usize;
+                    if held.len() < end {
+                        break;
+                    }
+                    if kinds {
+                        take(held[0], &held[head + 4..end]);
+                    }
+                    kinds = true;
+                    held.drain(..end);
+                }
+                if to.write_all(&bytes[..read]).await.is_err() {
+                    break;
+                }
+            }
+        }
+
+        /// The statements sent since this was last asked. Each was one message
+        /// with its values in it, and with how long it may wait said for that
+        /// one transaction: nothing was prepared, and nothing is left on the
+        /// connection.
+        fn since(&self) -> Vec<String> {
+            let bound = |said: &str| Some(said.strip_prefix("QSELECT set_config('lock_timeout', '")?.split_once("ms', true), set_config('statement_timeout', '")?.1.split_once("ms', true); ")?.1.to_string());
+            let sent = std::mem::take(&mut *self.messages.lock().unwrap());
+            sent.iter().map(|said| bound(said).filter(|statement| !statement.contains("set_config")).unwrap_or_else(|| panic!("no statement with its bound: {said}"))).collect()
+        }
+    }
+
+    /// A schema of a test's own in the database the tests are given, in which
+    /// the database's clock is one the test turns.
+    struct Database {
+        /// The way to it, by which everything is taken down, and its name.
+        url: String,
+        sent: Arc<Sent>,
+        schema: String,
+        /// What the test asks of the database by itself.
+        own: Client,
+    }
+
+    impl Database {
+        async fn new() -> Option<Database> {
+            let given = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty())?;
+            let (own, schema) = (session(given.trim()).await, format!("said_{}", uuid::Uuid::now_v7().simple()));
+            // The name is found there before it is among the database's own.
+            own.batch_execute(&format!(
+                "CREATE SCHEMA {schema}; CREATE TABLE {schema}.turned (ms BIGINT NOT NULL); INSERT INTO {schema}.turned VALUES (0); \
+                 CREATE FUNCTION {schema}.clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE \
+                 AS 'SELECT pg_catalog.clock_timestamp() + (SELECT ms FROM {schema}.turned) * interval ''1 millisecond'''"
+            ))
+            .await
+            .unwrap();
+            let (way, sent) = Sent::to(given.trim()).await;
+            Some(Database { url: Self::within(&way, &schema), sent, schema, own })
+        }
+
+        fn within(url: &str, schema: &str) -> String {
+            format!("{url}{}options=-c%20search_path%3D{schema}%2Cpg_catalog", if url.contains('?') { '&' } else { '?' })
+        }
+
+        /// The tables that are in it, but for the test's own.
+        async fn tables(&self) -> Vec<String> {
+            let rows = self.own.query("SELECT tablename::text FROM pg_tables WHERE schemaname = $1 AND tablename <> 'turned' ORDER BY 1", &[&self.schema]).await.unwrap();
+            rows.iter().map(|row| row.get(0)).collect()
+        }
+
+        async fn gone(&self) {
+            self.own.batch_execute(&format!("DROP SCHEMA {} CASCADE", self.schema)).await.unwrap();
+        }
+    }
+
+    /// A catalog, and what a test does to it from outside.
+    struct Here {
+        catalog: Arc<Catalog>,
+        database: Option<Database>,
+    }
+
+    impl Here {
+        /// The same test in both catalogs, the second where there is one.
+        async fn in_both<F: Future<Output = ()>>(test: impl Fn(Arc<Here>) -> F) {
+            test(Arc::new(Here { catalog: Catalog::memory(), database: None })).await;
+            let Some(here) = Self::in_a_database().await else { return };
+            test(here.clone()).await;
+            here.database.as_ref().unwrap().gone().await;
+        }
+
+        async fn in_a_database() -> Option<Arc<Here>> {
+            let database = Database::new().await?;
+            Some(Arc::new(Here { catalog: Catalog::postgres(&database.url), database: Some(database) }))
+        }
+
+        /// The clock that asks and claims go by is so much further on.
+        async fn turn(&self, ms: i64) {
+            self.catalog.ahead.fetch_add(ms, Ordering::SeqCst);
+            if let Some(database) = &self.database {
+                assert_eq!(database.own.execute(&format!("UPDATE {}.turned SET ms = ms + $1", database.schema), &[&ms]).await.unwrap(), 1);
+            }
+        }
+
+        /// The commits of `table` that are claimed, each with who by.
+        async fn held(&self, table: &TableName) -> Vec<(String, Claimant)> {
+            self.standing().await.claims.into_iter().filter(|claim| claim.table == *table).map(|claim| (claim.manifest, claim.by)).collect()
+        }
+
+        async fn standing(&self) -> Standing {
+            self.catalog.standing().await.unwrap()
+        }
+
+        /// How many statements were sent since this was last asked. In
+        /// memory there are none to count.
+        fn sent(&self) -> Option<usize> {
+            self.database.as_ref().map(|database| database.sent.since().len())
+        }
+    }
+
+    /// A task of these commits, each of a thousand rows.
+    fn task(commits: &[&str]) -> Vec<(String, u64)> {
+        commits.iter().map(|commit| (commit.to_string(), 1000)).collect()
+    }
+
+    fn names(commits: &[&str]) -> Vec<String> {
+        commits.iter().map(|commit| commit.to_string()).collect()
+    }
+
+    fn by(who: &Claimant, commits: &[&str]) -> Vec<(String, Claimant)> {
+        commits.iter().map(|commit| (commit.to_string(), who.clone())).collect()
+    }
+
+    /// Where one commit of a task is another's, whichever it is, nothing of
+    /// the task is claimed; where none is, all of it. And of four that ask at
+    /// the same moment exactly one has the task they all want, and where each
+    /// wants a commit that the next wants too, each has all or nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_task_is_claimed_whole_or_not_at_all() {
+        Here::in_both(async |here: Arc<Here>| {
+            let (table, other) = (fresh("said"), fresh("said"));
+            let [a, b, c, d] = ["a", "b", "c", "d"].map(Claimant::new);
+            assert!(here.catalog.claim(&table, &a, &task(&["m3", "m4", "m5"]), &[], MINUTE).await.unwrap());
+            // None of the catalog's tables was there.
+            if let Some(database) = &here.database {
+                assert_eq!(std::mem::take(&mut *database.sent.errors.lock().unwrap()).len(), 1);
+            }
+            for others in [["m1", "m2", "m3"], ["m2", "m4", "m6"], ["m5", "m6", "m7"]] {
+                assert!(!here.catalog.another().claim(&table, &b, &task(&others), &[], MINUTE).await.unwrap(), "{others:?}");
+                assert_eq!(here.held(&table).await, by(&a, &["m3", "m4", "m5"]), "{others:?}");
+            }
+            // A refusal of what another had before is no error of the
+            // database's, which would be a line of its log each time.
+            if let Some(database) = &here.database {
+                assert_eq!(*database.sent.errors.lock().unwrap(), Vec::<String>::new());
+            }
+            assert!(here.catalog.another().claim(&table, &b, &task(&["m1", "m2", "m6", "m7"]), &[], MINUTE).await.unwrap());
+            assert!(here.catalog.claim(&other, &b, &task(&["m3", "m4", "m5"]), &[], MINUTE).await.unwrap(), "of another table");
+            // What is one's own already is claimed with what is not, and a
+            // commit that is named twice is one.
+            assert!(here.catalog.claim(&table, &a, &task(&["m5", "m8", "m8"]), &[], MINUTE).await.unwrap());
+            let all = here.standing().await.claims;
+            assert!(all.iter().all(|claim| claim.rows == 1000 && claim.left_ms > MINUTE - 10_000 && claim.left_ms <= MINUTE), "{all:?}");
+            assert_eq!(here.held(&other).await, by(&b, &["m3", "m4", "m5"]));
+            assert_eq!(here.held(&table).await.into_iter().filter(|(_, by)| *by == a).collect::<Vec<_>>(), by(&a, &["m3", "m4", "m5", "m8"]));
+
+            // Each over a connection of its own.
+            let catalogs = [here.catalog.another(), here.catalog.another(), here.catalog.another(), here.catalog.another()];
+            for (round, tasks) in [[["n1", "n2", "n3"]; 4], [["n1", "n2", "n3"], ["n3", "n4", "n5"], ["n5", "n6", "n7"], ["n7", "n8", "n1"]]].into_iter().cycle().take(8).enumerate() {
+                let table = fresh("said");
+                let tries: Vec<_> = catalogs
+                    .iter()
+                    .zip([&a, &b, &c, &d])
+                    .zip(tasks)
+                    .map(|((catalog, who), commits)| {
+                        let (catalog, who, table) = (catalog.clone(), who.clone(), table.clone());
+                        tokio::spawn(async move { catalog.claim(&table, &who, &task(&commits), &[], MINUTE).await.unwrap().then_some((who, commits)) })
+                    })
+                    .collect();
+                let mut had = Vec::new();
+                for tried in tries {
+                    had.extend(tried.await.unwrap());
+                }
+                let mut right: Vec<(String, Claimant)> = had.iter().flat_map(|(who, commits)| by(who, commits)).collect();
+                right.sort_by(|a, b| a.0.cmp(&b.0));
+                assert_eq!(here.held(&table).await, right, "round {round}: what is held is what those have that were told so");
+                assert!(if round % 2 == 0 { had.len() == 1 } else { had.len() == 1 || had.len() == 2 }, "round {round}: {had:?}");
+            }
+        })
+        .await;
+    }
+
+    /// A commit that becomes another's while the statement that claims it
+    /// runs, after the statement has found it free and has claimed one before
+    /// it: the claim is not had, and nothing of it is left. Where the other
+    /// takes its own back it is had. In the database alone: in memory there
+    /// is no meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_claim_of_which_a_commit_becomes_anothers_meanwhile_is_taken_back_whole() {
+        let Some(here) = Here::in_a_database().await else { return };
+        let database = here.database.as_ref().unwrap();
+        let (table, a, b) = (fresh("said"), Claimant::new("a"), Claimant::new("b"));
+        assert!(here.catalog.claim(&table, &a, &task(&["m0"]), &[], MINUTE).await.unwrap());
+        // What a session sees of the others stands still in a transaction.
+        let looker = session(std::env::var("SIGLAKE_TEST_CATALOG").unwrap().trim()).await;
+        let pid: i32 = database.own.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+        // It waits for the other's where all of the program ask, and then on a
+        // connection of its own.
+        for (ends, had, aside) in [("COMMIT", false, false), ("ROLLBACK", true, false), ("COMMIT", false, true), ("ROLLBACK", true, true)] {
+            database.own.batch_execute("BEGIN").await.unwrap();
+            let theirs = format!("INSERT INTO {}.siglake_claims VALUES ($1, $2, $3, 'm2', $4, $5, 1000, (extract(epoch FROM now()) * 1000)::bigint + 60000)", database.schema);
+            assert_eq!(database.own.execute(&theirs, &[&CATALOG_NAME, &table.namespace, &table.table, &b.name, &b.start]).await.unwrap(), 1);
+            let claim = tokio::spawn({
+                let (catalog, table, a) = (here.catalog.clone(), table.clone(), a.clone());
+                async move { catalog.claim(&table, &a, &task(&["m3", "m2", "m1"]), &[], MINUTE).await.unwrap() }
+            });
+            let began = std::time::Instant::now();
+            let waits = async || looker.query_one("SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))", &[&pid]).await.unwrap().get::<_, i64>(0) > 0;
+            while (aside && here.catalog.aside.available_permits() == ASIDE) || !waits().await {
+                assert!(began.elapsed() < LOCK_WAIT / 2 && !claim.is_finished(), "the claim waits for the other's");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            database.own.batch_execute(ends).await.unwrap();
+            assert_eq!(claim.await.unwrap(), had, "{ends}, aside: {aside}");
+            let mut right = by(&a, &["m0"]);
+            right.extend(if had { by(&a, &["m1", "m2", "m3"]) } else { by(&b, &["m2"]) });
+            assert_eq!(here.held(&table).await, right, "{ends}, aside: {aside}");
+            assert_eq!(here.catalog.let_go(&table, &b, &names(&["m2"])).await.unwrap(), u64::from(!had));
+            assert_eq!(here.catalog.let_go(&table, &a, &names(&["m1", "m2", "m3"])).await.unwrap(), if had { 3 } else { 0 });
+        }
+        database.gone().await;
+    }
+
+    /// Of programs that claim for the first time at the same moment, where the
+    /// two tables are not there, each makes them or is told that they are, and
+    /// each has what it claims.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_first_to_claim_make_the_tables_and_all_of_them_have_what_they_claim() {
+        for _ in 0..3 {
+            let Some(here) = Here::in_a_database().await else { return };
+            here.catalog.reached().await.unwrap();
+            let (table, all) = (fresh("said"), ["a", "b", "c", "d"].map(|name| (here.catalog.another(), Claimant::new(name))));
+            for (catalog, _) in &all {
+                catalog.reached().await.unwrap();
+            }
+            let claims = all.each_ref().map(|(catalog, who)| {
+                let (catalog, who, table) = (catalog.clone(), who.clone(), table.clone());
+                tokio::spawn(async move { catalog.claim(&table, &who, &task(&[who.name.as_str()]), &[], MINUTE).await })
+            });
+            for claim in claims {
+                assert!(claim.await.unwrap().unwrap());
+            }
+            let right: Vec<_> = all.iter().map(|(_, who)| (who.name.clone(), who.clone())).collect();
+            assert_eq!(here.held(&table).await, right);
+            here.database.as_ref().unwrap().gone().await;
+        }
+    }
+
+    /// A claim stands until a time of the catalog's own clock, which may be
+    /// a day from the program's, and for as long as it was asked for. Then it
+    /// has run out. It is not had by another for that alone, as its holder
+    /// may be about to renew it: but by one that says of it that it had run
+    /// out, as it stood. One that stands is not had by that, nor one that
+    /// was claimed anew since.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_claim_stands_until_a_time_of_the_catalogs_own_clock() {
+        Here::in_both(async |here: Arc<Here>| {
+            let (table, a, b) = (fresh("said"), Claimant::new("a"), Claimant::new("b"));
+            let both = task(&["m1", "m2"]);
+            for turned in [0, 24 * 60 * MINUTE] {
+                here.turn(turned).await;
+                assert!(here.catalog.claim(&table, &a, &both, &[], MINUTE).await.unwrap());
+                let claims = here.standing().await.claims;
+                assert!(claims.len() == 2 && claims.iter().all(|claim| claim.left_ms > MINUTE - 10_000 && claim.left_ms <= MINUTE), "{turned}: {claims:?}");
+                assert_eq!(claims[0].until_ms, claims[1].until_ms, "one time for the task");
+                // Named by another while it stands.
+                assert!(!here.catalog.claim(&table, &b, &both, &claims, MINUTE).await.unwrap());
+                here.turn(MINUTE).await;
+                let claims = here.standing().await.claims;
+                assert!(claims.len() == 2 && claims.iter().all(|claim| claim.left_ms <= 0 && claim.left_ms > -10_000), "{turned}: {claims:?}");
+                assert!(!here.catalog.claim(&table, &b, &both, &[], MINUTE).await.unwrap());
+                assert!(!here.catalog.claim(&table, &b, &both, &claims[..1], MINUTE).await.unwrap(), "of the other it does not say so");
+                assert_eq!(here.held(&table).await, by(&a, &["m1", "m2"]));
+                // Its holder has it for as long again.
+                assert!(here.catalog.claim(&table, &a, &both, &[], MINUTE).await.unwrap());
+                here.turn(MINUTE).await;
+                assert!(!here.catalog.claim(&table, &b, &both, &claims, MINUTE).await.unwrap(), "it was claimed anew after that");
+                let claims = here.standing().await.claims;
+                assert!(here.catalog.claim(&table, &b, &both, &claims, MINUTE).await.unwrap());
+                assert_eq!(here.held(&table).await, by(&b, &["m1", "m2"]));
+                assert_eq!(here.catalog.let_go(&table, &b, &names(&["m1", "m2"])).await.unwrap(), 2);
+            }
+        })
+        .await;
+    }
+
+    /// A compactor that is started again under its name has not what the one
+    /// before it had claimed: it neither claims it, nor lets go of it, before
+    /// it has run out. Nor has the one before what the other has claimed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_starts_under_one_name_do_not_share_their_claims() {
+        Here::in_both(async |here: Arc<Here>| {
+            let (table, first, again) = (fresh("said"), Claimant::new("c"), Claimant::new("c"));
+            assert!(first.name == again.name && first.start != again.start && first.start > 0 && again.start > 0);
+            assert!(here.catalog.claim(&table, &first, &task(&["m1", "m2"]), &[], MINUTE).await.unwrap());
+            assert!(!here.catalog.claim(&table, &again, &task(&["m2", "m3"]), &[], MINUTE).await.unwrap());
+            assert_eq!(here.catalog.let_go(&table, &again, &names(&["m1", "m2"])).await.unwrap(), 0);
+            assert_eq!(here.held(&table).await, by(&first, &["m1", "m2"]));
+            here.turn(MINUTE).await;
+            assert!(!here.catalog.claim(&table, &again, &task(&["m2", "m3"]), &[], MINUTE).await.unwrap());
+            let claims = here.standing().await.claims;
+            assert!(here.catalog.claim(&table, &again, &task(&["m2", "m3"]), &claims, MINUTE).await.unwrap());
+            assert!(!here.catalog.claim(&table, &first, &task(&["m1", "m2"]), &[], MINUTE).await.unwrap());
+            assert_eq!(here.catalog.let_go(&table, &first, &names(&["m1", "m2", "m3"])).await.unwrap(), 1);
+            assert_eq!(here.held(&table).await, by(&again, &["m2", "m3"]));
+        })
+        .await;
+    }
+
+    /// The commits of one task are let go of by whoever holds them, and no
+    /// others of its own, of another table, or of another's: not where they
+    /// were its own, ran out, and another has them now.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_claim_is_let_go_of_by_its_holder_and_by_nobody_else() {
+        Here::in_both(async |here: Arc<Here>| {
+            let (table, other) = (fresh("said"), fresh("said"));
+            let [a, b] = ["a", "b"].map(Claimant::new);
+            // Nothing to let go of, and nothing is made for it.
+            assert_eq!(here.catalog.let_go(&table, &a, &names(&["m1"])).await.unwrap(), 0);
+            for (table, commits) in [(&table, ["m1", "m2"]), (&table, ["m3", "m4"]), (&other, ["m1", "m2"])] {
+                assert!(here.catalog.claim(table, &a, &task(&commits), &[], MINUTE).await.unwrap());
+            }
+            assert_eq!(here.catalog.let_go(&table, &b, &names(&["m1", "m2"])).await.unwrap(), 0);
+            assert_eq!(here.catalog.let_go(&table, &a, &names(&["m1", "m2"])).await.unwrap(), 2);
+            assert_eq!(here.catalog.let_go(&table, &a, &names(&["m1", "m2"])).await.unwrap(), 0);
+            assert_eq!((here.held(&table).await, here.held(&other).await), (by(&a, &["m3", "m4"]), by(&a, &["m1", "m2"])));
+            // What was let go of is anybody's at once.
+            assert!(here.catalog.claim(&table, &b, &task(&["m1", "m2"]), &[], MINUTE).await.unwrap());
+            here.turn(MINUTE).await;
+            let claims = here.standing().await.claims;
+            assert!(here.catalog.claim(&table, &b, &task(&["m3"]), &claims, MINUTE).await.unwrap());
+            assert_eq!(here.catalog.let_go(&table, &a, &names(&["m3", "m4"])).await.unwrap(), 1);
+            assert_eq!(here.held(&table).await, by(&b, &["m1", "m2", "m3"]));
+        })
+        .await;
+    }
+
+    /// An ask is one row for a table. It is renewed by its keeper, replaced by
+    /// the next, and taken away by the one that made it; it stands until a
+    /// time of the catalog's. The bound on a merged file is the least that
+    /// anybody has said for as long as there is an ask, and nought says none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_ask_is_its_keepers_and_keeps_the_least_bound_that_anybody_said() {
+        Here::in_both(async |here: Arc<Here>| {
+            let (table, other) = (fresh("said"), fresh("said"));
+            let (one, two) = ("{\"target_rows\":1}", "it's {\"two\": \"\\\\\"}");
+            assert!(!here.catalog.ask_no_more(&table, "a").await.unwrap());
+            assert!(!here.catalog.ask_for_less(&table, 5 << 30).await.unwrap());
+            assert_eq!(here.catalog.ask(&table, "a", 250_000_000, one, 0, 2 * MINUTE).await.unwrap(), 0);
+            assert_eq!(here.catalog.ask(&other, "a", 1, two, 7, 2 * MINUTE).await.unwrap(), 7);
+            let of = async |table: &TableName| here.standing().await.asks.into_iter().find(|ask| ask.table == *table);
+            let ask = of(&table).await.unwrap();
+            assert!(ask.left_ms > 2 * MINUTE - 10_000 && ask.left_ms <= 2 * MINUTE, "{ask:?}");
+            let right = Ask { table: table.clone(), keeper: "a".to_string(), rows: 250_000_000, settings: one.to_string(), most_bytes: 0, scheme: 1, left_ms: ask.left_ms };
+            assert_eq!(ask, right);
+            // Whoever finds a bound out says it: what it said, what the
+            // keeper says with its next ask, and what is then the bound.
+            for (found, says, bound) in [(None, 0, 0), (Some(8 << 30), 0, 8 << 30), (Some(9 << 30), 0, 8 << 30), (None, 6 << 30, 6 << 30), (None, 7 << 30, 6 << 30), (Some(0), 0, 6 << 30), (Some(5 << 30), 6 << 30, 5 << 30)] {
+                if let Some(found) = found {
+                    assert!(here.catalog.another().ask_for_less(&table, found).await.unwrap());
+                }
+                assert_eq!(here.catalog.ask(&table, "a", 3, one, says, MINUTE).await.unwrap(), bound, "{found:?} {says}");
+                let ask = of(&table).await.unwrap();
+                assert_eq!((ask.rows, ask.most_bytes, ask.left_ms <= MINUTE), (3, bound, true), "{found:?} {says}");
+            }
+            // Its time runs out, and it is there still.
+            here.turn(MINUTE).await;
+            assert!(of(&table).await.unwrap().left_ms <= 0 && of(&other).await.unwrap().left_ms > 0);
+            // The next keeper's takes its place, and is not the first's.
+            assert_eq!(here.catalog.another().ask(&table, "b", 4, two, 0, MINUTE).await.unwrap(), 5 << 30);
+            let ask = of(&table).await.unwrap();
+            assert_eq!((ask.keeper.as_str(), ask.rows, ask.settings.as_str(), ask.left_ms > 0), ("b", 4, two, true));
+            assert!(!here.catalog.ask_no_more(&table, "a").await.unwrap());
+            assert!(here.catalog.ask_no_more(&table, "b").await.unwrap());
+            assert!(!here.catalog.ask_no_more(&table, "b").await.unwrap());
+            assert_eq!((of(&table).await, of(&other).await.unwrap().settings.as_str()), (None, two));
+            // A new ask has no bound but its own.
+            assert_eq!(here.catalog.ask(&table, "a", 1, one, 0, MINUTE).await.unwrap(), 0);
+        })
+        .await;
+    }
+
+    /// All asks and claims of the catalog are had by one question, however
+    /// many the tables, once they are there; before that by one that asks
+    /// whether they are. What has run out is among them and is told by the
+    /// catalog's own clock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn all_asks_and_claims_are_read_by_one_question() {
+        Here::in_both(async |here: Arc<Here>| {
+            here.catalog.reached().await.unwrap();
+            here.sent();
+            for _ in 0..2 {
+                assert_eq!(here.standing().await, Standing::default());
+                assert!(here.sent().is_none_or(|sent| sent == 1));
+            }
+            let mut tables = [fresh("said-1"), fresh("said-2"), fresh("said-2")];
+            tables.sort();
+            let (a, b, other) = (Claimant::new("a"), Claimant::new("b"), here.catalog.another());
+            for (n, table) in tables.iter().enumerate() {
+                other.ask(table, "a", n as u64, "", 0, MINUTE * (n as i64 + 1)).await.unwrap();
+                assert!(other.claim(table, if n == 1 { &b } else { &a }, &task(&["m2", "m1"]), &[], MINUTE * (n as i64 + 1)).await.unwrap());
+            }
+            here.turn(MINUTE + MINUTE / 2).await;
+            here.sent();
+            // The first finds that they are there, and none asks that again.
+            for questions in [2, 1, 1] {
+                let standing = here.standing().await;
+                assert!(here.sent().is_none_or(|sent| sent == questions));
+                let asks: Vec<_> = standing.asks.iter().map(|ask| (&ask.table, ask.rows, ask.left_ms > 0)).collect();
+                assert_eq!(asks, [(&tables[0], 0, false), (&tables[1], 1, true), (&tables[2], 2, true)]);
+                let claims: Vec<_> = standing.claims.iter().map(|claim| (&claim.table, claim.manifest.as_str(), &claim.by, claim.left_ms > 0)).collect();
+                let right: Vec<_> = tables.iter().zip([(&a, false), (&b, true), (&a, true)]).flat_map(|(table, (by, stands))| ["m1", "m2"].map(|manifest| (table, manifest, by, stands))).collect();
+                assert_eq!(claims, right);
+                // One reading of the clock for all of the answer.
+                assert!(standing.claims.windows(2).all(|two| two[0].until_ms - two[0].left_ms == two[1].until_ms - two[1].left_ms), "{standing:?}");
+            }
+        })
+        .await;
+    }
+
+    /// A table that is taken out of the catalog takes what is asked and
+    /// claimed of it along, in the same change, whoever takes it out and
+    /// whether or not it has stood in the catalog; and nothing of another.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_is_asked_and_claimed_of_a_table_goes_with_it() {
+        Here::in_both(async |here: Arc<Here>| {
+            let (table, other, none) = (fresh("said"), fresh("said"), fresh("said"));
+            for table in [&table, &other] {
+                assert!(here.catalog.swap(table, None, "a").await.unwrap());
+            }
+            // Nothing is asked of any table yet.
+            assert!(!here.catalog.another().forget(&none).await.unwrap());
+            if let Some(database) = &here.database {
+                assert_eq!(database.tables().await, ["iceberg_namespace_properties", "iceberg_tables", "siglake_keepers"]);
+            }
+            let (a, b) = (Claimant::new("a"), Claimant::new("b"));
+            for table in [&table, &other, &none] {
+                here.catalog.ask(table, "a", 1, "", 0, MINUTE).await.unwrap();
+                assert!(here.catalog.claim(table, &a, &task(&["m1", "m2"]), &[], MINUTE).await.unwrap());
+                assert!(here.catalog.claim(table, &b, &task(&["m3"]), &[], MINUTE).await.unwrap());
+            }
+            here.sent();
+            assert!(here.catalog.another().forget(&table).await.unwrap());
+            if let Some(database) = &here.database {
+                let sent = database.sent.since();
+                let last = sent.last().unwrap();
+                assert!(["siglake_claims", "siglake_asks", "iceberg_tables"].iter().all(|of| last.contains(&format!("DELETE FROM {of}"))), "one change: {sent:#?}");
+            }
+            assert!(!here.catalog.forget(&none).await.unwrap());
+            assert_eq!(here.catalog.current(&table).await.unwrap(), None);
+            let standing = here.standing().await;
+            assert_eq!((standing.asks.len(), standing.claims.len()), (1, 3), "{standing:?}");
+            assert!(standing.asks[0].table == other && standing.claims.iter().all(|claim| claim.table == other), "{standing:?}");
+        })
+        .await;
+    }
+
+    /// What has run out for a day is taken out by the next program that asks
+    /// or claims for the first time, of whatever table it is and whoever's it
+    /// was; what has run out for less stays, for its holder may come back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_ran_out_long_ago_is_cleared_by_the_next_to_begin() {
+        Here::in_both(async |here: Arc<Here>| {
+            let [long, lately, own] = [fresh("said"), fresh("said"), fresh("said")];
+            let (a, b) = (Claimant::new("a"), Claimant::new("b"));
+            // Half a day apart, each for a minute.
+            for table in [&long, &lately] {
+                here.catalog.ask(table, "a", 1, "", 0, MINUTE).await.unwrap();
+                assert!(here.catalog.claim(table, &a, &task(&["m1", "m2"]), &[], MINUTE).await.unwrap());
+                here.turn(LONG_AGO_MS / 2 + MINUTE).await;
+            }
+            let of = async || {
+                let standing = here.standing().await;
+                [&long, &lately, &own].map(|table| (standing.asks.iter().filter(|ask| ask.table == *table).count(), standing.claims.iter().filter(|claim| claim.table == *table).count()))
+            };
+            assert_eq!(of().await, [(1, 2), (1, 2), (0, 0)]);
+            assert!(here.catalog.another().claim(&own, &b, &task(&["m1"]), &[], 10 * LONG_AGO_MS).await.unwrap());
+            assert_eq!(of().await, [(0, 0), (1, 2), (0, 1)]);
+            here.turn(LONG_AGO_MS / 2).await;
+            here.catalog.another().ask(&own, "b", 1, "", 0, MINUTE).await.unwrap();
+            assert_eq!(of().await, [(0, 0), (0, 0), (1, 1)]);
+        })
+        .await;
+    }
+
+    /// Everything that is asked and claimed holds where each question goes by
+    /// a connection that has asked nothing before, as behind a go-between that
+    /// hands connections round between transactions: nothing of it is held by
+    /// a connection, and no statement leaves anything in one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn asks_and_claims_hold_when_each_question_goes_by_another_connection() {
+        Here::in_both(async |here: Arc<Here>| {
+            let (table, a, b) = (fresh("said"), Claimant::new("a"), Claimant::new("b"));
+            let next = || here.catalog.another();
+            assert_eq!(next().ask(&table, "a", 9, "", 8, MINUTE).await.unwrap(), 8);
+            assert!(next().claim(&table, &a, &task(&["m1", "m2"]), &[], MINUTE).await.unwrap());
+            assert!(!next().claim(&table, &b, &task(&["m2", "m3"]), &[], MINUTE).await.unwrap());
+            assert!(next().claim(&table, &a, &task(&["m1", "m2"]), &[], MINUTE).await.unwrap());
+            assert!(next().ask_for_less(&table, 7).await.unwrap());
+            assert_eq!(next().ask(&table, "a", 9, "", 8, MINUTE).await.unwrap(), 7);
+            assert_eq!(next().let_go(&table, &b, &names(&["m1", "m2"])).await.unwrap(), 0);
+            let standing = next().standing().await.unwrap();
+            assert_eq!((standing.asks.len(), standing.claims.len()), (1, 2));
+            assert_eq!(next().let_go(&table, &a, &names(&["m1", "m2"])).await.unwrap(), 2);
+            assert!(next().ask_no_more(&table, "a").await.unwrap());
+            assert_eq!(next().standing().await.unwrap(), Standing::default());
+            if let Some(database) = &here.database {
+                let sent = database.sent.since();
+                let of_a_session = |said: &str| ["BEGIN", "SET ", "SELECT SET_CONFIG", "PREPARE", "LISTEN", "LOCK ", "DECLARE", "CREATE TEMP"].iter().any(|word| said.trim_start().to_uppercase().starts_with(word)) || said.to_lowercase().contains("advisory");
+                assert!(sent.iter().filter(|said| said.contains("siglake_asks") || said.contains("siglake_claims")).all(|said| !of_a_session(said)), "{sent:#?}");
+            }
+        })
+        .await;
+    }
+
+    /// Where the database's user may not make the two tables, whoever asks or
+    /// claims is told which statement was refused and what to grant, and it
+    /// alone: all else that is asked of the catalog is answered as before,
+    /// over the same connection. So it is where they were made by another and
+    /// the user has no right to them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_user_who_may_not_is_told_what_to_grant_and_all_else_goes_on() {
+        let Some(here) = Here::in_a_database().await else { return };
+        let database = here.database.as_ref().unwrap();
+        let (schema, password) = (&database.schema, uuid::Uuid::now_v7().simple().to_string());
+        // The three tables of any catalog are there, and the user's to use.
+        here.catalog.reached().await.unwrap();
+        let user = format!("user_{schema}");
+        database
+            .own
+            .batch_execute(&format!(
+                "CREATE ROLE {user} LOGIN PASSWORD '{password}'; GRANT USAGE ON SCHEMA {schema} TO {user}; GRANT SELECT ON {schema}.turned TO {user}; \
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON {schema}.iceberg_tables, {schema}.iceberg_namespace_properties, {schema}.siglake_keepers TO {user}"
+            ))
+            .await
+            .unwrap();
+        let (_, place) = database.url.split_once('@').unwrap();
+        let theirs = Catalog::postgres(&format!("postgres://{user}:{password}@{place}"));
+        let (table, a) = (fresh("said"), Claimant::new("a"));
+        assert!(theirs.swap(&table, None, "a").await.unwrap());
+        let connection = async || match &theirs.kept {
+            Kept::Postgres { client, .. } => client.read().await.clone().unwrap(),
+            Kept::Memory { .. } => unreachable!(),
+        };
+        let first = connection().await;
+        for made in [false, true] {
+            if made {
+                // By another user.
+                assert!(here.catalog.claim(&table, &Claimant::new("b"), &task(&["m9"]), &[], MINUTE).await.unwrap());
+            }
+            let claim = theirs.claim(&table, &a, &task(&["m1"]), &[], MINUTE).await.unwrap_err();
+            let ask = theirs.ask(&table, "a", 1, "", 0, MINUTE).await.unwrap_err();
+            for said in [format!("{claim:#}"), format!("{ask:#}")] {
+                let (statement, right) = if made { ("DELETE FROM siglake_asks", "GRANT SELECT, INSERT, UPDATE, DELETE") } else { ("CREATE TABLE siglake_asks", "GRANT CREATE ON SCHEMA") };
+                assert!(said.contains(statement) && said.contains(right) && said.contains("permission denied"), "{said}");
+            }
+            assert!(!away(&claim) && !away(&ask));
+            // Nothing there is nothing to read, and what is another's is not.
+            match (made, theirs.standing().await) {
+                (false, read) => assert_eq!(read.unwrap(), Standing::default()),
+                (true, read) => assert!(format!("{:#}", read.unwrap_err()).contains("GRANT SELECT")),
+            }
+            assert_eq!(theirs.current(&table).await.unwrap().as_deref(), Some("a"));
+            assert_eq!(theirs.keep(&table, "a", MINUTE).await.unwrap().map(|(holder, _)| holder).as_deref(), Some("a"));
+            assert!(theirs.give_up(&table, "a").await.unwrap());
+            assert!(theirs.swap(&table, Some("a"), "b").await.unwrap() && theirs.swap(&table, Some("b"), "a").await.unwrap());
+            let more = fresh("said");
+            assert!(theirs.swap(&more, None, "m").await.unwrap() && theirs.forget(&more).await.unwrap());
+            assert!(Arc::ptr_eq(&first, &connection().await));
+        }
+        // Given what the words say, it asks and claims.
+        database.own.batch_execute(&format!("GRANT SELECT, INSERT, UPDATE, DELETE ON {schema}.siglake_asks, {schema}.siglake_claims TO {user}")).await.unwrap();
+        assert!(theirs.claim(&table, &a, &task(&["m1"]), &[], MINUTE).await.unwrap());
+        assert_eq!(theirs.ask(&table, "a", 1, "", 0, MINUTE).await.unwrap(), 0);
+        assert_eq!((theirs.standing().await.unwrap().claims.len(), theirs.let_go(&table, &a, &names(&["m1"])).await.unwrap()), (2, 1));
+        // Or, where they are not there, makes them.
+        database.own.batch_execute(&format!("DROP TABLE {schema}.siglake_asks, {schema}.siglake_claims; GRANT CREATE ON SCHEMA {schema} TO {user}")).await.unwrap();
+        assert!(theirs.standing().await.is_err(), "they were there a moment ago");
+        assert!(theirs.claim(&table, &a, &task(&["m1"]), &[], MINUTE).await.unwrap());
+        assert_eq!(theirs.standing().await.unwrap().claims.len(), 1);
+        database.gone().await;
+        database.own.batch_execute(&format!("DROP ROLE {user}")).await.unwrap();
+    }
+
+    /// A server that starts, commits, looks whether it keeps the table and
+    /// ends, and a compactor that does, ask the database for what they asked
+    /// it before there was anything to ask or claim by: these statements, so
+    /// many times. Neither makes a table for it.
+    #[test]
+    fn an_ordinary_start_commit_look_and_end_send_the_catalog_no_more_than_they_did() {
+        use crate::batch::{Partition, Shape};
+        use crate::commit::{spawn_committer, CommitConfig};
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: crate::compact::CompactArgs,
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let Some(here) = runtime.block_on(Here::in_a_database()) else { return };
+        let database = here.database.as_ref().unwrap();
+        let sent = || {
+            let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
+            for said in database.sent.since() {
+                let of = ["siglake_keepers", "siglake_compactors", "iceberg_namespace_properties", "iceberg_tables"].into_iter().find(|of| said.contains(of)).unwrap_or("nothing of ours");
+                let all = said.contains("siglake_keepers") && said.contains("iceberg_tables");
+                *kinds.entry(format!("{} {}", said.split_whitespace().next().unwrap(), if all { "the three" } else { of })).or_default() += 1;
+            }
+            kinds.into_iter().collect::<Vec<_>>()
+        };
+        let right = |counts: &[(&str, usize)]| counts.iter().map(|(kind, count)| (kind.to_string(), *count)).collect::<Vec<_>>();
+        let dir = std::env::temp_dir().join(format!("siglake-said-{}", uuid::Uuid::now_v7().simple()));
+        let (table, metrics) = (fresh("said"), Arc::new(crate::metrics::Metrics::default()));
+        let spec: SinkSpec = format!("file://{}", dir.join("t").display()).parse().unwrap();
+        let hour = std::time::Duration::from_secs(3600);
+        for start in 0..2 {
+            let store = Store::open(&spec, "us-west-2").unwrap().unwrap().in_catalog(here.catalog.another(), table.clone());
+            let cfg = CommitConfig {
+                interval: hour,
+                catalog: true,
+                sorted: true,
+                shape: Shape::Otel,
+                partition: Partition::None,
+                column_stats: false,
+                aggregates: false,
+                positions: false,
+                fields: false,
+                minutes: false,
+                attributes: Default::default(),
+                index: None,
+                merge: None,
+                upkeep: Some(crate::upkeep::UpkeepConfig { keep: hour, interval: std::time::Duration::ZERO, orphans_after: None, retention: None }),
+                compactor: false,
+                writer: Some("server".to_string()),
+                log: None,
+                merge_places: None,
+                behind: None,
+                sends: Default::default(),
+            };
+            let rows = crate::room::tests::said_by_resources(Shape::Otel, b"a", 10, 10);
+            let made = crate::parquet_out::encode(&rows, &crate::parquet_out::writer_properties(&Default::default(), Shape::Otel).unwrap(), 0, Vec::new()).unwrap();
+            let file = crate::sink::StoredFile { relative_path: format!("data/{start}.parquet"), size: 4, index: None, index_tail: 0, index_blob: None, summary: None, metadata: made.metadata.clone(), rows: 10, min_ts_ns: 0, max_ts_ns: 0, day: None, tokens: crate::pipeline::BatchTokens::new(Vec::new(), 1, None), kept: None, waits: None };
+            let (send, input) = flume::unbounded();
+            let committer = spawn_committer(runtime.handle(), cfg, Some(store), input, metrics.clone()).unwrap();
+            // It commits, and asks whether it keeps the table, as it ends.
+            send.send(file).unwrap();
+            drop(send);
+            runtime.block_on(committer.join()).unwrap();
+            let (sent, each) = (sent(), [("INSERT siglake_keepers", 1), ("SELECT iceberg_tables", 5), ("SELECT siglake_keepers", 1), ("SELECT the three", 1), ("UPDATE iceberg_tables", 1)]);
+            // The first makes the catalog's tables, and its own in it.
+            let made = [("CREATE the three", 1), ("INSERT iceberg_namespace_properties", 1), ("INSERT iceberg_tables", 1)];
+            assert_eq!(sent, right(&if start == 0 { [made.as_slice(), &each].concat() } else { each.to_vec() }), "the server's start {start}");
+        }
+        assert_eq!(metrics.rows_committed.load(Ordering::Relaxed), 20);
+        assert!(runtime.block_on(here.catalog.give_up(&table, "server")).unwrap());
+        database.sent.since();
+        let args = <Cli as clap::Parser>::parse_from(["x", "--namespace", &table.namespace, "--name", "c1", "--find-secs", "0.2", "--look-secs", "0.05", "--until-idle-secs", "0.3"]).args;
+        let report = runtime.block_on(crate::compact::compact_namespaces(here.catalog.another(), &args, Arc::new(Default::default()))).unwrap();
+        let (asks, looks) = (report["asks"].as_u64().unwrap() as usize, report["of_tables"][0]["looks"].as_u64().unwrap() as usize);
+        let all = [
+            ("CREATE siglake_compactors", 1),
+            ("DELETE siglake_compactors", asks + 1),
+            ("DELETE siglake_keepers", 1),
+            // The first is told that there is no such table yet.
+            ("INSERT siglake_compactors", asks + 1),
+            ("INSERT siglake_keepers", 1),
+            ("SELECT iceberg_tables", asks + looks + 3),
+            ("SELECT siglake_compactors", asks),
+            ("SELECT siglake_keepers", 1),
+            ("SELECT the three", 1),
+        ];
+        assert_eq!(sent(), right(&all), "the compactor, of {asks} asks and {looks} looks");
+        assert_eq!(runtime.block_on(database.tables()), ["iceberg_namespace_properties", "iceberg_tables", "siglake_compactors", "siglake_keepers"]);
+        runtime.block_on(database.gone());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
