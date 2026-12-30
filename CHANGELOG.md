@@ -60,10 +60,12 @@
   catalog point` does what the SQL did and deletes the lists that had to be
   deleted by hand. The old steps are still in the guide, for what the programs
   cannot see.
-- **`siglake upkeep` and the upkeep of a compactor fail over a table that the
-  catalog does not have.** They said that all was well, of nothing. The command
-  then ends with status 1, as wherever it cannot open the table. Where it has
-  opened it and its look fails it still ends with 0, and the failure is in
+- **The upkeep of a server or a compactor fails over a table that the catalog
+  no longer has**, at each look (`upkeep failed, to be tried again: ...`,
+  `siglake_upkeep_failures`). In 1.0.4 such a look found no version, and was
+  counted as one that had gone well. `siglake upkeep` ends with status 1 there,
+  as it did, and says now what lies at the table's place. Where it has opened
+  the table and its look fails it still ends with 0, and the failure is in
   `error` of what it prints.
 - **A server with `--no-wal` lets go of the rows of a commit of which it cannot
   tell whether it was made**, where 1.0.4 put them in again and could have them
@@ -367,10 +369,10 @@
   What else is left of the two mends of a catalog that was put back, all of it
   by the code:
 
-  - The catalog is asked before each try at a commit and before each delete,
-    and not in the same moment. Where it is put back between the two, that one
-    try or that one delete, of a thousand files at the most, goes by what was
-    so before.
+  - What a program asks before a try at a commit, and before a delete, it asks
+    a moment before. Where the catalog is put back in between, that one try or
+    that one delete, of a thousand files at the most, goes by what was so until
+    then.
   - A program of an older release beside goes on as it did.
   - `--make-over-old-files` or `--go-on-from-older-version` that is left in a
     server's settings does its work again the next time, without a refusal. And
