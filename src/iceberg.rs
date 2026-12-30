@@ -2107,32 +2107,85 @@ impl std::error::Error for NotKnown {}
 
 /// What a commit of rows fails with where the table bears another record of
 /// their log than the handle left there ([`Table::commits_log`]). Whose it
-/// is is not known: that of a server that was killed, whose commit was made
-/// late; that of one that runs on a copy of the log; or an older one of this
-/// very log, where the table was set back.
+/// is is not known. By when it was written it is most likely one of three
+/// ([`Whose`]).
 #[derive(Debug)]
 pub struct NotOurs {
     url: String,
     version: u64,
-    log: String,
     found: String,
-    left: Option<String>,
+    own: Own,
     rows: u64,
+}
+
+/// The log whose rows a handle commits, see [`Table::commits_log`].
+#[derive(Debug, Clone)]
+struct Own {
+    log: String,
+    /// What the table says of the log as this handle left it.
+    left: Option<String>,
+    /// When this handle asked the table for that.
+    looked_ms: i64,
+}
+
+/// Whose record of a server's log a table most likely bears, where it is not
+/// the server's own: by the times in the records, each by the clock of the
+/// machine that wrote it. Where those clocks disagree it can be another.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Whose {
+    /// Older than the last this server left there: the table was set back,
+    /// or its catalog was asked in a copy that lags.
+    Older,
+    /// Later than this server's look, and not its own: that of a server
+    /// that runs on a copy of the log.
+    Anothers,
+    /// From before that look, and not there then: that of a server that was
+    /// killed, whose commit was made late.
+    Killeds,
+}
+
+impl NotOurs {
+    fn whose(&self) -> Whose {
+        let (found, left) = (written_ms(&self.found), self.own.left.as_deref().and_then(written_ms));
+        match found {
+            Some(found) if left.is_some_and(|left| found < left) => Whose::Older,
+            Some(found) if found > self.own.looked_ms => Whose::Anothers,
+            _ => Whose::Killeds,
+        }
+    }
+}
+
+/// When a log's record was written ([`crate::wal::record`]).
+fn written_ms(record: &str) -> Option<i64> {
+    record.split_once('|')?.0.parse().ok()
 }
 
 impl std::fmt::Display for NotOurs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let of = |record: &str| {
-            let at = record.split_once('|').and_then(|(ms, _)| ms.parse::<i64>().ok()).map_or("an unknown time".to_string(), |ms| said_at(ms.saturating_mul(1_000_000)));
-            format!("one of {at} naming {} segments", crate::wal::recorded(record).len())
+        let at = |ms: i64| said_at(ms.saturating_mul(1_000_000));
+        let of = |record: &str| format!("one of {} naming {} segments", written_ms(record).map_or("an unknown time".to_string(), at), crate::wal::recorded(record).len());
+        let left = self.own.left.as_deref().map_or("none".to_string(), of);
+        let looked = at(self.own.looked_ms);
+        let (whose, then) = match self.whose() {
+            Whose::Older => (
+                "it is the older of the two: most likely the table was set back, or the catalog was asked in a copy of its database that lags".to_string(),
+                "The next start goes by the record that is there then. Where SIGLAKE_CATALOG names a copy of the database, let it name the database itself. If every start ends so, another server is running under this log's name, which each log has in its file log-name",
+            ),
+            Whose::Anothers => (
+                format!("it was written after this server looked at the table, at {looked}: most likely by another server that is running under this log's name"),
+                "Starting this server again ends so for as long as the other runs: look for the servers whose logs have this name in their file log-name, and stop them all. If there is no other, the clock of a server that was killed was ahead, and the next start is safe",
+            ),
+            Whose::Killeds => (
+                format!("it was written before this server looked at the table, at {looked}: most likely by a server that was killed, whose commit was made late"),
+                "The next start is safe, and goes by the record that is there then. If every start ends so, another server is running under this log's name, which each log has in its file log-name",
+            ),
         };
-        let left = self.left.as_deref().map_or("none".to_string(), of);
         write!(
             f,
-            "version {} of the table at {} bears another record of the log {} than the last that this server found there or wrote: {}, and not {left}. The {} rows of this commit may be in the table already and are not put in: they are in the log, and the server stops. The next start is safe, and goes by the record that is there then. If every start ends so, another server may be running on a copy of this log",
+            "version {} of the table at {} bears another record of the log {} than the last that this server found there or wrote: {}, and not {left}. By the clocks of the machines that wrote them {whose}. The {} rows of this commit may be in the table already and are not put in: they are in the log, and the server stops. {then}",
             self.version,
             self.url,
-            self.log,
+            self.own.log,
             of(&self.found),
             self.rows,
         )
@@ -2412,9 +2465,8 @@ pub struct Table {
     /// For measuring: a manifest for every so many of a commit's files, see
     /// [`Table::manifest_every`].
     apart: Option<usize>,
-    /// The log whose rows this handle commits, and what the table says of it
-    /// as this handle left it, see [`Table::commits_log`].
-    own: Option<(String, Option<String>)>,
+    /// The log whose rows this handle commits, see [`Table::commits_log`].
+    own: Option<Own>,
 }
 
 /// Manifests to stand in a snapshot's list where others stood, see
@@ -2761,7 +2813,7 @@ impl Table {
     /// stops, and its next start reads the log by what the table says then.
     pub fn commits_log(&mut self, log: &str) -> Option<String> {
         let said = self.logged(log);
-        self.own = Some((log.to_string(), said.clone()));
+        self.own = Some(Own { log: log.to_string(), left: said.clone(), looked_ms: now_ms() });
         said
     }
 
@@ -2771,9 +2823,9 @@ impl Table {
     /// there is none says nothing: a writer whose clock is far ahead takes
     /// one out.
     fn not_ours(&self, log: &str, rows: u64) -> Option<NotOurs> {
-        let (_, left) = self.own.as_ref().filter(|(own, _)| own == log)?;
-        let found = self.logged(log).filter(|found| Some(found) != left.as_ref())?;
-        Some(NotOurs { url: self.store.url.clone(), version: self.state.version, log: log.to_string(), found, left: left.clone(), rows })
+        let own = self.own.as_ref().filter(|own| own.log == log)?;
+        let found = self.logged(log).filter(|found| Some(found) != own.left.as_ref())?;
+        Some(NotOurs { url: self.store.url.clone(), version: self.state.version, found, own: own.clone(), rows })
     }
 
     /// From now on every commit takes out of the metadata the snapshots
@@ -4128,9 +4180,9 @@ impl Table {
     /// A commit that bears the record of a log is made: that is what this
     /// handle has left there.
     fn leaves(&mut self, record: Option<(&str, &str)>) {
-        if let (Some((own, left)), Some((log, record))) = (&mut self.own, record) {
-            if own == log {
-                *left = Some(record.to_string());
+        if let (Some(own), Some((log, record))) = (&mut self.own, record) {
+            if own.log == log {
+                own.left = Some(record.to_string());
             }
         }
     }
@@ -11405,7 +11457,9 @@ pub(crate) mod tests {
     /// whether the table bore a record before or none.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn no_rows_are_put_in_a_version_that_bears_another_record_of_their_log() {
-        let record = |ids: &str| format!("{}|0/1:{ids}", now_ms());
+        // The times of the records are in the order they were written in.
+        let begun = now_ms() - 60_000;
+        let record = |ids: &str| format!("{}|0/1:{ids}", begun + 1000 * ["1", "2", "2,3", "3"].iter().position(|of| *of == ids).unwrap() as i64);
         for in_catalog in [true, false] {
             for before in [None, Some(record("1"))] {
                 for met in ["by the commit itself", "after an answer was lost", "by a look", "by a merge", "by a drop", "by a gathering", "by an expiry"] {
@@ -11461,8 +11515,9 @@ pub(crate) mod tests {
                     let err = told.map(|outcome| outcome.version).expect_err(&case);
                     let said = format!("{err:#}");
                     assert!(err.is::<NotOurs>(), "{case}: {said}");
-                    let left = if before.is_some() { ", and not one of 20" } else { ", and not none. The 30 rows" };
+                    let left = if before.is_some() { ", and not one of 20" } else { ", and not none. By the clocks" };
                     assert!(said.contains("bears another record of the log one than the last that this server found there or wrote: one of 20") && said.contains(left) && said.contains("naming 1 segments"), "{case}: {said}");
+                    assert!(said.contains(Whose::Killeds.words()), "{case}: {said}");
 
                     // The next start knows the commit, and goes on.
                     let mut next = Table::open(place(), TableOptions::default()).await.unwrap().unwrap();
@@ -11524,6 +11579,56 @@ pub(crate) mod tests {
             "a hand over" => assert!(who.keep_as("a", Duration::from_secs(60)).await.unwrap() && who.let_go("a").await.unwrap()),
             "upkeep" => look(who, Duration::ZERO, None).await.1.unwrap(),
             _ => assert_eq!(what, "nothing"),
+        }
+    }
+
+    /// What is said of another's record goes by when it was written, and
+    /// calls that most likely. Where the clocks of two machines are further
+    /// apart than the times it goes by, it is taken for another's than it is:
+    /// what is said then says so itself, and what to do holds for both.
+    #[test]
+    fn whose_record_it_is_is_told_by_its_time_and_by_whose_clock() {
+        let looked = 1_767_100_000_000;
+        let said = |found: i64, left: Option<i64>| {
+            let own = Own { log: "one".to_string(), left: left.map(|ms| format!("{ms}|0/1:1")), looked_ms: looked };
+            let err = NotOurs { url: "memory:///told".to_string(), version: 5, found: format!("{found}|0/1:2"), own, rows: 30 };
+            (err.whose(), format!("{err}"))
+        };
+        let every_start = "If every start ends so, another server is running under this log's name, which each log has in its file log-name";
+        let hour = 3_600_000;
+        for (what, found, left, whose, also) in [
+            ("a killed server's, the log's first", looked - 5000, None, Whose::Killeds, every_start),
+            ("a killed server's", looked - 5000, Some(looked - 9000), Whose::Killeds, every_start),
+            ("set back to one of this server's own", looked + 5000, Some(looked + 9000), Whose::Older, every_start),
+            ("set back to one from before it started", looked - 9000, Some(looked - 5000), Whose::Older, every_start),
+            ("one that runs beside it", looked + 9000, Some(looked + 5000), Whose::Anothers, "If there is no other, the clock of a server that was killed was ahead, and the next start is safe"),
+            ("one that runs beside it, before the first commit", looked + 9000, None, Whose::Anothers, "If there is no other,"),
+            // By clocks that are an hour apart it is another than it seems.
+            ("a killed server's, whose clock was an hour ahead", looked - 5000 + hour, Some(looked - 9000 + hour), Whose::Anothers, "the clock of a server that was killed was ahead, and the next start is safe"),
+            ("one that runs beside it, whose clock is an hour behind", looked + 9000 - hour, Some(looked - 9000 - hour), Whose::Killeds, every_start),
+            ("the same, after a commit of this server's", looked + 9000 - hour, Some(looked + 5000), Whose::Older, every_start),
+        ] {
+            let (told, said) = said(found, left);
+            assert_eq!(told, whose, "{what}");
+            for part in [". By the clocks of the machines that wrote them it ", ": most likely ", whose.words(), also, " The 30 rows of this commit may be in the table already and are not put in: they are in the log, and the server stops. "] {
+                assert!(said.contains(part), "{what}: {part:?} is not in {said:?}");
+            }
+            for other in [Whose::Older, Whose::Anothers, Whose::Killeds].into_iter().filter(|other| *other != whose) {
+                assert!(!said.contains(other.words()), "{what}: {said}");
+            }
+        }
+        // One without a time is a killed server's, as far as can be told.
+        assert_eq!(NotOurs { url: String::new(), version: 5, found: "|0/1:2".to_string(), own: Own { log: String::new(), left: None, looked_ms: looked }, rows: 30 }.whose(), Whose::Killeds);
+    }
+
+    impl Whose {
+        /// What only this one is told with.
+        pub(crate) fn words(self) -> &'static str {
+            match self {
+                Whose::Older => "most likely the table was set back, or the catalog was asked in a copy of its database that lags. ",
+                Whose::Anothers => "most likely by another server that is running under this log's name. ",
+                Whose::Killeds => "most likely by a server that was killed, whose commit was made late. ",
+            }
         }
     }
 

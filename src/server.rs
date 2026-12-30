@@ -3553,6 +3553,7 @@ pub fn run_serve(mut args: ServeArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::iceberg::Whose;
     use http_body_util::Empty;
 
     #[test]
@@ -7511,15 +7512,16 @@ mod tests {
             crate::commit::tests::STOPPED.lock().unwrap().iter().filter(|(of, _)| *of == self.url).map(|(_, said)| said.clone()).collect()
         }
 
-        /// The server stops, of itself, as the `nth` of this table's to do so.
-        fn stops(&self, server: Started, nth: usize) {
+        /// The server stops, of itself, as the `nth` of this table's to do so,
+        /// and says whose record it takes that for which it stops for.
+        fn stops(&self, server: Started, nth: usize, whose: Whose) {
             let from = Instant::now();
             while self.stopped().len() < nth {
                 assert!(from.elapsed() < Duration::from_secs(60), "the server goes on, and the table holds {:?}", self.held());
                 std::thread::sleep(Duration::from_millis(20));
             }
             let said = self.stopped();
-            assert!(said.len() == nth && said[nth - 1].contains(" bears another record of the log ") && said[nth - 1].contains(". The next start is safe"), "{said:?}");
+            assert!(said.len() == nth && said[nth - 1].contains(" bears another record of the log ") && said[nth - 1].contains(whose.words()), "{said:?}");
             server.killed();
         }
 
@@ -7587,7 +7589,7 @@ mod tests {
         let next = table.start();
         assert_eq!(next.read_back, 7);
         table.send(&next, 5);
-        table.stops(next, 1);
+        table.stops(next, 1, Whose::Killeds);
         assert_eq!(table.held(), (7, 1));
         let last = table.start();
         assert_eq!(last.read_back, 5);
@@ -7654,7 +7656,7 @@ mod tests {
         if lock_wait.is_zero() {
             wait(2);
             rt.block_on(holder.batch_execute("ROLLBACK")).unwrap();
-            table.stops(next, 1);
+            table.stops(next, 1, Whose::Killeds);
             assert_eq!(table.held(), (7, 1));
         } else {
             // Of the killed server nothing waits any more by then, and what
@@ -7723,7 +7725,7 @@ mod tests {
             if !first_is_first {
                 table.catalog.turn_the_queue();
             }
-            table.stops(third, 1);
+            table.stops(third, 1, Whose::Killeds);
             let (rows, _) = table.held();
             assert!(rows == 7 || (rows, first_is_first) == (14, false), "{rows}");
             let last = table.start();
@@ -7790,7 +7792,7 @@ mod tests {
             if to == 0 {
                 table.ends(server);
             } else {
-                table.stops(server, 1);
+                table.stops(server, 1, Whose::Older);
                 assert_eq!(table.held().0, 7);
                 let next = table.start();
                 assert_eq!(next.read_back, 2);
@@ -7816,14 +7818,14 @@ mod tests {
         table.send(&one, 5);
         table.holds(12);
         table.send(&other, 3);
-        table.stops(other, 1);
+        table.stops(other, 1, Whose::Anothers);
         assert_eq!(table.held().0, 12);
         let other = table.start_on("copy");
         assert_eq!(other.read_back, 3);
         table.holds(15);
         table.ends_on(other, "copy");
         table.send(&one, 1);
-        table.stops(one, 2);
+        table.stops(one, 2, Whose::Anothers);
         let one = table.start();
         assert_eq!(one.read_back, 1);
         table.ends(one);

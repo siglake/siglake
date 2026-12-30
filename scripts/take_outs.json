@@ -3453,8 +3453,8 @@
     "name": "the-record-a-start-finds-is-not-its-own",
     "file": "src/iceberg.rs",
     "by": "core: a_server_whose_logs_record_is_its_own_goes_on servers_that_are_killed_by_chance a_server_killed_with_a_commit_out",
-    "old": "        self.own = Some((log.to_string(), said.clone()));",
-    "new": "        self.own = Some((log.to_string(), None));"
+    "old": "        self.own = Some(Own { log: log.to_string(), left: said.clone(), looked_ms: now_ms() });",
+    "new": "        self.own = Some(Own { log: log.to_string(), left: None, looked_ms: now_ms() });"
   },
   {
     "name": "the-record-of-a-commit-that-landed-is-not-the-servers-own",
@@ -3490,8 +3490,8 @@
     "name": "a-record-that-was-taken-out-is-taken-for-anothers",
     "file": "src/iceberg.rs",
     "by": "core: a_server_whose_logs_record_is_its_own_goes_on",
-    "old": "        let found = self.logged(log).filter(|found| Some(found) != left.as_ref())?;",
-    "new": "        let found = self.logged(log).or_else(|| left.is_some().then(String::new)).filter(|found| Some(found) != left.as_ref())?;"
+    "old": "        let found = self.logged(log).filter(|found| Some(found) != own.left.as_ref())?;",
+    "new": "        let found = self.logged(log).or_else(|| own.left.is_some().then(String::new)).filter(|found| Some(found) != own.left.as_ref())?;"
   },
   {
     "name": "what-the-tries-of-a-commit-stored-stays-where-the-server-stops",
@@ -4107,5 +4107,33 @@
     "by": "core: whatever_is_asked_waits_for_a_lock_no_longer_than_it_may",
     "old": "written(sql, values).context(NotSent)?",
     "new": "written(sql, values)?"
+  },
+  {
+    "name": "a-record-set-back-to-is-a-killed-servers",
+    "file": "src/iceberg.rs",
+    "by": "core: whose_record_it_is_is_told_by_its_time_and_by_whose_clock a_server_whose_table_was_set_back_stops_once",
+    "old": "Some(found) if left.is_some_and(|left| found < left) => Whose::Older,",
+    "new": "Some(found) if left.is_some_and(|left| found < left) => Whose::Killeds,"
+  },
+  {
+    "name": "a-record-of-one-that-runs-beside-is-a-killed-servers",
+    "file": "src/iceberg.rs",
+    "by": "core: whose_record_it_is_is_told_by_its_time_and_by_whose_clock of_two_servers_on_copies_of_one_log_the_second_to_commit_stops",
+    "old": "Some(found) if found > self.own.looked_ms => Whose::Anothers,",
+    "new": "Some(found) if found > self.own.looked_ms => Whose::Killeds,"
+  },
+  {
+    "name": "a-killed-servers-record-is-of-one-that-runs-beside",
+    "file": "src/iceberg.rs",
+    "by": "core: whose_record_it_is_is_told_by_its_time_and_by_whose_clock a_commit_that_outlives_its_server_leaves_its_rows_in_the_table_once no_rows_are_put_in_a_version_that_bears_another_record_of_their_log",
+    "old": "            _ => Whose::Killeds,\n        }",
+    "new": "            _ => Whose::Anothers,\n        }"
+  },
+  {
+    "name": "a-records-time-is-read-without-the-clocks",
+    "file": "src/iceberg.rs",
+    "by": "core: whose_record_it_is_is_told_by_its_time_and_by_whose_clock",
+    "old": ". By the clocks of the machines that wrote them {whose}. The",
+    "new": ". Now {whose}. The"
   }
 ]
