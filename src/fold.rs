@@ -1509,8 +1509,9 @@ mod tests {
                 minutes: false,
                 attributes: Default::default(),
                 index: Some(how.index),
+                over_old: false,
                 merge: Some(cfg(quiet)),
-                upkeep: looks.map(|secs| crate::upkeep::UpkeepConfig { keep: Duration::from_secs(1920), interval: Duration::from_secs(secs), orphans_after: None, retention: None }),
+                upkeep: looks.map(|secs| crate::upkeep::UpkeepConfig { keep: Duration::from_secs(1920), interval: Duration::from_secs(secs), orphans_after: None, retention: None, anothers: false }),
                 compactor: false,
                 writer: None,
                 log: None,
@@ -1614,8 +1615,9 @@ mod tests {
                 minutes: false,
                 attributes: Default::default(),
                 index: Some(how.index),
+                over_old: false,
                 merge: Some(cfg(1)),
-                upkeep: looks.map(|interval| crate::upkeep::UpkeepConfig { keep: Duration::from_secs(1920), interval, orphans_after: None, retention: None }),
+                upkeep: looks.map(|interval| crate::upkeep::UpkeepConfig { keep: Duration::from_secs(1920), interval, orphans_after: None, retention: None, anothers: false }),
                 compactor: false,
                 writer: Some("a".into()),
                 log: None,
@@ -1818,7 +1820,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         table.expire(crate::metrics::unix_ms() as i64).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let keep = crate::upkeep::UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: None, retention: None };
+        let keep = crate::upkeep::UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: None, retention: None, anothers: false };
         let mut report = crate::upkeep::Report::default();
         crate::upkeep::run(table.store(), Shape::Otel, &keep, false, &mut report).await.unwrap();
         assert_eq!(report.versions_retired, table.version() - 1);

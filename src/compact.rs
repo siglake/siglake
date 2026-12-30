@@ -384,9 +384,16 @@ fn sharing(at_work: &[(String, String)], namespace: &str) -> Vec<String> {
 struct Unasked(Option<Instant>);
 
 impl Unasked {
+    fn due(&self) -> bool {
+        self.0.is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+    }
+
     fn say(&mut self, what: std::fmt::Arguments<'_>, err: &anyhow::Error) {
-        if self.0.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
-            eprintln!("{what}, and that is tried again at each look: {err:#}");
+        if self.due() {
+            let line = format!("{what}, and that is tried again at each look: {err:#}");
+            #[cfg(test)]
+            tests::SAID.lock().expect("what was said").push(line.clone());
+            eprintln!("{line}");
             self.0 = Some(Instant::now());
         }
     }
@@ -676,6 +683,11 @@ async fn compact_table(
     let mut table = loop {
         match Table::open(store.clone(), options).await {
             Ok(Some(table)) => break table,
+            // Not one that is still to be made, where its files are there.
+            Ok(None) if unopened.due() => match Table::not_in_catalog(&store).await {
+                Ok(Some(old)) => unopened.say(format_args!("the table{called} has no compactor"), &old.into()),
+                _ => unopened.0 = Some(Instant::now()),
+            },
             Ok(None) => {}
             Err(err) if crate::catalog::waited_out(&err) => unopened.say(format_args!("the table{called} could not be opened"), &err),
             Err(err) => return Err(err),
@@ -691,6 +703,7 @@ async fn compact_table(
         interval: Duration::from_secs_f64(args.upkeep_interval_secs),
         orphans_after: (args.upkeep_orphan_secs > 0.0).then(|| Duration::from_secs_f64(args.upkeep_orphan_secs)),
         retention: (args.retention_secs > 0.0).then(|| Duration::from_secs_f64(args.retention_secs)),
+        anothers: false,
     });
     table.keep_snapshots_for(upkeep.as_ref().map(|upkeep| upkeep.keep));
     table.write_as(Some(&name));
@@ -760,6 +773,9 @@ async fn compact_table(
     let (mut unread, mut unkept) = (Unasked::default(), Unasked::default());
     loop {
         looks += 1;
+        // Set while the catalog does not have the table: nothing is begun on
+        // it then, and the looks over the store fail.
+        let mut gone = false;
         // What other writers have committed since the last look.
         match table.refresh().await {
             Ok(new) => {
@@ -770,7 +786,10 @@ async fn compact_table(
                     (news, settled) = (Instant::now(), false);
                 }
             }
-            Err(err) => unread.say(format_args!("the newest version of the table{called} could not be read"), &err),
+            Err(err) => {
+                gone = err.is::<crate::iceberg::NotInCatalog>();
+                unread.say(format_args!("the newest version of the table{called} could not be read"), &err);
+            }
         }
         // One that waits asks as soon as the version it has just read names
         // nobody, or a name that has run out, and not only at its next turn.
@@ -796,7 +815,9 @@ async fn compact_table(
         if leaving && merger.idle() {
             break;
         }
-        if merger.keeping() && !leaving {
+        if let (true, true, false, Some(cfg)) = (gone, merger.keeping(), leaving, upkeep.as_ref()) {
+            look_over_store(&table, cfg, &metrics, &mut look_over, &mut looked_over);
+        } else if merger.keeping() && !leaving {
             merger.plan(&mut table).await;
             if let Some(quiet) = quiet {
                 // And once more after whatever a merge has put in the
@@ -916,10 +937,9 @@ async fn tidy(table: &mut Table, cfg: &UpkeepConfig, merger: &Merger, metrics: &
         Ok(None) => {}
         Err(err) => eprintln!("old snapshots stay in the metadata for now: {err:#}"),
     }
-    if looked_over.elapsed() < cfg.interval || look_over.as_ref().is_some_and(|look| !look.is_finished()) {
+    if !look_is_due(cfg, look_over, looked_over) {
         return;
     }
-    *looked_over = Instant::now();
     // The table's own word on how long first, then what this compactor is told.
     if let Some(retention) = table.retention().or(cfg.retention) {
         match crate::upkeep::drop_old(table, retention, &merger.reading(), false).await {
@@ -960,6 +980,20 @@ async fn tidy(table: &mut Table, cfg: &UpkeepConfig, merger: &Merger, metrics: &
     if let Err(err) = table.seal().await {
         eprintln!("the table's lists of files stay as they are for now: {err:#}");
     }
+    look_over_store(table, cfg, metrics, look_over, looked_over);
+}
+
+/// Whether the next look over the table's store is due, and none is under way.
+fn look_is_due(cfg: &UpkeepConfig, look_over: &Option<JoinHandle<()>>, looked_over: &Instant) -> bool {
+    looked_over.elapsed() >= cfg.interval && look_over.as_ref().is_none_or(|look| look.is_finished())
+}
+
+/// Begin that look, where it is due.
+fn look_over_store(table: &Table, cfg: &UpkeepConfig, metrics: &Arc<Metrics>, look_over: &mut Option<JoinHandle<()>>, looked_over: &mut Instant) {
+    if !look_is_due(cfg, look_over, looked_over) {
+        return;
+    }
+    *looked_over = Instant::now();
     let (store, cfg, metrics, shape) = (table.store().clone(), cfg.clone(), metrics.clone(), table.options().shape);
     *look_over = Some(tokio::spawn(async move { crate::upkeep::run_counted(&store, shape, &cfg, &metrics).await }));
 }
@@ -1014,6 +1048,9 @@ async fn answer(listener: tokio::net::TcpListener, metrics: Arc<Metrics>) {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    /// What compactors said of what they could not ask or read ([`Unasked`]).
+    pub(super) static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
     /// A compactor bounds the stored bytes a merged file has sources of as
     /// `--max-file-gib` says: 128 GiB unless told, and none at 0.
@@ -1090,6 +1127,68 @@ mod tests {
         // The command itself: its status is not zero.
         let stopped = run_compact(args).unwrap_err();
         assert!(format!("{stopped:#}").contains("1 merges owed"), "{stopped:#}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A compactor whose table goes from the catalog makes none, begins
+    /// nothing on it and deletes nothing, and its looks over the store fail;
+    /// so where another program makes the table anew over the old one's
+    /// files, as releases before this one did. With the table back it goes
+    /// on. One that is started while the table is gone waits for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compactor_deletes_nothing_of_a_table_that_its_catalog_has_lost() {
+        use crate::iceberg::tests::{all_under, made_anew_by_an_older_release, of_three_commits};
+        let (dir, store, catalog, name, table) = of_three_commits().await;
+        drop(table);
+        let at = catalog.current(&name).await.unwrap().unwrap();
+        let location = format!("file://{}", dir.display());
+        // It keeps what a version replaced for an hour, and nothing that no version names.
+        let args = ["x", "--table", &location, "--name", "c1", "--look-secs", "0.02", "--merge-factor", "100", "--max-merge-factor", "100", "--quiet-secs", "0", "--upkeep-keep-secs", "3600", "--upkeep-interval-secs", "0.02", "--upkeep-orphan-secs", "0.001"].map(str::to_string);
+        let begin = |store: Store| {
+            let (args, metrics) = (Cli::parse_from(&args).args, Arc::new(Metrics::default()));
+            let counts = metrics.clone();
+            (tokio::spawn(async move { compact(store, &args, metrics).await }), counts)
+        };
+        let looks = |of: &Arc<Metrics>| (of.upkeep_runs.load(Relaxed), of.upkeep_failures.load(Relaxed));
+        let until = async |what: &str, holds: &dyn Fn() -> bool| {
+            let from = Instant::now();
+            while !holds() {
+                assert!(from.elapsed() < Duration::from_secs(60), "{what}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let (work, counts) = begin(store.clone());
+        until("looks are made", &|| looks(&counts).0 >= 2).await;
+        assert_eq!(looks(&counts).1, 0);
+        assert!(catalog.forget(&name).await.unwrap());
+        let before = all_under(&dir);
+        // The look that was under way may have begun before.
+        until("looks fail", &|| looks(&counts).1 >= 1).await;
+        let (good, failed) = looks(&counts);
+        until("looks fail", &|| looks(&counts).1 >= failed + 3).await;
+        assert_eq!(looks(&counts).0, good, "a look over a table that is gone was counted as a good one");
+        assert!(all_under(&dir) == before && catalog.current(&name).await.unwrap().is_none());
+        let said = || SAID.lock().unwrap().iter().filter(|said| said.contains(&store.url)).cloned().collect::<Vec<_>>();
+        assert_eq!(said(), [format!("the newest version of the table could not be read, and that is tried again at each look: the catalog at {} no longer has the table {name}, which this program had at version 4: nothing is committed to it. Its files are still at {}, and siglake catalog point puts it back", catalog.place(), store.url)]);
+        // One started meanwhile.
+        let (late, late_counts) = begin(store.clone());
+        until("it is said", &|| said().len() == 2).await;
+        assert!(said()[1].starts_with(&format!("the table has no compactor, and that is tried again at each look: the catalog at {} has no table {name}, and the files of one lie at {}: ", catalog.place(), store.url)), "{:?}", said());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!late.is_finished() && looks(&late_counts) == (0, 0) && said().len() == 2);
+
+        made_anew_by_an_older_release(&dir, &store).await;
+        let (_, failed) = looks(&counts);
+        until("looks fail", &|| looks(&counts).1 >= failed + 3).await;
+        let now = all_under(&dir);
+        assert!(before.keys().filter(|file| !file.ends_with("metadata/v1.files.json.zst")).all(|file| now.contains_key(file)), "a file of the table that the catalog lost was deleted");
+        crate::catalog::point(&catalog, &name, &at, "us-west-2").await.unwrap();
+        let (good, _) = looks(&counts);
+        until("looks are good again", &|| looks(&counts).0 >= good + 3).await;
+        assert_eq!(crate::iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().rows, 150);
+        work.abort();
+        late.abort();
+        assert!(catalog.forget(&name).await.unwrap());
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -2904,7 +2904,7 @@ mod tests {
             let put_in = merges - lost.len();
             assert_eq!((tried.came(), counts), (tries, [put_in as u64, lost.len() as u64, u64::from(put_in > 0)]), "{case}: {:?}", batch.merger.told);
             if matches!(before, Forgets) {
-                assert!(batch.merger.told.iter().all(|said| said.contains("exists but cannot be read")), "{:?}", batch.merger.told);
+                assert!(batch.merger.told.iter().all(|said| said.contains("no longer has the table tests.batches, which this program had at version")), "{:?}", batch.merger.told);
                 continue;
             }
             let (mut names, rows) = batch.holds().await;

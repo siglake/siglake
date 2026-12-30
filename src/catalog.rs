@@ -1859,7 +1859,7 @@ impl Pointer {
 }
 
 /// `siglake catalog`: what the catalog that `SIGLAKE_CATALOG` names says, and
-/// the two changes to it that are not a commit.
+/// the three changes to it that are not a commit.
 #[derive(Args, Debug)]
 pub struct CatalogArgs {
     #[command(subcommand)]
@@ -1898,11 +1898,62 @@ pub enum CatalogAction {
         #[arg(long)]
         name: Option<String>,
     },
-    /// Take a table out of the catalog. Its files stay where they are.
+    /// Take a table out of the catalog. Its files stay where they are, and
+    /// no table is made over them.
     Forget {
         /// namespace.name
         name: String,
     },
+    /// Have the catalog name this metadata file for a table: one that it no
+    /// longer has, or one that it has at another version, as after its
+    /// database was put back. The file, and every file the version names,
+    /// is seen to be in the store first. With every server and compactor of
+    /// the table stopped: what they had committed on the version that the
+    /// catalog names until then is out of the table.
+    Point {
+        /// namespace.name
+        name: String,
+        /// The whole of its location, as `where` prints one and as a program
+        /// that refuses to go on says it.
+        metadata_location: String,
+        #[arg(long, default_value = "us-west-2")]
+        region: String,
+    },
+}
+
+/// Have `catalog` name the metadata file at `location` for `table`, and say
+/// what it named before.
+pub(crate) async fn point(catalog: &Arc<Catalog>, table: &TableName, location: &str, region: &str) -> Result<serde_json::Value> {
+    let (Some(place), Some(version)) = (location_of(location), version_of(location)) else { bail!("{location} is not the location of a table's metadata file") };
+    let relative = location[place.len()..].trim_start_matches('/');
+    if relative.starts_with("metadata/v") {
+        bail!("{location} is of a table kept by the names in its own directory: siglake catalog register puts one into the catalog");
+    }
+    let sink: SinkSpec = place.parse()?;
+    // A directory is made for a store that is opened.
+    if matches!(&sink, SinkSpec::Local(dir) if !dir.is_dir()) {
+        bail!("{location} is not there");
+    }
+    let Some(store) = Store::open(&sink, region)? else { bail!("give the location of a metadata file, not null") };
+    let store = store.in_catalog(catalog.clone(), table.clone());
+    // Two tables at one place would delete each other's files.
+    for namespace in catalog.namespaces().await? {
+        for (other, at) in catalog.tables(&namespace).await? {
+            if other != *table && location_of(&at) == Some(place) {
+                bail!("the catalog at {} has the table at {place} as {other}: one table is not kept under two names", catalog.place());
+            }
+        }
+    }
+    let was = catalog.current(table).await?;
+    if let Some(was) = was.as_deref().filter(|was| location_of(was) != Some(place)) {
+        bail!("the catalog at {} has the table {table} at another place, {was}: take it out first, with siglake catalog forget", catalog.place());
+    }
+    let rows = crate::iceberg::whole_at(&store, relative).await?;
+    if was.as_deref() != Some(location) && !catalog.swap(table, was.as_deref(), location).await? {
+        bail!("the catalog at {} came to say something else of {table} meanwhile, and is left as it is: a server or a compactor of the table is running", catalog.place());
+    }
+    crate::iceberg::lists_of_no_version(&store, relative).await?;
+    Ok(json!({"table": table.to_string(), "metadata_location": location, "version": version, "rows": rows, "before": was, "version_before": was.as_deref().and_then(version_of)}))
 }
 
 pub fn run_catalog(args: CatalogArgs) -> Result<()> {
@@ -1948,6 +1999,9 @@ pub fn run_catalog(args: CatalogArgs) -> Result<()> {
                 }
                 println!("{}", json!({"table": table.to_string(), "metadata_location": location, "version": newest}));
             }
+            CatalogAction::Point { name, metadata_location, region } => {
+                println!("{}", point(&catalog, &TableName::parse(&name)?, &metadata_location, &region).await?);
+            }
             CatalogAction::Forget { name } => {
                 let table = TableName::parse(&name)?;
                 println!("{}", json!({"table": table.to_string(), "forgotten": catalog.forget(&table).await?}));
@@ -1980,6 +2034,94 @@ pub(crate) mod tests {
         assert_eq!(location_of("file:///data/t/metadata/v3.metadata.json"), Some("file:///data/t"));
         assert_eq!(location_of("s3://bucket/root/acme/logs/00012.metadata.json"), None);
         assert_eq!(location_of("s3://bucket/metadata/old/00012.metadata.json"), None);
+    }
+
+    /// `siglake catalog point`: a catalog is told to name a version of a
+    /// table that it no longer has, or has at an earlier version, and the
+    /// table is as it was then. It is told so only of a version that is there
+    /// whole, of a table that no other name is given to, and on the condition
+    /// of what it said before. The lists of files of the versions that are
+    /// out of the table's line from then on are taken away, and a list under
+    /// the version's own number that is another's.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_catalog_is_pointed_at_a_version_that_is_there_whole() {
+        use crate::iceberg::{read_snapshot, tests::there, Table, TableOptions};
+        let dir = std::env::temp_dir().join(format!("siglake-catalog-point-{}", uuid::Uuid::now_v7().simple()));
+        let catalog = Catalog::for_tests();
+        let name = TableName { namespace: "tests".to_string(), table: format!("p_{}", uuid::Uuid::now_v7().simple()) };
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap().in_catalog(catalog.clone(), name.clone());
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let mut at = vec![catalog.current(&name).await.unwrap().unwrap()];
+        for (n, tens) in [(1, 7), (2, 5), (3, 3)] {
+            table.append(&[there(&store, &format!("f{n}"), tens).await], None).await.unwrap();
+            at.push(catalog.current(&name).await.unwrap().unwrap());
+        }
+        let rows = async || read_snapshot(&store, crate::batch::Shape::Otel).await.unwrap().map(|table| (table.version, table.rows));
+        let to = async |location: &str| point(&catalog, &name, location, "us-west-2").await.map_err(|err| format!("{err:#}"));
+        let lists = || {
+            let mut names: Vec<String> = std::fs::read_dir(dir.join("metadata")).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).filter(|name| name.ends_with(".files.json.zst")).collect();
+            names.sort();
+            names
+        };
+
+        // Gone from the catalog, and had back.
+        assert!(catalog.forget(&name).await.unwrap());
+        let said = to(&at[3]).await.unwrap();
+        assert_eq!(said, json!({"table": name.to_string(), "metadata_location": at[3], "version": 4, "rows": 150, "before": null, "version_before": null}));
+        assert_eq!(rows().await, Some((4, 150)));
+        assert_eq!(lists(), ["current.files.json.zst", "v1.files.json.zst", "v2.files.json.zst", "v3.files.json.zst", "v4.files.json.zst"]);
+        // Put back by two versions, and forward again. And told the same twice.
+        assert!(catalog.swap(&name, Some(&at[3]), &at[1]).await.unwrap());
+        for before in [(1, 2), (3, 4)] {
+            let said = to(&at[3]).await.unwrap();
+            assert_eq!((&said["before"], &said["version_before"], &said["rows"]), (&json!(at[before.0]), &json!(before.1), &json!(150)));
+        }
+        assert_eq!(rows().await, Some((4, 150)));
+
+        // Another line, made from version 2, comes to the same number: which
+        // of the two the table goes on with, the other's lists are gone.
+        assert!(catalog.swap(&name, Some(&at[3]), &at[1]).await.unwrap());
+        let mut other = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        for n in [4, 5, 6] {
+            other.append(&[there(&store, &format!("f{n}"), 1).await], None).await.unwrap();
+        }
+        assert_eq!(rows().await, Some((5, 100)));
+        // The list of a gathered manifest's files is of no version.
+        std::fs::write(dir.join("metadata/m-g0.files.json.zst"), b"of a gathered manifest").unwrap();
+        assert_eq!(to(&at[3]).await.unwrap()["version_before"], json!(5));
+        assert_eq!(lists(), ["m-g0.files.json.zst", "v1.files.json.zst", "v2.files.json.zst", "v3.files.json.zst"]);
+        assert_eq!(rows().await, Some((4, 150)));
+
+        // Not whole: a file of rows is gone, though the version before it needs it not.
+        let gone = dir.join("data/f3.parquet");
+        let kept = std::fs::read(&gone).unwrap();
+        std::fs::remove_file(&gone).unwrap();
+        assert_eq!(to(&at[2]).await.unwrap()["rows"], json!(120));
+        let said = to(&at[3]).await.unwrap_err();
+        assert!(said.contains(&format!("version 4 of the table at {} is not whole: files that it names and that are not in the store: 1, data/f3.parquet among them", store.url)), "{said}");
+        assert_eq!(catalog.current(&name).await.unwrap().as_ref(), Some(&at[2]), "and the catalog says what it said");
+        std::fs::write(&gone, kept).unwrap();
+
+        // What is no metadata file of a catalog's table, is not there, or is of another place.
+        for (location, says) in [
+            ("s3://bucket/table/00012.metadata.json".to_string(), "is not the location of a table's metadata file"),
+            (format!("{}/metadata/v4.metadata.json", store.url), "siglake catalog register"),
+            (format!("{}/metadata/00009-2cd22b57-5127-4198-92ba-e4e67c79821b.metadata.json", store.url), "is not in the store"),
+            (format!("{}-not/metadata/00009-2cd22b57-5127-4198-92ba-e4e67c79821b.metadata.json", store.url), "is not there"),
+        ] {
+            let said = to(&location).await.unwrap_err();
+            assert!(said.contains(says), "{says:?} is not in {said:?}");
+        }
+        assert!(!dir.with_file_name(format!("{}-not", dir.file_name().unwrap().to_str().unwrap())).exists(), "a place that is not there is not made");
+        // One table has one name, and one name one place.
+        let second = TableName { table: format!("{}_2", name.table), ..name.clone() };
+        let said = format!("{:#}", point(&catalog, &second, &at[3], "us-west-2").await.unwrap_err());
+        assert!(said.contains(&format!("as {name}: one table is not kept under two names")), "{said}");
+        assert!(catalog.swap(&name, Some(&at[2]), "file:///elsewhere/metadata/00001-2cd22b57-5127-4198-92ba-e4e67c79821b.metadata.json").await.unwrap());
+        let said = to(&at[3]).await.unwrap_err();
+        assert!(said.contains(&format!("has the table {name} at another place")), "{said}");
+        assert!(catalog.forget(&name).await.unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -3546,8 +3688,9 @@ pub(crate) mod said {
                 minutes: false,
                 attributes: Default::default(),
                 index: None,
+                over_old: false,
                 merge: None,
-                upkeep: Some(crate::upkeep::UpkeepConfig { keep: hour, interval: std::time::Duration::ZERO, orphans_after: None, retention: None }),
+                upkeep: Some(crate::upkeep::UpkeepConfig { keep: hour, interval: std::time::Duration::ZERO, orphans_after: None, retention: None, anothers: false }),
                 compactor: false,
                 writer: Some("server".to_string()),
                 log: None,

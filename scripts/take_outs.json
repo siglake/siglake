@@ -4745,5 +4745,304 @@
     "by": "reader: a_file_a_merge_copied_and_wrote_again_answers_as_files_with_no_copy",
     "old": "            if let Some(packed) = packed {\n                let started = Instant::now();\n                if let Ok(metadata) = unpack(&packed) {\n",
     "new": "            if let Some(packed) = packed.filter(|_| false) {\n                let started = Instant::now();\n                if let Ok(metadata) = unpack(&packed) {\n"
+  },
+  {
+    "name": "a-table-is-made-over-one-that-its-catalog-no-longer-has",
+    "file": "src/iceberg.rs",
+    "by": "core: no_table_is_made_over_one_that_its_catalog_no_longer_has",
+    "old": [
+      "                    if !over_old {",
+      "                        return Err(old.into());",
+      "                    }",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-later-version-that-cannot-be-read-is-no-table",
+    "file": "src/iceberg.rs",
+    "by": "core: a_first_start_that_was_cut_off_is_gone_on_with",
+    "old": "version_of(name).is_none_or(|version| version > 1));",
+    "new": "version_of(name).is_none());"
+  },
+  {
+    "name": "a-metadata-file-whose-name-says-no-version-is-no-table",
+    "file": "src/iceberg.rs",
+    "by": "core: a_first_start_that_was_cut_off_is_gone_on_with",
+    "old": "version_of(name).is_none_or(|version| version > 1));",
+    "new": "version_of(name).is_some_and(|version| version > 1));"
+  },
+  {
+    "name": "a-first-version-with-rows-is-no-table",
+    "file": "src/iceberg.rs",
+    "by": "core: a_first_start_that_was_cut_off_is_gone_on_with",
+    "old": [
+      "                old = true;",
+      ""
+    ],
+    "new": [
+      "                old = false;",
+      ""
+    ]
+  },
+  {
+    "name": "a-table-another-node-made-meanwhile-is-taken-for-an-old-one",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_that_another_node_has_made_by_then_is_not_an_old_one",
+    "old": [
+      "        return Ok(Lies::Made);",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-table-put-into-a-catalog-and-lost-by-it-is-its-directorys",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_put_into_a_catalog_and_lost_by_it_is_not_its_directorys_again",
+    "old": " && newest_of(true) >= newest_of(false) {",
+    "new": " {"
+  },
+  {
+    "name": "a-table-made-over-an-old-one-leaves-the-old-ones-lists",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_is_made_over_an_old_one_where_somebody_says_so",
+    "old": [
+      "                    for name in lists {",
+      ""
+    ],
+    "new": [
+      "                    for name in lists.into_iter().take(0) {",
+      ""
+    ]
+  },
+  {
+    "name": "a-table-made-over-an-old-one-takes-the-gathered-manifests-lists",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_is_made_over_an_old_one_where_somebody_says_so",
+    "old": "Some(_) if list_of(&object.location).is_some() => lists",
+    "new": "Some(name) if name.ends_with(\".files.json.zst\") => lists"
+  },
+  {
+    "name": "a-table-made-over-an-old-one-is-not-said",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_is_made_over_an_old_one_where_somebody_says_so",
+    "old": "if let Some(old) = over {",
+    "new": "if let Some(old) = over.filter(|_| false) {"
+  },
+  {
+    "name": "a-table-made-over-an-old-one-does-not-say-so-itself",
+    "file": "src/iceberg.rs",
+    "by": "core: upkeep_leaves_the_files_of_a_table_that_its_catalog_has_lost",
+    "old": [
+      "                    doc[\"properties\"][MADE_OVER_PROPERTY] = json!(\"true\");",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "of-two-tries-at-a-version-the-later-is-said",
+    "file": "src/iceberg.rs",
+    "by": "core: of_two_tries_at_a_version_the_one_that_was_made_is_said",
+    "old": "let said = listed.is_none_or(|listed| listed == state.snapshot_id());",
+    "new": "let said = true;"
+  },
+  {
+    "name": "the-oldest-version-is-said-to-be-the-newest-there",
+    "file": "src/iceberg.rs",
+    "by": "core: no_table_is_made_over_one_that_its_catalog_no_longer_has",
+    "old": "files.sort_unstable_by(|a, b| b.cmp(a));",
+    "new": "files.sort_unstable();"
+  },
+  {
+    "name": "a-metadata-file-that-says-no-place-is-a-version",
+    "file": "src/iceberg.rs",
+    "by": "core: no_table_is_made_over_one_that_its_catalog_no_longer_has",
+    "old": "said.trim_end_matches('/') == store.url.trim_end_matches('/'), \"version {version} says",
+    "new": "said.is_empty() || said.trim_end_matches('/') == store.url.trim_end_matches('/'), \"version {version} says"
+  },
+  {
+    "name": "a-commit-to-a-table-gone-from-the-catalog-does-not-say-so",
+    "file": "src/iceberg.rs",
+    "by": "core: a_commit_to_a_table_that_its_catalog_no_longer_has_says_so",
+    "old": "Ok(None) => return Err(self.no_longer_there(version, true).await),",
+    "new": "Ok(None) => bail!(\"metadata version {version} exists but cannot be read\"),"
+  },
+  {
+    "name": "a-table-gone-from-the-catalog-is-read-as-if-it-had-nothing-new",
+    "file": "src/iceberg.rs",
+    "by": "core: a_compactor_deletes_nothing_of_a_table_that_its_catalog_has_lost a_commit_to_a_table_that_its_catalog_no_longer_has_says_so",
+    "old": "else { return Err(self.no_longer_there(self.state.version, false).await) };",
+    "new": "else { return Ok(false) };"
+  },
+  {
+    "name": "a-catalog-is-pointed-at-a-version-that-is-not-whole",
+    "file": "src/iceberg.rs",
+    "by": "core: a_catalog_is_pointed_at_a_version_that_is_there_whole",
+    "old": "if let (true, first) = (partial || !named.is_empty(), named.iter().min()) {",
+    "new": "if let (true, first) = (partial, named.iter().min()) {"
+  },
+  {
+    "name": "the-lists-of-a-line-that-was-left-stay",
+    "file": "src/iceberg.rs",
+    "by": "core: a_catalog_is_pointed_at_a_version_that_is_there_whole",
+    "old": "Some(of) if of != version => of < version,",
+    "new": "Some(of) if of != version => true,"
+  },
+  {
+    "name": "the-list-of-another-version-of-the-same-number-stays",
+    "file": "src/iceberg.rs",
+    "by": "core: a_catalog_is_pointed_at_a_version_that_is_there_whole",
+    "old": "list.version == version && list.snapshot_id == snapshot)",
+    "new": "list.version == version)"
+  },
+  {
+    "name": "a-table-made-over-another-by-an-older-release-loses-the-others-files",
+    "file": "src/upkeep.rs",
+    "by": "core: upkeep_leaves_the_files_of_a_table_that_its_catalog_has_lost a_compactor_deletes_nothing_of_a_table_that_its_catalog_has_lost",
+    "old": [
+      "        if let Some(other) = iceberg::anothers_files(store, unnamed).await? {",
+      "            return Err(other.into());",
+      "        }",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "another-tables-files-stay-where-somebody-lets-go-of-them",
+    "file": "src/upkeep.rs",
+    "by": "core: upkeep_leaves_the_files_of_a_table_that_its_catalog_has_lost",
+    "old": "if !gone.is_empty() && !anothers {",
+    "new": "if !gone.is_empty() {"
+  },
+  {
+    "name": "another-tables-files-stay-where-a-table-was-made-over-them-on-purpose",
+    "file": "src/iceberg.rs",
+    "by": "core: upkeep_leaves_the_files_of_a_table_that_its_catalog_has_lost",
+    "old": [
+      "    if doc[\"properties\"][MADE_OVER_PROPERTY] == \"true\" {",
+      "        return Ok(None);",
+      "    }",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-node-that-lost-its-turn-to-make-the-table-stops-upkeep",
+    "file": "src/iceberg.rs",
+    "by": "core: upkeep_leaves_the_files_of_a_table_that_its_catalog_has_lost",
+    "old": [
+      " && doc[\"snapshots\"].as_array().is_some_and(|all| !all.is_empty())) {",
+      "            others"
+    ],
+    "new": [
+      ") {",
+      "            others"
+    ]
+  },
+  {
+    "name": "a-look-over-a-table-gone-from-its-catalog-is-a-good-one",
+    "file": "src/upkeep.rs",
+    "by": "core: upkeep_leaves_the_files_of_a_table_that_its_catalog_has_lost",
+    "old": "return if store.pointer.is_some() { Err(iceberg::no_table_at(store).await) } else { Ok(()) };",
+    "new": "return Ok(());"
+  },
+  {
+    "name": "a-compactor-makes-no-look-while-its-table-is-gone",
+    "file": "src/compact.rs",
+    "by": "core: a_compactor_deletes_nothing_of_a_table_that_its_catalog_has_lost",
+    "old": [
+      "            look_over_store(&table, cfg, &metrics, &mut look_over, &mut looked_over);",
+      ""
+    ],
+    "new": [
+      "            let _ = cfg;",
+      ""
+    ]
+  },
+  {
+    "name": "a-compactor-started-while-its-table-is-gone-says-nothing",
+    "file": "src/compact.rs",
+    "by": "core: a_compactor_deletes_nothing_of_a_table_that_its_catalog_has_lost",
+    "old": [
+      "                Ok(Some(old)) => unopened.say(format_args!(\"the table{called} has no compactor\"), &old.into()),",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "requests-for-a-table-gone-from-the-catalog-are-told-that-there-is-none",
+    "file": "src/server.rs",
+    "by": "core: requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none",
+    "old": "Ok(FoundOf::OldFiles { .. }) => return Err(UNOPENED),",
+    "new": "Ok(FoundOf::OldFiles { .. }) => return Err(Refusal(StatusCode::NOT_FOUND, \"no table of that name\".into())),"
+  },
+  {
+    "name": "a-server-does-not-look-for-the-files-of-a-table-it-does-not-find",
+    "file": "src/server.rs",
+    "by": "core: requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none",
+    "old": "false => (false, crate::iceberg::Table::not_in_catalog(&store).await?),",
+    "new": "false => (false, None),"
+  },
+  {
+    "name": "a-server-says-at-each-request-that-a-table-is-gone",
+    "file": "src/server.rs",
+    "by": "core: requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none",
+    "old": "FoundOf::OldFiles { said } if said.elapsed() < Duration::from_secs(60) => Some(*said),",
+    "new": "FoundOf::OldFiles { said } if said.elapsed() < Duration::ZERO => Some(*said),"
+  },
+  {
+    "name": "a-table-that-would-be-made-over-an-old-one-is-not-said-to-be",
+    "file": "src/server.rs",
+    "by": "core: requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none",
+    "old": [
+      "                    Some(old) => {",
+      "                        self.old_files(&key, old);",
+      "                    }",
+      ""
+    ],
+    "new": [
+      "                    Some(_) => {}",
+      ""
+    ]
+  },
+  {
+    "name": "a-server-told-to-make-a-table-over-old-files-does-not",
+    "file": "src/engine.rs",
+    "by": "core: a_server_does_not_start_over_a_table_that_its_catalog_no_longer_has",
+    "old": "over_old: args.make_over_old_files,",
+    "new": "over_old: false,"
+  },
+  {
+    "name": "create-table-told-to-make-a-table-over-old-files-does-not",
+    "file": "src/engine.rs",
+    "by": "core: requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none",
+    "old": "over_old: self.make_over_old_files,",
+    "new": "over_old: false,"
+  },
+  {
+    "name": "a-table-is-put-into-the-catalog-under-two-names",
+    "file": "src/catalog.rs",
+    "by": "core: a_catalog_is_pointed_at_a_version_that_is_there_whole",
+    "old": "if other != *table && location_of(&at) == Some(place) {",
+    "new": "if other != *table && location_of(&at) == Some(\"\") {"
+  },
+  {
+    "name": "a-table-of-the-catalog-is-pointed-at-another-place",
+    "file": "src/catalog.rs",
+    "by": "core: a_catalog_is_pointed_at_a_version_that_is_there_whole",
+    "old": "filter(|was| location_of(was) != Some(place))",
+    "new": "filter(|was| location_of(was).is_none())"
+  },
+  {
+    "name": "a-place-that-is-not-there-is-made-by-pointing-at-it",
+    "file": "src/catalog.rs",
+    "by": "core: a_catalog_is_pointed_at_a_version_that_is_there_whole",
+    "old": [
+      "    if matches!(&sink, SinkSpec::Local(dir) if !dir.is_dir()) {",
+      "        bail!(\"{location} is not there\");",
+      "    }",
+      ""
+    ],
+    "new": ""
   }
 ]

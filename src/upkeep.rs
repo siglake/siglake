@@ -77,6 +77,9 @@ pub struct UpkeepConfig {
     /// How long the table keeps a row, by the row's own time. `None`: until
     /// told otherwise.
     pub retention: Option<Duration>,
+    /// Delete the files of another table that lie at the table's place too
+    /// ([`iceberg::AnothersFiles`]): by hand alone.
+    pub anothers: bool,
 }
 
 /// What a table let go of for being past its retention, or with `dry_run`
@@ -496,7 +499,10 @@ pub async fn retire(store: &Store, shape: Shape, keep: Duration, dry_run: bool, 
 /// in `held` when that had to be asked.
 async fn retire_by(store: &Store, shape: Shape, keep: Duration, dry_run: bool, report: &mut Report, held: &mut Option<Held>) -> Result<()> {
     let versions = iceberg::versions_to_the_newest(store).await?;
-    let (Some(&oldest), Some(&newest)) = (versions.first(), versions.last()) else { return Ok(()) };
+    let (Some(&oldest), Some(&newest)) = (versions.first(), versions.last()) else {
+        // A catalog that has the table no longer. In its own directory a table has gone with its files.
+        return if store.pointer.is_some() { Err(iceberg::no_table_at(store).await) } else { Ok(()) };
+    };
     (report.oldest_version, report.newest_version) = (oldest, newest);
     let apart = if store.pointer.is_none() { iceberg::versions_apart(&versions) } else { 0 };
     report.versions_apart = apart as u64;
@@ -677,13 +683,17 @@ fn orphan(path: &str, oldest: u64) -> Option<bool> {
 /// version bears the time of its writer's clock: one dated ahead of this
 /// machine's would put the line past files stored a moment ago, which
 /// still wait for their commit.
+///
+/// Another table's files are named by no version either. Where they lie at the
+/// place of a table of a catalog, and nobody has said that it was to be made
+/// over them, nothing is deleted, and that is the error.
 pub async fn sweep(store: &Store, shape: Shape, older: Duration, dry_run: bool, report: &mut Report) -> Result<()> {
-    sweep_by(store, shape, older, dry_run, report, None).await
+    sweep_by(store, shape, older, false, dry_run, report, None).await
 }
 
 /// [`sweep`], by what the retiring before it found of the newest version
 /// and the store, if it had to ask.
-async fn sweep_by(store: &Store, shape: Shape, older: Duration, dry_run: bool, report: &mut Report, held: Option<Held>) -> Result<()> {
+async fn sweep_by(store: &Store, shape: Shape, older: Duration, anothers: bool, dry_run: bool, report: &mut Report, held: Option<Held>) -> Result<()> {
     let versions = iceberg::versions_to_the_newest(store).await?;
     let (Some(&oldest), Some(&newest)) = (versions.first(), versions.last()) else { return Ok(()) };
     let mut read = ManifestsRead::default();
@@ -708,20 +718,30 @@ async fn sweep_by(store: &Store, shape: Shape, older: Duration, dry_run: bool, r
         kept.extend(refs.objects.into_keys().chain(through.into_keys()));
     }
     let horizon_ms = horizon_ms - older.as_millis() as i64;
-    let mut gone = Vec::new();
+    let (mut gone, mut bytes, mut unnamed) = (Vec::new(), 0, Vec::new());
+    let own: HashSet<String> = versions.iter().map(|version| iceberg::version_objects(store, *version).0).collect();
     for (path, (size, stored_ms)) in held.others {
+        if path.ends_with(".metadata.json") && !own.contains(&path) {
+            unnamed.push((stored_ms, path.clone()));
+        }
         if stored_ms >= horizon_ms || kept.contains(&path) {
             continue;
         }
         match orphan(&path, oldest) {
             Some(true) => {
-                (report.orphans, report.orphan_bytes) = (report.orphans + 1, report.orphan_bytes + size);
+                bytes += size;
                 gone.push(path);
             }
             Some(false) => {}
             None => report.unknown += 1,
         }
     }
+    if !gone.is_empty() && !anothers {
+        if let Some(other) = iceberg::anothers_files(store, unnamed).await? {
+            return Err(other.into());
+        }
+    }
+    (report.orphans, report.orphan_bytes) = (report.orphans + gone.len() as u64, report.orphan_bytes + bytes);
     if !dry_run {
         report.failed_deletes += delete(store, gone).await;
     }
@@ -740,7 +760,7 @@ pub async fn run(store: &Store, shape: Shape, cfg: &UpkeepConfig, dry_run: bool,
         report.orphans_not_looked_for = true;
         eprintln!("upkeep: files no version names are not looked for in {} while versions lie apart in it", store.url);
     } else if let Some(older) = cfg.orphans_after {
-        sweep_by(store, shape, older, dry_run, report, held).await?;
+        sweep_by(store, shape, older, cfg.anothers, dry_run, report, held).await?;
     }
     Ok(())
 }
@@ -793,6 +813,12 @@ pub struct UpkeepArgs {
     /// older than the oldest version kept. Not given: they are left.
     #[arg(long)]
     pub orphan_secs: Option<f64>,
+    /// With --orphan-secs, the files of another table too that lie at the
+    /// table's place, which are left without this: of one that the table was
+    /// made over, by a release before 1.0.5 or because the catalog had lost
+    /// it. Its rows are gone with them.
+    #[arg(long, requires = "orphan_secs")]
+    pub of_another_table: bool,
     /// First take out of the table the commits whose rows are all older
     /// than this many seconds. Not given: every row is kept.
     #[arg(long)]
@@ -810,7 +836,7 @@ pub fn run_upkeep(args: UpkeepArgs) -> Result<()> {
     let report = tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(crate::sink::settling(async {
         let started = Instant::now();
         let options = TableOptions { shape: args.shape, partition: args.partition, ..Default::default() };
-        let Some(mut table) = Table::open(store.clone(), options).await? else { bail!("there is no table at {}", store.url) };
+        let Some(mut table) = Table::open(store.clone(), options).await? else { return Err(iceberg::no_table_at(&store).await) };
         let keep = Duration::from_secs_f64(args.keep_secs);
         // Rows past the table's retention leave it first.
         let dropped = match args.retention_secs {
@@ -827,7 +853,7 @@ pub fn run_upkeep(args: UpkeepArgs) -> Result<()> {
             true => false,
             false => table.republish().await?,
         };
-        let cfg = UpkeepConfig { keep, interval: Duration::ZERO, orphans_after: args.orphan_secs.map(Duration::from_secs_f64), retention: None };
+        let cfg = UpkeepConfig { keep, interval: Duration::ZERO, orphans_after: args.orphan_secs.map(Duration::from_secs_f64), retention: None, anothers: args.of_another_table };
         let mut report = Report::default();
         let outcome = run(&store, args.shape, &cfg, args.dry_run, &mut report).await;
         let mut json = serde_json::to_value(&report)?;
@@ -884,6 +910,78 @@ mod tests {
         let mut names: Vec<String> = std::fs::read_dir(dir.join(sub)).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         names
+    }
+
+    /// Upkeep deletes nothing at the place of a table that its catalog does
+    /// not have: that is the error of the look. Nor does it delete another
+    /// table's files that a table was made anew over, by a release that did
+    /// so of itself: the look says which version of that one is there, and
+    /// how it is had back or let go of. By hand they are deleted where
+    /// somebody says so, and by any look where the table was made over them
+    /// because somebody said so.
+    #[tokio::test(flavor = "current_thread")]
+    async fn upkeep_leaves_the_files_of_a_table_that_its_catalog_has_lost() {
+        use crate::iceberg::tests::{all_under, made_anew_by_an_older_release, of_three_commits, there};
+        let all = |anothers| UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: Some(Duration::ZERO), retention: None, anothers };
+        for (told, by_hand) in [(false, false), (false, true), (true, false)] {
+            let (dir, store, catalog, name, _) = of_three_commits().await;
+            let at = catalog.current(&name).await.unwrap().unwrap();
+            assert!(catalog.forget(&name).await.unwrap());
+            let metrics = Metrics::default();
+            let before = all_under(&dir);
+            run_counted(&store, Shape::Otel, &all(false), &metrics).await;
+            assert_eq!((metrics.upkeep_runs.load(Relaxed), metrics.upkeep_failures.load(Relaxed)), (0, 1));
+            let said = format!("{:#}", run(&store, Shape::Otel, &all(false), false, &mut Report::default()).await.unwrap_err());
+            assert!(said.contains(&format!("has no table {name}, and the files of one lie at {}", store.url)), "{said}");
+            assert!(all_under(&dir) == before);
+
+            match told {
+                true => drop(Table::open_or_create(store.clone(), TableOptions { over_old: true, ..TableOptions::default() }).await.unwrap()),
+                false => made_anew_by_an_older_release(&dir, &store).await,
+            }
+            let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+            table.append(&[there(&store, "new", 2).await], None).await.unwrap();
+            let before = all_under(&dir);
+            std::thread::sleep(Duration::from_millis(5));
+            let olds = || ["f1", "f2", "f3"].iter().filter(|file| dir.join(format!("data/{file}.parquet")).exists()).count();
+            if !told {
+                // The table's own versions that are past go as ever, and nothing else.
+                let mut report = Report::default();
+                let said = format!("{:#}", run(&store, Shape::Otel, &all(false), false, &mut report).await.unwrap_err());
+                let hand = format!("siglake upkeep --table {} --orphan-secs 86400 --of-another-table", store.url);
+                for part in [&format!("the files of another table lie at {}, over which {name} was made anew: its newest version there is 4, with 150 rows. ", store.url), &format!("siglake catalog point {name} {at}. "), &hand] {
+                    assert!(said.contains(part), "{part:?} is not in {said:?}");
+                }
+                assert_eq!((report.orphans, report.orphan_bytes, report.versions_retired, olds()), (0, 0, 1, 3), "{report:?}");
+                let after = all_under(&dir);
+                let gone: Vec<_> = before.keys().filter(|file| !after.contains_key(*file)).collect();
+                assert_eq!(gone.len(), 2, "the first version of the new table and its list: {gone:?}");
+            }
+            if told || by_hand {
+                let mut report = Report::default();
+                run(&store, Shape::Otel, &all(by_hand), false, &mut report).await.unwrap();
+                assert!(report.orphans >= 3 && olds() == 0, "{report:?}");
+                // What is left of the other is no table, and no more is what a node leaves that made this one at the
+                // same time and was the later: the looks after this one have nothing to hold back for.
+                let now = catalog.current(&name).await.unwrap().unwrap();
+                let mut first: serde_json::Value = serde_json::from_slice(&std::fs::read(now.strip_prefix("file://").unwrap()).unwrap()).unwrap();
+                (first["table-uuid"], first["snapshots"], first["current-snapshot-id"]) = (serde_json::json!("2cd22b57-5127-4198-92ba-e4e67c79821b"), serde_json::json!([]), serde_json::json!(-1));
+                first["properties"].as_object_mut().unwrap().retain(|property, _| property != iceberg::MADE_OVER_PROPERTY);
+                std::fs::write(dir.join(crate::catalog::metadata_name(1)), first.to_string()).unwrap();
+                let left = std::fs::File::create(dir.join("data/no-versions.parquet")).unwrap();
+                left.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+                run(&store, Shape::Otel, &all(false), false, &mut Report::default()).await.unwrap();
+                assert!(!dir.join("data/no-versions.parquet").exists() && dir.join("data/new.parquet").exists());
+            } else {
+                // Gone back to, the table is whole, and the looks are good ones again.
+                let said = crate::catalog::point(&catalog, &name, &at, "us-west-2").await.unwrap();
+                assert_eq!((&said["rows"], &said["version_before"]), (&serde_json::json!(150), &serde_json::json!(2)));
+                run(&store, Shape::Otel, &UpkeepConfig { orphans_after: Some(Duration::from_secs(3600)), ..all(false) }, false, &mut Report::default()).await.unwrap();
+                assert_eq!((olds(), iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().rows), (3, 150));
+            }
+            assert!(catalog.forget(&name).await.unwrap());
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1842,7 +1940,7 @@ mod tests {
         // versions apart at its last look. A pass that was to look for
         // files no version names does not while one lies there, and has
         // not failed by that.
-        let (metrics, looks) = (Metrics::default(), |orphans_after| UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after, retention: None });
+        let (metrics, looks) = (Metrics::default(), |orphans_after| UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after, retention: None, anothers: false });
         run_counted(&store, Shape::Otel, &looks(None), &metrics).await;
         run_counted(&store, Shape::Otel, &looks(Some(Duration::ZERO)), &metrics).await;
         let figures = metrics.snapshot();
@@ -2004,7 +2102,7 @@ mod tests {
         doc["last-updated-ms"] = (doc["last-updated-ms"].as_i64().unwrap() - 3_600_000).into();
         std::fs::write(dir.join("metadata").join(&third), doc.to_string()).unwrap();
 
-        let (mut report, pass) = (Report::default(), UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: Some(Duration::ZERO), retention: None });
+        let (mut report, pass) = (Report::default(), UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: Some(Duration::ZERO), retention: None, anothers: false });
         run(&store, Shape::Otel, &pass, false, &mut report).await.unwrap();
         assert_eq!((report.versions_retired, report.versions_apart, report.orphans_not_looked_for, iceberg::versions(&store).await.unwrap()), (4, 0, false, vec![5]));
         assert!(report.orphans >= 1 && names(&dir, "data") == ["a.parquet", "b.parquet", "c.parquet"], "{report:?}");
@@ -2078,7 +2176,7 @@ mod tests {
         }
         // A whole pass that is told to look for files no version names:
         // it does not, and says so.
-        let (mut report, pass) = (Report::default(), UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: Some(Duration::ZERO), retention: None });
+        let (mut report, pass) = (Report::default(), UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: Some(Duration::ZERO), retention: None, anothers: false });
         run(&store, Shape::Otel, &pass, false, &mut report).await.unwrap();
         assert_eq!((report.versions_apart, report.orphans_not_looked_for, report.orphans), (2, true, 0));
         assert_eq!(serde_json::to_value(&report).unwrap()["orphans_not_looked_for"], true);

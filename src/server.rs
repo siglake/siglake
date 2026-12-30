@@ -872,7 +872,7 @@ struct Tables {
     /// that is not a table's is asked after once in a few seconds, however
     /// many requests carry it.
     make: bool,
-    asked: std::sync::Mutex<HashMap<String, (bool, Instant)>>,
+    asked: std::sync::Mutex<HashMap<String, (FoundOf, Instant)>>,
     /// The thread that closes tables, and what it is told.
     told: std::sync::Mutex<Told>,
     wake: std::sync::Condvar,
@@ -1054,6 +1054,16 @@ fn held(whole: &str) -> String {
     kept
 }
 
+/// What was found of a name that a request gave.
+#[derive(Clone, Copy)]
+enum FoundOf {
+    Table,
+    Nothing,
+    /// The files of a table lie at its place, and the catalog does not have
+    /// it ([`crate::iceberg::NotInCatalog`]). When that was last said.
+    OldFiles { said: Instant },
+}
+
 /// A table that a look at the log's tables could not open.
 struct Unopened {
     /// How many looks in a row could not, for a reason of the table's own.
@@ -1210,38 +1220,77 @@ impl Tables {
     }
 
     /// Whether the table `name` is there: in the catalog, or under the
-    /// root when no catalog keeps the tables. As [`Tables::start`], not for
-    /// an ingest thread's own time.
-    fn there(&self, name: &TableName) -> Result<bool> {
+    /// root when no catalog keeps the tables. With what is to be said where
+    /// the catalog does not have it and its files are there. As
+    /// [`Tables::start`], not for an ingest thread's own time.
+    fn there(&self, name: &TableName) -> Result<(bool, Option<crate::iceberg::NotInCatalog>)> {
         let args = self.settings(name);
         // A directory is made for a store that is opened: none for a name
         // that is no table's.
         if matches!(&args.sink, SinkSpec::Local(dir) if !dir.is_dir()) {
-            return Ok(false);
+            return Ok((false, None));
         }
-        let Some(store) = args.table_store()? else { return Ok(false) };
-        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(crate::iceberg::Table::exists(&store))
+        let Some(store) = args.table_store()? else { return Ok((false, None)) };
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+            Ok(match crate::iceberg::Table::exists(&store).await? {
+                true => (true, None),
+                false => (false, crate::iceberg::Table::not_in_catalog(&store).await?),
+            })
+        })
     }
 
     /// What is known of whether `key` is a table's name, asking if it has
     /// not been asked in the last few seconds. Called with the tables held.
-    async fn known(self: &Arc<Self>, name: &TableName, key: &str) -> Result<bool> {
-        const GOOD_FOR: Duration = Duration::from_secs(5);
-        if let Some((there, _)) = self.asked.lock().expect("the names asked after").get(key).filter(|(_, at)| at.elapsed() < GOOD_FOR) {
-            return Ok(*there);
+    async fn known(self: &Arc<Self>, name: &TableName, key: &str) -> Result<FoundOf> {
+        if let Some(named) = self.found_of(key) {
+            return Ok(named);
         }
         let (tables, named) = (self.clone(), name.clone());
-        let there = tokio::task::spawn_blocking(move || tables.there(&named)).await??;
+        Ok(match tokio::task::spawn_blocking(move || tables.there(&named)).await?? {
+            (_, Some(old)) => self.old_files(key, &old),
+            (true, None) => self.found(key, FoundOf::Table),
+            (false, None) => self.found(key, FoundOf::Nothing),
+        })
+    }
+
+    /// How long what was found of a name is gone by.
+    const FOUND_FOR: Duration = Duration::from_secs(5);
+
+    /// What was found of the name `key` in the last few seconds.
+    fn found_of(&self, key: &str) -> Option<FoundOf> {
+        self.asked.lock().expect("the names asked after").get(key).filter(|(_, at)| at.elapsed() < Self::FOUND_FOR).map(|(named, _)| *named)
+    }
+
+    fn found(&self, key: &str, named: FoundOf) -> FoundOf {
         let mut asked = self.asked.lock().expect("the names asked after");
         // Names that are no table's cost nothing to make up.
         if asked.len() >= 1024 {
-            asked.retain(|_, (_, at)| at.elapsed() < GOOD_FOR);
+            asked.retain(|_, (_, at)| at.elapsed() < Self::FOUND_FOR);
             if asked.len() >= 1024 {
                 asked.clear();
             }
         }
-        asked.insert(key.to_string(), (there, Instant::now()));
-        Ok(there)
+        asked.insert(key.to_string(), (named, Instant::now()));
+        named
+    }
+
+    /// The files of the table `key` are there and the catalog does not have
+    /// it: said, and then once a minute for as long as requests name it.
+    fn old_files(&self, key: &str, old: &crate::iceberg::NotInCatalog) -> FoundOf {
+        let before = self.asked.lock().expect("the names asked after").get(key).and_then(|(named, _)| match named {
+            FoundOf::OldFiles { said } if said.elapsed() < Duration::from_secs(60) => Some(*said),
+            _ => None,
+        });
+        let said = before.unwrap_or_else(|| {
+            let line = format!("the table {key} is not opened, and requests for it are answered 503: {old}");
+            #[cfg(test)]
+            if let Some((dir, _)) = &self.wal {
+                SAID_OF_UNOPENED.lock().expect("what the looks said").push((dir.clone(), line.clone()));
+            }
+            eprintln!("{line}");
+            Instant::now()
+        });
+        self.found(key, FoundOf::OldFiles { said })
     }
 
     /// Open the table `name`, making it if it is new, and read into it what
@@ -1699,12 +1748,21 @@ impl Tables {
                     if self.damaged.lock().expect("the logs found damaged").contains_key(&key) {
                         return Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, "this table's log is damaged, and the server, told to stop at damage (--wal-stop-at-damage), has not opened the table: the server's log says where".into()));
                     }
+                    // Whether requests make tables or not, none is made
+                    // where the files of one lie that the catalog does not
+                    // have: its senders are told to send again, and not
+                    // that there is no such table, for which they would
+                    // let the rows go.
+                    if matches!(self.found_of(&key), Some(FoundOf::OldFiles { .. })) {
+                        return Err(UNOPENED);
+                    }
                     // Before any table gives way to it: a name that is
                     // no table's takes no table's place.
                     if !self.make {
                         match self.known(name, &key).await {
-                            Ok(true) => {}
-                            Ok(false) => return Err(Refusal(StatusCode::NOT_FOUND, "no table of that name: create it with siglake create-table, or start the server with --new-tables".into())),
+                            Ok(FoundOf::Table) => {}
+                            Ok(FoundOf::OldFiles { .. }) => return Err(UNOPENED),
+                            Ok(FoundOf::Nothing) => return Err(Refusal(StatusCode::NOT_FOUND, "no table of that name: create it with siglake create-table, or start the server with --new-tables".into())),
                             Err(err) => {
                                 eprintln!("whether there is a table {key} could not be asked: {err:#}");
                                 return Err(UNOPENED);
@@ -1779,7 +1837,12 @@ impl Tables {
             Ok(Ok(table)) if !leaving => Some(Arc::new(table)),
             Ok(Ok(_)) => None,
             Ok(Err(err)) => {
-                eprintln!("the table {key} could not be opened: {}", reason(&err));
+                match err.downcast_ref::<crate::iceberg::NotInCatalog>() {
+                    Some(old) => {
+                        self.old_files(&key, old);
+                    }
+                    None => eprintln!("the table {key} could not be opened: {}", reason(&err)),
+                }
                 None
             }
             Err(_) => None,
@@ -7498,6 +7561,14 @@ mod tests {
             self.start_with(log, &[])
         }
 
+        /// A server that does not start, and why.
+        fn refused(&self) -> String {
+            use clap::Parser;
+            let wal = self.dir.join("wal");
+            let asked = Asked::parse_from(["serve", "--ingest-threads", "1", "--workers", "2", "--sink", &self.url, "--wal-dir", wal.to_str().unwrap()]);
+            begin(&asked.serve, &Arc::new(Metrics::default())).err().map(|err| format!("{err:#}")).expect("it starts")
+        }
+
         fn start(&self) -> Started {
             self.start_on("wal")
         }
@@ -7678,6 +7749,126 @@ mod tests {
         assert_eq!((table.held().0, table.stopped(), said.len()), (17, Vec::new(), 3));
         assert!(said.iter().all(|said| said.contains(Whose::Anothers.words())), "{said:?}");
         table.over();
+    }
+
+    /// A server whose table goes from the catalog under it ends at its next
+    /// commit and says that. No start makes the table anew over the files:
+    /// each is refused, with rows in the log and without, and what was taken
+    /// is where it was. Once the catalog is told where the table is, all of
+    /// it is there, once.
+    #[test]
+    fn a_server_does_not_start_over_a_table_that_its_catalog_no_longer_has() {
+        let table = Restarts::new("goes-from-the-catalog");
+        let first = table.start();
+        for (rows, all) in [(7, 7), (5, 12), (3, 15)] {
+            table.send(&first, rows);
+            table.holds(all);
+        }
+        let at = table.rt.block_on(table.catalog.current(&table.name)).unwrap().unwrap();
+        assert!(table.rt.block_on(table.catalog.forget(&table.name)).unwrap());
+        table.send(&first, 2);
+        until("the server ends", || table.stopped().len() == 1);
+        assert!(table.stopped()[0].contains("no longer has the table tests.goes-from-the-catalog, which this program had at version 4: nothing is committed to it"), "{:?}", table.stopped());
+        first.killed();
+
+        let under = || crate::iceberg::tests::all_under(&table.dir.join("table"));
+        let before = under();
+        for _ in 0..2 {
+            let said = table.refused();
+            for part in ["has no table tests.goes-from-the-catalog, and the files of one lie at ", "The newest version there is 4, with 15 rows", &format!("siglake catalog point tests.goes-from-the-catalog {at}. ")] {
+                assert!(said.contains(part), "{part:?} is not in {said:?}");
+            }
+        }
+        assert!(under() == before, "a start that was refused changed something at the table's place");
+        table.rt.block_on(crate::catalog::point(&table.catalog, &table.name, &at, "us-west-2")).unwrap();
+        let next = table.start();
+        assert_eq!(next.read_back, 2);
+        table.ends(next);
+        assert_eq!((table.held().0, table.stopped().len()), (17, 1));
+
+        // The same with nothing in the log.
+        assert!(table.rt.block_on(table.catalog.forget(&table.name)).unwrap());
+        assert!(table.refused().contains("The newest version there is 5, with 17 rows"));
+        // And where somebody means another table it is made.
+        let anew = table.start_with("wal", &["--make-over-old-files"]);
+        table.send(&anew, 4);
+        table.ends(anew);
+        assert_eq!(table.held().0, 4);
+        table.over();
+    }
+
+    /// So with a server of several tables, whether requests make tables or
+    /// not. One with rows in the log of such a table does not start, as with
+    /// any table whose log it cannot read back. One without starts, answers
+    /// requests for that table 503, so that its senders keep the rows and
+    /// send again, and says why once a minute and not at each; the other
+    /// tables are written.
+    #[test]
+    fn requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none() {
+        let several = Several::new("gone_from_one", &["lost", "kept"]);
+        let catalogs = [crate::catalog::Catalog::memory(), crate::catalog::Catalog::memory()];
+        several.next_ask(&catalogs);
+        let wal = several.dir.join("wal");
+        let first = several.start();
+        several.send(&first, 0, 7);
+        several.send(&first, 1, 5);
+        several.ends(first);
+        let (name, lost) = (several.names[0].to_string(), several.place(0));
+        let at = several.rt.block_on(catalogs[0].current(&several.names[0])).unwrap().unwrap();
+        assert!(several.rt.block_on(catalogs[0].forget(&several.names[0])).unwrap());
+        let said = || SAID_OF_UNOPENED.lock().unwrap().iter().filter(|(dir, _)| *dir == wal).map(|(_, said)| said.clone()).collect::<Vec<_>>();
+        let before = crate::iceberg::tests::all_under(&several.dir.join("root/gone_from_one/lost"));
+        let mut lines = 0;
+        for makes in [true, false] {
+            let flags = ["--sink", "null", "--tables-root", &several.root, "--wal-dir", wal.to_str().unwrap(), "--new-tables"];
+            let (_, engine, tables, shard) = begun(&flags[..flags.len() - usize::from(!makes)]);
+            let server = Started { engine, tables, shard, read_back: 0 };
+            for _ in 0..3 {
+                assert_eq!(give(&server.shard, &[(Some(&name), 2), (Some("gone_from_one.kept"), 1)]), vec![Err(StatusCode::SERVICE_UNAVAILABLE), Ok(())], "requests make tables: {makes}");
+                // Asked again, as after some seconds.
+                server.tables.as_ref().unwrap().asked.lock().unwrap().values_mut().for_each(|(_, at)| *at -= Duration::from_secs(6));
+            }
+            lines += 1;
+            assert_eq!(said().len(), lines, "{:?}", said());
+            assert!(said()[lines - 1].starts_with(&format!("the table {name} is not opened, and requests for it are answered 503: the catalog at memory has no table {name}, and the files of one lie at {}", lost.url)), "{:?}", said());
+            assert!(crate::iceberg::tests::all_under(&several.dir.join("root/gone_from_one/lost")) == before);
+            several.ends(server);
+        }
+
+        // Had back, it is written by a server at work. Killed with rows of it
+        // in the log and gone from the catalog again, that one's next start is
+        // refused; and with it back, the rows are read from there.
+        several.rt.block_on(crate::catalog::point(&catalogs[0], &several.names[0], &at, "us-west-2")).unwrap();
+        let answer = catalogs[0].lose_an_answer(crate::catalog::Fate::NotDone);
+        let server = several.start();
+        several.send(&server, 0, 4);
+        several.rt.block_on(async { tokio::time::timeout(Duration::from_secs(60), answer.done()).await.expect("the rows are committed") });
+        server.killed();
+        std::mem::forget(answer);
+        assert!(several.rt.block_on(catalogs[0].forget(&several.names[0])).unwrap());
+        let refused = {
+            use clap::Parser;
+            let asked = Asked::parse_from(["serve", "--ingest-threads", "1", "--workers", "2", "--sink", "null", "--tables-root", &several.root, "--wal-dir", wal.to_str().unwrap()]);
+            begin(&asked.serve, &Arc::new(Metrics::default())).err().map(|err| format!("{err:#}")).expect("it starts")
+        };
+        assert!(refused.starts_with(&format!("opening the table {name}: the catalog at memory has no table {name}, and the files of one lie at ")), "{refused}");
+        several.rt.block_on(crate::catalog::point(&catalogs[0], &several.names[0], &at, "us-west-2")).unwrap();
+        let last = several.start();
+        assert_eq!(last.read_back, 4);
+        several.ends(last);
+        assert_eq!((several.held(0, &catalogs[0]), several.held(1, &catalogs[1])), (11, 11));
+
+        // `siglake create-table` makes none there either, unless it is told to.
+        assert!(several.rt.block_on(catalogs[0].forget(&several.names[0])).unwrap());
+        let make = |flags: &[&str]| {
+            use clap::Parser;
+            let asked = AskedToMake::parse_from(["make-table", &name, "--tables-root", &several.root].iter().chain(flags)).make;
+            make_table(&several.names[0], &asked.tables_root, asked.engine)
+        };
+        assert!(make(&[]).unwrap_err().is::<crate::iceberg::NotInCatalog>());
+        assert_eq!(make(&["--make-over-old-files"]).unwrap()["made"], serde_json::json!(true));
+        assert_eq!(several.held(0, &catalogs[0]), 0);
+        several.over();
     }
 
     /// The same in a real database, where `SIGLAKE_TEST_CATALOG` names one:

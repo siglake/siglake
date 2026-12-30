@@ -50,6 +50,8 @@ pub struct CommitConfig {
     /// The whole of what the files' indexes hold, for a table this
     /// committer makes to say of itself.
     pub index: Option<crate::index::IndexSet>,
+    /// See [`crate::iceberg::TableOptions::over_old`].
+    pub over_old: bool,
     /// Put the files of commits together into larger ones behind ingest.
     pub merge: Option<MergeConfig>,
     /// Take old versions of the table out of the store as it goes.
@@ -260,7 +262,7 @@ pub fn spawn_committer(
     // startup and not after rows have been acknowledged.
     let mut table = match (&store, cfg.catalog) {
         (Some(store), true) => {
-            let options = TableOptions { shape: cfg.shape, partition: cfg.partition, sorted: cfg.sorted, positions: cfg.positions, fields: cfg.fields, minutes: cfg.minutes, attributes: cfg.attributes, index: cfg.index };
+            let options = TableOptions { shape: cfg.shape, partition: cfg.partition, sorted: cfg.sorted, positions: cfg.positions, fields: cfg.fields, minutes: cfg.minutes, attributes: cfg.attributes, index: cfg.index, over_old: cfg.over_old };
             let mut table = match cfg.one_of_several {
                 true => rt.block_on(Table::open_or_create(store.clone(), options)),
                 false => rt.block_on(Table::open_or_create_once_let(store.clone(), options)),
@@ -918,6 +920,7 @@ pub(crate) mod tests {
             minutes: false,
             attributes: Default::default(),
             index: None,
+            over_old: false,
             merge: Some(MergeConfig { policy: Default::default(), jobs: 1, old_jobs: 1, fetches: 1, keep_bytes: 1 << 20, left_after: None, quiet: None, runtime: runtime.handle().clone(), fold: None }),
             upkeep: None,
             compactor: false,
@@ -968,7 +971,7 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(20));
             other.expire(unix_ms() as i64).await.unwrap();
             std::thread::sleep(Duration::from_millis(20));
-            let keep = crate::upkeep::UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: None, retention: None };
+            let keep = crate::upkeep::UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: None, retention: None, anothers: false };
             let mut report = crate::upkeep::Report::default();
             crate::upkeep::run(&place(), Shape::Otel, &keep, false, &mut report).await.unwrap();
             assert_eq!(report.versions_retired, other.version() - 1);

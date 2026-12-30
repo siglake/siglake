@@ -219,6 +219,15 @@ pub struct EngineArgs {
     /// table's location when not given.
     #[arg(long)]
     pub catalog_table: Option<String>,
+    /// Make the table anew where the files of one lie that the catalog does
+    /// not have: after `siglake catalog forget`, or a catalog's database put
+    /// back to before the table was made. Without this no table is made over
+    /// them, and `siglake catalog point` puts the one that was there back.
+    /// With it upkeep deletes the old one's files, with their rows. It is for
+    /// every table that is made: give it for one start, or to `siglake
+    /// create-table` for the one table.
+    #[arg(long)]
+    pub make_over_old_files: bool,
     /// Uploads in flight before workers block.
     #[arg(long, default_value_t = 32)]
     pub max_uploads: usize,
@@ -552,6 +561,7 @@ impl EngineArgs {
             minutes: index.minutes,
             attributes: index.attributes_of(),
             index: Some(index),
+            over_old: self.make_over_old_files,
         }
     }
 
@@ -813,6 +823,7 @@ impl Engine {
                 minutes: index.minutes,
                 attributes: index.attributes_of(),
                 index: Some(index),
+                over_old: args.make_over_old_files,
                 merge: merge_rt.as_ref().map(|rt| MergeConfig {
                     policy: args.merge_policy(),
                     jobs: args.merge_jobs,
@@ -829,6 +840,7 @@ impl Engine {
                     interval: Duration::from_secs_f64(args.upkeep_interval_secs),
                     orphans_after: (args.upkeep_orphan_secs > 0.0).then(|| Duration::from_secs_f64(args.upkeep_orphan_secs)),
                     retention: (args.retention_secs > 0.0).then(|| Duration::from_secs_f64(args.retention_secs)),
+                    anothers: false,
                 }),
                 compactor: args.compactor,
                 writer: args.writer_name(),
@@ -1121,6 +1133,7 @@ mod tests {
                 minutes: false,
                 attributes: Default::default(),
                 index: None,
+                over_old: false,
                 merge,
                 upkeep: None,
                 compactor: false,
