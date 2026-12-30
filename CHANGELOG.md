@@ -400,17 +400,18 @@
   database may be put back. Where there are more and it was put back, first
   kill (SIGKILL) each server of a release before 1.0.5, which never says so,
   and keep it from being started again until the command below was run. Then
-  run the command that the line has at once, with the servers of this release
-  at work, and start none before it. What the second server commits before the
-  command is out of the table after it. What it has not committed then stays in
-  its log, where it has one, and goes into the table once that server is
-  stopped and started again after the command. Until then it says such a line
-  itself, with a command of its own: do not run that. Do not kill it before the
-  command: in a run one that was killed, and started again before it, committed
-  the rows of its log to the earlier version, and they were in neither the
-  table nor the log afterwards. Of a second server with `--no-wal` the rows
-  that it has then are lost, by the code. The steps, and what is different in
-  Kubernetes, are under "When the catalog's database is put back" in
+  run the command in the line of the one that says so, at once, with the
+  servers of this release at work, and start none before it. What the second
+  server commits before the command is out of the table after it. What it has
+  not committed then stays in its log, where it has one, and goes into the
+  table once that server is stopped and started again after the command. Until
+  then it says such a line itself, with a command of its own: do not run that.
+  Do not kill it before the command: in a run one that was killed, and started
+  again before it, committed the rows of its log to the earlier version, and
+  they were in neither the table nor the log afterwards. Of a second server
+  with `--no-wal` the rows that it has then are lost, by the code. The steps,
+  and what is different in Kubernetes, are under "When the catalog's database
+  is put back" in
   [docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back).
 - **A start, a compactor or upkeep that has no list to go by goes on from the
   earlier version without a word.** They see that a later version was made by

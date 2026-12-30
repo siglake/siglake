@@ -5200,18 +5200,19 @@ What the line can say, and what to do:
   run no command and kill nothing else: end that program and start it again
   ("Another table under the name", below; it says this line only where it cannot
   tell that the table which the catalog names was made later). Otherwise, where
-  nobody has run the command for this table since (where somebody has, see "A
-  second server", next), first kill what the table has of a release before
-  1.0.5, as is said below. Then **run the command of the line at once, with the
-  servers of this release at work, and start none before it.** It is `siglake
-  catalog point` here too. The programs that say the line commit nothing on the
-  version that the catalog names, and go on by themselves within seconds after
-  the command. (One can say once then that `commit of metadata version … failed,
-  and is tried again each half second`. That was the try under way, and is no
-  fault of the command.) What a server takes meanwhile is in its log; one that
-  has no log waits with its rows in memory, also when it is told to stop: do not
-  kill it before. A compactor finds the later version by itself before it
-  commits, where it has had it or the table's list of files is still of it.
+  nobody has run a command for this table since the database was put back (where
+  somebody has, see "A second server", next), first kill each server and
+  compactor of a release before 1.0.5, as is said below. Then **run the command
+  of the line at once, with the servers of this release at work, and start none
+  before it.** It is `siglake catalog point` here too. The programs that say the
+  line commit nothing on the version that the catalog names, and go on by
+  themselves within seconds after the command. (One can say once then that
+  `commit of metadata version … failed, and is tried again each half second`.
+  That was the try under way, and is no fault of the command.) What a server
+  takes meanwhile is in its log; one that has no log waits with its rows in
+  memory, also when it is told to stop: do not kill it before. A compactor finds
+  the later version by itself before it commits, where it has had it or the
+  table's list of files is still of it.
 
   **A second server of the same table may not have read the later version, and
   then commits rows on the earlier one** without a word. With the first such
@@ -5221,14 +5222,14 @@ What the line can say, and what to do:
   to see whether it says the line. Do not kill it either: what it has not
   committed is in its log, and where something starts it again before the
   command, it commits that on the earlier version too, and those rows are then
-  in neither the table nor the log. After the command it commits nothing more,
-  and says the line itself at its next commit. **Do not run the command that
-  this line has**: it would take out of the table what the others have committed
-  since. After the first command stop each server that had not said the line
-  before it, and start it again. Where it has rows in its log that are not in
-  the table it ends with status 1 and says how many, and its start puts them in.
-  (With `--no-wal` one that has such rows does not end then. It has to be
-  killed, and by the code they are lost.)
+  in neither the table nor the log. After the command one that has gone on from
+  the earlier version commits nothing more, and says the line itself at its next
+  commit. **Do not run the command that this line has**: it would take out of
+  the table what the others have committed since. After the first command stop
+  each server that had not said the line before it, and start it again. Where it
+  has rows in its log that are not in the table it ends with status 1 and says
+  how many, and its start puts them in. (With `--no-wal` one that has such rows
+  does not end then. It has to be killed, and by the code they are lost.)
 
   **A server or a compactor of a release before 1.0.5 never says the line.**
   Kill it (SIGKILL) before the command, and keep whatever starts it again from
@@ -5275,8 +5276,11 @@ What the line can say, and what to do:
   changes that for ten to twenty minutes. Where such rows are to be sent again,
   the time for it is between the stop and the start of that server: delete the
   directory `seen` in its log directory then (`<wal-dir>/seen`, or
-  `<wal-dir>/tables/<namespace.table>/seen`). What to have sent again, and two
-  other ways, are said after step 6 below.
+  `<wal-dir>/tables/<namespace.table>/seen`). Those are the requests that a
+  second server took from shortly before the database was put back until the
+  command, but for what its log still held: that it knows after its start, and
+  does not take twice. Two other ways, and what would be in the table twice, are
+  said after step 6 below.
 
   Where the earlier version is the one to keep, first run the command for each
   table that is to go forward. Then stop every program that writes the others
@@ -5368,9 +5372,11 @@ What the line can say, and what to do:
      it next commits to the table or looks it over. One that says a line again
      instead has found that it was not the right file. Where that line has a
      command, run it. Where it says once more that another table is under the
-     name, go back to step 2. As long as step 4 was not taken nothing is lost by
-     the wrong file. (Where no program was left at work, hold the number of rows
-     that the command printed against what the old table had.)
+     name, the file was one of the new table's, as can be where the clocks of
+     the store and of the machine that made the new table differ: do step 3
+     again with the line's own file. As long as step 4 was not taken nothing is
+     lost by the wrong file. (Where no program was left at work, hold the number
+     of rows that the command printed against what the old table had.)
   4. What was committed to the new table is out of the table now, and so is what
      a server that was started on it had in its log from before. No command puts
      it back: it has to be sent again, and a killed server that took it still
@@ -5378,10 +5384,11 @@ What the line can say, and what to do:
      `seen` in the log directory of each server that was killed
      (`<wal-dir>/seen`, or `<wal-dir>/tables/<namespace.table>/seen`): what its
      log still holds it knows from there. Then start the programs that were
-     killed, without `--make-over-old-files`, and every reader again. What to
-     have sent again, and what would be in the table twice, is said after step 6
-     below. "The files of another table", below, says how to let go of the new
-     one's files.
+     killed, without `--make-over-old-files`, and every reader again. Have sent
+     to each such server what it took since shortly before the file of step 2
+     was stored, but for what the table has, which would be in it twice (after
+     step 6 below, with two other ways). "The files of another table", below,
+     says how to let go of the new one's files.
 - **An earlier version that upkeep has deleted**, one that another replaced more
   than 32 minutes before (`--upkeep-keep-secs`; up to ten more until upkeep
   looks): so it is with any nightly backup. A start says `the catalog names …
@@ -5440,12 +5447,12 @@ A third is a table that was made anew on purpose, where the database was put
 back to before that: the catalog names the old table again, and a start, a
 compactor and upkeep go on with it, by the code. Only a program that has the new
 one says the line, and the command of that line is the right one. Without such a
-program run `siglake catalog point` with the file that was stored last in the
-table's `metadata/` before the database was put back. Do it before upkeep looks.
-Upkeep of this release says that `the files of another table lie at …` and
-leaves them, but not where the old table had itself been made with
-`--make-over-old-files`: there, as with a release before 1.0.5, it deletes the
-new one's files as they come to be more than a day old.
+program run `siglake catalog point` with the file `<N>-….metadata.json` that was
+stored last in the table's `metadata/` before the database was put back. Do it
+before upkeep looks. Upkeep of this release says that `the files of another
+table lie at …` and leaves them, but not where the old table had itself been
+made with `--make-over-old-files`: there, as with a release before 1.0.5, it
+deletes the new one's files as they come to be more than a day old.
 
 The time there is for this: what only the later versions name is not deleted
 while the programs know of them. Once one goes on from the earlier version, what
