@@ -36,6 +36,7 @@ use crate::fold::{Crowded, TooLong};
 use crate::merge::{fold_of, late_rows_a_day, left_writers, merge_within, newest_ns, of_writer, plan_but, settled, Commit, MergeSource, Merged, PastPositions, Policy, Task, Waiting};
 use crate::metrics::Metrics;
 use crate::sink::{Store, StoredFile};
+use crate::work::Work;
 
 #[derive(Debug, Clone)]
 pub struct MergeConfig {
@@ -86,7 +87,7 @@ pub enum Scope {
 
 /// A merge that has ended: what it was of, the kept bytes it held, the
 /// files it made, and of one of old files the memory it was let have.
-pub(crate) type Finished = (Task, u64, Result<Vec<Merged>>, Option<Memory>);
+pub(crate) type Finished = (Task, u64, Result<Vec<Merged>>, Option<Arc<Memory>>);
 
 pub(crate) struct Merger {
     cfg: MergeConfig,
@@ -1244,6 +1245,7 @@ impl Merger {
             self.old_busy.extend(task.manifests.iter().map(|(manifest, files)| (manifest.path.clone(), files.iter().map(|file| file.rows).sum::<u64>())));
         }
         self.old_need += memory.as_ref().map_or(0, |memory| memory.bytes);
+        let memory = memory.map(Arc::new);
         // A merge of old files has begun, and each file it makes waits for
         // a place: where the tables of a process share the places, a merge
         // begun in every table is not a merge at work in every table. One of
@@ -1266,7 +1268,7 @@ impl Merger {
             let merged = try_join_all(outputs.into_iter().zip(waiting).zip(need).map(|((sources, waiting), need)| {
                 let (needs, metrics, room) = (needs.clone(), metrics.clone(), room.clone());
                 let (store, slots, mut leaving, mut stopping, fold, needed) = (store.clone(), slots.clone(), leaving.clone(), stopping.clone(), fold.clone(), needed.clone());
-                let at_work = at_work.clone();
+                let (at_work, memory) = (at_work.clone(), memory.clone());
                 async move {
                     // Its turn among those of all the tables, and its place.
                     let place = async {
@@ -1285,8 +1287,10 @@ impl Merger {
                     };
                     drop(waiting);
                     // Counted, it has the batches leave it what it needs,
-                    // and it begins when they have.
-                    let _need = Need::of(&needs, &metrics, need);
+                    // and it begins when they have. The work holds that, and
+                    // the memory the merge was let have with it: a merge that
+                    // is let go of has both until its threads have ended.
+                    let work = Work::new().holding(Need::of(&needs, &metrics, need)).holding(memory);
                     tokio::select! {
                         biased;
                         _ = room_in(&room) => {}
@@ -1299,6 +1303,7 @@ impl Merger {
                             None => merge_within(&store, sources, shape, column_stats, fetches).await,
                         }
                     };
+                    let merge = work.whole(merge);
                     if !old {
                         return merge.await;
                     }
@@ -1773,7 +1778,8 @@ fn fits(all: u64, need: u64, most: u64) -> bool {
 
 /// The memory a merge of old files or a fold was let have, counted with what
 /// those of the process's other tables were for as long as this is there:
-/// however the merge ends, and where it does not begin.
+/// however the merge ends, and where it does not begin; and of one that is
+/// let go of for as long as a thread of it is there ([`Work`]).
 pub(crate) struct Memory {
     all: Arc<AtomicU64>,
     bytes: u64,
@@ -1796,7 +1802,8 @@ impl Drop for Memory {
     }
 }
 
-/// What a merge at work needs, counted for as long as this is there.
+/// What a merge at work needs, counted for as long as this is there: until
+/// it has ended, and its threads have ([`Work`]).
 struct Need {
     of: Arc<AtomicU64>,
     metrics: Arc<Metrics>,

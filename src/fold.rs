@@ -46,7 +46,7 @@ use object_store::ObjectStoreExt;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::WriterProperties;
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 use crate::batch::{col, Shape, DAY_NS, THIN_PREFIX};
 use crate::iceberg::{ColumnStats, DataFile, IndexFile};
@@ -56,6 +56,7 @@ use crate::metrics::Metrics;
 use crate::parquet_out::{encode_in, in_order, said_once, writer_properties_builder, Groups, ParquetOptions};
 use crate::room::held;
 use crate::sink::{put_multipart, Store};
+use crate::work::{goes_on, Work};
 
 /// How the rows of a table are written again: what a worker of the table
 /// builds a file by.
@@ -97,11 +98,11 @@ pub struct Fold {
 pub struct Room {
     most: u64,
     full: u64,
-    left: Semaphore,
+    left: Arc<Semaphore>,
     /// Whose turn it is to take its part, and what the folds under way were
     /// given of the disk ([`put_by_in`]).
     turn: tokio::sync::Mutex<()>,
-    given: AtomicU64,
+    given: Arc<AtomicU64>,
     /// The folds that wait for their part, and whether the log says that
     /// some do ([`part_of`]).
     waiting: Mutex<(usize, bool)>,
@@ -154,9 +155,9 @@ impl Room {
         Room {
             most: mib << 20,
             full: FULL.max(PACKED * (mib << 20)),
-            left: Semaphore::new(mib as usize),
+            left: Arc::new(Semaphore::new(mib as usize)),
             turn: Default::default(),
-            given: AtomicU64::new(0),
+            given: Default::default(),
             waiting: Default::default(),
             #[cfg(test)]
             free: AtomicU64::new(u64::MAX),
@@ -218,10 +219,10 @@ impl Room {
     /// disk and not from what is free of it: of a disk of 128 GiB that has 8
     /// left it is 32. A fold with no other beside it does not wait for the
     /// disk: nothing here will give any back, and it does with less.
-    async fn take(&self, bytes: u64) -> Result<SemaphorePermit<'_>> {
+    async fn take(&self, bytes: u64) -> Result<OwnedSemaphorePermit> {
         let bytes = bytes.min(self.most);
         let _turn = self.turn.lock().await;
-        let part = self.left.acquire_many(bytes.div_ceil(1 << 20) as u32).await?;
+        let part = self.left.clone().acquire_many_owned(bytes.div_ceil(1 << 20) as u32).await?;
         while self.given.load(Relaxed) > 0 && bytes > part_of_free(self.free_in(scratch())) {
             tokio::time::sleep(DISK_LOOK).await;
         }
@@ -247,7 +248,7 @@ const SAID_AFTER: Duration = if cfg!(test) { Duration::from_millis(200) } else {
 /// merges of old files, so nothing else says that they are not at work. The
 /// log says it of the first that has waited for [`SAID_AFTER`], and not again
 /// before none waits.
-async fn part_of<'a>(room: &'a Room, bytes: u64, rows: u64, metrics: &Metrics) -> Result<SemaphorePermit<'a>> {
+async fn part_of(room: &Room, bytes: u64, rows: u64, metrics: &Metrics) -> Result<OwnedSemaphorePermit> {
     let mut part = std::pin::pin!(room.take(bytes));
     if let Some(part) = part.as_mut().now_or_never() {
         return part;
@@ -648,6 +649,7 @@ fn put_by(mut from: mpsc::Receiver<Read>, shape: Shape, dir: Option<&Path>, size
     while let Some(Read { reader, group, window, path, ahead: _until_read }) = from.blocking_recv() {
         #[cfg(test)]
         crate::stops::here("a row group of a fold", &path);
+        goes_on()?;
         let said = reader.metadata().row_group(group);
         let read_rows = sizes.read_rows_of(said.num_rows(), in_full_of(reader.metadata(), group));
         // Those bytes are of strings that are stored once for many rows.
@@ -728,6 +730,7 @@ fn build(day: Option<i64>, spill: Spill, shape: Shape, how: &Fold, properties: &
     let (mut rows, mut bytes) = (0usize, 0usize);
     let mut batches = spill.read()?.peekable();
     while let Some(batch) = batches.next() {
+        goes_on()?;
         let batch = batch?;
         rows += batch.num_rows();
         bytes += bytes_of(&batch);
@@ -756,6 +759,9 @@ fn build(day: Option<i64>, spill: Spill, shape: Shape, how: &Fold, properties: &
         held.clear();
         (rows, bytes) = (0, 0);
         let batch = in_order(&read, shape, how.parquet.order)?;
+        #[cfg(test)]
+        crate::stops::here("a file of a fold, in order", &how.room.name());
+        goes_on()?;
         // Nothing asks for them as they were read, which is as much again as
         // the file's rows. What long ones were held in goes back at once: the
         // allocator keeps it a second, and the next file is begun in less.
@@ -770,6 +776,9 @@ fn build(day: Option<i64>, spill: Spill, shape: Shape, how: &Fold, properties: &
         let groups = Groups::of(&said, properties);
         let (indexes, _) = index::build_within(&batch, shape, &how.index, &groups.ends, 0, buffers)?;
         let index_ns = indexing.elapsed().as_nanos() as u64;
+        #[cfg(test)]
+        crate::stops::here("a file of a fold, indexed", &how.room.name());
+        goes_on()?;
         let file = encode_in(&said, &groups, batch.num_rows() * 256, indexes.footer, crate::batch::short_copies_made())?;
         drop(said);
         let built = Built {
@@ -787,6 +796,8 @@ fn build(day: Option<i64>, spill: Spill, shape: Shape, how: &Fold, properties: &
         how.room.held_twice.fetch_add(as_read.strong_count() as u64, Relaxed);
         drop(batch);
         give_back();
+        #[cfg(test)]
+        crate::stops::here("a file of a fold, made", &how.room.name());
         // Whoever stores the files says why, where it has stopped.
         to.blocking_send(built).ok().context("the fold's files are not taken")?;
     }
@@ -813,32 +824,35 @@ pub(crate) async fn fold_files(store: &Store, sources: Vec<MergeSource>, shape: 
     }
     // What says where they are comes to little beside them, but of few.
     let wanted = (whole / 3).max((whole + whole / 32 + (1 << 20)).min(PART)).min(how.room.most);
-    let _room = part_of(&how.room, wanted, sources.iter().map(|source| source.file.rows).sum(), metrics).await?;
-    let (put_by, _given) = put_by_in(&how.room, wanted, scratch())?;
+    // Its part of the room and what it is given of the disk are the fold's
+    // until it has ended, and its thread, which holds what is put by there.
+    let room = part_of(&how.room, wanted, sources.iter().map(|source| source.file.rows).sum(), metrics).await?;
+    let (put_by, given) = put_by_in(&how.room, wanted, scratch())?;
+    let work = Work::here().holding((given, room));
     let read_bytes = Sizes::default().read_bytes.min(put_by as usize / 8);
     let file_bytes = Sizes::file_bytes_for(crate::metrics::memory_bytes());
-    match fold_as(store, &sources, &footers, shape, column_stats, how, Sizes { put_by, read_bytes, file_bytes, ..Sizes::default() }).await {
+    match work.part(fold_as(store, &sources, &footers, shape, column_stats, how, Sizes { put_by, read_bytes, file_bytes, ..Sizes::default() })).await {
         Err(err) if err.is::<Past>() => Err(TooLong { in_full, stored, most: put_by, one: true }.into()),
         done => done,
     }
 }
 
 /// What a fold was given of the disk its rows are put by on, until it ends.
-struct Given<'a> {
-    room: &'a Room,
+struct Given {
+    of: Arc<AtomicU64>,
     put_by: crate::merge::PutBy,
 }
 
-impl Given<'_> {
-    fn of<'a>(room: &'a Room, dir: &std::path::Path, bytes: u64) -> Given<'a> {
+impl Given {
+    fn of(room: &Room, dir: &std::path::Path, bytes: u64) -> Given {
         room.given.fetch_add(bytes, Relaxed);
-        Given { room, put_by: crate::merge::PutBy::given(dir, bytes) }
+        Given { of: room.given.clone(), put_by: crate::merge::PutBy::given(dir, bytes) }
     }
 }
 
-impl Drop for Given<'_> {
+impl Drop for Given {
     fn drop(&mut self) {
-        self.room.given.fetch_sub(self.put_by.bytes(), Relaxed);
+        self.of.fetch_sub(self.put_by.bytes(), Relaxed);
     }
 }
 
@@ -847,7 +861,7 @@ impl Drop for Given<'_> {
 /// ([`part_of_free`]), and that given to it until it ends; put off
 /// ([`Crowded`]) where it is less than a part worth having. Looked at and
 /// given at once, as a merge's ([`crate::merge::taking`]).
-fn put_by_in<'a>(room: &'a Room, wanted: u64, dir: Option<&std::path::Path>) -> Result<(u64, Option<Given<'a>>)> {
+fn put_by_in(room: &Room, wanted: u64, dir: Option<&std::path::Path>) -> Result<(u64, Option<Given>)> {
     let _taking = crate::merge::taking();
     let free = room.free_in(dir);
     #[cfg(test)]
@@ -883,9 +897,11 @@ async fn fold_as(store: &Store, sources: &[MergeSource], footers: &[Arc<ParquetM
     }
     // The sources' rows, read a row group at a time and put by, and the
     // files, built one at a time.
+    let work = Work::here();
     let (to, from) = mpsc::channel::<Read>(2);
+    let mut to = Some(to);
     let (built, mut files_built) = mpsc::channel::<Built>(1);
-    let working = tokio::task::spawn_blocking({
+    let working = work.on_a_thread({
         let (how, properties) = (how.clone(), properties.build());
         move || {
             let (started, mut buffers, mut rows, mut build_ns) = (Instant::now(), index::Scratch::default(), 0u64, 0u64);
@@ -907,6 +923,7 @@ async fn fold_as(store: &Store, sources: &[MergeSource], footers: &[Arc<ParquetM
     #[cfg(test)]
     let held: Arc<AtomicU64> = Default::default();
     let fetching = async {
+        let Some(sending) = &to else { return Ok(()) };
         for (source, footer) in sources.iter().zip(footers) {
             let path: Arc<str> = Arc::from(source.file.path.as_str());
             ensure!(footer.file_metadata().num_rows() as u64 == source.file.rows, "{path} has {} rows as it is held here and the table says {}", footer.file_metadata().num_rows(), source.file.rows);
@@ -927,13 +944,16 @@ async fn fold_as(store: &Store, sources: &[MergeSource], footers: &[Arc<ParquetM
                         (store.store.get_range(&key, span.clone()).await.with_context(|| format!("fetch row group {group} of {path}"))?, Some(taken))
                     }
                 };
-                if to.send(Read { reader: reader.clone(), group, window: Window::at(span.start, bytes), path: path.clone(), ahead }).await.is_err() {
+                if sending.send(Read { reader: reader.clone(), group, window: Window::at(span.start, bytes), path: path.clone(), ahead }).await.is_err() {
                     // Whoever puts the rows by has stopped, and says why.
                     return Ok(());
                 }
             }
         }
-        drop(to);
+        // All of them. Where they are not, the thread's end of this stays
+        // open until the thread has been told: it would take what it has
+        // put by for all there is, and build a day's file of it.
+        to = None;
         Ok(())
     };
     // What of it the store may have, for where the fold fails.
@@ -993,6 +1013,8 @@ async fn fold_as(store: &Store, sources: &[MergeSource], footers: &[Arc<ParquetM
     }
     .await;
     if folded.is_err() {
+        // Its thread may be at a file yet, or wait for rows.
+        work.let_go();
         // It is tried again, and may fail again as late: what no table names
         // of each try would wait a day for upkeep's look. No table can: the
         // names are this try's own, and whoever commits them is given them by
@@ -1872,7 +1894,6 @@ mod tests {
     /// file of them, and the disk they are on is in the count of its room
     /// until the thread has ended: here as its table is closed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "fails: the room is given back at once with the rows still on the disk, and a file is built of them"]
     async fn a_fold_let_go_of_builds_nothing_and_has_its_room_until_its_thread_has_ended() {
         a_fold_ends_with_a_thread_held(false).await;
     }
@@ -1880,62 +1901,186 @@ mod tests {
     /// So it is of one that the store does not give its last rows, which
     /// fails by itself.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "fails: the room is given back at once with the rows still on the disk, and a file is built of them"]
     async fn a_fold_that_fails_builds_nothing_more_and_has_its_room_until_its_thread_has_ended() {
         a_fold_ends_with_a_thread_held(true).await;
     }
 
-    async fn a_fold_ends_with_a_thread_held(fails: bool) {
-        let (dir, store) = a_store();
-        let (store, watched) = crate::stops::Watched::over(&store);
-        let mut how = how();
-        how.parquet.row_group_rows = 505;
-        let mut table = Table::open_or_create(store.clone(), TableOptions { index: Some(how.index), ..TableOptions::default() }).await.unwrap();
-        for n in 0..2 {
-            let file = stored_file(&store, &how, &format!("late-ab12-{n:02}-000000"), &batch(n * 1_010, 1_010)).await.0;
-            table.append(&[file], None).await.unwrap();
+    /// A table with a fold that is due, of two files of late rows of two row
+    /// groups each, its store and its merger, and how the fold is made.
+    struct Due {
+        dir: std::path::PathBuf,
+        watched: Arc<crate::stops::Watched>,
+        table: Table,
+        merger: Merger,
+        how: Fold,
+        metrics: Arc<Metrics>,
+        places: crate::merger::Places,
+        /// The room of its folds, and how many had it before one began.
+        room: usize,
+        had: usize,
+        sent: u64,
+    }
+
+    impl Due {
+        async fn a_fold() -> Due {
+            let (dir, store) = a_store();
+            let (store, watched) = crate::stops::Watched::over(&store);
+            let mut how = how();
+            how.parquet.row_group_rows = 505;
+            let mut table = Table::open_or_create(store.clone(), TableOptions { index: Some(how.index), ..TableOptions::default() }).await.unwrap();
+            for n in 0..2 {
+                let file = stored_file(&store, &how, &format!("late-ab12-{n:02}-000000"), &batch(n * 1_010, 1_010)).await.0;
+                table.append(&[file], None).await.unwrap();
+            }
+            let policy = Policy { target_rows: 2_000, old_after_ns: 3_600_000_000_000, old_target_rows: 1_000_000, fold_late: true, ..Policy::default() };
+            let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: Some(how.clone()) };
+            let metrics = Arc::new(Metrics::default());
+            let mut merger = Merger::new(cfg, store, Shape::Otel, false, metrics.clone(), None);
+            let places = crate::merger::Places::new(1, 1);
+            merger.share(&places);
+            let (room, had, sent) = (how.room.left.available_permits(), Arc::strong_count(&how.room), watched.sent());
+            Due { dir, watched, table, merger, how, metrics, places, room, had, sent }
         }
-        let policy = Policy { target_rows: 2_000, old_after_ns: 3_600_000_000_000, old_target_rows: 1_000_000, fold_late: true, ..Policy::default() };
-        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: Some(how.clone()) };
-        let metrics = Arc::new(crate::metrics::Metrics::default());
-        let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
-        let places = crate::merger::Places::new(1, 1);
-        merger.share(&places);
+
+        /// The fold is begun.
+        async fn begin(&mut self) {
+            self.merger.plan(&mut self.table).await;
+            assert_eq!((self.merger.folds_under_way(), self.metrics.old_merges_in_flight.load(Relaxed)), (1, 1));
+        }
+
+        /// What is counted of it: of the room, of the disk, and of the memory
+        /// in both counts.
+        fn counts(&self) -> [u64; 4] {
+            [(self.room - self.how.room.left.available_permits()) as u64, self.how.room.given.load(Relaxed), self.places.old_need(), self.places.need()]
+        }
+
+        fn is_counted(&self) -> bool {
+            self.counts().iter().all(|&count| count > 0)
+        }
+
+        /// How long it is until its thread has ended.
+        async fn thread_ends(&self) -> Duration {
+            let began = Instant::now();
+            while Arc::strong_count(&self.how.room) > self.had {
+                assert!(began.elapsed() < Duration::from_secs(60), "the fold's thread does not end");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            began.elapsed()
+        }
+    }
+
+    async fn until(what: &str, is: impl Fn() -> bool) {
+        let began = Instant::now();
+        while !is() {
+            assert!(began.elapsed() < Duration::from_secs(60), "{what}");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// A fold that waits for rows the store does not give when it is let go
+    /// of takes those it has put by for no whole, and builds nothing of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_fold_let_go_of_while_it_waits_for_rows_builds_nothing_of_those_it_has() {
+        let mut due = Due::a_fold().await;
+        *due.watched.answers_of.lock().unwrap() = "late-ab12-01-".to_string();
+        due.watched.answers.send_replace(false);
+        let (groups, files) = (crate::stops::count("a row group of a fold", due.dir.to_str().unwrap()), crate::stops::count("a file of a fold", &due.how.room.name()));
+        due.begin().await;
+        until("the first file's rows are not put by", || groups.came() == 2 && due.watched.reading() == 1).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(due.is_counted(), "{:?}", due.counts());
+        due.merger.close(&mut due.table).await;
+        let took = due.thread_ends().await;
+        assert!(due.merger.idle() && took < Duration::from_millis(100), "{took:?}");
+        assert_eq!((due.counts(), files.came(), due.watched.sent() - due.sent, due.watched.reading()), ([0; 4], 0, 0, 0));
+        std::fs::remove_dir_all(&due.dir).unwrap();
+    }
+
+    /// One that is let go of while its thread makes a file goes no further
+    /// than the step it is at: with its rows in order it makes no index of
+    /// them, and with their index no file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_fold_let_go_of_at_a_file_goes_no_further_than_the_step_it_is_at() {
+        for (at, next) in [("a file of a fold, in order", "a file of a fold, indexed"), ("a file of a fold, indexed", "a file of a fold, made")] {
+            let mut due = Due::a_fold().await;
+            let (held, next) = (crate::stops::hold(at, &due.how.room.name(), 1), crate::stops::count(next, &due.how.room.name()));
+            due.begin().await;
+            held.reached().await;
+            due.merger.close(&mut due.table).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(due.merger.idle() && due.is_counted(), "{at}: {:?}", due.counts());
+            held.let_go();
+            let took = due.thread_ends().await;
+            assert!(took < Duration::from_millis(100), "{at}: {took:?}");
+            assert_eq!((due.counts(), next.came(), due.watched.sent() - due.sent), ([0; 4], 0, 0), "{at}");
+            std::fs::remove_dir_all(&due.dir).unwrap();
+        }
+    }
+
+    /// Where the store does not take a file of a fold, the fold's thread makes
+    /// no other: it is told before what the store may have of the first is
+    /// deleted, however long that takes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_fold_whose_file_is_not_taken_makes_no_other() {
+        let mut due = Due::a_fold().await;
+        due.watched.refuses_parts.store(true, Relaxed);
+        due.watched.takes_parts.send_replace(false);
+        due.watched.deletes.send_replace(false);
+        let (held, indexed) = (crate::stops::hold("a file of a fold, in order", &due.how.room.name(), 2), crate::stops::count("a file of a fold, indexed", &due.how.room.name()));
+        due.begin().await;
+        held.reached().await;
+        // The store says so of the first with the second begun.
+        due.watched.takes_parts.send_replace(true);
+        until("what was stored of the first file is not deleted", || due.watched.deleting() == 1).await;
+        assert!(due.is_counted(), "{:?}", due.counts());
+        // The fold is still there, and has its room, but for its thread.
+        due.had = Arc::strong_count(&due.how.room) - 1;
+        held.let_go();
+        let took = due.thread_ends().await;
+        assert!(took < Duration::from_millis(100), "{took:?}");
+        assert_eq!((indexed.came(), due.metrics.merge_failures.load(Relaxed)), (1, 0));
+        // The fold has its room until that is done.
+        assert!(due.is_counted(), "{:?}", due.counts());
+        due.watched.deletes.send_replace(true);
+        due.merger.drain_all(&mut due.table).await;
+        assert_eq!((due.counts(), due.metrics.merge_failures.load(Relaxed), due.metrics.folds.load(Relaxed)), ([0; 4], 1, 0));
+        std::fs::remove_dir_all(&due.dir).unwrap();
+    }
+
+    async fn a_fold_ends_with_a_thread_held(fails: bool) {
+        let mut due = Due::a_fold().await;
         // Its thread is held with the first file's last rows in hand, and
         // those before them on the disk.
-        let (held, files) = (crate::stops::hold("a row group of a fold", dir.to_str().unwrap(), 2), crate::stops::count("a file of a fold", &how.room.name()));
-        *watched.refuses.lock().unwrap() = fails.then(|| "late-ab12-01-".to_string());
-        let sent = watched.sent();
-        let (all, threads) = (how.room.left.available_permits(), Arc::strong_count(&how.room));
-        let counts = || (all - how.room.left.available_permits(), how.room.given.load(Relaxed), places.old_need(), places.need());
-        merger.plan(&mut table).await;
-        assert_eq!((merger.folds_under_way(), metrics.old_merges_in_flight.load(Relaxed)), (1, 1));
+        let (held, files) = (crate::stops::hold("a row group of a fold", due.dir.to_str().unwrap(), 2), crate::stops::count("a file of a fold", &due.how.room.name()));
+        if fails {
+            // The store refuses the second's, and not before that.
+            *due.watched.refuses.lock().unwrap() = Some("late-ab12-01-".to_string());
+            *due.watched.answers_of.lock().unwrap() = "late-ab12-01-".to_string();
+            due.watched.answers.send_replace(false);
+        }
+        due.begin().await;
         held.reached().await;
         if fails {
-            merger.drain_all(&mut table).await;
+            due.watched.answers.send_replace(true);
+            due.merger.drain_all(&mut due.table).await;
         } else {
-            let has = counts();
-            assert!(has.0 > 0 && has.1 > 0 && has.2 > 0 && has.3 > 0, "{has:?}");
-            merger.close(&mut table).await;
+            // With the second's two on their way to it.
+            until("the rows are not fetched", || due.how.room.most_ahead.load(Relaxed) >= 3).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(due.is_counted(), "{:?}", due.counts());
+            let began = Instant::now();
+            due.merger.close(&mut due.table).await;
+            assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
         }
-        assert_eq!((merger.idle(), metrics.merge_failures.load(Relaxed)), (true, u64::from(fails)));
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let counted = counts();
+        assert_eq!((due.merger.idle(), due.metrics.merge_failures.load(Relaxed)), (true, u64::from(fails)));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (counted, counts) = (due.is_counted(), due.counts());
         held.let_go();
-        let began = Instant::now();
-        while Arc::strong_count(&how.room) > threads {
-            assert!(began.elapsed() < std::time::Duration::from_secs(60), "the fold's thread does not end");
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-        let took = began.elapsed();
-        assert!(
-            counted.0 > 0 && counted.1 > 0 && counted.2 > 0 && counted.3 > 0 && files.came() == 0,
-            "with the thread held the room, the disk and the memory in both counts were {counted:?}, and {} files were built of the rows put by in the {took:?} after",
-            files.came()
-        );
-        assert_eq!((counts(), held.came(), watched.sent() - sent), ((0, 0, 0, 0), 2, 0));
-        assert!(took < std::time::Duration::from_millis(100), "{took:?}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        let took = due.thread_ends().await;
+        assert!(counted && files.came() == 0, "with the thread held the room, the disk and the memory in both counts were {counts:?}, and {} files were built of the rows put by in the {took:?} after", files.came());
+        assert_eq!((due.counts(), held.came(), due.watched.sent() - due.sent), ([0; 4], 2, 0));
+        assert!(took < Duration::from_millis(100), "{took:?}");
+        std::fs::remove_dir_all(&due.dir).unwrap();
     }
 
     /// Once its files are given to be put in the table a fold takes none of

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use futures_util::stream::BoxStream;
+use futures_util::stream::{BoxStream, StreamExt};
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result};
 
@@ -107,17 +107,30 @@ impl Drop for Held {
     }
 }
 
-/// A store whose answers to the readers of rows a test keeps back: of the
-/// first rows of each data file, which begin at its fifth byte. It counts
-/// the reads of them that are under way, and everything it is sent.
+/// A store whose answers a test keeps back: to the readers of rows, of the
+/// first of each data file, which begin at its fifth byte, to those of
+/// indexes, and to whoever deletes. It counts what waits for them and
+/// everything it is sent.
 #[derive(Debug)]
 pub(crate) struct Watched {
     inner: Arc<dyn ObjectStore>,
-    /// While this says false no such read is answered.
+    /// While this says false no read of rows is answered, of the files that
+    /// have this in their names,
     pub(crate) answers: tokio::sync::watch::Sender<bool>,
+    pub(crate) answers_of: Mutex<String>,
+    /// and while these do none of a part of an index, and no deletion.
+    pub(crate) answers_of_indexes: tokio::sync::watch::Sender<bool>,
+    pub(crate) deletes: tokio::sync::watch::Sender<bool>,
     reading: Arc<AtomicU64>,
+    read: AtomicU64,
+    reading_indexes: Arc<AtomicU64>,
+    deleting: AtomicU64,
     /// The file whose rows it does not give: a read of them fails.
     pub(crate) refuses: Mutex<Option<String>>,
+    /// While this says false it does not say whether it takes an object in
+    /// parts, and whether it takes none.
+    pub(crate) takes_parts: tokio::sync::watch::Sender<bool>,
+    pub(crate) refuses_parts: AtomicBool,
     /// Whether whoever reads anything panics.
     pub(crate) breaks: AtomicBool,
     /// The objects it was sent, whole or begun in parts.
@@ -136,13 +149,44 @@ impl Drop for Reading {
 impl Watched {
     /// `store` with its objects behind such a store, and that store.
     pub(crate) fn over(store: &Store) -> (Store, Arc<Watched>) {
-        let watched = Arc::new(Watched { inner: store.store.clone(), answers: tokio::sync::watch::channel(true).0, reading: Default::default(), refuses: Default::default(), breaks: Default::default(), sent: Default::default() });
+        let open = || tokio::sync::watch::channel(true).0;
+        let watched = Arc::new(Watched {
+            inner: store.store.clone(),
+            answers: open(),
+            answers_of: Default::default(),
+            answers_of_indexes: open(),
+            deletes: open(),
+            reading: Default::default(),
+            read: Default::default(),
+            reading_indexes: Default::default(),
+            deleting: Default::default(),
+            refuses: Default::default(),
+            takes_parts: open(),
+            refuses_parts: Default::default(),
+            breaks: Default::default(),
+            sent: Default::default(),
+        });
         (Store { store: watched.clone(), ..store.clone() }, watched)
     }
 
     /// The reads of rows that are under way.
     pub(crate) fn reading(&self) -> u64 {
         self.reading.load(Relaxed)
+    }
+
+    /// Those it has answered.
+    pub(crate) fn read(&self) -> u64 {
+        self.read.load(Relaxed)
+    }
+
+    /// The reads of parts of indexes that are under way.
+    pub(crate) fn reading_indexes(&self) -> u64 {
+        self.reading_indexes.load(Relaxed)
+    }
+
+    /// The deletions it has been asked for.
+    pub(crate) fn deleting(&self) -> u64 {
+        self.deleting.load(Relaxed)
     }
 
     /// The objects it has been sent.
@@ -165,6 +209,10 @@ impl ObjectStore for Watched {
     }
 
     async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
+        let _ = self.takes_parts.subscribe().wait_for(|takes| *takes).await;
+        if self.refuses_parts.load(Relaxed) {
+            return Err(object_store::Error::Generic { store: "watched", source: "no object is taken in parts".into() });
+        }
         self.sent.fetch_add(1, Relaxed);
         self.inner.put_multipart_opts(location, opts).await
     }
@@ -174,16 +222,29 @@ impl ObjectStore for Watched {
         if matches!(&options.range, Some(GetRange::Bounded(Range { start: 4, .. }))) {
             self.reading.fetch_add(1, Relaxed);
             let _reading = Reading(self.reading.clone());
+            if location.as_ref().contains(&*self.answers_of.lock().unwrap_or_else(|poisoned| poisoned.into_inner())) {
+                let _ = self.answers.subscribe().wait_for(|answers| *answers).await;
+            }
             if self.refuses.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref().is_some_and(|of| location.as_ref().contains(of)) {
                 return Err(object_store::Error::Generic { store: "watched", source: "the rows are not given".into() });
             }
-            let _ = self.answers.subscribe().wait_for(|answers| *answers).await;
+            self.read.fetch_add(1, Relaxed);
+        } else if matches!(&options.range, Some(GetRange::Bounded(_))) && location.as_ref().contains("index/") {
+            self.reading_indexes.fetch_add(1, Relaxed);
+            let _reading = Reading(self.reading_indexes.clone());
+            let _ = self.answers_of_indexes.subscribe().wait_for(|answers| *answers).await;
         }
         self.inner.get_opts(location, options).await
     }
 
     fn delete_stream(&self, locations: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
-        self.inner.delete_stream(locations)
+        self.deleting.fetch_add(1, Relaxed);
+        let (inner, mut deletes) = (self.inner.clone(), self.deletes.subscribe());
+        let deleted = async move {
+            let _ = deletes.wait_for(|deletes| *deletes).await;
+            inner.delete_stream(locations)
+        };
+        futures_util::stream::once(deleted).flatten().boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {

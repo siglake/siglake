@@ -3575,5 +3575,143 @@
     "by": "core: the_memory_a_merge_was_let_have_is_given_back_however_it_ends",
     "old": "self.all.fetch_sub(self.bytes, Relaxed);",
     "new": "self.all.fetch_sub(0, Relaxed);"
+  },
+  {
+    "name": "a-merge-let-go-of-goes-on-writing-its-rows",
+    "file": "src/merge.rs",
+    "by": "core: a_merge_let_go_of_is_counted_until_the_thread_of_its_rows_has_ended",
+    "old": [
+      "                crate::stops::here(\"a part of a merge\", &named);",
+      "                goes_on()?;",
+      ""
+    ],
+    "new": [
+      "                crate::stops::here(\"a part of a merge\", &named);",
+      ""
+    ]
+  },
+  {
+    "name": "a-merge-let-go-of-goes-on-writing-its-index",
+    "file": "src/merge.rs",
+    "by": "core: a_merge_let_go_of_is_counted_until_the_thread_of_its_index_has_ended",
+    "old": "            false => goes_on().map_err(std::io::Error::other),",
+    "new": "            false => Ok(()),"
+  },
+  {
+    "name": "a-merge-let-go-of-waits-for-its-sources-indexes",
+    "file": "src/merge.rs",
+    "by": "core: a_merge_let_go_of_waits_for_no_step_of_an_index_that_does_not_come",
+    "old": "let bytes = waited(&of.runtime, &mut fetch.0)?.map_err(",
+    "new": "let bytes = of.runtime.block_on(&mut fetch.0).map_err("
+  },
+  {
+    "name": "a-merge-let-go-of-goes-on-fetching-its-rows",
+    "file": "src/merge.rs",
+    "by": "core: a_merge_let_go_of_is_counted_until_the_thread_of_its_rows_has_ended",
+    "old": [
+      "impl<T> Drop for Fetching<T> {",
+      "    fn drop(&mut self) {",
+      "        self.0.abort();",
+      ""
+    ],
+    "new": [
+      "impl<T> Drop for Fetching<T> {",
+      "    fn drop(&mut self) {",
+      ""
+    ]
+  },
+  {
+    "name": "a-fold-let-go-of-goes-on-putting-rows-by",
+    "file": "src/fold.rs",
+    "by": "core: a_fold_let_go_of_builds_nothing_and_has_its_room_until_its_thread_has_ended",
+    "old": [
+      "        crate::stops::here(\"a row group of a fold\", &path);",
+      "        goes_on()?;",
+      ""
+    ],
+    "new": [
+      "        crate::stops::here(\"a row group of a fold\", &path);",
+      ""
+    ]
+  },
+  {
+    "name": "a-fold-let-go-of-takes-the-rows-it-has-for-all-there-are",
+    "file": "src/fold.rs",
+    "by": "core: a_fold_let_go_of_while_it_waits_for_rows_builds_nothing_of_those_it_has",
+    "old": [
+      "    while let Some(batch) = batches.next() {",
+      "        goes_on()?;",
+      ""
+    ],
+    "new": [
+      "    while let Some(batch) = batches.next() {",
+      ""
+    ]
+  },
+  {
+    "name": "a-fold-let-go-of-makes-the-index-of-a-file-in-order",
+    "file": "src/fold.rs",
+    "by": "core: a_fold_let_go_of_at_a_file_goes_no_further_than_the_step_it_is_at",
+    "old": [
+      "        crate::stops::here(\"a file of a fold, in order\", &how.room.name());",
+      "        goes_on()?;",
+      ""
+    ],
+    "new": [
+      "        crate::stops::here(\"a file of a fold, in order\", &how.room.name());",
+      ""
+    ]
+  },
+  {
+    "name": "a-fold-let-go-of-makes-the-file-of-an-index",
+    "file": "src/fold.rs",
+    "by": "core: a_fold_let_go_of_at_a_file_goes_no_further_than_the_step_it_is_at",
+    "old": [
+      "        crate::stops::here(\"a file of a fold, indexed\", &how.room.name());",
+      "        goes_on()?;",
+      ""
+    ],
+    "new": [
+      "        crate::stops::here(\"a file of a fold, indexed\", &how.room.name());",
+      ""
+    ]
+  },
+  {
+    "name": "a-fold-that-has-failed-does-not-tell-its-thread-before-it-deletes",
+    "file": "src/fold.rs",
+    "by": "core: a_fold_whose_file_is_not_taken_makes_no_other",
+    "old": [
+      "        // Its thread may be at a file yet, or wait for rows.",
+      "        work.let_go();",
+      ""
+    ],
+    "new": [
+      "        // Its thread may be at a file yet, or wait for rows.",
+      ""
+    ]
+  },
+  {
+    "name": "the-threads-of-work-let-go-of-are-told-last",
+    "file": "src/work.rs",
+    "by": "core: work_let_go_of_tells_its_thread_first_and_gives_back_what_it_holds_last",
+    "old": [
+      "        let mut of = std::pin::pin!(self.clone().part(of));",
+      "        // Made after `of`, and so let go of before it: a thread that finds",
+      "        // the other end of what it waits for gone has been told by then.",
+      "        let _tells = Tells(self);",
+      ""
+    ],
+    "new": [
+      "        let _tells = Tells(self.clone());",
+      "        let mut of = std::pin::pin!(self.part(of));",
+      ""
+    ]
+  },
+  {
+    "name": "what-a-merge-was-let-have-is-given-back-with-its-threads-still-there",
+    "file": "src/work.rs",
+    "by": "core: a_merge_let_go_of_is_counted_until_the_thread_of_its_rows_has_ended a_merge_let_go_of_is_counted_until_the_thread_of_its_index_has_ended a_fold_let_go_of_builds_nothing_and_has_its_room_until_its_thread_has_ended a_merge_whose_file_outgrows_its_parts_is_made_again_in_larger_ones",
+    "old": "        let work = self.clone();",
+    "new": "        let work = Work { holds: Vec::new(), ..self.clone() };"
   }
 ]

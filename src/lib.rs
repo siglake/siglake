@@ -66,3 +66,4 @@ pub mod tokens;
 pub mod upkeep;
 pub mod wal;
 pub mod wire;
+mod work;
