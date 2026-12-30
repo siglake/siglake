@@ -17,13 +17,14 @@
   same one where the directory of the one was copied for the other. Up to 1.0.4
   both ran on, and could put rows in the table twice after a kill. From this
   release each of the two ends itself once the other has committed.
-- **A server ends by itself in one case more, and always with status 1.** The
-  new case is a table that bears another record of the server's log than its
-  own ("The rows of a commit that outlives its server", below). It takes all of
-  the server's tables with it, and the server is to be started again. The other
-  cases, a commit that fails for good, a log that cannot be written and a batch
-  that cannot be written, ended it by a signal before (134 in a shell, and a
-  core where one is kept). A supervisor that starts a server again only after a
+- **A server ends itself in one case more, and wherever it does it is with
+  status 1 now.** The new case is a table that bears another record of the
+  server's log than its own ("The rows of a commit that outlives its server",
+  below). It takes all of the server's tables with it, and the server is to be
+  started again. The other cases, a commit that fails for good, a log that
+  cannot be written and a batch that cannot be written, ended it by a signal
+  before (134 in a shell, and a core where one is kept). A crash of the program
+  is still a signal. A supervisor that starts a server again only after a
   signal no longer does: of systemd that is `Restart=on-abnormal` and
   `Restart=on-abort`; `on-failure` and `always` do.
 - **Nothing waits in the catalog's database for a lock for longer than five
@@ -159,8 +160,8 @@
   server.** All that a program asked of the catalog went over one connection,
   one thing behind the other. Now a commit that meets a lock waits on a
   connection of its own. A program has four connections at the most where the
-  database answers: the one it asks over, and up to three for commits that
-  wait, each closed after it.
+  database answers: the one it asks over, and up to three for what waits for a
+  lock, each closed after it.
 - **A commit of rows takes two questions and answers of the catalog's
   database** where it took six.
 - **The merges of a table that are put in together no longer fail together.**
@@ -172,13 +173,13 @@
   refused.
 - **A look of upkeep deletes nothing once the catalog names another table, or
   an earlier version, than it did when the look began.** It asks right before
-  each delete. For that it asks the catalog once as it begins, once or twice
-  for each version that it retires, and once for every thousand files that no
-  version names.
+  each delete: once or twice for each version that it retires, and once for
+  every thousand files that no version names, beside a few for the look as a
+  whole.
 - **A commit that is not one of rows first looks whether a later version of the
   table was made than the catalog names**, before each try: it reads the
-  table's list of files for that (`metadata/current.files.json.zst`), which is
-  megabytes for a table of very many files. A commit of rows does not, and
+  table's list of files for that (`metadata/current.files.json.zst`), which can
+  be megabytes for a table of very many files. A commit of rows does not, and
   costs no more than before.
 - **`siglake catalog register` refuses more**: a table that has gone on in a
   catalog since it was registered, which it put back to the version it was
