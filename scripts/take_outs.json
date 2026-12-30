@@ -4557,8 +4557,14 @@
     "name": "a-commit-that-another-took-meanwhile-is-let-go-of",
     "file": "src/catalog.rs",
     "by": "core: where_a_renewal_a_claim_and_a_letting_go_meet_the_second_goes_by_the_first",
-    "old": ["ORDER BY manifest FOR UPDATE) \\", "                     DELETE FROM siglake_claims WHERE {own} AND manifest IN (SELECT manifest FROM own)\""],
-    "new": ["ORDER BY manifest) \\", "                     DELETE FROM siglake_claims WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3 AND manifest IN (SELECT manifest FROM own)\""]
+    "old": [
+      "ORDER BY manifest FOR UPDATE) \\",
+      "                     DELETE FROM siglake_claims WHERE {own} AND manifest IN (SELECT manifest FROM own)\""
+    ],
+    "new": [
+      "ORDER BY manifest) \\",
+      "                     DELETE FROM siglake_claims WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3 AND manifest IN (SELECT manifest FROM own)\""
+    ]
   },
   {
     "name": "a-claim-refused-for-any-column-is-said-to-be-anothers",
@@ -5378,8 +5384,8 @@
     "name": "a-commit-is-made-on-the-version-before-one-that-its-program-has-not-had",
     "file": "src/iceberg.rs",
     "by": "core: nothing_is_committed_on_the_version_held_where_a_later_one_was_made",
-    "old": "while matches!(of, CommitOf::Other) || self.behind.by_list().is_some() {",
-    "new": "while self.behind.by_list().is_some() {"
+    "old": "            let asks = matches!(of, CommitOf::Other) || self.behind.by_list().is_some();",
+    "new": "            let asks = self.behind.by_list().is_some();"
   },
   {
     "name": "a-later-versions-list-is-written-over",
@@ -5399,22 +5405,22 @@
     "name": "rows-are-committed-on-the-version-before-one-that-was-found",
     "file": "src/iceberg.rs",
     "by": "core: nothing_is_committed_on_the_version_held_where_a_later_one_was_made",
-    "old": "while matches!(of, CommitOf::Other) || self.behind.by_list().is_some() {",
-    "new": "while matches!(of, CommitOf::Other) {"
+    "old": "            let asks = matches!(of, CommitOf::Other) || self.behind.by_list().is_some();",
+    "new": "            let asks = matches!(of, CommitOf::Other);"
   },
   {
     "name": "a-server-that-finds-a-later-version-does-not-wait-for-it",
     "file": "src/iceberg.rs",
     "by": "core: a_server_that_finds_that_a_later_version_was_made_waits_for_it",
-    "old": "                Err(err) if !self.waits(of) => return Err(err),",
-    "new": "                Err(err) if err.is::<SetBack>() => return Err(err),"
+    "old": "                    true if !self.waits(of) => return Err(err),",
+    "new": "                    true => return Err(err),"
   },
   {
     "name": "a-server-that-stops-waits-for-a-later-version-that-it-found",
     "file": "src/iceberg.rs",
     "by": "core: a_server_that_finds_that_a_later_version_was_made_waits_for_it",
-    "old": "                Err(err) if !self.waits(of) => return Err(err),",
-    "new": "                Err(err) if self.stops.is_none() => return Err(err),"
+    "old": "                    true if !self.waits(of) => return Err(err),",
+    "new": "                    true if self.stops.is_none() => return Err(err),"
   },
   {
     "name": "a-store-that-does-not-answer-has-no-later-version",
@@ -5464,5 +5470,20 @@
     "by": "core: a_store_that_may_not_be_listed_stops_no_commit",
     "old": "            Err(err) if may_not_read(&err) => Vec::new(),",
     "new": "            Err(err) if false && may_not_read(&err) => Vec::new(),"
+  },
+  {
+    "name": "whether-a-later-version-was-made-is-asked-once",
+    "file": "src/iceberg.rs",
+    "by": "core: whether_a_later_version_was_made_is_asked_before_each_try",
+    "old": [
+      "        loop {",
+      "            // Asked before each try: what kept the last from being made may have ended with a database that was put back.",
+      "            let asks = matches!(of, CommitOf::Other) || self.behind.by_list().is_some();"
+    ],
+    "new": [
+      "        let mut tried = false;",
+      "        loop {",
+      "            let asks = !std::mem::replace(&mut tried, true) && (matches!(of, CommitOf::Other) || self.behind.by_list().is_some());"
+    ]
   }
 ]

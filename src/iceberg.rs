@@ -3160,16 +3160,18 @@ impl Table {
     /// of the table's files, and rows are committed every few seconds.
     async fn put_and_see(&self, version: u64, body: Vec<u8>, unanswered: &mut Unanswered, of: CommitOf) -> Result<(Try, Option<TableState>)> {
         let (mut again, mut same) = (TriedAgain::default(), TriedAgain::default());
-        while matches!(of, CommitOf::Other) || self.behind.by_list().is_some() {
-            match self.none_later().await {
-                Ok(_) => break,
-                Err(err) if !err.is::<SetBack>() => again.say(format_args!("a look for a later version than {}", self.state.version), &err),
-                Err(err) if !self.waits(of) => return Err(err),
-                Err(err) => self.behind.say(&err),
-            }
-            tokio::time::sleep(TriedAgain::EVERY).await;
-        }
         loop {
+            // Asked before each try: what kept the last from being made may have ended with a database that was put back.
+            let asks = matches!(of, CommitOf::Other) || self.behind.by_list().is_some();
+            if let Some(err) = if asks { self.none_later().await.err() } else { None } {
+                match err.is::<SetBack>() {
+                    true if !self.waits(of) => return Err(err),
+                    true => self.behind.say(&err),
+                    false => again.say(format_args!("a look for a later version than {}", self.state.version), &err),
+                }
+                tokio::time::sleep(TriedAgain::EVERY).await;
+                continue;
+            }
             let landed = match put_version(&self.store, Some(&self.state), version, body.clone(), unanswered, self.sends.as_ref()).await {
                 Ok(landed) => landed,
                 Err(err) => {
@@ -10390,6 +10392,31 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The same, where the later version is made and the catalog is put back
+    /// while a try at a commit is under way, which is not made: it is asked
+    /// again before the next. So it is where the catalog's database is away,
+    /// and comes back as a copy that was behind.
+    #[tokio::test(flavor = "current_thread")]
+    async fn whether_a_later_version_was_made_is_asked_before_each_try() {
+        let (dir, store, catalog, name, mut server) = of_three_commits().await;
+        let before = catalog.current(&name).await.unwrap().unwrap();
+        let mut compactor = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        let answer = catalog.lose_an_answer(crate::catalog::Fate::NotDone);
+        let meanwhile = async {
+            answer.done().await;
+            server.append(&[there(&store, "f4", 2).await], None).await.unwrap();
+            let at = catalog.current(&name).await.unwrap().unwrap();
+            assert!(catalog.swap(&name, Some(&at), &before).await.unwrap());
+            answer.over();
+        };
+        let (expired, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(60), compactor.expire(i64::MAX)), meanwhile);
+        let said = said_set_back(expired.expect("it is tried for good").err());
+        assert!(said.contains("names version 4 of the table") && said.contains("and version 5 was made, with 170 rows"), "{said}");
+        assert_eq!(catalog.current(&name).await.unwrap().as_ref(), Some(&before));
+        assert_eq!(FileList::decode(&std::fs::read(dir.join(CURRENT_LIST)).unwrap()).unwrap().version, 5);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// A second server of the table that finds the same waits with what it
     /// commits, its rows among it, until the catalog names the later version
     /// or the server is to stop: then nothing of it is made.
@@ -13252,7 +13279,9 @@ pub(crate) mod tests {
                 // Not answered is the question that comes before the swap at
                 // the next version: two are asked before it, that of the
                 // try made again and that of where the newest version is.
-                let asks = catalog.lose_an_answer(Fate::NotAsked(2));
+                // And first, where no rows are added, whether the version
+                // that the list of files is of has been left.
+                let asks = catalog.lose_an_answer(Fate::NotAsked(2 + u32::from(!rows)));
                 lost.over();
                 asks.done().await;
                 merge_in_one(&mut other, 0, 2, "both", 30).await;
@@ -13834,7 +13863,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_version_that_one_may_not_read_is_asked_for_a_minute_by_the_clock() {
         const ALL: u64 = KEEP_SNAPSHOTS as u64;
-        for (slow, times, fails, known, at_least, at_most) in [(true, u32::MAX, 0, false, 60, 70), (false, 160, 80, true, 80, 85), (false, 160, 0, false, 60, 65)] {
+        for (slow, times, fails, known, at_least, at_most) in [(true, u32::MAX, 0, false, 60, 72), (false, 160, 80, true, 80, 85), (false, 160, 0, false, 60, 65)] {
             let case = format!("slow: {slow}, not given out {times} times, of which it fails once with {fails} left");
             let begun = tokio::time::Instant::now();
             // Three versions' logs before the one that is refused.
