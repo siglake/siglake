@@ -510,8 +510,10 @@ does not add to it: make a new table for what is sent from then on.
 A request is answered once it is synced to the write-ahead log (200, an
 empty body), and its rows are in the table within a commit or two (a commit
 every five seconds, `--commit-interval-secs`). What is acknowledged is in the
-table, and a request sent again to the server that took it is in the table
-once: see "Requests sent again".
+table, for as long as the catalog's database keeps what it has answered ([When
+the catalog's database is put back](#when-the-catalogs-database-is-put-back)),
+and a request sent again to the server that took it is in the table once: see
+"Requests sent again".
 
 | reply | when |
 |---|---|

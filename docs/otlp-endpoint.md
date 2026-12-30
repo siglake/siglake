@@ -286,7 +286,10 @@ from the log when it starts again and writes its rows to the table. The rows
 are in the table, and can be asked, within a commit or two (five seconds a
 commit by default).
 
-What is acknowledged is in the table. What a sender sends again, having
+What is acknowledged is in the table, for as long as the catalog's database
+keeps what it has answered: one that is put back to an earlier state takes rows
+out again ([running.md](running.md#when-the-catalogs-database-is-put-back)).
+What a sender sends again, having
 had no answer, is in the table **once** where it is sent again to the
 server that took it: "Sent again", below.
 

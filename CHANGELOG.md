@@ -292,9 +292,10 @@
     its own directory, which a catalog's table is not.
   - **Ask a database that was restored, moved or made new for each table before
     a server is started on it or a table made**: `siglake catalog where
-    <namespace.table>`. For a table without a row it ended with 1 and said `the
-    catalog at … has no table …`. Start no server then, and make no table, until
-    the row is there again.
+    <namespace.table>`. Servers and compactors that run on it already are killed
+    first (SIGKILL), and kept from being started again. For a table without a
+    row the command ended with 1 and said `the catalog at … has no table …`.
+    Start no server then, and make no table, until the row is there again.
   - **Where that is not certain, start servers and compactors with
     `--upkeep-orphan-secs 0`**: nothing is deleted then for being named by no
     version. In a run with it the table was made anew all the same, and after
@@ -306,13 +307,17 @@
     command the 0 means the contrary: in a run it deleted all of the old data
     files at once, some of them seconds old, with their indexes and manifests.
     Without `--orphan-secs` it leaves them, by its help and the code.
-  - **Where a start says `version 1, 0 rows` of a table that had rows, kill that
-    server and every compactor, and start nothing on the table**: until upkeep's
-    next look the old files are all there. In two runs a server was killed so,
-    the row was pointed at the old table's file by hand, the two lists of files
-    that readers go by were deleted, and after the next start the 15 rows were
-    there again. So they were where the row was put back before anything had
-    been started. The steps are in
+  - **Where a start says `version 1, 0 rows` of a table that had rows, kill
+    every server and every compactor of the table (SIGKILL), keep whatever
+    starts them again from doing it, and start nothing on the table**: until
+    upkeep's next look the old files are all there. A server that is only told
+    to stop commits what its log holds before it ends: by the code here into
+    the new table, as one did onto the earlier version in a run of a table that
+    was set back. In two runs the server was killed, the row was pointed at the
+    old table's file by hand, the two lists of files that readers go by were
+    deleted, and after the next start the 15 rows were there again. So they
+    were where the row was put back before anything had been started. The steps
+    are in
     [docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back),
     under "When the catalog's database is put back".
 
@@ -385,9 +390,11 @@
   guide have both.
 
   To keep from it: give the programs a database that keeps every change it has
-  answered, through a crash and through a failover, and start none of them on
-  one that was put back before its tables have been looked at. How, and the way
-  forward, is under "When the catalog's database is put back" in
+  answered, through a crash and through a failover. Where one was put back all
+  the same, kill the servers and compactors that run on it (SIGKILL), keep
+  whatever starts them again from doing it, and start none of them before its
+  tables have been looked at. How, and the way forward, is under "When the
+  catalog's database is put back" in
   [docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back). A
   restart by itself brings no row back.
 
