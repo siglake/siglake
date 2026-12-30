@@ -2794,8 +2794,8 @@
     "name": "the-memory-of-the-one-whose-turn-it-is-is-taken-by-others",
     "file": "src/merger.rs",
     "by": "core: memory_is_kept_for_the_one_whose_turn_it_is_while_a_server_catches_up",
-    "old": "self.old_under_way >= room || kept || ",
-    "new": "self.old_under_way >= room || "
+    "old": "task.old && self.old_under_way < room && !kept {",
+    "new": "task.old && self.old_under_way < room {"
   },
   {
     "name": "a-table-is-planned-again-for-what-has-no-room-yet",
@@ -3561,5 +3561,19 @@
     "by": "core: a_version_that_one_may_not_read_is_asked_for_a_minute_by_the_clock",
     "old": "                    refused = may_not.then(|| refused.unwrap_or_else(tokio::time::Instant::now));",
     "new": "                    refused = refused.or_else(|| may_not.then(tokio::time::Instant::now));"
+  },
+  {
+    "name": "the-memory-for-a-merge-of-old-files-is-looked-at-and-then-taken",
+    "file": "src/merger.rs",
+    "by": "core: what_is_taken_at_once_is_never_more_than_is_let_through tables_that_plan_at_once_begin_as_many_merges_as_have_memory_together",
+    "old": "all.try_update(Relaxed, Relaxed, |all| fits(all, bytes, most).then_some(all + bytes)).ok()?;",
+    "new": "fits(all.load(Relaxed), bytes, most).then(|| all.fetch_add(bytes, Relaxed))?;"
+  },
+  {
+    "name": "the-memory-a-merge-of-old-files-was-let-have-is-not-given-back",
+    "file": "src/merger.rs",
+    "by": "core: the_memory_a_merge_was_let_have_is_given_back_however_it_ends",
+    "old": "self.all.fetch_sub(self.bytes, Relaxed);",
+    "new": "self.all.fetch_sub(0, Relaxed);"
   }
 ]

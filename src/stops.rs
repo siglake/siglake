@@ -8,7 +8,7 @@
 //! of this.
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -118,6 +118,8 @@ pub(crate) struct Watched {
     reading: Arc<AtomicU64>,
     /// The file whose rows it does not give: a read of them fails.
     pub(crate) refuses: Mutex<Option<String>>,
+    /// Whether whoever reads anything panics.
+    pub(crate) breaks: AtomicBool,
     /// The objects it was sent, whole or begun in parts.
     sent: AtomicU64,
 }
@@ -134,7 +136,7 @@ impl Drop for Reading {
 impl Watched {
     /// `store` with its objects behind such a store, and that store.
     pub(crate) fn over(store: &Store) -> (Store, Arc<Watched>) {
-        let watched = Arc::new(Watched { inner: store.store.clone(), answers: tokio::sync::watch::channel(true).0, reading: Default::default(), refuses: Default::default(), sent: Default::default() });
+        let watched = Arc::new(Watched { inner: store.store.clone(), answers: tokio::sync::watch::channel(true).0, reading: Default::default(), refuses: Default::default(), breaks: Default::default(), sent: Default::default() });
         (Store { store: watched.clone(), ..store.clone() }, watched)
     }
 
@@ -168,6 +170,7 @@ impl ObjectStore for Watched {
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        assert!(!self.breaks.load(Relaxed), "a test has whoever reads {location} panic");
         if matches!(&options.range, Some(GetRange::Bounded(Range { start: 4, .. }))) {
             self.reading.fetch_add(1, Relaxed);
             let _reading = Reading(self.reading.clone());

@@ -9471,6 +9471,80 @@ pub(crate) mod tests {
         (store, watched, table, cfg)
     }
 
+    /// The memory a merge of old files was let have is given back however
+    /// the merge ends: made, failed, or made and refused by the table; given
+    /// up while it waits for its place; ended as its table is closed; and
+    /// where nobody is told of its end, for its merger is gone, its task has
+    /// panicked, or no task of it was begun.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_memory_a_merge_was_let_have_is_given_back_however_it_ends() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Duration;
+        for way in ["made", "failed", "refused", "without a place", "closed", "left", "panicked", "not begun"] {
+            let (store, watched, mut table, mut cfg) = four_old_files(&format!("ends-{}", way.replace(' ', "-"))).await;
+            if way == "not begun" {
+                // The runtime merges run on has ended, and takes no task.
+                let gone = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+                cfg.runtime = gone.handle().clone();
+                gone.shutdown_background();
+            }
+            let metrics = Arc::new(crate::metrics::Metrics::default());
+            let mut merger = crate::merger::Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+            let places = crate::merger::Places::new(1, 1);
+            merger.share(&places);
+            let place = places.old_taken().await;
+            merger.plan(&mut table).await;
+            assert_eq!((places.old_need() > 0, metrics.old_merges_in_flight.load(Relaxed)), (way != "not begun", 1), "{way}");
+            let given_back = async || {
+                let began = Instant::now();
+                while places.old_need() > 0 {
+                    assert!(began.elapsed() < Duration::from_secs(60), "{way}: {} bytes are still counted", places.old_need());
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            match way {
+                "without a place" => merger.leave(),
+                "failed" => *watched.refuses.lock().unwrap() = Some("ab-00-000002".to_string()),
+                "panicked" => watched.breaks.store(true, Relaxed),
+                "closed" | "left" => drop(watched.answers.send_replace(false)),
+                _ => {}
+            }
+            if way != "without a place" {
+                drop(place);
+            }
+            match way {
+                "closed" | "left" => {
+                    let began = Instant::now();
+                    while watched.reading() == 0 {
+                        assert!(began.elapsed() < Duration::from_secs(60), "the rows are not asked for");
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    assert!(places.old_need() > 0);
+                    if way == "closed" {
+                        merger.close(&mut table).await;
+                    } else {
+                        // Nobody can tell the merge to stop any more: it does.
+                        drop(merger);
+                    }
+                }
+                "panicked" | "not begun" => {}
+                "refused" => {
+                    // Its sources leave the table before what it made is put there.
+                    let mut other = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+                    let listed = other.list_files().await.unwrap();
+                    let taken: Vec<(ManifestRef, Vec<LiveFile>)> = other.manifests().iter().cloned().zip(listed.iter().map(|files| files.to_vec())).take(1).collect();
+                    other.drop_files(&taken).await.unwrap();
+                    merger.drain_all(&mut table).await;
+                }
+                _ => merger.drain_all(&mut table).await,
+            }
+            given_back().await;
+            assert_eq!((metrics.old_merges.load(Relaxed), metrics.merge_failures.load(Relaxed)), (u64::from(way == "made"), u64::from(way == "failed" || way == "refused")), "{way}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert_eq!((places.old_need(), places.need()), (0, 0), "{way}");
+        }
+    }
+
     /// A merge of old files that is let go of while the thread that writes
     /// its rows is held is counted to need its memory for as long as that
     /// thread is there, and what it was fetching ahead is fetched no more.

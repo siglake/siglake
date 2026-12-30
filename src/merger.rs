@@ -84,9 +84,9 @@ pub enum Scope {
     All,
 }
 
-/// A merge that has ended: what it was of, the kept bytes it held, and the
-/// files it made.
-pub(crate) type Finished = (Task, u64, Result<Vec<Merged>>);
+/// A merge that has ended: what it was of, the kept bytes it held, the
+/// files it made, and of one of old files the memory it was let have.
+pub(crate) type Finished = (Task, u64, Result<Vec<Merged>>, Option<Memory>);
 
 pub(crate) struct Merger {
     cfg: MergeConfig,
@@ -155,13 +155,12 @@ pub(crate) struct Merger {
     old_need: u64,
     old_budget: u64,
     /// What they need in all the mergers this one shares its places with,
-    /// itself among them, and what it last said of its own.
+    /// itself among them ([`Memory`]).
     old_need_all: Arc<AtomicU64>,
     /// What all of them at work need, which the batches leave them
     /// ([`crate::held`]).
     needs: Arc<AtomicU64>,
     room: Room,
-    need_said: crate::metrics::Part,
     slots: Arc<Semaphore>,
     done_tx: flume::Sender<Finished>,
     pub(crate) done_rx: flume::Receiver<Finished>,
@@ -513,23 +512,22 @@ impl Merger {
         let least_for_positions = POSITIONS_BOUND_LEAST;
         #[cfg(test)]
         let least_for_positions = BOUND_LEAST_HERE.get();
-        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, stops: false, changed: false, scope: Scope::Own, rows_under_way: 0, old_rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), old_busy: HashMap::new(), under_way: 0, old_under_way: 0, folds_under_way: 0, fold_last: false, catch_up: Default::default(), waiting_said: Default::default(), old_slot, at_work: None, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), needs: Default::default(), room: Default::default(), need_said: Default::default(), slots, done_tx, done_rx, after: HashMap::new(), failed: 0, put_off: None, retry: None, looked_again: Instant::now(), bound_for_positions: 0, least_for_positions, in_full: HashMap::new(), behind: None, without_place: Default::default(), #[cfg(test)] read_anew: 0, #[cfg(test)] told: Vec::new(), leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0 }
+        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, stops: false, changed: false, scope: Scope::Own, rows_under_way: 0, old_rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), old_busy: HashMap::new(), under_way: 0, old_under_way: 0, folds_under_way: 0, fold_last: false, catch_up: Default::default(), waiting_said: Default::default(), old_slot, at_work: None, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), needs: Default::default(), room: Default::default(), slots, done_tx, done_rx, after: HashMap::new(), failed: 0, put_off: None, retry: None, looked_again: Instant::now(), bound_for_positions: 0, least_for_positions, in_full: HashMap::new(), behind: None, without_place: Default::default(), #[cfg(test)] read_anew: 0, #[cfg(test)] told: Vec::new(), leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0 }
     }
 
     /// Take the places for merged files being built, and for merges of old
     /// files, from what the tables of one process share, and count what
     /// its merges of old files need with theirs: so that all the tables
     /// together build no more at once, and need no more memory for it, than
-    /// one table would.
+    /// one table would. Before its first merge: what one under way needs
+    /// stays where it was counted when it began.
     pub(crate) fn share(&mut self, places: &Places) {
         self.slots = places.jobs.clone();
         self.old_slot = places.old_jobs.clone();
         self.at_work = places.at_work.clone();
-        self.need_said.set(&self.old_need_all, 0);
         self.old_need_all = places.old_need.clone();
         self.needs = places.need.clone();
         self.room = places.room.clone();
-        self.need_said.set(&self.old_need_all, self.old_need);
         self.waiting_said.set(&self.catch_up.waiting, 0);
         self.catch_up = places.catch_up.clone();
     }
@@ -678,11 +676,10 @@ impl Merger {
     }
 
     /// Whether there is memory for a merge of old files or a fold that needs
-    /// `need` beside those under way: for the first whatever it needs, and
-    /// for another while they need together no more than they are given.
+    /// `need` beside those under way ([`fits`]), as it is now: another table
+    /// may take it before a merge of this one does ([`Memory::taken`]).
     fn has_memory_for(&self, need: u64) -> bool {
-        let need_all = self.old_need_all.load(Relaxed);
-        need_all == 0 || need_all + need <= self.old_budget
+        fits(self.old_need_all.load(Relaxed), need, self.old_budget)
     }
 
     /// Whether merges have put files in the table since this was last
@@ -1090,11 +1087,16 @@ impl Merger {
                 // A merge of old files for which there is no room now
                 // begins at a plan that follows the end of one. The first
                 // has room whatever it needs; another, while they need
-                // together no more memory than they are given.
-                if task.old && (self.old_under_way >= room || kept || !self.has_memory_for(need_of(&task))) {
+                // together no more memory than they are given. One that has
+                // it has taken it by that, before another table looks.
+                let need = if task.old { need_of(&task) } else { 0 };
+                let memory = match task.old && self.old_under_way < room && !kept {
+                    true => Memory::taken(&self.old_need_all, need, self.old_budget),
+                    false => None,
+                };
+                if task.old && memory.is_none() {
                     // While other tables' merges need memory that is theirs to
                     // give back, and none is kept for it here.
-                    let need = need_of(&task);
                     if !kept {
                         kept = next.is_some() && self.old_need_all.load(Relaxed) == self.old_need;
                         self.put_off = Some(self.put_off.filter(|_| !kept).map_or(need, |least| least.min(need)));
@@ -1113,7 +1115,7 @@ impl Merger {
                 if left {
                     self.metrics.left_merges.fetch_add(1, Relaxed);
                 }
-                self.start(task);
+                self.start(task, memory);
             }
         }
         self.said[2].set(&self.metrics.old_rows_waiting, old_rows_waiting);
@@ -1209,7 +1211,9 @@ impl Merger {
         first(!fold).and(first(fold))
     }
 
-    fn start(&mut self, task: Task) {
+    /// Begin the merge `task`, and where it is one of old files or a fold
+    /// with the memory it was let have.
+    fn start(&mut self, task: Task, memory: Option<Memory>) {
         for (manifest, _) in &task.manifests {
             self.busy.insert(manifest.path.clone());
         }
@@ -1238,9 +1242,8 @@ impl Merger {
             self.fold_last = task.fold;
             self.old_rows_under_way += rows_of(&task);
             self.old_busy.extend(task.manifests.iter().map(|(manifest, files)| (manifest.path.clone(), files.iter().map(|file| file.rows).sum::<u64>())));
-            self.old_need += need_of(&task);
-            self.need_said.set(&self.old_need_all, self.old_need);
         }
+        self.old_need += memory.as_ref().map_or(0, |memory| memory.bytes);
         // A merge of old files has begun, and each file it makes waits for
         // a place: where the tables of a process share the places, a merge
         // begun in every table is not a merge at work in every table. One of
@@ -1316,7 +1319,9 @@ impl Merger {
             }))
             .await
             .map(|files| files.into_iter().flatten().collect::<Vec<Merged>>());
-            let _ = done.send((task, bytes, merged));
+            // What it was let have goes with it, and is given back where its
+            // end is seen to; or here, where nobody is left to see to it.
+            let _ = done.send((task, bytes, merged, memory));
         });
     }
 
@@ -1346,16 +1351,16 @@ impl Merger {
         let mut made: Vec<Tried> = Vec::new();
         let mut bound = 0u64;
         let mut failed = false;
-        for (task, bytes, merged) in finished {
+        for (task, bytes, merged, memory) in finished {
             self.under_way -= 1;
             self.old_under_way -= usize::from(task.old);
             self.folds_under_way -= usize::from(task.fold);
             self.rows_under_way = self.rows_under_way.saturating_sub(rows_of(&task));
             if task.old {
                 self.old_rows_under_way = self.old_rows_under_way.saturating_sub(rows_of(&task));
-                self.old_need = self.old_need.saturating_sub(need_of(&task));
-                self.need_said.set(&self.old_need_all, self.old_need);
             }
+            self.old_need = self.old_need.saturating_sub(memory.as_ref().map_or(0, |memory| memory.bytes));
+            drop(memory);
             self.held -= bytes;
             for (manifest, _) in &task.manifests {
                 self.busy.remove(&manifest.path);
@@ -1582,7 +1587,9 @@ impl Merger {
 impl Drop for Merger {
     /// A merger that is gone is in none of the figures it shared with the
     /// others of its process: a merge of old files it left under way is
-    /// no longer counted, as nothing is left to say when it ends.
+    /// no longer counted, as nothing is left to say when it ends. It is let
+    /// go of, for nobody can tell it to stop any more, and gives back itself
+    /// the memory it was let have ([`Memory`]).
     fn drop(&mut self) {
         let metrics = self.metrics.clone();
         let gauges = [
@@ -1600,7 +1607,6 @@ impl Drop for Merger {
         for (said, gauge) in self.said.iter().zip(gauges) {
             said.set(gauge, 0);
         }
-        self.need_said.set(&self.old_need_all, 0);
         self.waiting_said.set(&self.catch_up.waiting, 0);
         self.catch_up.look(&self.metrics);
         if let Some(behind) = &self.behind {
@@ -1755,6 +1761,38 @@ async fn room_in(room: &Room) {
     let since = Instant::now();
     while !is_room(room) && since.elapsed() < ROOM_WAIT {
         tokio::time::sleep(ROOM_LOOK).await;
+    }
+}
+
+/// Whether a merge of old files or a fold that needs `need` has memory beside
+/// those that need `all` together: the first whatever it needs, and another
+/// while they need together no more than `most`.
+fn fits(all: u64, need: u64, most: u64) -> bool {
+    all == 0 || all + need <= most
+}
+
+/// The memory a merge of old files or a fold was let have, counted with what
+/// those of the process's other tables were for as long as this is there:
+/// however the merge ends, and where it does not begin.
+pub(crate) struct Memory {
+    all: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl Memory {
+    /// `bytes` of it, where they have room beside `all` ([`fits`]). The look
+    /// and the taking are one step: the tables of a process plan each on a
+    /// task of its own, and of two that looked before either took, both
+    /// had the room of one.
+    fn taken(all: &Arc<AtomicU64>, bytes: u64, most: u64) -> Option<Memory> {
+        all.try_update(Relaxed, Relaxed, |all| fits(all, bytes, most).then_some(all + bytes)).ok()?;
+        Some(Memory { all: all.clone(), bytes })
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        self.all.fetch_sub(self.bytes, Relaxed);
     }
 }
 
@@ -2503,7 +2541,6 @@ mod tests {
     /// merge has been let through and before it is begun, and the second
     /// plans meanwhile.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "fails: whether there is memory for a merge is looked at in one step and the memory taken in another, and both tables begin theirs"]
     async fn of_two_tables_that_plan_at_once_one_begins_the_merge_let_through_whatever_it_needs() {
         let places = Places::new(1, 2);
         let _held = places.old_jobs.clone().acquire_many_owned(2).await.unwrap();
@@ -2528,6 +2565,106 @@ mod tests {
         let need = merger.old_need;
         assert!(need > 0 && other.put_off.is_none_or(|put_off| put_off == need), "{need} {:?}", other.put_off);
         assert_eq!((merger.old_under_way, other.old_under_way, places.old_need()), (1, 0, need), "merges begun in each of the two tables, and what they need together where one needs {need}");
+    }
+
+    /// Whoever takes memory at the same moment, what they have together is
+    /// never more than the rule lets through: what one alone was let have
+    /// whatever it needs, or else no more than there is.
+    #[test]
+    fn what_is_taken_at_once_is_never_more_than_is_let_through() {
+        const MOST: u64 = 1000;
+        const ALONE: u64 = 5000;
+        let all = Arc::new(AtomicU64::new(0));
+        let began = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for n in 0..8u64 {
+                let (all, began) = (&all, &began);
+                scope.spawn(move || {
+                    let need = if n == 0 { ALONE } else { 100 * n };
+                    let mut left = 20_000;
+                    began.wait();
+                    while left > 0 {
+                        let Some(memory) = Memory::taken(all, need, MOST) else {
+                            std::thread::yield_now();
+                            continue;
+                        };
+                        let now = all.load(Relaxed);
+                        assert!(if n == 0 { now == ALONE } else { (need..=MOST).contains(&now) }, "{now} taken together, with {need} of it here");
+                        left -= 1;
+                        drop(memory);
+                    }
+                });
+            }
+        });
+        assert_eq!(all.load(Relaxed), 0);
+    }
+
+    /// Two, three and eight tables that plan at the same moment, each on a
+    /// thread of its own and round after round: as many merges begin as have
+    /// room together, no more memory is counted at any moment than they need,
+    /// and none once they have been given up.
+    #[test]
+    fn tables_that_plan_at_once_begin_as_many_merges_as_have_memory_together() {
+        const ROUNDS: usize = 300;
+        let of = |places: &Places, store: Store| {
+            let mut merger = Merger::new(for_due(1), store, Shape::Otel, false, Arc::new(Metrics::default()), None);
+            merger.share(places);
+            merger
+        };
+        let runtime = || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // What the one merge of each table needs is the same.
+        let need = runtime().block_on(async {
+            let (store, mut table) = due("planned-alone", 1).await;
+            let mut merger = of(&Places::new(1, 1), store);
+            merger.plan(&mut table).await;
+            merger.old_need
+        });
+        assert!(need > 0);
+        for (tables, begin) in [(2usize, 1u64), (3, 2), (8, 4)] {
+            let places = Places::new(1, 8);
+            // They wait for their places until they are given up.
+            let _held = places.old_jobs.clone().try_acquire_many_owned(8).unwrap();
+            let (barrier, begun, over) = (std::sync::Barrier::new(tables), AtomicU64::new(0), std::sync::atomic::AtomicBool::new(false));
+            let most = std::thread::scope(|scope| {
+                let watching = scope.spawn(|| {
+                    let mut most = 0;
+                    while !over.load(Relaxed) {
+                        most = places.old_need().max(most);
+                    }
+                    most
+                });
+                let threads: Vec<_> = (0..tables)
+                    .map(|n| {
+                        let (places, barrier, begun, of, runtime) = (&places, &barrier, &begun, &of, &runtime);
+                        scope.spawn(move || {
+                            runtime().block_on(async {
+                                let (store, mut table) = due(&format!("planned-at-once-{tables}-{n}"), 1).await;
+                                let mut merger = of(places, store);
+                                merger.old_budget = begin * need + need / 2;
+                                merger.leave();
+                                for round in 0..ROUNDS {
+                                    barrier.wait();
+                                    merger.plan(&mut table).await;
+                                    begun.fetch_add(merger.old_under_way as u64, Relaxed);
+                                    barrier.wait();
+                                    assert_eq!((begun.load(Relaxed), places.old_need()), (begin, begin * need), "round {round} of {tables} tables");
+                                    barrier.wait();
+                                    merger.drain_all(&mut table).await;
+                                    begun.store(0, Relaxed);
+                                    barrier.wait();
+                                    assert_eq!(places.old_need(), 0, "round {round} of {tables} tables");
+                                }
+                            })
+                        })
+                    })
+                    .collect();
+                let ended: Vec<_> = threads.into_iter().map(|thread| thread.join()).collect();
+                over.store(true, Relaxed);
+                assert!(ended.iter().all(|ended| ended.is_ok()));
+                watching.join().unwrap()
+            });
+            assert_eq!(most, begin * need, "the most that {tables} tables were counted to need at one moment");
+        }
     }
 
     /// A table that is let go says which merges it waits for, where that is
