@@ -2105,6 +2105,42 @@ impl std::fmt::Display for NotKnown {
 
 impl std::error::Error for NotKnown {}
 
+/// What a commit of rows fails with where the table bears another record of
+/// their log than the handle left there ([`Table::commits_log`]). Whose it
+/// is is not known: that of a server that was killed, whose commit was made
+/// late; that of one that runs on a copy of the log; or an older one of this
+/// very log, where the table was set back.
+#[derive(Debug)]
+pub struct NotOurs {
+    url: String,
+    version: u64,
+    log: String,
+    found: String,
+    left: Option<String>,
+    rows: u64,
+}
+
+impl std::fmt::Display for NotOurs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let of = |record: &str| {
+            let at = record.split_once('|').and_then(|(ms, _)| ms.parse::<i64>().ok()).map_or("an unknown time".to_string(), |ms| said_at(ms.saturating_mul(1_000_000)));
+            format!("one of {at} naming {} segments", crate::wal::recorded(record).len())
+        };
+        let left = self.left.as_deref().map_or("none".to_string(), of);
+        write!(
+            f,
+            "version {} of the table at {} bears another record of the log {} than the last that this server found there or wrote: {}, and not {left}. The {} rows of this commit may be in the table already and are not put in: they are in the log, and the server stops. The next start is safe, and goes by the record that is there then. If every start ends so, another server may be running on a copy of this log",
+            self.version,
+            self.url,
+            self.log,
+            of(&self.found),
+            self.rows,
+        )
+    }
+}
+
+impl std::error::Error for NotOurs {}
+
 /// Not what upkeep calls in doubt, which is a file that one version says has
 /// left the table and another names ([`crate::upkeep::Report`]).
 static COMMITS_IN_DOUBT: AtomicU64 = AtomicU64::new(0);
@@ -2376,6 +2412,9 @@ pub struct Table {
     /// For measuring: a manifest for every so many of a commit's files, see
     /// [`Table::manifest_every`].
     apart: Option<usize>,
+    /// The log whose rows this handle commits, and what the table says of it
+    /// as this handle left it, see [`Table::commits_log`].
+    own: Option<(String, Option<String>)>,
 }
 
 /// Manifests to stand in a snapshot's list where others stood, see
@@ -2629,7 +2668,7 @@ impl Table {
                 if stored != partition_fields {
                     bail!("the table at {} is not divided the way --partition {partition} divides it", store.url);
                 }
-                let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None };
+                let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None, own: None };
                 table.take_file_list().await;
                 return Ok(table);
             }
@@ -2667,7 +2706,7 @@ impl Table {
             match made.landed {
                 true => {
                     let state = TableState { version: 1, doc, manifests: Vec::new(), aggregates: None, location: made.location };
-                    let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None };
+                    let mut table = Table { store, state, options, listed: HashMap::new(), unsummed: HashMap::new(), doubted: HashSet::new(), sealed: None, list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, known: Known::at(Known::now()), kept: None, apart: None, own: None };
                     table.publish().await;
                     return Ok(table);
                 }
@@ -2690,6 +2729,35 @@ impl Table {
     /// ([`Table::append_logged`]), as of the version this handle has seen.
     pub fn logged(&self, log: &str) -> Option<String> {
         self.state.doc["properties"][format!("{LOG_PROPERTY}{log}").as_str()].as_str().map(str::to_owned)
+    }
+
+    /// This handle commits the rows of the write-ahead log `log` from here
+    /// on, and no other does. Returns what the table says of the log's
+    /// segments ([`Table::logged`]), by which the server tells those whose
+    /// rows it reads back from those whose rows are in the table.
+    ///
+    /// That holds for as long as the table says the same, or what this
+    /// handle has put in its place. Where it comes to say something else,
+    /// rows that were read back may be in the table by then: a commit of a
+    /// server that was killed can wait in the catalog's database and be made
+    /// after the next server has read the log. So a commit of rows is made
+    /// on no version that bears such a record ([`NotOurs`]): the server
+    /// stops, and its next start reads the log by what the table says then.
+    pub fn commits_log(&mut self, log: &str) -> Option<String> {
+        let said = self.logged(log);
+        self.own = Some((log.to_string(), said.clone()));
+        said
+    }
+
+    /// Whether the version this handle holds bears another record of `log`
+    /// than this handle left there: than its last commit of the log's rows
+    /// wrote, and before the first than [`Table::commits_log`] found. That
+    /// there is none says nothing: a writer whose clock is far ahead takes
+    /// one out.
+    fn not_ours(&self, log: &str, rows: u64) -> Option<NotOurs> {
+        let (_, left) = self.own.as_ref().filter(|(own, _)| own == log)?;
+        let found = self.logged(log).filter(|found| Some(found) != left.as_ref())?;
+        Some(NotOurs { url: self.store.url.clone(), version: self.state.version, log: log.to_string(), found, left: left.clone(), rows })
     }
 
     /// From now on every commit takes out of the metadata the snapshots
@@ -4038,6 +4106,16 @@ impl Table {
         self.state.aggregates.as_ref()
     }
 
+    /// A commit that bears the record of a log is made: that is what this
+    /// handle has left there.
+    fn leaves(&mut self, record: Option<(&str, &str)>) {
+        if let (Some((own, left)), Some((log, record))) = (&mut self.own, record) {
+            if own == log {
+                *left = Some(record.to_string());
+            }
+        }
+    }
+
     /// Add `files` to the table in one snapshot. Retries until it lands.
     ///
     /// `delta` is the aggregates of exactly these files. When it is given and
@@ -4063,7 +4141,9 @@ impl Table {
     /// With a log, the commit fails where its version was put, is believed
     /// made and is not the table's newest, and the newest does not bear
     /// `record`: it is not made again and nothing is taken away. The log
-    /// holds the rows, and whoever reads it again commits them.
+    /// holds the rows, and whoever reads it again commits them. So it does
+    /// where the version it is to be made on bears a record of the log that
+    /// is not this handle's ([`Table::commits_log`]).
     pub async fn append_logged(&mut self, files: &[DataFile], delta: Option<&TableAggregates>, log: Option<(&str, &str)>) -> Result<CommitOutcome> {
         let snapshot_id = new_snapshot_id();
         let tag = uuid::Uuid::now_v7().simple().to_string();
@@ -4145,6 +4225,12 @@ impl Table {
         let mut conflicts = 0u32;
         let mut aggregate_ns = 0u64;
         loop {
+            // Of every version that it is to be made on, whichever commit of
+            // this handle has met it first.
+            if let Some(not_ours) = log.and_then(|(log, _)| self.not_ours(log, rows)) {
+                discard_attempts(&self.store, snapshot_id, conflicts, &tag).await;
+                return Err(anyhow::Error::new(not_ours));
+            }
             let base = &self.state;
             let sequence_number = base.i64_field("last-sequence-number") + 1;
             let parent = base.current_snapshot().and_then(|s| s.get("snapshot-id")?.as_i64());
@@ -4287,6 +4373,7 @@ impl Table {
             };
             if landed.landed {
                 self.state = TableState { version, doc, manifests, aggregates, location: landed.location };
+                self.leaves(log);
                 self.known.set(begun);
                 for (listed, live) in &written {
                     if let Some(live) = live {
@@ -4337,6 +4424,7 @@ impl Table {
                 // built on before the look after it.
                 let (file_list_ns, file_list_bytes) = self.publish().await;
                 discard_attempts(&self.store, snapshot_id, conflicts, &tag).await;
+                self.leaves(log);
                 return Ok(CommitOutcome { version: self.state.version, snapshot_id, conflicts, aggregate_ns, aggregate_bytes, statistics_ns, statistics_bytes, metadata_bytes, list_bytes, file_list_ns, file_list_bytes });
             }
             if let (true, Some((log, _))) = (landed.behind, log) {
@@ -5267,7 +5355,7 @@ fn table_has(store: Store, version: u64) -> BoxFuture<'static, Result<bool>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn a_manifest_says_who_wrote_it() {
         let tag = uuid::Uuid::now_v7().simple().to_string();
@@ -10497,6 +10585,233 @@ mod tests {
         }
     }
 
+    /// A place for a table of a test's own, in a catalog or by its own
+    /// directory, and the same again for each who opens it.
+    fn a_place(in_catalog: bool) -> (Arc<Asked>, impl Fn() -> Store) {
+        let (store, asked) = Asked::over();
+        let catalog = in_catalog.then(crate::catalog::Catalog::memory);
+        let place = move || match &catalog {
+            Some(catalog) => store.clone().in_catalog(catalog.clone(), crate::catalog::TableName { namespace: "tests".to_string(), table: "own".to_string() }),
+            None => store.clone(),
+        };
+        (asked, place)
+    }
+
+    /// The next commit tried there has its answer lost.
+    fn loses_the_next(asked: &Asked, store: &Store, fate: Fate) -> Arc<crate::catalog::LostAnswer> {
+        match &store.pointer {
+            Some(pointer) => pointer.catalog.lose_an_answer(fate),
+            None => {
+                let answer = Arc::new(crate::catalog::LostAnswer::of(fate));
+                *asked.lost.lock().unwrap() = Some(answer.clone());
+                answer
+            }
+        }
+    }
+
+    /// A server that was killed had a commit on its way, and it is made after
+    /// the next one has asked the table what of the log it holds. That one
+    /// makes no commit of rows on a version that bears the record of it,
+    /// whichever of its commits or looks has met that version first: its
+    /// rows may be the same. It fails, takes away what it stored for its
+    /// tries, and the start after it finds the record and goes on. So it is
+    /// whether the table bore a record before or none.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn no_rows_are_put_in_a_version_that_bears_another_record_of_their_log() {
+        let record = |ids: &str| format!("{}|0/1:{ids}", now_ms());
+        for in_catalog in [true, false] {
+            for before in [None, Some(record("1"))] {
+                for met in ["by the commit itself", "after an answer was lost", "by a look", "by a merge", "by a drop", "by a gathering", "by an expiry"] {
+                    let case = format!("met {met}, in a catalog {in_catalog}, a record before: {}", before.is_some());
+                    let (asked, place) = a_place(in_catalog);
+                    let mut killed = Table::open_or_create(place(), TableOptions::default()).await.unwrap();
+                    for n in 1..=2 {
+                        let log = before.as_ref().map(|record| ("one", record.as_str()));
+                        killed.append_logged(&[there(&place(), &format!("f{n}"), n).await], Some(&delta(n, "api")), log).await.unwrap();
+                    }
+                    let mut server = Table::open(place(), TableOptions::default()).await.unwrap().unwrap();
+                    assert_eq!(server.commits_log("one"), before, "{case}");
+                    let first = first_two(&mut server).await;
+                    let mut holds: BTreeMap<String, u64> = [("f1", 10), ("f2", 20), ("f3", 30)].map(|(name, rows)| (name.to_string(), rows)).into();
+                    let (late, mine) = (record("2"), record("2,3"));
+                    let (landed, again) = (there(&place(), "f3", 3).await, there(&place(), "f3-again", 3).await);
+                    let told = if met == "after an answer was lost" {
+                        let answer = loses_the_next(&asked, &place(), Fate::NotDone);
+                        let (files, counted) = ([again], delta(3, "api"));
+                        let lands = async {
+                            answer.done().await;
+                            killed.append_logged(&[landed], Some(&delta(3, "api")), Some(("one", &late))).await.unwrap();
+                            answer.over();
+                        };
+                        tokio::join!(server.append_logged(&files, Some(&counted), Some(("one", &mine))), lands).0
+                    } else {
+                        killed.append_logged(&[landed], Some(&delta(3, "api")), Some(("one", &late))).await.unwrap();
+                        match met {
+                            "by a look" => assert!(server.refresh().await.unwrap()),
+                            "by a merge" => {
+                                server.replace(&first, &[there(&place(), "merged", 3).await]).await.unwrap();
+                                holds = [("merged", 30), ("f3", 30)].map(|(name, rows)| (name.to_string(), rows)).into();
+                            }
+                            "by a drop" => {
+                                server.drop_files(&first).await.unwrap();
+                                holds = [("f3".to_string(), 30)].into();
+                            }
+                            "by a gathering" => drop(server.regather(&[first[0].0.clone(), first[1].0.clone()], 10, &|_| false).await.unwrap().unwrap()),
+                            "by an expiry" => {
+                                clock_past(&server);
+                                assert!(server.expire(now_ms()).await.unwrap().is_some());
+                            }
+                            _ => {}
+                        }
+                        let there = asked.names().await;
+                        let told = server.append_logged(&[again], Some(&delta(3, "api")), Some(("one", &mine))).await;
+                        // What is left in the store for upkeep is the
+                        // manifest of the commit, which its tries shared.
+                        let since: Vec<String> = asked.names().await.into_iter().filter(|name| !there.contains(name)).collect();
+                        assert!(since.len() == 1 && since[0].ends_with("-m0.avro"), "{case}: {since:?}");
+                        told
+                    };
+                    let err = told.map(|outcome| outcome.version).expect_err(&case);
+                    let said = format!("{err:#}");
+                    assert!(err.is::<NotOurs>(), "{case}: {said}");
+                    let left = if before.is_some() { ", and not one of 20" } else { ", and not none. The 30 rows" };
+                    assert!(said.contains("bears another record of the log one than the last that this server found there or wrote: one of 20") && said.contains(left) && said.contains("naming 1 segments"), "{case}: {said}");
+
+                    // The next start knows the commit, and goes on.
+                    let mut next = Table::open(place(), TableOptions::default()).await.unwrap().unwrap();
+                    assert_eq!(next.commits_log("one"), Some(late), "{case}");
+                    next.append_logged(&[there(&place(), "f4", 4).await], Some(&delta(4, "api")), Some(("one", &record("3")))).await.unwrap();
+                    holds.insert("f4".to_string(), 40);
+                    let mut end = Lost { store: place(), asked, other: next, told: String::new(), made: true, in_doubt: false, left: Vec::new(), holds };
+                    assert_eq!((end.wrong().await, end.upkept().await), Default::default(), "{case}");
+                }
+            }
+        }
+    }
+
+    /// What `who` does to the table at `store` that is no commit of the log
+    /// "one", and what the table holds after it.
+    async fn does(who: &mut Table, store: &Store, what: &str, round: usize, holds: &mut BTreeMap<String, u64>) {
+        who.refresh().await.unwrap();
+        let groups = who.list_files().await.unwrap();
+        let all: Vec<_> = who.manifests().to_vec().into_iter().zip(groups).filter(|(_, files)| !files.is_empty()).map(|(manifest, files)| (manifest, files.as_ref().clone())).take(2).collect();
+        let rows = all.iter().flat_map(|(_, files)| files).map(|file| file.rows).sum::<u64>();
+        let mut take = |of: &[(ManifestRef, Vec<LiveFile>)]| {
+            for file in of.iter().flat_map(|(_, files)| files) {
+                holds.remove(file.path.rsplit('/').next().unwrap().trim_end_matches(".parquet")).expect("a file the table holds");
+            }
+        };
+        let name = format!("other{round}");
+        match what {
+            "rows" => {
+                who.append(&[there(store, &name, 2).await], Some(&delta(2, "web"))).await.unwrap();
+                holds.insert(name, 20);
+            }
+            "rows of its own log" => {
+                let record = format!("{}|0/7:{round}", now_ms());
+                who.append_logged(&[there(store, &name, 3).await], Some(&delta(3, "web")), Some(("two", &record))).await.unwrap();
+                holds.insert(name, 30);
+            }
+            "a merge" => {
+                take(&all);
+                who.replace(&all, &[there(store, &name, rows / 10).await]).await.unwrap();
+                holds.insert(name, rows);
+            }
+            // What a fold puts in: several files in the place of several.
+            "a fold" => {
+                take(&all);
+                let (one, rest) = (format!("{name}-one"), rows / 10 - 1);
+                who.replace(&all, &[there(store, &one, 1).await, there(store, &name, rest).await]).await.unwrap();
+                holds.extend([(one, 10), (name, 10 * rest)]);
+            }
+            "a gathering" => drop(who.regather(&all.iter().map(|(manifest, _)| manifest.clone()).collect::<Vec<_>>(), 10, &|_| false).await.unwrap().unwrap()),
+            "a drop" => {
+                take(&all[..1]);
+                who.drop_files(&all[..1]).await.unwrap();
+            }
+            "an expiry" => {
+                clock_past(who);
+                assert!(who.expire(now_ms()).await.unwrap().is_some());
+            }
+            "a property" => assert!(who.set_retention(Retention::For(Duration::from_secs(3600 + round as u64))).await.unwrap()),
+            "a hand over" => assert!(who.keep_as("a", Duration::from_secs(60)).await.unwrap() && who.let_go("a").await.unwrap()),
+            "upkeep" => look(who, Duration::ZERO, None).await.1.unwrap(),
+            _ => assert_eq!(what, "nothing"),
+        }
+    }
+
+    /// Whatever other writers and the server itself do to a table between its
+    /// commits of rows, the record of its log stays its own, or leaves the
+    /// table, and no commit fails for it. So it is while an answer to it is
+    /// lost, and after a start.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_server_whose_logs_record_is_its_own_goes_on_whatever_others_do() {
+        for in_catalog in [true, false] {
+            let (asked, place) = a_place(in_catalog);
+            let mut server = Table::open_or_create(place(), TableOptions::default()).await.unwrap();
+            assert_eq!(server.commits_log("one"), None);
+            let mut other = Table::open(place(), TableOptions::default()).await.unwrap().unwrap();
+            assert_eq!(other.commits_log("two"), None);
+            let mut holds: BTreeMap<String, u64> = BTreeMap::new();
+            let mut last = None;
+            let mut round = 0;
+            for who in ["another", "itself", "another, and then it starts", "another, after it started", "another, and its answer is lost", "another, and its commit never came"] {
+                for what in ["nothing", "rows", "rows of its own log", "a merge", "a fold", "a gathering", "a drop", "an expiry", "a property", "a hand over", "upkeep", "rows of its own log, by a clock far ahead"] {
+                    let case = format!("{what} by {who}, in a catalog {in_catalog}");
+                    let ahead = what.ends_with("far ahead");
+                    let what = what.split(',').next().unwrap();
+                    if (what, who) == ("rows of its own log", "itself") {
+                        continue;
+                    }
+                    round += 1;
+                    // The record that is so old that the other takes it out
+                    // is that of the commit before.
+                    let old = |ahead: bool| format!("{}|0/1:{round}", now_ms() - if ahead { LOG_RECORD_KEEP_MS + 60_000 } else { 0 });
+                    if ahead {
+                        let record = old(true);
+                        server.append_logged(&[there(&place(), &format!("old{round}"), 1).await], Some(&delta(1, "api")), Some(("one", &record))).await.unwrap_or_else(|err| panic!("{case}: {err:#}"));
+                        holds.insert(format!("old{round}"), 10);
+                        last = Some(record);
+                    }
+                    if who.ends_with("after it started") {
+                        server = Table::open(place(), TableOptions::default()).await.unwrap().unwrap();
+                        assert_eq!(server.commits_log("one"), last, "{case}");
+                    }
+                    let (file, counted, record) = (there(&place(), &format!("own{round}"), 1).await, delta(1, "api"), old(false));
+                    let told = if who.contains("its answer") || who.contains("its commit") {
+                        let answer = loses_the_next(&asked, &place(), if who.contains("never") { Fate::NotDone } else { Fate::Done });
+                        let meanwhile = async {
+                            answer.done().await;
+                            if !who.contains("never") {
+                                holds.insert(format!("own{round}"), 10);
+                            }
+                            does(&mut other, &place(), what, round, &mut holds).await;
+                            answer.over();
+                        };
+                        let files = [file];
+                        let told = tokio::join!(server.append_logged(&files, Some(&counted), Some(("one", &record))), meanwhile).0;
+                        if who.contains("never") {
+                            holds.insert(format!("own{round}"), 10);
+                        }
+                        told
+                    } else {
+                        does(if who == "itself" { &mut server } else { &mut other }, &place(), what, round, &mut holds).await;
+                        if who.ends_with("it starts") {
+                            server = Table::open(place(), TableOptions::default()).await.unwrap().unwrap();
+                            assert_eq!(server.commits_log("one"), last.filter(|_| !ahead), "{case}");
+                        }
+                        holds.insert(format!("own{round}"), 10);
+                        server.append_logged(&[file], Some(&counted), Some(("one", &record))).await
+                    };
+                    told.unwrap_or_else(|err| panic!("{case}: {err:#}"));
+                    last = Some(record);
+                    let end = Lost { store: place(), asked: asked.clone(), other: Table::open(place(), TableOptions::default()).await.unwrap().unwrap(), told: String::new(), made: true, in_doubt: false, left: Vec::new(), holds: holds.clone() };
+                    assert_eq!(end.wrong().await, Vec::<String>::new(), "{case}");
+                }
+            }
+        }
+    }
+
     /// Where the catalog could not be asked where the table is, nothing was
     /// sent for the commit: it was not made, whatever has become of the
     /// table since, and is made then.
@@ -10764,6 +11079,7 @@ mod tests {
         let catalog = crate::catalog::Catalog::memory();
         let place = || store.clone().in_catalog(catalog.clone(), crate::catalog::TableName { namespace: "tests".to_string(), table: "asked".to_string() });
         let mut table = Table::open_or_create(place(), TableOptions::default()).await.unwrap();
+        assert_eq!(table.commits_log("one"), None);
         let mut other = Table::open(place(), TableOptions::default()).await.unwrap().unwrap();
         let of = |name: &str, n: u64| DataFile { path: store.url_for(&format!("data/{name}.parquet")), ..file(n) };
         let mut all = Vec::new();
@@ -10804,26 +11120,38 @@ mod tests {
     /// A way to a database that is cut when a test says so: what a client
     /// sends goes through, and so does what it is answered, until the
     /// answer that says that one row was changed.
-    struct Way {
-        url: String,
+    pub(crate) struct Way {
+        pub(crate) url: String,
         cuts: Arc<std::sync::atomic::AtomicBool>,
         /// That answer has come and gone no further, and the connection is
         /// closed on both sides once the test has said so.
         cut: Arc<crate::catalog::LostAnswer>,
-        /// Closes the connections there are, on both sides, at once.
+        /// Closes a connection there is, on both sides, at once.
         close: Arc<tokio::sync::Notify>,
+        /// It takes no more connections.
+        shut: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl Way {
-        async fn to(url: &str) -> Way {
+        /// Every connection is closed on both sides, as the kernel closes a
+        /// killed program's, and none is taken from here on.
+        pub(crate) fn shut(&self) {
+            self.shut.store(true, Relaxed);
+            self.close.notify_waiters();
+        }
+
+        pub(crate) async fn to(url: &str) -> Way {
             let (who, place) = url.split_once('@').expect("who asks");
             let (at, database) = place.split_once('/').expect("a database");
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let way = Way { url: format!("{who}@{}/{database}", listener.local_addr().unwrap()), cuts: Arc::default(), cut: Arc::default(), close: Arc::default() };
-            let (at, cuts, cut, close) = (at.to_string(), way.cuts.clone(), way.cut.clone(), way.close.clone());
+            let way = Way { url: format!("{who}@{}/{database}", listener.local_addr().unwrap()), cuts: Arc::default(), cut: Arc::default(), close: Arc::default(), shut: Arc::default() };
+            let (at, cuts, cut, close, shut) = (at.to_string(), way.cuts.clone(), way.cut.clone(), way.close.clone(), way.shut.clone());
             tokio::spawn(async move {
                 loop {
                     let (client, _) = listener.accept().await.unwrap();
+                    if shut.load(Relaxed) {
+                        continue;
+                    }
                     let database = tokio::net::TcpStream::connect(&at).await.unwrap();
                     let (between, close) = (Self::between(client, database, cuts.clone(), cut.clone()), close.clone());
                     tokio::spawn(async move {
@@ -10976,7 +11304,7 @@ mod tests {
     }
 
     /// A session of the database at `url`, for a test's own questions.
-    async fn session(url: &str) -> tokio_postgres::Client {
+    pub(crate) async fn session(url: &str) -> tokio_postgres::Client {
         let (session, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
         session
@@ -11346,5 +11674,224 @@ mod tests {
         // Each of the ways was gone many times; that a commit is not known
         // comes of upkeep alone here, which retired the versions since.
         assert!(asked.is_some() || came.iter().all(|(&what, &times)| times > if what == "not known" { 30 } else { 100 }), "{came:?}");
+    }
+
+    /// A server with a log that is killed and started again: see
+    /// [`servers_killed_by_chance`].
+    struct Restarted {
+        log: &'static str,
+        /// The segments in its log, by their numbers.
+        segments: Vec<u64>,
+        table: Table,
+        /// The record it found when it started, or that of its last commit.
+        own: Option<String>,
+        /// Those of the commits of servers that were killed on this log.
+        out: Vec<String>,
+    }
+
+    impl Restarted {
+        /// A start on the log: the segments the table says it has are let go
+        /// of, and the others' rows are to be committed.
+        async fn start(log: &'static str, store: Store, segments: Vec<u64>, out: Vec<String>) -> Restarted {
+            let mut table = Table::open(store, TableOptions::default()).await.unwrap().unwrap();
+            let own = table.commits_log(log);
+            let there = own.as_deref().map(crate::wal::recorded).unwrap_or_default();
+            Restarted { log, segments: segments.into_iter().filter(|&id| !there.contains(&(0, 1, id))).collect(), table, own, out }
+        }
+    }
+
+    /// Two servers with logs of their own on one table that take rows,
+    /// commit them, are stopped, and are killed with a commit out that was
+    /// made, never came or is made later, and a third writer that merges,
+    /// drops, gathers, takes old versions out and commits rows of a log of
+    /// its own, all drawn from `seed`: what was done, and what is wrong.
+    async fn servers_killed_by_chance(seed: u64) -> (Vec<String>, Vec<String>) {
+        let (store, asked) = Asked::over();
+        let catalog = crate::catalog::Catalog::memory();
+        let place = || store.clone().in_catalog(catalog.clone(), crate::catalog::TableName { namespace: "tests".to_string(), table: "starts".to_string() });
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut draw = move |of: usize| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            ((state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 16) % of as u64) as usize
+        };
+        for _ in 0..4 {
+            draw(1);
+        }
+        let mut other = Table::open_or_create(place(), TableOptions::default()).await.unwrap();
+        other.keep_snapshots_for((draw(2) == 0).then_some(Duration::ZERO));
+        let mut servers = Vec::new();
+        for log in ["one", "two"] {
+            servers.push(Restarted::start(log, place(), Vec::new(), Vec::new()).await);
+        }
+        let (mut said, mut wrong) = (Vec::new(), Vec::new());
+        // Whose rows each file holds, a log's segment or a commit of the
+        // third's; those acknowledged; and those that were dropped.
+        let mut holds: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut taken: Vec<String> = Vec::new();
+        let mut dropped: Vec<String> = Vec::new();
+        let rounds = 30;
+        for round in 0..rounds + 8 {
+            // At the end each server is started and commits what it has, and
+            // once more where it stopped.
+            let ending = round >= rounds;
+            let what = if ending { ["start", "commit"][(round - rounds) / 2 % 2] } else { ["take", "take", "commit", "commit", "kill", "kill", "start", "other", "other", "other"][draw(10)] };
+            let n = if ending { round % 2 } else { draw(2) };
+            if what == "other" {
+                other.refresh().await.unwrap();
+                let groups = other.list_files().await.unwrap();
+                let all: Vec<_> = other.manifests().to_vec().into_iter().zip(groups).filter(|(_, files)| !files.is_empty()).map(|(manifest, files)| (manifest, files.as_ref().clone())).collect();
+                let name = format!("c{}", holds.len());
+                let kind = ["merge", "merge", "drop", "gather", "upkeep", "rows"][draw(6)];
+                let from = draw(all.len().max(1));
+                let some: Vec<_> = all.into_iter().skip(from).take(if kind == "drop" { 1 } else { 2 + draw(3) }).collect();
+                let files: Vec<&LiveFile> = some.iter().flat_map(|(_, files)| files).collect();
+                let of: Vec<String> = files.iter().flat_map(|file| holds[file.path.rsplit('/').next().unwrap().trim_end_matches(".parquet")].clone()).collect();
+                said.push(format!("the third, {kind} of {of:?}"));
+                let done = match kind {
+                    "rows" => {
+                        let file = there(&place(), &name, 2).await;
+                        taken.push(name.clone());
+                        holds.insert(name.clone(), vec![name]);
+                        other.append_logged(&[file], Some(&delta(2, "web")), Some(("three", &format!("{}|0/1:{round}", now_ms())))).await.map(|_| ())
+                    }
+                    "upkeep" => look(&mut other, Duration::ZERO, None).await.1,
+                    _ if some.is_empty() => Ok(()),
+                    "merge" => {
+                        let merged = there(&place(), &name, files.iter().map(|file| file.rows).sum::<u64>() / 10).await;
+                        holds.insert(name, of);
+                        other.replace(&some, &[merged]).await.map(|_| ())
+                    }
+                    "gather" => other.regather(&some.iter().map(|(manifest, _)| manifest.clone()).collect::<Vec<_>>(), 10, &|_| false).await.map(|_| ()),
+                    _ => {
+                        dropped.extend(of);
+                        other.drop_files(&some).await.map(|_| ())
+                    }
+                };
+                if let Err(err) = done {
+                    wrong.push(format!("round {round}, {kind}: {err:#}"));
+                }
+                continue;
+            }
+            let server = &mut servers[n];
+            let who = format!("server {}", server.log);
+            if what == "take" {
+                let id = taken.len() as u64;
+                taken.push(format!("{} {id}", server.log));
+                server.segments.push(id);
+                said.push(format!("{who} takes {id}"));
+                continue;
+            }
+            let mut again = what == "start";
+            if !again {
+                if server.segments.is_empty() {
+                    continue;
+                }
+                let name = format!("c{}", holds.len());
+                let rows = server.segments.len() as u64;
+                let file = [there(&place(), &name, rows).await];
+                holds.insert(name, server.segments.iter().map(|id| format!("{} {id}", server.log)).collect());
+                let record = crate::wal::record(now_ms() as u64, server.segments.iter().map(|id| std::path::PathBuf::from(format!("shard-00/0000000000001-{id:08}.wal"))));
+                let counted = delta(rows, "api");
+                let fate = match what {
+                    "kill" => Some([Fate::Done, Fate::NotDone, Fate::Late, Fate::Late, Fate::Queued][draw(5)]),
+                    _ if ending => None,
+                    _ => [None, None, Some(Fate::Done), Some(Fate::NotDone), Some(Fate::Late)][draw(5)],
+                };
+                said.push(format!("{who} commits {:?} on version {}, {fate:?}, killed: {}", server.segments, server.table.version(), what == "kill"));
+                let answer = fate.map(|fate| catalog.lose_an_answer(fate));
+                let told = {
+                    let mut commit = std::pin::pin!(server.table.append_logged(&file, Some(&counted), Some((server.log, &record))));
+                    match &answer {
+                        None => Some(commit.await),
+                        Some(answer) => tokio::select! {
+                            biased;
+                            told = &mut commit => Some(told),
+                            () = answer.done(), if what == "kill" => None,
+                            // Another's rows meanwhile, half the time.
+                            () = async {
+                                answer.done().await;
+                                if draw(2) == 0 {
+                                    let name = format!("c{}", holds.len());
+                                    taken.push(name.clone());
+                                    holds.insert(name.clone(), vec![name.clone()]);
+                                    other.append(&[there(&place(), &name, 1).await], Some(&delta(1, "web"))).await.unwrap();
+                                }
+                                answer.over();
+                                std::future::pending::<()>().await;
+                            }, if what != "kill" => unreachable!(),
+                        },
+                    }
+                };
+                catalog.lose_none();
+                match told {
+                    // A server may be killed as well before it has let go of
+                    // what it committed.
+                    Some(Ok(_)) => {
+                        server.own = Some(record);
+                        match draw(4) {
+                            0 => again = true,
+                            _ => server.segments.clear(),
+                        }
+                        said.push(format!("{who}: made, as of version {}", server.table.version()));
+                    }
+                    Some(Err(err)) if err.is::<NotOurs>() => {
+                        let there = server.table.logged(server.log);
+                        said.push(format!("{who} stops: {err:#}"));
+                        if there == server.own || !there.as_ref().is_some_and(|there| server.out.contains(there)) {
+                            wrong.push(format!("round {round}: {who} stopped by {there:?}, which no server killed before it left: {:?}; its own is {:?}", server.out, server.own));
+                        }
+                        again = true;
+                    }
+                    Some(Err(err)) => wrong.push(format!("round {round}, {who}: {err:#}")),
+                    None => {
+                        said.push(format!("{who} is killed"));
+                        server.out.push(record);
+                        again = true;
+                    }
+                }
+            }
+            if again {
+                *server = Restarted::start(server.log, place(), std::mem::take(&mut server.segments), std::mem::take(&mut server.out)).await;
+                said.push(format!("{who} starts at version {} with {:?} to commit", server.table.version(), server.segments));
+            }
+        }
+        // Every row that was acknowledged is there once, or was dropped.
+        let newest = read_snapshot_from_manifests(&place(), Shape::Otel).await.unwrap().unwrap();
+        let files: BTreeMap<String, u64> = newest.files.iter().map(|file| (file.path.rsplit('/').next().unwrap().trim_end_matches(".parquet").to_string(), file.rows)).collect();
+        let mut times: BTreeMap<&String, usize> = taken.iter().map(|name| (name, 0)).collect();
+        for name in files.keys().flat_map(|name| &holds[name]).chain(&dropped) {
+            *times.get_mut(name).unwrap() += 1;
+        }
+        wrong.extend(times.iter().filter(|&(_, &times)| times != 1).map(|(name, times)| format!("the rows of {name} are in the table {times} times")));
+        wrong.extend(servers.iter().filter(|server| !server.segments.is_empty()).map(|server| format!("{} still has {:?}", server.log, server.segments)));
+        let mut end = Lost { store: place(), asked, other, told: String::new(), made: true, in_doubt: false, left: Vec::new(), holds: files };
+        wrong.extend(end.wrong().await);
+        wrong.extend(end.upkept().await);
+        (said, wrong)
+    }
+
+    /// Servers that are killed and started again as chance has it leave each
+    /// row they acknowledged in the table once, whatever becomes of the
+    /// commits they were killed with; and none stops but by a commit of one
+    /// that was killed before it on the same log. Other schedules than these
+    /// are tried where `SIGLAKE_TEST_SEEDS` names them.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn servers_that_are_killed_by_chance_put_each_row_in_the_table_once() {
+        let mut came: BTreeMap<&str, usize> = BTreeMap::new();
+        let asked = std::env::var("SIGLAKE_TEST_SEEDS").ok().map(|seeds| {
+            let (from, to) = seeds.split_once("..").expect("two numbers");
+            from.parse::<u64>().unwrap()..to.parse::<u64>().unwrap()
+        });
+        for seed in asked.clone().unwrap_or(0..300) {
+            let (said, wrong) = servers_killed_by_chance(seed).await;
+            assert!(wrong.is_empty(), "seed {seed}:\n{}\nwrong:\n{}", said.join("\n"), wrong.join("\n"));
+            for what in ["Some(Done), killed: true", "Some(NotDone), killed: true", "Some(Late), killed: true", "Some(Queued), killed: true", "Some(Done), killed: false", "Some(NotDone), killed: false", "Some(Late), killed: false", ": made", " stops: "] {
+                *came.entry(what).or_default() += said.iter().filter(|said| said.contains(what)).count();
+            }
+        }
+        eprintln!("{came:?}");
+        assert!(asked.is_some() || came.values().all(|&times| times > 100), "{came:?}");
     }
 }

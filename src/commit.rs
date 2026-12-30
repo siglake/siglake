@@ -207,8 +207,10 @@ pub fn spawn_committer(
         }
         _ => None,
     };
-    let logged = match (&table, &cfg.log) {
-        (Some(table), Some(log)) => table.logged(log),
+    // What the log is read back by is what each commit of rows then holds
+    // the table to.
+    let logged = match (&mut table, &cfg.log) {
+        (Some(table), Some(log)) => table.commits_log(log),
         _ => None,
     };
     let task = rt.spawn(async move {
@@ -514,10 +516,13 @@ pub fn spawn_committer(
                         known = false;
                     }
                     Err(err) => {
-                        // The table cannot be advanced. Stop loudly: the
-                        // files are in the store and the WAL still holds
-                        // their rows, so a restart loses nothing.
+                        // The table cannot be advanced, or bears what is not
+                        // this server's. Stop loudly: the files are in the
+                        // store and the WAL still holds their rows, so a
+                        // restart loses nothing.
                         eprintln!("commit failed: {err:#}");
+                        #[cfg(test)]
+                        tests::stopped(&store.url, &err).await;
                         std::process::abort();
                     }
                 }
@@ -612,8 +617,19 @@ pub fn spawn_committer(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The servers that stopped with a commit that failed, each by where its
+    /// table is and with what it said.
+    pub(crate) static STOPPED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+    /// In the place of the end of the process, which is every test's: from
+    /// here on this committer does nothing more.
+    pub(super) async fn stopped(url: &str, err: &anyhow::Error) {
+        STOPPED.lock().unwrap().push((url.to_string(), format!("{err:#}")));
+        std::future::pending().await
+    }
 
     #[test]
     fn a_batch_is_committed_when_all_its_files_have_arrived() {

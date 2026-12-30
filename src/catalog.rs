@@ -213,9 +213,9 @@ pub struct Catalog {
     silent: Mutex<Option<std::time::Instant>>,
     #[cfg(test)]
     lost: Mutex<Option<Arc<LostAnswer>>>,
-    /// A swap that waits in the database, see [`Fate::Late`].
+    /// Swaps that wait in the database, see [`Fate::Late`].
     #[cfg(test)]
-    late: Mutex<Option<(TableName, Option<String>, String)>>,
+    late: Mutex<Vec<(TableName, Option<String>, String)>>,
     /// How often it was asked where a table is, and for a swap.
     #[cfg(test)]
     pub(crate) asked: std::sync::atomic::AtomicU64,
@@ -233,6 +233,9 @@ pub(crate) enum Fate {
     /// It waits there, as behind another's lock, and is done right before
     /// the next that anybody asks for.
     Late,
+    /// It waits there as well, and behind those that wait already: none of
+    /// them is done for it.
+    Queued,
     /// It was never sent: the question of where the table is, which comes
     /// before it, did not come to the catalog. So many questions are
     /// answered first.
@@ -505,6 +508,13 @@ impl Catalog {
         let answer = Arc::new(LostAnswer::of(fate));
         *self.lost.lock().expect("the answer to lose") = Some(answer.clone());
         answer
+    }
+
+    /// Of the swaps that wait in the database the last is done first: which
+    /// is next where the first has gone is the database's to say.
+    #[cfg(test)]
+    pub(crate) fn turn_the_queue(&self) {
+        self.late.lock().expect("the late swaps").reverse();
     }
 
     /// No answer is lost that was to be and has not been.
@@ -994,16 +1004,18 @@ impl Pointer {
     pub async fn swap(&self, expected: Option<&str>, next: &str) -> Result<bool> {
         #[cfg(test)]
         {
-            let late = self.catalog.late.lock().expect("the late swap").take();
-            if let Some((table, expected, next)) = late {
-                self.catalog.swap(&table, expected.as_deref(), &next).await?;
-            }
             let lost = self.catalog.lost.lock().expect("the answer to lose").take_if(|answer| !matches!(answer.fate, Fate::NotAsked(_)));
+            if lost.as_ref().is_none_or(|answer| answer.fate != Fate::Queued) {
+                let late = std::mem::take(&mut *self.catalog.late.lock().expect("the late swaps"));
+                for (table, expected, next) in late {
+                    self.catalog.swap(&table, expected.as_deref(), &next).await?;
+                }
+            }
             if let Some(answer) = lost {
                 match answer.fate {
                     Fate::Done => drop(self.catalog.swap(&self.table, expected, next).await?),
                     Fate::NotDone | Fate::NotAsked(_) => {}
-                    Fate::Late => *self.catalog.late.lock().expect("the late swap") = Some((self.table.clone(), expected.map(str::to_owned), next.to_owned())),
+                    Fate::Late | Fate::Queued => self.catalog.late.lock().expect("the late swaps").push((self.table.clone(), expected.map(str::to_owned), next.to_owned())),
                 }
                 return Err(anyhow::Error::new(answer.instead().await));
             }

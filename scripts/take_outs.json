@@ -3420,5 +3420,87 @@
       "                if known || rows > 0 {",
       "                    merger.keep(&mut batch);"
     ]
+  },
+  {
+    "name": "rows-are-put-in-a-version-that-bears-another-record-of-their-log",
+    "file": "src/iceberg.rs",
+    "by": "core: no_rows_are_put_in_a_version_that_bears_another_record servers_that_are_killed_by_chance a_commit_that_outlives_its_server of_commits_that_outlive_two_servers a_server_whose_table_was_set_back of_two_servers_on_copies a_commit_that_waits_in_the_database_when_its_server_is_killed",
+    "old": "            if let Some(not_ours) = log.and_then(|(log, _)| self.not_ours(log, rows)) {",
+    "new": "            if let Some(not_ours) = log.and_then(|(log, _)| self.not_ours(log, rows)).filter(|_| false) {"
+  },
+  {
+    "name": "a-logs-record-is-looked-at-before-the-first-try-alone",
+    "file": "src/iceberg.rs",
+    "by": "core: no_rows_are_put_in_a_version_that_bears_another_record servers_that_are_killed_by_chance a_commit_that_outlives_its_server of_commits_that_outlive_two_servers",
+    "old": "            if let Some(not_ours) = log.and_then(|(log, _)| self.not_ours(log, rows)) {",
+    "new": "            if let Some(not_ours) = log.and_then(|(log, _)| self.not_ours(log, rows)).filter(|_| conflicts == 0) {"
+  },
+  {
+    "name": "a-logs-record-is-looked-at-after-a-lost-turn-alone",
+    "file": "src/iceberg.rs",
+    "by": "core: no_rows_are_put_in_a_version_that_bears_another_record",
+    "old": "            if let Some(not_ours) = log.and_then(|(log, _)| self.not_ours(log, rows)) {",
+    "new": "            if let Some(not_ours) = log.and_then(|(log, _)| self.not_ours(log, rows)).filter(|_| conflicts > 0) {"
+  },
+  {
+    "name": "a-server-does-not-hold-the-table-to-the-record-it-read-its-log-by",
+    "file": "src/commit.rs",
+    "by": "core: a_commit_that_outlives_its_server of_commits_that_outlive_two_servers a_server_whose_table_was_set_back of_two_servers_on_copies a_commit_that_waits_in_the_database_when_its_server_is_killed",
+    "old": "        (Some(table), Some(log)) => table.commits_log(log),",
+    "new": "        (Some(table), Some(log)) => table.logged(log),"
+  },
+  {
+    "name": "the-record-a-start-finds-is-not-its-own",
+    "file": "src/iceberg.rs",
+    "by": "core: a_server_whose_logs_record_is_its_own_goes_on servers_that_are_killed_by_chance a_server_killed_with_a_commit_out",
+    "old": "        self.own = Some((log.to_string(), said.clone()));",
+    "new": "        self.own = Some((log.to_string(), None));"
+  },
+  {
+    "name": "the-record-of-a-commit-that-landed-is-not-the-servers-own",
+    "file": "src/iceberg.rs",
+    "by": "core: a_server_whose_logs_record_is_its_own_goes_on servers_that_are_killed_by_chance a_server_killed_with_a_commit_out servers_with_logs_of_their_own",
+    "old": [
+      "                self.leaves(log);",
+      "                self.known.set(begun);"
+    ],
+    "new": "                self.known.set(begun);"
+  },
+  {
+    "name": "the-record-of-a-commit-whose-answer-was-lost-is-not-the-servers-own",
+    "file": "src/iceberg.rs",
+    "by": "core: a_server_whose_logs_record_is_its_own_goes_on servers_that_are_killed_by_chance",
+    "old": [
+      "                self.leaves(log);",
+      "                return Ok(CommitOutcome {"
+    ],
+    "new": "                return Ok(CommitOutcome {"
+  },
+  {
+    "name": "the-record-of-a-commit-that-was-not-made-is-the-servers-own",
+    "file": "src/iceberg.rs",
+    "by": "core: a_server_whose_logs_record_is_its_own_goes_on servers_that_are_killed_by_chance",
+    "old": "            if let (true, Some((log, _))) = (landed.behind, log) {",
+    "new": [
+      "            self.leaves(log);",
+      "            if let (true, Some((log, _))) = (landed.behind, log) {"
+    ]
+  },
+  {
+    "name": "a-record-that-was-taken-out-is-taken-for-anothers",
+    "file": "src/iceberg.rs",
+    "by": "core: a_server_whose_logs_record_is_its_own_goes_on",
+    "old": "        let found = self.logged(log).filter(|found| Some(found) != left.as_ref())?;",
+    "new": "        let found = self.logged(log).or_else(|| left.is_some().then(String::new)).filter(|found| Some(found) != left.as_ref())?;"
+  },
+  {
+    "name": "what-the-tries-of-a-commit-stored-stays-where-the-server-stops",
+    "file": "src/iceberg.rs",
+    "by": "core: no_rows_are_put_in_a_version_that_bears_another_record",
+    "old": [
+      "                discard_attempts(&self.store, snapshot_id, conflicts, &tag).await;",
+      "                return Err(anyhow::Error::new(not_ours));"
+    ],
+    "new": "                return Err(anyhow::Error::new(not_ours));"
   }
 ]
