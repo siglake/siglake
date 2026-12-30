@@ -255,9 +255,12 @@
   read`), and made the table anew when it was started again. By the code a
   server with `--new-tables` makes it too when a request names the table, and so
   do `siglake create-table` and `siglake create-workspace`. A compactor makes no
-  table, by the code, but its upkeep deletes as a server's does once the table
-  has been made, and that of one that was running before may look sooner than
-  ten minutes after.
+  table, but its upkeep deletes as a server's does once the table has been made.
+  One that was running already looks when its own next look is due, and not ten
+  minutes after the start: in a run it was told to look every 5 seconds, said
+  nothing for the minute in which the row was missing, and deleted the old data
+  files, with their indexes and manifests, two seconds after the server had made
+  the table anew.
 
   The runs, with the catalog in a Postgres and the table on a disk of the same
   machine: 15 rows were committed in three commits, the server was stopped, the
@@ -272,12 +275,14 @@
   rows, and every index, manifest and list of manifests. The young one stayed,
   in no version that the catalog knows. A table in a bucket was not tried.
 
-  Nothing that was said is a warning. The log had `iceberg table … at metadata
+  The server gave no warning. Its log had `iceberg table … at metadata
   version 1, 0 rows`, as it has a line like it for every table at every start,
   and nothing of what was deleted, which is only counted
   (`siglake_upkeep_orphans`). `siglake catalog where` named version 1. A reader
-  started then said that the table had no rows. One that had been running went
-  on saying 15 when the files were gone: what it counts proves nothing.
+  started then said that the table had no rows. One that had been running said,
+  while the row was missing, `could not look for a newer version, and looks
+  again each time: there is no table at …`: that was the only sign. It went on
+  saying 15 when the files were gone: what it counts proves nothing.
 
   To keep from it:
 
@@ -291,17 +296,25 @@
     catalog at … has no table …`. Start no server then, and make no table, until
     the row is there again.
   - **Where that is not certain, start servers and compactors with
-    `--upkeep-orphan-secs 0`**: by the code nothing is deleted then for being
-    named by no version. What failed tries have left in the store stays as well,
-    so take the setting out again afterwards. That was not tried.
+    `--upkeep-orphan-secs 0`**: nothing is deleted then for being named by no
+    version. In a run with it the table was made anew all the same, and after
+    four looks all of the old files were there. (Of a compactor that is so by
+    the code.) What failed tries have left in the store stays as well. Take the
+    setting out again only when every table has been seen to hold its rows:
+    where one was made anew, the old one's files are deleted from then on.
+  - **Do not run `siglake upkeep` with `--orphan-secs 0` there.** For that
+    command the 0 means the contrary: in a run it deleted all of the old data
+    files at once, some of them seconds old, with their indexes and manifests.
+    Without `--orphan-secs` it leaves them, by its help and the code.
   - **Where a start says `version 1, 0 rows` of a table that had rows, kill that
     server and every compactor, and start nothing on the table**: until upkeep's
-    first look the old files are all there. In a run a server was killed so, the
-    row was pointed at the old table's file by hand, and after the next start
-    the 15 rows were there again. So they were where the row was put back before
-    anything had been started. The steps are under "When the catalog's database
-    is put back" in
-    [docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back).
+    next look the old files are all there. In two runs a server was killed so,
+    the row was pointed at the old table's file by hand, the two lists of files
+    that readers go by were deleted, and after the next start the 15 rows were
+    there again. So they were where the row was put back before anything had
+    been started. The steps are in
+    [docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back),
+    under "When the catalog's database is put back".
 
   The mend, in 1.0.5: no table is made where the files of another lie.
 - **A catalog's database that is put back to an earlier state takes rows out of
@@ -312,14 +325,14 @@
   next one on it. The rows committed after that earlier version are then not in
   the table, though every request was acknowledged, and they are no longer in
   their server's log either: it lets go of rows as it commits them. Every
-  release since 1.0.0 has it, by reading; it was seen in a run of this one.
+  release since 1.0.0 has it, by reading; it was seen in runs of this one.
 
-  The run, with one server and the catalog in a Postgres: 7, 5 and 3 rows were
-  committed, one after another, and while the server ran the table's row was set
-  back by an `UPDATE` to the version with the first 7. That stands for a restore
-  or a failover: no database was restored in it or failed over. Two rows sent
-  next were acknowledged and committed on the earlier version. The table then
-  held 9 rows, and the 8 committed since the first 7 were out of it.
+  The first run, with one server and the catalog in a Postgres: 7, 5 and 3 rows
+  were committed, one after another, and while the server ran the table's row
+  was set back by an `UPDATE` to the version with the first 7. That stands for a
+  restore or a failover: no database was restored in it or failed over. Two rows
+  sent next were acknowledged and committed on the earlier version. The table
+  then held 9 rows, and the 8 committed since the first 7 were out of it.
 
   Nothing said so. The server's log had no line about it.
   `siglake_commit_conflicts` counted one more, as it does whenever another
@@ -327,12 +340,14 @@
   and the rows it found (`iceberg table … at metadata version 3, 9 rows`), which
   it compares with nothing. A reader that had been running went on answering 15,
   as it does by the code until the table has passed the version it knows, and
-  readers started since answered 9. The request of the 5 rows, sent again to the
-  same server, was answered 200 with the words that its rows are in the table
-  once, and they were not: a server knows what it took for ten to twenty minutes
+  readers started since answered 9. Nor does the version show it once the table
+  has come to the old number again: in another run the one said 15 rows and the
+  others 14, all at version 4. The request of the 5 rows, sent again to the same
+  server, was answered 200 with the words that its rows are in the table once,
+  and they were not: a server knows what it took for ten to twenty minutes
   ("Requests sent again" in
   [docs/running.md](docs/running.md#requests-sent-again)) and does not look into
-  the table for it.
+  the table for it. Started with `--remember-requests 0` it took that request.
 
   It is so silent only for a state that the table left less than some 32 to 42
   minutes ago, unless upkeep is told otherwise. The metadata of a version is
@@ -352,9 +367,22 @@
   it. Once something is committed there, the table has two lines of versions,
   and no command makes one of them. By the code the files that only the later
   versions name are deleted once they are a day older than the oldest version
-  kept, and files that both lines name 32 to 42 minutes after a merge on the
-  earlier one has replaced them. While no server, no compactor and no `siglake
-  upkeep` runs, nothing is deleted.
+  kept, and files that both lines name 32 to 42 minutes after a merge, or a
+  commit of upkeep's own, on the earlier one has replaced them. While no server,
+  no compactor and no `siglake upkeep` runs, nothing is deleted.
+
+  Where the second line has come to the old number, the row is not enough. In
+  one more run three commits of 2 rows followed on the earlier version and made
+  a second version 3, a second version 4 and a version 5. Each commit writes a
+  list of the table's files under its number, over the one that is there, and a
+  reader goes by the number alone. With the server killed and the row set to the
+  first version 4, the next start said `version 4, 15 rows`, and both readers
+  started after it answered 11, from the second version 4. Nothing said so. With
+  those lists deleted before a start, a new reader answered 15, and one started
+  after two more rows 17. A reader that had run on through it went on saying 13,
+  at version 5, beside others that said 17 at version 5. So the lists go before
+  anything is started, and **every reader is started again**: the steps in the
+  guide have both.
 
   To keep from it: give the programs a database that keeps every change it has
   answered, through a crash and through a failover, and start none of them on

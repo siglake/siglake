@@ -4921,11 +4921,12 @@ on:
   them.
 - **No row.** A server that is started on the table makes a new one in the same
   place, `at metadata version 1, 0 rows` in its log, and upkeep deletes the old
-  one's files: at its first look, ten minutes after the start, all that are
-  more than a day older than the new table, and the others as they come to that
-  age. A server that was running ends itself at the table's next commit
-  (`commit failed: metadata version … exists but cannot be read`), and does this
-  when it is started again.
+  one's files: at its next look all that are more than a day older than the new
+  table, and the others as they come to that age. That look is ten minutes
+  after the server's start, or, where a compactor was running already, whenever
+  its next one is due, which can be at once. A server that was running ends
+  itself at the table's next commit (`commit failed: metadata version … exists
+  but cannot be read`), and does this when it is started again.
 - **A version that upkeep has deleted**, one that another replaced more than 32
   minutes before (`--upkeep-keep-secs`; up to ten more until upkeep looks). By
   the code this alone is said: `the catalog names … for …, which is not in the
@@ -4939,33 +4940,48 @@ So look before anything is started on such a database:
    doing it.** A server that is told to stop (SIGTERM) commits what its log
    holds before it ends, onto the earlier version. Killed (SIGKILL) it has those
    rows in its log and reads them back at its next start; one with `--no-wal`
-   loses them. A commit of it that still waits in the database is to be ended
-   there before the next start ([When the catalog is
-   away](#when-the-catalog-is-away) says how). A database that is to be restored
-   is best kept from the programs until they are gone: with it away none of them
-   can commit, and a pod that is told to stop is killed when its grace is over.
-   While no server, no compactor and no `siglake upkeep` runs, nothing deletes
-   the files of a table.
-2. **Ask for each table.** `siglake catalog where <namespace.table>` prints the
-   file and the version that the catalog names, or ends with 1 and says that it
-   `has no table`. (`siglake catalog list <namespace>` prints those of a
-   namespace, but only the ones that have a row.) The version the table was at
-   is the highest N of the files `metadata/v<N>.files.json.zst` in its place, of
-   which each commit writes one. (A table that lists more than 200,000 files one
-   by one has none. By the code the highest number of its metadata files says it
-   there.) Where nothing has been committed since the database was put back, two
-   numbers that are the same say that the table is as it was. Where something
-   has, they do not: the table may have passed the number it had. Two metadata
-   files of one number (`metadata/00003-….metadata.json` twice) are the sign of
-   that, for as long as versions are kept.
-3. **Find the file to go on from**: `metadata/<N>-….metadata.json`, N in five
-   digits, the one whose `current-snapshot-id` is the `snapshot_id` in the list
-   of that N (`zstd -dc` shows it). If something was committed on the earlier
-   version, or to a table that was made anew, there are two lines of versions,
-   and no command puts them together. To go on from N leaves out the rows
-   committed since, and to leave the catalog as it is leaves out the others.
-4. **If the catalog names a lower version**, or the version 1 of a table made
-   anew, point it at that file, written as `where` writes the one it names:
+   loses them, and one with `--wal-sync none` can lose the last of them. A
+   commit of it that still waits in the database is to be ended there before the
+   next start ([When the catalog is away](#when-the-catalog-is-away) says how).
+   A database that is to be restored is best kept from the programs until they
+   are gone: with it away none of them can commit, and a pod that is told to
+   stop is killed when its grace is over. While no server, no compactor and no
+   `siglake upkeep` runs, nothing deletes the files of a table.
+2. **Ask for each table**, by the name that the programs' logs have for it (`the
+   table … is kept in the catalog at …`). `siglake catalog where
+   <namespace.table>` prints the file and the version that the catalog names, or
+   ends with 1 and says that it `has no table`. (`siglake catalog list
+   <namespace>` prints only the tables that have a row. Under `--tables-root`
+   each table has a place of its own, `<root>/<namespace>/<table>`.)
+3. **Find the file the table was at.** List its files
+   `metadata/<N>-….metadata.json` by the time each was stored. N is the version,
+   and each commit's is one more than the last.
+   - **Where N rises to the end**, it is the newest file. If `where` printed
+     that one, the table is as it was: leave it. (The last of these points is
+     the exception.)
+   - **Where N falls when the database was put back** (2, 3, 4, then 3), or
+     comes twice there, something was committed on the earlier version; where it
+     falls to 1, the table was made anew. It is the file right before the fall
+     (here the 4). What comes after is a second line of versions, and no command
+     puts the two together: to go on from that file leaves out the rows
+     committed since, and to leave the catalog as it is leaves out the others.
+     (By the code a commit that was cut off or tried again leaves a second file
+     of its number as well. That is no fall where it was at another time, or
+     where the two have the same `current-snapshot-id`.)
+   - **Where programs have run on that database for half an hour or more**,
+     upkeep has deleted the first versions of such a line, by the code, and the
+     fall may not be seen. It is then the newest file from before the database
+     was put back, and only the table's rows tell whether the table was put back
+     at all.
+
+   Hold it against the list of its number: `snapshot_id` in
+   `metadata/v<N>.files.json.zst` (`zstd -dc` shows it) is the file's
+   `current-snapshot-id`, unless the second line has come to that number too and
+   written its own list there. There may be no list of the last commit before a
+   crash, and there is none where a table has more than 200,000 files listed one
+   by one: the file is the right one all the same, by the code.
+4. **Point the catalog at that file**, written as `where` writes the one it
+   names:
 
    ```sql
    UPDATE iceberg_tables SET metadata_location = '<the file of version N>'
@@ -4974,9 +4990,9 @@ So look before anything is started on such a database:
      AND metadata_location = '<the file that where printed>';
    ```
 
-   It has to say `UPDATE 1`. **If it has no row for the table**, put one in. The
-   file's place is what it says itself as `location`, then `/metadata/` and its
-   name:
+   It has to say `UPDATE 1`. At `UPDATE 0` nothing was changed: ask `where`
+   again. **If the catalog has no row for the table**, put one in. The file's
+   place is what it says itself as `location`, then `/metadata/` and its name:
 
    ```sql
    INSERT INTO iceberg_tables (catalog_name, table_namespace, table_name,
@@ -4985,30 +5001,49 @@ So look before anything is started on such a database:
      '<the file of version N>', 'TABLE');
    ```
 
-5. **Start the servers and compactors**, and see that the start says the version
-   and the rows the table had (`iceberg table … at metadata version …, … rows`).
-   Start the readers again as well.
+5. **If there was a second line, or the table was made anew, delete its lists
+   before anything is started**: `metadata/current.files.json.zst`, and each
+   `metadata/v<n>.files.json.zst` whose n is N or higher. A reader goes by the
+   number in a list alone. In a run where they were left, the server said the
+   right version and rows as it started, and new readers answered with the
+   second line's rows. The table is whole without them, but for one with a
+   damaged manifest ([What to watch](#what-to-watch)), and the next commit
+   writes its own.
+6. **Start the servers and compactors, and start every reader again.** See that
+   the start says the version and the rows the table had (`iceberg table … at
+   metadata version …, … rows`; a server of several tables says it when it opens
+   the table, which may be at the first request for it), and that a reader
+   started since counts as many: the first is what the version says of itself.
+   A reader that ran on can go on answering from the other line, beside others
+   that say the same version and answer rightly.
 
 A request that a sender sends again to the same server within ten to twenty
 minutes of the first is answered as taken before, and is not taken, though its
 rows are out of the table ("Requests sent again"). Where rows are to be sent
-again, start the server once with `--remember-requests 0`: by the code it then
-takes them.
+again, start the server once with `--remember-requests 0`: in a run it then took
+such a request. By the code it takes every other request that comes again as
+well, whose rows are then in the table twice. So send only what is out of the
+table, let no other sender in meanwhile, and start the server without the
+setting afterwards.
 
 The time there is for this, by the code: what only the lost versions name is
 deleted once it is a day older than the oldest version kept
 (`--upkeep-orphan-secs`), and what both lines name 32 to 42 minutes after a
-merge on the earlier version has replaced it. After that version N cannot be
-gone back to whole.
+commit on the earlier version has replaced it: a merge's, or one of upkeep's
+own, which gathers manifests and lets rows past their time go. After that
+version N cannot be gone back to whole.
 
-How far this was tried: with this release, once or twice for each step, on a
-table of some seventeen rows on a disk of the machine, one server, and the
-table's row set back or taken out by hand. Killed and put forward so, the table
-had every row again, with those the server had only in its log. After a table
-was made anew that was tried before upkeep's first look and with nothing
-committed to the new one. Not tried: a database that was in truth restored or
-failed over, a table in a bucket, a compactor, and the choice between two lines
-of versions. The changelog has the whole of it under 1.0.4 ("Not in it yet").
+How far this was tried: with this release, one run for each case, on tables of
+some seventeen rows on a disk of the machine, one server, and the table's row
+set back or taken out by hand. Killed and put forward so, the table had every
+row again, with those the server had only in its log: with nothing committed
+since; after it was made anew, before upkeep had deleted anything; and with a
+second line that had passed N, whose own rows were then out of it. In each the
+file was the one that step 3 finds. Not tried: a database that was in truth
+restored or failed over, a table in a bucket, programs that had run on for half
+an hour, and a compactor beside a table that was put back (one was tried where
+the row was missing). The changelog has the whole of it under 1.0.4 ("Not in it
+yet").
 
 ## When the store fails
 
