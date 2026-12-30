@@ -2687,7 +2687,8 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   every look, with one of these in the log. No row is lost by its stopping
   and no question fails for that, but old versions and their files stay in
   the store until it is seen to. `siglake upkeep` prints the same words as
-  `error`.
+  `error`, and ends with status 0 all the same: a job that goes by the status
+  alone does not see it. (Where it cannot open the table it ends with 1.)
   - `version … names …, which is not in the store`, or `names objects that
     are not in the store`, or `of … bytes, which is … in the store`, or
     `names … twice`: the table is damaged, a file it holds or the object
@@ -2707,12 +2708,33 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
     two are one version, take nothing away. What the versions taken away
     alone named is deleted later, as files that no version names, once it
     is a day older than the oldest version kept (`--upkeep-orphan-secs`;
-    by `siglake upkeep` only with `--orphan-secs`). A version can come to
-    name what is gone without any file having been lost, and a table that
-    a server started with `--no-wal` writes to may then not be whole
-    whichever version is named: its rows can be in it twice, or it can no
-    longer be read (1.0.4 in the changelog, "Not in it yet"). There is no
+    by `siglake upkeep` only with `--orphan-secs`). There is no
     command yet that takes a file that is lost for good out of a table.
+
+    From 1.0.5 upkeep does this by itself for a table in a catalog where the
+    version named is not the newest and it is its manifest list that is gone:
+    up to 1.0.4 the program could delete one. The log says it once for each
+    such version, and `siglake_upkeep_versions_without_a_list` counts it. If
+    that rises for a table that no release before 1.0.5 has written to, the
+    store has lost something, or two programs kept the table at the same
+    time: look there.
+
+    It does not where the version `added … rows`: its line says so. If the
+    catalog was asked through a copy that lags (1.0.4 in the changelog, "Not
+    in it yet"), the two files that the entry there has copied make that
+    version whole, and its rows are in the table once: look for them first.
+    Otherwise those rows are most likely in the table twice, and stay so, also
+    where the server that wrote them had a log, if it was of 1.0.0 or 1.0.1.
+    Taking the metadata away by hand lets upkeep go on, and loses no row. It
+    may take a file from under a version that is not the newest and is still
+    kept: a reader that is at that version fails until it follows the table to
+    the newest.
+
+    And it stops as before where only the aggregates of a version are gone
+    (`names metadata/agg-…`), and in a table without a catalog. A table that a
+    server with `--no-wal` wrote to up to 1.0.4 may not be whole whichever
+    version is named: its rows can be in it twice, or it can no longer be
+    read (1.0.4 in the changelog, "Not in it yet").
   - `… names …, which is outside the table`: the same, of a
     changed name. What gathers a table's manifests refuses such a name too,
     so that it is written into no new list.
