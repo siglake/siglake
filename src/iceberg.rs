@@ -10196,6 +10196,63 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// A commit whose every try was answered was not made where none of the
+    /// answers says so, and is made again: nothing else is asked for. Not
+    /// the newest version, which more than a hundred snapshots later, or few
+    /// where old ones are kept for no time, no longer tells; and not the
+    /// versions since, which upkeep may have retired. Another writer is that
+    /// far ahead of any handle that has said nothing for a while.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_commit_that_lost_its_turn_with_every_try_answered_is_made_again_however_late() {
+        for (in_catalog, newer, keep) in [(true, KEEP_SNAPSHOTS as u64 + 1, None), (true, 3, Some(Duration::ZERO)), (false, KEEP_SNAPSHOTS as u64 + 1, None), (false, 3, Some(Duration::ZERO))] {
+            for change in ["rows", "a merge", "a drop"] {
+                let case = format!("{change}, in a catalog {in_catalog}, {newer} versions later");
+                let (store, asked) = Asked::over();
+                let catalog = in_catalog.then(crate::catalog::Catalog::memory);
+                let place = || match &catalog {
+                    Some(catalog) => store.clone().in_catalog(catalog.clone(), crate::catalog::TableName { namespace: "tests".to_string(), table: "late".to_string() }),
+                    None => store.clone(),
+                };
+                let mut writer = Table::open_or_create(place(), TableOptions::default()).await.unwrap();
+                for n in 1..=2 {
+                    writer.append(&[there(&store, &format!("f{n}"), n).await], Some(&delta(n, "api"))).await.unwrap();
+                }
+                let first = first_two(&mut writer).await;
+                let mut other = Table::open(place(), TableOptions::default()).await.unwrap().unwrap();
+                other.keep_snapshots_for(keep);
+                let mut holds: BTreeMap<String, u64> = [("f1".to_string(), 10), ("f2".to_string(), 20)].into();
+                for n in 1..=newer {
+                    other.append(&[there(&store, &format!("newer{n}"), n).await], Some(&delta(n, "web"))).await.unwrap();
+                    holds.insert(format!("newer{n}"), 10 * n);
+                }
+                if keep.is_some() {
+                    let (report, done) = look(&mut other, Duration::ZERO, None).await;
+                    done.unwrap();
+                    assert_eq!(report.versions_retired, other.version() - 1, "{case}");
+                }
+                let outcome = match change {
+                    "rows" => {
+                        holds.insert("f3".to_string(), 30);
+                        writer.append(&[there(&store, "f3", 3).await], Some(&delta(3, "api"))).await
+                    }
+                    "a merge" => {
+                        holds.retain(|name, _| name != "f1" && name != "f2");
+                        holds.insert("merged".to_string(), 30);
+                        writer.replace(&first, &[there(&store, "merged", 3).await]).await
+                    }
+                    _ => {
+                        holds.retain(|name, _| name != "f1" && name != "f2");
+                        writer.drop_files(&first).await
+                    }
+                };
+                let outcome = outcome.unwrap_or_else(|err| panic!("{case}: {err:#}"));
+                assert_eq!((outcome.version, outcome.conflicts), (other.version() + 1, 1), "{case}");
+                let mut end = Lost { store: place(), asked, other, told: String::new(), made: true, in_doubt: false, left: Vec::new(), holds };
+                assert_eq!((end.wrong().await, end.upkept().await), Default::default(), "{case}");
+            }
+        }
+    }
+
     /// A try that never came to the catalog is made again, whatever others
     /// have committed meanwhile: the newest version says so up to a hundred
     /// versions later, and for a change that takes files out for as long as
