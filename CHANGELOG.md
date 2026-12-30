@@ -496,6 +496,42 @@
   without a log, count the table's rows of that time against what was sent.
   The mend, in 1.0.5: a writer that got no answer settles whether its commit
   was made before it does anything else.
+- **A question given up for memory that had only to wait its turn.** The parts
+  of a step that ask for room before they make much of each row, and those of a
+  grouping before its table grows or its groups are written out, take turns
+  where there is not room for all of them at once ("What a reader holds" in
+  [docs/running.md](docs/running.md#what-a-reader-holds)). One is to be given
+  up only where none of the others has room, or once it has waited five
+  seconds. But whether one has is read a moment after the look for room. Where
+  the last of those that had it is done between the two, the look has found no
+  room and nobody is left to wait for, and the question is given up (507, kind
+  `memory`: "... was to make N MiB at one time ..."), though what was promised
+  to the part in its way has just been given back. No answer is wrong by it,
+  and `siglake_query_memory_steps_refused` counts these with the others.
+
+  Ask such a question again as it is: it may be answered. One that is given up
+  each time has to ask for less, as the refusal says, or wants a reader with
+  more memory. The fault comes only where the reader has not the room left that
+  the parts that ask at once ask for together, of one question or of several.
+  A grouping given up so was not seen: that is by the code.
+
+  How often a reader at its ordinary work does this is not known. In a trial
+  one question made for it was asked a thousand times, one after another, of a
+  trial build of the reader's library inside a test program, and not of a
+  reader that was started: sixteen parts that each ask for 96 MiB at a time,
+  with the mark (`--memory-full-mib`) set by hand above what the program held.
+  With sixteen threads and the mark 1,000 MiB above, it was given up so 141
+  times, with four threads and 500 MiB 32 times, and with the mend not once in
+  a thousand of either. It was found by a test of the reader that failed so
+  once in several thousand runs. 1.0.3 has it too, by reading; in 1.0.2 and
+  before no step asks for room so.
+
+  The mend, in 1.0.5: who has room is read before the look, so that a part that
+  is done in the middle of it is waited for all the same. It does not follow
+  that the question is then answered. Once a part has waited its five seconds,
+  and where the reader itself holds too much for even one part, it is given up
+  as before: with sixteen threads and only 500 MiB the same question was given
+  up about every second time, with the mend as without it.
 - **A server's merge threads joined when it stops.** A server that has no
   table of its own (`--sink null --tables-root ...`, as
   [README.md](README.md) starts it) lets go of its merge threads just as they
