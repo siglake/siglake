@@ -4930,14 +4930,8 @@
     "name": "a-node-that-lost-its-turn-to-make-the-table-stops-upkeep",
     "file": "src/iceberg.rs",
     "by": "core: upkeep_leaves_the_files_of_a_table_that_its_catalog_has_lost",
-    "old": [
-      " && doc[\"snapshots\"].as_array().is_some_and(|all| !all.is_empty())) {",
-      "            others"
-    ],
-    "new": [
-      ") {",
-      "            others"
-    ]
+    "old": "doc[\"table-uuid\"] != *own && doc[\"snapshots\"].as_array().is_some_and(|all| !all.is_empty())));",
+    "new": "doc[\"table-uuid\"] != *own));"
   },
   {
     "name": "a-look-over-a-table-gone-from-its-catalog-is-a-good-one",
@@ -5087,5 +5081,40 @@
       "                        eprintln!(\"commit not made: {err:#}\");",
       ""
     ]
+  },
+  {
+    "name": "only-the-first-of-another-tables-versions-are-looked-at",
+    "file": "src/iceberg.rs",
+    "by": "core: the_newest_of_many_versions_of_another_table_is_said",
+    "old": "    let files = unnamed.iter().map(",
+    "new": "    let mut unnamed = unnamed;\n    unnamed.sort();\n    unnamed.truncate(64);\n    let files = unnamed.iter().map("
+  },
+  {
+    "name": "a-tables-own-tries-are-taken-for-anothers",
+    "file": "src/iceberg.rs",
+    "by": "core: the_newest_of_many_versions_of_another_table_is_said",
+    "old": "is_ok_and(|doc| doc[\"table-uuid\"] != *own && ",
+    "new": "is_ok_and(|doc| "
+  },
+  {
+    "name": "another-table-whose-newest-versions-cannot-be-read-is-none",
+    "file": "src/iceberg.rs",
+    "by": "core: the_newest_of_many_versions_of_another_table_is_said",
+    "old": "        Looked::NoFurther => None,\n        Looked::AtAll => return Ok(None),",
+    "new": "        Looked::NoFurther | Looked::AtAll => return Ok(None),"
+  },
+  {
+    "name": "a-store-that-does-not-answer-has-no-version",
+    "file": "src/iceberg.rs",
+    "by": "core: no_table_is_made_over_one_that_its_catalog_no_longer_has",
+    "old": "get(store, &store.key(&relative)).await?.filter(|bytes| anothers(bytes))",
+    "new": "get(store, &store.key(&relative)).await.ok().flatten().filter(|bytes| anothers(bytes))"
+  },
+  {
+    "name": "a-table-that-goes-from-its-catalog-while-upkeep-looks-loses-its-files",
+    "file": "src/iceberg.rs",
+    "by": "core: no_table_is_made_over_one_that_its_catalog_no_longer_has",
+    "old": "let Some(at) = pointer.current().await? else { return Err(no_table_at(store).await) };",
+    "new": "let Some(at) = pointer.current().await? else { return Ok(None) };"
   }
 ]

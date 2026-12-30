@@ -1907,9 +1907,11 @@ pub enum CatalogAction {
     /// Have the catalog name this metadata file for a table: one that it no
     /// longer has, or one that it has at another version, as after its
     /// database was put back. The file, and every file the version names,
-    /// is seen to be in the store first. With every server and compactor of
-    /// the table stopped: what they had committed on the version that the
-    /// catalog names until then is out of the table.
+    /// is seen to be in the store first. Where the catalog has the table at
+    /// another version, kill every server and compactor of it before
+    /// (SIGKILL), and start every reader again after: what is committed on
+    /// the version that the catalog names until then is out of the table,
+    /// and a server that is told to stop first commits what its log holds.
     Point {
         /// namespace.name
         name: String,
