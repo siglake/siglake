@@ -2862,7 +2862,15 @@ impl Table {
                         if !from_older {
                             return Err(SetBack { catalog: pointer.catalog.place(), table: pointer.table.to_string(), named: state.version, apart: false, held: later, start: true }.into());
                         }
-                        lists_of_no_version(&store, &inside(&store, location)?).await?;
+                        // As `siglake catalog point` asks of a version that it goes to: what is left out is gone
+                        // once upkeep has been there.
+                        let relative = inside(&store, location)?;
+                        let not = || format!("--go-on-from-older-version is given, and the table {} is not gone on with from version {}: nothing is changed, and a start without that setting says how to go on from version {}", pointer.table, state.version, later.version);
+                        if let Some(other) = pointer.catalog.another_at(&pointer.table, &store.url).await.with_context(not)? {
+                            return Err(anyhow!("the catalog at {} has the table at {} as {other} too: one table is not kept under two names", pointer.catalog.place(), store.url).context(not()));
+                        }
+                        whole_at(&store, &relative).await.with_context(not)?;
+                        lists_of_no_version(&store, &relative).await?;
                         eprintln!("the table {} is gone on with from version {}, as --go-on-from-older-version says, without what the versions after it had, up to {}: upkeep deletes the files that only they name", pointer.table, state.version, later.version);
                         went_back = true;
                     } else if from_older {
@@ -10200,6 +10208,20 @@ pub(crate) mod tests {
         // Told to go on, and then as any other.
         assert!(catalog.swap(&name, Some(&at), &before).await.unwrap());
         assert!(open(false).await.err().unwrap().is::<SetBack>());
+        // But not where the older one is not whole, or the place is another name's too: nothing is left out.
+        let refused = async |says: &str| {
+            let (files, said) = (all_under(&dir), format!("{:#}", open(true).await.err().unwrap()));
+            assert!(said.starts_with(&format!("--go-on-from-older-version is given, and the table {name} is not gone on with from version 2: ")) && said.contains(says), "{said}");
+            assert!(all_under(&dir) == files);
+        };
+        let (rows, aside) = (dir.join("data/f1.parquet"), dir.join("data/f1.aside"));
+        std::fs::rename(&rows, &aside).unwrap();
+        refused("version 2 of the table at").await;
+        std::fs::rename(&aside, &rows).unwrap();
+        let second = crate::catalog::TableName { table: format!("{}_2", name.table), ..name.clone() };
+        assert!(catalog.swap(&second, None, &at).await.unwrap());
+        refused(&format!("as {second} too")).await;
+        assert!(catalog.forget(&second).await.unwrap());
         assert_eq!(open(true).await.unwrap().version(), 2);
         assert!(!dir.join("metadata/v3.files.json.zst").exists() && !dir.join("metadata/v4.files.json.zst").exists());
         let mut on = open(false).await.unwrap();
