@@ -5254,10 +5254,10 @@ What the line can say, and what to do:
   a request of before that is sent again has its rows in the table twice.
 - **Another table under the name.** The line says that the catalog `names
   another table under the name …, which was made at …, after the one that this
-  program has`, with the version and the rows of the old one, and has no
-  command. The program had the old table and ran on while a new one was made in
-  its place. It commits nothing to the new one and deletes nothing. What to do
-  goes by which of the two is to be kept.
+  program has`, with the version, the rows and the metadata file of the old one,
+  and has no command. The program had the old table and ran on while a new one
+  was made in its place. It commits nothing to the new one and deletes nothing.
+  What to do goes by which of the two is to be kept.
 
   **If it is the new one**, end the program and start it again: it takes the new
   table then, and what a server took meanwhile is in its log, where it has one,
@@ -5283,18 +5283,26 @@ What the line can say, and what to do:
   one was made with that setting: at its next look every data file that is more
   than a day older than the new table, and the others as they come to that age.
 
-  1. Kill (SIGKILL) every server and compactor of the table that does not say
-     this line within a minute, and keep whatever starts them again from doing
-     so until step 4. One of a release before 1.0.5 never says it. (Told to
-     stop, a server first commits what its log holds to the new table.) **Leave
-     those that say the line at work**: they go on by themselves once the old
-     table is back, and a server then commits to it what it took meanwhile, one
-     without a log too.
-  2. Look in the table's `metadata/` at the files `<N>-….metadata.json` that
-     were stored before the time in the line, which is in UTC, and take the one
-     with the highest number. That is the version in the line, or a higher one
-     where another program had committed since. (The new table can have a file
-     of the same number. It was stored later.)
+  1. Kill (SIGKILL) every server and compactor of a release before 1.0.5 at
+     once: it never says this line. Then kill every other one of the table that
+     does not say it within a minute. Keep whatever starts them again from doing
+     so until step 4, and let no job run `siglake upkeep` on the table before.
+     (Told to stop, a server first commits what its log holds to the new table.
+     Pods cannot be kept down one by one: take all of them down as is said under
+     "In Kubernetes", above. What their logs hold goes into the table at step
+     4.) **Leave those that say the line at work**: they go on by themselves
+     once the old table is back, and a server then commits to it what it took
+     meanwhile, one without a log too.
+  2. The line has the metadata file of the version that its program has. Where
+     several programs say it, go by the one of the highest version. Another
+     program may have committed to the old table after that. So look in the
+     table's `metadata/` at the files `<N>-….metadata.json` that were stored
+     after that file and before the time in the line, which is in UTC (a listing
+     may show local time). Where some of them have a higher number than it, take
+     the one of those that was stored last, else the line's own. (Do not go by
+     the number alone. A table that lay at this place before the old one can
+     have left files of higher numbers, stored earlier, and the new table can
+     have files of the same numbers, stored later.)
   3. Run `siglake catalog point <namespace.table> <that file>`, the file written
      as `siglake catalog where` writes the one that it names. It first sees that
      the version is whole, and prints its number and its rows: for the version
@@ -5302,10 +5310,27 @@ What the line can say, and what to do:
      3 of the steps by hand, below. Where it ends with `Error: delete …`, the
      programs that were left at work go on all the same: do not run it again as
      it is, "No row", above, says what to do first.
-  4. Start the programs that were killed, and every reader again. What was
-     committed to the new table is out of the table then. "The files of another
-     table", below, says how to let go of the new one's files, and what becomes
-     of requests that are sent again.
+
+     Before you go on, see that each program that was left at work says that the
+     catalog `names version … of the table … now, and it is gone on with`: a
+     server that has rows to commit says so within seconds, another program when
+     it next commits to the table or looks it over. One that says a line again
+     instead has found that it was not the right file. Where that line has a
+     command, run it. Where it says once more that another table is under the
+     name, go back to step 2. As long as step 4 was not taken nothing is lost by
+     the wrong file. (Where no program was left at work, hold the number of rows
+     that the command printed against what the old table had.)
+  4. What was committed to the new table is out of the table now, and so is what
+     a server that was started on it had in its log from before. No command puts
+     it back: it has to be sent again, and a killed server that took it still
+     answers it as taken. So where that is wanted, first delete the directory
+     `seen` in the log directory of each server that was killed
+     (`<wal-dir>/seen`, or `<wal-dir>/tables/<namespace.table>/seen`): what its
+     log still holds it knows from there. Then start the programs that were
+     killed, without `--make-over-old-files`, and every reader again. What to
+     have sent again, and what would be in the table twice, is said after step 6
+     below. "The files of another table", below, says how to let go of the new
+     one's files.
 - **An earlier version that upkeep has deleted**, one that another replaced more
   than 32 minutes before (`--upkeep-keep-secs`; up to ten more until upkeep
   looks): so it is with any nightly backup. A start says `the catalog names …
