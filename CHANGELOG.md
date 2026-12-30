@@ -122,7 +122,8 @@
   commit.
 - **`SIGLAKE_CATALOG_LOCK_SECS`**, in the environment of a program, is how long
   a statement of it may wait for a lock in the catalog's database: 5 unless
-  told, 3600 at the most, and 0 for no bound, as before.
+  told, 3600 at the most, and 0 for no bound, as before: a commit then waits
+  for as long as the lock is held, that of a server that was killed as well.
 - **Figures**, each of which stays at nothing in ordinary work, but for the
   last:
   - `siglake_tables_set_back`, how many tables of the program its catalog names

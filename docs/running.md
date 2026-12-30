@@ -1401,7 +1401,7 @@ For `siglake ingest`:
 | setting | default | what it does, and what it costs |
 |---|---|---|
 | `--wal-dir` | `siglake-data/wal` | Where requests are synced before they are acknowledged. `--no-wal` keeps no log: an acknowledged request is then lost if the server stops before its file is committed. And where the server alone is cut off from the catalog for more than half an hour just as it commits, while others commit to the table, that commit's rows may be lost, which it says and counts ("One program cut off while the others commit" under [When the catalog is away](#when-the-catalog-is-away)). |
-| `--wal-stop-at-another-record` | on | A server ends (status 1) where a table is found to bear another record of the server's log than its own as rows are to be committed: that of a server that was killed and whose commit was made late, or of another server under the same log's name. Its rows are in the log, and none is put in twice. `--wal-stop-at-another-record=false` has it say so and go on, and rows may then be in the table twice ("A server that stops at another record of its log" under [What to watch](#what-to-watch)). |
+| `--wal-stop-at-another-record` | on | A server ends (status 1) where a table is found to bear another record of the server's log than its own as rows are to be committed: that of a server that was killed and whose commit was made late, or of another server under the same log's name. It puts none of those rows in: they are in its log. `--wal-stop-at-another-record=false` has it say so and go on, and rows may then be in the table twice ("A server that stops at another record of its log" under [What to watch](#what-to-watch)). |
 | `--wal-sync` | `data` | `data` acknowledges after the sync; `none` once the request is handed to the log's writer, before it is written, which is faster on a slow disk and can lose the last requests acknowledged, at a kill as well as at a loss of power. |
 | `--wal-stop-at-damage` | off | A start that finds a file of its log damaged ends there and says where, with nothing of that file replayed and the file left as it was found, and a table whose log is found so later is not opened. What a loss of power leaves at a file's end is no damage and does not stop it where the file system can be asked which bytes of a file it wrote (ext4, XFS); where it cannot, a start may read as damage what nobody was acknowledged for, and stops at that too. So it does at a request cut short that holds a whole request, which whoever sends requests can bring about with a kill in the middle of its write. Off, the start goes on: it keeps the file as it found it under `damaged` in `--wal-dir`, replays every request it can read, and says and counts what it left out ("A log that is damaged"). |
 | `--make-over-old-files` | off | For one start of a server whose own table (`--sink`) its catalog no longer has, where a new one is meant in the old one's place: the table is made anew, and upkeep deletes the old one's files with their rows. Without it no table is made over the files of another. A server that has only tables that requests name does not start with it: `siglake create-table` takes it for each. Left in place it makes the table anew whenever its catalog does not have it. To have the old table back is `siglake catalog point` ([When the catalog's database is put back](#when-the-catalogs-database-is-put-back)). |
@@ -4980,11 +4980,12 @@ where that answers.
   with an error, as it does with the catalog away. A request for a table that
   is not open yet is told to send again (503).
 - `SIGLAKE_CATALOG_LOCK_SECS`, in the environment of each program, is that time:
-  a number of seconds up to 3600, or 0 for none, as it was up to 1.0.4. Leave
-  it unless something of yours holds a lock there for longer by right. With
-  more a commit that nobody waits for any more can be made that much later, and
-  with more than 5, or 0, a server that ends itself no longer waits for as long
-  as the commits of its other tables may take.
+  a number of seconds up to 3600, or 0 for no bound, as it was up to 1.0.4.
+  Leave it unless something of yours holds a lock there for longer by right.
+  With more, a commit that nobody waits for any more can be made that much
+  later, and with 0 for as long as the lock is held. And with more than 5, or
+  0, a server that ends itself no longer waits for as long as the commits of
+  its other tables may take.
 - A `lock_timeout` for the role of servers and compactors, which was the advice
   for 1.0.4, is not needed any more and does no harm: what each statement says
   takes its place.
@@ -4996,15 +4997,17 @@ more for itself, until the database is through with them.
 
 **A server that is killed while a commit of it waits in the database** leaves
 that commit there for some seconds at the most, where it waits for a lock: five
-for one, nine where it waits for one after another. If it is made all the same,
-after the next start has read the log back, that server finds it at its own next
-commit to the table: the table bears another record of its log than the one it
-went by. It puts none of the rows in again, says so (`commit failed: version …
-bears another record of the log …`) and ends with status 1. **Start it again**,
-where nothing does so by itself: it goes by that record then, and every row is
-in the table once. [What to watch](#what-to-watch) has that line under "A server
-that stops at another record of its log". What a server that was killed has left
-in the database needs no ending by hand.
+for one, nine where it waits for one after another. (That is at the default;
+with `SIGLAKE_CATALOG_LOCK_SECS` at 0 it waits for as long as the lock is held.)
+If it is made all the same, after the next start has read the log back, that
+server finds it at its own next commit to the table: the table bears another
+record of its log than the one it went by. It puts none of the rows in again,
+says so (`commit failed: version … bears another record of the log …`) and ends
+with status 1. **Start it again**, where nothing does so by itself: it goes by
+that record then, and every row is in the table once. [What to
+watch](#what-to-watch) has that line under "A server that stops at another
+record of its log". At the default, what a server that was killed has left in
+the database needs no ending by hand.
 
 Up to 1.0.4 such a commit waited for as long as the row was held, and was made
 when the row was let go. The next server had committed the same rows by then,
@@ -5230,15 +5233,17 @@ what does the harm. So look before anything is started on such a database:
 
 1. **Kill the servers and compactors, and keep whatever starts them again from
    doing it.** A server that is told to stop (SIGTERM) commits what its log
-   holds before it ends, onto the earlier version. Killed (SIGKILL) it has those
-   rows in its log and reads them back at its next start; one with `--no-wal`
-   loses them, and one with `--wal-sync none` can lose the last of them. A
-   commit of it that still waits in the database can be made after that. One of
-   1.0.5 that waits for a lock ends there by itself: wait ten seconds before you
-   go on, or five more than `SIGLAKE_CATALOG_LOCK_SECS` says where that was set
-   higher. One of an earlier release waits for as long as the lock is held: end
-   it there, as the changelog says under 1.0.4 ("Not in it yet", the entry on
-   the rows of a commit that outlives its server).
+   holds before it ends, onto the earlier version, but for one of 1.0.5 that
+   says that it has a later one. Killed (SIGKILL) it has those rows in its log
+   and reads them back at its next start; one with `--no-wal` loses them, and
+   one with `--wal-sync none` can lose the last of them. A commit of it that
+   still waits in the database can be made after that. One of 1.0.5 that waits
+   for a lock ends there by itself: wait ten seconds before you go on, or five
+   more than `SIGLAKE_CATALOG_LOCK_SECS` says where that was set higher than 5.
+   One of an earlier release, or of a program that has that setting at 0, waits
+   for as long as the lock is held: end it there, as the changelog says under
+   1.0.4 ("Not in it yet", the entry on the rows of a commit that outlives its
+   server).
    A database that is to be restored is best kept from the programs until they
    are gone: with it away none of them can commit, and a pod that is told to
    stop is killed when its grace is over. While no server, no compactor and no
@@ -5265,11 +5270,14 @@ what does the harm. So look before anything is started on such a database:
    look again.
    But upkeep deletes such lists too: where no file stored before it has its
    list in the store either, there is nothing left to go back to: leave the
-   catalog as it is. Leave it so too where upkeep has looked at a table made
-   anew, and the old one had files more than a day (`--upkeep-orphan-secs`; with
-   0 none are deleted so) older than the oldest version that the new one still
-   has: those are gone. By the code the old one's last `manifest-list` can still
-   be there, but questions of that version would fail.
+   catalog as it is. Leave it so too where upkeep of a release before 1.0.5 has
+   looked at a table made anew, or any upkeep at one that was made with
+   `--make-over-old-files`, and the old one had files more than a day
+   (`--upkeep-orphan-secs`; with 0 none are deleted so) older than the oldest
+   version that the new one still has: those are gone. By the code the old one's
+   last `manifest-list` can still be there, but questions of that version would
+   fail. (Upkeep of 1.0.5 leaves the old one's files otherwise, and says that
+   they lie there: "The files of another table", above.)
    - **Where N rises to the end**, it is the newest file. If `where` printed
      that one, the table is as it was: leave it. (The last of these points is
      the exception.)
