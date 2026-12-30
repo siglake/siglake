@@ -2571,8 +2571,8 @@ pub struct Table {
     behind: Behind,
 }
 
-/// What is done before rows of a table are left out of it, see
-/// [`Table::open_or_create_and`].
+/// What is done before rows of a table are left out of it, or of the one that
+/// is made over it, see [`Table::open_or_create_and`].
 pub(crate) type Leaving<'a> = dyn FnMut() -> Result<()> + Send + 'a;
 
 /// Manifests to stand in a snapshot's list where others stood, see
@@ -2814,9 +2814,11 @@ impl Table {
 
     /// The same, where something is to be done before what was made after the
     /// older version that the catalog names is left out of the table
-    /// ([`TableOptions::from_older`]): `leaving`, right before that, and where
-    /// it fails nothing is left out. A start that ends in between is told of
-    /// the later version again. One that ended after it would not be.
+    /// ([`TableOptions::from_older`]), or a table is made over another's files
+    /// ([`TableOptions::over_old`]): `leaving`, right before that, and where
+    /// it fails nothing is left out or made. A start that ends in between is
+    /// told of the later version, or of the old table, again. One that ended
+    /// after it would not be.
     pub(crate) async fn open_or_create_and(store: Store, options: TableOptions, leaving: &mut Leaving<'_>) -> Result<Table> {
         let TableOptions { shape, partition, sorted, positions, fields, minutes, attributes, index, over_old, from_older } = options;
         let partition_fields: Value = match partition {
@@ -2932,6 +2934,7 @@ impl Table {
                     if !over_old || old.other.is_some() {
                         return Err(old.into());
                     }
+                    leaving().context("--make-over-old-files is given, and no table is made: nothing is changed")?;
                     // A reader that finds a list of files by a version's number takes it for that version's.
                     for name in lists {
                         store.look_again(&name).await;
@@ -10633,6 +10636,15 @@ pub(crate) mod tests {
         let (dir, store, catalog, name, old) = of_three_commits().await;
         std::fs::write(dir.join("metadata/m-g0.files.json.zst"), b"of a gathered manifest").unwrap();
         assert!(catalog.forget(&name).await.unwrap());
+        // What a server has to do before that is done while the old one is still whole, and where it fails no table is made.
+        let (files, mut came) = (all_under(&dir), 0);
+        let mut fails = || {
+            came += 1;
+            bail!("the requests cannot be forgotten")
+        };
+        let said = Table::open_or_create_and(store.clone(), TableOptions { over_old: true, ..TableOptions::default() }, &mut fails).await.err().expect("nobody is told that the old one's rows are no part of the new one");
+        assert_eq!((came, format!("{said:#}").as_str()), (1, "--make-over-old-files is given, and no table is made: nothing is changed: the requests cannot be forgotten"));
+        assert!(all_under(&dir) == files && catalog.current(&name).await.unwrap().is_none());
         let mut table = Table::open_or_create(store.clone(), TableOptions { over_old: true, ..TableOptions::default() }).await.unwrap();
         assert_eq!((table.version(), table.total_rows()), (1, 0));
         assert_ne!(table.uuid(), old.uuid());

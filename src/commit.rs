@@ -289,12 +289,13 @@ pub fn spawn_committer(
     let mut table = match (&store, cfg.catalog) {
         (Some(store), true) => {
             let options = TableOptions { shape: cfg.shape, partition: cfg.partition, sorted: cfg.sorted, positions: cfg.positions, fields: cfg.fields, minutes: cfg.minutes, attributes: cfg.attributes, index: cfg.index, over_old: cfg.over_old, from_older: cfg.from_older };
-            // Where the table is gone on with from an older version, some of the requests that are remembered beside
-            // the log have their rows in what is left out of it, and are not to be answered for as if it had them.
+            // Where the table is gone on with from an older version, or is made over an old one's files, some of the requests
+            // that are remembered beside the log have their rows in what is no part of it, and are not to be answered for as
+            // if it had them. One that is sent again to fill it is taken.
             let mut leaving = || {
                 if let Some(log) = &cfg.log {
                     if crate::seen::forget(&log.dir)? > 0 {
-                        eprintln!("the requests whose rows were committed are not remembered, since some of those rows leave the table: one that is sent again is taken again");
+                        eprintln!("the requests whose rows were committed are not remembered, since some of those rows leave the table or were in the old one: one that is sent again is taken again");
                     }
                 }
                 Ok(())

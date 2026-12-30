@@ -5485,5 +5485,12 @@
       "        loop {",
       "            let asks = !std::mem::replace(&mut tried, true) && (matches!(of, CommitOf::Other) || self.behind.by_list().is_some());"
     ]
+  },
+  {
+    "name": "the-requests-of-an-old-table-are-remembered-for-the-one-made-over-it",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_is_made_over_an_old_one_where_somebody_says_so",
+    "old": "                    leaving().context(\"--make-over-old-files is given, and no table is made: nothing is changed\")?;",
+    "new": ""
   }
 ]
