@@ -455,7 +455,8 @@ and start them together: the changelog says under 1.0.2 what a writer of
 this release and upkeep of an older one can do between them, and what an
 older writer goes on doing. Two servers must not write under one log's
 name, as two that run over copies of one log directory do: each takes
-the other's entry out of the table. A table kept in a catalog never had
+the other's entry out of the table, and from 1.0.5 each stops at the
+other's next commit. A table kept in a catalog never had
 the fault: the catalog says which version is the table's (["What to
 watch"](#what-to-watch) has the counts).
 
@@ -6340,9 +6341,13 @@ as the log is. A commit that puts rows from the log into the table says
 in the table, under that name, which segments of the log they came
 from: the table has a property `siglake.wal.<name>`, whose value is the
 commit's time in milliseconds and then the segments by ingest thread,
-start and number. `1766300000000|0/1766299990000:12-14` names the files
-`1766299990000-00000012.wal` to `1766299990000-00000014.wal` in
-`shard-00`. A server that stopped after a commit and before it deleted
+start and number. `1766300000000|0/1766299990000482913:12-14` names the
+files `1766299990000482913-00000012.wal` to
+`1766299990000482913-00000014.wal` in `shard-00`. The start is the
+millisecond in which the server began the log and six digits drawn by
+chance, so that two servers on copies of one log name their files apart.
+Up to 1.0.4 it was the millisecond alone, and each release reads the
+files of both. A server that stopped after a commit and before it deleted
 the files of that commit's segments finds them named there when it
 starts, and does not read their rows into the table a second time. What
 a server remembers of the requests it took is remembered under the name
@@ -6360,6 +6365,61 @@ again those that are committed and still in the log, and have their
 rows in the table twice; and a request sent again would not be known,
 and would be taken a second time. 1.0.0 and 1.0.1 made a new name
 wherever the file did not read, and took whatever it read for the name.
+
+**A log's directory is for one server, and is not put back from an
+earlier copy.** The entry names the segments of the log's last commit,
+and of those before it only the ones whose files are not known to be
+gone. A copy of the directory can hold the files of an earlier commit.
+Nothing names those any more: a start on the copy reads them and puts
+their rows into the table a second time. It says that it read them, and
+not that they are there twice. It was seen in tests: with a second server
+started on a copy after the first had made two commits, and with one
+server whose directory was put back from a copy made before them. By the
+code a snapshot of its volume does the same, and it is so in every
+release before this one. So give a second server a `--wal-dir` of its
+own that is empty.
+
+Where a volume is lost and only a copy of the directory is left, the
+table says what to do: its entry for the log begins with the time at
+which the log's last commit was begun, by the server's clock. (Where the
+catalog's database was put back, see to that first: [When the catalog's
+database is put back](#when-the-catalogs-database-is-put-back).)
+
+- If that is from before the copy was begun, start on the copy: by the
+  code nothing that the table has by then is read twice, and the copy's
+  rows may be nowhere else.
+- If it is from after, start on an empty directory and keep the copy: its
+  rows are in the table, as a rule, but some may not be where the last
+  commit came only seconds after the copy, or before the server had
+  caught up with what an outage had left waiting. A start on the copy can
+  put others in twice, and to take in only what is missing was not tried.
+- If the table has no entry for the log, it does not say: an entry goes
+  thirty days after its log's last commit (below). A copy from before that
+  commit can then be read twice as well.
+
+Of several tables each has a log and an entry of its own: start on the
+copy only where it is so of each whose log in the copy has a file `.wal`.
+
+Where a server has run on a copy already, and the copy holds rows that
+must not be lost, stop the server on the log it was made from, in order,
+and see that no file `.wal` is left in that log. By the code every file
+that the copy had when it was made is then in the table, but for what
+that server said was damaged. Move those files out of the copy, to a
+place outside `--wal-dir`, each under the name of its own directory
+(files of two ingest threads can bear one name): they are the ones whose
+name begins with a time (thirteen digits, in milliseconds) from before
+the first start on the copy. The start after that reads what is left,
+which is that server's own. (Tried with one table and one such file.) If
+the other did not end in order, the logs do not tell which of these rows
+are in the table.
+
+Do this to the copy alone. In the log that it was made from, files
+written since can begin with the same time, and to move them out leaves
+their rows out of the table. Where it is that log's server that stopped,
+end the one on the copy in order, and start it again as it is: by the
+code, what it has left is what it took since its last commit, as a rule.
+Then, once neither log has a file `.wal`, give one of the two servers an
+empty `--wal-dir` before both run again.
 
 A start reads the name of the server's own log, and ends where it
 cannot. Of a table's log it reads the name only where that log holds a
@@ -6387,16 +6447,18 @@ A server stopped by this is started again so:
 
 1. See whether the file reads after all, and as a name: its
    permissions, the state of the volume, 32 characters of lower-case
-   hexadecimal in it. Once it does, start the server: nothing is read
-   twice, and nothing is forgotten.
+   hexadecimal in it. Once it does, start the server: nothing is
+   forgotten, and nothing is read twice unless the log was put back from
+   an earlier copy (above).
 2. If what was in the file is lost, look for the name in the table. The
    newest `metadata/v<N>.metadata.json` of the table (for a table in a
    catalog, the file that `siglake catalog where` names) has under
    `properties` one `siglake.wal.<name>` for each log that committed to
    the table in the last thirty days. This log's is the one whose value
    names a segment whose file is in this log's directory: the start in
-   a file's name is a time in milliseconds, which two logs share only
-   by chance. Where other servers write the same table, each has a log
+   a file's name is a time in milliseconds, with six digits drawn by
+   chance after it from 1.0.5 on, which two logs share only by chance.
+   Where other servers write the same table, each has a log
    and an entry of its own, and an entry under the name that another
    server's `log-name` holds is that server's, whatever it names: look
    there first. Write the 32 characters of this log's entry into
@@ -6462,7 +6524,8 @@ only, and a start that ended is made again.
 Do not put the name of another log into the file: two logs under one
 name write over each other's entry in the table, neither is then kept
 from reading its segments a second time, and a file of this log that
-the other's entry names is let go of unread.
+the other's entry names is let go of unread. From 1.0.5 two servers under
+one name stop each other as well, each at the other's next commit.
 
 An entry stays in the table for thirty days after its log's last
 commit. Each commit of a log takes out the entries of all other logs
@@ -6497,7 +6560,8 @@ opening as the server left, keep in their logs what no commit has, and
 the lines of a server do not tell for certain which tables were open
 when it stopped. (A stop at which a table `did not end cleanly` ends
 with an error.) Where the newest metadata of the table still has the
-entry under this log's name, none of this is wanted. All of it is so in
+entry under this log's name, none of this is wanted, unless the log was
+put back from an earlier copy (above). All of it is so in
 1.0.0 and 1.0.1 as well, and is known by reading the code: it was not
 tried.
 
