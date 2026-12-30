@@ -797,6 +797,24 @@ pub(crate) mod tests {
         }
     }
 
+    /// So it is with a table kept by its own directory: what makes its
+    /// version is not sent once the server stops.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_table_kept_by_its_own_directory_sends_nothing_for_a_server_that_stops() {
+        use crate::iceberg::tests::{delta, there};
+        let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: String::new(), url: "memory:///sends-nothing".to_string(), pointer: None, again: None };
+        let sends = Arc::new(Sends::default());
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        table.sends_by(sends.clone());
+        table.append(&[there(&store, "f1", 1).await], Some(&delta(1, "api"))).await.unwrap();
+        let before = table.version();
+        assert_eq!(sends.stop().await, (0, 0));
+        let (late, counted) = ([there(&store, "f2", 2).await], delta(2, "api"));
+        assert!(tokio::time::timeout(Duration::from_secs(3600), table.append(&late, Some(&counted))).await.is_err());
+        let now = Table::open(store, TableOptions::default()).await.unwrap().unwrap();
+        assert_eq!((now.version(), now.total_rows()), (before, 10));
+    }
+
     #[test]
     fn a_batch_is_committed_when_all_its_files_have_arrived() {
         // (batch, the files it was written as, which of them this is)
