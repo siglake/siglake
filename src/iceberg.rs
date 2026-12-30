@@ -4711,6 +4711,14 @@ pub struct VersionRefs {
     /// Some of what the version names is not in the store, so `objects`
     /// is short of it.
     pub partial: bool,
+    /// The manifest list of its current snapshot, which is among `objects`.
+    pub manifest_list: Option<String>,
+    /// That snapshot put files in the place of others, or took some out: a
+    /// commit that is not made a second time once it is made, since what it
+    /// was to take out is gone by then.
+    pub exchanged: bool,
+    /// The rows that snapshot says it added.
+    pub added_rows: u64,
     /// The gathered manifests the snapshot has. Each is among `objects`,
     /// and so is the list of its files beside it; the files themselves are
     /// not, see [`gathered_refs`]. A gathered manifest never changes, so two
@@ -4811,7 +4819,7 @@ pub async fn version_refs_after(store: &Store, shape: Shape, version: u64, objec
         .and_then(Value::as_array)
         .map(|all| all.iter().map(|s| (s["snapshot-id"].as_i64().unwrap_or(-1), s["timestamp-ms"].as_i64().unwrap_or(0))).collect())
         .unwrap_or_default();
-    let mut refs = VersionRefs { version, written_ms: state.i64_field("last-updated-ms"), made_from_ms: made_from_ms(&state.doc), snapshot_id: -1, snapshots, objects: HashMap::new(), partial: false, gathered: Vec::new(), wrong: None, unsummed: false };
+    let mut refs = VersionRefs { version, written_ms: state.i64_field("last-updated-ms"), made_from_ms: made_from_ms(&state.doc), snapshot_id: -1, snapshots, objects: HashMap::new(), partial: false, manifest_list: None, exchanged: false, added_rows: 0, gathered: Vec::new(), wrong: None, unsummed: false };
     let Some(snapshot) = state.its_snapshot(&store.url)? else { return Ok(Some(refs)) };
     refs.snapshot_id = snapshot.get("snapshot-id").and_then(Value::as_i64).unwrap_or(-1);
     if !objects {
@@ -4820,6 +4828,9 @@ pub async fn version_refs_after(store: &Store, shape: Shape, version: u64, objec
     let list = snapshot.get("manifest-list").and_then(Value::as_str).context("snapshot without a manifest list")?;
     let list_path = inside(store, list)?;
     refs.objects.insert(list_path.clone(), (RefKind::Metadata, 0));
+    refs.manifest_list = Some(list_path.clone());
+    refs.exchanged = matches!(snapshot["summary"]["operation"].as_str(), Some("replace" | "delete"));
+    refs.added_rows = snapshot["summary"]["added-records"].as_str().and_then(|rows| rows.parse().ok()).unwrap_or(0);
     if let Some(path) = snapshot.get("summary").and_then(|summary| summary.get(SUMMARY_KEY)).and_then(Value::as_str).and_then(|url| refs.within(store, url)) {
         refs.objects.insert(path, (RefKind::Metadata, 0));
     }
@@ -5396,6 +5407,8 @@ pub(crate) mod tests {
         assert_eq!(super::writer_name(" ip-10.0/1 "), Some("ip-10.0_1".to_string()));
         assert_eq!(super::writer_name("  "), None);
     }
+
+    use std::collections::BTreeSet;
 
     use super::*;
     use crate::catalog::Fate;
@@ -8756,6 +8769,12 @@ pub(crate) mod tests {
         fails: std::sync::atomic::AtomicU32,
         /// The versions as far as this one take a second to be read.
         slow: std::sync::atomic::AtomicU64,
+        /// What else is so of an object by this name: it is `refused` to who
+        /// asks for it, or the store is `failing`, says that it is `not
+        /// there` though it lists it, answers `slow`, or gives it out and
+        /// has it `not listed`, or refuses or fails then too; or it is `not
+        /// deleted`.
+        says: std::sync::Mutex<HashMap<String, &'static str>>,
         /// The put lands and its answer is lost.
         lose: std::sync::atomic::AtomicBool,
         /// Whoever waits for an answer that is `lost` is told that the name
@@ -8779,7 +8798,7 @@ pub(crate) mod tests {
     impl Asked {
         /// A table's place in such a store.
         fn over() -> (Store, Arc<Asked>) {
-            let asked = Arc::new(Asked { inner: Arc::new(object_store::memory::InMemory::new()), asked: Arc::default(), requests: Default::default(), hidden: Default::default(), refuses: Default::default(), fails: Default::default(), slow: Default::default(), lose: Default::default(), taken: Default::default(), lost: Default::default(), then: Default::default(), listed: Default::default(), arrives: Default::default() });
+            let asked = Arc::new(Asked { inner: Arc::new(object_store::memory::InMemory::new()), asked: Arc::default(), requests: Default::default(), hidden: Default::default(), refuses: Default::default(), fails: Default::default(), slow: Default::default(), says: Default::default(), lose: Default::default(), taken: Default::default(), lost: Default::default(), then: Default::default(), listed: Default::default(), arrives: Default::default() });
             (Store { store: asked.clone(), prefix: String::new(), url: format!("memory:///asked-{}", uuid::Uuid::now_v7().simple()), pointer: None, again: None }, asked)
         }
 
@@ -8911,6 +8930,14 @@ pub(crate) mod tests {
 
         async fn get_opts(&self, location: &StorePath, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
             self.requests.fetch_add(1, Relaxed);
+            let says = self.says.lock().unwrap().get(location.as_ref()).copied();
+            match says {
+                Some("refused" | "not listed, refused") => return Err(object_store::Error::PermissionDenied { path: location.to_string(), source: "403".into() }),
+                Some("failing" | "not listed, failing") => return Err(object_store::Error::Generic { store: "asked", source: "503".into() }),
+                Some("not there") => return Err(object_store::Error::NotFound { path: location.to_string(), source: "404".into() }),
+                Some("slow") => tokio::time::sleep(Duration::from_secs(30)).await,
+                _ => {}
+            }
             if let Some(version) = Self::version_of(location) {
                 self.asked.lock().unwrap().push(format!("get {version}"));
                 if self.hidden.load(Relaxed) == version {
@@ -8940,6 +8967,11 @@ pub(crate) mod tests {
                     asked.lock().unwrap().push(format!("delete {version}"));
                 }
             });
+            let stays = self.says.lock().unwrap().clone();
+            let locations = locations.map(move |location| match location {
+                Ok(location) if stays.get(location.as_ref()) == Some(&"not deleted") => Err(object_store::Error::Generic { store: "asked", source: "503".into() }),
+                location => location,
+            });
             self.inner.delete_stream(locations.boxed())
         }
 
@@ -8955,7 +8987,9 @@ pub(crate) mod tests {
                     let _ = inner.put(&Self::name(version), PutPayload::from(bytes)).await;
                 }
             });
-            self.inner.list(prefix).chain(after.filter_map(|()| async { None })).boxed()
+            let left_out: Vec<String> = self.says.lock().unwrap().iter().filter(|(_, says)| says.starts_with("not listed")).map(|(name, _)| name.clone()).collect();
+            let listed = self.inner.list(prefix).try_filter(move |object| std::future::ready(!left_out.iter().any(|name| name == object.location.as_ref())));
+            listed.chain(after.filter_map(|()| async { None })).boxed()
         }
 
         async fn list_with_delimiter(&self, prefix: Option<&StorePath>) -> object_store::Result<object_store::ListResult> {
@@ -10286,62 +10320,760 @@ pub(crate) mod tests {
         }
     }
 
-    /// Where upkeep stops at a version that is not the table's newest and
-    /// names what is gone, it goes on once the metadata of that version and
-    /// of those before it is taken away by hand, as the guide has it
-    /// ("Upkeep that deletes nothing"): at the first look, by the handle that
-    /// failed and by a new one, and with the table whole all the while.
-    #[tokio::test(flavor = "current_thread")]
-    async fn upkeep_goes_on_once_the_metadata_up_to_the_version_it_stops_at_is_taken_away() {
+    /// What `version` names, through its gathered manifests too.
+    async fn names_of(store: &Store, version: u64) -> BTreeSet<String> {
+        let refs = version_refs(store, Shape::Otel, version, true).await.unwrap().unwrap();
+        assert!(!refs.partial, "version {version}");
+        let mut names: BTreeSet<String> = refs.objects.keys().cloned().collect();
+        for manifest in &refs.gathered {
+            names.extend(gathered_refs(store, Shape::Otel, manifest).await.unwrap().unwrap().into_iter().map(|(path, _, _)| path));
+        }
+        names
+    }
+
+    /// The manifest list and the aggregates of `version` leave the store, as
+    /// a writer of a release up to 1.0.4 took them away that held its own
+    /// commit for another's, and its list of files if it has one that is not
+    /// to stay. What the version named beside them.
+    async fn take_its_list(store: &Store, asked: &Asked, version: u64, files_too: bool) -> BTreeSet<String> {
+        versions(store).await.unwrap();
+        let mut named = names_of(store, version).await;
+        let gone: Vec<String> = named.iter().filter(|name| name.starts_with("metadata/snap-") || name.starts_with("metadata/agg-")).cloned().collect();
+        assert!(gone.iter().any(|name| name.starts_with("metadata/snap-")));
+        for name in &gone {
+            named.remove(name);
+            asked.inner.delete(&store.key(name)).await.unwrap();
+        }
+        if files_too {
+            let _ = asked.inner.delete(&store.key(&format!("metadata/v{version}.files.json.zst"))).await;
+        }
+        named
+    }
+
+    /// What is in the store and is not the newest version's.
+    async fn not_the_newests(store: &Store, asked: &Asked) -> BTreeSet<String> {
+        let newest = *versions(store).await.unwrap().last().unwrap();
+        let named = names_of(store, newest).await;
+        let list = format!("metadata/v{newest}.files.json.zst");
+        asked.names().await.into_iter().filter(|name| !(named.contains(name) || *name == list || name == CURRENT_LIST || crate::catalog::version_of(name) == Some(newest))).collect()
+    }
+
+    /// The list of its files that a version has whose writer had its answer,
+    /// or that was the newest when another looked the table over.
+    async fn lists_its_files(store: &Store, version: u64) {
+        let refs = version_refs(store, Shape::Otel, version, true).await.unwrap().unwrap();
+        let mut at = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        let bytes = get(store, &store.key(&store.pointer.as_ref().unwrap().file(version).unwrap())).await.unwrap().unwrap();
+        let list = get(store, &store.key(refs.manifest_list.as_ref().unwrap())).await.unwrap().unwrap();
+        (at.state.version, at.state.doc, at.state.manifests) = (version, serde_json::from_slice(&bytes).unwrap(), decode_manifest_list(&list).unwrap());
+        let newest = get(store, &current_list_key(store)).await.unwrap();
+        at.put_file_list().await.unwrap();
+        if let Some(newest) = newest {
+            store.store.put(&current_list_key(store), PutPayload::from(newest)).await.unwrap();
+        }
+    }
+
+    /// A version whose manifest list and aggregates a writer of an earlier
+    /// release took away, having held its own commit for another's, does not
+    /// stop upkeep. Its metadata goes in its turn, and that of the version
+    /// before it, and nothing that either named: that is found by the look
+    /// for files no version names. It is so whether or not the version has a
+    /// list of its files. The table is whole all the while, and every look
+    /// after that one does what it does on a table that never had the fault.
+    ///
+    /// And so where the metadata up to that version was taken away by hand,
+    /// as the guide has it for the releases whose upkeep stops there
+    /// ("Upkeep that deletes nothing").
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn upkeep_goes_on_past_a_version_whose_manifest_list_is_gone() {
+        const NEWER: u64 = KEEP_SNAPSHOTS as u64;
+        let hour = Duration::from_secs(3600);
         for change in [Change::Merge, Change::Drop, Change::Gather] {
-            for orphans_after in [None, Some(Duration::ZERO)] {
-                let mut lost = answer_lost(change, true, KEEP_SNAPSHOTS as u64, None).await;
-                // Left so by a commit that is not known again; where it is,
-                // its manifest list is taken away here.
+            for (by_hand, its_files, orphans_after) in [(false, false, None), (false, false, Some(Duration::ZERO)), (false, true, None), (true, false, None), (true, false, Some(Duration::ZERO))] {
+                let case = format!("{change:?}, by hand: {by_hand}, its list of files is there: {its_files}, {orphans_after:?}");
+                let mut lost = answer_lost(change, true, NEWER, None).await;
+                let mut never = answer_lost(change, true, NEWER, None).await;
                 versions(&lost.store).await.unwrap();
-                let refs = version_refs(&lost.store, Shape::Otel, 4, true).await.unwrap().unwrap();
-                for list in refs.objects.keys().filter(|name| name.starts_with("metadata/snap-")) {
-                    lost.asked.inner.delete(&lost.store.key(list)).await.unwrap();
+                if its_files {
+                    lists_its_files(&lost.store, 4).await;
                 }
-                let said = lost.upkept().await;
-                assert!(said[0].contains("retired 2 versions and failed: version 4 of") && said[1].contains("retired 0 versions and failed: version 4 of"), "{said:?}");
-                assert_eq!(lost.taken_away_up_to(4).await, 2);
+                let before = names_of(&lost.store, 3).await;
+                let named = take_its_list(&lost.store, &lost.asked, 4, !its_files).await;
+                assert_eq!(version_refs(&lost.store, Shape::Otel, 4, true).await.unwrap().unwrap().partial, !its_files, "{case}");
+                let first = if by_hand { 5 } else { 1 };
+                if by_hand {
+                    assert_eq!(lost.taken_away_up_to(4).await, 4);
+                }
 
                 // The versions after it name it in their metadata logs. While
                 // they are kept, a look finds nothing to do and nothing wrong.
-                let hour = Duration::from_secs(3600);
                 let (report, done) = look(&mut lost.other, hour, orphans_after.map(|_| hour)).await;
                 done.unwrap();
-                assert_eq!((report.versions_retired, report.orphans), (0, 0));
+                assert_eq!((report.versions_retired, report.orphans), (0, 0), "{case}");
+                assert_eq!(versions(&lost.store).await.unwrap(), (first..=lost.other.version()).collect::<Vec<u64>>(), "{case}");
+
+                // The look that comes to it, as a server makes it.
+                clock_past(&lost.other);
+                lost.other.expire(now_ms()).await.unwrap();
+                clock_past(&lost.other);
                 let newest = lost.other.version();
-                assert_eq!(versions(&lost.store).await.unwrap(), (5..=newest).collect::<Vec<u64>>());
-                assert_eq!(lost.wrong().await, Vec::<String>::new());
+                let metrics = crate::metrics::Metrics::default();
+                let keep = crate::upkeep::UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after, retention: None };
+                crate::upkeep::run_counted(&lost.store, Shape::Otel, &keep, &metrics).await;
+                let counted = [&metrics.upkeep_runs, &metrics.upkeep_failures, &metrics.upkeep_versions, &metrics.upkeep_versions_without_a_list, &metrics.upkeep_failed_deletes].map(|count| count.load(Relaxed));
+                assert_eq!(counted, [1, 0, newest - first, u64::from(!by_hand), 0], "{case}");
+                assert_eq!(versions(&lost.store).await.unwrap(), [newest], "{case}");
+                assert_eq!(lost.wrong().await, Vec::<String>::new(), "{case}");
 
-                let (report, done) = look(&mut lost.other, Duration::ZERO, orphans_after).await;
-                done.unwrap();
-                assert_eq!((report.versions_retired, report.failed_deletes, report.files_in_doubt), (newest - 5, 0, 0));
-                assert_eq!(versions(&lost.store).await.unwrap(), [newest]);
-                assert_eq!(lost.wrong().await, Vec::<String>::new());
+                // What those two alone named is left to the look for files
+                // no version names, and goes where that is made.
+                let kept = names_of(&lost.store, newest).await;
+                let alone: BTreeSet<String> = named.union(&before).filter(|name| !kept.contains(*name)).cloned().collect();
+                let left = not_the_newests(&lost.store, &lost.asked).await;
+                match orphans_after {
+                    Some(_) => assert!(left.is_empty(), "{case}: {left:?}"),
+                    None if by_hand => assert!(left.is_superset(&alone) && !alone.is_empty(), "{case}: {left:?}, {alone:?}"),
+                    None => assert!(left == alone && !alone.is_empty(), "{case}: {left:?}, {alone:?}"),
+                }
 
-                // What the versions taken away alone named goes as files no
-                // version names, where upkeep looks for those.
-                let refs = version_refs(&lost.store, Shape::Otel, newest, true).await.unwrap().unwrap();
-                let read = read_snapshot_from_manifests(&lost.store, Shape::Otel).await.unwrap().unwrap();
-                let list = format!("metadata/v{newest}.files.json.zst");
-                let named = |name: &str| refs.objects.contains_key(name) || read.files.iter().any(|file| file.path.ends_with(name)) || name == list || name == CURRENT_LIST || crate::catalog::version_of(name) == Some(newest);
-                let left: Vec<String> = lost.asked.names().await.into_iter().filter(|name| !named(name)).collect();
-                assert_eq!(left.is_empty(), orphans_after.is_some(), "{left:?}");
-
-                // A new handle opens the table, adds to it and keeps it.
-                let mut anew = Table::open(lost.store.clone(), TableOptions::default()).await.unwrap().unwrap();
-                anew.append(&[there(&lost.store, "after", 7).await], Some(&delta(7, "api"))).await.unwrap();
-                lost.holds.insert("after".to_string(), 70);
-                let (_, done) = look(&mut anew, Duration::ZERO, orphans_after).await;
-                done.unwrap();
-                assert_eq!(versions(&lost.store).await.unwrap(), [anew.version()]);
-                assert_eq!(lost.wrong().await, Vec::<String>::new());
+                // Each look after it is that of a table without the fault,
+                // here one whose list was not taken: with nothing done since,
+                // after rows and after a merge.
+                look(&mut never.other, hour, None).await.1.unwrap();
+                look(&mut never.other, Duration::ZERO, orphans_after).await.1.unwrap();
+                for since in ["nothing", "rows", "a merge"] {
+                    let mut said = Vec::new();
+                    for table in [&mut lost, &mut never] {
+                        let mut anew = Table::open(table.store.clone(), TableOptions::default()).await.unwrap().unwrap();
+                        match since {
+                            "rows" => {
+                                anew.append(&[there(&table.store, "after", 7).await], Some(&delta(7, "api"))).await.unwrap();
+                                table.holds.insert("after".to_string(), 70);
+                            }
+                            "a merge" => {
+                                let last = anew.manifests().len() - 2;
+                                merge_in_one(&mut anew, last, 2, "last", 10 * NEWER + 70).await;
+                                table.holds.remove("after").unwrap();
+                                table.holds.remove(&format!("newer{NEWER}")).unwrap();
+                                table.holds.insert("last".to_string(), 10 * NEWER + 70);
+                            }
+                            _ => {}
+                        }
+                        let (report, done) = look(&mut anew, Duration::ZERO, orphans_after).await;
+                        done.unwrap();
+                        assert_eq!(versions(&table.store).await.unwrap(), [anew.version()], "{case}, after {since}");
+                        assert_eq!(table.wrong().await, Vec::<String>::new(), "{case}, after {since}");
+                        said.push(serde_json::to_value(&report).unwrap());
+                    }
+                    assert_eq!(said[0], said[1], "{case}, after {since}");
+                }
             }
         }
+    }
+
+    /// A table whose fourth version `change` made, or rows of `f3`, with
+    /// `newer` versions of rows after it: every writer had its answers.
+    async fn fourth_by(change: Change, in_catalog: bool, newer: u64) -> Lost {
+        let (asked, place) = a_place(in_catalog);
+        let mut other = Table::open_or_create(place(), TableOptions::default()).await.unwrap();
+        for n in 1..=2 {
+            other.append(&[there(&place(), &format!("f{n}"), n).await], Some(&delta(n, "api"))).await.unwrap();
+        }
+        let first = first_two(&mut other).await;
+        let mut holds: BTreeMap<String, u64> = [("f1".to_string(), 10), ("f2".to_string(), 20)].into();
+        match change {
+            Change::Merge => {
+                other.replace(&first, &[there(&place(), "merged", 3).await]).await.unwrap();
+                holds = [("merged".to_string(), 30)].into();
+            }
+            Change::Drop => {
+                other.drop_files(&first).await.unwrap();
+                holds.clear();
+            }
+            Change::Gather => drop(other.regather(&[first[0].0.clone(), first[1].0.clone()], 10, &|_| false).await.unwrap().unwrap()),
+            _ => {
+                other.append(&[there(&place(), "f3", 3).await], Some(&delta(3, "api"))).await.unwrap();
+                holds.insert("f3".to_string(), 30);
+            }
+        }
+        for n in 1..=newer {
+            other.append(&[there(&place(), &format!("newer{n}"), n).await], Some(&delta(n, "web"))).await.unwrap();
+            holds.insert(format!("newer{n}"), 10 * n);
+        }
+        Lost { store: place(), asked, other, told: String::new(), made: true, in_doubt: false, left: Vec::new(), holds }
+    }
+
+    /// The fifth version has the snapshot of the fourth, as one has that
+    /// changed a property or took old snapshots out.
+    async fn the_fifth_changes_no_file(lost: &Lost) {
+        versions(&lost.store).await.unwrap();
+        let place = lost.store.pointer.as_ref().unwrap();
+        let of = |version| StorePath::from(place.file(version).unwrap());
+        let doc = |bytes: Bytes| serde_json::from_slice::<Value>(&bytes).unwrap();
+        let (fourth, mut fifth) = (doc(get(&lost.store, &of(4)).await.unwrap().unwrap()), doc(get(&lost.store, &of(5)).await.unwrap().unwrap()));
+        for key in ["snapshots", "current-snapshot-id"] {
+            fifth[key] = fourth[key].clone();
+        }
+        lost.asked.inner.put(&of(5), PutPayload::from(fifth.to_string().into_bytes())).await.unwrap();
+        lost.asked.inner.delete(&StorePath::from("metadata/v5.files.json.zst")).await.unwrap();
+    }
+
+    /// It goes past an old version whose list is not there, and past two such
+    /// side by side, and past no other. It stops, with nothing deleted from
+    /// there on, at one whose list is there and that names a manifest which
+    /// is not; at the newest, whatever is gone of it; where the store refuses
+    /// to give the list out or fails, which does not say that it is not
+    /// there, and once it answers again the version is one like any other;
+    /// and where a listing has the list and the store says that it is not
+    /// there. A list the listing leaves out and a slow one are there.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn upkeep_goes_past_no_version_but_an_old_one_whose_list_is_not_there() {
+        const NEWEST: u64 = 10;
+        let damaged = "names objects that are not in the store";
+        for change in [Change::Merge, Change::Drop, Change::Gather] {
+            // What is so, what the look then fails with, and how many of the
+            // versions it goes past.
+            for (what, fails, past) in [
+                ("its list is gone", None, 1),
+                ("two lists are gone", None, 2),
+                ("a manifest is gone", Some("not in the store"), 0),
+                ("the newest's list is gone", Some(damaged), 0),
+                ("refused", Some("403"), 0),
+                ("failing", Some("503"), 0),
+                ("not there", Some(damaged), 0),
+                ("not listed", None, 0),
+                ("not listed, refused", Some("403"), 0),
+                ("not listed, failing", Some("503"), 0),
+                ("slow", None, 0),
+            ] {
+                let case = format!("{change:?}: {what}");
+                let mut lost = fourth_by(change, true, NEWEST - 6).await;
+                // The first of the manifests is not the newest version's: a
+                // drop left none of its own, and it is the fifth's.
+                let (first, rows, damaged_at) = match change {
+                    Change::Merge => (vec!["merged"], 30, 4),
+                    Change::Drop => (vec!["newer1"], 10, 5),
+                    _ => (vec!["f1", "f2"], 30, 4),
+                };
+                merge_in_one(&mut lost.other, 0, 1, "again", rows).await;
+                lost.holds.retain(|name, _| !first.contains(&name.as_str()));
+                lost.holds.insert("again".to_string(), rows);
+                clock_past(&lost.other);
+                lost.other.expire(now_ms()).await.unwrap();
+                clock_past(&lost.other);
+                let newest = lost.other.version();
+                assert_eq!(newest, NEWEST);
+                versions(&lost.store).await.unwrap();
+                let list_of = async |version: u64| version_refs(&lost.store, Shape::Otel, version, true).await.unwrap().unwrap().manifest_list.unwrap();
+                let list = list_of(4).await;
+                let mut named = BTreeSet::new();
+                match what {
+                    "its list is gone" => named = take_its_list(&lost.store, &lost.asked, 4, true).await,
+                    "two lists are gone" => {
+                        the_fifth_changes_no_file(&lost).await;
+                        named = take_its_list(&lost.store, &lost.asked, 4, true).await;
+                    }
+                    "a manifest is gone" => {
+                        let manifest = names_of(&lost.store, damaged_at).await.into_iter().find(|name| name.ends_with("-m0.avro") || name.ends_with("-g0.avro"));
+                        lost.asked.inner.delete(&StorePath::from(manifest.unwrap())).await.unwrap();
+                        for version in 4..newest {
+                            lost.asked.inner.delete(&StorePath::from(format!("metadata/v{version}.files.json.zst"))).await.unwrap();
+                        }
+                    }
+                    "the newest's list is gone" => {
+                        lost.asked.inner.delete(&StorePath::from(list_of(newest).await)).await.unwrap();
+                        lost.asked.inner.delete(&StorePath::from(format!("metadata/v{newest}.files.json.zst"))).await.unwrap();
+                    }
+                    _ => {
+                        // The list of its files stays where the version is
+                        // to be read without the other.
+                        if !what.starts_with("not listed, ") {
+                            lost.asked.inner.delete(&StorePath::from("metadata/v4.files.json.zst")).await.unwrap();
+                        }
+                        lost.asked.says.lock().unwrap().insert(list.clone(), what);
+                    }
+                }
+                let before: BTreeSet<String> = lost.asked.names().await.into_iter().collect();
+                let says = std::mem::take(&mut *lost.asked.says.lock().unwrap());
+                let missing = lost.gone().await;
+                // What goes in its turn with a version after it.
+                let mut later = BTreeSet::new();
+                for version in (4 + past..=newest).filter(|_| past > 0) {
+                    later.extend(names_of(&lost.store, version).await);
+                }
+                *lost.asked.says.lock().unwrap() = says;
+                let keep = crate::upkeep::UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: None, retention: None };
+                let mut report = crate::upkeep::Report::default();
+                let done = crate::upkeep::run(&lost.store, Shape::Otel, &keep, false, &mut report).await;
+                let after: BTreeSet<String> = lost.asked.names().await.into_iter().collect();
+                assert_eq!(report.versions_without_a_list, past, "{case}");
+                if let Some(words) = fails {
+                    let err = format!("{:#}", done.expect_err(&case));
+                    assert!(err.contains(words), "{case}: {err}");
+                    // Up to the version before it all is done as ever.
+                    let retired = match (what, change) {
+                        ("the newest's list is gone", _) => 0,
+                        ("a manifest is gone", Change::Drop) => 3,
+                        _ => 2,
+                    };
+                    assert_eq!(report.versions_retired, retired, "{case}: {err}");
+                    let kept: Vec<u64> = (retired + 1..=newest).collect();
+                    assert_eq!(versions(&lost.store).await.unwrap(), kept, "{case}");
+                    if retired == 0 {
+                        assert_eq!(after, before, "{case}");
+                    }
+                    // What a version that is kept named and was there still is.
+                    lost.asked.says.lock().unwrap().clear();
+                    assert!(lost.gone().await.iter().all(|gone| missing.contains(gone)), "{case}: {:?}", lost.gone().await);
+                    if what.ends_with("gone") {
+                        continue;
+                    }
+                    // The store answers again, and nothing of the version is gone.
+                    for version in kept {
+                        assert!(names_of(&lost.store, version).await.is_subset(&after), "{case}: version {version}");
+                    }
+                    report = crate::upkeep::Report::default();
+                    crate::upkeep::run(&lost.store, Shape::Otel, &keep, false, &mut report).await.unwrap();
+                    assert_eq!((report.versions_retired, report.versions_without_a_list), (newest - 3, 0), "{case}");
+                } else {
+                    done.unwrap();
+                    assert_eq!(report.versions_retired, newest - 1, "{case}");
+                }
+                lost.asked.says.lock().unwrap().clear();
+                assert_eq!(versions(&lost.store).await.unwrap(), [newest], "{case}");
+                assert_eq!(lost.wrong().await, Vec::<String>::new(), "{case}");
+                // Nothing it named went with a version that was gone past.
+                let left = not_the_newests(&lost.store, &lost.asked).await;
+                assert_eq!(left.is_empty(), past == 0, "{case}: {left:?}");
+                assert!(named.is_subset(&after.union(&later).cloned().collect()), "{case}: {named:?}, {left:?}");
+            }
+        }
+    }
+
+    /// Rows that a writer without a log committed, and whose version has lost
+    /// its list, were put in the table a second time by that writer, of the
+    /// same file. That may have left the table in between, and a version that
+    /// is kept may name it again. Upkeep does not go past such a version: it
+    /// stops there, as it always has, says what is so, and deletes nothing
+    /// that a version it keeps names.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn upkeep_does_not_go_past_rows_that_may_be_in_the_table_a_second_time() {
+        for its_files in [false, true] {
+            let mut lost = fourth_by(Change::Rows, true, 1).await;
+            // Merged, and so gone from the table, and then put in again by
+            // the writer that comes back, and merged once more.
+            merge_in_one(&mut lost.other, 2, 2, "both", 40).await;
+            let twice = DataFile { path: lost.store.url_for("data/f3.parquet"), ..file(3) };
+            std::thread::sleep(Duration::from_millis(400));
+            lost.other.append(&[twice], Some(&delta(3, "api"))).await.unwrap();
+            let again = lost.other.version();
+            let since = Instant::now();
+            merge_in_one(&mut lost.other, 2, 2, "all", 70).await;
+            lost.holds = [("f1", 10), ("f2", 20), ("all", 70)].map(|(name, rows)| (name.to_string(), rows)).into();
+            clock_past(&lost.other);
+            lost.other.expire(now_ms()).await.unwrap();
+            assert_eq!(lost.wrong().await, Vec::<String>::new());
+            take_its_list(&lost.store, &lost.asked, 4, !its_files).await;
+
+            // The versions up to the one that names it again are past, and
+            // that one is kept.
+            let keep = crate::upkeep::UpkeepConfig { keep: since.elapsed() + Duration::from_millis(200), interval: Duration::ZERO, orphans_after: Some(Duration::ZERO), retention: None };
+            for retired in [2, 0] {
+                let metrics = crate::metrics::Metrics::default();
+                crate::upkeep::run_counted(&lost.store, Shape::Otel, &keep, &metrics).await;
+                let counted = [&metrics.upkeep_runs, &metrics.upkeep_failures, &metrics.upkeep_versions, &metrics.upkeep_versions_without_a_list].map(|count| count.load(Relaxed));
+                assert_eq!(counted, [0, 1, retired, 0], "its list of files is there: {its_files}");
+            }
+            let err = crate::upkeep::run(&lost.store, Shape::Otel, &keep, false, &mut Default::default()).await.unwrap_err();
+            let said = format!("{err:#}");
+            assert!(said.starts_with("version 4 of ") && said.contains(" names objects that are not in the store, its manifest list among them") && said.contains("it added 30 rows"), "{said}");
+            for version in versions(&lost.store).await.unwrap() {
+                let refs = version_refs(&lost.store, Shape::Otel, version, true).await.unwrap().unwrap();
+                for name in refs.objects.keys().filter(|_| version != 4) {
+                    assert!(lost.asked.inner.head(&lost.store.key(name)).await.is_ok(), "version {version} of {again} and on names {name}, its list of files is there: {its_files}");
+                }
+            }
+        }
+    }
+
+    /// A look that is cut short as it goes past such a version leaves none
+    /// without a list for the next to begin at, and the next goes on: at
+    /// whichever of its deletes that was.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_look_cut_short_as_it_goes_past_a_version_leaves_the_next_nothing_to_undo() {
+        for change in [Change::Merge, Change::Drop, Change::Gather] {
+            for (two, stays, oldest) in [(false, 4, 3), (false, 3, 5), (true, 5, 3), (true, 4, 6), (true, 3, 6)] {
+                let case = format!("{change:?}, the fifth too: {two}, the metadata of version {stays} is not deleted");
+                let mut lost = fourth_by(change, true, 5).await;
+                if two {
+                    the_fifth_changes_no_file(&lost).await;
+                }
+                clock_past(&lost.other);
+                lost.other.expire(now_ms()).await.unwrap();
+                clock_past(&lost.other);
+                versions(&lost.store).await.unwrap();
+                // The aggregates stay here, which the metadata itself names;
+                // of the rest, what a later version names goes in its turn.
+                let mut named = names_of(&lost.store, 4).await;
+                for version in 6..=lost.other.version() {
+                    named = named.difference(&names_of(&lost.store, version).await).cloned().collect();
+                }
+                let list = version_refs(&lost.store, Shape::Otel, 4, true).await.unwrap().unwrap().manifest_list.unwrap();
+                named.remove(&list);
+                for name in [list, "metadata/v4.files.json.zst".to_string()] {
+                    lost.asked.inner.delete(&StorePath::from(name)).await.unwrap();
+                }
+                let metadata = lost.store.pointer.as_ref().unwrap().file(stays).unwrap();
+                lost.asked.says.lock().unwrap().insert(metadata, "not deleted");
+                let keep = crate::upkeep::UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: None, retention: None };
+                let mut report = crate::upkeep::Report::default();
+                let err = crate::upkeep::run(&lost.store, Shape::Otel, &keep, false, &mut report).await.unwrap_err();
+                assert!(format!("{err:#}").contains(&format!("version {stays} of ")), "{case}: {err:#}");
+                assert_eq!(versions(&lost.store).await.unwrap()[0], oldest, "{case}");
+                lost.asked.says.lock().unwrap().clear();
+
+                let mut report = crate::upkeep::Report::default();
+                crate::upkeep::run(&lost.store, Shape::Otel, &keep, false, &mut report).await.unwrap();
+                let newest = lost.other.version();
+                assert_eq!(versions(&lost.store).await.unwrap(), [newest], "{case}");
+                assert_eq!(lost.wrong().await, Vec::<String>::new(), "{case}");
+                let there: BTreeSet<String> = lost.asked.names().await.into_iter().collect();
+                assert!(named.is_subset(&there), "{case}: {named:?}, {there:?}");
+                assert_eq!((lost.upkept().await, not_the_newests(&lost.store, &lost.asked).await), Default::default(), "{case}");
+            }
+        }
+    }
+
+    /// In a table kept by its own directory no writer took such a list away:
+    /// its commit is known by its version for as long as that is there. One
+    /// whose list is gone is damaged in some other way, and upkeep stops at
+    /// it with nothing deleted from there on.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn upkeep_does_not_go_past_a_version_without_a_list_where_there_is_no_catalog() {
+        for change in [Change::Merge, Change::Drop, Change::Gather] {
+            let mut lost = fourth_by(change, false, 5).await;
+            clock_past(&lost.other);
+            lost.other.expire(now_ms()).await.unwrap();
+            take_its_list(&lost.store, &lost.asked, 4, true).await;
+            for retired in [2, 0] {
+                let (report, done) = look(&mut lost.other, Duration::ZERO, Some(Duration::ZERO)).await;
+                assert!(format!("{:#}", done.unwrap_err()).contains("version 4 of "), "{change:?}");
+                assert_eq!((report.versions_retired, report.versions_without_a_list, versions(&lost.store).await.unwrap()[0]), (retired, 0, 3), "{change:?}");
+            }
+        }
+    }
+
+    /// Another keeper that is taking the version out of the store at the same
+    /// time deletes its manifest list before its metadata: that is not a
+    /// version to go past, and the look ends with nothing more deleted.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn upkeep_leaves_a_version_without_a_list_to_another_keeper_that_is_taking_it_away() {
+        let mut lost = fourth_by(Change::Merge, true, 5).await;
+        clock_past(&lost.other);
+        lost.other.expire(now_ms()).await.unwrap();
+        clock_past(&lost.other);
+        take_its_list(&lost.store, &lost.asked, 4, true).await;
+        let keep = crate::upkeep::UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: None, retention: None };
+        let mut report = crate::upkeep::Report::default();
+        let metadata = StorePath::from(lost.store.pointer.as_ref().unwrap().file(4).unwrap());
+        let another = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            lost.asked.inner.delete(&metadata).await.unwrap();
+        };
+        let (done, ()) = tokio::join!(crate::upkeep::run(&lost.store, Shape::Otel, &keep, false, &mut report), another);
+        done.unwrap();
+        assert_eq!((report.versions_retired, report.versions_without_a_list), (2, 0));
+    }
+
+    /// One table in a catalog by chance: commits of every kind, versions
+    /// whose lists a writer of an earlier release took away, and looks of
+    /// upkeep that keep versions from anywhere on. What was done, what of it
+    /// came to pass, and what is wrong.
+    async fn lists_gone_by_chance(seed: u64) -> (Vec<String>, BTreeMap<&'static str, usize>, Vec<String>) {
+        let (asked, place) = a_place(true);
+        let store = place();
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut draw = move |of: usize| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            ((state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 16) % of as u64) as usize
+        };
+        for _ in 0..4 {
+            draw(2);
+        }
+        let mut table = Table::open_or_create(place(), TableOptions::default()).await.unwrap();
+        let (mut said, mut came, mut wrong): (Vec<String>, BTreeMap<&str, usize>, Vec<String>) = Default::default();
+        // The commits of rows whose rows each file holds, and how many times
+        // those of each commit are to be there.
+        let (mut holds, mut times): (BTreeMap<String, Vec<String>>, BTreeMap<String, usize>) = Default::default();
+        // What each version named whose list is gone, and those of them that
+        // put rows in.
+        let (mut gone, mut rows_gone): (BTreeMap<u64, BTreeSet<String>>, BTreeSet<u64>) = Default::default();
+        let base = |path: &str| path.rsplit('/').next().unwrap().trim_end_matches(".parquet").to_string();
+        for round in 0..45 {
+            // No version is dated ahead of the clock, nor then of the files
+            // of the next: the look for files no version names goes by that.
+            std::thread::sleep(Duration::from_millis((table.state.i64_field("last-updated-ms") - now_ms()).max(0) as u64 + 1 + draw(2) as u64));
+            let what = ["rows", "rows", "rows", "rows", "merge", "merge", "merge", "fold", "drop", "gather", "a list goes", "a list goes", "a list goes", "rows again", "upkeep", "upkeep", "upkeep"][draw(17)];
+            let version = table.version();
+            match what {
+                "rows" => {
+                    let name = format!("c{}", holds.len());
+                    let tens = 1 + draw(3) as u64;
+                    let log = format!("{}|0/1:{round}", now_ms());
+                    table.append_logged(&[there(&store, &name, tens).await], Some(&delta(tens, "api")), (draw(2) == 0).then_some(("one", log.as_str()))).await.unwrap();
+                    times.insert(name.clone(), 1);
+                    holds.insert(name.clone(), vec![name]);
+                }
+                "merge" | "fold" | "drop" | "gather" => {
+                    let groups = table.list_files().await.unwrap();
+                    let all: Vec<_> = table.manifests().to_vec().into_iter().zip(groups).filter(|(_, files)| !files.is_empty()).map(|(manifest, files)| (manifest, files.as_ref().clone())).collect();
+                    if all.is_empty() {
+                        continue;
+                    }
+                    let (from, most) = (draw(all.len()), if what == "drop" { 1 } else { 1 + draw(4) });
+                    let taken: Vec<_> = all.into_iter().skip(from).take(most).collect();
+                    let files: Vec<&LiveFile> = taken.iter().flat_map(|(_, files)| files).collect();
+                    let of: Vec<String> = files.iter().flat_map(|file| holds[&base(&file.path)].clone()).collect();
+                    match what {
+                        "drop" => {
+                            table.drop_files(&taken).await.unwrap();
+                            of.iter().for_each(|name| *times.get_mut(name).unwrap() -= 1);
+                        }
+                        "gather" => {
+                            let sources: Vec<ManifestRef> = taken.iter().map(|(manifest, _)| manifest.clone()).collect();
+                            table.regather(&sources, 10, &|_| false).await.unwrap();
+                        }
+                        // One file in their place, or two that share their rows.
+                        _ => {
+                            let tens = files.iter().map(|file| file.rows).sum::<u64>() / 10;
+                            let parts = if what == "fold" && tens > 1 { vec![1, tens - 1] } else { vec![tens] };
+                            let mut puts = Vec::new();
+                            for (n, tens) in parts.iter().enumerate() {
+                                let name = format!("c{}", holds.len());
+                                puts.push(DataFile { rows: 10 * tens, ..there(&store, &name, 3).await });
+                                holds.insert(name, if n == 0 { of.clone() } else { Vec::new() });
+                            }
+                            table.replace(&taken, &puts).await.unwrap();
+                        }
+                    }
+                }
+                // Of a version that is not the newest, nor of a snapshot
+                // that still is; and of others of that snapshot with it.
+                "a list goes" | "rows again" => {
+                    let there = versions(&store).await.unwrap();
+                    let mut all = Vec::new();
+                    for version in there.iter().filter(|version| !gone.contains_key(version)) {
+                        all.push(version_refs(&store, Shape::Otel, *version, true).await.unwrap().unwrap());
+                    }
+                    let now = all.last().unwrap().snapshot_id;
+                    let mut taken: Vec<&VersionRefs> = all.iter().filter(|refs| refs.snapshot_id != now && refs.manifest_list.is_some() && refs.exchanged == (what == "a list goes")).collect();
+                    if what == "rows again" {
+                        // Rows whose file has left the table since: their
+                        // writer puts it in once more. In few of the tables,
+                        // since upkeep stops there from then on.
+                        let named = names_of(&store, table.version()).await;
+                        taken.retain(|refs| (seed + round) % 4 == 0 && refs.objects.keys().any(|name| name.starts_with("data/") && !named.contains(name)));
+                    }
+                    if taken.is_empty() {
+                        continue;
+                    }
+                    let list = taken[draw(taken.len())].manifest_list.clone().unwrap();
+                    let its: Vec<u64> = all.iter().filter(|refs| refs.manifest_list.as_ref() == Some(&list)).map(|refs| refs.version).collect();
+                    if what == "rows again" {
+                        // The file that its commit added, which the version
+                        // right before it does not name.
+                        let before: BTreeSet<String> = match all.iter().find(|refs| refs.version + 1 == its[0]) {
+                            Some(refs) => names_of(&store, refs.version).await,
+                            None => continue,
+                        };
+                        let named = names_of(&store, table.version()).await;
+                        let added: Vec<String> = names_of(&store, its[0]).await.into_iter().filter(|name| name.starts_with("data/") && !before.contains(name) && !named.contains(name)).collect();
+                        let [added] = &added[..] else { continue };
+                        let rows = all.iter().find(|refs| refs.version == its[0]).unwrap().added_rows;
+                        table.append(&[DataFile { path: store.url_for(added), rows, ..file(rows / 10) }], None).await.unwrap();
+                        holds[&base(added)].iter().for_each(|name| *times.get_mut(name).unwrap() += 1);
+                        rows_gone.extend(&its);
+                    }
+                    let files_too = draw(4) > 0;
+                    for (n, version) in its.iter().enumerate() {
+                        let named = match n {
+                            0 => take_its_list(&store, &asked, *version, files_too).await,
+                            _ => gone[&its[0]].clone(),
+                        };
+                        if files_too {
+                            let _ = asked.inner.delete(&store.key(&format!("metadata/v{version}.files.json.zst"))).await;
+                        }
+                        gone.insert(*version, named);
+                    }
+                    *came.entry(if files_too { "a list gone" } else { "a list gone and not that of the files" }).or_default() += 1;
+                    said.push(format!("{what}: {its:?}, its list of files too: {files_too}"));
+                    continue;
+                }
+                _ => {
+                    let from = versions(&store).await.unwrap();
+                    let kept = version_refs(&store, Shape::Otel, from[draw(from.len())], false).await.unwrap().unwrap().written_ms;
+                    let kept = Duration::from_millis((now_ms() - kept).max(0) as u64 + draw(15) as u64);
+                    clock_past(&table);
+                    table.expire(now_ms() - kept.as_millis() as i64).await.unwrap();
+                    clock_past(&table);
+                    let from = versions(&store).await.unwrap();
+                    let mut names: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+                    for version in &from {
+                        if !gone.contains_key(version) {
+                            names.insert(*version, names_of(&store, *version).await);
+                        }
+                    }
+                    let (orphans_after, dry_run) = ([None, None, Some(Duration::ZERO)][draw(3)], draw(5) == 0);
+                    let cfg = crate::upkeep::UpkeepConfig { keep: kept, interval: Duration::ZERO, orphans_after, retention: None };
+                    let there: BTreeSet<String> = asked.names().await.into_iter().collect();
+                    let mut report = crate::upkeep::Report::default();
+                    let done = crate::upkeep::run(&store, Shape::Otel, &cfg, dry_run, &mut report).await;
+                    let after: BTreeSet<String> = asked.names().await.into_iter().collect();
+                    let left = versions(&store).await.unwrap();
+                    said.push(format!("upkeep of {from:?}, dry: {dry_run}, {orphans_after:?}: leaves {left:?}, {}", done.as_ref().map_or_else(|err| format!("{err:#}"), |()| "well".to_string())));
+                    let mut bad = |what: String| wrong.push(format!("round {round}: {what}"));
+                    match &done {
+                        Ok(()) => {}
+                        Err(err) if rows_gone.iter().any(|version| left.first() < Some(version) && format!("{err:#}").starts_with(&format!("version {version} of "))) => *came.entry("stopped at rows").or_default() += 1,
+                        // The look for files no version names goes by the
+                        // oldest version too, and is not made while that has
+                        // no list: until its time has come.
+                        Err(err) if orphans_after.is_some() && gone.contains_key(&left[0]) && format!("{err:#}").starts_with(&format!("version {} of ", left[0])) => {}
+                        Err(err) => bad(format!("{err:#}")),
+                    }
+                    if dry_run {
+                        if after != there {
+                            bad("a dry run changed the store".to_string());
+                        }
+                        continue;
+                    }
+                    if left != (left[0]..=table.version()).collect::<Vec<u64>>() {
+                        bad("the versions left are not in a row".to_string());
+                    }
+                    for (version, names) in names.iter().filter(|(version, _)| **version >= left[0]) {
+                        for name in names.difference(&after) {
+                            bad(format!("version {version} is kept, and {name} is gone, which it names"));
+                        }
+                    }
+                    // Of a version that was gone past, not of the one the
+                    // look began at, which goes as it always did.
+                    let past: Vec<u64> = from[1..].iter().copied().filter(|version| *version < left[0] && gone.contains_key(version)).collect();
+                    if report.versions_without_a_list != past.len() as u64 {
+                        bad(format!("{} versions without a list are said, and {past:?} were gone past", report.versions_without_a_list));
+                    }
+                    if past.windows(2).any(|two| two[0] + 1 == two[1]) {
+                        *came.entry("two side by side").or_default() += 1;
+                    }
+                    if orphans_after.is_none() {
+                        for version in &past {
+                            *came.entry("gone past, and nothing it alone named with it").or_default() += 1;
+                            let later: BTreeSet<&String> = names.range(version..).flat_map(|(_, names)| names).collect();
+                            for name in gone[version].iter().filter(|name| there.contains(*name) && !later.contains(name) && !after.contains(*name)) {
+                                bad(format!("version {version} was gone past, and {name} is gone, which it alone named"));
+                            }
+                        }
+                    }
+                    if !past.is_empty() && left.len() > 1 {
+                        *came.entry("gone past, and later ones kept").or_default() += 1;
+                    }
+                    continue;
+                }
+            }
+            said.push(format!("{what}: version {version} to {}", table.version()));
+        }
+        // Every row is there as many times as it was put in and not dropped.
+        let newest = read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap();
+        let mut found: BTreeMap<String, usize> = times.keys().map(|name| (name.clone(), 0)).collect();
+        for name in newest.files.iter().flat_map(|file| &holds[&base(&file.path)]) {
+            *found.get_mut(name).unwrap() += 1;
+        }
+        if found != times {
+            wrong.push(format!("the rows of the commits are in the table {found:?} times, and are to be {times:?}"));
+        }
+        if rows_gone.is_empty() {
+            let mut end = Lost { store: place(), asked: asked.clone(), other: table, told: String::new(), made: true, in_doubt: false, left: Vec::new(), holds: newest.files.iter().map(|file| (base(&file.path), file.rows)).collect() };
+            wrong.extend(end.upkept().await);
+            wrong.extend(not_the_newests(&store, &asked).await.into_iter().map(|name| format!("{name} is left at the end")));
+        }
+        (said, came, wrong)
+    }
+
+    /// Whatever commits, versions without their lists and looks of upkeep
+    /// come one after another, no look deletes what a version it keeps names,
+    /// or what a version it goes past alone named; it stops nowhere but at
+    /// rows that were put in again; and in the end nothing is left that no
+    /// version names. Other schedules than these are tried where
+    /// `SIGLAKE_TEST_SEEDS` names them.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn upkeep_that_goes_past_versions_by_chance_deletes_nothing_that_is_named() {
+        let mut came: BTreeMap<&str, usize> = BTreeMap::new();
+        let asked = std::env::var("SIGLAKE_TEST_SEEDS").ok().map(|seeds| {
+            let (from, to) = seeds.split_once("..").expect("two numbers");
+            from.parse::<u64>().unwrap()..to.parse::<u64>().unwrap()
+        });
+        for seed in asked.clone().unwrap_or(0..150) {
+            let (said, also, wrong) = lists_gone_by_chance(seed).await;
+            assert!(wrong.is_empty(), "seed {seed}:\n{}\nwrong:\n{}", said.join("\n"), wrong.join("\n"));
+            for (what, times) in also {
+                *came.entry(what).or_default() += times;
+            }
+        }
+        eprintln!("{came:?}");
+        assert!(asked.is_some() || came.len() == 6 && came.values().all(|&times| times >= 10), "{came:?}");
+    }
+
+    /// What a look of upkeep asks of the store on a table that has every
+    /// list it names, which is what it asked before it went past any that
+    /// has not: of a table in a catalog and of one by its own directory,
+    /// where nothing is due, where all is, and with the look for files no
+    /// version names.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_look_of_upkeep_over_a_table_with_its_lists_asks_for_nothing_more() {
+        let mut all = Vec::new();
+        for in_catalog in [true, false] {
+            let (asked, place) = a_place(in_catalog);
+            let mut table = Table::open_or_create(place(), TableOptions::default()).await.unwrap();
+            for n in 1..=3 {
+                table.append(&[there(&place(), &format!("f{n}"), n).await], Some(&delta(n, "api"))).await.unwrap();
+            }
+            merge_in_one(&mut table, 0, 2, "merged", 30).await;
+            let gathered = table.manifests()[..2].to_vec();
+            table.regather(&gathered, 10, &|_| false).await.unwrap().unwrap();
+            table.append(&[there(&place(), "f4", 4).await], Some(&delta(4, "api"))).await.unwrap();
+            merge_in_one(&mut table, 1, 1, "last", 40).await;
+            for (what, kept, orphans_after) in [("nothing is due", 3600, None), ("all is due", 0, None), ("nothing is left", 0, None), ("files no version names", 0, Some(Duration::ZERO))] {
+                let kept = Duration::from_secs(kept);
+                table.refresh().await.unwrap();
+                clock_past(&table);
+                table.expire(now_ms() - kept.as_millis() as i64).await.unwrap();
+                clock_past(&table);
+                forget_gathered(table.store(), &HashSet::new());
+                let keep = crate::upkeep::UpkeepConfig { keep: kept, interval: Duration::ZERO, orphans_after, retention: None };
+                let mut report = crate::upkeep::Report::default();
+                asked.said();
+                let before = asked.requests.load(Relaxed);
+                crate::upkeep::run(table.store(), Shape::Otel, &keep, false, &mut report).await.unwrap();
+                let requests = asked.requests.load(Relaxed) - before;
+                let mut of_versions: BTreeMap<String, u64> = BTreeMap::new();
+                for said in asked.said() {
+                    *of_versions.entry(said.split(' ').next().unwrap().to_string()).or_default() += 1;
+                }
+                all.push((in_catalog, what, report.versions_retired, requests, of_versions.into_iter().map(|(what, times)| format!("{times} {what}")).collect::<Vec<_>>().join(", ")));
+            }
+        }
+        let all: Vec<(bool, &str, u64, u64, &str)> = all.iter().map(|(in_catalog, what, retired, requests, of)| (*in_catalog, *what, *retired, *requests, of.as_str())).collect();
+        assert_eq!(all, [
+            (true, "nothing is due", 0, 7, "5 get, 1 list"),
+            (true, "all is due", 8, 50, "8 delete, 14 get, 4 list"),
+            (true, "nothing is left", 0, 2, "1 get, 1 list"),
+            (true, "files no version names", 0, 12, "4 get, 5 list"),
+            (false, "nothing is due", 0, 6, "3 get, 1 list"),
+            (false, "all is due", 8, 49, "8 delete, 11 get, 4 list"),
+            (false, "nothing is left", 0, 2, "1 list"),
+            (false, "files no version names", 0, 12, "2 get, 5 list"),
+        ]);
     }
 
     /// What a writer whose answer was lost is told, for each kind of commit,

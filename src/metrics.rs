@@ -449,6 +449,10 @@ counters! {
     /// of each table without a catalog this process keeps (gauge, see
     /// [`crate::upkeep::retire`]): left where they are until someone acts.
     upkeep_versions_apart,
+    /// Of the versions retired, those whose manifest list was not in the
+    /// store: releases up to 1.0.4 could delete one, see
+    /// [`crate::upkeep::retire`].
+    upkeep_versions_without_a_list,
     /// Retention: snapshots that took commits past it out of the table,
     /// and the files, rows and bytes that left with them.
     retention_commits,

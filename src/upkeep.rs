@@ -226,6 +226,10 @@ pub struct Report {
     /// newest names, or that are of another size than it says: left.
     #[serde(skip_serializing_if = "iceberg::is_zero")]
     pub files_in_doubt: u64,
+    /// Versions retired whose manifest list was not in the store, see
+    /// [`retire`]. They are among `versions_retired`.
+    #[serde(skip_serializing_if = "iceberg::is_zero")]
+    pub versions_without_a_list: u64,
 }
 
 fn how_many<S: serde::Serializer>(versions: &BTreeSet<u64>, to: S) -> std::result::Result<S::Ok, S::Error> {
@@ -323,6 +327,20 @@ impl Held {
             bail!("version {} of {} names {path}, {wrong}: the table is damaged, and nothing of it is deleted", version.version, store.url);
         }
         Ok(true)
+    }
+
+    /// Whether the manifest list of `version` is not in the store: the
+    /// listing has it not, and asked for it by its name the store says that
+    /// nothing is there. Any other answer is an error: a store that does not
+    /// give it out, or does not answer, has not said that. A list that is in
+    /// the listing is not asked for.
+    async fn lacks_its_list(&self, store: &Store, version: &VersionRefs) -> Result<bool> {
+        let Some(list) = version.manifest_list.as_ref().filter(|list| !self.others.contains_key(*list) && !self.live.contains(*list)) else { return Ok(false) };
+        match store.store.head(&store.key(list)).await {
+            Ok(_) => Ok(false),
+            Err(object_store::Error::NotFound { .. }) => Ok(true),
+            Err(err) => Err(err.into()),
+        }
     }
 }
 
@@ -454,6 +472,21 @@ fn named(newest: &VersionRefs, cutoff_ms: i64, assume_expired: bool) -> HashSet<
 /// the retiring would end at the gap every time, and no version of the
 /// table would be retired again. So is one that has no gap above it and is
 /// not the version the next was made from.
+///
+/// In a table kept in a catalog an old version may have no manifest list:
+/// releases up to 1.0.4 deleted it where the writer of a merge, a drop or a
+/// gathering took its own commit for another's. Such a version is gone past:
+/// once the time of the next that has its list has come, its metadata goes
+/// and that of the version before it, and nothing that either named. What
+/// the version without a list named is not known, so what the one before it
+/// named may be its own too: what no later version names of both is found by
+/// the look for files no version names. That the table may still name its
+/// snapshot holds nothing up, since nobody can read that.
+///
+/// Not so one that put rows in. The writer of those had no log and put the
+/// same files in the table a second time, which may have left it in between
+/// and be named again by a version that is kept. Nor the newest, by which
+/// all else is held.
 pub async fn retire(store: &Store, shape: Shape, keep: Duration, dry_run: bool, report: &mut Report) -> Result<()> {
     retire_by(store, shape, keep, dry_run, report, &mut None).await
 }
@@ -478,8 +511,11 @@ async fn retire_by(store: &Store, shape: Shape, keep: Duration, dry_run: bool, r
     let named = named(&current, cutoff_ms, dry_run);
     let mut read = ManifestsRead::default();
     let Some(mut this) = read_version(store, shape, oldest, &mut read, report).await? else { return Ok(()) };
-    for version in oldest..newest {
-        let Some(next) = read_version(store, shape, version + 1, &mut read, report).await? else { break };
+    // The versions between `this` and the next that have no manifest list.
+    let mut unlisted: Vec<VersionRefs> = Vec::new();
+    for before in oldest..newest {
+        let Some(next) = read_version(store, shape, before + 1, &mut read, report).await? else { break };
+        let version = this.version;
         // The next version says when the one it was made from was written
         // ([`VersionRefs::made_from_ms`]). One at this name that says another
         // time is not that one: it was put at a freed name right under the
@@ -494,30 +530,45 @@ async fn retire_by(store: &Store, shape: Shape, keep: Duration, dry_run: bool, r
             this = next;
             continue;
         }
-        // `this` was superseded when `next` was written.
+        // `this` was superseded when `next` was written, or before.
         if next.written_ms >= cutoff_ms {
             break;
         }
         if this.snapshot_id != next.snapshot_id && named.contains(&this.snapshot_id) {
             break;
         }
-        // What the next version has in gathered manifests this one has
-        // not: a file this version names by itself may be listed there
-        // now, and a gathered manifest written again lists what it kept.
-        let Some(moved) = named_by(store, shape, &next, |manifest| !this.gathers(manifest)).await? else { break };
         if held.is_none() {
             *held = Held::of(store, shape, newest, &mut read.clone(), report).await?;
         }
         let Some(held) = held.as_mut() else { break };
+        // The newest version has its list, or `held` were not.
+        if store.pointer.is_some() && held.lacks_its_list(store, &next).await? {
+            if retired_meanwhile(store, next.version).await? {
+                break;
+            }
+            if !next.exchanged {
+                bail!("version {} of {} names objects that are not in the store, its manifest list among them, and is not gone past: it added {} rows, whose files a writer without a log may have put in the table a second time since", next.version, store.url, next.added_rows);
+            }
+            unlisted.push(next);
+            continue;
+        }
+        // What the next version has in gathered manifests this one has
+        // not: a file this version names by itself may be listed there
+        // now, and a gathered manifest written again lists what it kept.
+        let Some(moved) = named_by(store, shape, &next, |manifest| !this.gathers(manifest)).await? else { break };
         if !held.bears_out(store, &next, &moved).await? {
             break;
         }
         // And what this version has in gathered manifests the next has
         // not. One that is gone already, as after a look that was cut
         // short, leaves its files to the look for files no version names.
-        let mut named: Vec<(String, RefKind, u64)> = this.objects.iter().map(|(path, (kind, size))| (path.clone(), *kind, *size)).collect();
-        for manifest in this.gathered.iter().filter(|manifest| !next.gathers(&manifest.path)) {
-            named.extend(iceberg::gathered_refs(store, shape, manifest).await?.unwrap_or_default());
+        // Nothing of either where one without a list was gone past.
+        let mut named: Vec<(String, RefKind, u64)> = Vec::new();
+        if unlisted.is_empty() {
+            named.extend(this.objects.iter().map(|(path, (kind, size))| (path.clone(), *kind, *size)));
+            for manifest in this.gathered.iter().filter(|manifest| !next.gathers(&manifest.path)) {
+                named.extend(iceberg::gathered_refs(store, shape, manifest).await?.unwrap_or_default());
+            }
         }
         let mut gone = Vec::new();
         for (path, kind, size) in named {
@@ -550,26 +601,42 @@ async fn retire_by(store: &Store, shape: Shape, keep: Duration, dry_run: bool, r
                 report.failed_deletes += failed;
                 bail!("{failed} objects of version {version} of {} could not be deleted", store.url);
             }
-            // The version's own two objects last, and its metadata before
-            // its file list: cut short before here, the next run finds the
-            // version whole; cut short between the two, it finds no version.
-            let (metadata, file_list) = iceberg::version_objects(store, version);
-            for path in [&metadata, &file_list] {
-                held.others.remove(path);
-            }
-            let failed = delete(store, vec![metadata]).await + delete(store, vec![file_list]).await;
-            if failed > 0 {
-                report.failed_deletes += failed;
-                bail!("version {version} of {} could not be deleted", store.url);
-            }
         }
-        report.metadata_files += 2;
-        report.versions_retired += 1;
+        // Those gone past before the version itself, and from the last of
+        // them down: a version whose next is gone is none of the table's, so
+        // that, cut short, the next run finds none without a list to begin at.
+        for old in unlisted.drain(..).rev() {
+            let is = if dry_run { "would be" } else { "is" };
+            eprintln!("upkeep: version {} of {} has no manifest list in the store: its metadata {is} taken away and that of version {version}, and nothing that either named {is} deleted with them", old.version, store.url);
+            take_away(store, old.version, dry_run, held, report).await?;
+            report.versions_without_a_list += 1;
+        }
+        take_away(store, version, dry_run, held, report).await?;
         this = next;
     }
     if report.versions_retired > 0 && !dry_run {
         iceberg::raise_hint(store, this.version).await?;
     }
+    Ok(())
+}
+
+/// Delete what is a version's own, after what it named: its metadata before
+/// its file list. Cut short before here, the next run finds the version
+/// whole; cut short between the two, it finds no version.
+async fn take_away(store: &Store, version: u64, dry_run: bool, held: &mut Held, report: &mut Report) -> Result<()> {
+    if !dry_run {
+        let (metadata, file_list) = iceberg::version_objects(store, version);
+        for path in [&metadata, &file_list] {
+            held.others.remove(path);
+        }
+        let failed = delete(store, vec![metadata]).await + delete(store, vec![file_list]).await;
+        if failed > 0 {
+            report.failed_deletes += failed;
+            bail!("version {version} of {} could not be deleted", store.url);
+        }
+    }
+    report.metadata_files += 2;
+    report.versions_retired += 1;
     Ok(())
 }
 
@@ -690,6 +757,7 @@ pub async fn run_counted(store: &Store, shape: Shape, cfg: &UpkeepConfig, metric
         }
     };
     metrics.upkeep_versions.fetch_add(report.versions_retired, Relaxed);
+    metrics.upkeep_versions_without_a_list.fetch_add(report.versions_without_a_list, Relaxed);
     // As of this look of a table kept by its own directory, where it came
     // to list the table's versions.
     if store.pointer.is_none() && report.newest_version > 0 {
