@@ -10672,7 +10672,7 @@ pub(crate) mod tests {
                         let answer = loses_the_next(&asked, &place(), Fate::NotDone);
                         let (files, counted) = ([again], delta(3, "api"));
                         let lands = async {
-                            answer.done().await;
+                            tokio::time::timeout(Duration::from_secs(60), answer.done()).await.unwrap_or_else(|_| panic!("{case}: no commit was sent"));
                             killed.append_logged(&[landed], Some(&delta(3, "api")), Some(("one", &late))).await.unwrap();
                             answer.over();
                         };
@@ -10814,7 +10814,7 @@ pub(crate) mod tests {
                     let told = if who.contains("its answer") || who.contains("its commit") {
                         let answer = loses_the_next(&asked, &place(), if who.contains("never") { Fate::NotDone } else { Fate::Done });
                         let meanwhile = async {
-                            answer.done().await;
+                            tokio::time::timeout(Duration::from_secs(60), answer.done()).await.unwrap_or_else(|_| panic!("{case}: no commit was sent"));
                             if !who.contains("never") {
                                 holds.insert(format!("own{round}"), 10);
                             }
