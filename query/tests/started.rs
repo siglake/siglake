@@ -429,12 +429,27 @@ fn every_thread_that_reads_a_question_has_the_stack_for_it() {
     let reader = started("stacks", &["--listen", "127.0.0.1:0", "--long-threads", "1"], &[]);
     assert_eq!(ask(&reader, &[], "select count(*) as n from range(0, 10)").0, "200");
     let process = format!("/proc/{}", reader.child.as_ref().unwrap().id());
+    // A thread that has only begun has the name of the one that began it, and what
+    // answered need not have waited for the one thread of the long questions: on a
+    // machine with much else to do that may begin later. All are looked at once each
+    // kind goes by its own name.
+    let kinds = ["siglake-http", "siglake-long", "tokio-rt-worker"];
+    let began = Instant::now();
+    loop {
+        let threads = std::fs::read_dir(format!("{process}/task")).unwrap();
+        let named: Vec<_> = threads.filter_map(|thread| std::fs::read_to_string(thread.ok()?.path().join("comm")).ok()).collect();
+        if kinds.iter().all(|kind| named.iter().any(|name| name.trim() == *kind)) {
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(10), "not every kind of thread has begun: {named:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let mut seen = std::collections::BTreeSet::new();
     for thread in std::fs::read_dir(format!("{process}/task")).unwrap() {
         let thread = thread.unwrap().path();
         let named = || std::fs::read_to_string(thread.join("comm")).map(|name| name.trim().to_string()).unwrap_or_default();
         let name = named();
-        if !["siglake-http", "siglake-long", "tokio-rt-worker"].contains(&name.as_str()) {
+        if !kinds.contains(&name.as_str()) {
             continue;
         }
         // The call it waits in, its arguments, and its stack's end; or that
@@ -447,7 +462,7 @@ fn every_thread_that_reads_a_question_has_the_stack_for_it() {
             }
             at
         });
-        // A thread that has only begun has the name of the one that began it.
+        // One that has only begun may have taken its own name since.
         if named() != name {
             continue;
         }
@@ -461,7 +476,7 @@ fn every_thread_that_reads_a_question_has_the_stack_for_it() {
         assert!(mapped.unwrap() >= 60 << 20, "{name} has {} KiB", mapped.unwrap() >> 10);
         seen.insert(name);
     }
-    assert_eq!(seen.iter().map(String::as_str).collect::<Vec<_>>(), ["siglake-http", "siglake-long", "tokio-rt-worker"]);
+    assert_eq!(seen.iter().map(String::as_str).collect::<Vec<_>>(), kinds);
 }
 
 /// An answer sent whole is held whole, so one that is too long is refused
