@@ -617,6 +617,17 @@ fn processor_seconds(pid: u32) -> Option<f64> {
     Some((hundredths(11)? + hundredths(12)?) / 100.0)
 }
 
+/// Whether a thread named `name` of the process `pid` has work: Linux says of
+/// each thread, in `/proc/<pid>/task/<thread>/stat`, that it runs (`R`), and
+/// says the same of one that would and waits for a processor, however long
+/// others have them all. One that has nothing to do sleeps (`S`).
+fn has_work(pid: u32, name: &str) -> bool {
+    let threads = std::fs::read_dir(format!("/proc/{pid}/task")).expect("the reader's threads");
+    let stats = threads.filter_map(|thread| std::fs::read_to_string(thread.ok()?.path().join("stat")).ok());
+    // The name stands in brackets, and what the thread is at after it.
+    stats.filter(|stat| stat.contains(&format!(" ({name}) R "))).count() > 0
+}
+
 /// A reader with no descriptor left cannot take the next connection.
 /// It says so, once and not for each try, goes on, and takes
 /// connections again when it has descriptors: 1.0.1 ended there, and
@@ -751,13 +762,17 @@ fn a_reader_told_to_end_does_not_wait_for_a_long_questions_thread_at_work() {
     assert_eq!(status(&reply), "504", "{reply}");
     let told = asked(reader.at, "GET /metrics HTTP/1.1", &[host.as_str()], "");
     assert!(told.contains("siglake_query_long_questions{by=\"rows\"} 1\n"), "{told}");
-    // Its thread is at work still.
+    // Its thread is at work still, on a machine that has a processor for it
+    // and on one that has not: a step that is over leaves it asleep.
     let pid = reader.child.as_ref().unwrap().id();
     if cfg!(target_os = "linux") {
-        let before = processor_seconds(pid).expect("the reader's processor time");
-        std::thread::sleep(Duration::from_millis(500));
-        let had = processor_seconds(pid).expect("the reader's processor time") - before;
-        assert!(had > 0.2, "the reader had {had:.2} s of a processor in half a second: the question's step is over");
+        let looks = 25;
+        let at_work = (0..looks).filter(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            has_work(pid, "siglake-long")
+        });
+        let at_work = at_work.count();
+        assert!(at_work > looks / 2, "a thread of the long questions had work at {at_work} of {looks} looks in half a second: the question's step is over");
     }
     let asked = Instant::now();
     assert!(Command::new("kill").arg("-TERM").arg(pid.to_string()).status().unwrap().success());
