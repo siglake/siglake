@@ -269,7 +269,12 @@
   It was seen with the programs themselves: the table's row was set back by
   hand in the database, under a server at work, before a start and beside a
   compactor. That stands for a restore or a failover: no database was restored
-  in it or failed over.
+  in it or failed over. The line of another table was seen under a server with
+  a log and under one without, and a table that 1.0.4 had made anew by itself
+  was put aside again for the old one, with every row that this had. Of two
+  servers of which one had gone on from the earlier version, both at work when
+  the command was run, 21 of 22 acknowledged rows were in the table at the end:
+  the one that was missing had been committed to the earlier version before.
 - **A program whose commit was made, and whose answer was lost, knows it for
   its own.** Two faults of 1.0.4 are mended by it ("Not in it yet": "A commit
   that its writer does not know again", and "Where `SIGLAKE_CATALOG` sends what

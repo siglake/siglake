@@ -5463,11 +5463,30 @@ of the new one, the compactor went on with it. A server that had closed the
 table took the new one without a start. Rows left in a log went into the new
 table. After `Error: delete …` the same `siglake catalog point` a second time
 took 2 of 17 rows out of the table again, and once the server had been started
-anew no line said so; with the file that `where` printed all 17 were there. Not
-tried: a server without a log, a killed server that is started again before the
-command was run, a table that a release before 1.0.5 made anew beside a program
-of this one, a table in a bucket, and a database that was in truth restored or
-failed over.
+anew no line said so; with the file that `where` printed all 17 were there.
+
+A server without a log that had the old table, beside a new one that was meant,
+committed the rows of its other table when it was told to stop, and waited.
+After the kill and a start the requests that were sent again were in the new
+table once. A table that 1.0.4 had made anew beside a server of this release was
+had back twice, once at a version that another server had committed after the
+one of the line. Every row of the old table was there, with those that the two
+servers had in their logs, and what 1.0.4 had committed to the new table was
+out.
+
+A second server that had not read the later version was tried in four ways, each
+with rows in its log. It had committed one row to the earlier version, and the
+command was run while it was at work: 21 of 22 acknowledged rows were in the
+table once it had been stopped and started again. The same, but killed and kept
+down until the command was run: 20 of 21. In both the one that was missing was
+that one row. The same, but killed and started again before the command: 17 of
+22, since it committed what it had in its log to the earlier version too. And
+where it had committed nothing since the table was put back, that start was
+refused, and all 20 were there.
+
+Not tried: pods, a second server without a log, a compactor beside a table that
+1.0.4 had made anew, a place where a third table had lain before, a table in a
+bucket, and a database that was in truth restored or failed over.
 
 ### By hand, and where a release before 1.0.5 was at work
 
