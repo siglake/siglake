@@ -1885,6 +1885,16 @@ struct TableState {
     location: Option<String>,
 }
 
+/// When the table of `named`, a version's metadata, was made, in seconds,
+/// where it is another one than that of `held` and was made after it. A
+/// table's id says when it was made, if it is of a kind that does: where one
+/// of the two is not, nothing is said.
+fn made_since(named: &Value, held: &Value) -> Option<u64> {
+    let made = |doc: &Value| Some(doc["table-uuid"].as_str()?.parse::<uuid::Uuid>().ok()?.get_timestamp()?.to_unix());
+    let (named, held) = (made(named)?, made(held)?);
+    (named > held).then_some(named.0)
+}
+
 impl TableState {
     /// Whether this version, which is not older than `held`, was made without
     /// it: it is of another table made at the place, or it has snapshots from
@@ -2874,7 +2884,7 @@ impl Table {
                             continue;
                         }
                         if !from_older {
-                            return Err(SetBack { catalog: pointer.catalog.place(), table: pointer.table.to_string(), named: state.version, apart: false, held: later, had: false, start: true }.into());
+                            return Err(SetBack { catalog: pointer.catalog.place(), table: pointer.table.to_string(), named: state.version, apart: false, since: None, held: later, had: false, start: true }.into());
                         }
                         // As `siglake catalog point` asks of a version that it goes to: what is left out is gone
                         // once upkeep has been there.
@@ -3252,7 +3262,7 @@ impl Table {
             }
         };
         self.behind.is(true);
-        Err(SetBack { catalog: pointer.catalog.place(), table: pointer.table.to_string(), named: self.state.version, apart: false, held, had: false, start: false }.into())
+        Err(SetBack { catalog: pointer.catalog.place(), table: pointer.table.to_string(), named: self.state.version, apart: false, since: None, held, had: false, start: false }.into())
     }
 
     /// A commit is not made, for what `err` says. Where that is an older
@@ -3278,11 +3288,11 @@ impl Table {
             }
             Named::Held
         } else if version < self.state.version {
-            return Err(self.set_back(pointer, version, false));
+            return Err(self.set_back(pointer, version, false, self.another_since(&at.location).await));
         } else {
             let named = Self::load_at(&self.store, pointer, at).await?;
             if named.leaves_out(&self.state) {
-                return Err(self.set_back(pointer, version, true));
+                return Err(self.set_back(pointer, version, true, made_since(&named.doc, &self.state.doc)));
             }
             Named::Another(named)
         };
@@ -3292,10 +3302,26 @@ impl Table {
         Ok(named)
     }
 
-    fn set_back(&self, pointer: &crate::catalog::Pointer, named: u64, apart: bool) -> anyhow::Error {
+    /// Of the version that the catalog names at `location`, by a lower number
+    /// than this handle's: when its table was made, where that is another one
+    /// that was made after this handle's ([`made_since`]). Its metadata is
+    /// read for that once and then once a minute, since the catalog is asked
+    /// at every try. One that cannot be read says nothing.
+    async fn another_since(&self, location: &str) -> Option<u64> {
+        if let Some(since) = self.behind.since(location) {
+            return since;
+        }
+        let read = async { get(&self.store, &self.store.key(&inside(&self.store, location)?)).await };
+        let named = tokio::time::timeout(Duration::from_secs(5), read).await.ok().and_then(Result::ok).flatten();
+        let since = named.and_then(|bytes| made_since(&serde_json::from_slice(&bytes).ok()?, &self.state.doc));
+        self.behind.looked(location, since);
+        since
+    }
+
+    fn set_back(&self, pointer: &crate::catalog::Pointer, named: u64, apart: bool, since: Option<u64>) -> anyhow::Error {
         self.behind.is(true);
         let held = Newest { version: self.state.version, rows: self.total_rows(), file: self.state.metadata_url(&self.store) };
-        SetBack { catalog: pointer.catalog.place(), table: pointer.table.to_string(), named, apart, held, had: true, start: false }.into()
+        SetBack { catalog: pointer.catalog.place(), table: pointer.table.to_string(), named, apart, since, held, had: true, start: false }.into()
     }
 
     /// Says why a step was left, which others are for the same reason: that
@@ -5752,7 +5778,9 @@ pub struct Newest {
 /// was not made from it: its database was put back to an earlier time, or goes
 /// on from a copy that had not got all, or a copy that lags answers. A version
 /// made on the one it names would leave out the rows committed since, though
-/// they were acknowledged, and none is made.
+/// they were acknowledged, and none is made. Or it names another table, which
+/// was made at the place after the one held: nothing of that one's is
+/// committed to it either, and the way back would leave out all of its rows.
 #[derive(Debug)]
 pub struct SetBack {
     catalog: String,
@@ -5760,6 +5788,9 @@ pub struct SetBack {
     named: u64,
     /// The version named is not older, and was made without the one held.
     apart: bool,
+    /// When the table named was made, in seconds, where it is another one than
+    /// that of the version held and was made after it.
+    since: Option<u64>,
     /// The later version: that of a program at work, or the one that the list
     /// of the table's files is of.
     held: Newest,
@@ -5771,8 +5802,12 @@ pub struct SetBack {
 
 impl std::fmt::Display for SetBack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let SetBack { catalog, table, named, apart, held, had, start } = self;
+        let SetBack { catalog, table, named, apart, since, held, had, start } = self;
         let Newest { version, rows, file } = held;
+        if let Some(since) = since {
+            let since = said_at((*since as i64).saturating_mul(1_000_000_000));
+            return write!(f, "the catalog at {catalog} names another table under the name {table}, which was made at {since}, after the one that this program has (version {version}, with {rows} rows). Nothing is committed to it and nothing is deleted, and what a server has taken since stays in its log, where it has one, and goes into the new table at its next start. If the new table is meant, end this program and start it again. If it is not, see \"When the catalog's database is put back\" in docs/running.md first");
+        }
         write!(f, "the catalog at {catalog} names version {named} of the table {table}, ")?;
         match (had, apart) {
             (false, _) => write!(f, "and version {version} was made, with {rows} rows")?,
@@ -5811,11 +5846,16 @@ struct Behind {
     /// catalog names the one that the handle has ([`Table::none_later`]), and
     /// when that list was last read.
     by_list: std::sync::Mutex<Option<(Newest, Instant)>>,
+    /// The metadata file that the catalog named last by a lower number than
+    /// the handle's, when its table was made if it says so
+    /// ([`Table::another_since`]), and when it was read.
+    by_name: std::sync::Mutex<Option<(String, Option<u64>, Instant)>>,
     said: std::sync::Mutex<TriedAgain>,
 }
 
 impl Behind {
-    /// How often the list is read again where a later version was found by it.
+    /// How often the list is read again where a later version was found by it,
+    /// and the file that the catalog names in place of the one held.
     const LIST_READ_EVERY: Duration = Duration::from_secs(60);
 
     fn by_list(&self) -> Option<(Newest, Instant)> {
@@ -5825,6 +5865,17 @@ impl Behind {
     /// The list was read now, and is of `later` or of none.
     fn found(&self, later: Option<&Newest>) {
         *self.by_list.lock().unwrap_or_else(|held| held.into_inner()) = later.map(|later| (later.clone(), Instant::now()));
+    }
+
+    /// What the file at `location` said, where it was read in the last minute.
+    fn since(&self, location: &str) -> Option<Option<u64>> {
+        let read = self.by_name.lock().unwrap_or_else(|held| held.into_inner());
+        read.as_ref().filter(|(at, _, read)| at == location && read.elapsed() < Self::LIST_READ_EVERY).map(|(_, since, _)| *since)
+    }
+
+    /// The file at `location` was read now, and said `since`.
+    fn looked(&self, location: &str, since: Option<u64>) {
+        *self.by_name.lock().unwrap_or_else(|held| held.into_inner()) = Some((location.to_string(), since, Instant::now()));
     }
 
     /// It is so now, or is not. Whether it was.
@@ -6046,7 +6097,7 @@ pub(crate) async fn not_set_back(store: &Store) -> Result<()> {
     let Some(bytes) = get(store, &store.key(&inside(store, &at.location)?)).await? else { return Ok(()) };
     let doc: Value = serde_json::from_slice(&bytes).with_context(|| format!("parse {}", at.location))?;
     match made_later(store, at.version, &doc, false).await? {
-        Some(held) if still_named(pointer, &at.location).await? => Err(SetBack { catalog: pointer.catalog.place(), table: pointer.table.to_string(), named: at.version, apart: false, held, had: false, start: true }.into()),
+        Some(held) if still_named(pointer, &at.location).await? => Err(SetBack { catalog: pointer.catalog.place(), table: pointer.table.to_string(), named: at.version, apart: false, since: None, held, had: false, start: true }.into()),
         _ => Ok(()),
     }
 }
@@ -10173,6 +10224,82 @@ pub(crate) mod tests {
         assert_eq!(table.append(&[there(&store, "f6", 1).await], None).await.unwrap().version, 9);
         assert_eq!(read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap().rows, 190);
         assert!(catalog.forget(&name).await.unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Where another table was made at the place, after the one that a handle
+    /// has, the handle says so, whatever that one's number is. It names no way
+    /// back, which would leave out all that the new one has, and commits
+    /// nothing. Once the catalog names the first again, a handle of the new
+    /// one is told the way back to that. The file that the catalog names is
+    /// read once a minute for it, and where it cannot be read, or an id says
+    /// no time, what is said is what is said of a catalog that was put back.
+    #[tokio::test(flavor = "current_thread")]
+    async fn another_table_that_was_made_in_its_place_is_not_called_a_catalog_put_back() {
+        let (dir, store, catalog, name, mut table) = of_three_commits().await;
+        let (at, more) = (catalog.current(&name).await.unwrap().unwrap(), there(&store, "f4", 2).await);
+        assert!(catalog.forget(&name).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut anew = Table::open_or_create(store.clone(), TableOptions { over_old: true, ..TableOptions::default() }).await.unwrap();
+        let made = said_at(anew.uuid().unwrap().get_timestamp().unwrap().to_unix().0 as i64 * 1_000_000_000);
+        let another = format!("the catalog at {} names another table under the name {name}, which was made at {made}, after the one that this program has (version 4, with 150 rows). Nothing is committed to it and nothing is deleted, and what a server has taken since stays in its log, where it has one, and goes into the new table at its next start. If the new table is meant, end this program and start it again. If it is not, see \"When the catalog's database is put back\" in docs/running.md first", catalog.place());
+        let put_back = |named: &str, version: u64, file: &str| {
+            let said = format!("the catalog at {} names version {named}: its database was put back to an earlier time, or a copy of it that lags answers. ", catalog.place());
+            let way = format!(". To have it name version {version}, without what others have committed since to the one it names now: siglake catalog point {name} {file}. ");
+            move |err: Option<anyhow::Error>| {
+                let err = said_set_back(err);
+                assert!(err.starts_with(&said) && err.contains(&way), "{said:?} and {way:?} are not in {err:?}");
+            }
+        };
+        // Below the number of the one held, at it and past it.
+        for version in 1..=5 {
+            if version > 1 {
+                anew.append(&[there(&store, &format!("new{version}"), 1).await], None).await.unwrap();
+            }
+            let named = catalog.current(&name).await.unwrap();
+            let files = all_under(&dir);
+            for err in [table.append(std::slice::from_ref(&more), None).await.err(), table.expire(i64::MAX).await.err(), table.refresh().await.err(), table.is_set_back().await.err()] {
+                assert_eq!(said_set_back(err), another, "{version}");
+            }
+            assert!(anew.version() == version && catalog.current(&name).await.unwrap() == named && files.keys().all(|file| file.exists()), "{version}");
+        }
+        // The first again: the way back is the new one's, to whoever has that.
+        let newest = catalog.current(&name).await.unwrap().unwrap();
+        assert!(catalog.swap(&name, Some(&newest), &at).await.unwrap());
+        assert!(!table.refresh().await.unwrap());
+        put_back(&format!("4 of the table {name}, and this program has version 5, with 40 rows"), 5, &newest)(anew.refresh().await.err());
+        for version in 5..=6 {
+            assert_eq!(table.append(&[there(&store, &format!("old{version}"), 1).await], None).await.unwrap().version, version);
+            put_back(&format!("{version} of the table {name}, which was made without version 5 that this program has, with 40 rows"), 5, &newest)(anew.refresh().await.err());
+        }
+
+        // What the file has said is gone by for a minute, whether it said something or could not be read.
+        let old = catalog.current(&name).await.unwrap().unwrap();
+        let first = metadata_files(&store).await.unwrap().0.into_iter().filter(|file| crate::catalog::version_of(file) == Some(2)).map(|file| format!("metadata/{file}")).collect::<Vec<_>>();
+        let of_the_new = |file: &String| serde_json::from_slice::<Value>(&std::fs::read(dir.join(file)).unwrap()).unwrap()["table-uuid"] == anew.state.doc["table-uuid"];
+        let second = first.iter().find(|file| of_the_new(file)).unwrap().clone();
+        let (kept, away) = (dir.join(&second), dir.join("away"));
+        assert!(catalog.swap(&name, Some(&old), &store.url_for(&second)).await.unwrap());
+        let another = another.replace("version 4, with 150 rows", "version 6, with 170 rows");
+        let put_back = put_back(&format!("2 of the table {name}, and this program has version 6, with 170 rows"), 6, &old);
+        let long_ago = |table: &Table| table.behind.by_name.lock().unwrap().as_mut().unwrap().2 -= Behind::LIST_READ_EVERY;
+        assert_eq!(said_set_back(table.refresh().await.err()), another);
+        std::fs::rename(&kept, &away).unwrap();
+        assert_eq!(said_set_back(table.refresh().await.err()), another);
+        long_ago(&table);
+        put_back(table.refresh().await.err());
+        std::fs::rename(&away, &kept).unwrap();
+        put_back(table.refresh().await.err());
+        long_ago(&table);
+        assert_eq!(said_set_back(table.refresh().await.err()), another);
+        // Nor does a store that does not answer say anything, or an id without a time.
+        let answers = std::mem::replace(&mut table.store.store, crate::faults::failing(store.store.clone(), "get=1"));
+        long_ago(&table);
+        put_back(table.refresh().await.err());
+        table.store.store = answers;
+        long_ago(&table);
+        table.state.doc["table-uuid"] = json!("2cd22b57-5127-4198-92ba-e4e67c79821b");
+        put_back(table.refresh().await.err());
         std::fs::remove_dir_all(&dir).ok();
     }
 

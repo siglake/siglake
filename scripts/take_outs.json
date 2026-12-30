@@ -5492,5 +5492,40 @@
     "by": "core: a_table_is_made_over_an_old_one_where_somebody_says_so",
     "old": "                    leaving().context(\"--make-over-old-files is given, and no table is made: nothing is changed\")?;",
     "new": ""
+  },
+  {
+    "name": "a-new-table-of-a-lower-number-is-called-a-catalog-put-back",
+    "file": "src/iceberg.rs",
+    "by": "core: another_table_that_was_made_in_its_place_is_not_called_a_catalog_put_back",
+    "old": "self.set_back(pointer, version, false, self.another_since(&at.location).await)",
+    "new": "self.set_back(pointer, version, false, None)"
+  },
+  {
+    "name": "a-new-table-of-a-higher-number-is-called-a-catalog-put-back",
+    "file": "src/iceberg.rs",
+    "by": "core: another_table_that_was_made_in_its_place_is_not_called_a_catalog_put_back",
+    "old": "self.set_back(pointer, version, true, made_since(&named.doc, &self.state.doc))",
+    "new": "self.set_back(pointer, version, true, None)"
+  },
+  {
+    "name": "the-table-that-was-there-first-is-called-the-new-one",
+    "file": "src/iceberg.rs",
+    "by": "core: another_table_that_was_made_in_its_place_is_not_called_a_catalog_put_back",
+    "old": "(named > held).then_some(named.0)",
+    "new": "(named != held).then_some(named.0)"
+  },
+  {
+    "name": "a-new-table-is-left-out-by-the-command-of-the-line",
+    "file": "src/iceberg.rs",
+    "by": "core: another_table_that_was_made_in_its_place_is_not_called_a_catalog_put_back",
+    "old": " in docs/running.md first\");",
+    "new": " in docs/running.md first: siglake catalog point {table} {file}\");"
+  },
+  {
+    "name": "the-file-of-a-new-table-is-read-at-every-try",
+    "file": "src/iceberg.rs",
+    "by": "core: another_table_that_was_made_in_its_place_is_not_called_a_catalog_put_back",
+    "old": "at == location && read.elapsed() < Self::LIST_READ_EVERY",
+    "new": "at == location && read.elapsed() < Duration::ZERO"
   }
 ]
