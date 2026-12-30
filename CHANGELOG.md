@@ -196,17 +196,18 @@
   and those are not deleted.** A server, `siglake create-table` or `siglake
   create-workspace` that found no row for a table in the catalog made an empty
   one at the same place, and upkeep then deleted the old one's files (1.0.4,
-  "Not in it yet"). Now no table is made where the files of another lie, and
-  nothing of them is deleted. The program says which version is there, with how
-  many rows, and the command that has it back. A server's own table ends its
-  start. A server of several tables that has none of the table's rows in its
-  log starts, and answers requests for that one 503. One that has some does not
-  start, for none of its tables, until the table is back; the rows stay in its
-  log. One that is at work when the row goes ends at that table's next commit,
-  with all its tables, as before, and with `--no-wal` the rows that were not
-  committed are lost. The same holds for a place that the catalog has under
-  another name, and there the line says the name. Data files at a place that
-  has no metadata file at all are not seen.
+  "Not in it yet": "A table that its catalog no longer names is made anew over
+  its old files, and those are then deleted"). Now no table is made where the
+  files of another lie, and nothing of them is deleted. The program says which
+  version is there, with how many rows, and the command that has it back. A
+  server's own table ends its start. A server of several tables that has none
+  of the table's rows in its log starts, and answers requests for that one 503.
+  One that has some does not start, for none of its tables, until the table is
+  back; the rows stay in its log. One that is at work when the row goes ends at
+  that table's next commit, with all its tables, as before, and with `--no-wal`
+  the rows that were not committed are lost. The same holds for a place that
+  the catalog has under another name, and there the line says the name. Data
+  files at a place that has no metadata file at all are not seen.
 
   It was seen with the programs themselves, with the catalog in a Postgres and
   the tables on a disk of the same machine. The row was taken out by `siglake
@@ -217,18 +218,19 @@
   program that knows of the later one.** Where the catalog's database was put
   back to an earlier time, or a copy of it that lags answered, a server or a
   compactor went on from the version that was named, and the rows committed
-  since were out of the table without a word (1.0.4, "Not in it yet"). Now one
-  that has the later version commits nothing and deletes nothing. It says both
-  versions, at once and once a minute, with the command that puts the table
-  forward, keeps what it takes in its log, and goes on by itself once the
-  catalog names its version again. Told to stop while it is so, a server with a
-  log ends with status 1 and says how many rows are in the log and not in the
-  table; one without a log waits, with its rows in memory. A compactor,
-  `siglake upkeep` and the start of a server find the later version by the
-  table's list of files where that names it, and a start is then refused. **A
-  second server that has not read the later version is not among them**: see
-  "Not in it yet". What to do in each case is under "When the catalog's
-  database is put back" in
+  since were out of the table without a word (1.0.4, "Not in it yet": "A
+  catalog's database that is put back to an earlier state takes rows out of its
+  tables"). Now one that has the later version commits nothing and deletes
+  nothing. It says both versions, at once and once a minute, with the command
+  that puts the table forward, keeps what it takes in its log, and goes on by
+  itself once the catalog names its version again. Told to stop while it is so,
+  a server with a log ends with status 1 and says how many rows are in the log
+  and not in the table; one without a log waits, with its rows in memory. A
+  compactor, `siglake upkeep` and the start of a server find the later version
+  by the table's list of files where that names it, and a start is then
+  refused. **A second server that has not read the later version is not among
+  them**: see "Not in it yet". What to do in each case is under "When the
+  catalog's database is put back" in
   [docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back).
 
   It was seen with the programs themselves: the table's row was set back by
@@ -236,15 +238,17 @@
   compactor. That stands for a restore or a failover: no database was restored
   in it or failed over.
 - **A program whose commit was made, and whose answer was lost, knows it for
-  its own.** Two faults of 1.0.4 ("Not in it yet") are mended by it. A program
-  that was cut off from the catalog just as it committed, while others made a
-  hundred versions of the table or for longer than versions are kept, took its
-  own commit for another's. It then deleted the manifest list of a merge, a
-  drop or a gathering that was made, and upkeep of the table failed from there
-  on; and a server with `--no-wal` put the rows in a second time. And where a
-  copy of the catalog's database that lags was asked, a commit of any program
-  could delete its own list, and no server could open the table until that was
-  mended by hand.
+  its own.** Two faults of 1.0.4 are mended by it ("Not in it yet": "A commit
+  that its writer does not know again", and "Where `SIGLAKE_CATALOG` sends what
+  is only read to a copy that lags, a commit can delete its own list of
+  manifests"). A program that was cut off from the catalog just as it
+  committed, while others made a hundred versions of the table or for longer
+  than versions are kept, took its own commit for another's. It then deleted
+  the manifest list of a merge, a drop or a gathering that was made, and upkeep
+  of the table failed from there on; and a server with `--no-wal` put the rows
+  in a second time. And where a copy of the catalog's database that lags was
+  asked, a commit of any program could delete its own list, and no server could
+  open the table until that was mended by hand.
 
   A program now takes a commit for not made only where the table shows that.
   For it, it goes through the versions made since, and sends the commit again,
@@ -270,15 +274,16 @@
 - **The rows of a commit that outlives its server are not put in twice.** A
   server that was killed while a commit of it waited in the catalog's database,
   and that was started again before the database made that commit, put those
-  rows in the table a second time (1.0.4, "Not in it yet"). Two things keep
-  from it. Such a commit no longer waits longer than its bound, above. And if
-  it is made all the same after the next start has read the log back, the
-  server finds at its next commit that the table bears another record of its
-  log than the last that it read or wrote. It puts none of the rows in, says
-  so, waits for six seconds at the most for the commits of its other tables
-  that are on their way, and **ends itself with status 1**. The start after
-  that goes by the record that is there, and every row is in the table once.
-  With `--no-wal` a server bears no record, and none of this is for it.
+  rows in the table a second time (1.0.4, "Not in it yet": "The rows of a
+  commit that outlives its server"). Two things keep from it. Such a commit no
+  longer waits longer than its bound, above. And if it is made all the same
+  after the next start has read the log back, the server finds at its next
+  commit that the table bears another record of its log than the last that it
+  read or wrote. It puts none of the rows in, says so, waits for six seconds at
+  the most for the commits of its other tables that are on their way, and
+  **ends itself with status 1**. The start after that goes by the record that
+  is there, and every row is in the table once. With `--no-wal` a server bears
+  no record, and none of this is for it.
 
   The line says whose record it most likely is, by the clocks of the machines
   that wrote them: that of a server that was killed, where the server is just
@@ -297,9 +302,10 @@
   wait its turn.** A step about to make much at one time looked for room, and
   only then whether another step was at work that would give some back. Where
   that one was done between the two, the question was refused (507, kind
-  `memory`) though the room was free. 1.0.3 and 1.0.4 can do so; how often is
-  not known, and no answer was wrong. A question for which there is no room is
-  refused as before.
+  `memory`) though the room was free. 1.0.3 and 1.0.4 can do so (1.0.4, "Not in
+  it yet": "A question given up for memory that had only to wait its turn");
+  how often is not known, and no answer was wrong. A question for which there
+  is no room is refused as before.
 - **With `--spare-threads`, a spare thread no longer goes to sleep in the place
   of another that is at work.** In 1.0.3 and 1.0.4 it could, where the runtime
   had given its worker to another thread meanwhile. Then one more thread was
