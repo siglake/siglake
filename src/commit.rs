@@ -148,6 +148,17 @@ impl Sends {
     }
 }
 
+/// The end of the process where a commit failed, which has been said: with
+/// the status of any program that fails and says why. As at once as
+/// `std::process::abort` is: no thread goes on, and nothing runs that a
+/// program does as it exits, which could wait for one that holds a lock. But
+/// it is no signal and leaves no core, by which whoever runs the server would
+/// take it for a crash.
+fn end() -> ! {
+    // SAFETY: it takes a number and does not come back.
+    unsafe { libc::_exit(1) }
+}
+
 /// The files among `pending` whose batches are whole there, taken out of
 /// it. `batch` gives a file's batch and how many files the batch was written
 /// as. Every file of a batch goes into the table in one commit: its rows are
@@ -609,7 +620,7 @@ pub fn spawn_committer(
                         cfg.sends.stop().await;
                         #[cfg(test)]
                         tests::stopped(&store.url, &err).await;
-                        std::process::abort();
+                        end();
                     }
                 }
             }
@@ -718,6 +729,30 @@ pub(crate) mod tests {
     pub(super) async fn stopped(url: &str, err: &anyhow::Error) {
         STOPPED.lock().unwrap().push((url.to_string(), format!("{err:#}")));
         std::future::pending().await
+    }
+
+    /// The end of a server whose commit failed is an exit with status 1, and
+    /// no signal: of a process of its own, which is this test run again with
+    /// a word to say so. What it was to do as it exits is not done.
+    #[test]
+    fn a_server_whose_commit_failed_exits_with_a_status_and_by_no_signal() {
+        use std::os::unix::process::ExitStatusExt;
+        extern "C" fn at_exit() {
+            println!("what is done at an exit is done");
+        }
+        const ENDS: &str = "SIGLAKE_TEST_ENDS";
+        if std::env::var_os(ENDS).is_some() {
+            // SAFETY: the function lives as long as the program.
+            unsafe { libc::atexit(at_exit) };
+            // Another thread is in the middle of something, for good.
+            std::thread::spawn(|| std::thread::sleep(Duration::from_secs(3600)));
+            end();
+        }
+        let this = std::env::current_exe().unwrap();
+        let ended = std::process::Command::new(this).args(["--exact", "commit::tests::a_server_whose_commit_failed_exits_with_a_status_and_by_no_signal", "--nocapture"]).env(ENDS, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&ended.stdout);
+        assert_eq!((ended.status.code(), ended.status.signal(), ended.status.core_dumped()), (Some(1), None, false), "{said}");
+        assert!(said.contains("running 1 test") && !said.contains("at an exit"), "{said}");
     }
 
     /// A server that stops waits for what is on its way until the last of it

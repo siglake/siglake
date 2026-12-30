@@ -4226,5 +4226,19 @@
     "by": "core: a_server_that_stops_waits_for_its_other_tables a_server_that_stops_sends_nothing_more",
     "old": "    let _sent = sent().await;\n    let swapped",
     "new": "    let swapped"
+  },
+  {
+    "name": "a-server-whose-commit-failed-ends-by-a-signal",
+    "file": "src/commit.rs",
+    "by": "core: a_server_whose_commit_failed_exits_with_a_status_and_by_no_signal",
+    "old": "    unsafe { libc::_exit(1) }",
+    "new": "    std::process::abort()"
+  },
+  {
+    "name": "a-server-whose-commit-failed-does-what-is-done-at-an-exit",
+    "file": "src/commit.rs",
+    "by": "core: a_server_whose_commit_failed_exits_with_a_status_and_by_no_signal",
+    "old": "    unsafe { libc::_exit(1) }",
+    "new": "    std::process::exit(1)"
   }
 ]
