@@ -139,6 +139,14 @@ impl Lot {
 /// other thread runs it. The runtime does not say. But what gives way it keeps with
 /// the worker, to be woken when that has nothing else to do; and where the thread
 /// has none, it wakes it at once.
+///
+/// That is how tokio 1.54.1 is made inside, and none of its documents promises it:
+/// `yield_now` gives its waker to `Context::defer` (`scheduler/multi_thread/worker.rs`),
+/// which wakes it there and then if the thread's `core` is gone, and puts it by if it
+/// is there. A later one that put it by in both cases would have a thread sleep in the
+/// place of another; one that woke it in both would have none sleep at all. The test
+/// `a_thread_that_another_has_come_for_the_worker_of_does_not_sleep_in_its_place`
+/// fails either way, and where `block_in_place` no longer hands the worker on.
 fn has_its_worker() -> bool {
     struct Woken(AtomicBool);
     impl std::task::Wake for Woken {
