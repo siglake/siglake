@@ -5152,7 +5152,10 @@ What the line can say, and what to do:
   back, and the command in that line would put the old table back and leave out
   every row of the new one. (A server of several tables that has said `closed
   the table …` of it since the last request for it has let go of it, and can run
-  on.)
+  on.) End one that was left running and start it again: it takes the new table
+  then, and what a server took meanwhile is in its log, where it has one, and
+  goes into the new table. (A server without a log that has rows does not end
+  when it is told to: it has to be killed, and those rows are lost.)
 
   Then run the `siglake create-table …` that the refusal names, with its
   `--shape`: without it a table of spans is made as one of logs. A server's own
@@ -5161,8 +5164,9 @@ What the line can say, and what to do:
   catalog does not have it. The old table's rows are then gone for good: at its
   next look, within ten minutes at the default, upkeep deletes every data file
   of it that is more than a day older than the new table, and the others as they
-  come to that age. Rows that a server's log still holds go into the new table.
-  Start every reader of the table again.
+  come to that age. Rows that a server's log still holds go into the new table:
+  where they are not wanted there, see before the `forget` that the log has none
+  (no file `.wal` is left). Start every reader of the table again.
 
   The start with `--make-over-old-files` forgets the requests whose rows are in
   the old table, so that one that is sent again to fill the new one is taken.
@@ -5276,6 +5280,18 @@ both lines name is deleted 32 to 42 minutes after a commit on it has replaced
 it, and the later version cannot be gone back to whole. What only the later
 versions name goes then as well: at a look of upkeep what is more than a day
 older than the oldest version kept, and the rest as it comes to that age.
+
+How far this was tried: with the programs, one run for each case, on tables of a
+few rows on a disk of the machine. A compactor and a server that ran on while a
+new table was made in the old one's place took nothing of it, in two minutes and
+in one, and took it once they were started again. The command in the compactor's
+line put the old table back, and the rows of the new one were out of it. A
+server that had closed the table took the new one without a start. Rows left in
+a log went into the new table. After `Error: delete …` the same `siglake catalog
+point` a second time took 2 of 17 rows out of the table again, and once the
+server had been started anew no line said so; with the file that `where` printed
+all 17 were there. Not tried: a table in a bucket, and a database that was in
+truth restored or failed over.
 
 ### By hand, and where a release before 1.0.5 was at work
 
