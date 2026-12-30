@@ -5281,17 +5281,18 @@ it, and the later version cannot be gone back to whole. What only the later
 versions name goes then as well: at a look of upkeep what is more than a day
 older than the oldest version kept, and the rest as it comes to that age.
 
-How far this was tried: with the programs, one run for each case, on tables of a
-few rows on a disk of the machine. A compactor and a server that ran on while a
-new table was made in the old one's place took nothing of it, in two minutes and
-in one, and took it once they were started again. The command in the compactor's
-line put the old table back, and the rows of the new one were out of it. A
-server that had closed the table took the new one without a start. Rows left in
-a log went into the new table. After `Error: delete …` the same `siglake catalog
-point` a second time took 2 of 17 rows out of the table again, and once the
-server had been started anew no line said so; with the file that `where` printed
-all 17 were there. Not tried: a table in a bucket, and a database that was in
-truth restored or failed over.
+How far this was tried: with the programs themselves, one run for each case, on
+tables of a few rows on a disk of the machine, and the table's row set back or
+taken out by hand. A compactor and a server that ran on while a new table was
+made in the old one's place took nothing of it, in two minutes and in one, and
+took it once they were started again. The command in the compactor's line put
+the old table back, and the rows of the new one were out of it. A server that
+had closed the table took the new one without a start. Rows left in a log went
+into the new table. After `Error: delete …` the same `siglake catalog point` a
+second time took 2 of 17 rows out of the table again, and once the server had
+been started anew no line said so; with the file that `where` printed all 17
+were there. Not tried: a table in a bucket, and a database that was in truth
+restored or failed over.
 
 ### By hand, and where a release before 1.0.5 was at work
 
