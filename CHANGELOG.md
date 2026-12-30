@@ -226,6 +226,146 @@
 
 ### Not in it yet
 
+- **A commit that its writer does not know again.** A program that is cut off
+  from the catalog just as it commits, for minutes, while others go on
+  committing to the same table, can take its own commit for another's when it
+  is back. Upkeep of the table then fails until someone acts, and the rows of
+  a server started with `--no-wal` can be in the table twice, or leave the
+  table so that it can no longer be read while commits go on landing. It was
+  found by reading, and by reading every release since 1.0.0 has it. Tests
+  show it in this one.
+
+  A program that commits to a table kept in a catalog, and gets no answer to
+  a commit that was made, asks again half a second later, finds the table
+  ahead of where it began, and knows its commit by its snapshot in the
+  table's newest metadata. That metadata holds the last hundred snapshots,
+  and none that was replaced longer ago than versions are kept
+  (`--upkeep-keep-secs`, 32 minutes). A writer whose snapshot has left it by
+  the time it looks takes its own commit for another's.
+
+  The tests keep the catalog and the store in memory: a commit is made, its
+  answer is held back, a second writer makes newer versions of the table, and
+  the first is then told that its connection was lost. Five kinds of commit
+  were tried: rows that a server took through its log, rows without a log, a
+  merge, a drop of rows past their keeping and a gathering of settled
+  commits. With 99 newer versions each of the five is known again. With a
+  hundred, only the rows taken through a log are. Where versions are kept for
+  no time two newer versions are enough: that was tried with a merge and with
+  rows without a log. Nothing was tried with a database, with a program as it
+  runs or with a network that is cut, and no question was asked of any of
+  these tables.
+
+  What it leaves:
+
+  - **A merge, a drop and a gathering** are told that another writer has
+    replaced their files, and delete what they had written for the version
+    that was made: its manifest list and, but for a drop, its aggregates. The
+    table keeps that version. No row is lost or doubled by it, and the newest
+    version is whole. But upkeep of the table then fails at every look
+    (`version … of … names objects that are not in the store`, counted in
+    `siglake_upkeep_failures`): the version before that one and all from
+    there on stay in the store, with their files. In the tests upkeep kept
+    versions for no time. At the default it comes to that version 32 minutes
+    after the commit, and up to ten more until its next look, by the code;
+    until then only the program that was cut off says anything, in its log
+    and, of a merge, in `siglake_merge_failures`. A server that keeps its log
+    is not spared this: its merges, drops and gatherings bear no entry of the
+    log. A fold of late rows is committed as a merge is, by the code; none
+    was tried.
+
+    The way out is the one that "Upkeep that deletes nothing" in
+    [docs/running.md](docs/running.md#what-to-watch) gives for a version that
+    is not the table's newest: the metadata of that version and of those
+    before it that are still in the store, taken away by hand (of version 4
+    of a table in a catalog, `metadata/00004-….metadata.json`). In the tests
+    upkeep went on at its next look after that, after a merge, a drop and a
+    gathering alike, and retired every version that was due, and the newest
+    version was whole before and after. What the versions taken away alone
+    named is deleted later, with the files that no version names
+    (`--upkeep-orphan-secs`, a day later unless told). It was not tried while
+    other programs commit, nor with `siglake upkeep` as a command.
+  - **Rows committed without an entry of a log**, as those of a server
+    started with `--no-wal`, are committed a second time, and the writer is
+    told that the commit is made. A server that keeps its log, as every
+    server does unless told, knows its commits of rows by the log's entry in
+    the newest version: such rows were in the table once after a hundred
+    newer versions. By reading, 1.0.0 and 1.0.1 did not look for that entry,
+    and a server with a log would commit such rows twice there as well: one
+    reason more to leave those two releases. What follows for rows without an
+    entry depends on what became of their file meanwhile, and how a table is
+    put right after any of the four was not tried:
+    - No merge has taken the file: the table names it twice, and by its own
+      count holds those rows twice. What was written for the version that
+      first had them is deleted as above, and upkeep fails at its first look
+      (`names … twice: the table is damaged, and nothing of it is deleted`).
+    - A merge has taken it, and the version that first had the rows is still
+      in the store: the old file stands beside the merged one. The rows are
+      there twice and no file is named twice. Upkeep fails with the words of
+      a merge (`names objects that are not in the store`), and the way out
+      above sets it going with the rows still there twice and nothing that
+      says so.
+    - That version was retired before the writer came back, which takes a
+      writer away for longer than versions are kept, and a merge took the
+      file between the two: the rows are there twice, and upkeep goes
+      through. One look of upkeep says so, once: a line in its log for each
+      object of that commit that it leaves, in the tests the data file and
+      its manifest (`… has …, which the newest version has too or …: the file
+      is left`), and `files_in_doubt` in what `siglake upkeep` prints.
+      `siglake_upkeep_failures` does not rise, by the code.
+    - The merge came first and upkeep has deleted the file, the writer again
+      away for longer than versions are kept: the second commit lands all the
+      same, and names a data file and a manifest that are not in the store.
+      Upkeep fails at each look, at the version that is the newest then
+      (`names objects that are not in the store`), and deletes nothing: the
+      way out above is not for this table. Once another program has committed
+      after it, the table's files can be listed neither by its manifests nor
+      by its lists of files (`manifest … is missing`): it is the whole table
+      that cannot be read, and not the lost file alone, while commits go on
+      landing. By the code, a reader that had read the table before goes on
+      answering from the version it has, and says `could not look for a newer
+      version` in its log; one that had not fails every question about it;
+      and no other program merges the table or drops its old rows.
+  - **A table without a catalog** knows a commit by its version's name for as
+    long as that version is in the store: each of the five was known again
+    after a hundred newer versions, none of them retired, and upkeep went
+    through. Once that version and the next are retired, rows without a log
+    are committed twice there as well, with any of the four ends above but
+    the second: the last two were shown, the first is so by the code. It is
+    named under 1.0.2 ("Not held yet").
+  - **A retention that is set, term packs that are named and an expiry of old
+    snapshots** add no snapshot. By the code they are looked for in the
+    newest version and made there only if they are not in it, over what
+    another program set meanwhile; where they are in it, the writer answers
+    that it changed nothing (`siglake retention` prints `"changed": false`).
+    That was not tried.
+
+  One answer lost by itself does not do it at the default settings. The
+  writer asks again after half a second, or after ten and a half where the
+  connection went silent, with up to five more for a new one. A hundred
+  versions take one server that commits every five seconds some eight
+  minutes, and ten such servers under one; each merge is a version more. A
+  table that is given more than six versions a second, or whose versions are
+  kept for less than about 16 seconds, has no such margin. It takes a program
+  that is cut off from the catalog, or after it from the store, or held up,
+  alone and between a commit and its answer, while others go on committing to
+  the same table: for as long as they need for a hundred versions, or for
+  longer than versions are kept. That is by the code and not by a run.
+
+  Until it is mended: do not start a server with `--no-wal` on a table in a
+  catalog that another program commits to, a compactor or a second server,
+  nor on a table without a catalog if its commits can be held up for longer
+  than versions are kept. Put an alert on `siglake_upkeep_failures` that goes
+  on rising. It comes late, as above, it rises too while the catalog or the
+  store is away, and it does not see every table with rows twice. So look as
+  well into the log of a program that was cut off or held up. By the code
+  none loses a commit so without saying `commit of metadata version … failed,
+  and is tried again each half second`, which it also says of a short outage
+  that does no harm. A merge lost so is counted in `siglake_merge_failures`
+  and says `could not put what it made in its sources' place: another writer
+  has taken a commit of it out of the table`. Where the program is a server
+  without a log, count the table's rows of that time against what was sent.
+  The mend, in 1.0.5: a writer that got no answer settles whether its commit
+  was made before it does anything else.
 - **A server's merge threads joined when it stops.** A server that has no
   table of its own (`--sink null --tables-root ...`, as
   [README.md](README.md) starts it) lets go of its merge threads just as they

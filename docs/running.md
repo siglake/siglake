@@ -1369,7 +1369,7 @@ For `siglake ingest`:
 
 | setting | default | what it does, and what it costs |
 |---|---|---|
-| `--wal-dir` | `siglake-data/wal` | Where requests are synced before they are acknowledged. `--no-wal` keeps no log: an acknowledged request is then lost if the server stops before its file is committed. |
+| `--wal-dir` | `siglake-data/wal` | Where requests are synced before they are acknowledged. `--no-wal` keeps no log: an acknowledged request is then lost if the server stops before its file is committed, and where another program commits to the table its rows can be in it twice (1.0.4 in the changelog, "Not in it yet"). |
 | `--wal-sync` | `data` | `data` acknowledges after the sync; `none` once the request is handed to the log's writer, before it is written, which is faster on a slow disk and can lose the last requests acknowledged, at a kill as well as at a loss of power. |
 | `--wal-stop-at-damage` | off | A start that finds a file of its log damaged ends there and says where, with nothing of that file replayed and the file left as it was found, and a table whose log is found so later is not opened. What a loss of power leaves at a file's end is no damage and does not stop it where the file system can be asked which bytes of a file it wrote (ext4, XFS); where it cannot, a start may read as damage what nobody was acknowledged for, and stops at that too. So it does at a request cut short that holds a whole request, which whoever sends requests can bring about with a kill in the middle of its write. Off, the start goes on: it keeps the file as it found it under `damaged` in `--wal-dir`, replays every request it can read, and says and counts what it left out ("A log that is damaged"). |
 | `--index` | the default list | What is built beside each file. The default is what questions are answered from, with the resource's and scope's attribute values for logs and spans (5.8% of the load rate and 7.3 bytes a row at ten billion rows) and every attribute's for metrics. `none` writes Parquet alone, faster, with every question a scan. A table keeps the indexes it was made with. Its words are of letters and digits of any script whatever list is given (`any-script` in the list the table keeps, `siglake.index.list`); a table made by `0.1.0-test.6` or earlier keeps words of ASCII letters and digits, a server of several tables writes it as it was made, and a server given it by `--sink` does not start. |
@@ -2651,21 +2651,35 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   has it right: do not take away a `metadata/v….files.json.zst`, or a
   `…-g0.files.json.zst` beside a gathered manifest, of such a table.
 - **Upkeep that deletes nothing**: `siglake_upkeep_failures` that rises at
-  every look, with one of these in the log. No row is lost by it and no
-  question fails for it, but old versions and their files stay in the store
-  until it is seen to. `siglake upkeep` prints the same words as `error`.
-  - `version … names …, which is not in the store`, or `of … bytes, which is
-    … in the store`, or `names … twice`: the table is damaged, a file it
-    holds or the object that names the file. Upkeep deletes what no version
+  every look, with one of these in the log. No row is lost by its stopping
+  and no question fails for that, but old versions and their files stay in
+  the store until it is seen to. `siglake upkeep` prints the same words as
+  `error`.
+  - `version … names …, which is not in the store`, or `names objects that
+    are not in the store`, or `of … bytes, which is … in the store`, or
+    `names … twice`: the table is damaged, a file it holds or the object
+    that names the file. Upkeep deletes what no version
     names, so before it deletes anything it holds the versions it goes by
     against a listing of the store, and by one that names what is not there
     it deletes nothing. If the file was lost, put it back from a copy: every
     question that needs it fails until then. If the version named is not the
     table's newest, the table itself is whole, and upkeep goes on once the
-    metadata of that version and of those before it
-    (`metadata/v….metadata.json`) is taken away by hand; it then deletes
-    what they alone named. There is no command yet that takes a file that is
-    lost for good out of a table.
+    metadata of that version and of
+    those before it (`metadata/v….metadata.json`, or
+    `metadata/<version>-….metadata.json` of a table in a catalog) is taken
+    away by hand. Do not go by the version the table is at when you read
+    the line: upkeep may have named the one that was the newest at its
+    look, and the table has gone on since. `siglake upkeep --dry-run`
+    prints `newest_version` beside the `error` of the same look. Where the
+    two are one version, take nothing away. What the versions taken away
+    alone named is deleted later, as files that no version names, once it
+    is a day older than the oldest version kept (`--upkeep-orphan-secs`;
+    by `siglake upkeep` only with `--orphan-secs`). A version can come to
+    name what is gone without any file having been lost, and a table that
+    a server started with `--no-wal` writes to may then not be whole
+    whichever version is named: its rows can be in it twice, or it can no
+    longer be read (1.0.4 in the changelog, "Not in it yet"). There is no
+    command yet that takes a file that is lost for good out of a table.
   - `… names …, which is outside the table`: the same, of a
     changed name. What gathers a table's manifests refuses such a name too,
     so that it is written into no new list.
@@ -4814,6 +4828,21 @@ end instead of killed, it goes on trying to commit and does not leave by
 itself: the check killed it after 60 seconds, and a pod is killed after
 its `terminationGracePeriodSeconds`, 300 in the manifests. What it took is
 in its log and is read back the same way.
+
+**One program cut off while the others commit** is not what these checks are
+of: in each of them every program lost the catalog together. A program that
+alone is cut off or held up between a commit and its answer, for as long as
+the others need to make a hundred versions of the same table (some eight
+minutes for one server at the default, under one for ten) or for longer than
+versions are kept, takes that commit for another's when it is back. Rows
+that a server took through its log are in the table once all the same. After
+a merge of that program, upkeep of the table fails once the merge's version
+is as old as versions are kept: put an alert on `siglake_upkeep_failures`,
+and see "Upkeep that deletes nothing" under [What to watch](#what-to-watch)
+for the way out. The rows of a server started with `--no-wal` can be in the
+table twice, or leave the table so that it can no longer be read: do not
+start one on a table that another program commits to. The changelog has the
+whole of it under 1.0.4 ("Not in it yet").
 
 ## When the store fails
 
