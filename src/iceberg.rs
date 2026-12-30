@@ -2065,7 +2065,7 @@ async fn had(store: &Store, newest: &TableState, version: u64, unanswered: &Unan
 }
 
 /// For how long a version is asked for that the store says this program may
-/// not read: credentials are renewed within less.
+/// not read, by the clock: credentials are renewed within less.
 const REFUSED_FOR: Duration = Duration::from_secs(60);
 
 /// What a commit fails with when the answer to it was lost and the table no
@@ -2872,7 +2872,9 @@ impl Table {
     /// no longer: a store may say so of what is not there, to whoever may
     /// not list what is, and the version may have been retired.
     async fn asked_of_the_logs(&self, latest: &TableState, version: u64, unanswered: &Unanswered) -> Became {
-        let (mut again, mut refused) = (TriedAgain::default(), 0);
+        // Since when every try has been refused. Each begins at the newest
+        // version once more, and may read many before the one it may not.
+        let (mut again, mut refused) = (TriedAgain::default(), None);
         loop {
             match had(&self.store, latest, version, unanswered).await {
                 Ok(Some(true)) => return Became::Made,
@@ -2880,8 +2882,9 @@ impl Table {
                 Ok(None) => return Became::NotKnown,
                 Err(err) => {
                     again.say(format_args!("the look for metadata version {version} in the logs of those since"), &err);
-                    refused += u32::from(matches!(err.downcast_ref(), Some(object_store::Error::PermissionDenied { .. } | object_store::Error::Unauthenticated { .. })));
-                    if TriedAgain::EVERY * refused > REFUSED_FOR {
+                    let may_not = matches!(err.downcast_ref(), Some(object_store::Error::PermissionDenied { .. } | object_store::Error::Unauthenticated { .. }));
+                    refused = may_not.then(|| refused.unwrap_or_else(tokio::time::Instant::now));
+                    if refused.is_some_and(|since| since.elapsed() >= REFUSED_FOR) {
                         return Became::NotKnown;
                     }
                     tokio::time::sleep(TriedAgain::EVERY).await;
@@ -8748,6 +8751,11 @@ pub(crate) mod tests {
         /// A version that is not given out so many times more: as one that
         /// this program may not read, or as by a store that fails.
         refuses: std::sync::Mutex<(u64, u32, bool)>,
+        /// How many times are left of those when the store fails once for
+        /// another reason.
+        fails: std::sync::atomic::AtomicU32,
+        /// The versions as far as this one take a second to be read.
+        slow: std::sync::atomic::AtomicU64,
         /// The put lands and its answer is lost.
         lose: std::sync::atomic::AtomicBool,
         /// Whoever waits for an answer that is `lost` is told that the name
@@ -8771,7 +8779,7 @@ pub(crate) mod tests {
     impl Asked {
         /// A table's place in such a store.
         fn over() -> (Store, Arc<Asked>) {
-            let asked = Arc::new(Asked { inner: Arc::new(object_store::memory::InMemory::new()), asked: Arc::default(), requests: Default::default(), hidden: Default::default(), refuses: Default::default(), lose: Default::default(), taken: Default::default(), lost: Default::default(), then: Default::default(), listed: Default::default(), arrives: Default::default() });
+            let asked = Arc::new(Asked { inner: Arc::new(object_store::memory::InMemory::new()), asked: Arc::default(), requests: Default::default(), hidden: Default::default(), refuses: Default::default(), fails: Default::default(), slow: Default::default(), lose: Default::default(), taken: Default::default(), lost: Default::default(), then: Default::default(), listed: Default::default(), arrives: Default::default() });
             (Store { store: asked.clone(), prefix: String::new(), url: format!("memory:///asked-{}", uuid::Uuid::now_v7().simple()), pointer: None, again: None }, asked)
         }
 
@@ -8908,10 +8916,14 @@ pub(crate) mod tests {
                 if self.hidden.load(Relaxed) == version {
                     return Err(object_store::Error::NotFound { path: location.to_string(), source: "hidden".into() });
                 }
+                if version <= self.slow.load(Relaxed) {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
                 let mut refuses = self.refuses.lock().unwrap();
                 if refuses.0 == version && refuses.1 > 0 {
+                    let fails = self.fails.load(Relaxed) == refuses.1;
                     refuses.1 -= 1;
-                    return Err(match refuses.2 {
+                    return Err(match refuses.2 && !fails {
                         true => object_store::Error::PermissionDenied { path: location.to_string(), source: "403".into() },
                         false => object_store::Error::Generic { store: "asked", source: "503".into() },
                     });
@@ -11045,6 +11057,34 @@ pub(crate) mod tests {
                 *lost.asked.refuses.lock().unwrap() = Default::default();
                 assert_eq!((lost.wrong().await, lost.upkept().await), Default::default(), "{case}");
             }
+        }
+    }
+
+    /// The minute is one by the clock. Each try begins at the newest version
+    /// once more, and where the one that may not be read is some way back a
+    /// slow store makes a try take seconds: it is given up after a minute
+    /// all the same. And it is a minute of nothing else: a store that fails
+    /// for another reason meanwhile is asked for a minute from there on.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_version_that_one_may_not_read_is_asked_for_a_minute_by_the_clock() {
+        const ALL: u64 = KEEP_SNAPSHOTS as u64;
+        for (slow, times, fails, known, at_least, at_most) in [(true, u32::MAX, 0, false, 60, 70), (false, 160, 80, true, 80, 85), (false, 160, 0, false, 60, 65)] {
+            let case = format!("slow: {slow}, not given out {times} times, of which it fails once with {fails} left");
+            let begun = tokio::time::Instant::now();
+            // Three versions' logs before the one that is refused.
+            let refused = 4 + ALL - 4 * KEEP_METADATA_LOG as u64;
+            let told = |asked: &Asked| {
+                *asked.refuses.lock().unwrap() = (refused, times, true);
+                asked.fails.store(fails, Relaxed);
+                asked.slow.store(if slow { 3 + ALL } else { 0 }, Relaxed);
+            };
+            let mut lost = answers_lost_where(told, &[Fate::Done], Change::Drop, true, ALL, None).await;
+            let took = begun.elapsed().as_secs();
+            lost.asked.slow.store(0, Relaxed);
+            *lost.asked.refuses.lock().unwrap() = Default::default();
+            assert_eq!((lost.made, lost.in_doubt), (known, !known), "{case}: {}", lost.told);
+            assert!((at_least..=at_most).contains(&took), "{case}: {took} s");
+            assert_eq!((lost.wrong().await, lost.upkept().await), Default::default(), "{case}");
         }
     }
 

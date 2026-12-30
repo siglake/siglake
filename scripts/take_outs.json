@@ -3321,14 +3321,14 @@
     "name": "a-store-that-is-away-leaves-a-commit-in-doubt",
     "file": "src/iceberg.rs",
     "by": "core: a_store_that_does_not_give_a_version_out_is_asked_again_and_not_for_ever_where_it_says_that_one_may_not",
-    "old": "                    if TriedAgain::EVERY * refused > REFUSED_FOR {",
+    "old": "                    if refused.is_some_and(|since| since.elapsed() >= REFUSED_FOR) {",
     "new": "                    if true {"
   },
   {
     "name": "a-version-one-may-not-read-is-asked-for-without-end",
     "file": "src/iceberg.rs",
     "by": "core: a_store_that_does_not_give_a_version_out_is_asked_again_and_not_for_ever_where_it_says_that_one_may_not",
-    "old": "                    if TriedAgain::EVERY * refused > REFUSED_FOR {",
+    "old": "                    if refused.is_some_and(|since| since.elapsed() >= REFUSED_FOR) {",
     "new": "                    if false {"
   },
   {
@@ -3523,5 +3523,43 @@
     "by": "core: a_swap_that_was_never_sent_or_was_refused_was_not_made",
     "old": "    severity == Some(Severity::Error) && state != \"40003\" && ![\"08\", \"57P\", \"58\", \"XX\"].iter().any(|class| state.starts_with(class))",
     "new": "    let _ = state;\n    severity == Some(Severity::Error)"
+  },
+  {
+    "name": "a-version-one-may-not-read-is-asked-for-by-the-count-of-tries",
+    "file": "src/iceberg.rs",
+    "by": "core: a_version_that_one_may_not_read_is_asked_for_a_minute_by_the_clock",
+    "old": [
+      "        let (mut again, mut refused) = (TriedAgain::default(), None);",
+      "        loop {",
+      "            match had(&self.store, latest, version, unanswered).await {",
+      "                Ok(Some(true)) => return Became::Made,",
+      "                Ok(Some(false)) => return Became::NotMade,",
+      "                Ok(None) => return Became::NotKnown,",
+      "                Err(err) => {",
+      "                    again.say(format_args!(\"the look for metadata version {version} in the logs of those since\"), &err);",
+      "                    let may_not = matches!(err.downcast_ref(), Some(object_store::Error::PermissionDenied { .. } | object_store::Error::Unauthenticated { .. }));",
+      "                    refused = may_not.then(|| refused.unwrap_or_else(tokio::time::Instant::now));",
+      "                    if refused.is_some_and(|since| since.elapsed() >= REFUSED_FOR) {"
+    ],
+    "new": [
+      "        let (mut again, mut refused) = (TriedAgain::default(), 0u32);",
+      "        loop {",
+      "            match had(&self.store, latest, version, unanswered).await {",
+      "                Ok(Some(true)) => return Became::Made,",
+      "                Ok(Some(false)) => return Became::NotMade,",
+      "                Ok(None) => return Became::NotKnown,",
+      "                Err(err) => {",
+      "                    again.say(format_args!(\"the look for metadata version {version} in the logs of those since\"), &err);",
+      "                    let may_not = matches!(err.downcast_ref(), Some(object_store::Error::PermissionDenied { .. } | object_store::Error::Unauthenticated { .. }));",
+      "                    refused += u32::from(may_not);",
+      "                    if TriedAgain::EVERY * refused > REFUSED_FOR {"
+    ]
+  },
+  {
+    "name": "the-minute-goes-on-where-the-store-fails-for-another-reason",
+    "file": "src/iceberg.rs",
+    "by": "core: a_version_that_one_may_not_read_is_asked_for_a_minute_by_the_clock",
+    "old": "                    refused = may_not.then(|| refused.unwrap_or_else(tokio::time::Instant::now));",
+    "new": "                    refused = refused.or_else(|| may_not.then(tokio::time::Instant::now));"
   }
 ]
