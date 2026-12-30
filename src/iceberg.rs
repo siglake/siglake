@@ -12228,7 +12228,7 @@ pub(crate) mod tests {
                 let free: Vec<usize> = (0..self.writers.len()).filter(|&n| self.writers[n].borrow().is_some()).collect();
                 let writer = free[self.draw(free.len())];
                 let mut table = self.writers[writer].take().unwrap();
-                let kind = ["rows", "rows", "rows of a log", "rows of a log", "merge", "merge", "merge", "gather", "upkeep", "drop", "many"][self.draw(if deep < 2 { 11 } else { 10 })];
+                let kind = ["rows", "rows", "rows of a log", "rows of a log", "merge", "merge", "merges", "gather", "upkeep", "drop", "many"][self.draw(if deep < 2 { 11 } else { 10 })];
                 let what = format!("{}writer {writer}, {kind}", "  ".repeat(deep));
                 self.said.borrow_mut().push(format!("{what} begins at version {}", table.version()));
                 let told = self.commit(writer, &mut table, kind, deep).await;
@@ -12293,12 +12293,25 @@ pub(crate) mod tests {
             if all.is_empty() {
                 return "nothing there".to_string();
             }
-            let (from, most) = (self.draw(all.len()), if kind == "drop" { 1 } else { 2 + self.draw(3) });
+            let most = match kind {
+                "drop" => 1,
+                "merges" => 6 + self.draw(6),
+                _ => 2 + self.draw(3),
+            };
+            let from = if kind == "merges" { 0 } else { self.draw(all.len()) };
             let taken: Vec<_> = all.into_iter().skip(from).take(most).collect();
             // What was planned is made a while later: but to gather is to
             // read the manifests first, which upkeep may have taken since.
-            if deep < 2 && kind != "gather" && self.draw(4) == 0 {
+            let turns = match kind {
+                "gather" => 0,
+                "merges" => 1 + self.draw(3),
+                _ => usize::from(self.draw(4) == 0),
+            };
+            for _ in 0..if deep < 2 { turns } else { 0 } {
                 self.turn(deep + 1).await;
+            }
+            if kind == "merges" {
+                return self.merges(deep, table, taken).await;
             }
             let files: Vec<&LiveFile> = taken.iter().flat_map(|(_, files)| files).collect();
             let names: Vec<String> = files.iter().map(|file| file.path.rsplit('/').next().unwrap().trim_end_matches(".parquet").to_string()).collect();
@@ -12330,6 +12343,42 @@ pub(crate) mod tests {
                 }
             }
             format!("{names:?}, {}", said(&told))
+        }
+
+        /// Several merges that have ended together, of one commit or two each,
+        /// as a merger puts them in the table ([`crate::merger::put_in`]):
+        /// where some of them have lost a commit the others are to go in, and
+        /// where it is not known what became of them none is tried again.
+        async fn merges(&self, deep: usize, table: &mut Table, taken: Vec<(ManifestRef, Vec<LiveFile>)>) -> String {
+            let (mut left, mut made) = (taken.into_iter().peekable(), Vec::new());
+            while left.peek().is_some() {
+                let manifests: Vec<_> = left.by_ref().take(1 + self.draw(4) / 3).collect();
+                let files: Vec<LiveFile> = manifests.iter().flat_map(|(_, files)| files.clone()).collect();
+                let rows = files.iter().flat_map(|file| self.holds.borrow()[file.path.rsplit('/').next().unwrap().trim_end_matches(".parquet")].clone()).collect();
+                let (_, merged) = self.file(files.iter().map(|file| file.rows).sum::<u64>() / 10, Some(rows)).await;
+                made.push(crate::merger::Made::of(crate::merge::Task { manifests, outputs: vec![files], old: true, fold: false, bound: false }, vec![merged]));
+            }
+            let (merges, mut refused, mut last) = (made.len(), Vec::new(), None);
+            let put = async {
+                match crate::merger::put_in(table, made, |lost, err| {
+                    refused.push(lost.len());
+                    last = Some(err);
+                })
+                .await
+                {
+                    Some((outcome, made)) => Ok((outcome, made.len())),
+                    None => Err(last.take().expect("why none is in the table")),
+                }
+            };
+            let told = self.told(deep, put).await;
+            let lost: usize = refused.iter().sum();
+            let whole = merges == lost + told.as_ref().map_or(0, |(_, made)| *made);
+            if !whole || told.as_ref().is_err_and(|err| !err.is::<NotKnown>() && !err.is::<Taken>()) {
+                self.wrong.borrow_mut().push(format!("{merges} merges put in together, {refused:?} refused, {}", said(&told.map(|(outcome, _)| outcome))));
+                return "wrong".to_string();
+            }
+            let without = if lost > 0 && told.is_ok() { ", the others made without those that lost" } else { "" };
+            format!("{merges} together, {refused:?} of them refused, {}{without}", said(&told.map(|(outcome, _)| outcome)))
         }
 
         /// What the writer of `commit` is told in the end, where the answer
@@ -12471,14 +12520,15 @@ pub(crate) mod tests {
         for seed in asked.clone().unwrap_or(0..200) {
             let (said, wrong) = answers_lost_by_chance(seed).await;
             assert!(wrong.is_empty(), "seed {seed}:\n{}\nwrong:\n{}", said.join("\n"), wrong.join("\n"));
-            for what in ["lost, Done", "lost, NotDone", "lost, Late", "lost, NotAsked", "not known", "taken", "conflicts", "after 0"] {
+            for what in ["lost, Done", "lost, NotDone", "lost, Late", "lost, NotAsked", "not known", "taken", "conflicts", "after 0", "the others made without"] {
                 *came.entry(what).or_default() += said.iter().filter(|said| said.contains(what)).count();
             }
             *came.entry("many while another waits").or_default() += said.iter().filter(|said| said.starts_with("  ") && said.contains("many: up to")).count();
         }
         // Each of the ways was gone many times; that a commit is not known
-        // comes of upkeep alone here, which retired the versions since.
-        assert!(asked.is_some() || came.iter().all(|(&what, &times)| times > if what == "not known" { 30 } else { 100 }), "{came:?}");
+        // comes of upkeep alone here, which retired the versions since, and
+        // of merges put in together few lose some and not all.
+        assert!(asked.is_some() || came.iter().all(|(&what, &times)| times > if matches!(what, "not known" | "the others made without") { 30 } else { 100 }), "{came:?}");
     }
 
     /// A server with a log that is killed and started again: see

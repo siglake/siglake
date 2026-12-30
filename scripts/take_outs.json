@@ -3839,5 +3839,45 @@
     "by": "core: upkeep_goes_on_past_a_version_whose_manifest_list_is_gone upkeep_that_goes_past_versions_by_chance",
     "old": "Some(\"replace\" | \"delete\"));",
     "new": "Some(\"replace\"));"
+  },
+  {
+    "name": "merges-put-in-together-are-refused-together",
+    "file": "src/merger.rs",
+    "by": "core: of_merges_put_in_together_one_that_has_lost_a_commit_is_refused_alone",
+    "old": ".filter(|taken| made.iter().any(|made| made.tried.lost(taken))) else {",
+    "new": ".filter(|_| false) else {"
+  },
+  {
+    "name": "merges-put-in-together-are-tried-once-more-and-no-oftener",
+    "file": "src/merger.rs",
+    "by": "core: a_batch_of_which_each_try_loses_one_more_is_tried_once_for_each_at_the_most",
+    "old": [
+      "        made = left;",
+      "        failed(lost, err);",
+      ""
+    ],
+    "new": [
+      "        failed(lost, err);",
+      "        return table.replace(&replaced, &added).await.ok().map(|outcome| (outcome, left));",
+      ""
+    ]
+  },
+  {
+    "name": "merges-of-which-it-is-not-known-whether-they-were-put-in-are-tried-again",
+    "file": "src/merger.rs",
+    "by": "core: merges_and_a_fold_put_in_together_are_settled_when_their_answer_is_lost_for_a_hundred_versions",
+    "old": [
+      "            failed(made, err);",
+      "            break;",
+      ""
+    ],
+    "new": [
+      "            if err.is::<crate::iceberg::NotKnown>() {",
+      "                continue;",
+      "            }",
+      "            failed(made, err);",
+      "            break;",
+      ""
+    ]
   }
 ]

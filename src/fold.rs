@@ -1756,6 +1756,7 @@ mod tests {
             }
             let mut other = Table::open(one(), options()).await.unwrap().unwrap();
             let first = merger.done_rx.recv_async().await.unwrap();
+            let tried = crate::stops::count("merges put in the table", &store.url);
             let answer = catalog.lose_an_answer(fate);
             let small = |n: i64| DataFile { path: store.url_for(&format!("data/cd34-{n:03}-000000.parquet")), size: 4096, rows: 1, min_ts_ns: HERE + 100 * DAY_NS, max_ts_ns: HERE + 100 * DAY_NS + 999, sorted: true, day: None, stats: None, index: None, index_blob: None };
             let meanwhile = async {
@@ -1777,6 +1778,7 @@ mod tests {
                 answer.over();
             };
             tokio::join!(merger.settle(&mut table, Some(first)), meanwhile);
+            assert_eq!(tried.came(), 1, "{case}: how often they were put to the table");
             let made = [&metrics.old_merges, &metrics.folds, &metrics.merge_commits, &metrics.merge_failures].map(|count| count.load(Relaxed));
             let mut files: Vec<(String, u64)> = table.list_files().await.unwrap().iter().flat_map(|files| files.iter().map(|file| (file.path.rsplit('/').next().unwrap().to_string(), file.rows)).collect::<Vec<_>>()).filter(|(name, _)| !name.starts_with("cd34-")).collect();
             files.sort();

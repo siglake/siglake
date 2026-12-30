@@ -108,8 +108,10 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.let_go();
+        // First, so that whoever goes on finds there what a test holds next,
+        // and not this.
         STOPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).retain(|stop| !Arc::ptr_eq(stop, &self.0));
+        self.let_go();
     }
 }
 
@@ -139,8 +141,10 @@ pub(crate) struct Watched {
     pub(crate) refuses_parts: AtomicBool,
     /// Whether whoever reads anything panics.
     pub(crate) breaks: AtomicBool,
-    /// The objects it was sent, whole or begun in parts.
+    /// The objects it was sent, whole or begun in parts, and every request
+    /// it had, but for the parts and the end of one sent in parts.
     sent: AtomicU64,
+    asked: AtomicU64,
 }
 
 /// A read under way, until it is answered or let go of.
@@ -171,6 +175,7 @@ impl Watched {
             refuses_parts: Default::default(),
             breaks: Default::default(),
             sent: Default::default(),
+            asked: Default::default(),
         });
         (Store { store: watched.clone(), ..store.clone() }, watched)
     }
@@ -199,6 +204,11 @@ impl Watched {
     pub(crate) fn sent(&self) -> u64 {
         self.sent.load(Relaxed)
     }
+
+    /// The requests it has had.
+    pub(crate) fn asked(&self) -> u64 {
+        self.asked.load(Relaxed)
+    }
 }
 
 impl std::fmt::Display for Watched {
@@ -210,11 +220,13 @@ impl std::fmt::Display for Watched {
 #[async_trait::async_trait]
 impl ObjectStore for Watched {
     async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        self.asked.fetch_add(1, Relaxed);
         self.sent.fetch_add(1, Relaxed);
         self.inner.put_opts(location, payload, opts).await
     }
 
     async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
+        self.asked.fetch_add(1, Relaxed);
         let _ = self.takes_parts.subscribe().wait_for(|takes| *takes).await;
         if self.refuses_parts.load(Relaxed) {
             return Err(object_store::Error::Generic { store: "watched", source: "no object is taken in parts".into() });
@@ -224,6 +236,7 @@ impl ObjectStore for Watched {
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.asked.fetch_add(1, Relaxed);
         assert!(!self.breaks.load(Relaxed), "a test has whoever reads {location} panic");
         if matches!(&options.range, Some(GetRange::Bounded(Range { start: 4, .. }))) {
             self.reading.fetch_add(1, Relaxed);
@@ -244,6 +257,7 @@ impl ObjectStore for Watched {
     }
 
     fn delete_stream(&self, locations: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
+        self.asked.fetch_add(1, Relaxed);
         self.deleting.fetch_add(1, Relaxed);
         let (inner, mut deletes) = (self.inner.clone(), self.deletes.subscribe());
         let deleted = async move {
@@ -254,14 +268,17 @@ impl ObjectStore for Watched {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.asked.fetch_add(1, Relaxed);
         self.inner.list(prefix)
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.asked.fetch_add(1, Relaxed);
         self.inner.list_with_delimiter(prefix).await
     }
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: object_store::CopyOptions) -> Result<()> {
+        self.asked.fetch_add(1, Relaxed);
         self.inner.copy_opts(from, to, options).await
     }
 }

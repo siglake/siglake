@@ -31,7 +31,7 @@ use tokio::sync::Semaphore;
 
 use crate::batch::Shape;
 use crate::behind::{Behind, Rows};
-use crate::iceberg::{DataFile, LiveFile, ManifestRef, Table};
+use crate::iceberg::{CommitOutcome, DataFile, LiveFile, ManifestRef, Table, Taken};
 use crate::fold::{Crowded, TooLong};
 use crate::merge::{fold_of, late_rows_a_day, left_writers, merge_within, newest_ns, of_writer, plan_but, settled, Commit, MergeSource, Merged, PastPositions, Policy, Task, Waiting};
 use crate::metrics::Metrics;
@@ -450,13 +450,75 @@ impl Tried {
             first: task.outputs.iter().flatten().next().map(|file| file.path.clone()).unwrap_or_default(),
         }
     }
+
+    /// Whether a commit of it is among those that were gone.
+    fn lost(&self, taken: &Taken) -> bool {
+        taken.0.iter().any(|gone| self.manifests.contains(gone))
+    }
+}
+
+/// A merge that has ended and whose files are to go to the table, and what
+/// is counted of it once they are there.
+pub(crate) struct Made {
+    tried: Tried,
+    old: bool,
+    fold: bool,
+    bound: bool,
+    replaced: Vec<(ManifestRef, Vec<LiveFile>)>,
+    added: Vec<DataFile>,
+}
+
+impl Made {
+    pub(crate) fn of(task: Task, added: Vec<DataFile>) -> Made {
+        Made { tried: Tried::of(&task), old: task.old, fold: task.fold, bound: task.bound, replaced: task.manifests, added }
+    }
+}
+
+/// Put what these merges made in their sources' place, in one change of the
+/// table, and give what the change came to with the merges it was of, or
+/// nothing where none of them is put in by this. Those that are not are given
+/// to `failed`, with why, as soon as it is known of them.
+///
+/// Where another writer has taken commits of some of them out of the table
+/// it refuses the change and names every commit that is gone ([`Taken`]). It
+/// does so only where no try at the change was made: one whose answer was
+/// lost is known by then not to have been. Those merges have lost, and no
+/// other has, and the others are put in by a change without them. That may be
+/// refused in its turn, for a commit that went meanwhile: each time there is
+/// one merge less at the least, so there are no more tries than merges.
+///
+/// After any other end nothing is tried again here. Where the answer to the
+/// change did not come and the table no longer says whether it was made
+/// ([`crate::iceberg::NotKnown`]) these merges may be in it, and where it
+/// failed otherwise nothing says which of them it failed for.
+pub(crate) async fn put_in(table: &mut Table, mut made: Vec<Made>, mut failed: impl FnMut(Vec<Made>, anyhow::Error)) -> Option<(CommitOutcome, Vec<Made>)> {
+    let mut replaced: Vec<(ManifestRef, Vec<LiveFile>)> = made.iter_mut().flat_map(|made| std::mem::take(&mut made.replaced)).collect();
+    let mut added: Vec<DataFile> = made.iter().flat_map(|made| made.added.iter().cloned()).collect();
+    while !made.is_empty() {
+        #[cfg(test)]
+        crate::stops::here("merges put in the table", &table.store().url);
+        let err = match table.replace(&replaced, &added).await {
+            Ok(outcome) => return Some((outcome, made)),
+            Err(err) => err,
+        };
+        let Some(taken) = err.downcast_ref::<Taken>().filter(|taken| made.iter().any(|made| made.tried.lost(taken))) else {
+            failed(made, err);
+            break;
+        };
+        let (lost, left): (Vec<Made>, Vec<Made>) = made.into_iter().partition(|made| made.tried.lost(taken));
+        replaced.retain(|(manifest, _)| !lost.iter().any(|lost| lost.tried.manifests.contains(&manifest.path)));
+        added = left.iter().flat_map(|made| made.added.iter().cloned()).collect();
+        made = left;
+        failed(lost, err);
+    }
+    None
 }
 
 /// What the log says of a merge that failed: what it was, what it did not
 /// do, how many times running, when it is tried next, and what the
 /// failure was. After [`ALIKE_PLAIN`] failures in the same way it says
 /// that waiting will not mend it. Of a merge one of whose commits another
-/// writer took meanwhile ([`crate::iceberg::Taken`]) it does not say that
+/// writer took meanwhile ([`Taken`]) it does not say that
 /// it is tried again: that merge is not made again as it was, and what
 /// is left of its commits is planned with what is beside it after the
 /// wait. Several merges go to the table in one change, and each of them
@@ -465,7 +527,7 @@ fn said_of(tried: &Tried, did: &str, failed: &Failed, wait: Duration, err: &anyh
     let Tried { what, manifests, files, rows, first, .. } = tried;
     let of = format!("{files} files of {} commits, {rows} rows, the first {first}", manifests.len());
     let (times, wait) = (failed.failures, wait.as_secs_f64());
-    if err.downcast_ref::<crate::iceberg::Taken>().is_some_and(|taken| taken.0.iter().any(|gone| manifests.contains(gone))) {
+    if err.downcast_ref::<Taken>().is_some_and(|taken| tried.lost(taken)) {
         let times = if times == 1 { String::new() } else { format!(", {times} times running") };
         return format!(
             "{what} {did}{times}: another writer has taken a commit of it out of the table, so it is not made again as it was. Its other commits are planned again in {wait:.1} s, with what is beside them then; the table's other merges go on ({of}): {err:#}"
@@ -1348,13 +1410,8 @@ impl Merger {
     pub(crate) async fn settle(&mut self, table: &mut Table, first: Option<Finished>) {
         let finished: Vec<Finished> = first.into_iter().chain(self.done_rx.try_iter()).collect();
         let metrics = self.metrics.clone();
-        let mut replaced: Vec<(ManifestRef, Vec<LiveFile>)> = Vec::new();
-        let mut added: Vec<DataFile> = Vec::new();
-        let (mut tasks, mut rows, mut old_tasks, mut old_rows) = (0u64, 0u64, 0u64, 0u64);
-        let (mut folds, mut fold_rows, mut fold_files) = (0u64, 0u64, 0u64);
-        // The merges whose files go to the table, should it not take them.
-        let mut made: Vec<Tried> = Vec::new();
-        let mut bound = 0u64;
+        // The merges whose files go to the table.
+        let mut made: Vec<Made> = Vec::new();
         let mut failed = false;
         for (task, bytes, merged, memory) in finished {
             self.under_way -= 1;
@@ -1377,10 +1434,8 @@ impl Merger {
                         if task.fold {
                             // Counted as a fold, once it is in the table.
                         } else if task.old {
-                            old_rows += file.file.rows;
                             metrics.old_source_files.fetch_add(file.sources as u64, Relaxed);
                         } else {
-                            rows += file.file.rows;
                             metrics.merged_files.fetch_add(1, Relaxed);
                             metrics.merge_source_files.fetch_add(file.sources as u64, Relaxed);
                             metrics.merge_from_memory.fetch_add(file.from_memory as u64, Relaxed);
@@ -1394,19 +1449,7 @@ impl Merger {
                         metrics.merge_index_pour_ns.fetch_add(file.index_pour_ns, Relaxed);
                         metrics.merge_store_ns.fetch_add(file.store_ns, Relaxed);
                     }
-                    added.extend(files.iter().map(|merged| merged.file.clone()));
-                    made.push(Tried::of(&task));
-                    bound += u64::from(task.bound);
-                    replaced.extend(task.manifests);
-                    if task.fold {
-                        folds += 1;
-                        fold_rows += files.iter().map(|file| file.file.rows).sum::<u64>();
-                        fold_files += files.len() as u64;
-                    } else if task.old {
-                        old_tasks += 1;
-                    } else {
-                        tasks += 1;
-                    }
+                    made.push(Made::of(task, files.into_iter().map(|merged| merged.file).collect()));
                 }
                 // Given up for the table being closed: nothing failed.
                 Err(err) if err.is::<Left>() || err.is::<Stopped>() => {}
@@ -1432,41 +1475,45 @@ impl Merger {
                 eprintln!("the table was not read anew after a merge of it failed, and is after the next that does: {err:#}");
             }
         }
-        if replaced.is_empty() {
+        if made.is_empty() {
             self.said[6].set(&metrics.merges_waiting_after_failure, self.waiting_after());
             return;
         }
         let started = Instant::now();
-        match table.replace(&replaced, &added).await {
-            Ok(outcome) => {
-                self.changed = true;
-                metrics.merges.fetch_add(tasks, Relaxed);
-                metrics.rows_merged.fetch_add(rows, Relaxed);
-                metrics.old_merges.fetch_add(old_tasks, Relaxed);
-                metrics.old_rows_merged.fetch_add(old_rows, Relaxed);
-                metrics.folds.fetch_add(folds, Relaxed);
-                metrics.fold_rows.fetch_add(fold_rows, Relaxed);
-                metrics.fold_files.fetch_add(fold_files, Relaxed);
-                metrics.merge_commits.fetch_add(1, Relaxed);
-                metrics.merges_bound_by_bytes.fetch_add(bound, Relaxed);
-                metrics.commit_conflicts.fetch_add(u64::from(outcome.conflicts), Relaxed);
-                for path in made.iter().flat_map(|tried| &tried.manifests) {
+        // The merged files of one that is not put in are in the store and
+        // the table does not name them: its rows stay where they were, and
+        // it is one that failed. One a commit of which another writer took
+        // is told so, and not that it is tried again.
+        let put = put_in(table, made, |lost, err| {
+            for made in &lost {
+                self.fail(&made.tried, "could not put what it made in its sources' place", &err);
+            }
+            metrics.merge_failures.fetch_add(lost.len() as u64, Relaxed);
+        });
+        if let Some((outcome, made)) = put.await {
+            self.changed = true;
+            for made in &made {
+                let rows = made.added.iter().map(|file| file.rows).sum::<u64>();
+                if made.fold {
+                    metrics.folds.fetch_add(1, Relaxed);
+                    metrics.fold_rows.fetch_add(rows, Relaxed);
+                    metrics.fold_files.fetch_add(made.added.len() as u64, Relaxed);
+                } else if made.old {
+                    metrics.old_merges.fetch_add(1, Relaxed);
+                    metrics.old_rows_merged.fetch_add(rows, Relaxed);
+                } else {
+                    metrics.merges.fetch_add(1, Relaxed);
+                    metrics.rows_merged.fetch_add(rows, Relaxed);
+                }
+                metrics.merges_bound_by_bytes.fetch_add(u64::from(made.bound), Relaxed);
+                for path in &made.tried.manifests {
                     self.after.remove(path);
                 }
-                metrics.file_list_ns.fetch_add(outcome.file_list_ns, Relaxed);
-                metrics.file_list_bytes.fetch_add(outcome.file_list_bytes, Relaxed);
             }
-            Err(err) => {
-                // The merged files are in the store and the table does not
-                // name them: the rows stay where they were, and each of
-                // the merges is one that failed. One a commit of which
-                // another writer took is told so, and not that it is
-                // tried again.
-                for tried in &made {
-                    self.fail(tried, "could not put what it made in its sources' place", &err);
-                }
-                metrics.merge_failures.fetch_add(tasks + old_tasks + folds, Relaxed);
-            }
+            metrics.merge_commits.fetch_add(1, Relaxed);
+            metrics.commit_conflicts.fetch_add(u64::from(outcome.conflicts), Relaxed);
+            metrics.file_list_ns.fetch_add(outcome.file_list_ns, Relaxed);
+            metrics.file_list_bytes.fetch_add(outcome.file_list_bytes, Relaxed);
         }
         self.said[6].set(&metrics.merges_waiting_after_failure, self.waiting_after());
         metrics.merge_commit_ns.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
@@ -2625,7 +2672,6 @@ mod tests {
     /// to another writer is refused alone: the others are put in, none of them
     /// is made again, and what is left of that one is free for the next plan.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "fails: every merge of the batch is counted as failed, and is made again"]
     async fn of_merges_put_in_together_one_that_has_lost_a_commit_is_refused_alone() {
         let mut all = Vec::new();
         for (merges, lost) in [(2, 0), (2, 1), (4, 2)] {
@@ -2642,6 +2688,215 @@ mod tests {
         }
         let right = [(2, 1, 1, 1, true, 1), (2, 1, 1, 1, true, 1), (4, 3, 1, 1, true, 1)];
         assert_eq!(all, right, "so many merges, of which one has lost a commit: those put in, those that failed, the changes of the table, whether it holds what it is to, and the merges begun after that");
+    }
+
+    /// The tries at which the merges of the table at `url` are put in it are
+    /// held, from the next on.
+    fn tries_held(url: &str) -> crate::stops::Held {
+        crate::stops::hold("merges put in the table", url, 1)
+    }
+
+    /// The table may refuse what is left of a batch as well, where another
+    /// writer has taken a commit of one more merge meanwhile. Each time the
+    /// others go on without that one too, and however often it happens there
+    /// is no more than one try for each merge of the batch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_batch_of_which_each_try_loses_one_more_is_tried_once_for_each_at_the_most() {
+        for lose in [3, 4] {
+            let mut batch = Batch::of(in_memory(&format!("one-more-{lose}")), 4).await;
+            let (store, files) = (batch.store.clone(), batch.merges.iter().map(|(sources, _)| sources[1].clone()).collect::<Vec<_>>());
+            let mut held = tries_held(&store.url);
+            let settled = tokio::spawn(async move {
+                batch.merger.settle(&mut batch.table, None).await;
+                batch
+            });
+            for file in &files[..lose] {
+                held.reached().await;
+                crate::merge::tests::written_again_by_another(&store, &[file]).await;
+                let next = tries_held(&store.url);
+                assert_eq!(held.came(), 1);
+                held = next;
+            }
+            if lose < 4 {
+                held.reached().await;
+            }
+            // And none after that.
+            let more = crate::stops::count("merges put in the table", &store.url);
+            assert_eq!(held.came(), u64::from(lose < 4));
+            held.let_go();
+            let batch = tokio::time::timeout(Duration::from_secs(60), settled).await.expect("the batch is tried for good").unwrap();
+            assert_eq!((held.came() + more.came(), batch.merger.done_rx.len()), (u64::from(lose < 4), 0));
+            let counts = [&batch.metrics.old_merges, &batch.metrics.merge_failures, &batch.metrics.merge_commits].map(|count| count.load(Relaxed));
+            assert_eq!(counts, [4 - lose as u64, lose as u64, u64::from(lose < 4)], "{lose} lost");
+            assert_eq!(batch.holds().await, (batch.but(&(0..lose).collect::<Vec<_>>()), 16_000), "{lose} lost");
+            assert!(batch.merger.told.len() == lose && batch.merger.told.iter().all(|said| said.contains("another writer has taken a commit of it") && !said.contains("tried again")), "{:?}", batch.merger.told);
+        }
+    }
+
+    /// Every way in which a change that puts merges in the table can end, and
+    /// how often it is tried. It is tried again without those that have lost
+    /// a commit, and only where the table refused it for that: by then it is
+    /// known that no try at it was made, one whose answer was lost among
+    /// them. Where its answer was lost and it was made it is made, once. And
+    /// where it failed otherwise, for its rows or for a table that is not
+    /// there any more, every merge of it has failed and nothing is tried
+    /// again. So it is where it is not known whether it was made, which is
+    /// among the tests of folds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_batch_is_tried_again_only_where_it_is_known_that_no_try_was_made() {
+        use crate::catalog::{Catalog, Fate, TableName};
+        /// What another writer does before the first change, and what while
+        /// the answer to one is out.
+        #[derive(Debug, Clone, Copy)]
+        enum Does {
+            Nothing,
+            Takes(usize),
+            Adds,
+            Forgets,
+        }
+        use Does::{Adds, Forgets, Nothing, Takes};
+        let none: &[usize] = &[];
+        for (n, (merges, before, fate, meanwhile, tries, lost)) in [
+            (2, Nothing, None, Nothing, 1, none),
+            (2, Takes(0), None, Nothing, 2, &[0]),
+            // The answer to the first is lost.
+            (2, Nothing, Some(Fate::Done), Adds, 1, none),
+            (2, Nothing, Some(Fate::NotDone), Adds, 1, none),
+            (2, Nothing, Some(Fate::Late), Adds, 1, none),
+            (2, Nothing, Some(Fate::NotAsked(0)), Takes(1), 2, &[1]),
+            (2, Nothing, Some(Fate::NotDone), Takes(1), 2, &[1]),
+            // And that to the second.
+            (3, Takes(0), Some(Fate::Done), Adds, 2, &[0]),
+            (3, Takes(0), Some(Fate::NotDone), Adds, 2, &[0]),
+            (3, Takes(0), Some(Fate::NotDone), Takes(1), 3, &[0, 1]),
+            // It says nothing of which merge it failed for.
+            (2, Forgets, None, Nothing, 1, &[0, 1]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let case = format!("{merges} merges, another {before:?}, the answer {fate:?}, meanwhile {meanwhile:?}");
+            let (catalog, name) = (Catalog::memory(), TableName { namespace: "tests".to_string(), table: "batches".to_string() });
+            let store = in_memory(&format!("tried-again-{n}-")).in_catalog(catalog.clone(), name.clone());
+            let mut batch = Batch::of(store.clone(), merges).await;
+            let files: Vec<String> = batch.merges.iter().map(|(sources, _)| sources[1].clone()).collect();
+            let does = async |does: Does| match does {
+                Nothing => {}
+                Takes(merge) => crate::merge::tests::written_again_by_another(&store, &[&files[merge]]).await,
+                Adds => {
+                    let mut other = Table::open(store.clone(), crate::iceberg::TableOptions::default()).await.unwrap().unwrap();
+                    let file = DataFile { path: store.url_for("data/ef-0.parquet"), size: 4096, rows: 1, min_ts_ns: 0, max_ts_ns: 999, sorted: true, day: None, stats: None, index: None, index_blob: None };
+                    other.append(&[file], None).await.unwrap();
+                }
+                Forgets => assert!(catalog.forget(&name).await.unwrap()),
+            };
+            does(before).await;
+            let tried = crate::stops::count("merges put in the table", &store.url);
+            let answer = fate.map(|fate| catalog.lose_an_answer(fate));
+            let others = async {
+                if let Some(answer) = &answer {
+                    answer.done().await;
+                    does(meanwhile).await;
+                    answer.over();
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(batch.merger.settle(&mut batch.table, None), others) }).await.expect(&case);
+            let counts = [&batch.metrics.old_merges, &batch.metrics.merge_failures, &batch.metrics.merge_commits].map(|count| count.load(Relaxed));
+            let put_in = merges - lost.len();
+            assert_eq!((tried.came(), counts), (tries, [put_in as u64, lost.len() as u64, u64::from(put_in > 0)]), "{case}: {:?}", batch.merger.told);
+            if matches!(before, Forgets) {
+                assert!(batch.merger.told.iter().all(|said| said.contains("exists but cannot be read")), "{:?}", batch.merger.told);
+                continue;
+            }
+            let (mut names, rows) = batch.holds().await;
+            let added = names.iter().filter(|name| name.starts_with("ef-")).count();
+            names.retain(|name| !name.starts_with("ef-"));
+            assert_eq!((names, rows, added), (batch.but(lost), 4000 * merges as u64 + added as u64, usize::from(fate.is_some() && matches!(meanwhile, Adds))), "{case}");
+        }
+        // A merge whose file does not hold its sources' rows is none that is
+        // made. Put to the table with another it has both fail, and the
+        // table is as it was.
+        let mut batch = Batch::of(in_memory("tried-again-rows"), 2).await;
+        let mut ended: Vec<Finished> = batch.merger.done_rx.drain().collect();
+        ended[1].2.as_mut().unwrap()[0].file.rows -= 1;
+        for ended in ended {
+            batch.merger.done_tx.send(ended).unwrap();
+        }
+        let (tried, version) = (crate::stops::count("merges put in the table", &batch.store.url), batch.table.version());
+        batch.merger.settle(&mut batch.table, None).await;
+        assert_eq!((tried.came(), batch.metrics.merge_failures.load(Relaxed), batch.metrics.old_merges.load(Relaxed)), (1, 2, 0));
+        assert!(!batch.table.refresh().await.unwrap() && batch.table.version() == version);
+        assert!(batch.merger.told.iter().all(|said| said.contains("the files to add hold 7999 rows and the files they replace 8000")), "{:?}", batch.merger.told);
+    }
+
+    /// What is counted once merges are in the table is counted of those that
+    /// are, each by its own kind, and what did not go in is one failure.
+    #[tokio::test]
+    async fn of_a_batch_that_loses_one_the_others_are_counted_each_by_its_kind() {
+        // [merges, rows_merged, old_merges, old_rows_merged, folds, fold_rows,
+        // fold_files], of a merge of fresh commits, one of old files and a fold.
+        let each = [[1, 1350, 0, 0, 0, 0, 0], [0, 0, 1, 1350, 0, 0, 0], [0, 0, 0, 0, 1, 1350, 2]];
+        for lost in [None, Some(0), Some(1), Some(2)] {
+            let (store, mut table) = due(&format!("kinds-{lost:?}"), 3).await;
+            let metrics = Arc::new(Metrics::default());
+            let mut merger = Merger::new(for_due(2), store.clone(), Shape::Otel, false, metrics.clone(), None);
+            (merger.under_way, merger.old_under_way, merger.folds_under_way) = (3, 2, 1);
+            let listed = table.list_files().await.unwrap();
+            let commits: Vec<(ManifestRef, Vec<LiveFile>)> = table.manifests().iter().cloned().zip(listed.iter().map(|files| files.to_vec())).collect();
+            for (n, rows) in [vec![1350], vec![1350], vec![900, 450]].into_iter().enumerate() {
+                let manifests = commits[3 * n..3 * (n + 1)].to_vec();
+                let outputs = vec![manifests.iter().flat_map(|(_, files)| files.clone()).collect()];
+                let made = |(part, rows): (usize, u64)| Merged {
+                    file: DataFile { path: store.url_for(&format!("data/made-{n}-{part}.parquet")), size: 8192, rows, min_ts_ns: n as i64, max_ts_ns: n as i64 + 999, sorted: true, day: None, stats: None, index: None, index_blob: None },
+                    sources: 3,
+                    from_memory: 0,
+                    index_bytes: 0,
+                    terms: 0,
+                    fetch_ns: 0,
+                    splice_ns: 0,
+                    again_rows: 0,
+                    index_ns: 0,
+                    index_wait_ns: 0,
+                    index_pour_ns: 0,
+                    store_ns: 0,
+                };
+                let files = rows.into_iter().enumerate().map(made).collect();
+                merger.done_tx.send((Task { manifests, outputs, old: n > 0, fold: n == 2, bound: true }, 0, Ok(files), None)).unwrap();
+            }
+            if let Some(lost) = lost {
+                let mut other = Table::open(store.clone(), crate::iceberg::TableOptions::default()).await.unwrap().unwrap();
+                other.drop_files(&commits[3 * lost + 2..3 * lost + 3]).await.unwrap();
+            }
+            merger.settle(&mut table, None).await;
+            let counts = [&metrics.merges, &metrics.rows_merged, &metrics.old_merges, &metrics.old_rows_merged, &metrics.folds, &metrics.fold_rows, &metrics.fold_files].map(|count| count.load(Relaxed));
+            let mut right = [0; 7];
+            for (n, counts) in each.iter().enumerate().filter(|(n, _)| Some(*n) != lost) {
+                assert!(!merger.after.contains_key(&commits[3 * n].0.path));
+                right.iter_mut().zip(counts).for_each(|(sum, count)| *sum += count);
+            }
+            assert_eq!(counts, right, "{lost:?} lost");
+            let one = u64::from(lost.is_some());
+            assert_eq!([&metrics.merge_commits, &metrics.merges_bound_by_bytes, &metrics.merge_failures].map(|count| count.load(Relaxed)), [1, 3 - one, one], "{lost:?} lost");
+            assert_eq!((merger.failing(), merger.after.len()), (vec![(1, 1); one as usize], 3 * one as usize), "{lost:?} lost");
+        }
+    }
+
+    /// Merges of which none has lost a commit are put in by the one change
+    /// they always were, which asks the store and the catalog for no more
+    /// than it did.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_batch_that_has_lost_nothing_is_put_in_by_one_change() {
+        use crate::catalog::{Catalog, TableName};
+        let catalog = Catalog::memory();
+        let (store, watched) = crate::stops::Watched::over(&in_memory("nothing-lost"));
+        let mut batch = Batch::of(store.in_catalog(catalog.clone(), TableName { namespace: "tests".to_string(), table: "batches".to_string() }), 4).await;
+        let tried = crate::stops::count("merges put in the table", &batch.store.url);
+        let before = (watched.asked(), catalog.asked.load(Relaxed));
+        batch.merger.settle(&mut batch.table, None).await;
+        let asked = (watched.asked() - before.0, catalog.asked.load(Relaxed) - before.1);
+        assert_eq!((tried.came(), batch.metrics.old_merges.load(Relaxed), batch.metrics.merge_commits.load(Relaxed), batch.metrics.merge_failures.load(Relaxed)), (1, 4, 1, 0));
+        assert_eq!(asked, (5, 2), "requests of the store and of the catalog");
+        assert_eq!(batch.holds().await, (batch.but(&[]), 16_000));
     }
 
     /// Of two tables of a process that plan at the same moment, with nothing

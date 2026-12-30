@@ -328,7 +328,9 @@ counters! {
     /// snapshots that did it.
     merges,
     merge_commits,
-    /// Merges that failed, or whose files the table could not take.
+    /// Merges that failed, or whose files the table could not take. Of
+    /// several put in it together of which some had lost a commit to another
+    /// writer these are those some, and the others go in without them.
     merge_failures,
     /// Merges that failed and wait to be made again (gauge): each is kept
     /// out of the plans for a while, longer each time it fails, while the
