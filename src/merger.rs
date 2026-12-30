@@ -1397,8 +1397,10 @@ impl Merger {
                     // Counted, it has the batches leave it what it needs,
                     // and it begins when they have. The work holds that, and
                     // the memory the merge was let have with it: a merge that
-                    // is let go of has both until its threads have ended.
-                    let work = Work::new().holding(Need::of(&needs, &metrics, need)).holding(memory).holding(there);
+                    // is let go of has both until its threads have ended. By
+                    // `there`, which goes last, it is known that they have,
+                    // and that all it held is given back.
+                    let work = Work::new().holding(there).holding(Need::of(&needs, &metrics, need)).holding(memory);
                     tokio::select! {
                         biased;
                         _ = room_in(&room) => {}

@@ -841,17 +841,21 @@ pub(crate) async fn fold_files(store: &Store, sources: Vec<MergeSource>, shape: 
 struct Given {
     of: Arc<AtomicU64>,
     put_by: crate::merge::PutBy,
+    #[cfg(test)]
+    room: String,
 }
 
 impl Given {
     fn of(room: &Room, dir: &std::path::Path, bytes: u64) -> Given {
         room.given.fetch_add(bytes, Relaxed);
-        Given { of: room.given.clone(), put_by: crate::merge::PutBy::given(dir, bytes) }
+        Given { of: room.given.clone(), put_by: crate::merge::PutBy::given(dir, bytes), #[cfg(test)] room: room.name() }
     }
 }
 
 impl Drop for Given {
     fn drop(&mut self) {
+        #[cfg(test)]
+        crate::stops::here("the disk of a fold, given back", &self.room);
         self.of.fetch_sub(self.put_by.bytes(), Relaxed);
     }
 }
@@ -2051,6 +2055,38 @@ mod tests {
         due.merger.drain_all(&mut due.table).await;
         assert_eq!((ended, files.came(), due.metrics.merge_failures.load(Relaxed)), ((true, [0; 4]), 0, 0), "ended within {ENDS_WITHIN:?} of the look, with what still counted of the room, the disk and the memory; the files it made; and the folds that failed: {:?}", due.merger.told);
         assert!(due.metrics.merges_overtaken.load(Relaxed) == 1 && matches!(due.merger.told.as_slice(), [said] if said.starts_with("a fold of late rows is ended where it was: another writer has taken a commit of it out of the table")), "{:?}", due.merger.told);
+        std::fs::remove_dir_all(&due.dir).unwrap();
+    }
+
+    /// It is under way until all that it held has been given back, and not
+    /// only until its thread is about to: whoever is told that it has ended
+    /// finds its part of the disk and of the room free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_fold_ended_for_a_lost_commit_is_under_way_until_its_room_is_given_back() {
+        let mut due = Due::a_fold().await;
+        *due.watched.answers_of.lock().unwrap() = "late-ab12-01-".to_string();
+        due.watched.answers.send_replace(false);
+        let groups = crate::stops::count("a row group of a fold", due.dir.to_str().unwrap());
+        let held = crate::stops::hold("the disk of a fold, given back", &due.how.room.name(), 1);
+        due.begin().await;
+        until("the first file's rows are not put by", || groups.came() == 2 && due.watched.reading() == 1).await;
+        let mut other = Table::open(due.table.store().clone(), TableOptions::default()).await.unwrap().unwrap();
+        let first = (other.manifests()[0].clone(), other.list_files().await.unwrap()[0].to_vec());
+        other.drop_files(&[first]).await.unwrap();
+        assert!(due.table.refresh().await.unwrap());
+        due.merger.settle(&mut due.table, None).await;
+        held.reached().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        due.merger.settle(&mut due.table, None).await;
+        assert!(!due.merger.idle() && due.counts()[..2].iter().all(|&count| count > 0), "{:?}", due.counts());
+        held.let_go();
+        let began = Instant::now();
+        while !due.merger.idle() {
+            assert!(began.elapsed() < ENDS_WITHIN, "it is under way for good");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            due.merger.settle(&mut due.table, None).await;
+        }
+        assert_eq!((due.counts(), due.metrics.merges_overtaken.load(Relaxed)), ([0; 4], 1));
         std::fs::remove_dir_all(&due.dir).unwrap();
     }
 

@@ -3941,5 +3941,12 @@
     "by": "core: a_merge_a_commit_of_which_has_gone_is_ended_at_the_next_look",
     "old": "Err(err) if err.is::<Overtaken>() => {",
     "new": "Err(err) if err.is::<Overtaken>() && self.stops => {"
+  },
+  {
+    "name": "what-work-held-first-is-given-back-before-the-rest",
+    "file": "src/work.rs",
+    "by": "core: work_let_go_of_tells_its_thread_first_and_gives_back_what_it_holds_last a_fold_ended_for_a_lost_commit_is_under_way_until_its_room_is_given_back",
+    "old": "self.holds.insert(0, Arc::new(held));",
+    "new": "self.holds.push(Arc::new(held));"
   }
 ]

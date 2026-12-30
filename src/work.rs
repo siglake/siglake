@@ -35,7 +35,8 @@ const LET_GO: &str = "the merge was let go of";
 #[derive(Clone)]
 pub(crate) struct Work {
     let_go: Arc<watch::Sender<bool>>,
-    /// What is given back when the last that has this has let go of it.
+    /// What is given back when the last that has this has let go of it, in
+    /// this order.
     holds: Vec<Arc<dyn Any + Send + Sync>>,
 }
 
@@ -59,9 +60,11 @@ impl Work {
         WORK.try_with(Clone::clone).unwrap_or_else(|_| Work::new())
     }
 
-    /// The same work, that holds `held` as well.
+    /// The same work, that holds `held` as well. What it was given to hold
+    /// last is given back first: what it held before all else is there until
+    /// everything else has been given back, by whichever thread.
     pub(crate) fn holding(mut self, held: impl Any + Send + Sync) -> Work {
-        self.holds.push(Arc::new(held));
+        self.holds.insert(0, Arc::new(held));
         self
     }
 
@@ -138,7 +141,7 @@ mod tests {
         let gone = Arc::new(watch::Sender::new(Vec::new()));
         let (seen, went_on) = std::sync::mpsc::channel::<bool>();
         let (go, goes) = std::sync::mpsc::channel::<()>();
-        let work = Work::new().holding(Slow(gone.clone(), "what it holds"));
+        let work = Work::new().holding(Slow(gone.clone(), "what it held first")).holding(Slow(gone.clone(), "what it holds"));
         let of = {
             let gone = gone.clone();
             async move {
@@ -163,8 +166,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(*gone.borrow(), ["what it waits for"]);
         go.send(()).unwrap();
-        gone.subscribe().wait_for(|gone| gone.len() == 3).await.unwrap();
-        assert_eq!(*gone.borrow(), ["what it waits for", "what the thread has", "what it holds"]);
+        gone.subscribe().wait_for(|gone| gone.len() == 4).await.unwrap();
+        assert_eq!(*gone.borrow(), ["what it waits for", "what the thread has", "what it holds", "what it held first"]);
     }
 
     /// A thread that waits for the store is told as well, whether or not the
