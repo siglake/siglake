@@ -10256,11 +10256,8 @@ mod tests {
         }
     }
 
-    /// The logs say which place a version of the table had, through as many
-    /// of the versions since as it takes, and say nothing where one of those
-    /// is not there or cannot be read.
-    #[tokio::test(flavor = "current_thread")]
-    async fn the_logs_of_the_versions_since_say_which_try_was_made() {
+    /// A table in a catalog with sixty versions, and where each of them is.
+    async fn sixty_versions() -> (Store, Arc<Asked>, Table, Vec<String>) {
         let (store, asked) = Asked::over();
         let store = store.in_catalog(crate::catalog::Catalog::memory(), crate::catalog::TableName { namespace: "tests".to_string(), table: "had".to_string() });
         let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
@@ -10269,9 +10266,21 @@ mod tests {
             table.append(&[file(n)], None).await.unwrap();
             places.push(table.state.location.clone().unwrap());
         }
-        let tries = |of: &[&str]| Unanswered(of.iter().map(|place| place.to_string()).collect());
-        let another = store.url_for(&crate::catalog::metadata_name(5));
         asked.said();
+        (store, asked, table, places)
+    }
+
+    fn tries(of: &[&str]) -> Unanswered {
+        Unanswered(of.iter().map(|place| place.to_string()).collect())
+    }
+
+    /// The logs say which place a version of the table had, through as many
+    /// of the versions since as it takes, and say nothing where one of those
+    /// is not there or cannot be read.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_logs_of_the_versions_since_say_which_try_was_made() {
+        let (store, asked, table, places) = sixty_versions().await;
+        let another = store.url_for(&crate::catalog::metadata_name(5));
         for (version, reads) in [(60, 0), (59, 0), (40, 0), (39, 1), (20, 1), (5, 2), (1, 2)] {
             for (unanswered, made) in [(tries(&[&places[version]]), true), (tries(&[&another, &places[version]]), true), (tries(&[&another]), false)] {
                 assert_eq!(had(&store, &table.state, version as u64, &unanswered).await.unwrap(), Some(made), "version {version}");
@@ -10287,6 +10296,54 @@ mod tests {
         store.store.delete(&key(20)).await.unwrap();
         assert_eq!(had(&store, &table.state, 5, &tries(&[&places[5]])).await.unwrap(), None);
         assert_eq!(had(&store, &table.state, 20, &tries(&[&places[20]])).await.unwrap(), Some(true));
+    }
+
+    /// That a commit was not made is said only where a log names another
+    /// version of its number. A log that leaves the number out, or has a
+    /// name there that tells none, says nothing, be it the newest version's
+    /// or that of one before. And one that begins with its own version, or
+    /// with a later one, is not followed round.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_gap_in_the_logs_of_the_versions_since_is_not_taken_for_a_commit_that_was_not_made() {
+        let (store, _, table, places) = sixty_versions().await;
+        let another = store.url_for(&crate::catalog::metadata_name(5));
+        let place_of = |entry: &Value| entry["metadata-file"].as_str().map(str::to_string);
+        let gap = |mut doc: Value, version: usize| {
+            doc["metadata-log"].as_array_mut().unwrap().retain(|entry| place_of(entry).as_ref() != Some(&places[version]));
+            doc
+        };
+        let unnumbered = |mut doc: Value, version: usize| {
+            for entry in doc["metadata-log"].as_array_mut().unwrap() {
+                if place_of(entry).as_ref() == Some(&places[version]) {
+                    entry["metadata-file"] = json!(store.url_for("metadata/restored.metadata.json"));
+                }
+            }
+            doc
+        };
+        let fortieth = store.key(&inside(&store, &places[40]).unwrap());
+        let at_40: Value = serde_json::from_slice(&get(&store, &fortieth).await.unwrap().unwrap()).unwrap();
+        for (what, change) in [("left out", &gap as &dyn Fn(Value, usize) -> Value), ("without a number", &unnumbered)] {
+            // Of the versions the newest names, and of those the fortieth does.
+            for version in [50, 30] {
+                store.store.put(&fortieth, PutPayload::from(change(at_40.clone(), version).to_string().into_bytes())).await.unwrap();
+                let newest = TableState { doc: change(table.state.doc.clone(), version), ..table.state.clone() };
+                for unanswered in [tries(&[&another]), tries(&[&places[version]])] {
+                    assert_eq!(had(&store, &newest, version as u64, &unanswered).await.unwrap(), None, "version {version} {what}");
+                }
+                assert_eq!(had(&store, &newest, version as u64 + 1, &tries(&[&another])).await.unwrap(), Some(false), "the version after {version}, {what}");
+            }
+        }
+        for first in [40, 45] {
+            let mut round = at_40.clone();
+            round["metadata-log"].as_array_mut().unwrap()[0]["metadata-file"] = json!(places[first]);
+            store.store.put(&fortieth, PutPayload::from(round.to_string().into_bytes())).await.unwrap();
+            // On a thread of its own: what goes round for ever does not
+            // give way to a clock.
+            let (told, tell) = std::sync::mpsc::channel();
+            let (store, state, unanswered) = (store.clone(), table.state.clone(), tries(&[&another]));
+            std::thread::spawn(move || told.send(tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(had(&store, &state, 5, &unanswered)).unwrap()));
+            assert_eq!(tell.recv_timeout(Duration::from_secs(20)), Ok(None), "the log of the fortieth begins with version {first}");
+        }
     }
 
     /// The version is there still, and one of those since that the writer has

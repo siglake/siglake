@@ -3263,5 +3263,19 @@
     "by": "core: rows_whose_logs_record_was_taken_out_are_in_the_table_once_when_their_answer_is_lost",
     "old": "                    Became::NotKnown if log.is_some() => Became::NotMade,",
     "new": "                    Became::NotKnown if false => Became::NotMade,"
+  },
+  {
+    "name": "a-log-that-begins-before-a-version-and-does-not-name-it-says-it-was-another",
+    "file": "src/iceberg.rs",
+    "by": "core: a_gap_in_the_logs_of_the_versions_since_is_not_taken_for_a_commit_that_was_not_made",
+    "old": "        if log.iter().any(|(at, _)| *at == version) {",
+    "new": "        if log.iter().any(|(at, _)| *at <= version) {"
+  },
+  {
+    "name": "a-log-that-names-its-own-version-is-followed-round",
+    "file": "src/iceberg.rs",
+    "by": "core: a_gap_in_the_logs_of_the_versions_since_is_not_taken_for_a_commit_that_was_not_made",
+    "old": "filter(|(from, _)| version < *from && *from < reached) else { return Ok(None) };",
+    "new": "filter(|(from, _)| version < *from) else { return Ok(None) };"
   }
 ]
