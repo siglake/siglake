@@ -9355,18 +9355,19 @@ pub(crate) mod tests {
         let at = catalog.current(&name).await.unwrap().unwrap();
         assert!(catalog.forget(&name).await.unwrap());
         // Another's try, whole and of the same number, with a later name and with an earlier one.
-        let snapshot = table.state.snapshot_id();
-        let other = table.state.doc.to_string().replace(&snapshot.to_string(), "4242");
+        let mut other = table.state.doc.clone();
+        other["current-snapshot-id"] = json!(4242);
+        other["snapshots"].as_array_mut().unwrap().last_mut().unwrap()["snapshot-id"] = json!(4242);
         let earlier = "metadata/00004-00000000-0000-7000-8000-000000000000.metadata.json";
         for name in [earlier.to_string(), crate::catalog::metadata_name(4)] {
-            std::fs::write(dir.join(name), &other).unwrap();
+            std::fs::write(dir.join(name), other.to_string()).unwrap();
         }
         let files = metadata_files(&store).await.unwrap().0;
-        assert_eq!(newest_whole(&store, files.clone()).await, Some(Newest { version: 4, rows: 150, file: at }));
+        assert_eq!(newest_whole(&store, files.clone()).await, Some(Newest { version: 4, rows: 150, file: at.clone() }));
         // Without a list none is known from the other: the later is said.
         std::fs::remove_file(dir.join("metadata/v4.files.json.zst")).unwrap();
         let Newest { version, rows, file } = newest_whole(&store, files).await.unwrap();
-        assert!((version, rows) == (4, 150) && !file.ends_with(earlier), "{file}");
+        assert!((version, rows) == (4, 150) && file != at && !file.ends_with(earlier), "{file}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
