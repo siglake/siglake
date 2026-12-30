@@ -5077,11 +5077,12 @@ watch](#what-to-watch).
 
 The database says of each table which version is its newest, and nothing else
 does. One that was restored from a copy, or that goes on from a copy which was
-behind, names an earlier version, or has no row for the table. The programs
-see it by what lies at the table's place. One that sees it makes no table over
-the files of another, commits nothing on an earlier version than it knows of,
-and says what to do. Not every one can see it: "What is not seen", below, has
-the two that go on.
+behind, names an earlier version, or has no row for the table. The programs see
+it by what lies at the table's place. One that sees it makes no table over the
+files of another, commits nothing on an earlier version than it knows of, and
+says what to do. Not every one can see it: "What is not seen", below, has those
+that go on. One of them is a start where a new table had been made in the old
+one's place on purpose, and the database was put back to before that.
 
 Look at what a program of the table says: the line names the version that is
 there, with its rows, and has the command for the way back. (One that says that
@@ -5102,15 +5103,17 @@ server may not know of the later version. So where the database was put back,
 look at each table also while its programs run: read which version the list
 `metadata/current.files.json.zst` is of (`zstd -dc` shows it, under `version`),
 and only then ask `siglake catalog where`. If the list is of a higher version
-than `where` prints, the catalog names an earlier version than was made, and
-`siglake upkeep`, run as below, is refused and has the line. If it is not, a
-program may have written the list over since: steps 2 and 3 by hand, below,
-tell. (Asked the other way round, a commit in between looks like a table that
-was put back, and a metadata file of a higher number alone can be a commit under
-way.)
+than `where` prints, and of the same table, the catalog names an earlier version
+than was made, and `siglake upkeep`, run as below, is refused and has the line.
+If it is not, a program may have written the list over since: steps 2 and 3 by
+hand, below, tell. (Asked the other way round, a commit in between looks like a
+table that was put back, and a metadata file of a higher number alone can be a
+commit under way.)
 
 **Where no program of the table is at work, start none in order to look.** Ask
-first what the catalog names, with `siglake catalog where <namespace.table>`:
+first what the catalog names, with `siglake catalog where <namespace.table>`.
+(Where a new table had been made there on purpose before the database was put
+back, what follows does not tell: go by "What is not seen", below.)
 
 - It says that the catalog `has no table` of that name. Run `siglake upkeep
   --table <the table's place>` with `SIGLAKE_CATALOG_TABLE=<namespace.table>`
@@ -5157,10 +5160,10 @@ What the line can say, and what to do:
   that has had the old one, and start none of them before the new one is made,
   but for the server whose start makes it. One that runs on with the old one
   open takes nothing of the new one. It says that the catalog `names another
-  table under the name`. Where it cannot read which table that is, it says that
-  the catalog's database was put back, and the command in that line would put
-  the old table back and leave out every row of the new one. (A server of
-  several tables that has said `closed the table …` of it, and is sent no
+  table under the name`. Where it cannot tell that this one was made later, it
+  says that the catalog's database was put back, and the command in that line
+  would put the old table back and leave out every row of the new one. (A server
+  of several tables that has said `closed the table …` of it, and is sent no
   request for it between that line and the `forget`, has let go of it and can
   run on. But not where requests are to be sent again: it still knows those that
   it took, for ten to twenty minutes, and answers them as taken without taking
@@ -5311,20 +5314,25 @@ What the line can say, and what to do:
   lost with it, and only their senders can put them into the new table. It goes
   on answering requests for the table as taken, so turn the senders away from it
   as soon as it says the line. Then tell it to stop: it takes nothing more,
-  commits what it has for its other tables, and does not end, since it waits
-  with these rows. Once `stopping for … s: waits for … batches of rows to be
-  committed` in its log has the same number each time and names nothing else,
-  kill it (SIGKILL). Then start it, and have the senders send again what it took
-  for this table since shortly before the time in the line: without a log a
-  server knows no request from before its start.
+  commits what it has for its other tables, whose senders have to wait as well
+  until it is started again, and does not end, since it waits with these rows.
+  It says every ten seconds what it waits for: `stopping for … s: waits for …
+  batches of rows to be committed` (or `1 batch of rows`). Once that names no
+  segment and no file, and the number of batches is the same each time, kill it
+  (SIGKILL). A merge that it names as well can be one of this table, which by
+  the code does not end before that: do not wait for it. Then start it, and have
+  the senders send again what it took for this table since shortly before the
+  time in the line: without a log a server knows no request from before its
+  start.
 
   **If it is the old one**, have it back at once. That is so where the catalog
-  had lost the table, as after its database was put back, and a server was
-  started that makes a new one then by itself: one of a release before 1.0.5, or
-  one with `--make-over-old-files` left in its settings. Upkeep of a release
-  before 1.0.5 deletes the old one's files, and so does any upkeep where the new
-  one was made with that setting: at its next look every data file that is more
-  than a day older than the new table, and the others as they come to that age.
+  had lost the table, as after its database was put back, and a server then made
+  a new one by itself: one of a release before 1.0.5, at its start or at a
+  request for the table, or one that was started with `--make-over-old-files`
+  left in its settings. Upkeep of a release before 1.0.5 deletes the old one's
+  files, and so does any upkeep where the new one was made with that setting: at
+  its next look every data file that is more than a day older than the new
+  table, and the others as they come to that age.
 
   1. Kill (SIGKILL) every server and compactor of a release before 1.0.5 at
      once: it never says this line. Then kill every other one of the table that
@@ -5389,8 +5397,8 @@ What the line can say, and what to do:
   **Start no server between the two**, above all none that still has
   `--make-over-old-files` in its settings, which makes the table anew as well.
   (Where the command ends with `Error: delete …`, do not run it again as it is:
-  "No row", above, says what to do first.) After it start the servers, the
-  compactors and every reader again.
+  "No row", above, says what to do first.) Once the command has gone well, start
+  the servers, the compactors and every reader again.
 - **Under another name.** Where the line says that the catalog has the place
   under another name, give the program that name (`--catalog-table`, or
   `SIGLAKE_CATALOG_TABLE`). Or change the name in the catalog, which is the one
@@ -5422,11 +5430,22 @@ What the line can say, and what to do:
 **What is not seen.** A start sees an earlier version by one file alone, the
 list `metadata/current.files.json.zst`. Where the server was killed between its
 last commit and that list, where the list is damaged or may not be read, or
-where the table has more than 200,000 files listed one by one, for which none
-is written, a start goes on from the earlier version without a word, and so do
-a compactor and upkeep. The other is a second server's commit of rows, above.
+where the table has more than 200,000 files listed one by one, for which none is
+written, a start goes on from the earlier version without a word, and so do a
+compactor and upkeep. The other is a second server's commit of rows, above.
 Then, and for a version that `siglake catalog point` refuses, go by the steps
 below.
+
+A third is a table that was made anew on purpose, where the database was put
+back to before that: the catalog names the old table again, and a start, a
+compactor and upkeep go on with it, by the code. Only a program that has the new
+one says the line, and the command of that line is the right one. Without such a
+program run `siglake catalog point` with the file that was stored last in the
+table's `metadata/` before the database was put back. Do it before upkeep looks.
+Upkeep of this release says that `the files of another table lie at …` and
+leaves them, but not where the old table had itself been made with
+`--make-over-old-files`: there, as with a release before 1.0.5, it deletes the
+new one's files as they come to be more than a day old.
 
 The time there is for this: what only the later versions name is not deleted
 while the programs know of them. Once one goes on from the earlier version, what
@@ -5603,6 +5622,7 @@ nor a start of the server changes that: it knows a request for ten to twenty
 minutes from when it took it or, once it was started again, from when the rows
 were committed or read back from its log. (A server with `--no-wal` knows none
 after a start.) Where rows are to be sent again, there are three ways:
+
 - **To another server of the table**, which did not take them the first time. It
   takes them at once. It takes those as well that the first server still has in
   its log, and they are in the table twice then.

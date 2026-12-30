@@ -251,18 +251,19 @@
   itself once the catalog names its version again. Where the catalog names
   another table under the name, made later than the one that the program had,
   as after `--make-over-old-files`, the line says that and when it was made,
-  and has no command, since the one that puts a table forward would put the old
-  table back in the new one's place. The program waits there too, and takes the
-  new table once it is ended and started again; a server without a log loses
-  the rows that it has then. Where the new table was not meant, as one that a
-  server of an earlier release made by itself, the guide says how to have the
-  old one back. Told to stop while it is so, a server with a log ends with
-  status 1 and says how many rows are in the log and not in the table; one
-  without a log waits, with its rows in memory. A compactor, `siglake upkeep`
-  and the start of a server find the later version by the table's list of files
-  where that names it, and a start is then refused. **A second server that has
-  not read the later version is not among them**: see "Not in it yet". What to
-  do in each case is under "When the catalog's database is put back" in
+  names the metadata file that the program had, and has no command, since the
+  one that puts a table forward would put the old table back in the new one's
+  place. The program waits there too, and takes the new table once it is ended
+  and started again; a server without a log loses the rows that it has then.
+  Where the new table was not meant, as one that a server of an earlier release
+  made by itself, the guide says how to have the old one back. Told to stop
+  while it is so, a server with a log ends with status 1 and says how many rows
+  are in the log and not in the table; one without a log waits, with its rows
+  in memory. A compactor, `siglake upkeep` and the start of a server find the
+  later version by the table's list of files where that names it, and a start
+  is then refused. **A second server that has not read the later version is not
+  among them**: see "Not in it yet". What to do in each case is under "When the
+  catalog's database is put back" in
   [docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back).
 
   It was seen with the programs themselves: the table's row was set back by
