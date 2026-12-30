@@ -2866,7 +2866,7 @@ impl Table {
                     bail!("the table at {} is not divided the way --partition {partition} divides it", store.url);
                 }
                 if let (Some(pointer), Some(location)) = (&store.pointer, &state.location) {
-                    if let Some(later) = made_later(&store, state.version, &state.doc).await? {
+                    if let Some(later) = made_later(&store, state.version, &state.doc, false).await? {
                         // A list is written once its version is named: one named since is what it is of.
                         if !still_named(pointer, location).await? {
                             continue;
@@ -3160,7 +3160,7 @@ impl Table {
     /// of the table's files, and rows are committed every few seconds.
     async fn put_and_see(&self, version: u64, body: Vec<u8>, unanswered: &mut Unanswered, of: CommitOf) -> Result<(Try, Option<TableState>)> {
         let (mut again, mut same) = (TriedAgain::default(), TriedAgain::default());
-        while matches!(of, CommitOf::Other) || self.behind.by_list.load(Relaxed) {
+        while matches!(of, CommitOf::Other) || self.behind.by_list().is_some() {
             match self.none_later().await {
                 Ok(_) => break,
                 Err(err) if !err.is::<SetBack>() => again.say(format_args!("a look for a later version than {}", self.state.version), &err),
@@ -3221,13 +3221,31 @@ impl Table {
     /// before that version was made has not had it, and to it nothing is wrong
     /// with a catalog that names the one before. An error where the catalog
     /// names that one still ([`SetBack`]).
+    ///
+    /// Once a later one was found it is so until the catalog or the list says
+    /// otherwise. The catalog is asked each time, and first: it is what is
+    /// waited for. The list, which is read whole, is read again each minute,
+    /// and a store that does not give it out then has not said that it is gone.
     async fn none_later(&self) -> Result<bool> {
         let (Some(pointer), Some(location)) = (&self.store.pointer, &self.state.location) else { return Ok(true) };
-        let Some(held) = made_later(&self.store, self.state.version, &self.state.doc).await? else { return Ok(true) };
-        if !still_named(pointer, location).await? {
+        let found = self.behind.by_list();
+        if found.is_some() && !still_named(pointer, location).await? {
             return Ok(false);
         }
-        self.behind.by_list.store(true, Relaxed);
+        let held = match &found {
+            Some((held, read)) if read.elapsed() < Behind::LIST_READ_EVERY => held.clone(),
+            _ => {
+                let Some(held) = made_later(&self.store, self.state.version, &self.state.doc, found.is_some()).await? else {
+                    self.behind.found(None);
+                    return Ok(true);
+                };
+                if found.is_none() && !still_named(pointer, location).await? {
+                    return Ok(false);
+                }
+                self.behind.found(Some(&held));
+                held
+            }
+        };
         self.behind.is(true);
         Err(SetBack { catalog: pointer.catalog.place(), table: pointer.table.to_string(), named: self.state.version, apart: false, held, had: false, start: false }.into())
     }
@@ -3250,7 +3268,7 @@ impl Table {
         let version = at.version;
         let named = if Some(&at.location) == self.state.location.as_ref() {
             // Where a later one was found that this handle has not had, it is so until that is asked again.
-            if self.behind.by_list.load(Relaxed) && !self.none_later().await? {
+            if self.behind.by_list().is_some() && !self.none_later().await? {
                 return Ok(Named::Held);
             }
             Named::Held
@@ -5784,17 +5802,30 @@ pub fn set_back() -> [u64; 2] {
 #[derive(Debug, Default)]
 struct Behind {
     so: Arc<std::sync::atomic::AtomicBool>,
-    /// Found by the list of the table's files ([`Table::none_later`]): the
-    /// catalog names the version that the handle has.
-    by_list: std::sync::atomic::AtomicBool,
+    /// The later version that the list of the table's files is of, where the
+    /// catalog names the one that the handle has ([`Table::none_later`]), and
+    /// when that list was last read.
+    by_list: std::sync::Mutex<Option<(Newest, Instant)>>,
     said: std::sync::Mutex<TriedAgain>,
 }
 
 impl Behind {
+    /// How often the list is read again where a later version was found by it.
+    const LIST_READ_EVERY: Duration = Duration::from_secs(60);
+
+    fn by_list(&self) -> Option<(Newest, Instant)> {
+        self.by_list.lock().unwrap_or_else(|held| held.into_inner()).clone()
+    }
+
+    /// The list was read now, and is of `later` or of none.
+    fn found(&self, later: Option<&Newest>) {
+        *self.by_list.lock().unwrap_or_else(|held| held.into_inner()) = later.map(|later| (later.clone(), Instant::now()));
+    }
+
     /// It is so now, or is not. Whether it was.
     fn is(&self, now: bool) -> bool {
         if !now {
-            self.by_list.store(false, Relaxed);
+            self.found(None);
         }
         let was = self.so.swap(now, Relaxed);
         match (was, now) {
@@ -6009,7 +6040,7 @@ pub(crate) async fn not_set_back(store: &Store) -> Result<()> {
     let Some(at) = pointer.current().await? else { return Ok(()) };
     let Some(bytes) = get(store, &store.key(&inside(store, &at.location)?)).await? else { return Ok(()) };
     let doc: Value = serde_json::from_slice(&bytes).with_context(|| format!("parse {}", at.location))?;
-    match made_later(store, at.version, &doc).await? {
+    match made_later(store, at.version, &doc, false).await? {
         Some(held) if still_named(pointer, &at.location).await? => Err(SetBack { catalog: pointer.catalog.place(), table: pointer.table.to_string(), named: at.version, apart: false, held, had: false, start: true }.into()),
         _ => Ok(()),
     }
@@ -6021,11 +6052,12 @@ pub(crate) async fn not_set_back(store: &Store) -> Result<()> {
 /// it is gone by alone, and where there is none, or none that can be read,
 /// nothing is said. Nor of another table's, over which this one was made:
 /// `doc` is the newest version's metadata. A store that does not answer says
-/// neither.
-async fn made_later(store: &Store, newest: u64, doc: &Value) -> Result<Option<Newest>> {
+/// neither. Nor does one that refuses, to a program that has `found` a later
+/// one before.
+async fn made_later(store: &Store, newest: u64, doc: &Value, found: bool) -> Result<Option<Newest>> {
     // To whoever may not list what is there a store may say so of what is not.
     let there = async |relative: &str| match get(store, &store.key(relative)).await {
-        Err(err) if may_not_read(&err) => Ok(None),
+        Err(err) if may_not_read(&err) && !found => Ok(None),
         got => got.context("whether a later version of the table was made than the catalog names is not known"),
     };
     let Some(bytes) = there(CURRENT_LIST).await? else { return Ok(None) };
@@ -10411,8 +10443,50 @@ pub(crate) mod tests {
         let (silent, asked) = Asked::over();
         for (says, none) in [("refused", true), ("failing", false)] {
             asked.says.lock().unwrap().insert(current_list_key(&silent).to_string(), says);
-            assert_eq!(made_later(&silent, 2, &table.state.doc).await.is_ok_and(|later| later.is_none()), none, "{says}");
+            assert_eq!(made_later(&silent, 2, &table.state.doc, false).await.is_ok_and(|later| later.is_none()), none, "{says}");
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A program that waits, since it has found that a later version was
+    /// made, asks the catalog each time and reads the list again each minute.
+    /// A store that refuses it then has not said that it is gone, and nothing
+    /// is committed for that. What the catalog says is heard all the same.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_later_version_that_was_found_is_not_given_up_for_a_refusal() {
+        let (dir, store, catalog, name, mut server) = of_three_commits().await;
+        let (before, asked) = (catalog.current(&name).await.unwrap().unwrap(), Asked::of(store.store.clone()));
+        let mut compactor = Table::open(Store { store: asked.clone(), ..store.clone() }, TableOptions::default()).await.unwrap().unwrap();
+        server.append(&[there(&store, "f4", 2).await], None).await.unwrap();
+        let at = catalog.current(&name).await.unwrap().unwrap();
+        assert!(catalog.swap(&name, Some(&at), &before).await.unwrap());
+        assert!(compactor.expire(i64::MAX).await.unwrap_err().is::<SetBack>());
+
+        let list = current_list_key(&store).to_string();
+        let long_ago = |compactor: &Table| compactor.behind.by_list.lock().unwrap().as_mut().unwrap().1 -= Behind::LIST_READ_EVERY;
+        let requests = asked.requests.load(Relaxed);
+        for _ in 0..2 {
+            assert!(compactor.refresh().await.unwrap_err().is::<SetBack>());
+        }
+        assert_eq!(asked.requests.load(Relaxed), requests, "the list is read again within the minute");
+        long_ago(&compactor);
+        asked.says.lock().unwrap().insert(list.clone(), "refused");
+        let err = compactor.refresh().await.err().expect("for one refusal it goes on from the version before");
+        assert!(may_not_read(&err), "{err:#}");
+        assert!(compactor.behind.so.load(Relaxed) && asked.requests.load(Relaxed) == requests + 1);
+        asked.says.lock().unwrap().remove(&list);
+        assert!(compactor.refresh().await.unwrap_err().is::<SetBack>());
+        assert_eq!(asked.requests.load(Relaxed), requests + 3, "the list and what it names, once");
+        assert!(compactor.append(&[there(&store, "f5", 1).await], None).await.unwrap_err().is::<SetBack>());
+        assert_eq!(catalog.current(&name).await.unwrap().as_ref(), Some(&before));
+        assert_eq!(FileList::decode(&std::fs::read(dir.join(CURRENT_LIST)).unwrap()).unwrap().version, 5);
+
+        // Refused for good, it goes on once the catalog names the later one.
+        long_ago(&compactor);
+        asked.says.lock().unwrap().insert(list.clone(), "refused");
+        assert!(catalog.swap(&name, Some(&before), &at).await.unwrap());
+        let expired = tokio::time::timeout(Duration::from_secs(60), compactor.expire(i64::MAX)).await.expect("it asks the store alone, for good");
+        assert_eq!((expired.unwrap().unwrap().version, compactor.total_rows()), (6, 170));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -10600,8 +10674,13 @@ pub(crate) mod tests {
     impl Asked {
         /// A table's place in such a store.
         fn over() -> (Store, Arc<Asked>) {
-            let asked = Arc::new(Asked { inner: Arc::new(object_store::memory::InMemory::new()), asked: Arc::default(), requests: Default::default(), hidden: Default::default(), refuses: Default::default(), fails: Default::default(), slow: Default::default(), says: Default::default(), lose: Default::default(), taken: Default::default(), lost: Default::default(), then: Default::default(), listed: Default::default(), arrives: Default::default() });
+            let asked = Self::of(Arc::new(object_store::memory::InMemory::new()));
             (Store { store: asked.clone(), prefix: String::new(), url: format!("memory:///asked-{}", uuid::Uuid::now_v7().simple()), pointer: None, again: None }, asked)
+        }
+
+        /// One that asks another store in its turn.
+        fn of(inner: Arc<dyn ObjectStore>) -> Arc<Asked> {
+            Arc::new(Asked { inner, asked: Arc::default(), requests: Default::default(), hidden: Default::default(), refuses: Default::default(), fails: Default::default(), slow: Default::default(), says: Default::default(), lose: Default::default(), taken: Default::default(), lost: Default::default(), then: Default::default(), listed: Default::default(), arrives: Default::default() })
         }
 
         /// By its name in the table's directory, or by the one a catalog's table gives it.

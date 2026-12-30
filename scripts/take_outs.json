@@ -5186,8 +5186,8 @@
     "name": "a-table-is-opened-at-an-older-version-than-was-made",
     "file": "src/iceberg.rs",
     "by": "core: a_table_is_not_opened_at_an_older_version_than_was_made_of_it",
-    "old": "if let Some(later) = made_later(&store, state.version, &state.doc).await? {",
-    "new": "if let Some(later) = made_later(&store, u64::MAX, &state.doc).await? {"
+    "old": "if let Some(later) = made_later(&store, state.version, &state.doc, false).await? {",
+    "new": "if let Some(later) = made_later(&store, u64::MAX, &state.doc, false).await? {"
   },
   {
     "name": "a-start-does-not-ask-a-catalog-that-lags-again",
@@ -5378,8 +5378,8 @@
     "name": "a-commit-is-made-on-the-version-before-one-that-its-program-has-not-had",
     "file": "src/iceberg.rs",
     "by": "core: nothing_is_committed_on_the_version_held_where_a_later_one_was_made",
-    "old": "while matches!(of, CommitOf::Other) || self.behind.by_list.load(Relaxed) {",
-    "new": "while self.behind.by_list.load(Relaxed) {"
+    "old": "while matches!(of, CommitOf::Other) || self.behind.by_list().is_some() {",
+    "new": "while self.behind.by_list().is_some() {"
   },
   {
     "name": "a-later-versions-list-is-written-over",
@@ -5392,14 +5392,14 @@
     "name": "a-later-version-that-was-found-is-forgotten-at-the-next-look",
     "file": "src/iceberg.rs",
     "by": "core: nothing_is_committed_on_the_version_held_where_a_later_one_was_made",
-    "old": "            if self.behind.by_list.load(Relaxed) && !self.none_later().await? {",
+    "old": "            if self.behind.by_list().is_some() && !self.none_later().await? {",
     "new": "            if false {"
   },
   {
     "name": "rows-are-committed-on-the-version-before-one-that-was-found",
     "file": "src/iceberg.rs",
     "by": "core: nothing_is_committed_on_the_version_held_where_a_later_one_was_made",
-    "old": "while matches!(of, CommitOf::Other) || self.behind.by_list.load(Relaxed) {",
+    "old": "while matches!(of, CommitOf::Other) || self.behind.by_list().is_some() {",
     "new": "while matches!(of, CommitOf::Other) {"
   },
   {
@@ -5427,20 +5427,35 @@
     "name": "a-list-that-may-not-be-read-stops-a-start",
     "file": "src/iceberg.rs",
     "by": "core: a_store_that_does_not_answer_does_not_say_that_no_later_version_was_made",
-    "old": "        Err(err) if may_not_read(&err) => Ok(None),",
-    "new": "        Err(err) if false && may_not_read(&err) => Ok(None),"
+    "old": "        Err(err) if may_not_read(&err) && !found => Ok(None),",
+    "new": "        Err(err) if false && may_not_read(&err) && !found => Ok(None),"
   },
   {
     "name": "a-later-version-that-the-catalog-names-stops-a-compactor",
     "file": "src/iceberg.rs",
     "by": "core: nothing_is_committed_on_the_version_held_where_a_later_one_was_made",
-    "old": [
-      "        if !still_named(pointer, location).await? {",
-      "            return Ok(false);"
-    ],
-    "new": [
-      "        if false {",
-      "            return Ok(false);"
-    ]
+    "old": "                if found.is_none() && !still_named(pointer, location).await? {",
+    "new": "                if false {"
+  },
+  {
+    "name": "a-later-version-that-was-found-is-given-up-for-a-refusal",
+    "file": "src/iceberg.rs",
+    "by": "core: a_later_version_that_was_found_is_not_given_up_for_a_refusal",
+    "old": "        Err(err) if may_not_read(&err) && !found => Ok(None),",
+    "new": "        Err(err) if may_not_read(&err) => Ok(None),"
+  },
+  {
+    "name": "the-catalog-is-not-heard-while-the-list-is-refused",
+    "file": "src/iceberg.rs",
+    "by": "core: a_later_version_that_was_found_is_not_given_up_for_a_refusal",
+    "old": "        if found.is_some() && !still_named(pointer, location).await? {",
+    "new": "        if false {"
+  },
+  {
+    "name": "the-list-of-a-later-version-is-read-again-each-time",
+    "file": "src/iceberg.rs",
+    "by": "core: a_later_version_that_was_found_is_not_given_up_for_a_refusal",
+    "old": "            Some((held, read)) if read.elapsed() < Behind::LIST_READ_EVERY => held.clone(),",
+    "new": "            Some((held, read)) if false && read.elapsed() < Behind::LIST_READ_EVERY => held.clone(),"
   }
 ]
