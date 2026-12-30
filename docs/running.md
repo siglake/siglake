@@ -6556,6 +6556,64 @@ itself (`siglake-table: acme.logs`) and is sent to the endpoint for
 traces makes `acme.logs` a table of spans, and nothing in the log's
 directory says which way a table was named.
 
+## Moving to 1.0.5
+
+What 1.0.5 mends of a table whose catalog was put back, or no longer has it, and
+of a commit whose answer was lost, holds once every program that writes the
+table or deletes of it is of 1.0.5 ([the changelog](../CHANGELOG.md) has the
+whole of it). No table has to be written anew for it, and no log: 1.0.4 and
+1.0.5 read each other's.
+
+Before it:
+
+1. **See that no two servers have the same log name.** It is in the file
+   `log-name` in each log's directory: `<wal-dir>/log-name`, and one for each
+   table under `<wal-dir>/tables/`. Two servers have the same one where the
+   directory of the one was copied for the other, as with a volume or an image.
+   Up to 1.0.4 both ran on. From 1.0.5 each ends itself after the other's next
+   commit. "A log's directory is for one server" under [The name of a
+   log](#the-name-of-a-log) says how to give one of them a log of its own.
+2. **See that whatever starts the servers again does so after a status that is
+   not 0**, and not only after a signal: where a server of 1.0.4 aborted, one of
+   1.0.5 ends with status 1. Of systemd, `Restart=on-failure` and `always` do
+   it, and `on-abnormal` and `on-abort` do not. Kubernetes starts a pod of a
+   StatefulSet or a Deployment again after either.
+3. **See that commits are being made.** Do not begin while they stand still, as
+   while something holds a lock in the catalog's database. A server of 1.0.4
+   that is killed then leaves its commit there for as long as the lock is held.
+   If that is made after the new server has started, the new one ends itself
+   once, and is to be started again ("A server that stops at another record of
+   its log" under [What to watch](#what-to-watch)).
+4. **See that no table's catalog has been put back** without its having been
+   seen to. A start on one is refused if the later version is still known
+   ([When the catalog's database is put
+   back](#when-the-catalogs-database-is-put-back)), and the line says what to
+   run. That is so too of a table that was left at the earlier version on
+   purpose and has had no commit since.
+
+Then move the program that runs the table's upkeep, the compactor or the server
+that keeps the table, then the other writers, and with them every job that runs
+`siglake upkeep`. Readers can be moved at any time. And after it:
+
+- Where `--upkeep-orphan-secs 0` was set as 1.0.4 advised, take it out again.
+  Where a release before 1.0.5 has made a table anew over an old one, upkeep
+  says then, or up to a day after the move where nothing was set, that `the
+  files of another table lie at …`, and fails at each look until you have
+  chosen one of the two: "The files of another table" in the same section.
+- A `lock_timeout` that was given to the programs' role for 1.0.4 can stay or
+  go ([When the catalog is away](#when-the-catalog-is-away)).
+- Put alerts on `siglake_tables_set_back` and, for a server with `--no-wal`, on
+  `siglake_rows_in_doubt`. A job that runs `siglake upkeep` has to look at the
+  `error` that it prints as well as at its status ([What to
+  watch](#what-to-watch)).
+- A script that empties a table by `siglake catalog forget` and a start of the
+  server runs `siglake create-table <namespace.table> … --make-over-old-files`
+  in place of the start, with the table's `--shape`.
+
+To go back to 1.0.4 was not tried. By the code it reads what 1.0.5 has written,
+and has the faults again that the changelog names under it. Stop each server in
+order first, so that nothing is left in its log.
+
 ## Moving to 1.0.3
 
 A list of a table's files that a release up to 1.0.2 wrote has no sum of what
