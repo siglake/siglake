@@ -1986,9 +1986,11 @@ impl TableState {
     /// one it was built on. Otherwise that is not known from here, and the
     /// versions before it are asked ([`had`]).
     ///
-    /// None can land any more: each was to be made on the version the
-    /// commit was built on, which is the table's newest no longer and never
-    /// again.
+    /// In a catalog none can land any more: each was to be made on the
+    /// version the commit was built on, which is the table's newest no
+    /// longer and never again. A put in a table's own directory is held to
+    /// its name alone, and one still on its way lands once upkeep has freed
+    /// the name: it is not of the table's line then ([`put_after`]).
     fn became<'a>(&self, unanswered: &Unanswered, snapshot_id: i64, parent: Option<i64>, mut put: impl Iterator<Item = &'a str>, mut gone: impl Iterator<Item = &'a str>) -> Became {
         if self.has_snapshot(snapshot_id) {
             return Became::Made;
@@ -2090,7 +2092,7 @@ impl NotKnown {
         NotKnown {
             version,
             newest,
-            said: format!("a commit tried as version {version} of the table at {} may be in the table or not: the answer to it was lost, and the versions kept, up to {newest}, no longer say which was made. {what}", store.url),
+            said: format!("a commit tried as version {version} of the table at {} may be in the table or not: the answer to it was lost, and the versions kept, up to {newest}, no longer say whether it was made. {what}", store.url),
         }
     }
 }
@@ -2103,6 +2105,8 @@ impl std::fmt::Display for NotKnown {
 
 impl std::error::Error for NotKnown {}
 
+/// Not what upkeep calls in doubt, which is a file that one version says has
+/// left the table and another names ([`crate::upkeep::Report`]).
 static COMMITS_IN_DOUBT: AtomicU64 = AtomicU64::new(0);
 static ROWS_IN_DOUBT: AtomicU64 = AtomicU64::new(0);
 
@@ -4355,7 +4359,9 @@ impl Table {
                 // stored for themselves goes. What this one stored stays.
                 discard_attempts(&self.store, snapshot_id, conflicts, &tag).await;
                 self.looks = LOOKS_AFTER_ANOTHER;
-                let what = format_args!("Its {rows} rows, in {} files, the first {}, are not put in again, as they would be in the table twice, and nothing it stored is taken away", files.len(), files.first().map_or("", |file| file.path.as_str()));
+                let (from, to) = files.iter().fold((i64::MAX, i64::MIN), |(from, to), file| (from.min(file.min_ts_ns), to.max(file.max_ts_ns)));
+                let listed: Vec<&str> = written.iter().map(|(listed, _)| listed.path.as_str()).collect();
+                let what = format_args!("Its {rows} rows, of {} to {}, in {} files, all listed by {}, are not put in again, as they could then be in the table twice, and nothing it stored is taken away", said_at(from), said_at(to), files.len(), listed.join(" and "));
                 return Err(anyhow::Error::new(NotKnown::new(&self.store, version, self.state.version, rows, what)));
             }
             // Nothing names what this attempt stored for itself. It is
@@ -4365,6 +4371,12 @@ impl Table {
             self.looks = LOOKS_AFTER_ANOTHER;
         }
     }
+}
+
+/// A row's time as a message says it: to the second, by UTC.
+fn said_at(ns: i64) -> String {
+    let (day, of_day) = (ns.div_euclid(86_400_000_000_000), ns.rem_euclid(86_400_000_000_000) / 1_000_000_000);
+    format!("{}T{:02}:{:02}:{:02}Z", crate::batch::date_of_day(day as i32), of_day / 3600, of_day / 60 % 60, of_day % 60)
 }
 
 /// The data files `manifest` lists.
@@ -4929,13 +4941,13 @@ async fn put_version(store: &Store, held: Option<&TableState>, version: u64, bod
     let Some(pointer) = &store.pointer else {
         let key = Table::metadata_key(store, version);
         let put = match held {
-            Some(held) => match put_after(store, held, version, &key, body).await {
-                Ok(put) => put,
-                Err(err) => {
+            Some(held) => {
+                let put = put_after(store, held, version, &key, body).await;
+                if matches!(put, Err(_) | Ok(Put::Gone)) {
                     unanswered.0.push(store.url_for(&format!("metadata/v{version}.metadata.json")));
-                    return Err(err);
                 }
-            },
+                put?
+            }
             None if put_new(store, &key, body).await? => Put::Landed,
             None => Put::Not,
         };
@@ -5011,10 +5023,16 @@ async fn put_version(store: &Store, held: Option<&TableState>, version: u64, bod
 /// own directory.) Nothing is taken away on a look that could not be made.
 ///
 /// A name found taken is read: it may hold this very put, whose answer was
-/// lost or whose look failed, which is looked at all the same.
+/// lost or whose look failed, which is looked at all the same. Where nothing
+/// is there any more it may have been this put as well, made and not
+/// answered, and asked for again by the store's client: [`Put::Gone`].
 async fn put_after(store: &Store, held: &TableState, version: u64, key: &StorePath, body: Vec<u8>) -> Result<Put> {
-    if !put_new(store, key, body.clone()).await? && get(store, key).await?.as_deref() != Some(&body[..]) {
-        return Ok(Put::Not);
+    if !put_new(store, key, body.clone()).await? {
+        match get(store, key).await? {
+            Some(there) if there[..] == body[..] => {}
+            Some(_) => return Ok(Put::Not),
+            None => return Ok(Put::Gone),
+        }
     }
     if held.stands(store).await? {
         return Ok(Put::Landed);
@@ -5079,6 +5097,9 @@ enum Put {
     Behind,
     /// The name was another's, or what was put at it is taken away again.
     Not,
+    /// The name was taken, and what had it has left the store before it was
+    /// read: another's version, or this one.
+    Gone,
 }
 
 /// One of the counts of [`looks_counted`], and when it was last said.
@@ -8620,6 +8641,9 @@ mod tests {
         refuses: std::sync::Mutex<(u64, u32, bool)>,
         /// The put lands and its answer is lost.
         lose: std::sync::atomic::AtomicBool,
+        /// Whoever waits for an answer that is `lost` is told that the name
+        /// is taken: the store's client has asked again by itself.
+        taken: std::sync::atomic::AtomicBool,
         /// The same, and the test says when: what others do meanwhile is
         /// done before whoever put is told.
         lost: std::sync::Mutex<Option<Arc<crate::catalog::LostAnswer>>>,
@@ -8638,7 +8662,7 @@ mod tests {
     impl Asked {
         /// A table's place in such a store.
         fn over() -> (Store, Arc<Asked>) {
-            let asked = Arc::new(Asked { inner: Arc::new(object_store::memory::InMemory::new()), asked: Arc::default(), requests: Default::default(), hidden: Default::default(), refuses: Default::default(), lose: Default::default(), lost: Default::default(), then: Default::default(), listed: Default::default(), arrives: Default::default() });
+            let asked = Arc::new(Asked { inner: Arc::new(object_store::memory::InMemory::new()), asked: Arc::default(), requests: Default::default(), hidden: Default::default(), refuses: Default::default(), lose: Default::default(), taken: Default::default(), lost: Default::default(), then: Default::default(), listed: Default::default(), arrives: Default::default() });
             (Store { store: asked.clone(), prefix: String::new(), url: format!("memory:///asked-{}", uuid::Uuid::now_v7().simple()), pointer: None, again: None }, asked)
         }
 
@@ -8752,7 +8776,11 @@ mod tests {
             }
             let lost = self.lost.lock().unwrap().take();
             if let Some(answer) = lost {
-                return Err(object_store::Error::Generic { store: "asked", source: answer.instead().await.into() });
+                let said = answer.instead().await.into();
+                return Err(match self.taken.load(Relaxed) {
+                    true => object_store::Error::AlreadyExists { path: location.to_string(), source: said },
+                    false => object_store::Error::Generic { store: "asked", source: said },
+                });
             }
             match self.lose.swap(false, Relaxed) {
                 true => Err(object_store::Error::Generic { store: "asked", source: "the answer was lost".into() }),
@@ -10120,6 +10148,21 @@ mod tests {
         known_again(&[Change::RowsMergedAndRetired, Change::RowsRetiredAndMerged], false, KEEP_SNAPSHOTS as u64, None, true).await;
     }
 
+    /// The store's client asks again by itself where no answer comes, and is
+    /// then told that the name is taken, by its own put. The name is read:
+    /// where upkeep has retired the version since, nothing is there, and
+    /// that does not say that it was another's. The rows are in the table
+    /// once.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn without_a_catalog_a_name_taken_and_free_again_may_have_been_the_commits_own() {
+        use Change::*;
+        for (change, known) in [(Rows, true), (RowsMerged, true), (RowsRetired, true), (RowsMergedAndRetired, false), (RowsRetiredAndMerged, false)] {
+            let mut lost = answers_lost_where(|asked| asked.taken.store(true, Relaxed), &[Fate::Done], change, false, KEEP_SNAPSHOTS as u64, None).await;
+            assert_eq!((lost.made, lost.in_doubt, lost.left.len()), (known, !known, 0), "{change:?}: {}", lost.told);
+            assert_eq!((lost.wrong().await, lost.upkept().await), Default::default(), "{change:?}: {}", lost.told);
+        }
+    }
+
     /// Where upkeep stops at a version that is not the table's newest and
     /// names what is gone, it goes on once the metadata of that version and
     /// of those before it is taken away by hand, as the guide has it
@@ -10478,6 +10521,13 @@ mod tests {
             let mut lost = answers_lost_without(4 + ALL - KEEP_METADATA_LOG as u64, &[Fate::Done], change, true, ALL, None).await;
             assert!(lost.in_doubt, "{change:?}: {}", lost.told);
             assert_eq!(lost.left, Vec::<String>::new(), "{change:?}");
+            // Whoever runs the server is told which rows, and where they are.
+            if let Change::RowsMerged = change {
+                let told = &lost.told;
+                assert!(told.contains("no longer say whether it was made. Its 30 rows, of 2023-11-14T22:13:20Z to 2023-11-14T22:13:21Z, in 1 files, all listed by memory:///"), "{told}");
+                let manifest = told.split("all listed by ").nth(1).unwrap().split(',').next().unwrap();
+                assert!(lost.asked.names().await.iter().any(|name| manifest.ends_with(name.as_str())), "{told}");
+            }
             lost.asked.hidden.store(0, Relaxed);
             assert_eq!(lost.wrong().await, Vec::<String>::new(), "{change:?}");
             assert_eq!(lost.upkept().await, Vec::<String>::new(), "{change:?}");

@@ -414,8 +414,8 @@
     "name": "a-taken-name-is-not-read",
     "file": "src/iceberg.rs",
     "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
-    "old": "    if !put_new(store, key, body.clone()).await? && get(store, key).await?.as_deref() != Some(&body[..]) {",
-    "new": "    if !put_new(store, key, body.clone()).await? {"
+    "old": "            Some(there) if there[..] == body[..] => {}",
+    "new": "            Some(there) if there[..] == body[..] => return Ok(Put::Not),"
   },
   {
     "name": "the-newest-is-taken-away",
@@ -3111,12 +3111,12 @@
     "old": [
       "                discard_attempts(&self.store, snapshot_id, conflicts, &tag).await;",
       "                self.looks = LOOKS_AFTER_ANOTHER;",
-      "                let what = format_args!(\"Its {rows} rows"
+      "                let (from, to) = files"
     ],
     "new": [
       "                discard_attempts(&self.store, snapshot_id, conflicts + 1, &tag).await;",
       "                self.looks = LOOKS_AFTER_ANOTHER;",
-      "                let what = format_args!(\"Its {rows} rows"
+      "                let (from, to) = files"
     ]
   },
   {
@@ -3356,5 +3356,12 @@
     "by": "core: a_writer_whose_answer_was_lost_is_told_that_its_commit_is_made_or_that_it_is_not_known",
     "old": "                Became::NotKnown => match self.asked_of_the_logs(&latest, version, &unanswered).await {",
     "new": "                Became::NotKnown => match Became::NotKnown {"
+  },
+  {
+    "name": "a-name-taken-and-free-again-was-anothers",
+    "file": "src/iceberg.rs",
+    "by": "core: without_a_catalog_a_name_taken_and_free_again_may_have_been_the_commits_own",
+    "old": "            None => return Ok(Put::Gone),",
+    "new": "            None => return Ok(Put::Not),"
   }
 ]
