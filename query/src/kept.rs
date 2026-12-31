@@ -1376,7 +1376,14 @@ pub(crate) mod tests {
         assert!(count(&engine, "one.logs").await.unwrap().contains(r#""n":3"#));
         assert_eq!(has(&engine).await, ["one.logs"]);
         assert_eq!(engine.registry.touched.lock().unwrap().len(), 1);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while one.strong_count() > 1 {
+            assert!(
+                std::time::Instant::now() < until,
+                "twenty seconds after its question {} still hold the table beside the registry, and its indexes, footers and packs are held by {:?}",
+                one.strong_count() - 1,
+                one.upgrade().map(|it| [Arc::strong_count(&it.indexes), Arc::strong_count(&it.footers), Arc::strong_count(&it.packs)])
+            );
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
         count(&engine, "two.logs").await.unwrap();
@@ -1664,6 +1671,9 @@ pub(crate) mod tests {
         assert_eq!(has(&engine).await, ["one.logs"]);
         // Something under way holds the footers, and not the table.
         let footers = engine.registry.all()[0].table.footers.clone();
+        // And what goes through all the tables, as the look for later versions does, has the table whole: it is
+        // on the list of those to be measured, and found there, though it was let go of.
+        let _goer = engine.registry.all();
         read("one.logs").await;
         has(&engine).await;
         read("two.logs").await;

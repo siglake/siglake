@@ -5534,5 +5534,12 @@
     "by": "reader: a_table_let_go_of_is_freed_though_what_a_question_left_to_be_done_has_something_of_it",
     "old": "            self.touched.lock().expect(\"the tables touched\").push(Arc::downgrade(one));",
     "new": "            self.touched.lock().expect(\"the tables touched\").push({ std::mem::forget(one.clone()); Arc::downgrade(one) });"
+  },
+  {
+    "name": "a-table-let-go-of-is-measured-again",
+    "file": "query/src/kept.rs",
+    "by": "reader: a_table_let_go_of_is_not_measured_again",
+    "old": "tables.iter().filter(|one| there.placed.contains_key(&(Arc::as_ptr(&one.table) as usize))).collect()",
+    "new": "tables.iter().filter(|one| true || there.placed.contains_key(&(Arc::as_ptr(&one.table) as usize))).collect()"
   }
 ]
