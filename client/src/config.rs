@@ -297,21 +297,32 @@ impl Drop for Unshown {
     }
 }
 
-/// A token from standard input: its first line. At a terminal a person
-/// types it: it is asked for, and not shown as it is typed.
+/// The first line of a stream that holds a token, of no more than
+/// [`MOST_TOKEN`] bytes: nothing past that line is read.
+fn token_read(input: impl BufRead, from: &str) -> Result<String, Failure> {
+    let mut line = String::new();
+    input.take(MOST_TOKEN + 1).read_line(&mut line).map_err(|err| Failure::config(format!("could not read the token from {from}: {err}")))?;
+    if line.len() as u64 > MOST_TOKEN {
+        return Err(Failure::config(format!("the token from {from} is longer than {MOST_TOKEN} bytes: it is to hold a token and nothing else")));
+    }
+    token_of(line.lines().next().unwrap_or(""), from)
+}
+
+/// A token from standard input: its first line, of no more than
+/// [`MOST_TOKEN`] bytes. At a terminal a person types it: it is asked for,
+/// and not shown as it is typed.
 pub fn token_from_stdin() -> Result<String, Failure> {
-    let wrong = |err: std::io::Error| Failure::config(format!("could not read the token from standard input: {err}"));
-    let mut text = String::new();
-    if std::io::stdin().is_terminal() {
-        // Where the terminal cannot be kept from showing it, it is not asked for.
-        let _unshown = Unshown::begin().map_err(|err| Failure::config(format!("could not keep the terminal from showing the token as it is typed: {err}")))?;
+    // Where the terminal cannot be kept from showing it, it is not asked for.
+    // Kept until the line is read, whichever thing is read first.
+    let _unshown = if std::io::stdin().is_terminal() {
+        let unshown = Unshown::begin().map_err(|err| Failure::config(format!("could not keep the terminal from showing the token as it is typed: {err}")))?;
         let mut stderr = std::io::stderr();
         let _ = stderr.write_all(b"Token: ").and_then(|()| stderr.flush());
-        std::io::stdin().lock().take(MOST_TOKEN).read_line(&mut text).map_err(wrong)?;
+        Some(unshown)
     } else {
-        std::io::stdin().lock().take(MOST_TOKEN).read_to_string(&mut text).map_err(wrong)?;
-    }
-    token_of(text.lines().next().unwrap_or(""), "standard input")
+        None
+    };
+    token_read(std::io::stdin().lock(), "standard input")
 }
 
 /// Where a command asks, worked out.
@@ -558,6 +569,62 @@ mod tests {
         assert_eq!(token_of("  abc-DEF_123.~\n", "x").unwrap(), "abc-DEF_123.~");
         for wrong in ["", "  \n", "two words", "tab\there", "naïve", "line\nbreak"] {
             assert_eq!(token_of(wrong, "x").unwrap_err().kind, Kind::Config, "{wrong:?}");
+        }
+    }
+
+    /// A stream that holds one line and no more: to be read past its line end
+    /// is an error, as a stream that waits for input it is not to have.
+    struct OneLine {
+        bytes: &'static [u8],
+        at: usize,
+    }
+
+    impl std::io::Read for OneLine {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if self.at == self.bytes.len() {
+                return Err(std::io::Error::other("read past the token's line"));
+            }
+            let n = (self.bytes.len() - self.at).min(out.len());
+            out[..n].copy_from_slice(&self.bytes[self.at..self.at + n]);
+            self.at += n;
+            Ok(n)
+        }
+    }
+
+    impl std::io::BufRead for OneLine {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            if self.at == self.bytes.len() {
+                return Err(std::io::Error::other("read past the token's line"));
+            }
+            Ok(&self.bytes[self.at..])
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.at += amount;
+        }
+    }
+
+    #[test]
+    fn a_token_line_is_the_first_line_and_read_no_further() {
+        // The token is the first line: what follows it is not read, and the
+        // stream need not end after its line end.
+        assert_eq!(token_read(std::io::Cursor::new(&b"abc-DEF\nsecond line\n"[..]), "x").unwrap(), "abc-DEF");
+        assert_eq!(token_read(OneLine { bytes: &b"abc-DEF\n"[..], at: 0 }, "x").unwrap(), "abc-DEF");
+        // A last line without its line end is a token too.
+        assert_eq!(token_read(std::io::Cursor::new(&b"abc-DEF"[..]), "x").unwrap(), "abc-DEF");
+        assert_eq!(token_read(std::io::Cursor::new(&b"  abc-DEF  \nother"[..]), "x").unwrap(), "abc-DEF");
+    }
+
+    #[test]
+    fn a_token_line_longer_than_a_token_may_be_is_refused() {
+        // As much as a token may be is a token; one byte more, or a line of
+        // that many bytes and its line end, is refused.
+        let longest = "a".repeat(MOST_TOKEN as usize);
+        assert_eq!(token_read(std::io::Cursor::new(longest.as_bytes()), "x").unwrap().len(), MOST_TOKEN as usize);
+        for over in [format!("{longest}\n"), "a".repeat(MOST_TOKEN as usize + 1)] {
+            let refused = token_read(std::io::Cursor::new(over.as_bytes()), "x").unwrap_err();
+            assert_eq!(refused.kind, Kind::Config);
+            assert!(refused.message.contains("longer than 65536 bytes"), "{refused:?}");
         }
     }
 }

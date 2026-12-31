@@ -102,6 +102,44 @@ fn a_token_file_is_read_as_far_as_a_token_may_be_long() {
 }
 
 #[test]
+fn a_token_from_standard_input_is_its_first_line_and_not_cut_short() {
+    use std::io::Write;
+    // The line ends and the command asks the reader with it: it does not
+    // wait for standard input itself to end.
+    let fake = Fake::apart(vec![reply(whole("200 OK", "text/csv", "", "n\n1\n"))]);
+    let mut command = siglake(&["sql", "select 1", "--endpoint", &fake.url(), "--token-stdin"]);
+    command.stdin(Stdio::piped());
+    let mut running = started(command);
+    let mut input = running.child.stdin.take().unwrap();
+    input.write_all(format!("{TOKEN}\n").as_bytes()).unwrap();
+    input.flush().unwrap();
+    let done = running.ended(WAIT);
+    assert_eq!(done.code, Some(0), "{done:?}");
+    let asked = fake.requests();
+    assert_eq!(asked.len(), 1, "{done:?}");
+    assert!(asked[0].to_lowercase().contains(&format!("authorization: bearer {TOKEN}")));
+    drop(input);
+
+    // A line longer than a token may be is refused, and nothing is asked of
+    // the reader: the command ends as soon as it has read its limit, and
+    // what is left of the line is not written.
+    let fake = Fake::apart(vec![reply(whole("200 OK", "text/csv", "", "n\n1\n"))]);
+    let mut command = siglake(&["sql", "select 1", "--endpoint", &fake.url(), "--token-stdin", "--errors", "json"]);
+    command.stdin(Stdio::piped());
+    let mut running = started(command);
+    let mut input = running.child.stdin.take().unwrap();
+    let long = format!("{}\n", "a".repeat(70_000));
+    let writing = std::thread::spawn(move || {
+        let _ = input.write_all(long.as_bytes());
+    });
+    let done = running.ended(WAIT);
+    writing.join().unwrap();
+    assert_eq!(done.code, Some(14), "{done:?}");
+    assert!(done.failure()["error"].as_str().unwrap().contains("longer than 65536 bytes"), "{}", done.err);
+    assert_eq!(fake.requests().len(), 0);
+}
+
+#[test]
 fn a_profile_given_another_address_does_not_keep_the_token_of_the_first() {
     let dir = scratch_dir("moved");
     let config = dir.join("config.toml");
