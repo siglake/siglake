@@ -209,6 +209,15 @@ class Check(unittest.TestCase):
         for n in (1, 2, 3, 4):
             self.assertEqual((self.state(n), self.bot(n)), ('success', []))
 
+    def test_a_tool_named_as_co_author_needs_no_signature(self):
+        tools = self.c['tools']
+        self.assertIn('noreply@openai.com', tools)
+        for i, mail in enumerate(tools):
+            self.w.pr(30 + i, OWNER, [by(OWNER), stranger(mail, 'a tool')])
+        self.run_()
+        for i in range(len(tools)):
+            self.assertEqual((self.state(30 + i), self.bot(30 + i)), ('success', []))
+
     def test_an_address_written_into_a_commit_proves_nothing(self):
         self.w.pr(20, ANN, [by(OWNER)], [by(DEPENDABOT)], [stranger('noreply@anthropic.com')])
         self.run_()
