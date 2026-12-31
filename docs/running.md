@@ -1416,12 +1416,12 @@ For `siglake ingest`:
 
 | setting | default | what it does, and what it costs |
 |---|---|---|
-| `--wal-dir` | `siglake-data/wal` | Where requests are synced before they are acknowledged. `--no-wal` keeps no log: an acknowledged request is then lost if the server stops before its file is committed. And where the server alone is cut off from the catalog for more than half an hour just as it commits, while others commit to the table, that commit's rows may be lost, which it says and counts ("One program cut off while the others commit" under [When the catalog is away](#when-the-catalog-is-away)). |
+| `--wal-dir` | `siglake-data/wal` | Where requests are synced before they are acknowledged. `--no-wal` keeps no log: an acknowledged request is then lost if the server stops before its file is committed. And where the server alone is cut off from the catalog just as it commits, while others commit to the table, that commit's rows may be lost: after more than half an hour, or where the store refuses for a minute to give out an older version while it gives out the newest. The server says so and counts them ("One program cut off while the others commit" under [When the catalog is away](#when-the-catalog-is-away)). |
 | `--wal-stop-at-another-record` | on | A server ends (status 1) where a table is found to bear another record of the server's log than its own as rows are to be committed: that of a server that was killed and whose commit was made late, or of another server under the same log's name. It puts none of those rows in: they are in its log. `--wal-stop-at-another-record=false` has it say so and go on, and rows may then be in the table twice ("A server that stops at another record of its log" under [What to watch](#what-to-watch)). |
 | `--wal-sync` | `data` | `data` acknowledges after the sync; `none` once the request is handed to the log's writer, before it is written, which is faster on a slow disk and can lose the last requests acknowledged, at a kill as well as at a loss of power. |
 | `--wal-stop-at-damage` | off | A start that finds a file of its log damaged ends there and says where, with nothing of that file replayed and the file left as it was found, and a table whose log is found so later is not opened. What a loss of power leaves at a file's end is no damage and does not stop it where the file system can be asked which bytes of a file it wrote (ext4, XFS); where it cannot, a start may read as damage what nobody was acknowledged for, and stops at that too. So it does at a request cut short that holds a whole request, which whoever sends requests can bring about with a kill in the middle of its write. Off, the start goes on: it keeps the file as it found it under `damaged` in `--wal-dir`, replays every request it can read, and says and counts what it left out ("A log that is damaged"). |
 | `--make-over-old-files` | off | For one start of a server whose own table (`--sink`) its catalog no longer has, where a new one is meant in the old one's place: the table is made anew, and upkeep deletes the old one's files with their rows. First end every server and compactor that has had the old one: one that runs on takes nothing of the new one. Without it no table is made over the files of another. A server that has only tables that requests name does not start with it: `siglake create-table` takes it for each. Left in place it makes the table anew whenever its catalog does not have it. To have the old table back is `siglake catalog point` ([When the catalog's database is put back](#when-the-catalogs-database-is-put-back)). |
-| `--go-on-from-older-version` | off | For one start of the server of a table whose catalog names an earlier version than was made, where the earlier one is meant: what was committed after it is left out of the table, and upkeep deletes its files. It is for every table that the server opens. Without it such a table is not opened, and the line says how to have the later version back (the same section). |
+| `--go-on-from-older-version` | off | For one start of the server of a table whose catalog names an earlier version than was made, where the earlier one is meant: what was committed after it is left out of the table, and upkeep deletes its files. First stop every program that writes the table. It is for every table that the server opens. Without it such a table is not opened, and the line says how to have the later version back (the same section). |
 | `--index` | the default list | What is built beside each file. The default is what questions are answered from, with the resource's and scope's attribute values for logs and spans (5.8% of the load rate and 7.3 bytes a row at ten billion rows) and every attribute's for metrics. `none` writes Parquet alone, faster, with every question a scan. A table keeps the indexes it was made with. Its words are of letters and digits of any script whatever list is given (`any-script` in the list the table keeps, `siglake.index.list`); a table made by `0.1.0-test.6` or earlier keeps words of ASCII letters and digits, a server of several tables writes it as it was made, and a server given it by `--sink` does not start. |
 | `--dictionary-page-mib` | 8 | The most that the different values of a column may come to in one row group of a file before the rest are written each in full. Of the attributes that a resource or a scope says, where the rows say each four times or more on average, a row group ends there instead, and the next begins with none ("A request that is more than one file"). It is for the files that rows are taken into and for the folds of late rows the server makes; a merge, and `siglake merge`, end a row group they put together at 8. |
 | `--max-row-mb` | 128 | The largest row (a log record, a span or a data point), in MiB of all its columns together with what its resource, its scope and its metric say. A request with a larger one is refused whole, with 413. One row is not cut in two, and a text takes a worker up to seventeen times its length while it is written: a server with more memory a worker than 3 GiB can be given more, up to 2,032. What is in the log was taken, and is replayed whatever this says. |
@@ -2812,6 +2812,16 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   old one is counted here too, and its line says that the catalog `names another
   table under the name`. Put an alert on the first: what to do is under [When
   the catalog's database is put back](#when-the-catalogs-database-is-put-back).
+- **A catalog that no longer has a table**: a server at work ends with status 1,
+  with all its tables, at its next commit to that one (`commit failed: the
+  catalog at … no longer has the table …`), and a server's start is refused
+  (`the catalog at … has no table …, and the files of one lie at …`), but for a
+  server of several tables that has none of the table's rows in its log, which
+  starts, and answers requests for it 503 and says the same. No figure here is
+  of it alone: `siglake_tables_set_back` does not count it, and
+  `siglake_upkeep_failures` rises as for any look of upkeep that fails; what to
+  do is under "No row" in [When the catalog's database is put
+  back](#when-the-catalogs-database-is-put-back).
 - **A merge that names an index**: `siglake_merge_failures` that rises with
   `read the index …` or `the index … says that it holds the values of …` in
   the log, the same one at each try. What the store holds of that index is
@@ -6945,7 +6955,7 @@ not that they are there twice. It was seen in tests: with a second server
 started on a copy after the first had made two commits, and with one
 server whose directory was put back from a copy made before them. By the
 code a snapshot of its volume does the same, and it is so in every
-release before this one. So give a second server a `--wal-dir` of its
+release, this one too. So give a second server a `--wal-dir` of its
 own that is empty.
 
 Where a volume is lost and only a copy of the directory is left, the

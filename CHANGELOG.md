@@ -467,6 +467,15 @@
   What else is left of the two mends of a catalog that was put back, all of it
   by the code:
 
+  - Where a table was made anew on purpose, and the database was put back to
+    before that, the catalog names the old table again, and a start, a compactor
+    and upkeep go on with it, without the rows of the new one: only a program
+    that has the new one says so. Upkeep says that `the files of another table
+    lie at ...` and leaves them, but where the old table had itself been made
+    with `--make-over-old-files` it deletes the new one's files as they come to
+    be more than a day old, as upkeep of a release before 1.0.5 does in every
+    case: what to do before upkeep looks is under "What is not seen" in
+    [docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back).
   - What a program asks before a try at a commit, and before a delete, it asks
     a moment before. Where the catalog is put back in between, that one try or
     that one delete, of a thousand files at the most, goes by what was so until
