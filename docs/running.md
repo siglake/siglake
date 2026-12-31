@@ -2190,9 +2190,22 @@ no asking. Above it, what is first done with the table's rows decides:
 | `explain` and `explain analyze` | The asked reader's own: they tell of its plan, as it would be without peers. |
 | one row of a whole table that its list of files answers: `select count(*) from acme.logs` | The asked reader's own, with no row read. |
 
-An answer says which it was: its `stats` have `parts` where it was asked
-in parts ([what a reader says](#what-a-reader-says-of-it)), and not
-otherwise.
+An answer says which it was. Its `stats` have `parts` where it was asked
+in parts ([what a reader says](#what-a-reader-says-of-it)), and `one_reader`
+where a reader that has peers answered it alone, with why in a word:
+
+| `one_reader` | the question was the asked reader's own because |
+|---|---|
+| `kind` | it is of a kind that the table above leaves to one reader |
+| `long_to_plan` | it is long to plan |
+| `reads_little` | it is forecast to read less than `--parts-from-mib` |
+| `list` | the table's list of files answers it |
+| `no_peer` | no peer was at hand |
+| `no_room` | there was no room for its parts together when they were planned |
+| `refused` | this reader could not plan its own part at the version of the table the parts were asked at |
+
+A question asked again of the reader alone says `asked_again_alone` and not
+this. A reader without peers says neither `parts` nor `one_reader`.
 
 ### A part
 
@@ -2465,8 +2478,10 @@ questions it was asked.
 An answer's `stats` say how its question was asked:
 `"parts": {"of": 4, "cut": "states", "run_here": 0, "summed": 3}` is four
 parts, cut at an aggregate's first step, none of which the asked reader
-ran in a peer's place. `planned` and `read_bytes`, and what the plan left
-to read of the table (`rows_to_read` and the others), are then sums: the
+ran in a peer's place. `"one_reader": "reads_little"` in its place is a
+question the reader answered alone, and [why](#which-questions). Where
+there are `parts`, `planned` and `read_bytes`, and what the plan left
+to read of the table (`rows_to_read` and the others), are sums: the
 asked reader's own and what each peer's part said it took when it ended.
 A file of a gibibyte or more, which several parts read stretches of, is
 counted among the files by each of them; its row groups, rows and bytes

@@ -7,7 +7,8 @@
 //! forecast to read as much as the reader's floor or more
 //! ([`crate::provider::LogsTable::bytes_within`]), that is not long to plan
 //! ([`PLANNED_BY_EACH`]), and that the table's list does not answer by
-//! itself ([`crate::shared::answered_whole`]). What follows is
+//! itself ([`crate::shared::answered_whole`]). What is told of a question
+//! is said of answering it ([`Decided`]). What follows is
 //! [`crate::Engine`]'s, where a question's plan is made:
 //!
 //! - Every peer at hand is asked for a part at once, before the reader
@@ -1171,6 +1172,51 @@ impl Asked {
             Err(ended) => Err(NoPart::peers(format!("the asking ended without its reply: {ended}"))),
         }
     }
+}
+
+/// Why a question of a reader that has peers was answered by that reader
+/// alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OneReader {
+    /// It is of a kind that costs more in parts than in one reader, or has
+    /// none: as it was asked, or by the plan of its own part
+    /// ([`crate::shared::alone`], [`crate::shared::Cut::alone`]).
+    Kind,
+    /// It is long to plan ([`PLANNED_BY_EACH`]).
+    LongToPlan,
+    /// It is forecast to read less than the reader's floor.
+    ReadsLittle,
+    /// The table's list of files answers it.
+    List,
+    /// No peer was at hand.
+    NoPeer,
+    /// There was no room for its parts when they were planned.
+    NoRoom,
+    /// Its own part was refused by this reader.
+    Refused,
+}
+
+impl OneReader {
+    /// The word for it in an answer's `stats`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            OneReader::Kind => "kind",
+            OneReader::LongToPlan => "long_to_plan",
+            OneReader::ReadsLittle => "reads_little",
+            OneReader::List => "list",
+            OneReader::NoPeer => "no_peer",
+            OneReader::NoRoom => "no_room",
+            OneReader::Refused => "refused",
+        }
+    }
+}
+
+/// What a reader that has peers told of a question before it asked them, for
+/// what is said of answering it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Decided {
+    /// Why the reader answered it alone. `None` of one asked in parts.
+    pub(crate) one_reader: Option<OneReader>,
 }
 
 /// How a question was asked in parts, for what is said of answering it.

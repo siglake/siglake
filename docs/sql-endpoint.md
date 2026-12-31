@@ -231,7 +231,10 @@ questions and is never one itself.
   figures and the reader's own sums are of the reader that was asked.
   `"asked_again_alone": true` is a question answered by the reader alone
   after a part of it was lost, or when there was no room for its parts
-  together.
+  together. Of one that such a reader answered alone from the first,
+  `one_reader` says why in a word, as `"one_reader": "reads_little"`
+  ([the words](running.md#which-questions)). A reader without peers says
+  none of these.
 
 The reader holds a whole answer in memory before it sends it, which is why
 there is a most to its rows.

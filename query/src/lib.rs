@@ -2410,7 +2410,8 @@ impl Engine {
     /// ([`Engine::divided`]): the plan is then of the parts put together,
     /// and how the question was divided is given with it. Without, and
     /// wherever the question is left to this reader, the plan is the
-    /// reader's own as it was before there were peers.
+    /// reader's own as it was before there were peers. Which it was, and
+    /// why, is said to the question ([`lanes::Question::decided`]).
     async fn planned_for(
         &self,
         frame: datafusion::dataframe::DataFrame,
@@ -2418,6 +2419,7 @@ impl Engine {
         mine: &held::Mine,
         asking: Option<&asking::Asking<'_>>,
     ) -> Result<(Arc<dyn datafusion::physical_plan::ExecutionPlan>, Arc<datafusion::execution::TaskContext>, Option<Arc<asking::Divided>>), Unanswered> {
+        question.undecided();
         if let (Some(asks), Some(asking)) = (self.asks.get(), asking) {
             match self.divided(asks, asking, &frame, question, mine).await {
                 Ok(Some(divided)) => return Ok(divided),
@@ -2426,7 +2428,8 @@ impl Engine {
                 // question's, and nothing its asker asked for: the
                 // question is this reader's own. So it is where it has no
                 // room in parts ([`asking::asked_again`]).
-                Err(Unanswered::Part(_) | Unanswered::Memory(_)) => {}
+                Err(Unanswered::Part(_)) => question.left_to_one(asking::OneReader::Refused),
+                Err(Unanswered::Memory(_)) => question.left_to_one(asking::OneReader::NoRoom),
                 Err(why) => return Err(why),
             }
         }
@@ -2502,12 +2505,17 @@ impl Engine {
         use datafusion::logical_expr::LogicalPlan;
         use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
         use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+        // The question is this reader's own, for what is said.
+        let left_to_one = |why: asking::OneReader| {
+            question.left_to_one(why);
+            Ok(None)
+        };
         let (state, logical) = frame.clone().into_parts();
         if shared::alone(&logical).map_err(Unanswered::of)?.is_some() {
-            return Ok(None);
+            return left_to_one(asking::OneReader::Kind);
         }
         let scanned = self.scanned(&logical);
-        let [(_, table)] = scanned.as_slice() else { return Ok(None) };
+        let [(_, table)] = scanned.as_slice() else { return left_to_one(asking::OneReader::Kind) };
         // Every reader plans the whole question for its part, and what a
         // plan takes to be made nothing counts: one that is long to plan
         // is this reader's own, which refuses it where it is more than a
@@ -2517,13 +2525,16 @@ impl Engine {
         let mut statement = chains::read(&state, asking.words.text).map_err(Unanswered::of)?;
         values::put(&mut statement, asking.words, chains::dialect_of(&state).as_ref()).map_err(Unanswered::of)?;
         if self.measured(&state, &statement, few).await.is_err() || written::held(&logical, few, f64::INFINITY).is_err() {
-            return Ok(None);
+            return left_to_one(asking::OneReader::LongToPlan);
         }
         // What its scan would be left with, as the plan's own rules leave
         // it: from that and the table's list, the most it could read.
         let arranged = state.optimize(&logical).map_err(Unanswered::of)?;
-        if written::arranged(&arranged, few).is_err() || shared::alone_as_arranged(&arranged).map_err(Unanswered::of)?.is_some() {
-            return Ok(None);
+        if written::arranged(&arranged, few).is_err() {
+            return left_to_one(asking::OneReader::LongToPlan);
+        }
+        if shared::alone_as_arranged(&arranged).map_err(Unanswered::of)?.is_some() {
+            return left_to_one(asking::OneReader::Kind);
         }
         let mut filters = Vec::new();
         arranged.apply(|node| {
@@ -2534,17 +2545,18 @@ impl Engine {
         })
         .map_err(Unanswered::of)?;
         if table.bytes_within(&filters).await.map_err(Unanswered::of)? < asks.floor() {
-            return Ok(None);
+            return left_to_one(asking::OneReader::ReadsLittle);
         }
         let peers = asks.at_hand();
         if peers.is_empty() {
-            return Ok(None);
+            return left_to_one(asking::OneReader::NoPeer);
         }
         let run_with = |state: &datafusion::execution::SessionState| Arc::new(TaskContext::from(state).with_runtime(mine.env()));
         question.planned_again();
         if let Some(whole) = self.made_for(question, lanes::QUESTION.scope(question.clone(), shared::answered_whole(&state, &logical))).await.map_err(Unanswered::of)? {
             // It reads nothing, and is long by nothing.
             self.lanes.class(question, lanes::Shape::of(&whole));
+            question.left_to_one(asking::OneReader::List);
             return Ok(Some((whole, run_with(&state), None)));
         }
         // The instant every part's `now()` is, in whole nanoseconds, which
@@ -2564,12 +2576,12 @@ impl Engine {
         let own = |part: usize, state: datafusion::execution::SessionState| self.made_for(question, lanes::QUESTION.scope(question.clone(), shared::made(part, of, asked, versions.clone(), state, &logical)));
         // Counted alone: a whole plan that did not answer is not read.
         question.planned_again();
-        let Some(mut made) = own(0, state.clone()).await.map_err(Unanswered::of)? else { return Ok(None) };
+        let Some(mut made) = own(0, state.clone()).await.map_err(Unanswered::of)? else { return left_to_one(asking::OneReader::Kind) };
         // Where the question told nothing of its cost in parts, the cut of
         // its plan does: rows that would all cross to this reader, or a
         // few rows of the table, are this reader's own to find.
         if made.cut.alone().is_some() {
-            return Ok(None);
+            return left_to_one(asking::OneReader::Kind);
         }
         let mut plain = state;
         if let Some(why) = self.lanes.class_among(question, lanes::Shape::of(made.cut.below()), of) {
@@ -2584,7 +2596,7 @@ impl Engine {
                 // the second is made.
                 drop(made);
                 question.planned_again_from(Engine::counted_of(&scanned));
-                let Some(again) = own(0, plain.clone()).await.map_err(Unanswered::of)? else { return Ok(None) };
+                let Some(again) = own(0, plain.clone()).await.map_err(Unanswered::of)? else { return left_to_one(asking::OneReader::Kind) };
                 made = again;
             }
         }
@@ -2644,7 +2656,7 @@ impl Engine {
                 }
                 asks.gave_none(&peer, &why);
                 asks.runs_here(&divided);
-                let Some(ours) = own(part, plain.clone()).await.map_err(Unanswered::of)? else { return Ok(None) };
+                let Some(ours) = own(part, plain.clone()).await.map_err(Unanswered::of)? else { return left_to_one(asking::OneReader::Kind) };
                 let gives = ours.cut.given(streams).map_err(Unanswered::of)?;
                 gathering.take(part, &ours.share.terms(), ours.cut.reads(), gives).map_err(Unanswered::of)?;
             }
@@ -3453,6 +3465,11 @@ impl Engine {
         }
         if *alone {
             stats.insert("asked_again_alone".into(), json!(true));
+        }
+        // Of a reader that has peers, why it answered a question alone.
+        let decided = question.as_ref().map(|question| question.decided()).unwrap_or_default();
+        if let Some(why) = decided.one_reader {
+            stats.insert("one_reader".into(), json!(why.name()));
         }
         // Whether the files of every table the question scanned came from
         // its file list: of a question that scanned none there is nothing

@@ -5685,5 +5685,34 @@
       "    }"
     ],
     "new": ""
+  },
+  {
+    "name": "the-floor-says-nothing-of-itself",
+    "file": "query/src/lib.rs",
+    "by": "reader: a_question_that_gains_nothing_by_parts_is_asked_of_nobody",
+    "old": "            return left_to_one(asking::OneReader::ReadsLittle);",
+    "new": "            return Ok(None);"
+  },
+  {
+    "name": "a-question-of-a-kind-left-to-one-reader-does-not-say-so",
+    "file": "query/src/lib.rs",
+    "by": "reader: a_question_that_gains_nothing_by_parts_is_asked_of_nobody",
+    "old": [
+      "            return left_to_one(asking::OneReader::Kind);",
+      "        }",
+      "        let scanned"
+    ],
+    "new": [
+      "            return Ok(None);",
+      "        }",
+      "        let scanned"
+    ]
+  },
+  {
+    "name": "a-question-with-no-room-for-its-parts-does-not-say-so",
+    "file": "query/src/lib.rs",
+    "by": "reader: a_question_with_no_room_for_its_parts_is_asked_of_the_reader_alone",
+    "old": "                Err(Unanswered::Memory(_)) => question.left_to_one(asking::OneReader::NoRoom),",
+    "new": "                Err(Unanswered::Memory(_)) => {}"
   }
 ]

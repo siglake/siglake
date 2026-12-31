@@ -217,6 +217,13 @@ fn without_summed(mut parts: Value) -> Value {
     parts
 }
 
+/// Why a reader that has peers answered a question alone, as what is said
+/// of answering it says.
+fn left(stats: &Value) -> Option<&str> {
+    assert!(stats.get("parts").is_none(), "{stats}");
+    stats.get("one_reader").map(|why| why.as_str().expect("a word"))
+}
+
 /// A question whose plan is cut at an aggregate's first step, and one cut
 /// at a sort that keeps a few rows by what is not the table's time: the
 /// two that the tests of the rules ask.
@@ -354,7 +361,8 @@ async fn a_question_that_gains_nothing_by_parts_is_asked_of_nobody() {
         ];
         for sql in before_asking {
             let ((rows, stats), (whole, _)) = (answered(&asker, sql).await, answered(&alone, sql).await);
-            assert_eq!((held(sql, rows), stats.get("parts")), (held(sql, whole), None), "{of} readers: {sql}");
+            let why = if sql.starts_with("select count(*)") { "list" } else { "kind" };
+            assert_eq!((held(sql, rows), left(&stats)), (held(sql, whole), Some(why)), "{of} readers: {sql}");
         }
         assert_eq!(readers.taken().await, vec![0; of - 1], "{of} readers");
         // Told by the plan of the reader's own part, while the others are being asked already: a plan
@@ -369,7 +377,7 @@ async fn a_question_that_gains_nothing_by_parts_is_asked_of_nobody() {
         ];
         for (sql, _) in uncut().into_iter().chain(by_the_cut) {
             let ((rows, stats), (whole, _)) = (answered(&asker, &sql).await, answered(&alone, &sql).await);
-            assert_eq!((rows.len(), stats.get("parts")), (whole.len(), None), "{of} readers: {sql}");
+            assert_eq!((rows.len(), left(&stats)), (whole.len(), Some("kind")), "{of} readers: {sql}");
             // Whichever rows come first are whichever reader's.
             if !sql.contains("limit") {
                 assert_eq!(held(&sql, rows), held(&sql, whole), "{of} readers: {sql}");
@@ -396,7 +404,7 @@ async fn a_question_that_gains_nothing_by_parts_is_asked_of_nobody() {
         let (rows, stats) = answered(&at_the_table, STATES).await;
         assert_eq!((sorted(rows), &stats["parts"]), (whole_of(STATES).await, &parts(of, "states", 0)), "{of} readers");
         let (rows, stats) = answered(&at_the_table, &late).await;
-        assert_eq!((sorted(rows), stats.get("parts")), (whole_of(&late).await, None), "{of} readers");
+        assert_eq!((sorted(rows), left(&stats)), (whole_of(&late).await, Some("reads_little")), "{of} readers");
         // The same of one that says so of the table's time as it is told, and not of its nanoseconds.
         let late_told = format!("select service_name, count(distinct trace_id) as traces from logs where timestamp >= {} group by service_name", crate::shared::tests::at(2_000));
         let (rows, stats) = answered(&at_the_table, &late_told).await;
@@ -466,6 +474,7 @@ async fn a_part_that_does_not_come_as_asked_is_run_by_the_reader_that_asked() {
             let (rows, stats) = answered(&asker, SORTED).await;
             let among = (of > 2).then(|| parts(of - 1, "sorted", 0));
             assert_eq!((rows, stats.get("parts")), (whole_sorted.clone(), among.as_ref()), "{of} readers, the last {what}");
+            assert_eq!(stats.get("one_reader"), (of == 2).then_some(&json!("no_peer")), "{of} readers, the last {what}");
             settled(&asker).await;
             assert_eq!(metric(&asker, "siglake_query_questions_failed"), 0, "{of} readers, the last {what}");
             // Counted by the reader that asked: the questions it asked in parts, their parts asked
@@ -789,6 +798,7 @@ async fn a_part_lost_when_some_of_it_had_come_is_asked_again_alone_or_fails_nami
         let asker = readers.asker().await;
         let (rows, stats) = answered(&asker, STATES).await;
         assert_eq!((sorted(rows), stats.get("parts"), &stats["asked_again_alone"]), (whole.clone(), None, &json!(true)), "{of} readers");
+        assert_eq!(left(&stats), None, "{of} readers");
         // Counted by the reader that asked: one question asked in parts, its parts, and the one lost.
         assert_eq!(asker.engine.parts_asked(), [1, of as u64 - 1, 0, 1], "{of} readers");
         let (rows, stats) = answered(&asker, STATES).await;
@@ -1344,6 +1354,7 @@ async fn a_part_is_planned_within_the_bound_of_the_reader_that_plans_it() {
         assert_eq!(sorted(rows), sorted(answered(&alone, &sql).await.0), "{}", &sql[..90]);
         asked += u64::from(by_each);
         assert_eq!((stats.get("parts").is_some(), readers.taken().await), (by_each, vec![asked]), "{seconds}: {}", &sql[..90]);
+        assert_eq!(stats.get("one_reader"), (!by_each).then_some(&json!("long_to_plan")), "{seconds}: {}", &sql[..90]);
     }
     readers.gone();
 }
@@ -1433,6 +1444,8 @@ async fn a_question_with_no_room_for_its_parts_is_asked_of_the_reader_alone() {
             let asker = asking(held_to(64 << 20).await, clients);
             let (rows, stats) = answered(&asker, STATES).await;
             assert_eq!((&sorted(rows), stats.get("parts"), stats.get("asked_again_alone")), (&whole, None, again), "{of} readers");
+            // Why it was this reader's from the first; of one asked again, that it was says it all.
+            assert_eq!(stats.get("one_reader"), again.is_none().then_some(&json!("no_room")), "{of} readers");
             let (rows, last) = streamed(&asker, STATES).await;
             assert_eq!((&sorted(rows), last["stats"].get("parts"), last["stats"].get("asked_again_alone")), (&whole, None, again), "{of} readers");
             // It is no lack of the peer's, which is asked again the next time as every other is.

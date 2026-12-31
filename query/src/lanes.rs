@@ -71,6 +71,7 @@ use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::asking::{Decided, OneReader};
 use crate::parquet_io::{Reading, RoomShare, ScanRoom};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -355,14 +356,14 @@ impl Lanes {
     /// planned to read is counted there as its scans are made
     /// ([`RoomShare::plans`]), and the question is long or not by that.
     pub fn question_of(self: &Arc<Self>, share: Arc<RoomShare>) -> Arc<Question> {
-        Arc::new(Question { number: NUMBER.fetch_add(1, Relaxed), lanes: self.clone(), long: AtomicU8::new(0), began: Instant::now(), share, shape: Mutex::new(Shape::default()), read: AtomicU64::new(0), seat: Mutex::new(None), of_a_part: Default::default(), over: Default::default(), again_from: Default::default(), plan_only: false })
+        Arc::new(Question { number: NUMBER.fetch_add(1, Relaxed), lanes: self.clone(), long: AtomicU8::new(0), began: Instant::now(), share, shape: Mutex::new(Shape::default()), read: AtomicU64::new(0), seat: Mutex::new(None), of_a_part: Default::default(), over: Default::default(), again_from: Default::default(), decided: Default::default(), plan_only: false })
     }
 
     /// One whose plan is made and no row read, as for `EXPLAIN`: what its
     /// plan's making reads is counted to it, and it is never a long
     /// question for that, takes no place and is in no count of them.
     pub fn plan_only(self: &Arc<Self>) -> Arc<Question> {
-        Arc::new(Question { number: NUMBER.fetch_add(1, Relaxed), lanes: self.clone(), long: AtomicU8::new(0), began: Instant::now(), share: Arc::default(), shape: Mutex::new(Shape::default()), read: AtomicU64::new(0), seat: Mutex::new(None), of_a_part: Default::default(), over: Default::default(), again_from: Default::default(), plan_only: true })
+        Arc::new(Question { number: NUMBER.fetch_add(1, Relaxed), lanes: self.clone(), long: AtomicU8::new(0), began: Instant::now(), share: Arc::default(), shape: Mutex::new(Shape::default()), read: AtomicU64::new(0), seat: Mutex::new(None), of_a_part: Default::default(), over: Default::default(), again_from: Default::default(), decided: Default::default(), plan_only: true })
     }
 
     /// The places among the long questions that are taken now, those of
@@ -621,6 +622,9 @@ pub struct Question {
     /// What the reader had counted of its tables when this question's
     /// plan was begun a second time ([`Question::planned_again_from`]).
     again_from: Mutex<Option<serde_json::Value>>,
+    /// What was told of it where its reader has peers, before any was asked
+    /// ([`Question::decided`]).
+    decided: Mutex<Decided>,
     /// Its plan is made and no row read ([`Lanes::plan_only`]).
     plan_only: bool,
 }
@@ -718,6 +722,25 @@ impl Question {
     /// second time, if it was.
     pub fn again_from(&self) -> Option<serde_json::Value> {
         self.again_from.lock().expect("again from").clone()
+    }
+
+    /// Its plan is being made, and nothing is told of it yet: what was told
+    /// when its plan was made before is forgotten.
+    pub(crate) fn undecided(&self) {
+        *self.decided.lock().expect("decided") = Decided::default();
+    }
+
+    /// It is answered by the reader it was asked of and by none of that
+    /// reader's peers, for `why`.
+    pub(crate) fn left_to_one(&self, why: OneReader) {
+        self.decided.lock().expect("decided").one_reader = Some(why);
+    }
+
+    /// What was told of it where its reader has peers. Nothing of a
+    /// question of a reader that has none, of a part of another reader's
+    /// question, or of one asked again of its reader alone.
+    pub(crate) fn decided(&self) -> Decided {
+        *self.decided.lock().expect("decided")
     }
 
     /// `bytes` were read of the store for it, after waiting `paced` for
