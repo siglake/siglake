@@ -358,6 +358,19 @@
   It came most often where processors were few. No question was lost or
   answered wrongly in the runs that showed it. The setting is still to be tried
   and not for production, and off unless it is given.
+- **A table that a reader has let go of no longer stays in memory until the
+  next question has ended.** Of the tables that it found through the catalog, a
+  reader lets go of those asked about longest ago, past `--tables-kept` (4,096
+  unless told) or `--tables-kept-mib`. Where something that a question had left
+  to be done, as the packing of a file's footer, still had a part of such a
+  table, the table could stay in memory all the same, with its list of files
+  and what was held of their metadata. `siglake_query_tables_kept` and
+  `siglake_query_tables_kept_bytes` no longer counted it. It could stay so
+  until the next question had ended: in a reader that nobody asked, until
+  somebody did. It was seen in a test. 1.0.3 and 1.0.4 can do so too, by the
+  code; how often is not known, and how much memory it was has not been
+  measured. By the code no answer was wrong and no table was lost: a question
+  about such a table finds it in the catalog again, as before.
 - **A merge that is let go of stops, and its memory is counted until it has.**
   A merge or a fold that was let go of, because its table was closed, because
   another file of the same merge failed, or because the store failed a fold,
