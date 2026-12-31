@@ -138,7 +138,7 @@ use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::function::StateFieldsArgs;
-use datafusion::logical_expr::{Aggregate, Expr, ExprSchemable, LogicalPlan};
+use datafusion::logical_expr::{Aggregate, Expr, ExprSchemable, LogicalPlan, TableScan};
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, PhysicalExpr};
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
@@ -1730,6 +1730,24 @@ fn keeps_by_its_words(function: &AggregateFunction, rows: &DFSchema) -> Result<b
 /// list of files may answer: how many rows there are, the least and the
 /// most of a column, with no groups and no rows chosen.
 fn one_row_of_a_whole_table(question: &LogicalPlan) -> bool {
+    one_row_of(question, false).is_some_and(|scan| scan.filters.is_empty())
+}
+
+/// Whether all that the question, as the plan's own rules have arranged it,
+/// wants of the rows its scan finds is how many they are: a count of them,
+/// with no groups, straight over the table's own scan, which is to give no
+/// column. A count over anything else has something done for each row,
+/// though it takes no column of them either: rows chosen by chance, or each
+/// set against rows given in the question.
+pub(crate) fn counts_rows_alone(arranged: &LogicalPlan) -> bool {
+    one_row_of(arranged, true).is_some_and(|scan| scan.projection.as_ref().is_some_and(Vec::is_empty))
+}
+
+/// The table's scan under a question of one row, which says how many rows
+/// the scan finds, or the least and the most of a column of theirs
+/// ([`said_by_the_list`]). `having`: also under one that gives the row or
+/// none, by what is in it.
+fn one_row_of(question: &LogicalPlan, having: bool) -> Option<&TableScan> {
     let (mut node, mut counted) = (question, false);
     loop {
         match node {
@@ -1737,9 +1755,10 @@ fn one_row_of_a_whole_table(question: &LogicalPlan) -> bool {
             LogicalPlan::SubqueryAlias(named) => node = named.input.as_ref(),
             LogicalPlan::Sort(sort) if !counted => node = sort.input.as_ref(),
             LogicalPlan::Limit(limit) if !counted => node = limit.input.as_ref(),
+            LogicalPlan::Filter(filter) if having && !counted => node = filter.input.as_ref(),
             LogicalPlan::Aggregate(of) if !counted && of.group_expr.is_empty() && of.aggr_expr.iter().all(said_by_the_list) => (node, counted) = (of.input.as_ref(), true),
-            LogicalPlan::TableScan(scan) => return counted && scan.filters.is_empty(),
-            _ => return false,
+            LogicalPlan::TableScan(scan) => return counted.then_some(scan),
+            _ => return None,
         }
     }
 }

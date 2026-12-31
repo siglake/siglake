@@ -1,7 +1,8 @@
 # Peers: the readers answer a question in parts. A question forecast to read
 # a gibibyte or more is asked of every reader at once, each for a part of
 # the table's rows, and the reader it was asked of puts the parts together
-# (`siglake query --help`: --peers-name, --peer-secret, --parts-from-mib).
+# (`siglake query --help`: --peers-name, --peer-secret, --parts-from-mib,
+# and --parts-from-files for counts that read no row).
 # Without this component every question is answered by the one reader it was
 # asked of. Added to an overlay of the base
 # (`components: [../../components/peers]`).

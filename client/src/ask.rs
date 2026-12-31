@@ -1219,9 +1219,10 @@ mod tests {
         lines.feed(b"{\"columns\":[\"a\"]}\n{\"rows\":[");
         lines.feed(&vec![b'x'; 200_000]);
         lines.feed(b"]}\n{\"row_count\":3,\"trun");
-        lines.feed(b"cated\":true,\"stats\":{\"elapsed_ms\":2}}\n");
+        // Whatever the reader says of answering is handed on as it said it, what this client does not know among it.
+        lines.feed(b"cated\":true,\"stats\":{\"elapsed_ms\":2,\"one_reader\":\"few_indexes\",\"indexes_to_ask\":14}}\n");
         let end = lines.ended().unwrap();
-        assert_eq!((end.row_count, end.truncated, end.stats.unwrap().get()), (Some(3), Some(true), "{\"elapsed_ms\":2}"));
+        assert_eq!((end.row_count, end.truncated, end.stats.unwrap().get()), (Some(3), Some(true), "{\"elapsed_ms\":2,\"one_reader\":\"few_indexes\",\"indexes_to_ask\":14}"));
 
         let mut failed = LastLine::default();
         failed.feed(b"{\"columns\":[\"a\"]}\n{\"error\":\"out of time\",\"kind\":\"time\"}");

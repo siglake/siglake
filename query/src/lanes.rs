@@ -736,6 +736,12 @@ impl Question {
         self.decided.lock().expect("decided").one_reader = Some(why);
     }
 
+    /// How many indexes it has to ask, where that is all its work
+    /// ([`crate::provider::Forecast::indexes`]).
+    pub(crate) fn asks_indexes(&self, indexes: Option<usize>) {
+        self.decided.lock().expect("decided").indexes = indexes;
+    }
+
     /// What was told of it where its reader has peers. Nothing of a
     /// question of a reader that has none, of a part of another reader's
     /// question, or of one asked again of its reader alone.

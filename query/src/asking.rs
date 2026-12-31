@@ -5,8 +5,10 @@
 //! question in parts where the question gains by it: one that
 //! [`crate::shared::alone`] does not leave to one reader, of one table,
 //! forecast to read as much as the reader's floor or more
-//! ([`crate::provider::LogsTable::bytes_within`]), that is not long to plan
-//! ([`PLANNED_BY_EACH`]), and that the table's list does not answer by
+//! ([`crate::provider::LogsTable::forecast`]), that is not long to plan
+//! ([`PLANNED_BY_EACH`]), that is not a count which the dictionaries of
+//! fewer indexes tell than one reader asks at once
+//! ([`Asks::counting_from`]), and that the table's list does not answer by
 //! itself ([`crate::shared::answered_whole`]). What is told of a question
 //! is said of answering it ([`Decided`]). What follows is
 //! [`crate::Engine`]'s, where a question's plan is made:
@@ -225,6 +227,9 @@ pub struct Asks {
     id: String,
     /// A question forecast to read fewer bytes than this is one reader's.
     floor: u64,
+    /// A count that the dictionaries of fewer indexes than this tell is one
+    /// reader's ([`Asks::counting_from`]). 0: no count is for that.
+    counting_from: usize,
     /// How long a peer that gave no part is left out.
     left_out: Duration,
     /// How long a peer may give nothing of a part before the part is lost
@@ -428,11 +433,36 @@ impl Asks {
         Asks { silent, ..self }
     }
 
+    /// The same, of a reader that asks its peers for the parts of a count
+    /// which the dictionaries of the files' indexes alone tell where it has
+    /// `indexes` of them to ask or more, and answers one that has fewer by
+    /// itself. 0, as it is where nothing is said: however many it has.
+    ///
+    /// Such a count reads no row and no list of rows: it is a request to
+    /// each file's index, or none where the reader holds the block, and next
+    /// to no work besides ([`crate::provider::Forecast::indexes`]). A reader
+    /// has so many of these requests under way at once (`--lookups`). Up to
+    /// that many are all sent together, and come back little sooner for being
+    /// sent by several readers, each of which has to be asked, to plan the
+    /// question and to answer first. Of more, some wait in the asked
+    /// reader's line for others to come back: that wait is what the peers
+    /// take away, and so the number is the reader's own lookups at once,
+    /// unless it is told.
+    ///
+    /// That is told from how the requests are sent. What was measured, eight
+    /// readers beside one of the same tables, is far from the number on
+    /// either side: of 674 files whose blocks the store was asked for, the
+    /// eight were sooner; of 46 whose blocks were held they were later, and
+    /// the first time these were asked for about as soon.
+    pub fn counting_from(self, indexes: usize) -> Asks {
+        Asks { counting_from: indexes, ..self }
+    }
+
     /// Of `clients`, each with what it is called: readers reached however
     /// the client reaches them, which for a test is in its own process.
     pub(crate) fn of(clients: Vec<(String, Client)>, peers: &Peers, floor: u64, left_out: Duration) -> Asks {
         let peers_of = clients.into_iter().map(|(said, client)| Peer::new(said, String::new(), client)).collect();
-        Asks { peers: Mutex::new(peers_of), door: peers.door().clone(), id: peers.id().to_string(), floor, left_out, silent: None, named: None, counts: Counts::default() }
+        Asks { peers: Mutex::new(peers_of), door: peers.door().clone(), id: peers.id().to_string(), floor, counting_from: 0, left_out, silent: None, named: None, counts: Counts::default() }
     }
 
     /// Of the readers that `name` answers (`http://name:port`), looked up
@@ -468,7 +498,7 @@ impl Asks {
     /// its own, and nothing passes a wire.
     pub(crate) fn by(said: String, lookup: Lookup, reach: Reach, peers: &Peers, floor: u64, left_out: Duration) -> Asks {
         let named = Named { said, lookup, reach, looked: Default::default(), failed: AtomicU64::new(0) };
-        Asks { peers: Mutex::new(Vec::new()), door: peers.door().clone(), id: peers.id().to_string(), floor, left_out, silent: None, named: Some(named), counts: Counts::default() }
+        Asks { peers: Mutex::new(Vec::new()), door: peers.door().clone(), id: peers.id().to_string(), floor, counting_from: 0, left_out, silent: None, named: Some(named), counts: Counts::default() }
     }
 
     /// Begin looking the peers' name up: now, and every
@@ -696,6 +726,23 @@ impl Asks {
     /// parts.
     pub(crate) fn floor(&self) -> u64 {
         self.floor
+    }
+
+    /// The indexes a count has to ask from which it is asked in parts
+    /// ([`Asks::counting_from`]).
+    pub fn counted_from(&self) -> usize {
+        self.counting_from
+    }
+
+    /// Why a count that the dictionaries of `indexes` files' indexes alone
+    /// tell is this reader's own, where it is ([`Asks::counting_from`]).
+    pub(crate) fn counts_alone(&self, indexes: usize) -> Option<OneReader> {
+        match indexes {
+            _ if self.counting_from == 0 => None,
+            0 => Some(OneReader::List),
+            few if few < self.counting_from => Some(OneReader::FewIndexes),
+            _ => None,
+        }
     }
 
     /// The peers a question asked now is asked of: those that are not
@@ -1186,6 +1233,9 @@ pub(crate) enum OneReader {
     LongToPlan,
     /// It is forecast to read less than the reader's floor.
     ReadsLittle,
+    /// The dictionaries of fewer indexes tell it than the reader asks its
+    /// peers from ([`Asks::counting_from`]).
+    FewIndexes,
     /// The table's list of files answers it.
     List,
     /// No peer was at hand.
@@ -1203,6 +1253,7 @@ impl OneReader {
             OneReader::Kind => "kind",
             OneReader::LongToPlan => "long_to_plan",
             OneReader::ReadsLittle => "reads_little",
+            OneReader::FewIndexes => "few_indexes",
             OneReader::List => "list",
             OneReader::NoPeer => "no_peer",
             OneReader::NoRoom => "no_room",
@@ -1217,6 +1268,9 @@ impl OneReader {
 pub(crate) struct Decided {
     /// Why the reader answered it alone. `None` of one asked in parts.
     pub(crate) one_reader: Option<OneReader>,
+    /// How many indexes it has to ask, where that is all its work
+    /// ([`crate::provider::Forecast::indexes`]).
+    pub(crate) indexes: Option<usize>,
 }
 
 /// How a question was asked in parts, for what is said of answering it.

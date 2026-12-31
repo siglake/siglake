@@ -174,6 +174,17 @@ struct File {
     tail: u64,
 }
 
+/// What a question is forecast to take of a table, from the table's list
+/// alone ([`LogsTable::forecast`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Forecast {
+    /// The bytes of the files whose times it does not leave out.
+    pub(crate) bytes: u64,
+    /// Of a count that the dictionaries of the files' indexes alone tell:
+    /// how many indexes it asks, which is all its work.
+    pub(crate) indexes: Option<usize>,
+}
+
 #[derive(Debug)]
 struct Loaded {
     version: u64,
@@ -1397,22 +1408,29 @@ impl LogsTable {
         Ok((crate::shared::named(&self.store.url), held.ranked().at(held.version)))
     }
 
-    /// The bytes of the files a question whose scan of this table is left
-    /// with `filters` may read, at the version held: the files whose times
-    /// the question's comparisons of time overlap, as a scan leaves out
-    /// the others. Told from the version's list alone, with nothing asked
-    /// of the store and no index looked at: a reader that asks its peers
-    /// for the parts of a question forecasts the question by it before it
-    /// asks, and one below its floor is its own ([`crate::asking`]). It is
-    /// the most the scans could read, every column of every such file: a
+    /// What a question whose scan of this table is left with `filters` is
+    /// forecast to take, at the version held. Told from the version's list
+    /// alone, with nothing asked of the store and no index looked at: a
+    /// reader that asks its peers for the parts of a question goes by it
+    /// before it asks ([`crate::asking`]). `rows_alone` says that of the
+    /// rows the scan finds nothing is wanted but how many they are
+    /// ([`crate::shared::counts_rows_alone`]).
+    ///
+    /// Its bytes are those of the files whose times the question's
+    /// comparisons of time overlap, as a scan leaves out the others. That
+    /// is the most the scans could read, every column of every such file: a
     /// question that an index answers reads far less, and is forecast as
-    /// large as one that reads the rows.
-    pub(crate) async fn bytes_within(&self, filters: &[Expr]) -> Result<u64> {
+    /// large as one that reads the rows. How many indexes it asks is said
+    /// of the one kind of question whose whole work that number tells
+    /// ([`LogsTable::told_by_dictionaries`]).
+    pub(crate) async fn forecast(&self, filters: &[Expr], rows_alone: bool) -> Result<Forecast> {
         let loaded = self.loaded().await?;
         let mut time = TimeRange::ALL;
+        let mut questions = Vec::new();
         for filter in filters {
             match classify(filter, &self.schema, loaded.indexed) {
                 Class::Time(range) => time = time.and(range),
+                Class::Text { node, .. } => questions.push(node),
                 // As a scan does: a comparison of `timestamp_ns` that none
                 // of `timestamp` says exactly still says which microseconds
                 // its rows are in.
@@ -1423,10 +1441,42 @@ impl LogsTable {
                         }
                     }
                 }
-                _ => {}
+                Class::Key(_) | Class::Other => {}
             }
         }
-        Ok(loaded.files.iter().filter(|file| time.overlaps(file)).map(|file| file.size).sum())
+        let bytes = loaded.files.iter().filter(|file| time.overlaps(file)).map(|file| file.size).sum();
+        // Every condition is one that the scan answers exactly then: one it
+        // does not is asked again of the rows it finds, above it.
+        let indexes = if rows_alone { self.told_by_dictionaries(&loaded, time, &Node::And(questions).simplify()) } else { None };
+        Ok(Forecast { bytes, indexes })
+    }
+
+    /// How many files' indexes are asked for a count of the rows that
+    /// `question` chooses in `time`, where their dictionaries alone tell it:
+    /// each says how many of its file's rows hold a term, in a request a
+    /// file or in none, and no list of rows is read, no row and no time.
+    /// `None` of any other question. [`LogsTable::scan_rows`] does what is
+    /// said here, and a test holds the one to the other.
+    ///
+    /// - One word or one value of a column, or the rows without it, in
+    ///   files that `time` cuts none of: each file in the range is asked.
+    ///   Of a file the range cuts, which rows they are is wanted, and their
+    ///   times.
+    /// - The time alone: the files wholly inside are counted from the list,
+    ///   and those the range cuts through are asked by the minute, where it
+    ///   ends with a minute at either end. A minute it ends within has its
+    ///   rows looked up and their times read.
+    ///
+    /// Not a value of an attribute: a file has the values that few of its
+    /// rows hold among its keys, and rows found by those are read.
+    fn told_by_dictionaries(&self, loaded: &Loaded, time: TimeRange, question: &Node) -> Option<usize> {
+        let mut cut = loaded.files.iter().filter(|file| time.overlaps(file) && !time.holds(file));
+        if *question != Node::True {
+            let one_term = !question.has_attributes() && question.counted().is_some();
+            return (one_term && cut.next().is_none()).then(|| loaded.files.iter().filter(|file| time.overlaps(file)).count());
+        }
+        let by_the_minute = self.options.minute_ranges && loaded.indexed.minutes;
+        cut.try_fold(0, |asked, file| (by_the_minute && file.index.is_some() && ByMinute::of(time, file)?.edge.is_none()).then_some(asked + 1))
     }
 
     /// Version `version` of the table as the parts of a question are asked

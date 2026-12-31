@@ -5687,11 +5687,85 @@
     "new": ""
   },
   {
+    "name": "a-count-of-few-indexes-is-asked-of-the-peers",
+    "file": "query/src/lib.rs",
+    "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked a_count_that_dictionaries_tell_is_asked_in_parts_from_so_many_indexes",
+    "old": [
+      "        if let Some(why) = forecast.indexes.and_then(|indexes| asks.counts_alone(indexes)) {",
+      "            return left_to_one(why);",
+      "        }",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-count-of-as-many-indexes-as-the-number-is-one-readers",
+    "file": "query/src/asking.rs",
+    "by": "reader: a_count_that_dictionaries_tell_is_asked_in_parts_from_so_many_indexes",
+    "old": "            few if few < self.counting_from =>",
+    "new": "            few if few <= self.counting_from =>"
+  },
+  {
+    "name": "told-no-number-a-count-of-no-index-is-one-readers",
+    "file": "query/src/asking.rs",
+    "by": "reader: a_count_that_dictionaries_tell_is_asked_in_parts_from_so_many_indexes",
+    "old": [
+      "            _ if self.counting_from == 0 => None,",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-word-is-told-by-its-dictionary-in-files-the-time-cuts",
+    "file": "query/src/provider.rs",
+    "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked",
+    "old": "return (one_term && cut.next().is_none()).then(",
+    "new": "return one_term.then("
+  },
+  {
+    "name": "a-value-of-an-attribute-is-told-by-a-dictionary",
+    "file": "query/src/provider.rs",
+    "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked",
+    "old": "let one_term = !question.has_attributes() && ",
+    "new": "let one_term = "
+  },
+  {
+    "name": "more-than-one-term-is-told-by-dictionaries",
+    "file": "query/src/provider.rs",
+    "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked",
+    "old": "question.counted().is_some();",
+    "new": "true;"
+  },
+  {
+    "name": "a-minute-the-time-ends-within-is-told-by-its-dictionary",
+    "file": "query/src/provider.rs",
+    "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked",
+    "old": "ByMinute::of(time, file)?.edge.is_none()).then_some(asked + 1)",
+    "new": "ByMinute::of(time, file).is_some()).then_some(asked + 1)"
+  },
+  {
+    "name": "minutes-are-told-by-dictionaries-of-a-reader-that-asks-none",
+    "file": "query/src/provider.rs",
+    "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked",
+    "old": "(by_the_minute && file.index.is_some() && ByMinute::of(",
+    "new": "(file.index.is_some() && ByMinute::of("
+  },
+  {
     "name": "the-floor-says-nothing-of-itself",
     "file": "query/src/lib.rs",
-    "by": "reader: a_question_that_gains_nothing_by_parts_is_asked_of_nobody",
+    "by": "reader: a_count_that_dictionaries_tell_is_asked_in_parts_from_so_many_indexes a_question_that_gains_nothing_by_parts_is_asked_of_nobody",
     "old": "            return left_to_one(asking::OneReader::ReadsLittle);",
     "new": "            return Ok(None);"
+  },
+  {
+    "name": "what-was-told-of-a-question-is-said-of-one-asked-again-alone",
+    "file": "query/src/lib.rs",
+    "by": "reader: a_part_lost_when_some_of_it_had_come_is_asked_again_alone_or_fails_naming_its_reader",
+    "old": [
+      "        question.undecided();",
+      ""
+    ],
+    "new": ""
   },
   {
     "name": "a-question-of-a-kind-left-to-one-reader-does-not-say-so",
@@ -5714,5 +5788,43 @@
     "by": "reader: a_question_with_no_room_for_its_parts_is_asked_of_the_reader_alone",
     "old": "                Err(Unanswered::Memory(_)) => question.left_to_one(asking::OneReader::NoRoom),",
     "new": "                Err(Unanswered::Memory(_)) => {}"
+  },
+  {
+    "name": "a-count-of-each-group-is-a-count-of-rows-alone",
+    "file": "query/src/shared.rs",
+    "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked",
+    "old": "if !counted && of.group_expr.is_empty() && of.aggr_expr.iter().all(said_by_the_list) =>",
+    "new": "if !counted && of.aggr_expr.iter().all(said_by_the_list) =>"
+  },
+  {
+    "name": "whatever-is-worked-out-of-rows-is-a-count-of-them",
+    "file": "query/src/shared.rs",
+    "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked",
+    "old": "if !counted && of.group_expr.is_empty() && of.aggr_expr.iter().all(said_by_the_list) =>",
+    "new": "if !counted && of.group_expr.is_empty() =>"
+  },
+  {
+    "name": "rows-chosen-above-the-scan-are-counted-alone",
+    "file": "query/src/shared.rs",
+    "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked",
+    "old": "            LogicalPlan::Filter(filter) if having && !counted =>",
+    "new": "            LogicalPlan::Filter(filter) if having =>"
+  },
+  {
+    "name": "a-count-with-a-having-is-not-told-by-dictionaries",
+    "file": "query/src/shared.rs",
+    "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked",
+    "old": [
+      "            LogicalPlan::Filter(filter) if having && !counted => node = filter.input.as_ref(),",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "rows-whose-columns-are-wanted-are-counted-alone",
+    "file": "query/src/shared.rs",
+    "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked",
+    "old": "    one_row_of(arranged, true).is_some_and(|scan| scan.projection.as_ref().is_some_and(Vec::is_empty))",
+    "new": "    one_row_of(arranged, true).is_some()"
   }
 ]

@@ -27,6 +27,7 @@ use crate::asking::{Asking, Asks, Name};
 use crate::forms::PART_ROWS;
 use crate::shared::tests::{gave, held_to, of_streams, opened, order_of, planned_of, reader, sorted, time, uncut, Order, GATHERED};
 use crate::shared::{Peers, WHO};
+use crate::short::tests::{made_as, put_with, records};
 use crate::{Engine, Within};
 
 /// How long a reader of these tests leaves out a peer that gave no part,
@@ -121,6 +122,14 @@ impl Readers {
     /// question that can be asked in parts.
     async fn asker(&self) -> Arc<Endpoint> {
         self.asking(self.clients(), 0, LONG).await
+    }
+
+    /// The same, but for a count that the dictionaries of fewer indexes
+    /// than `indexes` tell.
+    async fn asker_counting_from(&self, floor: u64, indexes: usize) -> Arc<Endpoint> {
+        let engine = another(&self.dir).await;
+        engine.asks_parts(Arc::new(Asks::of(self.clients(), &Peers::of(SECRET.as_bytes()).unwrap(), floor, LONG).counting_from(indexes)));
+        peer(engine)
     }
 
     /// The same, with the last of them reached as `last` says.
@@ -222,6 +231,12 @@ fn without_summed(mut parts: Value) -> Value {
 fn left(stats: &Value) -> Option<&str> {
     assert!(stats.get("parts").is_none(), "{stats}");
     stats.get("one_reader").map(|why| why.as_str().expect("a word"))
+}
+
+/// How many indexes a question had to ask, where its reader told that before
+/// it asked them, as what is said of answering it says.
+fn to_ask(stats: &Value) -> Option<u64> {
+    stats.get("indexes_to_ask").map(|many| many.as_u64().expect("a number"))
 }
 
 /// A question whose plan is cut at an aggregate's first step, and one cut
@@ -394,7 +409,7 @@ async fn a_question_that_gains_nothing_by_parts_is_asked_of_nobody() {
         // leave out: of the whole table for one that names no time, and of the last file alone for one
         // of its last rows. A reader whose floor is the table asks the first in parts and not the
         // second; one whose floor is a byte more asks neither.
-        let table = asker.engine.tables()[0].1.bytes_within(&[]).await.unwrap();
+        let table = asker.engine.tables()[0].1.forecast(&[], false).await.unwrap().bytes;
         let late = format!("select service_name, count(distinct trace_id) as traces from logs where timestamp_ns >= {} group by service_name", time(2_000));
         let whole_of = |sql: &str| {
             let (alone, sql) = (alone.clone(), sql.to_string());
@@ -420,6 +435,152 @@ async fn a_question_that_gains_nothing_by_parts_is_asked_of_nobody() {
         let (rows, stats) = answered(&above_it, STATES).await;
         assert_eq!((sorted(rows), stats.get("parts")), (whole_of(STATES).await, None), "{of} readers");
         assert_eq!(readers.taken().await, asked_until_here, "{of} readers");
+        readers.gone();
+    }
+}
+
+/// Questions of the table's five files by what answers them, each with how
+/// many indexes a reader tells beforehand that it has to ask, where their
+/// dictionaries alone answer it: files of the rows 0 to 499, 500 to 799, 800
+/// to 1,499, 1,500 to 1,899 and 1,900 to 2,299, a second apart, whose minutes
+/// begin with row 40 and each sixtieth after it.
+fn told_beforehand() -> Vec<(&'static str, String, Option<u64>)> {
+    let counted = |of: &str| format!("select count(*) as n from logs where {of}");
+    let between = |from: usize, to: usize| format!("timestamp_ns >= {} and timestamp_ns < {}", time(from), time(to));
+    vec![
+        ("a word", counted("word_terms(body, 'answered')"), Some(5)),
+        ("a word of one row", counted("word_terms(body, '000042')"), Some(5)),
+        ("a word of no row", counted("word_terms(body, 'refused')"), Some(5)),
+        ("the rows without a word", counted("not word_terms(body, '000042')"), Some(5)),
+        ("a value of a column", counted("service_name = 'svc-1'"), Some(5)),
+        ("the rows with another value", counted("service_name <> 'svc-1'"), Some(5)),
+        ("a word, and more made of the count", format!("{} having count(*) > 1 order by n limit 1", counted("word_terms(body, 'answered')").replace("count(*)", "count(*) + 1")), Some(5)),
+        ("a word, of rows a question within gives", "select count(1) as n from (select body, trace_id from logs where word_terms(body, 'answered')) as l".to_string(), Some(5)),
+        ("a word in files the time takes whole", counted(&format!("word_terms(body, 'answered') and timestamp_ns >= {}", time(1_500))), Some(2)),
+        ("minutes, whole at both ends", counted(&between(1_000, 2_200)), Some(2)),
+        ("minutes up to the table's end", counted(&format!("timestamp_ns >= {}", time(1_000))), Some(1)),
+        ("a time that cuts no file", counted(&between(800, 1_900)), Some(0)),
+        ("a time with no file", counted(&format!("timestamp_ns >= {}", time(9_000))), Some(0)),
+        // Lists of rows are read of the indexes, or rows of the files.
+        ("a word in a file the time cuts", counted(&format!("word_terms(body, 'answered') and timestamp_ns >= {}", time(1_000))), None),
+        ("two words", counted("word_terms(body, 'call answered')"), None),
+        ("one of two values", counted("service_name in ('svc-0', 'svc-1')"), None),
+        ("a word and a value", counted("word_terms(body, 'answered') and service_name = 'svc-1'"), None),
+        ("words that follow one another", counted("word_phrase(body, 'call 000042')"), None),
+        ("a value of an attribute", counted("log_attributes['model'] = 'm1'"), None),
+        ("an attribute's value of few rows", counted("log_attributes['host.name'] = 'nowhere'"), None),
+        ("a time that ends within a minute", counted(&between(1_010, 2_200)), None),
+        ("a nanosecond within a microsecond", counted(&format!("timestamp_ns > {}", time(1_000) - 500)), None),
+        ("a stretch of a column's values", counted("service_name >= 'svc-1' and service_name < 'svc-2'"), None),
+        ("what no index answers", counted("length(body) > 20"), None),
+        ("a word, and what no index answers", counted("word_terms(body, 'answered') and length(body) > 20"), None),
+        // Something is done for each row found, or for each group of them.
+        ("a column's rows that hold a value", "select count(trace_id) as n from logs where word_terms(body, 'answered')".to_string(), None),
+        ("a sum over the rows", "select sum(severity_number) as n from logs where word_terms(body, 'answered')".to_string(), None),
+        ("a count of each group", "select service_name, count(*) as n from logs where word_terms(body, 'answered') group by service_name".to_string(), None),
+        ("a count of each group, of no column", "select random() < 2 as each, count(*) as n from logs where word_terms(body, 'answered') group by each".to_string(), None),
+        ("a sum of no column", "select sum(2) as n from logs where word_terms(body, 'answered')".to_string(), None),
+        ("rows chosen by chance", counted("word_terms(body, 'answered') and random() < 2"), None),
+        ("rows set against rows given", "select count(*) as n from logs cross join (values (1), (2)) as v(one) where word_terms(body, 'answered')".to_string(), None),
+    ]
+}
+
+/// What a reader tells beforehand of the indexes a count has to ask is what
+/// its scan then does: so many files are asked, each for a count, and no
+/// list of an index's rows is read, and no row. Where it tells nothing, one
+/// of the two is, or something is done with each row.
+#[tokio::test(flavor = "multi_thread")]
+async fn how_many_indexes_a_count_asks_is_told_before_they_are_asked() {
+    let readers = Readers::of("told", 2).await;
+    let mut wrong = Vec::new();
+    for (what, sql, told) in told_beforehand() {
+        // Each asked of readers that have read nothing: what is kept is not read again.
+        let (asker, alone) = (readers.asker_counting_from(0, usize::MAX).await, readers.alone().await);
+        let ((rows, stats), (whole, did)) = (answered(&asker, &sql).await, answered(&alone, &sql).await);
+        assert_eq!(held(&sql, rows), held(&sql, whole), "{what}: {sql}");
+        // A count that is 0 is left out of what is said.
+        let count = |key: &str| did.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let (asked, lists, read) = (count("files_asked") + count("files_by_minute"), count("postings_blocks"), count("rows_to_read") + count("rows_read_for_times"));
+        let says = ["one_reader", "indexes_to_ask", "parts", "gets", "bytes"].map(|key| &stats[key]);
+        let of_one = json!(if told == Some(0) { "list" } else { "few_indexes" });
+        let as_told = match told {
+            // The question is the asked reader's own, which does what one that has no peers does for it.
+            Some(told) => (asked, lists, read) == (told, 0, 0) && says == [&of_one, &json!(told), &Value::Null, &did["gets"], &did["bytes"]],
+            // Every other question is asked in parts, however few indexes it asks.
+            None => says[..2] == [&Value::Null, &Value::Null] && says[2]["of"] == 2,
+        };
+        if !as_told {
+            wrong.push(format!("{what}, told {told:?}: {asked} indexes asked, {lists} blocks of lists and {read} rows read; {says:?}"));
+        }
+        // Nothing is said of either of a reader that has no peers.
+        assert_eq!((left(&did), to_ask(&did)), (None, None), "{what}: {did}");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // Whole minutes are counted by the dictionaries where the reader asks them for minutes, and else by the
+    // times of the files' rows.
+    let of_times = opened(&readers.dir, crate::Options { minute_ranges: false, ..of_streams(4) }).await;
+    of_times.asks_parts(Arc::new(Asks::of(readers.clients(), &Peers::of(SECRET.as_bytes()).unwrap(), 0, LONG).counting_from(usize::MAX)));
+    let (_, minutes, _) = told_beforehand().into_iter().find(|(what, ..)| *what == "minutes, whole at both ends").unwrap();
+    let (_, stats) = answered(&peer(of_times), &minutes).await;
+    assert_eq!((stats.get("one_reader"), stats.get("indexes_to_ask"), &stats["parts"]["of"]), (None, None, &json!(2)), "{stats}");
+    // A table whose indexes hold the values of attributes, and do not say where words stand, so that they hold
+    // none of one letter or two. An attribute's value that few rows hold is among a file's keys and not in its
+    // dictionary; and a short word beside another is looked for in the rows that hold the other.
+    let of_this = siglake::iceberg::TableOptions { fields: true, attributes: siglake::index::Attributes::All, ..Default::default() };
+    let (location, store, mut table) = made_as(&readers.dir, "unplaced", of_this).await;
+    put_with(&store, &mut table, "a", &records(0, 300, "prompt"), siglake::batch::Shape::Otel, true, &siglake::parquet_out::ParquetOptions::default(), "time-buckets,group-counts,seg3,fields,attributes").await;
+    let of_it = || Engine::with_catalog(&[("logs".to_string(), location.clone())], &of_streams(4), None).unwrap();
+    let asks = Asks::of(vec![("reader 1".to_string(), Client::within(takes(&peer(of_it())), None))], &Peers::of(SECRET.as_bytes()).unwrap(), 0, LONG).counting_from(usize::MAX);
+    let engine = of_it();
+    engine.asks_parts(Arc::new(asks));
+    let asker = peer(engine);
+    for (of, told) in [("word_terms(body, 'answered')", Some(1)), ("word_terms(body, 'answered no')", None), ("service_name = 'svc-1'", Some(1)), ("log_attributes['model'] = 'm1'", None)] {
+        let (_, stats) = answered(&asker, &format!("select count(*) as n from logs where {of}")).await;
+        assert_eq!((to_ask(&stats), stats.get("parts").is_some()), (told, told.is_none()), "{of}: {stats}");
+    }
+    readers.gone();
+}
+
+/// A count that dictionaries alone tell is asked of the peers from as many
+/// indexes as the reader was told, and of nobody below that; told 0, however
+/// few it asks. Every other question is asked as it was, whatever that number
+/// is, and a question that reads less than the reader's floor is told by that
+/// first. Each answer is one reader's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_count_that_dictionaries_tell_is_asked_in_parts_from_so_many_indexes() {
+    for of in [2, 4] {
+        let readers = Readers::of("counted", of).await;
+        let alone = readers.alone().await;
+        let counts: Vec<(&str, String, u64)> = told_beforehand().into_iter().filter_map(|(what, sql, told)| Some((what, sql, told?))).collect();
+        // The number and one more. A count that asks no index is answered by the list, whatever the number.
+        for (what, sql, indexes) in &counts {
+            let whole = answered(&alone, sql).await.0;
+            let from = *indexes as usize;
+            let until_here = readers.taken().await;
+            let (rows, stats) = answered(&readers.asker_counting_from(0, from + 1).await, sql).await;
+            assert_eq!((&rows, left(&stats), to_ask(&stats)), (&whole, Some(if from == 0 { "list" } else { "few_indexes" }), Some(*indexes)), "{of} readers: {what}");
+            assert_eq!(readers.taken().await, until_here, "{of} readers: {what}: nobody is asked for a part");
+            // As many as the number, and any number where every count is asked in parts.
+            for number in [from, 0] {
+                let (rows, stats) = answered(&readers.asker_counting_from(0, number).await, sql).await;
+                assert_eq!((&rows, &stats["parts"], &stats["indexes_to_ask"], stats.get("one_reader")), (&whole, &parts(of, "states", 0), &json!(indexes), None), "{of} readers, from {number}: {what}");
+            }
+        }
+        // No number keeps another question from the peers, whatever it is cut at.
+        let asker = readers.asker_counting_from(0, usize::MAX).await;
+        for (cut, sql) in asked_in_parts() {
+            let ((rows, stats), (whole, _)) = (answered(&asker, &sql).await, answered(&alone, &sql).await);
+            assert_eq!((held(&sql, rows), &stats["parts"]), (held(&sql, whole), &parts(of, cut, 0)), "{of} readers: {sql}");
+            assert_eq!((stats.get("one_reader"), stats.get("indexes_to_ask")), (None, None), "{of} readers: {sql}");
+        }
+        // The floor is looked at first, and says so: with what was told of the indexes beside it.
+        let table = asker.engine.tables()[0].1.forecast(&[], false).await.unwrap().bytes;
+        let above_it = readers.asker_counting_from(table + 1, 1).await;
+        for (what, sql, indexes) in &counts {
+            let (_, stats) = answered(&above_it, sql).await;
+            assert_eq!((left(&stats), to_ask(&stats)), (Some("reads_little"), Some(*indexes)), "{of} readers: {what}");
+        }
+        readers.none_failed().await;
         readers.gone();
     }
 }
@@ -806,6 +967,11 @@ async fn a_part_lost_when_some_of_it_had_come_is_asked_again_alone_or_fails_nami
         assert_eq!((sorted(rows), stats.get("parts"), stats.get("asked_again_alone")), (whole.clone(), among.as_ref(), None), "{of} readers");
         settled(&asker).await;
         assert_eq!(metric(&asker, "siglake_query_questions_failed"), 0);
+        // Nor of a count that dictionaries alone tell is anything said of what was told of it before a part
+        // of it was lost: the answer is of the asking that followed.
+        let counted = "select count(*) as n from logs where word_terms(body, 'answered')";
+        let (rows, stats) = answered(&readers.asker().await, counted).await;
+        assert_eq!((rows, left(&stats), to_ask(&stats), &stats["asked_again_alone"]), (answered(&alone, counted).await.0, None, None, &json!(true)), "{of} readers");
         // An answer sent as its rows are read, of an aggregate: its first rows are the end of every
         // part, so the loss is met before any was given. The same.
         let (rows, last_line) = streamed(&readers.asker().await, STATES).await;

@@ -232,9 +232,11 @@ questions and is never one itself.
   `"asked_again_alone": true` is a question answered by the reader alone
   after a part of it was lost, or when there was no room for its parts
   together. Of one that such a reader answered alone from the first,
-  `one_reader` says why in a word, as `"one_reader": "reads_little"`
-  ([the words](running.md#which-questions)). A reader without peers says
-  none of these.
+  `one_reader` says why in a word, as `"one_reader": "few_indexes"`
+  ([the words](running.md#which-questions)); and `indexes_to_ask` says of a
+  count that the dictionaries of the files' indexes alone tell how many
+  indexes it had to ask, in parts or not. A reader without peers says none
+  of these.
 
 The reader holds a whole answer in memory before it sends it, which is why
 there is a most to its rows.

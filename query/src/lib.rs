@@ -2471,9 +2471,11 @@ impl Engine {
     /// question is this reader's own, and nothing was asked of anybody:
     /// what it is tells so before any plan is made ([`shared::alone`]), it
     /// reads another table than one of the reader's, it is forecast to
-    /// read less than the reader's floor, no peer is at hand, or it is long
-    /// to plan ([`asking::PLANNED_BY_EACH`]). And where the plan of its part
-    /// has no place to cut, which the peers that were asked meanwhile find
+    /// read less than the reader's floor, it is a count that the
+    /// dictionaries of few indexes tell ([`asking::Asks::counting_from`]),
+    /// no peer is at hand, or it is long to plan
+    /// ([`asking::PLANNED_BY_EACH`]). And where the plan of its part has no
+    /// place to cut, which the peers that were asked meanwhile find
     /// of theirs, or is cut where the parts cost more than one reader's plan
     /// ([`shared::Cut::alone`]). A question that the table's list answers is
     /// answered by its whole plan here, and is not divided either
@@ -2544,8 +2546,13 @@ impl Engine {
             Ok(TreeNodeRecursion::Continue)
         })
         .map_err(Unanswered::of)?;
-        if table.bytes_within(&filters).await.map_err(Unanswered::of)? < asks.floor() {
+        let forecast = table.forecast(&filters, shared::counts_rows_alone(&arranged)).await.map_err(Unanswered::of)?;
+        question.asks_indexes(forecast.indexes);
+        if forecast.bytes < asks.floor() {
             return left_to_one(asking::OneReader::ReadsLittle);
+        }
+        if let Some(why) = forecast.indexes.and_then(|indexes| asks.counts_alone(indexes)) {
+            return left_to_one(why);
         }
         let peers = asks.at_hand();
         if peers.is_empty() {
@@ -3466,10 +3473,15 @@ impl Engine {
         if *alone {
             stats.insert("asked_again_alone".into(), json!(true));
         }
-        // Of a reader that has peers, why it answered a question alone.
+        // Of a reader that has peers, why it answered a question alone;
+        // and in either case how many indexes a count has to ask that is no
+        // work but that, which is what it is told by.
         let decided = question.as_ref().map(|question| question.decided()).unwrap_or_default();
         if let Some(why) = decided.one_reader {
             stats.insert("one_reader".into(), json!(why.name()));
+        }
+        if let Some(indexes) = decided.indexes {
+            stats.insert("indexes_to_ask".into(), json!(indexes));
         }
         // Whether the files of every table the question scanned came from
         // its file list: of a question that scanned none there is nothing

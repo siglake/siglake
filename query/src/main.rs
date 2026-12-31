@@ -686,6 +686,15 @@ enum Command {
         /// be asked in parts is.
         #[arg(long, default_value_t = 1024)]
         parts_from_mib: u64,
+        /// Files whose indexes a count has to ask, from which it is asked
+        /// of the peers in parts, where the dictionaries of those indexes
+        /// alone tell it: how many rows hold one word or one value, or lie
+        /// in whole minutes. One that has fewer to ask is answered by this
+        /// reader alone: up to as many as it asks at once, more readers get
+        /// the answers little sooner. As many as --lookups unless told. 0: such
+        /// a count goes by --parts-from-mib alone.
+        #[arg(long)]
+        parts_from_files: Option<usize>,
     },
     /// Run one query and print its reply.
     Sql {
@@ -841,7 +850,7 @@ fn main() -> Result<()> {
         }
     }
     match cli.command {
-        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow, spare_threads, unwell_at, peer_secret, parts_threads, parts_at_once, peer_requests_mib, parts_versions_mib, peers: asks_of, peers_name, peers_silent_seconds, parts_from_mib } => {
+        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow, spare_threads, unwell_at, peer_secret, parts_threads, parts_at_once, peer_requests_mib, parts_versions_mib, peers: asks_of, peers_name, peers_silent_seconds, parts_from_mib, parts_from_files } => {
             let mut limits = siglake_query::server::Limits {
                 question_bytes: max_question_bytes,
                 time: (max_seconds > 0.0).then(|| std::time::Duration::from_secs_f64(max_seconds)),
@@ -857,9 +866,10 @@ fn main() -> Result<()> {
             let peers_of_the_environment = std::env::var_os(siglake_query::shared::PEER_SECRET_ENV).filter(|named| !named.is_empty()).map(std::path::PathBuf::from);
             let peers = siglake_query::shared::Peers::named(peer_secret.as_deref(), peers_of_the_environment.as_deref())?;
             let silent = silent_told(peers_silent_seconds)?;
+            let from_files = counting_from(parts_from_files, common.lookups);
             let asks = match peers_name.as_deref() {
-                Some(name) => Some(asks_by_name(peers.as_deref(), name, parts_from_mib, silent)?),
-                None => asks_named(peers.as_deref(), &asks_of, parts_from_mib, silent)?,
+                Some(name) => Some(asks_by_name(peers.as_deref(), name, parts_from_mib, from_files, silent)?),
+                None => asks_named(peers.as_deref(), &asks_of, parts_from_mib, from_files, silent)?,
             };
             let held_to = siglake_query::server::limits_taken(held_to.as_deref(), std::env::var_os(siglake::limits::LIMITS_ENV).filter(|named| !named.is_empty()).map(std::path::PathBuf::from))?;
             if !no_program_read {
@@ -918,7 +928,11 @@ fn main() -> Result<()> {
                         Some(name) => format!("those that {name} answers, looked up every {} s", siglake_query::asking::LOOKED_UP_EVERY.as_secs()),
                         None => asks_of.join(", "),
                     };
-                    eprintln!("the reader asks its peers for parts of a question forecast to read {parts_from_mib} MiB or more: {asked}");
+                    let counts = match asks.counted_from() {
+                        0 => String::new(),
+                        from => format!(", and of a count that dictionaries alone tell where it has {from} indexes or more to ask"),
+                    };
+                    eprintln!("the reader asks its peers for parts of a question forecast to read {parts_from_mib} MiB or more{counts}: {asked}");
                     asks.looks_up();
                     engine.asks_parts(asks);
                 }
@@ -1026,17 +1040,27 @@ fn silent_told(seconds: f64) -> Result<Option<std::time::Duration>> {
     }
 }
 
+/// How many indexes a count has to ask, where their dictionaries alone tell
+/// it, for `serve` to ask its peers for parts of it: what it was told
+/// (`--parts-from-files`), and else as many as it asks at once (`--lookups`),
+/// since up to that many the answers come little sooner for being asked by
+/// more readers.
+fn counting_from(told: Option<usize>, lookups: usize) -> usize {
+    told.unwrap_or(lookups.max(1))
+}
+
 /// The readers `serve` asks for the parts of its questions, from what it
-/// was told: their addresses (`--peers`), the deployment's secret, and the
+/// was told: their addresses (`--peers`), the deployment's secret, the
 /// mebibytes a question is forecast to read from which it is asked in
-/// parts. None where no address was given. The readers it asks answer a
-/// part to a reader that shows it has the secret, and to no other: without it
-/// the addresses are no setting, and a reader that asked would be refused
-/// each time. A peer may give nothing of a part for as long as `silent`.
-fn asks_named(secret: Option<&siglake_query::shared::Peers>, named: &[String], from_mib: u64, silent: Option<std::time::Duration>) -> Result<Option<std::sync::Arc<siglake_query::asking::Asks>>> {
+/// parts, and the indexes a count has to ask from which it is. None where
+/// no address was given. The readers it asks answer a part to a reader that
+/// shows it has the secret, and to no other: without it the addresses are no
+/// setting, and a reader that asked would be refused each time. A peer may
+/// give nothing of a part for as long as `silent`.
+fn asks_named(secret: Option<&siglake_query::shared::Peers>, named: &[String], from_mib: u64, from_files: usize, silent: Option<std::time::Duration>) -> Result<Option<std::sync::Arc<siglake_query::asking::Asks>>> {
     match (secret, named.is_empty()) {
         (_, true) => Ok(None),
-        (Some(secret), false) => Ok(Some(std::sync::Arc::new(siglake_query::asking::Asks::named(named, secret, from_mib.saturating_mul(1 << 20))?.silent_for(silent)))),
+        (Some(secret), false) => Ok(Some(std::sync::Arc::new(siglake_query::asking::Asks::named(named, secret, from_mib.saturating_mul(1 << 20))?.counting_from(from_files).silent_for(silent)))),
         (None, false) => anyhow::bail!("--peers names readers that answer a part of a question only to one that shows it has the deployment's secret: give --peer-secret as well, or name its file in {}", siglake_query::shared::PEER_SECRET_ENV),
     }
 }
@@ -1045,9 +1069,9 @@ fn asks_named(secret: Option<&siglake_query::shared::Peers>, named: &[String], f
 /// told the name that answers them (`--peers-name`) in place of their
 /// addresses: as [`asks_named`], and refused without the secret as that
 /// is.
-fn asks_by_name(secret: Option<&siglake_query::shared::Peers>, name: &str, from_mib: u64, silent: Option<std::time::Duration>) -> Result<std::sync::Arc<siglake_query::asking::Asks>> {
+fn asks_by_name(secret: Option<&siglake_query::shared::Peers>, name: &str, from_mib: u64, from_files: usize, silent: Option<std::time::Duration>) -> Result<std::sync::Arc<siglake_query::asking::Asks>> {
     match secret {
-        Some(secret) => Ok(std::sync::Arc::new(siglake_query::asking::Asks::by_name(name, secret, from_mib.saturating_mul(1 << 20))?.silent_for(silent))),
+        Some(secret) => Ok(std::sync::Arc::new(siglake_query::asking::Asks::by_name(name, secret, from_mib.saturating_mul(1 << 20))?.counting_from(from_files).silent_for(silent))),
         None => anyhow::bail!("--peers-name names readers that answer a part of a question only to one that shows it has the deployment's secret: give --peer-secret as well, or name its file in {}", siglake_query::shared::PEER_SECRET_ENV),
     }
 }
@@ -1096,26 +1120,32 @@ mod tests {
     #[test]
     fn serve_asks_the_readers_it_is_told_of_and_none_without_the_secret() {
         let told = |flags: &[&str]| match Cli::try_parse_from(["siglake-query", "serve"].iter().chain(flags)).map_err(|err| err.to_string())?.command {
-            Command::Serve { peers, parts_from_mib, .. } => Ok::<_, String>((peers, parts_from_mib)),
+            Command::Serve { common, peers, parts_from_mib, parts_from_files, .. } => Ok::<_, String>((peers, parts_from_mib, counting_from(parts_from_files, common.lookups))),
             _ => Err("not the command that serves".to_string()),
         };
-        // Told nothing: it asks nobody, and would ask from a gibibyte.
-        assert_eq!(told(&[]), Ok((Vec::new(), 1024)));
-        let (named, from_mib) = told(&["--peers", "http://10.0.0.2:7280,http://10.0.0.3:7280", "--peers", "http://10.0.0.4:7280", "--parts-from-mib", "0"]).unwrap();
-        assert_eq!((named.len(), from_mib), (3, 0));
+        // Told nothing: it asks nobody, and would ask from a gibibyte, and for a count of dictionaries from
+        // as many indexes as it asks at once.
+        assert_eq!(told(&[]), Ok((Vec::new(), 1024, 256)));
+        // That number is the reader's own lookups at once, whatever they are, or what it is told: 0 is for
+        // every count. A reader told to ask none at once asks one, as its scans do.
+        for (flags, from_files) in [(&["--lookups", "64"][..], 64), (&["--lookups", "0"], 1), (&["--lookups", "64", "--parts-from-files", "300"], 300), (&["--parts-from-files", "0"], 0)] {
+            assert_eq!(told(flags).unwrap().2, from_files, "{flags:?}");
+        }
+        let (named, from_mib, from_files) = told(&["--peers", "http://10.0.0.2:7280,http://10.0.0.3:7280", "--peers", "http://10.0.0.4:7280", "--parts-from-mib", "0", "--parts-from-files", "300"]).unwrap();
+        assert_eq!((named.len(), from_mib, from_files), (3, 0, 300));
         let secret = siglake_query::shared::Peers::of(b"what the readers were all started with").unwrap();
         // With the secret they are the readers it asks; without an address it asks none.
-        assert!(asks_named(Some(&secret), &named, from_mib, None).unwrap().is_some());
-        assert!(asks_named(Some(&secret), &[], from_mib, None).unwrap().is_none() && asks_named(None, &[], from_mib, None).unwrap().is_none());
+        assert_eq!(asks_named(Some(&secret), &named, from_mib, from_files, None).unwrap().expect("readers to ask").counted_from(), 300);
+        assert!(asks_named(Some(&secret), &[], from_mib, from_files, None).unwrap().is_none() && asks_named(None, &[], from_mib, from_files, None).unwrap().is_none());
         // Addresses without the secret are refused, in words that say what is missing; and what is no address, in words that say which.
-        let refused = asks_named(None, &named, from_mib, None).unwrap_err().to_string();
+        let refused = asks_named(None, &named, from_mib, from_files, None).unwrap_err().to_string();
         assert!(refused.contains("--peer-secret") && refused.contains("SIGLAKE_PEER_SECRET_FILE"), "{refused}");
-        let refused = asks_named(Some(&secret), &["10.0.0.2:7280".to_string()], from_mib, None).unwrap_err().to_string();
+        let refused = asks_named(Some(&secret), &["10.0.0.2:7280".to_string()], from_mib, from_files, None).unwrap_err().to_string();
         assert!(refused.contains("a peer's address") && refused.contains("10.0.0.2:7280"), "{refused}");
         // And more readers than a question has parts for, with this one's own.
         let many: Vec<String> = (0..4096).map(|nth| format!("http://10.0.{}.{}:7280", nth / 256, nth % 256)).collect();
-        assert!(asks_named(Some(&secret), &many[..4095], from_mib, None).unwrap().is_some());
-        let refused = asks_named(Some(&secret), &many, from_mib, None).unwrap_err().to_string();
+        assert!(asks_named(Some(&secret), &many[..4095], from_mib, from_files, None).unwrap().is_some());
+        let refused = asks_named(Some(&secret), &many, from_mib, from_files, None).unwrap_err().to_string();
         assert!(refused.contains("4096 peers are named") && refused.contains("4096 parts at the most"), "{refused}");
     }
 
@@ -1134,14 +1164,14 @@ mod tests {
         // With the secret the name's readers are those it asks; without it the name is refused as
         // addresses are, in words that say what is missing.
         let secret = siglake_query::shared::Peers::of(b"what the readers were all started with").unwrap();
-        assert!(asks_by_name(Some(&secret), name, 1024, None).is_ok());
-        let refused = asks_by_name(None, name, 1024, None).unwrap_err().to_string();
+        assert_eq!(asks_by_name(Some(&secret), name, 1024, 300, None).unwrap().counted_from(), 300);
+        let refused = asks_by_name(None, name, 1024, 256, None).unwrap_err().to_string();
         assert!(refused.contains("--peers-name") && refused.contains("--peer-secret") && refused.contains("SIGLAKE_PEER_SECRET_FILE"), "{refused}");
         // A name is given as http: what is behind it is reached at its addresses, which no
         // certificate is for. And what is no address of a name is refused in words that say so.
-        let refused = asks_by_name(Some(&secret), "https://siglake-query-peers:7280", 1024, None).unwrap_err().to_string();
+        let refused = asks_by_name(Some(&secret), "https://siglake-query-peers:7280", 1024, 256, None).unwrap_err().to_string();
         assert!(refused.contains("http://name:port") && refused.contains("is sealed with what their secret makes"), "{refused}");
-        let refused = asks_by_name(Some(&secret), "siglake-query-peers:7280", 1024, None).unwrap_err().to_string();
+        let refused = asks_by_name(Some(&secret), "siglake-query-peers:7280", 1024, 256, None).unwrap_err().to_string();
         assert!(refused.contains("the peers' name") && refused.contains("siglake-query-peers:7280"), "{refused}");
     }
 

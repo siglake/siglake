@@ -1636,7 +1636,8 @@ For `siglake query`:
 | `--peers` | none | The other readers of the deployment by their addresses (`http://host:port`, with commas between them or the flag given again), not this reader's own: it asks them for parts of its questions. Needs the secret. Without this and `--peers-name` every question is the reader's own. |
 | `--peers-name` | none | In place of `--peers`, a name that answers the address of every reader (`http://name:port`), as a headless Service's does, for readers that are added and taken away. It is looked up every 5 seconds, and each address is asked which reader it is before it is asked for a part, so the name may answer this reader too. |
 | `--peers-silent-seconds` | 3 | How long a peer may give nothing of a part it was asked for before the part is lost and this reader runs it itself ([when a part does not come](#when-a-part-does-not-come)). A peer that is at work on a part says twice a second that it is there, however long the part takes. 1 at the least; 0: a peer is waited for as long as the question may take. |
-| `--parts-from-mib` | 1024 | Mebibytes a question is forecast to read, by the files of its table that its times do not leave out, from which it is asked of the peers in parts. One that reads less is this reader's own and costs no asking. 0: every question that can be asked in parts is. |
+| `--parts-from-mib` | 1024 | Mebibytes a question is forecast to read, by the files of its table that its times do not leave out, from which it is asked of the peers in parts. One that reads less is this reader's own and costs no asking. 0: every question that can be asked in parts is, but for the counts that `--parts-from-files` leaves to this reader. |
+| `--parts-from-files` | as many as `--lookups`, which is 256 unless told | Files whose indexes a count has to ask, from which it is asked of the peers in parts, where the dictionaries of those indexes alone tell it: how many rows hold one word or one value of a column, or lie in a stretch of whole minutes. One that has fewer to ask is this reader's own. A reader asks `--lookups` indexes at once: up to that many, more readers get the answers little sooner, and each has to be asked and to plan the question first. A lower number asks the peers for such counts of fewer files, a higher one keeps such counts of more files on one reader; no other question goes by it. The default comes from how many indexes one reader asks at once, and not from a measurement of where parts begin to gain ([which questions](#which-questions)). 0: such a count goes by `--parts-from-mib` alone, as every question did through 1.0.5. |
 
 ## Long questions beside short ones
 
@@ -2176,11 +2177,12 @@ siglake query --listen 0.0.0.0:7280 --peer-secret /etc/siglake/peer-secret \
 A question of one table, forecast to read `--parts-from-mib` or more (a
 gibibyte unless told) by the files its times do not leave out, while a
 peer is at hand. Below that a question is the asked reader's own and costs
-no asking. Above it, what is first done with the table's rows decides:
+no asking. Above it, what is first done with the table's rows decides, and
+of a count that reads no row, how many indexes it has to ask:
 
 | the question | |
 |---|---|
-| an aggregate: `count`, `sum`, one `count(distinct ...)` alone or beside `count(*)`, `approx_distinct`, `approx_percentile_cont`, with or without `group by` | In parts. Each reader works out the groups of its part, and only groups cross to the asked reader (`"cut": "states"`); where the indexes give the counts by value, those cross (`"cut": "counts"`). |
+| an aggregate: `count`, `sum`, one `count(distinct ...)` alone or beside `count(*)`, `approx_distinct`, `approx_percentile_cont`, with or without `group by` | In parts, but for the counts of the last row below. Each reader works out the groups of its part, and only groups cross to the asked reader (`"cut": "states"`); where the indexes give the counts by value, those cross (`"cut": "counts"`). |
 | an aggregate one of whose functions keeps the values it is given: two distinct counts, or one beside a mean (`count(distinct trace_id), avg(duration_ns)`); `median`, `array_agg`, `string_agg` | The asked reader's own. What a part hands on of a group is then a list as long as the group's rows, in one piece, and the asked reader would hold that of every part at once: asked in parts, such questions ended readers of 8 GiB that refuse them alone (507). |
 | a sort that keeps a few rows, by anything but the table's time: `order by duration_ns desc limit 20` | In parts. Each reader keeps the few of its part (`"cut": "sorted"`). |
 | the latest or the earliest few rows by the table's time; a few rows whichever come first (`limit` with no order) | The asked reader's own. It reads only the files that can hold them, or stops when it has them, where every part would find as many of its own. |
@@ -2189,6 +2191,44 @@ no asking. Above it, what is first done with the table's rows decides:
 | one that is long to plan: more than a tenth of a second, as a reader reckons it (`--max-planning-seconds`), as a key put together of 40 columns is | The asked reader's own: each reader would make a plan of the whole question for its part, and hold what that takes, which nothing counts. At this no reader was seen to hold more than 0.9 GiB for such a question, where one of a second had readers of 8 GiB hold up to all of it; that was measured of chains of `with`s before long chains of `and` and `or` came to be planned in halves, and not since. Since then 1,500 `not like`s are asked in parts, and 1,990 are not. No setting moves it. |
 | `explain` and `explain analyze` | The asked reader's own: they tell of its plan, as it would be without peers. |
 | one row of a whole table that its list of files answers: `select count(*) from acme.logs` | The asked reader's own, with no row read. |
+| `count(*)` with no group, where the dictionaries of the files' indexes alone tell it: of the rows that hold one word (`word_terms(body, 'refused')`) or one value of a column whose values the indexes hold, or of those that do not, where the question's time cuts through no file; and of a stretch of time alone that begins and ends with a minute, of a table whose indexes list their rows by the minute (`minutes` in `--index`) | The asked reader's own where it has fewer than `--parts-from-files` indexes to ask (256 unless told), and in parts from there on. A word or a value is asked of every file in the question's time. The time alone is asked of the files it cuts through: the others are counted from the table's list, and where it cuts through none the list is the answer. |
+
+A count of the last kind reads no row and no list of rows. Each index says
+one number, in a request or two, or in none where the reader has kept what
+holds it. A reader asks `--lookups` indexes at once, so of fewer files all
+are asked together, and more readers get the answers little sooner. Of more
+files some wait until others are answered, and that wait is what the peers
+take away. The default number comes from this alone, and where parts begin
+to gain was not measured: nothing was asked of eight readers that had
+between 46 and 585 files to ask. What was asked, of readers with
+`--keep-no-data`:
+
+| files to ask | what holds the numbers | one reader | eight readers |
+|---:|---|---:|---:|
+| 46 | kept by the readers | 1.3 to 1.4 ms | 3.8 to 4.1 ms |
+| 46 | asked of the store, the first time | 86 to 88 ms | 82 to 94 ms |
+| 674 | asked of the store, each time | 92 to 100 ms | 67 to 70 ms |
+
+Eight readers without `--keep-no-data` took 71 to 79 ms for the 46 files
+the first time, and no reader alone was asked beside them. So a count of
+few files that is asked for the first time may be some milliseconds later
+for this rule. A count that is kept waits for no request, and is a little
+later in parts however many files it has: of 700 small files, four readers
+on one machine took 3.5 to 3.7 ms and one reader there 2.5 ms.
+
+To find the number for your own store and readers, start one reader with
+`--parts-from-files 0` and one with a number above the count's
+`indexes_to_ask` (below), ask each the same count some ten times, and
+compare `elapsed_ms`. Where the first is sooner, the number is to be no
+higher than that `indexes_to_ask`; where the second is, it is to be above
+it. Ask the count as it is asked of your readers: the first time after a
+reader's start says what the store takes, and the later ones what is kept.
+
+Every other question is asked in parts as if this rule were not there: two
+words, words that follow one another, a value of an attribute, a word where
+the time cuts through a file, a time that ends within a minute. Those read
+lists of rows from the indexes, or rows of the files, and how much they
+read is not known before the indexes are asked.
 
 An answer says which it was. Its `stats` have `parts` where it was asked
 in parts ([what a reader says](#what-a-reader-says-of-it)), and `one_reader`
@@ -2198,14 +2238,17 @@ where a reader that has peers answered it alone, with why in a word:
 |---|---|
 | `kind` | it is of a kind that the table above leaves to one reader |
 | `long_to_plan` | it is long to plan |
-| `reads_little` | it is forecast to read less than `--parts-from-mib` |
+| `reads_little` | it is forecast to read less than `--parts-from-mib`, which is looked at before the indexes are counted |
+| `few_indexes` | dictionaries alone tell it, and it has fewer than `--parts-from-files` indexes to ask |
 | `list` | the table's list of files answers it |
 | `no_peer` | no peer was at hand |
 | `no_room` | there was no room for its parts together when they were planned |
 | `refused` | this reader could not plan its own part at the version of the table the parts were asked at |
 
-A question asked again of the reader alone says `asked_again_alone` and not
-this. A reader without peers says neither `parts` nor `one_reader`.
+Of a count that dictionaries alone tell, `indexes_to_ask` says how many
+indexes it had to ask, in parts or not. A question asked again of the reader
+alone says `asked_again_alone` and neither of the two. A reader without
+peers says none of these.
 
 ### A part
 
@@ -2478,7 +2521,7 @@ questions it was asked.
 An answer's `stats` say how its question was asked:
 `"parts": {"of": 4, "cut": "states", "run_here": 0, "summed": 3}` is four
 parts, cut at an aggregate's first step, none of which the asked reader
-ran in a peer's place. `"one_reader": "reads_little"` in its place is a
+ran in a peer's place. `"one_reader": "few_indexes"` in its place is a
 question the reader answered alone, and [why](#which-questions). Where
 there are `parts`, `planned` and `read_bytes`, and what the plan left
 to read of the table (`rows_to_read` and the others), are sums: the
@@ -2578,8 +2621,13 @@ release, a clock of another time, not reached).
   such a question from one of few groups. `--parts-from-mib` leaves more
   questions to one reader, these among them.
 - Every part plans the question and asks its indexes. A question that its
-  indexes answer in a few milliseconds gains nothing by it, which is what
-  `--parts-from-mib` is for.
+  indexes answer in a few milliseconds gains nothing by it, and is some
+  milliseconds later in parts. `--parts-from-files` keeps on one reader the
+  counts of few files that the dictionaries alone tell. The other questions
+  go by `--parts-from-mib` alone, which is of the bytes of files they may
+  read next to nothing of: the count of two words that seldom meet, or of a
+  rare word where the time cuts through a file, is asked in parts in every
+  table of more than a gibibyte.
 - Each reader paces its reads of a table by itself (`--store-mib-per-s`,
   1,200 MiB a second unless told), which suits one reader on a machine
   allowed 15 Gbit/s in bursts. Readers that share one machine share its
