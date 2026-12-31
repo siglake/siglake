@@ -5091,11 +5091,11 @@ the name", below, has what to do.) **Run that command before anything is
 restarted**, but not where the program that says the line was left running from
 before a new table was made in the old one's place on purpose: there it puts the
 old one back and leaves out every row of the new one. Where a table has more
-than one server, read "An earlier version" below before it: one of a release
-before 1.0.5 has to be killed first, and one of this release may say a line
-after it whose command is not to be run. A server names one table at a start,
-and the next is seen after it. `siglake_tables_set_back` counts the tables of a
-program that are so now.
+than one server, read "An earlier version" below before it: the last version can
+be a later one than the line has, one of a release before 1.0.5 has to be killed
+first, and one of this release may say a line after it whose command is not to
+be run. A server names one table at a start, and the next is seen after it.
+`siglake_tables_set_back` counts the tables of a program that are so now.
 
 That no program says a line does not mean that no table was put back: a program
 asks only when it next commits to the table or looks it over, and a second
@@ -5201,18 +5201,49 @@ What the line can say, and what to do:
   ("Another table under the name", below; it says this line only where it cannot
   tell that the table which the catalog names was made later). Otherwise, where
   nobody has run a command for this table since the database was put back (where
-  somebody has, see "A second server", next), first kill each server and
-  compactor of a release before 1.0.5, as is said below. Then **run the command
-  of the line at once, with the servers of this release at work, and start none
-  before it.** It is `siglake catalog point` here too. The programs that say the
-  line commit nothing on the version that the catalog names, and go on by
-  themselves within seconds after the command. (One can say once then that
-  `commit of metadata version … failed, and is tried again each half second`.
-  That was the try under way, and is no fault of the command.) What a server
-  takes meanwhile is in its log; one that has no log waits with its rows in
-  memory, also when it is told to stop: do not kill it before. A compactor finds
-  the later version by itself before it commits, where it has had it or the
-  table's list of files is still of it.
+  somebody has, see "With a lower version" and "A second server", below), first
+  kill each server and compactor of a release before 1.0.5, as is said below.
+  Then see which version was the last before the database was put back, as the
+  next paragraph says, and **run the command for that one at once, with the
+  servers of this release at work, and start none before it.** It is `siglake
+  catalog point` here too.
+
+  **The last version can be a later one than a line has.** Each program names
+  the one that it made or read last itself. Another can have made a later one
+  and say nothing yet: a server says the line only when it next commits to the
+  table or looks it over, and a program of a release before 1.0.5 never does.
+  The command does not say it either, so look before the first one. Where
+  several programs say the line, go by the one of the highest version. Then look
+  in the table's `metadata/` at the files `<N>-….metadata.json` that were stored
+  after the file in its command and before the database was put back (a listing
+  may show local time). Where some of them have a higher number than it, take
+  the one of those that was stored last, written as the line writes its own,
+  else the line's own. (What was stored after the database was put back is of a
+  program that has gone on from the earlier version: the first of it has a
+  number that was there already. A server that says the line stores none.)
+
+  **With a lower version the rows that were committed after it are out of the
+  table**, though they were acknowledged, and no log has them any more. The
+  command ends well all the same. The server that has the later version, if it
+  is of this release, says within a minute, or when it next commits, that the
+  one named `was made without version … that this program has`. The two can have
+  the same number by then, but the file in its command was stored before the
+  database was put back. Where `siglake catalog where <namespace.table>` still
+  prints the file of the first command, nothing was committed since: run the
+  command of that line right away. Otherwise no command has both, since this one
+  would take out in its turn what was committed since. Then stop that server and
+  start it again, which puts in what its log has, and have sent again what had
+  been committed after the lower version, as is said after step 6 below. Its
+  start says nothing of those rows.
+
+  The programs that say the line commit nothing on the version that the catalog
+  names, and go on by themselves within seconds after the command. (One can say
+  once then that `commit of metadata version … failed, and is tried again each
+  half second`. That was the try under way, and is no fault of the command.)
+  What a server takes meanwhile is in its log; one that has no log waits with
+  its rows in memory, also when it is told to stop: do not kill it before. A
+  compactor finds the later version by itself before it commits, where it has
+  had it or the table's list of files is still of it.
 
   **A second server of the same table may not have read the later version, and
   then commits rows on the earlier one** without a word. With the first such
@@ -5225,11 +5256,13 @@ What the line can say, and what to do:
   in neither the table nor the log. After the command one that has gone on from
   the earlier version commits nothing more, and says the line itself at its next
   commit. **Do not run the command that this line has**: it would take out of
-  the table what the others have committed since. After the first command stop
-  each server that had not said the line before it, and start it again. Where it
-  has rows in its log that are not in the table it ends with status 1 and says
-  how many, and its start puts them in. (With `--no-wal` one that has such rows
-  does not end then. It has to be killed, and by the code they are lost.)
+  the table what the others have committed since. (Where the file in it was
+  stored before the database was put back, see "With a lower version", above.)
+  After the first command stop each server that had not said the line before it,
+  and start it again. Where it has rows in its log that are not in the table it
+  ends with status 1 and says how many, and its start puts them in. (With
+  `--no-wal` one that has such rows does not end then. It has to be killed, and
+  by the code they are lost.)
 
   **A server or a compactor of a release before 1.0.5 never says the line.**
   Kill it (SIGKILL) before the command, and keep whatever starts it again from
@@ -5251,17 +5284,18 @@ What the line can say, and what to do:
   **In Kubernetes** a killed server is started again in its pod within seconds,
   and a pod that is deleted or scaled away is told to stop first, and then
   commits what its log holds. So where all the table's programs are of this
-  release, kill and delete none before the command: run it at once, and then
-  start every pod of the table again, those of the compactor and the readers
-  too. Where one is of a release before 1.0.5, or a server commits so often that
-  the command changes nothing each time, take all of them down for it. Keep the
-  database from the pods, scale the servers and the compactor to 0 (the
-  autoscaler leaves a set alone that is at 0), and wait until no pod of them is
-  left: with the database away none can commit, and one that waits for it is
-  killed when its grace is over. Give the database back, run the command, and
-  scale them up again, the servers to as many as there were: a pod's log is read
-  when that pod is started again. (This paragraph is by the code, the manifests
-  and what Kubernetes says of itself: it was not tried with pods.)
+  release, kill and delete none before the command: see which version was the
+  last, as above, run the command for it at once, and then start every pod of
+  the table again, those of the compactor and the readers too. Where one is of a
+  release before 1.0.5, or a server commits so often that the command changes
+  nothing each time, take all of them down for it. Keep the database from the
+  pods, scale the servers and the compactor to 0 (the autoscaler leaves a set
+  alone that is at 0), and wait until no pod of them is left: with the database
+  away none can commit, and one that waits for it is killed when its grace is
+  over. Give the database back, run the command for the last version, and scale
+  them up again, the servers to as many as there were: a pod's log is read when
+  that pod is started again. (This paragraph is by the code, the manifests and
+  what Kubernetes says of itself: it was not tried with pods.)
 
   The command takes the table to the version that it names. What another program
   has committed since to the one that the catalog names now is then out of the
@@ -5276,8 +5310,8 @@ What the line can say, and what to do:
   changes that for ten to twenty minutes. Where such rows are to be sent again,
   the time for it is between the stop and the start of that server: delete the
   directory `seen` in its log directory then (`<wal-dir>/seen`, or
-  `<wal-dir>/tables/<namespace.table>/seen`). Those are the requests that a
-  second server took from shortly before the database was put back until the
+  `<wal-dir>/tables/<namespace.table>/seen`). Of a second server those are the
+  requests that it took from shortly before the database was put back until the
   command, but for what its log still held: that it knows after its start, and
   does not take twice. Two other ways, and what would be in the table twice, are
   said after step 6 below.
@@ -5491,9 +5525,17 @@ that one row. The same, but killed and started again before the command: 17 of
 where it had committed nothing since the table was put back, that start was
 refused, and all 20 were there.
 
-Not tried: pods, a second server without a log, a compactor beside a table that
-1.0.4 had made anew, a place where a third table had lain before, a table in a
-bucket, and a database that was in truth restored or failed over.
+Two servers that had each committed a later version, one after the other, were
+tried in three ways. With the command for the lower of the two versions 15 of 18
+acknowledged rows were in the table at the end, and the three of the higher one
+were in no log. With the command for the higher one all 18 were there, and both
+servers went on by themselves. So it was too where the server that had made the
+higher one had said nothing, and its file was found by the look at `metadata/`.
+
+Not tried: pods, more than two servers, a second server without a log or of
+1.0.4 beside a table that was put back, a compactor beside a table that 1.0.4
+had made anew, a place where a third table had lain before, a table in a bucket,
+and a database that was in truth restored or failed over.
 
 ### By hand, and where a release before 1.0.5 was at work
 
