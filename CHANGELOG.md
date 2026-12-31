@@ -419,7 +419,7 @@
   it to end. It takes the first line as the token now and waits for no more,
   and a line longer than 64 KiB is refused, as a token file that long is:
   before, the first 64 KiB of the line were taken as the token. What stands
-  after the first line is not used, but as much as 8 KiB of it is still taken
+  after the first line is not used, but up to 8 KiB of it may still be taken
   from the input with the line, and a program that reads the same input after
   the client does not get that part.
 

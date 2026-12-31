@@ -105,10 +105,12 @@ The token, where the reader wants one (`--tokens`), the first of these:
    whatever case, `:443` and `:80` said or not) and its path is, to the
    letter: behind one gateway `/teama` and `/TeamA` may be two readers
 
-`--token-stdin` reads the first line of standard input. At a terminal it
-asks (`Token: `) and does not show what is typed, and the terminal is put
-back as it was also when the command is interrupted there. A token file is
-read as far as 64 KiB, as standard input is, and a longer one is refused.
+`--token-stdin` reads the first line of standard input. What stands after
+it is not used, and up to 8 KiB of it may be taken from the input with it:
+give another program an input of its own. At a terminal it asks (`Token: `)
+and does not show what is typed, and the terminal is put back as it was also
+when the command is interrupted there. A token file is read as far as
+64 KiB, as that line is, and a longer one is refused.
 **Who else may read a token file is not looked at**: a secret mounted into
 a container is often readable by everyone in it by design, and the file is
 its keeper's to guard. (The profiles file, which the client writes, is
