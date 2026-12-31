@@ -2812,6 +2812,11 @@ waiting, and Kubernetes does not take a reader out for one asker's question.
   old one is counted here too, and its line says that the catalog `names another
   table under the name`. Put an alert on the first: what to do is under [When
   the catalog's database is put back](#when-the-catalogs-database-is-put-back).
+  Both count only a table that the program has open: a server of several tables
+  that finds it so as it opens the table for a request, as after a start,
+  answers requests for it 503 and says `the table … is not opened, and requests
+  for it are answered 503: the catalog at … names version … of the table …, and
+  version … was made`.
 - **A catalog that no longer has a table**: a server at work ends with status 1,
   with all its tables, at its next commit to that one (`commit failed: the
   catalog at … no longer has the table …`), and a server's start is refused
