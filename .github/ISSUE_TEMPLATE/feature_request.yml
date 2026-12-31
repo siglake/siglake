@@ -1,0 +1,46 @@
+name: Feature request
+description: Suggest an enhancement or new capability for Siglake
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion. Please check [existing issues](https://github.com/siglake/siglake/issues) first, and **remove credentials, tokens and secrets from any example you paste.**
+        For a substantial feature or change of design, discussing it here before opening a pull request helps align on scope.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - ingest
+        - compaction
+        - query (the reader)
+        - client (CLI and MCP)
+        - deploy
+        - docs
+        - other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What is missing or hard to do today, and who is affected.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: What you would like to add or change, including any CLI, API, or SQL impact if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or workarounds
+      description: Optional. Anything you tried or use today instead.
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Optional. Links, sample queries, configs, or related issues.
