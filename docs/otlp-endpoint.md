@@ -53,9 +53,10 @@ another, as compressed files put end to end are: what it holds is what all
 of them hold, one after another, which as protobuf is one request of all
 their rows. (The log keeps such a body as one member, compressed by the
 server.) A body with bytes after its last member that are no member, a new
-line among them, is refused: with 400, or with 413 where the last four
-bytes, which in a gzip body say how long it is decompressed, say more than
-`--max-decompressed-mb`.
+line among them, is refused with 400, as is a body that is not compressed
+as its encoding says or is cut short. A body is refused with 413 for its
+length decompressed only where what decompresses of it comes to more than
+may be taken.
 
 A sender that can compress should. A request its sender compressed goes
 into the write-ahead log as it arrived; one sent plain is compressed for

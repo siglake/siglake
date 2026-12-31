@@ -6849,10 +6849,11 @@ mod tests {
         let framed = |message: &[u8]| Bytes::from([&[1][..], &(message.len() as u32).to_be_bytes(), message].concat());
         let grpc = |message: &[u8]| rt.block_on(posted(&shard, true, Signal::Logs.routes().1, &[("content-type", "application/grpc"), ("te", "trailers"), ("grpc-encoding", "gzip")], framed(message))).3;
         assert_eq!(grpc(&two).as_deref(), Some("0"));
-        // What is no member after one, and after two; and bytes that say, as
-        // a member's last four do, that it is more than a request may be.
+        // What is no member after one, and after two; bytes that say, as a
+        // member's last four do, that it is more than a request may be
+        // among them.
         for after in [&b"\n"[..], b"\r\n", &[0; 600], b"\xff\xff\xff\x7f"] {
-            let refused = if after.ends_with(b"\x7f") { StatusCode::PAYLOAD_TOO_LARGE } else { StatusCode::BAD_REQUEST };
+            let refused = StatusCode::BAD_REQUEST;
             assert_eq!((sent(&[&zip(&logs(2)), after].concat()), sent(&[&two, after].concat())), (refused, refused), "{after:?}");
             assert_ne!(grpc(&[&two, after].concat()).as_deref(), Some("0"), "{after:?}");
         }

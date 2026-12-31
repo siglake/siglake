@@ -1,5 +1,12 @@
 [
   {
+    "name": "a-gzip-body-is-too-large-by-its-last-four-bytes",
+    "file": "src/wire.rs",
+    "by": "core: what_does_not_decompress_is_not_said_to_be_too_large",
+    "old": "                return gunzip_members(&body, limit, Members::Every, &mut 0);",
+    "new": "                return Err(InflateError::TooLarge);"
+  },
+  {
     "name": "a-command-that-failed-is-said-to-have-passed",
     "file": "scripts/in_time.py",
     "by": "run: scripts/in_time_check.py",
