@@ -396,6 +396,22 @@
   which can be a moment before the database finds them. They asked once more,
   at once, and a server of one table could end its start; started again it went
   through. They ask again after a pause now.
+- **A reader reads a file's footer with what it says of the plain columns
+  that come after nested ones.** A footer is read without what it says of
+  the values of columns no question is narrowed by, and the reader that
+  chose the columns took a list of structs for one Parquet column where it
+  is several, so that the plain columns after one were looked for in the
+  wrong place. In a table of traces a footer was so read without the least
+  and greatest values of `dropped_events_count` and `dropped_links_count`,
+  and in a table of metrics without those of `resource_schema_url`,
+  `scope_schema_url`, `scope_name` and `scope_version`: a question that
+  compares one of them with a value was not told by them which row groups
+  and pages its rows are not in, and read that column there to find out.
+  The values of four columns within `events`, and of eleven within the
+  lists of a table of metrics, were read and kept for nothing: no question
+  is narrowed by those. No answer was wrong, and a table of logs was read
+  as it should be. So in every release since 1.0.0, by the code: what it
+  cost a question has not been measured.
 
 ### Not in it yet
 
