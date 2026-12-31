@@ -50,26 +50,48 @@ use parquet::file::metadata::{ColumnChunkMask, KeyValue, PageIndexPolicy, Parque
 const FOOTER_SHARE: u64 = 384;
 const FOOTER_MAX: u64 = 8 << 20;
 
+/// How many Parquet leaf columns `data_type` flattens into.
+fn field_leaves(data_type: &DataType) -> usize {
+    match data_type {
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::Map(field, _)
+        | DataType::RunEndEncoded(_, field) => field_leaves(field.data_type()),
+        DataType::Struct(fields) => fields.iter().map(|field| field_leaves(field.data_type())).sum(),
+        DataType::Dictionary(_, value) => field_leaves(value),
+        _ => 1,
+    }
+}
+
+/// Whether `data_type` holds binary bytes whose min/max bounds are not kept.
+fn is_bytes(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::FixedSizeBinary(_) | DataType::Binary | DataType::LargeBinary | DataType::BinaryView => true,
+        DataType::Dictionary(_, value) => is_bytes(value),
+        DataType::RunEndEncoded(_, field) => is_bytes(field.data_type()),
+        _ => false,
+    }
+}
+
 /// The leaf columns of a table with `schema` that a footer is read with all
 /// it says of: the columns whose least and greatest value in a row group or
 /// a page can tell a question that its rows are not there. That is every
-/// column but `text`, which the index covers, the ids, and the keys and
-/// values of the maps: of those a footer says where their pages are and no
-/// more. The schema is of plain columns and maps of strings; were it not,
-/// a column would be read with more or less than it needs, never wrongly.
+/// plain column but `text`, which the index covers, the ids, and nested
+/// columns (`Map`, `List`, `Struct`): of those a footer says where their
+/// pages are and no more. Were a file's schema to differ, a column would be
+/// read with more or less than it needs, never wrongly.
 pub fn narrowing_leaves(schema: &Schema, text: &str) -> Vec<usize> {
     let mut leaves = Vec::new();
     let mut leaf = 0;
     for field in schema.fields() {
-        match field.data_type() {
-            DataType::Map(..) => leaf += 2,
-            DataType::FixedSizeBinary(_) | DataType::Binary | DataType::LargeBinary => leaf += 1,
-            _ if field.name() == text => leaf += 1,
-            _ => {
-                leaves.push(leaf);
-                leaf += 1;
-            }
+        let count = field_leaves(field.data_type());
+        if !field.data_type().is_nested() && !is_bytes(field.data_type()) && field.name() != text {
+            leaves.push(leaf);
         }
+        leaf += count;
     }
     leaves
 }
@@ -2252,6 +2274,185 @@ mod tests {
         assert_eq!((whole.held().0, whole.packed().0), (1, 0));
         drop(whole.hold_packed(|_| true));
         assert!(whole.asked().is_empty());
+    }
+
+    #[test]
+    fn narrowing_leaves_matches_parquet_leaf_positions_across_shapes() {
+        use arrow::datatypes::Field;
+        use parquet::arrow::ArrowSchemaConverter;
+        use siglake::batch::Shape;
+
+        let leaf_names = |schema: &Schema| -> Vec<Vec<String>> {
+            ArrowSchemaConverter::new()
+                .convert(schema)
+                .unwrap()
+                .columns()
+                .iter()
+                .map(|col| col.path().parts().to_vec())
+                .collect()
+        };
+
+        for shape in [Shape::Otel, Shape::Traces, Shape::Metrics] {
+            let schema = shape.schema();
+            let text = shape.text_column().0;
+            let leaves = narrowing_leaves(&schema, text);
+            let paths = leaf_names(&schema);
+            let expected: Vec<usize> = schema
+                .fields()
+                .iter()
+                .filter(|f| !f.data_type().is_nested() && !is_bytes(f.data_type()) && f.name() != text)
+                .map(|f| paths.iter().position(|path| path.as_slice() == [f.name().as_str()]).unwrap())
+                .collect();
+            assert_eq!(leaves, expected, "shape {shape:?}");
+
+            let kept_names: HashSet<&str> = leaves.iter().map(|&at| paths[at][0].as_str()).collect();
+            assert!(!kept_names.contains(text), "shape {shape:?} should skip text column {text}");
+            match shape {
+                Shape::Traces => {
+                    for name in [siglake::spans::col::DROPPED_EVENTS_COUNT, siglake::spans::col::DROPPED_LINKS_COUNT, siglake::spans::col::DURATION_NS, siglake::batch::col::SERVICE_NAME, siglake::batch::col::SCOPE_NAME] {
+                        assert!(kept_names.contains(name), "traces missing {name}");
+                    }
+                    for name in [siglake::spans::col::EVENTS, siglake::spans::col::LINKS, siglake::batch::col::TRACE_ID, siglake::batch::col::SPAN_ID, siglake::spans::col::PARENT_SPAN_ID] {
+                        assert!(!kept_names.contains(name), "traces kept {name}");
+                    }
+                }
+                Shape::Metrics => {
+                    for name in [
+                        siglake::batch::col::SERVICE_NAME,
+                        siglake::batch::col::RESOURCE_SCHEMA_URL,
+                        siglake::batch::col::SCOPE_SCHEMA_URL,
+                        siglake::batch::col::SCOPE_NAME,
+                        siglake::batch::col::SCOPE_VERSION,
+                        siglake::points::col::VALUE_DOUBLE,
+                        siglake::points::col::IS_MONOTONIC,
+                    ] {
+                        assert!(kept_names.contains(name), "metrics missing {name}");
+                    }
+                    for name in [
+                        siglake::points::col::EXEMPLARS,
+                        siglake::points::col::EXPLICIT_BOUNDS,
+                        siglake::points::col::BUCKET_COUNTS,
+                        siglake::points::col::QUANTILES,
+                    ] {
+                        assert!(!kept_names.contains(name), "metrics kept {name}");
+                    }
+                }
+                Shape::Otel => {}
+            }
+        }
+
+        // General nested Arrow types: LargeList, FixedSizeList, Struct, Dictionary, RunEndEncoded.
+        let nested_struct = DataType::Struct(
+            vec![
+                Field::new("a", DataType::Int32, false),
+                Field::new("b", DataType::Utf8, true),
+                Field::new(
+                    "m",
+                    DataType::Map(
+                        Arc::new(Field::new(
+                            "key_value",
+                            DataType::Struct(vec![Field::new("key", DataType::Utf8, false), Field::new("value", DataType::Utf8, true)].into()),
+                            false,
+                        )),
+                        false,
+                    ),
+                    false,
+                ),
+            ]
+            .into(),
+        );
+        let synthetic = Schema::new(vec![
+            Field::new("text_col", DataType::Utf8, false),
+            Field::new("large_list", DataType::LargeList(Arc::new(Field::new("item", nested_struct.clone(), true))), true),
+            Field::new("fixed_list", DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Int64, false)), 2), false),
+            Field::new("dict_scalar", DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int32)), false),
+            Field::new("dict_bytes", DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Binary)), false),
+            Field::new("dict_struct", DataType::Dictionary(Box::new(DataType::Int32), Box::new(nested_struct)), false),
+            Field::new("ree_text", DataType::RunEndEncoded(Arc::new(Field::new("run_ends", DataType::Int32, false)), Arc::new(Field::new("values", DataType::Utf8, true))), true),
+            Field::new("trailing_metric", DataType::Float64, false),
+        ]);
+        let paths = leaf_names(&synthetic);
+        let leaves = narrowing_leaves(&synthetic, "text_col");
+        let expected: Vec<usize> = ["dict_scalar", "ree_text", "trailing_metric"]
+            .into_iter()
+            .map(|name| paths.iter().position(|path| path.as_slice() == [name]).unwrap())
+            .collect();
+        assert_eq!(leaves, expected);
+    }
+
+    #[tokio::test]
+    async fn compacted_footers_preserve_stats_after_nested_lists_for_traces_and_metrics() {
+        use siglake::batch::Shape;
+        use siglake::parquet_out::{encode, writer_properties, ParquetOptions};
+
+        let opts = ParquetOptions { row_group_rows: 500, page_rows: 100, ..ParquetOptions::default() };
+        for (shape, batch, expected_kept) in [
+            (
+                Shape::Traces,
+                siglake::spangen::generated(2_000, 3),
+                vec![
+                    siglake::spans::col::DROPPED_EVENTS_COUNT,
+                    siglake::spans::col::DROPPED_LINKS_COUNT,
+                    siglake::batch::col::SERVICE_NAME,
+                    siglake::batch::col::SCOPE_NAME,
+                ],
+            ),
+            (
+                Shape::Metrics,
+                siglake::pointgen::generated(2_000, 3).0,
+                vec![
+                    siglake::batch::col::SERVICE_NAME,
+                    siglake::batch::col::RESOURCE_SCHEMA_URL,
+                    siglake::batch::col::SCOPE_SCHEMA_URL,
+                    siglake::batch::col::SCOPE_NAME,
+                    siglake::batch::col::SCOPE_VERSION,
+                ],
+            ),
+        ] {
+            let schema = shape.schema();
+            let text = shape.text_column().0;
+            let leaves = narrowing_leaves(&schema, text);
+            let props = writer_properties(&opts, shape).unwrap();
+            let encoded = encode(&batch, &props, 0, Vec::new()).unwrap();
+            let store = InMemory::new();
+            let path = Path::from(format!("data/{shape}.parquet"));
+            let size = encoded.bytes.len() as u64;
+            store.put(&path, PutPayload::from(encoded.bytes)).await.unwrap();
+
+            let whole = Footers::new(1 << 10).get(&store, &path, size).await.unwrap();
+            let compact = Footers::new(1 << 10).compact(leaves.clone()).get(&store, &path, size).await.unwrap();
+            let file_cols = compact.file_metadata().schema_descr().columns();
+            let kept_set: HashSet<usize> = leaves.iter().copied().collect();
+
+            let mut stripped_nested = 0usize;
+            for (leaf, col) in file_cols.iter().enumerate() {
+                let path_parts = col.path().parts();
+                let top = path_parts[0].as_str();
+                if kept_set.contains(&leaf) {
+                    assert_eq!(compact.row_group(0).column(leaf).statistics(), whole.row_group(0).column(leaf).statistics(), "{shape}: {path_parts:?}");
+                    assert_eq!(
+                        compact.page_index().unwrap().column_index(0, leaf),
+                        whole.page_index().unwrap().column_index(0, leaf),
+                        "{shape}: {path_parts:?}"
+                    );
+                } else {
+                    assert!(compact.row_group(0).column(leaf).statistics().is_none(), "{shape}: {path_parts:?} unexpectedly kept chunk stats");
+                    assert!(compact.page_index().unwrap().column_index(0, leaf).is_none(), "{shape}: {path_parts:?} unexpectedly kept column index");
+                }
+                if top == siglake::spans::col::EVENTS || top == siglake::spans::col::LINKS || top == siglake::points::col::EXEMPLARS || top == text {
+                    assert!(!kept_set.contains(&leaf), "{shape}: {path_parts:?} should not be in narrowing_leaves");
+                    if top != text && (0..whole.num_row_groups()).any(|rg| whole.row_group(rg).column(leaf).statistics().is_some()) {
+                        stripped_nested += 1;
+                    }
+                }
+            }
+            assert!(stripped_nested > 0, "{shape}: expected nested list leaves to have stats before compaction");
+            for name in expected_kept {
+                let leaf = file_cols.iter().position(|col| col.path().parts() == [name]).unwrap();
+                assert!(compact.row_group(0).column(leaf).statistics().is_some(), "{shape}: {name} missing row-group statistics");
+                assert!(compact.page_index().unwrap().column_index(0, leaf).is_some(), "{shape}: {name} missing column index");
+            }
+        }
     }
 
     /// The room a row group that waited is given: one left waiting fails
