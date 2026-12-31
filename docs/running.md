@@ -5226,10 +5226,12 @@ What the line can say, and what to do:
   table**, though they were acknowledged, and no log has them any more. The
   command ends well all the same. The server that has the later version, if it
   is of this release, goes on saying its line each minute, or says it when it
-  next commits. Once something was committed since, that line says of the
-  version named that it `was made without version … that this program has`. The
-  two can have the same number then, but the file in its command was stored
-  before the database was put back. Where `siglake catalog where
+  next commits. Once something was committed since, the version that this line
+  names has a higher number than the one of the first command. The line still
+  says `and this program has version …` then, and only from the number of its
+  own version on that the one named `was made without version … that this
+  program has`. The two can have the same number, but the file in its command
+  was stored before the database was put back. Where `siglake catalog where
   <namespace.table>` still prints the file of the first command, nothing was
   committed since: run the command of that line right away. Otherwise no command
   has both, since this one would take out in its turn what was committed since.
