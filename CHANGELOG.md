@@ -416,9 +416,12 @@
 - **A token from standard input is read to the end of its first line, and no
   longer.** `--token-stdin` read the whole of standard input, up to 64 KiB, and
   so a caller that wrote a token's line and kept standard input open waited for
-  it to end. It reads the first line now and no more, and a line longer than
-  64 KiB is refused, as a token file that long is: before, the first 64 KiB of
-  the line were taken as the token.
+  it to end. It takes the first line as the token now and waits for no more,
+  and a line longer than 64 KiB is refused, as a token file that long is:
+  before, the first 64 KiB of the line were taken as the token. What stands
+  after the first line is not used, but as much as 8 KiB of it is still taken
+  from the input with the line, and a program that reads the same input after
+  the client does not get that part.
 
 ### Not in it yet
 
