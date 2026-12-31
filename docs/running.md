@@ -5225,16 +5225,17 @@ What the line can say, and what to do:
   **With a lower version the rows that were committed after it are out of the
   table**, though they were acknowledged, and no log has them any more. The
   command ends well all the same. The server that has the later version, if it
-  is of this release, says within a minute, or when it next commits, that the
-  one named `was made without version … that this program has`. The two can have
-  the same number by then, but the file in its command was stored before the
-  database was put back. Where `siglake catalog where <namespace.table>` still
-  prints the file of the first command, nothing was committed since: run the
-  command of that line right away. Otherwise no command has both, since this one
-  would take out in its turn what was committed since. Then stop that server and
-  start it again, which puts in what its log has, and have sent again what had
-  been committed after the lower version, as is said after step 6 below. Its
-  start says nothing of those rows.
+  is of this release, goes on saying its line each minute, or says it when it
+  next commits. Once something was committed since, that line says of the
+  version named that it `was made without version … that this program has`. The
+  two can have the same number then, but the file in its command was stored
+  before the database was put back. Where `siglake catalog where
+  <namespace.table>` still prints the file of the first command, nothing was
+  committed since: run the command of that line right away. Otherwise no command
+  has both, since this one would take out in its turn what was committed since.
+  Then stop that server and start it again, which puts in what its log has, and
+  have sent again what had been committed after the lower version, as is said
+  after step 6 below. Its start says nothing of those rows.
 
   The programs that say the line commit nothing on the version that the catalog
   names, and go on by themselves within seconds after the command. (One can say
