@@ -5541,5 +5541,23 @@
     "by": "reader: a_table_let_go_of_is_not_measured_again",
     "old": "tables.iter().filter(|one| there.placed.contains_key(&(Arc::as_ptr(&one.table) as usize))).collect()",
     "new": "tables.iter().filter(|one| true || there.placed.contains_key(&(Arc::as_ptr(&one.table) as usize))).collect()"
+  },
+  {
+    "name": "a-token-from-standard-input-is-read-whole",
+    "file": "client/src/config.rs",
+    "by": "client: a_token_line_is_the_first_line_and_read_no_further",
+    "old": "input.take(MOST_TOKEN + 1).read_line(&mut line)",
+    "new": "input.take(MOST_TOKEN + 1).read_to_string(&mut line)"
+  },
+  {
+    "name": "a-token-line-longer-than-a-token-may-be-is-taken-cut-short",
+    "file": "client/src/config.rs",
+    "by": "client: a_token_line_longer_than_a_token_may_be_is_refused",
+    "old": [
+      "    if line.len() as u64 > MOST_TOKEN {",
+      "        return Err(Failure::config(format!(\"the token from {from} is longer than {MOST_TOKEN} bytes: it is to hold a token and nothing else\")));",
+      "    }"
+    ],
+    "new": ""
   }
 ]

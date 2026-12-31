@@ -413,6 +413,13 @@
   as it should be. So in every release since 1.0.0, by the code: what it
   cost a question has not been measured.
 
+- **A token from standard input is read to the end of its first line, and no
+  longer.** `--token-stdin` read the whole of standard input, up to 64 KiB, and
+  so a caller that wrote a token's line and kept standard input open waited for
+  it to end. It reads the first line now and no more, and a line longer than
+  64 KiB is refused, as a token file that long is: before, the first 64 KiB of
+  the line were taken as the token.
+
 ### Not in it yet
 
 - **A second server that has not read a table's later version commits its rows
