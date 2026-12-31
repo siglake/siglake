@@ -28,13 +28,13 @@ by its path and counted its rows and their attributes as DuckDB did.
 
 A release on its defaults, as its page on GitHub holds its programs, on
 one machine of 16 arm64 vCPU writing to S3 in the same region. The logs are
-release 1.0.3's, the traces and the metrics release 1.0.1's:
+release 1.0.4's, the traces and the metrics release 1.0.1's:
 
 | | release, day | ingest, until every row is in the table | ingest, until nothing is left to merge | stored, data and index together | questions: cold / warm / fully cached |
 |---|---|---|---|---|---|
-| Hippodrome logs, 1 billion rows | 1.0.3, 27 December | 5.43M rows/s (2,227 MiB/s of OTLP) | 4.65M rows/s (1,906 MiB/s) | 33.7 bytes a row | 126.4 / 61.0 / 16.0 ms |
-| hard 90-day log corpus, 1 billion rows | 1.0.3, 27 December | 2.79M rows/s (2,190 MiB/s) | 2.53M rows/s (1,982 MiB/s) | 61.5 bytes a row | 119.8 / 25.4 / 6.4 ms |
-| the same corpus, 10 billion rows | 1.0.3, 27 December | 2.81M rows/s (2,207 MiB/s) | 1.59M rows/s (1,246 MiB/s) | 60.3 bytes a row | 212.8 / 89.2 / 11.9 ms |
+| Hippodrome logs, 1 billion rows | 1.0.4, 30 December | 5.36M rows/s (2,198 MiB/s of OTLP) | 4.60M rows/s (1,884 MiB/s) | 33.7 bytes a row | 131.8 / 62.0 / 16.8 ms |
+| hard 90-day log corpus, 1 billion rows | 1.0.4, 30 December | 2.81M rows/s (2,207 MiB/s) | 2.57M rows/s (2,020 MiB/s) | 61.5 bytes a row | 110.9 / 26.6 / 6.3 ms |
+| the same corpus, 10 billion rows | 1.0.4, 30 December | 2.70M rows/s (2,118 MiB/s) | 2.51M rows/s (1,971 MiB/s) | 60.3 bytes a row | 218.1 / 90.6 / 12.4 ms |
 | agent traces, 2.0 million spans | 1.0.1, 20 December | 73,611 spans/s (4,557 MiB/s) | 10,532 spans/s (652 MiB/s) | 7,291 bytes a span | 517.7 / none / 131.1 ms |
 | agent traces, 16.2 million spans | 1.0.1, 20 December | 88,533 spans/s (5,453 MiB/s) | 8,087 spans/s (498 MiB/s) | 7,289 bytes a span | 899.1 / none / 226.4 ms, 17 of 20 questions |
 | metrics, 1 billion points over 7 days | 1.0.1, 20 December | 6.74M points/s (2,062 MiB/s) | 5.59M points/s (1,709 MiB/s) | 22.6 bytes a point | 494.9 / none / 202.5 ms, 17 of 18 questions |
@@ -42,15 +42,30 @@ release 1.0.3's, the traces and the metrics release 1.0.1's:
 
 The OTLP requests of every load had been made before it began, those of
 the logs by `siglake prep` from the benchmark's Parquet files, and making
-them is in none of the ingest rates. Of the 215.0 s until nothing was left
+them is in none of the ingest rates. Of the 217.5 s until nothing was left
 to merge of Hippodrome's logs, 30.0 are the wait of a server for a quiet
-table before its last merge; every row was in the table after 184.0. The
-ten billion rows were all in the table after 3,556 s and nothing was left
-to merge after 6,297: in 1.0.2 and 1.0.3 a server's folds of late rows into
-their days share a room on its scratch disk, 8 GiB at the most unless told,
-and this table's are so large that they were made one at a time, but for a
-smaller one near the end that was made beside another. Release 1.0.1 left this
-table at rest at 2.28M rows/s (1,785 MiB/s).
+table before its last merge; every row was in the table after 186.5. Both
+are later than release 1.0.3's, of 27 December: 215.0 and 184.0.
+
+The ten billion rows were all in the table after 3,704 s, later than
+release 1.0.3's 3,556, and nothing was left to merge after 3,981, where
+that release took 6,297. Since 1.0.4 a server catches up with its merges of
+old files and its folds of late rows into their days once 500,000,000 rows
+wait for them, and takes rows more slowly while it does; and in a process
+with more than 16 GiB of memory the folds have more of a large scratch disk
+at one time, up to 32 GiB unless told, where they had 8. How the gain, and
+the cost in rows a second, divide between the two was not measured.
+
+Beside release 1.0.3's, the questions took longer cold on Hippodrome
+(131.8 ms, where it was 126.4) and at ten billion rows (218.1, where it was
+212.8), and less long on the hard corpus's billion (110.9, where it was
+119.8). Warm they took longer on all three: 62.0, 26.6 and 90.6 ms, where it
+was 61.0, 25.4 and 89.2. Fully cached they took 16.8, 6.3 and 12.4 ms, where
+it was 16.0, 6.4 and 11.9. The 41 further questions of the hard corpus
+([docs/benchmarks.md](docs/benchmarks.md#the-hard-corpus-a-billion-rows)),
+which are in no figure of the table, took 681.5 ms cold at ten billion rows,
+where they took 627.6. Why the questions' times moved, and why Hippodrome's
+load took longer, was not measured.
 
 Times are geometric means over a benchmark's questions: 57 for Hippodrome,
 16 operations for the hard log corpus, 20 for the traces and 18 for the

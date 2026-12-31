@@ -9,7 +9,7 @@ again. Every figure here is from a result line under `results/`, and the
 status dashboard's data is built from the same lines
 (`dashboard/build_data.py`), but for the traces and the metrics, which are
 the benchmark repository's. The newest sets are each on a release's
-defaults: the logs release `1.0.3`'s, of 27 December 2026, the traces and
+defaults: the logs release `1.0.4`'s, of 30 December 2026, the traces and
 the metrics release `1.0.1`'s, of 20 December ([The newest sets, on the
 defaults](#the-newest-sets-on-the-defaults)). Most of the others here are of
 18 December 2026, run with the programs of release `1.0.0` as its page on
@@ -86,15 +86,16 @@ like for like. With them, ten billion rows load at 5.8% less.
 
 ## The newest sets, on the defaults
 
-The newest sets of logs are of release 1.0.3, as its page on GitHub holds
+The newest sets of logs are of release 1.0.4, as its page on GitHub holds
 its programs, with every setting at its default: the index holds the
 resource's and scope's attribute values too. They were loaded and asked by
-the rule above on 27 December 2026, on the same machine type, Hippodrome
-in six turns of three asks and the hard corpus in three turns of one cold
-ask and five more, as release 1.0.0's ten billion rows below were, where
-its billion rows below have three asks in each of six. Each is the first
-load that the release's programs made of its test. The traces and the
-metrics are release 1.0.1's, the benchmark repository's trials of 20
+the rule above on 30 December 2026, the last questions of the ten billion
+rows after midnight (UTC), on the same machine type, Hippodrome in six
+turns of three asks and the hard corpus in three turns of one cold ask and
+five more, as release 1.0.0's ten billion rows below were, where its
+billion rows below have three asks in each of six. Each is the first load
+that the release's programs made of its test. The traces and the metrics
+are release 1.0.1's, the benchmark repository's trials of 20
 December 2026, on an m9gd.4xlarge (16 arm64 vCPU, one NVMe disk) in the
 same region: for each question a reader just started, with the page cache
 dropped, is asked once cold and five times more, in five rounds for the
@@ -103,9 +104,9 @@ compared with the truth, which DuckDB makes.
 
 | | release, day | load, until every row is in the table | load, until nothing is left to merge | stored, a row, span or point | cold / warm / fully cached, and the questions answered |
 |---|---|---|---|---|---|
-| Hippodrome's logs, a billion rows | 1.0.3, 27 December | 5,433,676 rows/s (2,227 MiB/s) | 4,650,843 rows/s (1,906 MiB/s) | 33.7 bytes (25.0 data, 8.7 index) | 126.4 / 61.0 / 16.0 ms, 57 of 57 |
-| the hard corpus, a billion rows | 1.0.3, 27 December | 2,790,443 rows/s (2,190 MiB/s) | 2,526,144 rows/s (1,982 MiB/s) | 61.5 bytes (42.4 data, 19.1 index) | 119.8 / 25.4 / 6.4 ms, 16 of 16 |
-| the hard corpus, ten billion rows | 1.0.3, 27 December | 2,812,289 rows/s (2,207 MiB/s) | 1,588,000 rows/s (1,246 MiB/s) | 60.3 bytes (41.7 data, 18.6 index) | 212.8 / 89.2 / 11.9 ms, 16 of 16 |
+| Hippodrome's logs, a billion rows | 1.0.4, 30 December | 5,362,856 rows/s (2,198 MiB/s) | 4,597,058 rows/s (1,884 MiB/s) | 33.7 bytes (25.1 data, 8.7 index) | 131.8 / 62.0 / 16.8 ms, 57 of 57 |
+| the hard corpus, a billion rows | 1.0.4, 30 December | 2,812,690 rows/s (2,207 MiB/s) | 2,574,583 rows/s (2,020 MiB/s) | 61.5 bytes (42.4 data, 19.1 index) | 110.9 / 26.6 / 6.3 ms, 16 of 16 |
+| the hard corpus, ten billion rows | 1.0.4, 30 December | 2,699,424 rows/s (2,118 MiB/s) | 2,511,662 rows/s (1,971 MiB/s) | 60.3 bytes (41.7 data, 18.6 index) | 218.1 / 90.6 / 12.4 ms, 16 of 16 |
 | agent traces, 2,023,391 spans | 1.0.1, 20 December | 73,611 spans/s (4,557 MiB/s) | 10,532 spans/s (652 MiB/s) | 7,290.7 bytes (7,288.0 data, 2.7 index) | 517.7 / none / 131.1 ms, 20 of 20 |
 | agent traces, 16,165,160 spans | 1.0.1, 20 December | 88,533 spans/s (5,453 MiB/s) | 8,087 spans/s (498 MiB/s) | 7,289.1 bytes (7,286.4 data, 2.7 index) | 899.1 / none / 226.4 ms, 17 of 20 |
 | metrics, 1,004,992,911 points over 7 days | 1.0.1, 20 December | 6,742,565 points/s (2,062 MiB/s) | 5,589,526 points/s (1,709 MiB/s) | 22.56 bytes (20.37 data, 2.19 index) | 494.9 / none / 202.5 ms, 17 of 18 |
@@ -116,12 +117,12 @@ logs and 822.78 of the hard corpus (822.77 at ten billion rows), and for
 the traces and the metrics the bytes of the requests their records name.
 *Until nothing is left to merge* runs until the table came to rest with
 its last merge in it, as the sender found it. For Hippodrome's logs that
-was 215.0 s, 31.0 after every row was in the table, and 30.0 of those are
+was 217.5 s, 31 after every row was in the table, and 30 of those are
 the server's wait for a quiet table before its last merge. The ten billion
-rows came to rest 2,741 s after every row was in the table, where release
-1.0.1's did after 864: [The hard corpus, ten billion
+rows came to rest 277 s after every row was in the table, where release
+1.0.3's did after 2,741: [The hard corpus, ten billion
 rows](#the-hard-corpus-ten-billion-rows) says what a server has done
-otherwise since 1.0.2. The traces and the metrics
+otherwise since 1.0.4. The traces and the metrics
 were asked of a reader on its defaults, so a question asked again there is
 fully cached by the rule above, and there is no warm figure. Asked again,
 some of them read from the store again most of what they read cold: three
@@ -135,15 +136,19 @@ to 103 s. Of the metrics, the count of every series ever seen was refused
 for memory (507) at either size. They are in no mean. The hard corpus's
 warm mean at a billion rows is of fifteen later asks a question where
 1.0.0's is of twelve; by the first three asks of each turn alone it is
-27.0 ms. Where a figure of 27 December is lower than release 1.0.0's
+27.9 ms. Where a figure of release 1.0.4 is lower than release 1.0.0's
 below, the release, the index and the day are all other ones, and it is not
 to be read as a gain of the defaults.
 
-The sets of logs that these replace are release 1.0.1's of 24 December
-2026, by the same rule on the same machine type:
+The sets of logs that these replace are release 1.0.3's of 27 December
+2026, and those before them release 1.0.1's of 24 December, by the same
+rule on the same machine type:
 
 | | release, day | load, until every row is in the table | load, until nothing is left to merge | stored, a row | cold / warm / fully cached, and the questions answered |
 |---|---|---|---|---|---|
+| Hippodrome's logs, a billion rows | 1.0.3, 27 December | 5,433,676 rows/s (2,227 MiB/s) | 4,650,843 rows/s (1,906 MiB/s) | 33.7 bytes (25.0 data, 8.7 index) | 126.4 / 61.0 / 16.0 ms, 57 of 57 |
+| the hard corpus, a billion rows | 1.0.3, 27 December | 2,790,443 rows/s (2,190 MiB/s) | 2,526,144 rows/s (1,982 MiB/s) | 61.5 bytes (42.4 data, 19.1 index) | 119.8 / 25.4 / 6.4 ms, 16 of 16 |
+| the hard corpus, ten billion rows | 1.0.3, 27 December | 2,812,289 rows/s (2,207 MiB/s) | 1,588,000 rows/s (1,246 MiB/s) | 60.3 bytes (41.7 data, 18.6 index) | 212.8 / 89.2 / 11.9 ms, 16 of 16 |
 | Hippodrome's logs, a billion rows | 1.0.1, 24 December | 5,403,537 rows/s (2,214 MiB/s) | 5,300,222 rows/s (2,172 MiB/s) | 33.7 bytes (25.0 data, 8.7 index) | 129.3 / 63.7 / 20.1 ms, 57 of 57 |
 | the hard corpus, a billion rows | 1.0.1, 24 December | 2,786,473 rows/s (2,186 MiB/s) | 2,537,032 rows/s (1,991 MiB/s) | 61.4 bytes (42.3 data, 19.1 index) | 115.6 / 24.4 / 6.1 ms, 16 of 16 |
 | the hard corpus, ten billion rows | 1.0.1, 24 December | 2,831,992 rows/s (2,222 MiB/s) | 2,275,488 rows/s (1,785 MiB/s) | 60.2 bytes (41.6 data, 18.6 index) | 218.9 / 88.8 / 11.0 ms, 16 of 16 |
@@ -152,9 +157,39 @@ Each set is one load and one asking of it. Hippodrome's load of 24
 December had no wait for a quiet table: its last commit brought 11,038,990
 rows, more than the 10,000,000 a merge aims for (`--merge-target-rows`), so
 they were merged at once, and the table was at rest when that merge ended,
-3.6 s after the commit. The last commit of 27 December brought 1,694,430,
-which wait. The hard corpus's warm mean at a billion rows was then 25.8 ms
-by the first three asks of each turn alone.
+3.6 s after the commit. The last commits of 27 and 30 December brought
+1,694,430 and 1,068,654, which wait. By the first three asks of each turn
+alone the hard corpus's warm mean at a billion rows was 25.8 ms on 24
+December and 27.0 on 27 December.
+
+Release 1.0.4's sets beside release 1.0.3's:
+
+- **Hippodrome** is slower. Every row was in the table after 186.5 s, where
+  it was 184.0, and the table was at rest after 217.5, where it was 215.0.
+  Two more loads by release 1.0.3 on 27 December, which were asked nothing,
+  were at rest after 212.6 and 212.3 s, so this one is later than all three.
+  The questions took 131.8 ms cold, 62.0 warm and 16.8 fully cached, where
+  they took 126.4, 61.0 and 16.0. The rows were acknowledged at 5,668,554
+  rows/s (2,323 MiB/s), where release 1.0.3 had 5,662,375 (2,320 MiB/s) in
+  the load in the table, and 5,842,769 and 5,832,099 (2,394 and 2,390 MiB/s)
+  in the two more.
+- **The hard corpus, a billion rows,** was in the table sooner, after
+  355.5 s where it was 358.4, and at rest sooner, after 388.4 s where it was
+  395.9. The sixteen operations are faster cold, 110.9 ms where they took
+  119.8, slower warm, 26.6 where they took 25.4, and within 0.1 ms fully
+  cached.
+- **The hard corpus, ten billion rows,** was in the table later, after
+  3,704 s where it was 3,556, and at rest much sooner, after 3,981 s where
+  it was 6,297. The sixteen operations are slower: 218.1 ms cold, 90.6 warm
+  and 12.4 fully cached, where they took 212.8, 89.2 and 11.9.
+- **The 41 further questions** of the hard corpus (below), which are in no
+  figure of these tables, are slower at ten billion rows: 681.5 ms cold,
+  402.7 warm and 108.7 fully cached, where they took 627.6, 389.5 and 106.1.
+  At a billion they took 249.8 cold, 109.3 warm and 27.8 fully cached, where
+  they took 248.4, 113.2 and 33.3.
+
+Why Hippodrome's load took longer, and why the times of questions moved, was
+not measured.
 
 ## The figures it is set beside
 
@@ -562,13 +597,21 @@ counted, the table was at rest after 2,655 s (1.0.2), 2,666 and 2,670 (the
 candidate of 1.0.3) and 2,741 (1.0.3), where 1.0.1 took 855 and 864, and
 the candidate with `--merge-fold-room-mib 32768` 920 (one load): "What it
 costs" under
-"Rows that come late" in [running.md](running.md).
+"Rows that come late" in [running.md](running.md). Release 1.0.4 took 277
+(one load). On its defaults the folds have more of the scratch disk, as that
+page says, and once 500,000,000 rows wait for merges of old files and folds
+the server catches up with those, and takes rows more slowly meanwhile ("Is
+my server keeping up" there). In that load it was catching up for 1,305 of
+the 3,704 s until every row was in the table, and 24 of the load's 31 folds
+had ended by then, where none of the 31 of 1.0.3's load had; 1.0.3's rows
+were all in the table sooner, after 3,556 s. How the gain, and the cost in
+rows a second, divide between the two changes was not measured.
 
 ## From one day to the next
 
 Each release's own set of six turns, up to 1.0.1's of 20 December, on
 tables it loaded that day, in ms cold, warm and fully cached (the sets of
-24 and 27 December, on the default index, are under [The newest sets, on
+24, 27 and 30 December, on the default index, are under [The newest sets, on
 the defaults](#the-newest-sets-on-the-defaults)):
 
 | release | Hippodrome's 57 | the sixteen operations |
