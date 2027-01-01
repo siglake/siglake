@@ -5444,6 +5444,13 @@
     "new": ""
   },
   {
+    "name": "a-server-starts-with-other-indexes-than-its-tables",
+    "file": "src/commit.rs",
+    "by": "core: a_server_whose_indexes_are_not_its_tables_does_not_start",
+    "old": "            table.check_index(&options)?;\n",
+    "new": ""
+  },
+  {
     "name": "a-commit-is-made-on-the-version-before-one-that-its-program-has-not-had",
     "file": "src/iceberg.rs",
     "by": "core: nothing_is_committed_on_the_version_held_where_a_later_one_was_made",

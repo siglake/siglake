@@ -10566,7 +10566,9 @@ pub(crate) mod tests {
                 left = true;
                 Ok(())
             };
-            let err = Table::open_or_create_and(store.clone(), options, &mut leaving).await.err().unwrap();
+            let Err(err) = Table::open_or_create_and(store.clone(), options, &mut leaving).await else {
+                panic!("the table is gone on with by a start whose indexes are not its own ({why}), and the later versions are left out");
+            };
             let said = format!("{err:#}");
             assert!(said.contains("nothing is changed") && said.contains(why), "{said}");
             assert!(!left, "leaving() ran before index check for {why}");

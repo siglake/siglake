@@ -926,6 +926,64 @@ pub(crate) mod tests {
         assert_eq!(pace, interval);
     }
 
+    /// A committer's settings for a table of logs without indexes, which
+    /// nobody merges or looks over.
+    fn of_no_index() -> CommitConfig {
+        CommitConfig {
+            interval: Duration::from_secs(1),
+            catalog: true,
+            sorted: true,
+            shape: Shape::Otel,
+            partition: Partition::None,
+            column_stats: false,
+            aggregates: false,
+            positions: false,
+            fields: false,
+            minutes: false,
+            attributes: Default::default(),
+            index: None,
+            over_old: false,
+            from_older: false,
+            merge: None,
+            upkeep: None,
+            compactor: false,
+            writer: None,
+            log: None,
+            sends: Default::default(),
+            one_of_several: false,
+            merge_places: None,
+            behind: None,
+        }
+    }
+
+    /// A server whose `--index` is not what its table was made with does not
+    /// start, and says which of the two has what: whoever reads the table
+    /// takes its word for what every index of it holds. So it is at any
+    /// start, and not only at one that is to leave later versions out.
+    #[test]
+    fn a_server_whose_indexes_are_not_its_tables_does_not_start() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: String::new(), url: "memory:///of-other-indexes".to_string(), pointer: None, again: None };
+        let words = |any_script| Some(crate::index::IndexSet { seg3: true, any_script, ..Default::default() });
+        let made = || CommitConfig { index: words(false), ..of_no_index() };
+        let start = |cfg| spawn_committer(runtime.handle(), cfg, Some(store.clone()), flume::unbounded().1, Arc::new(Metrics::default()));
+        // The first start makes the table, and ends as its input does.
+        runtime.block_on(start(made()).unwrap().join()).unwrap();
+        let fields = crate::index::indexed_fields(Shape::Otel, true, false, Default::default()).join(", ");
+        for (other, why) in [
+            (CommitConfig { positions: true, ..made() }, "was created without positions in its indexes, and --index asks for files with them".to_string()),
+            (CommitConfig { fields: true, ..made() }, format!("was created with the values of [] in its indexes, and --index asks for files with [{fields}]")),
+            (
+                CommitConfig { index: words(true), ..made() },
+                "was made with words of ASCII letters and digits in its indexes, and this server would write them of letters and digits of any script: it is written as it was made by a server of several tables (--tables-root)".to_string(),
+            ),
+        ] {
+            let said = start(other).err().map(|err| format!("{err:#}"));
+            assert_eq!(said, Some(format!("the table at {} {why}", store.url)), "a server with other indexes than its table's");
+        }
+        runtime.block_on(start(made()).unwrap().join()).unwrap();
+    }
+
     /// A server without a write-ahead log goes on where the answer to a
     /// commit of rows is lost and the table no longer says whether it was
     /// made: here another writer has merged them into another file, and
@@ -942,29 +1000,8 @@ pub(crate) mod tests {
         let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: String::new(), url: "memory:///goes-on".to_string(), pointer: None, again: None };
         let place = || store.clone().in_catalog(catalog.clone(), TableName { namespace: "tests".to_string(), table: "goes-on".to_string() });
         let cfg = CommitConfig {
-            interval: Duration::from_secs(1),
-            catalog: true,
-            sorted: true,
-            shape: Shape::Otel,
-            partition: Partition::None,
-            column_stats: false,
-            aggregates: false,
-            positions: false,
-            fields: false,
-            minutes: false,
-            attributes: Default::default(),
-            index: None,
-            over_old: false,
-            from_older: false,
             merge: Some(MergeConfig { policy: Default::default(), jobs: 1, old_jobs: 1, fetches: 1, keep_bytes: 1 << 20, left_after: None, quiet: None, runtime: runtime.handle().clone(), fold: None }),
-            upkeep: None,
-            compactor: false,
-            writer: None,
-            log: None,
-            sends: Default::default(),
-            one_of_several: false,
-            merge_places: None,
-            behind: None,
+            ..of_no_index()
         };
         let metrics = Arc::new(Metrics::default());
         let (send, input) = flume::unbounded();
