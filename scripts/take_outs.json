@@ -5793,29 +5793,29 @@
     "name": "a-count-of-each-group-is-a-count-of-rows-alone",
     "file": "query/src/shared.rs",
     "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked",
-    "old": "if !counted && of.group_expr.is_empty() && of.aggr_expr.iter().all(said_by_the_list) =>",
-    "new": "if !counted && of.aggr_expr.iter().all(said_by_the_list) =>"
+    "old": "if !counted && of.group_expr.is_empty() && of.aggr_expr.iter().all(|expr| said_by_the_list(expr, rows_alone)) =>",
+    "new": "if !counted && of.aggr_expr.iter().all(|expr| said_by_the_list(expr, rows_alone)) =>"
   },
   {
     "name": "whatever-is-worked-out-of-rows-is-a-count-of-them",
     "file": "query/src/shared.rs",
     "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked",
-    "old": "if !counted && of.group_expr.is_empty() && of.aggr_expr.iter().all(said_by_the_list) =>",
+    "old": "if !counted && of.group_expr.is_empty() && of.aggr_expr.iter().all(|expr| said_by_the_list(expr, rows_alone)) =>",
     "new": "if !counted && of.group_expr.is_empty() =>"
   },
   {
     "name": "rows-chosen-above-the-scan-are-counted-alone",
     "file": "query/src/shared.rs",
     "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked",
-    "old": "            LogicalPlan::Filter(filter) if having && !counted =>",
-    "new": "            LogicalPlan::Filter(filter) if having =>"
+    "old": "            LogicalPlan::Filter(filter) if rows_alone && !counted =>",
+    "new": "            LogicalPlan::Filter(filter) if rows_alone =>"
   },
   {
     "name": "a-count-with-a-having-is-not-told-by-dictionaries",
     "file": "query/src/shared.rs",
     "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked",
     "old": [
-      "            LogicalPlan::Filter(filter) if having && !counted => node = filter.input.as_ref(),",
+      "            LogicalPlan::Filter(filter) if rows_alone && !counted => node = filter.input.as_ref(),",
       ""
     ],
     "new": ""
@@ -5833,5 +5833,26 @@
     "by": "reader: a_count_of_a_groupings_rows_says_nothing_of_the_indexes_it_asks",
     "old": "one_row_of(arranged, true).filter(of_the_table)",
     "new": "one_row_of(arranged, true).filter(|scan| of_the_table(scan) || true)"
+  },
+  {
+    "name": "what-is-made-for-each-row-is-not-seen-under-a-count",
+    "file": "query/src/shared.rs",
+    "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked",
+    "old": "LogicalPlan::Projection(projection) if !(rows_alone && counted) =>",
+    "new": "LogicalPlan::Projection(projection) =>"
+  },
+  {
+    "name": "the-most-of-one-value-is-a-count-of-rows",
+    "file": "query/src/shared.rs",
+    "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked",
+    "old": "(name == \"count\" || !rows_alone && matches!(name, \"min\" | \"max\"))",
+    "new": "(name == \"count\" || (rows_alone || !rows_alone) && matches!(name, \"min\" | \"max\"))"
+  },
+  {
+    "name": "a-count-with-something-else-beside-it-is-a-count-of-rows",
+    "file": "query/src/shared.rs",
+    "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked",
+    "old": "of.aggr_expr.iter().all(|expr| said_by_the_list(expr, rows_alone)) =>",
+    "new": "of.aggr_expr.iter().any(|expr| said_by_the_list(expr, rows_alone)) =>"
   }
 ]

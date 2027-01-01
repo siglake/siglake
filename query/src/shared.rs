@@ -1738,8 +1738,9 @@ fn one_row_of_a_whole_table(question: &LogicalPlan) -> bool {
 /// wants of the rows its scan finds is how many they are: a count of them,
 /// with no groups, straight over the table's own scan, which is to give no
 /// column. A count over anything else has something done for each row,
-/// though it takes no column of them either: rows chosen by chance, or each
-/// set against rows given in the question. And a grouping that the indexes
+/// though it takes no column of them either: rows chosen by chance, each
+/// set against rows given in the question, or a value made for each, as by
+/// `random()`. So has the most or the least of one value. And a grouping that the indexes
 /// count is by then the scan of a table of its own ([`crate::counts`]): its
 /// rows are groups, and what was asked of the table's rows is not in it.
 pub(crate) fn counts_rows_alone(arranged: &LogicalPlan) -> bool {
@@ -1750,18 +1751,19 @@ pub(crate) fn counts_rows_alone(arranged: &LogicalPlan) -> bool {
 
 /// The table's scan under a question of one row, which says how many rows
 /// the scan finds, or the least and the most of a column of theirs
-/// ([`said_by_the_list`]). `having`: also under one that gives the row or
-/// none, by what is in it.
-fn one_row_of(question: &LogicalPlan, having: bool) -> Option<&TableScan> {
+/// ([`said_by_the_list`]). `rows_alone`: only under a count of the rows
+/// that has nothing made for each of them, but also under one that gives
+/// its row or none, by what is in it ([`counts_rows_alone`]).
+fn one_row_of(question: &LogicalPlan, rows_alone: bool) -> Option<&TableScan> {
     let (mut node, mut counted) = (question, false);
     loop {
         match node {
-            LogicalPlan::Projection(projection) => node = projection.input.as_ref(),
+            LogicalPlan::Projection(projection) if !(rows_alone && counted) => node = projection.input.as_ref(),
             LogicalPlan::SubqueryAlias(named) => node = named.input.as_ref(),
             LogicalPlan::Sort(sort) if !counted => node = sort.input.as_ref(),
             LogicalPlan::Limit(limit) if !counted => node = limit.input.as_ref(),
-            LogicalPlan::Filter(filter) if having && !counted => node = filter.input.as_ref(),
-            LogicalPlan::Aggregate(of) if !counted && of.group_expr.is_empty() && of.aggr_expr.iter().all(said_by_the_list) => (node, counted) = (of.input.as_ref(), true),
+            LogicalPlan::Filter(filter) if rows_alone && !counted => node = filter.input.as_ref(),
+            LogicalPlan::Aggregate(of) if !counted && of.group_expr.is_empty() && of.aggr_expr.iter().all(|expr| said_by_the_list(expr, rows_alone)) => (node, counted) = (of.input.as_ref(), true),
             LogicalPlan::TableScan(scan) => return counted.then_some(scan),
             _ => return None,
         }
@@ -1769,8 +1771,8 @@ fn one_row_of(question: &LogicalPlan, having: bool) -> Option<&TableScan> {
 }
 
 /// A count of rows, or the least or the most of a column: of every row,
-/// each once.
-fn said_by_the_list(expr: &Expr) -> bool {
+/// each once. `rows_alone`: a count and no other.
+fn said_by_the_list(expr: &Expr, rows_alone: bool) -> bool {
     let expr = match expr {
         Expr::Alias(named) => named.expr.as_ref(),
         other => other,
@@ -1779,7 +1781,8 @@ fn said_by_the_list(expr: &Expr) -> bool {
     let of = &function.params;
     let plain = !of.distinct && of.filter.is_none() && of.order_by.is_empty();
     let rows_or_a_column = of.args.iter().all(|arg| matches!(arg, Expr::Column(_) | Expr::Literal(..)));
-    plain && rows_or_a_column && matches!(function.func.name(), "count" | "min" | "max")
+    let name = function.func.name();
+    plain && rows_or_a_column && (name == "count" || !rows_alone && matches!(name, "min" | "max"))
 }
 
 /// The plan of `question` made of the whole table, where that plan is the

@@ -480,6 +480,10 @@ fn told_beforehand() -> Vec<(&'static str, String, Option<u64>)> {
         ("a count of each group", "select service_name, count(*) as n from logs where word_terms(body, 'answered') group by service_name".to_string(), None),
         ("a count of each group, of no column", "select random() < 2 as each, count(*) as n from logs where word_terms(body, 'answered') group by each".to_string(), None),
         ("a sum of no column", "select sum(2) as n from logs where word_terms(body, 'answered')".to_string(), None),
+        ("the most of one value", "select max(2) as n from logs where word_terms(body, 'answered')".to_string(), None),
+        ("a count, and a sum of no column", "select count(*) as n, sum(2) as twice from logs where word_terms(body, 'answered')".to_string(), None),
+        ("a count of what is made for each row", "select count(made) as n from (select random() < 2 as made from logs where word_terms(body, 'answered')) as l".to_string(), None),
+        ("the most of what is made for each row", "select max(made) as n from (select random() < 2 as made from logs where word_terms(body, 'answered')) as l".to_string(), None),
         ("rows chosen by chance", counted("word_terms(body, 'answered') and random() < 2"), None),
         ("rows set against rows given", "select count(*) as n from logs cross join (values (1), (2)) as v(one) where word_terms(body, 'answered')".to_string(), None),
     ]
