@@ -226,9 +226,9 @@ questions and is never one itself.
   five figures of its plan above, is then the sum of its parts: the
   reader's own and what each peer's part said it took (a file that
   several parts read stretches of is among the files of each; and each
-  part plans for itself, so the sum may be a row group more than the
-  reader alone would plan). The table's other figures and the reader's
-  own sums are of the reader that was asked.
+  part plans for itself, so the sum may be more than the reader alone
+  would plan, even where it would plan nothing). The table's other
+  figures and the reader's own sums are of the reader that was asked.
   `"asked_again_alone": true` is a question answered by the reader alone
   after a part of it was lost, or when there was no room for its parts
   together.

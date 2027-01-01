@@ -2147,7 +2147,7 @@ readers of its deployment for parts of it: each reads a part of the
 table's rows, and the asked reader puts what they give with its own part.
 The answer is the one a reader gives alone, at whichever reader it is
 asked and in whichever form. What changes is whose processors read the
-rows, and how long that takes.
+rows, how many they read, and how long that takes.
 
 It is off unless set. Every reader of a deployment is given the same
 secret in a file (`--peer-secret`, or `SIGLAKE_PEER_SECRET_FILE`), which is
@@ -2463,13 +2463,13 @@ are counted once. Each part plans for itself, with the files it has, so
 the sums are not always the plan the reader alone would say: what a
 reader weighs over all the files of a question, as whether asking their
 indexes once more is worth what it saves, a part weighs over its own,
-and the parts together may plan a row group that the reader alone would
-not. `summed` is how many of the peers' parts are in them. It is every
-part a peer answered, but for a sort that keeps more rows than a reader
-hands on at a time (8,192): the answer of one is done when it has its
-rows, which may be before a part has said what it took. The reader's own
-sums in `stats` (`gets`, `bytes`, the waits) stay the asked reader's:
-each reader's `/metrics` and `/stats` have its own.
+and the parts together may plan more than the reader alone would, even
+where it would plan nothing. `summed` is how many of the peers' parts
+are in them. It is every part a peer answered, but for a sort that keeps
+more rows than a reader hands on at a time (8,192): the answer of one is
+done when it has its rows, which may be before a part has said what it
+took. The reader's own sums in `stats` (`gets`, `bytes`, the waits) stay
+the asked reader's: each reader's `/metrics` and `/stats` have its own.
 
 The log names a peer that gave no part, and why, once a minute for each
 peer and reason, in words that hold nothing of the question; and it says when
