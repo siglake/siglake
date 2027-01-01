@@ -2869,13 +2869,15 @@ A small count, one that comes to less than `--parts-from-mib` by its own time,
 stays with the reader that was asked, and the others are left free for what
 else they are asked. That is a choice, and a gain in speed for some of them
 alone. Asked again, counts by service and by the minute over one to 64 files of
-5 MB, one after another, were sooner so with two, four and eight readers; and
-of 40 counts of the records in the first table below, 35 were with two readers,
-23 with four and one with eight, each by more than single starts lay apart. In
-parts many others would be answered sooner, with eight readers some in about a
-quarter of the time, and each would take some of every reader's time for it.
-What askers of other questions gain at the other readers was not measured; what
-they pay beside the parts of a large question
+5 MB, one after another, were sooner so with two readers and with eight; and of
+40 counts of the records in the first table below, 35 were with two readers, 23
+with four and one with eight, each by more than single starts lay apart. The
+first time they were asked it was the other way: 35 of the 40 were later so
+with two readers, 33 with four and 34 with eight. In parts many would be
+answered sooner, with eight readers some in about a quarter of the time, and
+each would take some of every reader's time for it. What askers of other
+questions gain at the other readers was not measured; what they pay beside the
+parts of a large question
 [was](#what-it-costs-and-what-is-not-known-of-it). Through 1.0.5 a count by
 one column or by a stretch of time was asked in parts wherever its table came
 to `--parts-from-mib`, though its time took one small file. Now one that comes
@@ -3018,10 +3020,10 @@ forecast to read 200 MiB or more is asked of every reader, if it can be and
 back what 1.0.5 did with these counts and leaves the rest as they are. 0 asks
 every question in parts that can be, however small, but for those that
 `--parts-from-files` leaves to the asked reader. What that costs askers of
-short questions was tried once: 90 of them, at three readers on one machine and
-with the threads for parts that are the default, had nine tenths of the answers
-they have without peers ([what it
-costs](#what-it-costs-and-what-is-not-known-of-it)).
+short questions was tried once, before `--parts-from-files` left some to one
+reader: 90 of them, at three readers on one machine and with the threads for
+parts that are the default, had nine tenths of the answers they have without
+peers ([what it costs](#what-it-costs-and-what-is-not-known-of-it)).
 
 **What cannot be seen yet.** No answer and nothing at `/metrics` says what a
 count comes to. An answer's `stats` say `"one_reader": "reads_little"` where a
