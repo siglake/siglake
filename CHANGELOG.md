@@ -57,22 +57,30 @@
   what the old one had (`--shape traces` or `--shape metrics` where it is not
   one of logs, `--partition day` where it is divided by days, and its `--index`
   and `--retention-secs`, if any), before the servers are started. Or give the
-  new table another place. Where a table was put back on purpose, by hand in
-  the database, and nothing has been committed to it since, its next start may
-  be refused as well: `--go-on-from-older-version`, for one start and beside
-  the settings that the server always has, is the way on (what one that fails
-  leaves behind is under "Not in it yet").
+  new table another place. Where a table was put back on purpose, by hand in the
+  database, and nothing has been committed to it since, its next start may be
+  refused as well: `--go-on-from-older-version`, for one start and beside the
+  settings that the server always has, is the way on (what one that fails leaves
+  behind is under "Not in it yet"). One cause of the first refusal is made worse
+  by the commands of its line: a second, empty catalog in a schema of the role's
+  own ("Not in it yet").
 - **Where a table was made anew under an older release, upkeep now fails and
   says so.** It says that `the files of another table lie at ...`, with that
-  one's newest version and rows and the command for each of the two ways, and
-  no longer deletes those files by itself. That can come up to a day after the
+  one's newest version and rows and the command for each of the two ways, and no
+  longer deletes those files by itself. That can come up to a day after the
   move, once something there is due to be deleted. If `--upkeep-orphan-secs 0`
   was set as 1.0.4 advised, it comes when the setting is taken out. Take it out
   only once every table has been seen to hold its rows: of a table that was put
   back and written on from there, upkeep deletes the files that only the lost
   versions name, and those rows cannot be had back then. No line says so, only
   the count `siglake_upkeep_orphans` rises. What is left of the old table's
-  files stays until one of the two commands has been run.
+  files stays until one of the two commands has been run. **Before either, see
+  that the other table is not in use through a second catalog** ("Not in it
+  yet", a role with a schema of its own): `SELECT schemaname FROM pg_tables
+  WHERE tablename = 'iceberg_tables'` names every schema that has one. Where it
+  is, run neither: by the code the first deletes the files of a table that
+  others write and read, and the second has both catalogs name that table, each
+  without what the other commits.
 - **The way back from a catalog that was put back is another one.** 1.0.4's
   steps began with killing every program and ended with an `UPDATE` or an
   `INSERT` by hand. Now a program that sees it says so and waits, and `siglake
@@ -684,6 +692,43 @@
   of `SIGLAKE_CATALOG_LOCK_SECS`. By the code, and not tried: with a higher
   number the start ends half a second after that many seconds, and with 0
   after ten, as in 1.0.4.
+- **A role with a schema of its own that may not read one of the catalog's three
+  tables gets a second, empty catalog, without a word.** By default Postgres
+  looks first in a schema named as the role, where there is one. A program of
+  such a role that is refused one of `iceberg_tables`,
+  `iceberg_namespace_properties` and `siglake_keepers` in `public` makes all
+  three in the role's own schema, and asks those from then on, also once the
+  right is given. In runs `siglake catalog list` then printed nothing, with
+  status 0; a reader was ready and answered `table ... not found`; and a server
+  of one table ended its start with status 1 and `the catalog at ... has no
+  table ..., and the files of one lie at ...`, with every file of the table
+  unchanged (by the code a server of several tables that has none of its rows in
+  the log starts, answers requests for that table 503, and says the same line in
+  its own log). `SELECT schemaname FROM pg_tables WHERE tablename =
+  'iceberg_tables'` names every schema that has one: more than one is a second
+  catalog, unless it was made so on purpose. **Do neither thing that the
+  server's line says**: by the code `siglake catalog point` as that role writes
+  into the second catalog, and the way to a new table has the old one's files
+  deleted. Give the role the rights that it lacks (`SELECT` on all three is
+  enough for a reader; by the code a program that writes needs `INSERT`,
+  `UPDATE` and `DELETE` as well), and add `options=-c%20search_path%3Dpublic` to
+  the catalog's URL of every program of that role (after a `?`, or after an `&`
+  where the URL has a `?` already): in a run the table was then listed and a
+  reader answered its rows, and the role's own three tables stayed and were not
+  asked. Where the role's own `iceberg_tables` has rows, the tables that they
+  name are not seen from then on, and stay as they are: keep those rows, as they
+  alone say where each is. That was not tried through a connection pooler. (To
+  drop the role's own three mended it in a run too, where they were empty. They
+  need not be: do not drop them where `SELECT count(*) FROM <that
+  schema>.iceberg_tables` is not 0, and never without the schema's name, which
+  can drop the catalog in `public`.) Where the rights are given before the
+  role's first program connects, nothing is made. By the code every release
+  since 1.0.0 has this, and 1.0.4 was worse, in a run: such a server made a new,
+  empty table over the old one's files, without a word (a reader of the tables'
+  owner still answered the old rows seconds later; by the code the upkeep of
+  either table deletes the other's files in time). By the code it is the same
+  where one of the three is not there at all: that was not run, and no way out
+  of it was.
 
 ## 1.0.4, 30 December 2026
 

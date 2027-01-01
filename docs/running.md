@@ -5167,10 +5167,12 @@ What the line can say, and what to do:
 
 - **No row.** Nothing is made and nothing is deleted. A server that is started
   on the table ends with status 1 and says so. One of several tables that has
-  none of its rows in the log starts, and answers requests for it 503. One
-  that was running ends at the table's next commit, with the rows in its log;
-  with `--no-wal` it loses them. Run the command as the line has it, and start
-  the server again:
+  none of its rows in the log starts, and answers requests for it 503. One that
+  was running ends at the table's next commit, with the rows in its log; with
+  `--no-wal` it loses them. First see that the program asks the right catalog: a
+  role with a schema of its own can have a second one (1.0.5 in the changelog,
+  "Not in it yet"). Then run the command as the line has it, and start the
+  server again:
 
   ```bash
   siglake catalog point <namespace.table> <metadata file>
