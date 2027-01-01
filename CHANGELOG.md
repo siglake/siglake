@@ -83,6 +83,40 @@
   compactors one alone keeps a table at a time, and only that one begins merges
   of it, but the work is not shared: in a run one took the three tables that
   another had handed to a third, and no way out of it was run.
+- **A start with `--go-on-from-older-version` that cannot be, by its `--index`,
+  its tokens, its limits or its counters' file, changes nothing** (1.0.5, "Not
+  in it yet": "A start with `--go-on-from-older-version` that fails can have
+  made the choice all the same"). In 1.0.5 such a start first left the later
+  versions out: it forgot the requests and deleted the lists by which a start
+  sees a later version. Only then did it hold `--index` against the table, read
+  the files of `--tokens` and `--limits` and make that of `--stats-log`. Where
+  one of them was wrong it ended, and the next start went on from the earlier
+  version without a word. Now it looks at all four first. In runs on a table
+  that was set back by two versions, one start for each of the four, no file of
+  the table or of the server's log had changed after it but the one that has the
+  number of the process. A start without the setting was refused after them as
+  before them, and one with the setting and nothing wrong went on from the
+  earlier version. The check of `--index` was contributed in pull request #31.
+
+  With it: a start with `--make-over-old-files` whose file of tokens could not
+  be read had made the table anew by then, and now has not, in a run of each
+  release. What an earlier run wrote to the file of `--stats-log` is taken away
+  once the tables are open, as before, so a start that is refused leaves it.
+  Where there is no such file yet, a start that is refused can leave an empty
+  one. And a start with `--go-on-from-older-version` that finds no later version
+  says now that none `is known from its list of files`, and when it does not see
+  one. 1.0.5 said that none `was made`, which it cannot know.
+
+  **Not mended: a start that ends later has still made the choice.** So it is
+  where another program has its port, as a run of this release showed, and by
+  the code where its log is damaged and it has `--wal-stop-at-damage`, and where
+  another table of the same server cannot be opened. What to do then is in that
+  entry of 1.0.5, and under "When the catalog's database is put back" in
+  [docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back). Nor
+  are the two others of issue #30: a table that comes back to its catalog while
+  such a start, or one with `--make-over-old-files`, is at work, and a list of
+  files from another line of versions that has the same number as the one that
+  the catalog names. 1.0.5 names both under "Not in it yet".
 
 ## 1.0.5, 1 January 2027
 
