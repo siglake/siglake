@@ -439,7 +439,7 @@ impl Asks {
     /// itself. 0, as it is where nothing is said: however many it has.
     ///
     /// Such a count reads no row and no list of rows: it is a request to
-    /// each file's index, or none where the reader holds the block, and next
+    /// each file's index, or none where the reader holds its number, and next
     /// to no work besides ([`crate::provider::Forecast::indexes`]). A reader
     /// has so many of these requests under way at once (`--lookups`). Up to
     /// that many are all sent together, and come back little sooner for being
@@ -451,9 +451,10 @@ impl Asks {
     ///
     /// That is told from how the requests are sent. What was measured, eight
     /// readers beside one of the same tables, is far from the number on
-    /// either side: of 674 files whose blocks the store was asked for, the
-    /// eight were sooner; of 46 whose blocks were held they were later, and
-    /// the first time these were asked for about as soon.
+    /// either side: of 674 files that the store was asked about each time, the
+    /// eight were sooner; of 46 whose numbers were in the indexes'
+    /// directories, which a reader keeps, they were later, and the first
+    /// time, when these were asked of the store, about as soon.
     pub fn counting_from(self, indexes: usize) -> Asks {
         Asks { counting_from: indexes, ..self }
     }

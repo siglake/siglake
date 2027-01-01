@@ -2,7 +2,8 @@
 # a gibibyte or more is asked of every reader at once, each for a part of
 # the table's rows, and the reader it was asked of puts the parts together
 # (`siglake query --help`: --peers-name, --peer-secret, --parts-from-mib,
-# and --parts-from-files for counts that read no row).
+# and --parts-from-files for counts that the dictionaries of the files'
+# indexes alone tell).
 # Without this component every question is answered by the one reader it was
 # asked of. Added to an overlay of the base
 # (`components: [../../components/peers]`).

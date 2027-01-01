@@ -683,7 +683,8 @@ enum Command {
         /// table that its times do not leave out, from which it is asked
         /// of the peers in parts: one that reads less is answered by this
         /// reader alone, and costs no asking. 0: every question that can
-        /// be asked in parts is.
+        /// be asked in parts is, but for the counts that
+        /// --parts-from-files leaves to this reader.
         #[arg(long, default_value_t = 1024)]
         parts_from_mib: u64,
         /// Files whose indexes a count has to ask, from which it is asked
@@ -930,7 +931,7 @@ fn main() -> Result<()> {
                     };
                     let counts = match asks.counted_from() {
                         0 => String::new(),
-                        from => format!(", and of a count that dictionaries alone tell where it has {from} indexes or more to ask"),
+                        from => format!("; of a count that dictionaries alone tell, where it has {from} indexes or more to ask as well"),
                     };
                     eprintln!("the reader asks its peers for parts of a question forecast to read {parts_from_mib} MiB or more{counts}: {asked}");
                     asks.looks_up();
