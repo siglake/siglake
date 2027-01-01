@@ -190,11 +190,33 @@ pub fn away(err: &anyhow::Error) -> bool {
     waited_out(err) || err.chain().any(|cause| cause.is::<Away>() || cause.downcast_ref::<tokio_postgres::Error>().is_some_and(lost))
 }
 
+/// A lock wait that ended a try a moment ago, remembered so callers asking
+/// within [`TRY_AGAIN_AFTER`] see a lock wait and retry without waiting on
+/// the database or counting a second statement.
+#[derive(Debug)]
+struct Locked(String);
+
+impl std::fmt::Display for Locked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Locked {}
+
+/// What a slow failed try in `Catalog::client` found, kept for
+/// [`TRY_AGAIN_AFTER`] so callers behind it see the same kind of failure.
+#[derive(Clone, Copy)]
+enum Silent {
+    Away,
+    Locked,
+}
+
 /// Whether `err` is of a statement that the catalog's database ended before
 /// it was done, since it had waited for as long as it may ([`LOCK_WAIT`]):
 /// nothing of it was done, and it is asked again.
 pub fn waited_out(err: &anyhow::Error) -> bool {
-    ended_for(err).is_some()
+    ended_for(err).is_some() || err.chain().any(|cause| cause.is::<Locked>())
 }
 
 /// The same, with what it was ended for: a lock of another session's, or all
@@ -243,8 +265,9 @@ fn says_no(severity: Option<Severity>, state: &str) -> bool {
 /// A catalog of tables.
 pub struct Catalog {
     kept: Kept,
-    /// When a try to connect to its database last ran out of time.
-    silent: Mutex<Option<std::time::Instant>>,
+    /// When a slow try to connect or check its database last failed, and
+    /// whether it was for a lock wait or something else.
+    silent: Mutex<Option<(std::time::Instant, Silent)>>,
     /// The places of the changes that wait for a lock ([`ASIDE`]).
     aside: Arc<Semaphore>,
     /// What this program knows of the tables of asks and claims:
@@ -1072,15 +1095,19 @@ impl Catalog {
         if let Some(client) = held.as_ref().filter(|client| !client.is_closed()) {
             return Ok(over(client));
         }
-        // One connects at a time, and for a second after a try that ran out
-        // of time none tries: whoever asks then is told what it found. With
-        // a database that takes a connection and says nothing each try is
-        // seconds long, and the last of many waiting would wait for them
-        // all. One that refuses is known at once, and is tried each time;
-        // one that answers that a table is locked is tried again as well.
-        let last = *self.silent.lock().expect("the catalog's last try");
-        if last.is_some_and(|at| at.elapsed() < TRY_AGAIN_AFTER) {
-            return Err(anyhow::Error::new(Away::said(format!("the catalog at {} could not be reached a moment ago", without_password(url)))));
+        // One connects at a time, and for a second after a slow failure none
+        // tries: whoever asks then is told what that try found. With a
+        // database that says nothing or holds a lock each try is seconds
+        // long, and the last of many waiting would wait for them all. One
+        // that refuses is known at once, and is tried each time.
+        if let Some((at, what)) = *self.silent.lock().expect("the catalog's last try") {
+            if at.elapsed() < TRY_AGAIN_AFTER {
+                let url = without_password(url);
+                return Err(match what {
+                    Silent::Locked => anyhow::Error::new(Locked(format!("the catalog at {url} was locked a moment ago"))),
+                    Silent::Away => anyhow::Error::new(Away::said(format!("the catalog at {url} could not be reached a moment ago"))),
+                });
+            }
         }
         let began = std::time::Instant::now();
         let made = async {
@@ -1114,11 +1141,12 @@ impl Catalog {
                 Ok(asked)
             }
             Err(err) => {
-                // Only a try that ran out of time without an answer holds back
-                // the next: a lock wait or other database error has answered.
-                let silent = err.chain().any(|cause| cause.is::<Away>() || cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut));
-                if silent && began.elapsed() >= TRY_AGAIN_AFTER {
-                    *self.silent.lock().expect("the catalog's last try") = Some(std::time::Instant::now());
+                // Keep the pause for every slow failure, remembering whether
+                // it was a lock wait so callers within TRY_AGAIN_AFTER retry
+                // without piling up behind the database or counting twice.
+                if began.elapsed() >= TRY_AGAIN_AFTER {
+                    let what = if waited_out(&err) { Silent::Locked } else { Silent::Away };
+                    *self.silent.lock().expect("the catalog's last try") = Some((std::time::Instant::now(), what));
                 }
                 Err(err)
             }
@@ -2681,30 +2709,71 @@ pub(crate) mod tests {
         drop(listener);
     }
 
+    /// A database that closes the connection after `TRY_AGAIN_AFTER` (not a
+    /// timeout) still holds back concurrent and immediate retries for
+    /// `TRY_AGAIN_AFTER` so callers do not queue up waiting in turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_database_that_closes_late_is_not_tried_again_at_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = socket.read(&mut buf).await;
+                    // AuthenticationOk + ReadyForQuery ('I'), then hold past TRY_AGAIN_AFTER before closing.
+                    let _ = socket.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I']).await;
+                    let _ = socket.read(&mut buf).await;
+                    tokio::time::sleep(TRY_AGAIN_AFTER + Duration::from_millis(100)).await;
+                });
+            }
+        });
+        let catalog = Catalog::postgres(&format!("postgres://siglake@127.0.0.1:{port}/none?sslmode=disable"));
+        let table = fresh("closes_late");
+        let began = std::time::Instant::now();
+        let (one, other) = tokio::join!(catalog.current(&table), catalog.current(&table));
+        let took = began.elapsed();
+        for answer in [one, other] {
+            let err = answer.unwrap_err();
+            assert!(away(&err) && !waited_out(&err), "{err:#}");
+        }
+        assert!(took >= TRY_AGAIN_AFTER && took < TRY_AGAIN_AFTER + Duration::from_millis(700), "{took:?}");
+        let just_after = std::time::Instant::now();
+        let err = catalog.reached().await.unwrap_err();
+        assert!(away(&err) && !waited_out(&err), "{err:#}");
+        assert!(just_after.elapsed() < Duration::from_millis(200), "{:?}", just_after.elapsed());
+        server.abort();
+    }
+
     /// In a real database, where `SIGLAKE_TEST_CATALOG` names one: a start
-    /// that waits out a lock for longer than `TRY_AGAIN_AFTER` is tried again
-    /// rather than refused as unreachable, a role that may not read the
-    /// tables is not asked to make them, and a lock wait while making them is
-    /// counted and told as one.
+    /// that waits out a lock for longer than `TRY_AGAIN_AFTER` is answered as
+    /// locked at once (without counting a second statement) within the pause,
+    /// a role that may not read the tables is not asked to make them, and a
+    /// lock wait while making them is counted and told as one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_start_against_a_locked_or_denied_catalog_is_tried_again_and_told() {
         let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
         let (url, own) = (url.trim(), own_database(url.trim()).await);
-        // Longer than TRY_AGAIN_AFTER so a lock wait would hold back the next try if it set `silent`.
+        // Longer than TRY_AGAIN_AFTER so the lock wait enters the pause window.
         let lock_wait = Duration::from_millis(1100);
         Catalog::postgres_waiting(&own, lock_wait).reached().await.unwrap();
         let (holder, table) = (crate::iceberg::tests::session(&own).await, fresh("locked_start"));
 
-        // A lock wait on THERE is tried again after 500 ms (TriedAgain::EVERY), not refused as silent.
+        // A lock wait on THERE is answered as locked immediately within TRY_AGAIN_AFTER without counting again.
         let catalog = Catalog::postgres_waiting(&own, lock_wait);
         holder.batch_execute("BEGIN; LOCK TABLE iceberg_tables IN ACCESS EXCLUSIVE MODE").await.unwrap();
         let before = locks_waited_out();
         let first = catalog.current(&table).await.unwrap_err();
         assert!(waited_out(&first) && locks_waited_out() > before && format!("{first:#}").contains("ask the catalog"), "{first:#}");
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let before = locks_waited_out();
+        let (at, before) = (std::time::Instant::now(), locks_waited_out());
         let second = catalog.current(&table).await.unwrap_err();
-        assert!(waited_out(&second) && locks_waited_out() > before, "{second:#}");
+        assert!(waited_out(&second) && away(&second) && locks_waited_out() == before, "{second:#}");
+        assert!(at.elapsed() < Duration::from_millis(200), "{:?}", at.elapsed());
+        // Once the pause expires and the lock is gone, the next try goes through.
+        tokio::time::sleep(TRY_AGAIN_AFTER).await;
         holder.batch_execute("ROLLBACK").await.unwrap();
         assert_eq!(catalog.current(&table).await.unwrap(), None);
 
@@ -2717,7 +2786,7 @@ pub(crate) mod tests {
         let said = format!("{denied:#}");
         assert!(code_of(&denied) == Some(&SqlState::INSUFFICIENT_PRIVILEGE) && said.contains("ask the catalog") && !said.contains("make the catalog's tables"), "{said}");
 
-        // A lock wait during CREATE is counted, told, and does not set `silent`.
+        // A lock wait during CREATE is counted, told, and remembered as locked within TRY_AGAIN_AFTER.
         holder.batch_execute("DROP TABLE siglake_keepers").await.unwrap();
         holder.batch_execute("BEGIN; CREATE TABLE siglake_keepers (x int)").await.unwrap();
         let creating = Catalog::postgres_waiting(&own, lock_wait);
@@ -2725,9 +2794,11 @@ pub(crate) mod tests {
         let first = creating.current(&table).await.unwrap_err();
         assert!(waited_out(&first) && locks_waited_out() > before && format!("{first:#}").contains("make the catalog's tables"), "{first:#}");
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let before = locks_waited_out();
+        let (at, before) = (std::time::Instant::now(), locks_waited_out());
         let second = creating.current(&table).await.unwrap_err();
-        assert!(waited_out(&second) && locks_waited_out() > before, "{second:#}");
+        assert!(waited_out(&second) && away(&second) && locks_waited_out() == before, "{second:#}");
+        assert!(at.elapsed() < Duration::from_millis(200), "{:?}", at.elapsed());
+        tokio::time::sleep(TRY_AGAIN_AFTER).await;
         holder.batch_execute("ROLLBACK").await.unwrap();
         assert_eq!(creating.current(&table).await.unwrap(), None);
         drop(holder);
