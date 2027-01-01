@@ -1410,18 +1410,16 @@ fn in_columns(rows: Arc<dyn ExecutionPlan>, columns: &SchemaRef) -> Result<Arc<d
 /// The sort `sort`, which sorts by `by`, with its columns in the order of
 /// their names, and what it sorts by told of them there.
 ///
-/// Which order a sort has its columns in is nothing of the question's. A
-/// plan puts them in the question's order where the rows are read, under
-/// the sort, or leaves them in the table's order there and puts them in the
-/// question's over it. It was seen to do the first where all that a part
-/// had to read was one row group that the question's time cuts, and the
-/// second where there was more, or nothing. A question over a time that
-/// begins and ends inside files and reaches into few of them has parts of
-/// both kinds: they came in columns of the same names and types, in two
-/// orders, and were not put together. In the order of their names they
-/// come in one, where the question gives them no names of its own: a plan
-/// that puts them in the question's order names them as the question does,
-/// and the parts of `select body as message` may still not fit.
+/// Which order a sort has its columns in is nothing of the question's, and
+/// two parts of one question may have them in two: where the table is
+/// joined to rows that the question gives, or to each of them, one part's
+/// plan was seen to have the columns of those before the table's own and
+/// another's after them. They came in columns of the same names and types
+/// and were not put together. In the order of their names they come in one.
+///
+/// The names themselves are one in every part: a part's rows are read so
+/// that what the question calls its columns is put to them over the sort,
+/// whatever the part has to read ([`crate::provider`]).
 ///
 /// Where two columns have one name, which a question may not ask of one
 /// table, the sort is left as it is.
@@ -4528,8 +4526,12 @@ pub(crate) mod tests {
             same("select body, length(body) as letters from logs where service_name = 'svc-1' order by body desc limit 20", Kind::Sorted),
             same("select body from logs where service_name = 'svc-2' order by body", Kind::Sorted),
             // Of a time that begins and ends inside files and reaches into few: of three parts one reads a single row group that
-            // the time cuts, and its plan has the columns in another order at the sort than the plans of the others.
+            // the time cuts. Its plan has the same columns at the sort as the others' all the same, by the table's names and not
+            // by those the question gives them; or, where given rows are joined, in another order.
             same(&format!("select body, service_name from logs where {few} order by body limit 7"), Kind::Sorted),
+            same(&format!("select body as message, service_name as service from logs where {few} order by message limit 7"), Kind::Sorted),
+            same(&format!("select service_name as body, body as service_name from logs where {few} order by service_name limit 7"), Kind::Sorted),
+            same(&format!("select l.body, v.n, l.service_name from logs as l cross join (values (2), (1)) as v(n) where {few} order by l.body, v.n desc limit 7"), Kind::Sorted),
             same(&format!("select body from logs where {few} order by service_name, body limit 7"), Kind::Sorted),
             same(&format!("select severity_text, body, service_name from logs where {few} order by severity_number, timestamp_ns desc limit 7"), Kind::Sorted),
             // Rows left out of the start of a sorted answer are left out once, above the sort.
@@ -4754,21 +4756,25 @@ pub(crate) mod tests {
     }
 
     /// Two plans of one sorted question may have the same columns at the
-    /// sort in two orders, by what each part has to read. What a
-    /// part gives there is in the order of the columns' names, and so is
-    /// what is said of it.
+    /// sort in two orders, as those of a table joined to given rows do here.
+    /// What a part gives there is in the order of the columns' names, and so
+    /// is what is said of it. Of the table alone they have them in one, by
+    /// the table's names, also where all that a part reads is one row group
+    /// that the time cuts and the question names them otherwise.
     #[tokio::test]
     async fn the_parts_of_a_sort_have_their_columns_in_one_order_however_each_is_planned() {
         let dir = std::env::temp_dir().join(format!("siglake-shared-orders-{}", std::process::id()));
         let engine = reader(&dir).await;
         let names = |plan: &Arc<dyn ExecutionPlan>| -> Vec<String> { plan.schema().fields().iter().map(|field| field.name().clone()).collect() };
-        let few = format!("timestamp_ns >= {} and timestamp_ns < {}", time(900), time(1_950));
-        for (select, by, at_the_cut) in [
-            ("body, service_name", "body", "body Utf8, service_name Utf8"),
-            ("body", "service_name, body desc", "body Utf8, service_name Utf8"),
-            ("severity_text, body, service_name", "body", "body Utf8, service_name Utf8, severity_text Utf8"),
+        let few = |of: &str| format!("{of}timestamp_ns >= {} and {of}timestamp_ns < {}", time(900), time(1_950));
+        let given = "(values ('svc-0', 'zero', 3), ('svc-1', 'one', 2), ('svc-2', 'two', 1))";
+        for (sql, orders, at_the_cut) in [
+            (format!("select * from logs as l join {given} as v(k, word, n) on l.service_name = v.k where {} order by l.body limit 7", few("l.")), 2, ""),
+            (format!("select l.body, v.n, l.service_name from logs as l cross join (values (2), (1)) as v(n) where {} order by l.body, v.n desc limit 7", few("l.")), 2, ""),
+            (format!("select body, service_name from logs where {} order by body limit 7", few("")), 1, "body Utf8, service_name Utf8"),
+            (format!("select body as message, service_name as service from logs where {} order by message limit 7", few("")), 1, "body Utf8, service_name Utf8"),
+            (format!("select severity_text, body, service_name from logs where {} order by body limit 7", few("")), 1, "body Utf8, service_name Utf8, severity_text Utf8"),
         ] {
-            let sql = format!("select {select} from logs where {few} order by {by} limit 7");
             let (mut planned, mut given, mut reads) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
             for share in parts(3, GRAINS[0]) {
                 let (cut, rows) = part_of(&engine, &sql, &share).await;
@@ -4776,8 +4782,8 @@ pub(crate) mod tests {
                 given.insert(names(&rows));
                 reads.insert(cut.reads().to_string());
             }
-            assert_eq!((planned.len(), given.len(), reads.len()), (2, 1, 1), "{sql}: {planned:?} {given:?} {reads:?}");
-            assert!(reads.first().unwrap().ends_with(&format!("| {at_the_cut}")), "{sql}: {reads:?}");
+            assert_eq!((planned.len(), given.len(), reads.len()), (orders, 1, 1), "{sql}: {planned:?} {given:?} {reads:?}");
+            assert!(reads.first().unwrap().ends_with(at_the_cut), "{sql}: {reads:?}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

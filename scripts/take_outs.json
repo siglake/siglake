@@ -5896,5 +5896,12 @@
     "by": "reader: the_parts_of_a_sort_have_their_columns_in_one_order_however_each_is_planned the_parts_of_a_question_put_together_answer_as_the_whole_plan a_question_asked_in_parts_is_answered_as_by_one_reader_at_each_cut",
     "old": "        let (below, by) = by_their_names(node, by)?;",
     "new": "        let below = node.clone();"
+  },
+  {
+    "name": "a-parts-one-scan-that-asks-the-time-is-left-by-itself",
+    "file": "query/src/provider.rs",
+    "by": "reader: a_question_that_names_its_columns_is_asked_in_parts the_parts_of_a_sort_have_their_columns_in_one_order_however_each_is_planned the_parts_of_a_question_put_together_answer_as_the_whole_plan",
+    "old": "            1 if part.is_some() && plans[0].is::<FilterExec>() => {",
+    "new": "            1 if part.is_some() && plans[0].is::<FilterExec>() && false => {"
   }
 ]

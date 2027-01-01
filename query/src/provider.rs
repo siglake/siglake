@@ -5405,6 +5405,17 @@ impl LogsTable {
             // question are put together step for step.
             0 if part.is_some() => Arc::new(RowCountExec::new(projected, 0).of_a_part()),
             0 => Arc::new(EmptyExec::new(projected)),
+            // Nor is a part's one scan left by itself where the rows it
+            // reads are still asked their time. The question's columns are
+            // put in such a step as it has them, in its order and by the
+            // names it gives them, and so under a sort; of several scans,
+            // and of none, they are named above the sort. The parts of one
+            // question would name their columns otherwise where their plans
+            // are cut. So every part that asks that has more than one.
+            1 if part.is_some() && plans[0].is::<FilterExec>() => {
+                plans.push(Arc::new(RowCountExec::new(projected, 0).of_a_part()));
+                UnionExec::try_new(plans)?
+            }
             1 => plans.pop().expect("one plan"),
             _ => UnionExec::try_new(plans)?,
         })

@@ -260,9 +260,10 @@ fn asked_in_parts() -> Vec<(&'static str, String)> {
         ("sorted", "select l.body from logs as l join (values ('svc-0'), ('svc-2')) as v(service) on l.service_name = v.service order by l.body desc limit 10".to_string()),
         ("sorted", SORTED.to_string()),
         ("sorted", "select body, length(body) as letters from logs order by letters desc, body limit 10".to_string()),
-        // Of few files, the first and the last of them in part: of four parts one is planned with its columns in another order
-        // than the others.
+        // Of few files, the first and the last of them in part: of four parts one reads a single row group that the time cuts.
+        // And so of each row with each of given ones, where the plans of the parts have the columns in two orders.
         ("sorted", format!("select body, service_name from logs where timestamp_ns >= {} and timestamp_ns < {} order by body limit 7", time(900), time(1_950))),
+        ("sorted", format!("select l.body, v.n, l.service_name from logs as l cross join (values (2), (1)) as v(n) where timestamp_ns >= {} and timestamp_ns < {} order by l.body, v.n desc limit 7", time(900), time(1_950))),
         ("counts", GATHERED[3].1.to_string()),
     ]
 }
@@ -329,27 +330,22 @@ fn named_by_the_question() -> Vec<String> {
     ]
 }
 
-/// The parts of such a question may have a column by two names where they
-/// are cut, the table's in one and the question's in another: then they do
-/// not fit. It is answered as one reader answers it all the same, and no
-/// reader is left out for it.
+/// The parts of such a question have its columns by one name where they are
+/// cut, the table's, whatever each has to read, and so fit: it is asked in
+/// parts, answered as one reader answers it, and no reader is left out.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_question_that_names_its_columns_leaves_no_peer_out() {
-    let mut unfit = 0;
+async fn a_question_that_names_its_columns_is_asked_in_parts() {
     for of in [2, 3, 4] {
         let readers = Readers::of("as", of).await;
         let (asker, alone) = (readers.asker().await, readers.alone().await);
         for sql in named_by_the_question() {
-            assert_eq!(answered(&asker, &sql).await.0, answered(&alone, &sql).await.0, "{of} readers: {sql}");
+            let (rows, stats) = answered(&asker, &sql).await;
+            assert_eq!((rows, stats.get("parts")), (answered(&alone, &sql).await.0, Some(&parts(of, "sorted", 0))), "{of} readers: {sql}");
             assert_eq!(measured(&asker, "siglake_query_peers_at_hand").await, of as u64 - 1, "{of} readers: {sql}");
         }
-        for (why, parts) in asker.engine.parts_not_given() {
-            assert!(why == "question" || parts == 0, "{of} readers: {parts} parts not given: {why}");
-            unfit += parts;
-        }
+        assert!(asker.engine.parts_not_given().iter().all(|(_, parts)| *parts == 0), "{of} readers: {:?}", asker.engine.parts_not_given());
         readers.gone();
     }
-    assert!(unfit > 0, "every part fitted, so these questions show nothing");
 }
 
 /// The values a question names go with its parts: every reader puts them

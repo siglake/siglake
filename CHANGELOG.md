@@ -184,38 +184,35 @@
   files from another line of versions that has the same number as the one that
   the catalog names. 1.0.5 names both under "Not in it yet".
 
-- **A question that keeps a few rows in an order other than by time leaves no
-  sound peer out, and is answered in parts in more of its forms. One that names
-  a column with `as` can still end at one reader.** 1.0.5 names the fault under
-  "Not in it yet": "A question that keeps a few rows in an order other than by
-  time can end at one reader, and leave a sound peer out for some five
-  seconds". Over a time that begins and ends inside files and reaches into few
-  of them, the parts of two readers named the same columns in two orders, or
-  one of them by the names that the question gives them, and were not put
-  together. Every reader now gives the columns of such a part in the order of
-  their names, and a question that selects columns by the names the table has
-  for them stays in parts without `timestamp` among what it selects. What is
-  left: a column given another name (`select body as message`), also in a `with`
-  or in a question within, and a count over the few rows kept. Such a question
-  can still be answered by the asked reader alone. No answer is wrong.
+- **A question that keeps a few rows in an order other than by time is answered
+  in parts, and leaves no sound peer out.** 1.0.5 names the fault under "Not in
+  it yet": "A question that keeps a few rows in an order other than by time can
+  end at one reader, and leave a sound peer out for some five seconds". Over a
+  time that begins and ends inside files and reaches into few of them, the
+  parts of two readers named the same columns in two orders, or one of them by
+  the names that the question gives them (`select body as message`), and were
+  not put together. Every reader now plans such a part in one shape, with its
+  columns in the order of their names, and such a question stays in parts
+  without `timestamp` among what it selects.
 
-  A part that does not fit with the others leaves no peer out any more, whatever
-  its columns are. Where its reader planned it on the same terms, the asked
-  reader goes on asking that peer for its parts of other questions: in
-  `siglake_query_parts_not_given` it is counted `question` and not `refused`,
-  and the log says so of a peer once a minute at the most. Where rows are equal
-  in all that a question sorts by, it may keep others of them in parts than a
-  reader alone does, as two readers alone may.
+  Should a part not fit with the others all the same, its peer is not left out
+  for it, where the two readers are of one build and planned it on the same
+  terms: the asked reader answers without that part, and goes on asking the peer
+  for its parts of other questions. In `siglake_query_parts_not_given` such a
+  part is counted `question` and not `refused`, and the log says so of a peer
+  once a minute at the most. Where rows are equal in all that a question sorts
+  by, it may keep others of them in parts than a reader alone does, as two
+  readers alone may.
 
   Ninety such questions were asked of two readers, of three and of four, one at
   a time, of two tables at rest on one machine, and the same ninety with `as
   message` and `as service` for the columns they select. Of either ninety, 25,
   65 and all 90 ended at one reader and left a peer out without the change.
-  With it the first ninety were all answered in parts. Of those that name their
-  columns as many ended at one reader as before, and none left a peer out.
-  Every answer was that of a reader without peers, row for row. How long such a
-  question takes was not measured, and a table that is being written was not
-  tried.
+  With it every one was answered in parts, no peer was left out, and every
+  answer was that of a reader without peers, row for row. They were of five
+  forms, over eighteen times. Another 481, of 37 forms and of two small tables,
+  were answered so too. How long such a question takes was not measured, and a
+  table that is being written was not tried.
 
 ## 1.0.5, 1 January 2027
 
