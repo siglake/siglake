@@ -358,6 +358,15 @@ impl ServeArgs {
     pub fn wal(&self) -> Option<&PathBuf> {
         self.wal_dir.as_ref().filter(|_| !self.no_wal)
     }
+
+    /// Whether this start may leave versions of a table out, or make one
+    /// anew. Such a one looks at the files that it was given before it opens
+    /// a table, to end with nothing changed where it lacks one. Any other
+    /// takes nothing away as it opens them, and looks after that: a
+    /// directory that is made with a table may be where such a file is to be.
+    fn looks_first(&self) -> bool {
+        self.engine.go_on_from_older_version || self.engine.make_over_old_files
+    }
 }
 
 /// What one ingest thread holds of one table: the segment that is open, and
@@ -3403,11 +3412,8 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
     crate::seen::WINDOW_SECS.store(args.remember_requests, Relaxed);
     let seed = crate::seen::seed(log.as_deref().unwrap_or("the server's own table"));
     let log = log.zip(args.wal()).map(|(name, dir)| Log { name, dir: dir.to_path_buf(), stop_at_another: args.wal_stop_at_another_record });
-    // Read before a table is opened, which is where a start goes on from an
-    // older version or makes one anew: where they cannot be read it ends
-    // with nothing changed. They are looked at again as they change.
-    let tokens = Tokens::named(args.tokens.as_deref())?;
-    let limited = crate::limits::Limits::named(args.limits.as_deref())?;
+    let given = || anyhow::Ok((Tokens::named(args.tokens.as_deref())?, crate::limits::Limits::named(args.limits.as_deref())?));
+    let looked_at = args.looks_first().then(given).transpose()?;
     let engine = Engine::start_shared(&args.engine, metrics.clone(), log, shared.as_ref(), None)?;
     let threads = args.ingest_threads.max(1);
     let (may_use, of_a_group) = crate::metrics::memory_and_whence();
@@ -3486,6 +3492,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
         _ => None,
     };
 
+    let (tokens, limited) = looked_at.map_or_else(given, Ok)?;
     // The table's namespace in the catalog, when it is kept in one.
     let own_workspace = args.engine.catalog_table.as_deref().and_then(|name| name.split_once('.')).map_or(DEFAULT_WORKSPACE, |(namespace, _)| namespace).to_string();
     let mut shards = Vec::with_capacity(threads);
@@ -3587,13 +3594,13 @@ pub fn run_serve(mut args: ServeArgs) -> Result<()> {
     if let (Some(dir), Some(reserve)) = (args.wal(), reserve) {
         crate::merge::set_beside_log(dir, reserve, metrics.clone());
     }
-    // Opened before a table is, as the tokens are read ([`begin`]). What an
-    // earlier run wrote there is taken away once the tables are open: a
-    // start that is refused leaves it.
-    let stats_log = match &args.stats_log {
-        Some(path) => Some(std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path).with_context(|| format!("create {}", path.display()))?),
-        None => None,
+    // What an earlier run wrote to the file of the counters is taken away
+    // once the tables are open, and before the port is asked for.
+    let counters = |emptied: bool| match &args.stats_log {
+        Some(path) => std::fs::OpenOptions::new().write(true).create(true).truncate(emptied).open(path).with_context(|| format!("create {}", path.display())).map(Some),
+        None => Ok(None),
     };
+    let looked_at = if args.looks_first() { counters(false)? } else { None };
     let (engine, tables, shards) = begin(&args, &metrics)?;
     let threads = shards.len();
     let mut conn_txs = Vec::with_capacity(threads);
@@ -3604,12 +3611,16 @@ pub fn run_serve(mut args: ServeArgs) -> Result<()> {
         handles.push(ingest_thread(id, shard, rx)?);
     }
 
-    // A pipe or a terminal has no length to take away.
-    if let Some(file) = &stats_log {
-        if file.metadata()?.is_file() {
-            file.set_len(0)?;
+    let stats_log = match looked_at {
+        Some(file) => {
+            // A pipe or a terminal has no length to take away.
+            if file.metadata()?.is_file() {
+                file.set_len(0)?;
+            }
+            Some(file)
         }
-    }
+        None => counters(true)?,
+    };
     let reporter = spawn_reporter(metrics.clone(), Duration::from_secs(1), stats_log);
     if let Some(dir) = args.wal() {
         watch_damaged(metrics.clone(), dir.clone(), reporter.clone(), Duration::from_secs(30))?;
@@ -8416,14 +8427,15 @@ mod tests {
         }
     }
 
-    /// A start that is to go on from the older version looks first at what
-    /// else it was given: where it cannot read the tokens or the limits, or
-    /// write its counters, it ends with the table, its lists and what is
-    /// remembered of requests as they were, and a start without the setting
-    /// is refused after it as before. That one leaves the counters of an
-    /// earlier run.
+    /// A start that is to go on from the older version, or to make the table
+    /// anew, looks first at what else it was given: where it cannot read the
+    /// tokens or the limits, or write its counters, it ends with the table,
+    /// its lists and what is remembered of requests as they were, and with
+    /// the counters of an earlier run. A start without such a setting is
+    /// refused after it as before, and for the table and not for the file:
+    /// it looks at that once its table is open.
     #[test]
-    fn a_start_that_lacks_a_file_ends_before_it_goes_on_from_an_older_version() {
+    fn a_start_that_lacks_a_file_ends_before_it_leaves_out_a_version_or_makes_a_table_anew() {
         use clap::Parser;
         // The start of the program itself tells merges and folds of its log,
         // and with them the whole process.
@@ -8450,16 +8462,80 @@ mod tests {
             format!("{:#}", ended.expect_err("it ends"))
         };
         let all = || (at(), crate::iceberg::tests::all_under(&table.dir.join("table")), kept.exists());
-        let (before, nowhere) = (all(), table.dir.join("nowhere/file"));
-        for (flag, why) in [("--tokens", "read the tokens at"), ("--limits", "read the limits at"), ("--stats-log", "create")] {
-            let said = started(&["--go-on-from-older-version", flag, nowhere.to_str().unwrap()]);
-            assert!(said.starts_with(&format!("{why} {}", nowhere.display())), "{said}");
-            assert!(all() == before, "a start that could not have its {flag} had changed something by then");
-            let said = started(&["--stats-log", counters.to_str().unwrap()]);
-            assert!(said.contains("and version 3 was made, with 12 rows: "), "{said}");
-            assert_eq!(std::fs::read_to_string(&counters).unwrap(), "an earlier run's");
+        let nowhere = table.dir.join("nowhere/file");
+        let (nowhere, counters_at) = (nowhere.to_str().unwrap(), counters.to_str().unwrap());
+        for (setting, refused) in [("--go-on-from-older-version", "and version 3 was made, with 12 rows: "), ("--make-over-old-files", "no table is made over them")] {
+            if setting == "--make-over-old-files" {
+                assert!(table.rt.block_on(table.catalog.forget(&table.name)).unwrap());
+            }
+            let before = all();
+            for (flag, why) in [("--tokens", "read the tokens at"), ("--limits", "read the limits at"), ("--stats-log", "create")] {
+                let said = started(&[setting, flag, nowhere]);
+                assert!(said.starts_with(&format!("{why} {nowhere}")), "a start with {setting} that could not have its {flag} ended with something else: {said}");
+                assert!(all() == before, "a start with {setting} that could not have its {flag} had changed something by then");
+                let said = started(&[flag, nowhere]);
+                assert!(said.contains(refused), "a start without {setting} looked at its {flag} before its table: {said}");
+            }
+            started(&[setting, "--stats-log", counters_at, "--tokens", nowhere]);
+            assert_eq!(std::fs::read_to_string(&counters).unwrap(), "an earlier run's", "a start with {setting} that was refused had taken away the counters of an earlier run");
         }
         table.over();
+    }
+
+    /// A server makes the file of its counters once its tables are open, so
+    /// that it may lie in a directory that only the making of the server's
+    /// own table makes, and takes away then what an earlier run wrote there:
+    /// not where its table is refused, and where it listens also with the
+    /// setting by which it had looked at the file before.
+    #[test]
+    fn a_server_makes_and_empties_the_file_of_its_counters_once_its_tables_are_open() {
+        use clap::Parser;
+        const TOLD: &str = "SIGLAKE_TEST_COUNTERS";
+        if let Ok(told) = std::env::var(TOLD) {
+            // One that listens goes on until it is killed.
+            eprintln!("it ends: {:#}", run_serve(Asked::parse_from(told.split('\n')).serve).unwrap_err());
+            return;
+        }
+        let dir = scratch("counters");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (url, wal, counters) = (format!("file://{}", dir.join("new/table").display()), dir.join("wal"), dir.join("new/counters"));
+        let started = |flags: &[&str]| {
+            let asked = ["serve", "--listen", "127.0.0.1:0", "--ingest-threads", "1", "--workers", "2", "--sink", &url, "--wal-dir", wal.to_str().unwrap(), "--stats-log", counters.to_str().unwrap()];
+            let mut server = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "server::tests::a_server_makes_and_empties_the_file_of_its_counters_once_its_tables_are_open", "--nocapture"])
+                .env(TOLD, [&asked[..], flags].concat().join("\n"))
+                .env_remove("SIGLAKE_CATALOG")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let (mut said, mut listens) = (String::new(), false);
+            for line in std::io::BufRead::lines(std::io::BufReader::new(server.stderr.take().unwrap())) {
+                let line = line.unwrap();
+                listens = line.starts_with("siglake listening on ");
+                said += &format!("{line}\n");
+                if listens {
+                    break;
+                }
+            }
+            let has = std::fs::read_to_string(&counters);
+            server.kill().unwrap();
+            server.wait().unwrap();
+            (listens, has.is_ok_and(|has| has.contains("an earlier run's")), said)
+        };
+        let (listens, _, said) = started(&[]);
+        assert!(listens, "the first start of a server whose counters lie where only the making of its table makes a directory: {said}");
+        let earlier = "an earlier run's\n".repeat(1000);
+        for setting in [&[][..], &["--go-on-from-older-version"]] {
+            std::fs::write(&counters, &earlier).unwrap();
+            let (listens, kept, said) = started(&[setting, &["--index", "none"]].concat());
+            assert!(!listens && said.contains("it ends: the table at "), "{said}");
+            assert!(kept, "a start with {setting:?} that its table refused had taken away the counters of an earlier run");
+            let (listens, kept, said) = started(setting);
+            assert!(listens, "{setting:?}: {said}");
+            assert!(!kept, "a server started with {setting:?} writes its counters over those of an earlier run, and leaves the rest of them");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Nor does a server's upkeep go by the older version, by which the files
