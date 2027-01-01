@@ -2546,7 +2546,18 @@ impl Engine {
             Ok(TreeNodeRecursion::Continue)
         })
         .map_err(Unanswered::of)?;
-        let forecast = table.forecast(&filters, shared::counts_rows_alone(&arranged)).await.map_err(Unanswered::of)?;
+        // A count that the indexes group is the scan of a table of its own,
+        // which has its filters and hands none to the scan above: it is
+        // forecast by them where they are a time alone, and as if it had
+        // none, by every file of the table, where they are not.
+        let of_groups = match counts::of_one_grouping(&arranged).map_err(Unanswered::of)? {
+            Some(filters) => table.forecast_of_groups(&filters).await.map_err(Unanswered::of)?,
+            None => None,
+        };
+        let forecast = match of_groups {
+            Some(forecast) => forecast,
+            None => table.forecast(&filters, shared::counts_rows_alone(&arranged)).await.map_err(Unanswered::of)?,
+        };
         question.asks_indexes(forecast.indexes);
         if forecast.bytes < asks.floor() {
             return left_to_one(asking::OneReader::ReadsLittle);

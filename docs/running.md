@@ -1637,7 +1637,7 @@ For `siglake query`:
 | `--peers` | none | The other readers of the deployment by their addresses (`http://host:port`, with commas between them or the flag given again), not this reader's own: it asks them for parts of its questions. Needs the secret. Without this and `--peers-name` every question is the reader's own. |
 | `--peers-name` | none | In place of `--peers`, a name that answers the address of every reader (`http://name:port`), as a headless Service's does, for readers that are added and taken away. It is looked up every 5 seconds, and each address is asked which reader it is before it is asked for a part, so the name may answer this reader too. |
 | `--peers-silent-seconds` | 3 | How long a peer may give nothing of a part it was asked for before the part is lost and this reader runs it itself ([when a part does not come](#when-a-part-does-not-come)). A peer that is at work on a part says twice a second that it is there, however long the part takes. 1 at the least; 0: a peer is waited for as long as the question may take. |
-| `--parts-from-mib` | 1024 | Mebibytes a question is forecast to read, by the files of its table that its times do not leave out, from which it is asked of the peers in parts. One that reads less is this reader's own and costs no asking. 0: every question that can be asked in parts is, but for the counts that `--parts-from-files` leaves to this reader. |
+| `--parts-from-mib` | 1024 | Mebibytes a question is forecast to read, by the files of its table that its times do not leave out, from which it is asked of the peers in parts. Of a count by one column or by a stretch of time that the indexes group, and that has no condition but a time, it is the part of each of those files that lies in its time, so one over a short time is this reader's own; with readers of few threads it can take up to about twice as long so as in parts, and a lower number here has it asked in parts ([which questions](#which-questions), with figures). One that reads less is this reader's own and costs no asking. 0: every question that can be asked in parts is, but for the counts that `--parts-from-files` leaves to this reader. |
 | `--parts-from-files` | as many as `--lookups`, which is 256 unless told | Files whose indexes a count has to ask, from which it is asked of the peers in parts, where the dictionaries of those indexes alone tell it: how many rows hold one word or one value of a column, or lie in a stretch of whole minutes. One that has fewer to ask is this reader's own. A reader asks so many indexes at once (`--lookups`), so of fewer files none waits until another is answered, and a count that is asked again gains nothing by more readers, each of which has to be asked and to plan the question first. One that is asked for the first time may gain. A lower number asks the peers for such counts of fewer files, a higher one keeps such counts of more files on one reader; no other question goes by it. The default comes from how many indexes one reader asks at once. It is not the best for every use, and no number that was tried is ([which questions](#which-questions), with how to find your own). 0: such a count goes by `--parts-from-mib` alone, as every question did through 1.0.5. |
 
 ## Long questions beside short ones
@@ -2176,12 +2176,25 @@ siglake query --listen 0.0.0.0:7280 --peer-secret /etc/siglake/peer-secret \
 ### Which questions
 
 A question of one table, forecast to read `--parts-from-mib` or more (a
-gibibyte unless told) by the files its times do not leave out (by all the
-table's, whatever its times, where it groups by what the indexes count, a
-value or a stretch of time), while a peer is at hand. Below that a question
-is the asked reader's own and costs no asking. Above it, what is first done
-with the table's rows decides, and of a count that the dictionaries of the
-files' indexes alone tell, how many of those indexes it has to ask:
+gibibyte unless told), while a peer is at hand. Below that a question is the
+asked reader's own and costs no asking. It is forecast by the bytes of the
+files that its times do not leave out. Only a count that the indexes group,
+by values they hold or by a stretch of minutes, hours or days, is forecast
+otherwise:
+
+- By one column or by a stretch of time, and with no condition but a time
+  (`select service_name, count(*) ... where timestamp >= ... group by
+  service_name`), or with none: by the part of each file that lies in its
+  time. Of a file whose time it takes half of, that is half the bytes, as if
+  the file's rows were spread evenly over its time.
+- Any other, as one of the rows that hold a word, or one by two columns: by
+  all the files of the table, whatever its times.
+
+What the first of these costs and saves is said [below](#counts-by-one-column).
+
+Above the number, what is first done with the table's rows decides, and of a
+count that the dictionaries of the files' indexes alone tell, how many of
+those indexes it has to ask:
 
 | the question | |
 |---|---|
@@ -2842,6 +2855,66 @@ release, a clock of another time, not reached).
   [which questions](#which-questions). No figure in
   [benchmarks.md](benchmarks.md) is of a question asked in parts: every one
   of them is one reader's.
+
+### Counts by one column
+
+Through 1.0.5 a count by one column or by a stretch of time was asked in
+parts wherever its table came to `--parts-from-mib`, though its time took one
+small file. Now one that comes to less by its own time is the asked reader's
+own. By readers of two threads and by readers of eight that is sooner where
+the files in its time are small and lie one after another. By readers of two
+threads it is later where the time cuts many files, where a column has many
+values in many large files, and for some counts whose time cuts large files:
+such a count can take up to about twice as long as in parts.
+
+The figures are medians in milliseconds, by the asker's clock, of seven
+starts of the readers: the first asking after each, and the three that follow
+it. All the readers shared one machine of 16 processors, with the tables on
+its own disk, at rest, and one question was asked at a time. So they say
+nothing of what a network adds to a part, nor how much sooner a large part is
+on a machine of its own. A small file is one of 5 MB and 6,000 rows, a large
+one of 61 MB and eight million. Of a file that the time cuts, rows are read.
+The 128 small files lie eight beside one another, as eight writers make them.
+
+| the count | files in its time | of them cut | eight readers of 2 threads, first: one reader's own | first: in parts | again: one reader's own | again: in parts | two readers of 8 threads, first: one reader's own | first: in parts | again: one reader's own | again: in parts |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| by service | 1 small | 0 | 1.8 | 4.1 | 1.3 | 3.1 | 1.8 | 3.3 | 1.3 | 2.4 |
+| by service | 64 small | 2 | 6.6 | 7.7 | 3.6 | 4.9 | 6.6 | 9.5 | 2.8 | 4.2 |
+| by the minute | 64 small | 2 | 6.2 | 7.9 | 3.5 | 4.9 | 7.0 | 9.5 | 3.0 | 4.4 |
+| by service | 128 small | 16 | 17.8 | 11.0 | 11.8 | 7.5 | 11.9 | 15.3 | 5.7 | 6.8 |
+| by service | 16 large | 0 | 8.8 | 6.8 | 1.8 | 3.4 | 5.5 | 6.9 | 1.6 | 3.0 |
+| by one of 2,000 scopes | 16 large | 0 | 31.3 | 16.7 | 24.6 | 13.7 | 14.2 | 14.4 | 10.5 | 13.5 |
+| by service | 4 large | 2 | 171.5 | 126.6 | 147.5 | 143.4 | 45.4 | 44.4 | 40.7 | 41.5 |
+| by service | 16 large | 2 | 178.1 | 241.2 | 147.9 | 237.7 | 46.9 | 45.3 | 41.3 | 40.5 |
+| by one of 2,000 scopes | 16 large | 2 | 225.7 | 291.7 | 193.5 | 288.8 | 62.6 | 57.0 | 65.9 | 53.7 |
+
+In all, 71 such counts were asked. With eight readers of two threads the
+asked reader alone was later than the parts in 17 of them when asked again
+and in 20 the first time, and sooner in 46 and 41. With two readers of eight
+threads it was later in 8 when asked again and in none the first time, and
+sooner in 57 and 39. Later and sooner are said only where the two differ by
+more than the starts lie apart.
+
+Eight askers at once, each asking one such count after another for half a
+minute, were answered so many by two readers of eight threads (medians of
+three times; the slowest answer beside them, in milliseconds):
+
+| the askers | files of the table | one reader's own | in parts | slowest: one reader's own | slowest: in parts |
+|---|---|---:|---:|---:|---:|
+| all eight at one reader | small | 90,782 | 59,584 | 7 | 9 |
+| all eight at one reader | large | 1,355 | 1,657 | 584 | 423 |
+| four at each of the two | small | 100,185 | 59,114 | 8 | 9 |
+| four at each of the two | large | 2,523 | 2,532 | 309 | 267 |
+
+Where all ask one reader, the others do nothing for such a count that it
+keeps. So let every reader be asked, as a Service or a balancer in front of
+them has it.
+
+Where your readers have few threads and such counts are what they are mostly
+asked, try a lower `--parts-from-mib`: the count by scope above comes to 933
+MiB. It holds for every other question as well, and 0 asks all of them in
+parts, as before. An answer's `stats` say `"one_reader": "reads_little"`
+where a count was kept, and `parts` where it was not.
 
 ## What to watch
 

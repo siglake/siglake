@@ -1451,6 +1451,26 @@ impl LogsTable {
         Ok(Forecast { bytes, indexes })
     }
 
+    /// [`LogsTable::forecast`] of the rows that `filters` choose, counted
+    /// by the values of one column or by stretches of minutes
+    /// ([`crate::counts::of_one_grouping`]), where the filters say a time
+    /// and nothing else. `None` where they say more.
+    ///
+    /// Such a count asks the dictionary of each file the time holds how
+    /// many rows each value has, and reads the rows of a file it cuts
+    /// through for the one column. So it is the work of the part of each
+    /// file that lies in the time ([`TimeRange::bytes_of`]), and not that
+    /// of a file whose first minute it takes.
+    pub(crate) async fn forecast_of_groups(&self, filters: &[Expr]) -> Result<Option<Forecast>> {
+        let loaded = self.loaded().await?;
+        let mut time = TimeRange::ALL;
+        for filter in filters {
+            let Class::Time(range) = classify(filter, &self.schema, loaded.indexed) else { return Ok(None) };
+            time = time.and(range);
+        }
+        Ok(Some(Forecast { bytes: loaded.files.iter().map(|file| time.bytes_of(file)).sum(), indexes: None }))
+    }
+
     /// How many files' indexes are asked for a count of the rows that
     /// `question` chooses in `time`, where their dictionaries alone tell it:
     /// each says how many of its file's rows hold a term, in a request a
@@ -4028,6 +4048,17 @@ impl TimeRange {
 
     fn holds(&self, file: &File) -> bool {
         file.min_ts_ns >= self.lo && file.max_ts_ns <= self.hi
+    }
+
+    /// The bytes of `file` that lie in the range, if each of its
+    /// nanoseconds had as many: all of a file it holds, none of one it
+    /// leaves out. The list says no more of a file's rows than the first
+    /// and the last time among them.
+    fn bytes_of(&self, file: &File) -> u64 {
+        let nanoseconds = |from: i64, to: i64| (i128::from(to) - i128::from(from) + 1).max(0);
+        let within = nanoseconds(self.lo.max(file.min_ts_ns), self.hi.min(file.max_ts_ns));
+        // A file's last time is not before its first, so it has one at least.
+        (i128::from(file.size) * within / nanoseconds(file.min_ts_ns, file.max_ts_ns).max(1)) as u64
     }
 
     /// Where the times from `first` to `last`, both included and each
@@ -7199,6 +7230,22 @@ mod tests {
         assert!(!range.overlaps(&file(2000, 5000)));
         assert!(!range.overlaps(&file(0, 999)));
         assert_eq!(TimeRange::ALL.and(range), range);
+    }
+
+    #[test]
+    fn a_file_has_the_bytes_of_a_time_range_that_its_times_lie_in() {
+        let file = |min, max| File { key: Path::from("f"), size: 7_000, rows: 1, min_ts_ns: min, max_ts_ns: max, index: None, tail: 0 };
+        let range = TimeRange { lo: 1000, hi: 1999 };
+        // Held, and held by a hair; the half of it; its first nanosecond and its last; and none of it.
+        for (min, max, bytes) in [(1000, 1999, 7_000), (1500, 1500, 7_000), (500, 1499, 3_500), (1999, 2998, 7), (1, 1000, 7), (2000, 2999, 0), (0, 999, 0), (999, 999, 0)] {
+            assert_eq!(range.bytes_of(&file(min, max)), bytes, "{min} to {max}");
+        }
+        // A range within the file, one of no time at all, and a file as large and as long as can be told.
+        assert_eq!(range.bytes_of(&file(0, 9_999)), 700);
+        assert_eq!(range.and(TimeRange { lo: 2_500, ..TimeRange::ALL }).bytes_of(&file(0, 9_999)), 0);
+        let longest = File { size: u64::MAX >> 1, ..file(i64::MIN, i64::MAX) };
+        assert_eq!(TimeRange::ALL.bytes_of(&longest), longest.size);
+        assert_eq!(TimeRange { lo: 0, hi: i64::MAX }.bytes_of(&longest), longest.size / 2);
     }
 
     /// What a plan holds to say what it is to read of a file of thousands

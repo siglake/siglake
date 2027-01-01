@@ -682,7 +682,10 @@ enum Command {
         /// Mebibytes a question is forecast to read, by the files of its
         /// table that its times do not leave out, from which it is asked
         /// of the peers in parts: one that reads less is answered by this
-        /// reader alone, and costs no asking. 0: every question that can
+        /// reader alone, and costs no asking. A count by one column or by
+        /// a stretch of time that the indexes group, with no condition but
+        /// a time, is forecast by the part of each of those files that
+        /// lies in its time. 0: every question that can
         /// be asked in parts is, but for the counts that
         /// --parts-from-files leaves to this reader.
         #[arg(long, default_value_t = 1024)]

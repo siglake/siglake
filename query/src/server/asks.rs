@@ -660,6 +660,55 @@ async fn a_count_that_dictionaries_tell_is_asked_in_parts_from_so_many_indexes()
     }
 }
 
+/// A count by the values of one column or by stretches of minutes, of a time
+/// and nothing else, is weighed by the part of each file that lies in its
+/// time: it is the asked reader's own where that comes to less than the
+/// reader's floor, and is asked in parts from there on. One of a word, one
+/// by two columns and one of the whole table are weighed by every file there
+/// is. Each answer is one reader's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_count_by_one_column_is_weighed_by_the_part_of_each_file_its_time_takes() {
+    for of in [2, 4] {
+        let readers = Readers::of("weighed", of).await;
+        let alone = readers.alone().await;
+        // The rows of a second each, from 210 s into the 699 of one file to 150 into the 399 of the next.
+        let between = format!("timestamp_ns >= {} and timestamp_ns < {}", time(1_010), time(1_650));
+        let size = |name: &str| std::fs::metadata(readers.dir.join(format!("logs/data/{name}.parquet"))).unwrap().len() as u128;
+        let second = 1_000_000_000;
+        let taken = (size("e") * (489 * second + 1) / (699 * second + 1) + size("b") * (150 * second) / (399 * second + 1)) as u64;
+        let table: u64 = ["a", "b", "c", "d", "e"].into_iter().map(|name| size(name) as u64).sum();
+        assert!(taken > 0 && taken + 1 < table);
+        let (at_it, above_it) = (readers.asker_counting_from(taken, 0).await, readers.asker_counting_from(taken + 1, 0).await);
+        let (at_the_table, above_the_table) = (readers.asker_counting_from(table, 0).await, readers.asker_counting_from(table + 1, 0).await);
+        let by = |what: &str, chosen: &str| format!("select {what}, count(*) as n from logs{chosen} group by 1");
+        for sql in [
+            by("service_name", &format!(" where {between}")),
+            by("date_trunc('minute', timestamp) as minute", &format!(" where {between}")),
+            by("date_trunc('hour', timestamp) as hour", &format!(" where {between}")),
+            format!("select distinct service_name from logs where {between}"),
+            format!("{} having count(*) > 1 order by n desc, service_name limit 2", by("service_name", &format!(" where {between}"))),
+        ] {
+            let whole = answered(&alone, &sql).await.0;
+            assert!(!whole.is_empty(), "{sql}");
+            let (rows, stats) = answered(&at_it, &sql).await;
+            assert_eq!((sorted(rows), &stats["parts"], stats.get("one_reader")), (sorted(whole.clone()), &parts(of, "counts", 0), None), "{of} readers: {sql}");
+            let until_here = readers.taken().await;
+            let (rows, stats) = answered(&above_it, &sql).await;
+            assert_eq!((sorted(rows), left(&stats), to_ask(&stats)), (sorted(whole), Some("reads_little"), None), "{of} readers: {sql}");
+            assert_eq!(readers.taken().await, until_here, "{of} readers: {sql}: nobody is asked for a part");
+        }
+        for sql in [by("service_name", ""), by("service_name", &format!(" where word_terms(body, 'answered') and {between}")), format!("select service_name, severity_text, count(*) as n from logs where {between} group by 1, 2")] {
+            let whole = answered(&alone, &sql).await.0;
+            let (rows, stats) = answered(&at_the_table, &sql).await;
+            assert_eq!((sorted(rows), &stats["parts"]), (sorted(whole.clone()), &parts(of, "counts", 0)), "{of} readers: {sql}");
+            let (rows, stats) = answered(&above_the_table, &sql).await;
+            assert_eq!((sorted(rows), left(&stats)), (sorted(whole), Some("reads_little")), "{of} readers: {sql}");
+        }
+        readers.none_failed().await;
+        readers.gone();
+    }
+}
+
 /// A part that the asked reader was to run itself may be one it cannot plan
 /// either, at the version the question was asked at: the question is then its
 /// own, of the version it has come to. Here a peer gives no part, and the

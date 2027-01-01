@@ -5910,5 +5910,26 @@
     "by": "reader: a_question_that_names_its_columns_is_asked_in_parts the_parts_of_a_sort_have_their_columns_in_one_order_however_each_is_planned the_parts_of_a_question_put_together_answer_as_the_whole_plan the_parts_of_a_question_planned_in_one_stream_answer_as_the_whole_plan",
     "old": "            1 if part.is_some() && plans[0].is::<FilterExec>() => {",
     "new": "            1 if part.is_some() && plans[0].is::<FilterExec>() && false => {"
+  },
+  {
+    "name": "a-count-by-one-column-is-weighed-by-every-file-of-its-table",
+    "file": "query/src/lib.rs",
+    "by": "reader: a_count_by_one_column_is_weighed_by_the_part_of_each_file_its_time_takes",
+    "old": "            Some(filters) => table.forecast_of_groups(&filters).await.map_err(Unanswered::of)?,",
+    "new": "            Some(_) => None,"
+  },
+  {
+    "name": "a-count-by-one-column-is-weighed-by-the-whole-of-a-file-its-time-cuts",
+    "file": "query/src/provider.rs",
+    "by": "reader: a_count_by_one_column_is_weighed_by_the_part_of_each_file_its_time_takes",
+    "old": "loaded.files.iter().map(|file| time.bytes_of(file)).sum()",
+    "new": "loaded.files.iter().filter(|file| time.overlaps(file)).map(|file| file.size).sum()"
+  },
+  {
+    "name": "a-count-by-two-columns-is-weighed-by-its-time",
+    "file": "query/src/counts.rs",
+    "by": "reader: a_count_by_one_column_is_weighed_by_the_part_of_each_file_its_time_takes",
+    "old": ".filter(|by_values| by_values.columns.len() == 1)",
+    "new": ""
   }
 ]

@@ -30,7 +30,7 @@ use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMicr
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, ScalarValue};
 use datafusion::datasource::{provider_as_source, source_as_provider, TableType};
 use datafusion::error::Result;
@@ -149,6 +149,28 @@ impl TableProvider for MinuteCountsTable {
         };
         Ok(Arc::new(CountsExec::new(batch, vec![format!("{} minutes", self.minutes)])))
     }
+}
+
+/// The filters that choose the rows counted, where all that `arranged`, a
+/// question as the plan's own rules have arranged it, takes of its one
+/// table is how many rows each value of one column has, or each stretch of
+/// minutes. `None` of any other: of pairs of values, whose rows are found
+/// by setting one list against another, and of a table read twice.
+pub(crate) fn of_one_grouping(arranged: &LogicalPlan) -> Result<Option<Vec<Expr>>> {
+    let (mut scans, mut found) = (0, None);
+    arranged.apply(|node| {
+        if let LogicalPlan::TableScan(scan) = node {
+            scans += 1;
+            let provider = source_as_provider(&scan.source)?;
+            if let Some(by_values) = provider.downcast_ref::<ValueCountsTable>().filter(|by_values| by_values.columns.len() == 1) {
+                found = Some(by_values.filters.clone());
+            } else if let Some(by_minutes) = provider.downcast_ref::<MinuteCountsTable>() {
+                found = Some(by_minutes.filters.clone());
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(found.filter(|_| scans == 1))
 }
 
 /// The counts, as the one batch of a plan.
