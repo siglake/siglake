@@ -2216,10 +2216,14 @@ files to ask. What was asked, of readers with `--keep-no-data`:
 Eight readers without `--keep-no-data` took 71 to 79 ms for the 46 files
 the first time, and no reader alone was asked beside them. So a count of
 few files that is asked for the first time may be some milliseconds later
-for this rule. A count whose numbers the readers hold waits for no request,
-and was still a little later in parts at 700 files of a hundred rows each:
-four readers that shared the processors of one machine took 3.5 to 3.7 ms
-and one reader there 2.5 ms. Of more files it was not asked.
+for this rule, and is likely to be later by more the more files it has, up
+to the number: between 46 and 585 files that was not asked.
+
+A count whose numbers the readers hold waits for no request, and gains by
+parts only from far more files than the default number. Of files of a
+hundred rows each, four readers that shared the processors of one machine
+took 3.1 ms for 700 and 8.0 ms for 6,000, where one of them alone took 2.3
+and 11.9 ms. Between the two it was not asked.
 
 To see on which side of the number a count of yours lies, start two more
 readers with the deployment's secret and the serving readers as their
@@ -2261,7 +2265,7 @@ where a reader that has peers answered it alone, with why in a word:
 | `list` | the table's list of files answers it, and the files come to `--parts-from-mib` (`reads_little` where they do not) |
 | `no_peer` | no peer was at hand |
 | `no_room` | there was no room for its parts together when they were planned |
-| `refused` | this reader could not plan its own part at the version of the table the parts were asked at |
+| `refused` | this reader could not plan a part it was to run itself, its own or one that a peer did not give, at the version of the table the parts were asked at |
 
 Of a count that dictionaries alone tell, `indexes_to_ask` says how many
 indexes it had to ask, in parts or not. A question asked again of the reader

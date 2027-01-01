@@ -1243,7 +1243,8 @@ pub(crate) enum OneReader {
     NoPeer,
     /// There was no room for its parts when they were planned.
     NoRoom,
-    /// Its own part was refused by this reader.
+    /// A part it was to run itself, its own or one that a peer did not give,
+    /// was refused by this reader.
     Refused,
 }
 
