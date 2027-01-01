@@ -1590,7 +1590,7 @@ For `siglake query`:
 | `--storage-cache-mb` | 1500 | What questions read of index and data files, kept in memory between questions. |
 | `--storage-cache-range-kib` | 1024 | The longest range of a data file kept among them. A column of a row group read whole is megabytes, and what a scan reads of them pushes out everything else. It costs scans of the same long column asked at once more than a fifth of their answers, since they no longer share what they read, and has a reader of 8 GiB hold more than a GiB less under scans mixed with other questions. 0: a range of any length is kept. |
 | `--metadata-cache-mb` | 500 | Index directories and Parquet footers kept between questions. |
-| `--lookups` | 256 | How many files' indexes a question asks at once, and how many footers, while its plan is made: where it has more files, some wait until others are answered. It is also what `--parts-from-files` is unless that is told, so to change this changes that. |
+| `--lookups` | 256 | How many files' indexes a question asks at once while its plan is made: where it has more files, some wait until others are answered. It is also what `--parts-from-files` is unless that is told, so to change this changes that. |
 | `--dictionary-cache-mb` | 256 | Dictionary blocks of the word index kept between questions, those of all tables together: what they take in memory, with what each is known by, which for the blocks of small files is most of it. |
 | `--tables-kept` | 4096 | Of the tables found through the catalog, how many are kept: of each its version, its list of files and what was counted of it, some 81 KiB for a small table and more for one of many files. Past that number those asked about longest ago are let go of when a question ends, none that a question holds among them; the next question about one finds it in the catalog again and pays what the first about any table does ([what a reader holds](#what-a-reader-holds)), or reads it as it was where the catalog is away. The tables the reader was started with (`--table`) are neither counted nor let go of. 0: any number, as far as `--tables-kept-mib` allows; with both 0 every table that was ever asked about is kept, as up to 1.0.2. |
 | `--tables-kept-mib` | one part in 32 of the reader's memory | How much those tables may hold together of themselves: 60 KiB are counted of each, and with the list of its files and the directories and tallies of its term packs some 450 bytes more for each file, so 4,096 tables of 40 files count as 310 MiB, which is what they were measured to take. What `--metadata-cache-mb` counts is not in it, and neither is what the reader keeps of the files named in the gathered manifests it has read, some 250 bytes a file (of a table of 200 files in one gathered manifest, 248 bytes a file, where 161 a file were counted of it): where tables are few and of many files they may hold up to about one and a half times the setting beyond it, some 390 MiB at 8 GiB. Past the setting those asked about longest ago are let go of as past `--tables-kept`, but for the sixteen asked about last, however large they are. 256 MiB of 8 GiB. 0: any number. |
@@ -1638,7 +1638,7 @@ For `siglake query`:
 | `--peers-name` | none | In place of `--peers`, a name that answers the address of every reader (`http://name:port`), as a headless Service's does, for readers that are added and taken away. It is looked up every 5 seconds, and each address is asked which reader it is before it is asked for a part, so the name may answer this reader too. |
 | `--peers-silent-seconds` | 3 | How long a peer may give nothing of a part it was asked for before the part is lost and this reader runs it itself ([when a part does not come](#when-a-part-does-not-come)). A peer that is at work on a part says twice a second that it is there, however long the part takes. 1 at the least; 0: a peer is waited for as long as the question may take. |
 | `--parts-from-mib` | 1024 | Mebibytes a question is forecast to read, by the files of its table that its times do not leave out, from which it is asked of the peers in parts. One that reads less is this reader's own and costs no asking. 0: every question that can be asked in parts is, but for the counts that `--parts-from-files` leaves to this reader. |
-| `--parts-from-files` | as many as `--lookups`, which is 256 unless told | Files whose indexes a count has to ask, from which it is asked of the peers in parts, where the dictionaries of those indexes alone tell it: how many rows hold one word or one value of a column, or lie in a stretch of whole minutes. One that has fewer to ask is this reader's own. A reader asks so many indexes at once (`--lookups`): up to that many, more readers get the answers little sooner, and each has to be asked and to plan the question first. A lower number asks the peers for such counts of fewer files, a higher one keeps such counts of more files on one reader; no other question goes by it. The default comes from how many indexes one reader asks at once, and not from a measurement of where parts begin to gain ([which questions](#which-questions)). 0: such a count goes by `--parts-from-mib` alone, as every question did through 1.0.5. |
+| `--parts-from-files` | as many as `--lookups`, which is 256 unless told | Files whose indexes a count has to ask, from which it is asked of the peers in parts, where the dictionaries of those indexes alone tell it: how many rows hold one word or one value of a column, or lie in a stretch of whole minutes. One that has fewer to ask is this reader's own. A reader asks so many indexes at once (`--lookups`), so of fewer files none waits until another is answered, and a count that is asked again gains nothing by more readers, each of which has to be asked and to plan the question first. One that is asked for the first time may gain. A lower number asks the peers for such counts of fewer files, a higher one keeps such counts of more files on one reader; no other question goes by it. The default comes from how many indexes one reader asks at once. It is not the best for every use, and no number that was tried is ([which questions](#which-questions), with how to find your own). 0: such a count goes by `--parts-from-mib` alone, as every question did through 1.0.5. |
 
 ## Long questions beside short ones
 
@@ -2176,15 +2176,16 @@ siglake query --listen 0.0.0.0:7280 --peer-secret /etc/siglake/peer-secret \
 ### Which questions
 
 A question of one table, forecast to read `--parts-from-mib` or more (a
-gibibyte unless told) by the files its times do not leave out, while a
-peer is at hand. Below that a question is the asked reader's own and costs
-no asking. Above it, what is first done with the table's rows decides, and
-of a count that the dictionaries of the files' indexes alone tell, how many
-of those indexes it has to ask:
+gibibyte unless told) by the files its times do not leave out (by all the
+table's, whatever its times, where it groups by what the indexes count, a
+value or a stretch of time), while a peer is at hand. Below that a question
+is the asked reader's own and costs no asking. Above it, what is first done
+with the table's rows decides, and of a count that the dictionaries of the
+files' indexes alone tell, how many of those indexes it has to ask:
 
 | the question | |
 |---|---|
-| an aggregate: `count`, `sum`, one `count(distinct ...)` alone or beside `count(*)`, `approx_distinct`, `approx_percentile_cont`, with or without `group by` | In parts, but for the counts of the last row below. Each reader works out the groups of its part, and only groups cross to the asked reader (`"cut": "states"`); where the indexes give the counts by value, those cross (`"cut": "counts"`). A question over such a grouping that takes none of the values grouped by is the asked reader's own, as `select count(*) from (select distinct service_name from acme.logs) as names`. |
+| an aggregate: `count`, `sum`, one `count(distinct ...)` alone or beside `count(*)`, `approx_distinct`, `approx_percentile_cont`, with or without `group by` | In parts, but for the counts of the last row below. Each reader works out the groups of its part, and only groups cross to the asked reader (`"cut": "states"`); where the indexes give the counts by value, those cross (`"cut": "counts"`). A question over such a grouping that does not use every column it groups by is the asked reader's own, as `select count(*) from (select distinct service_name from acme.logs) as names`. |
 | an aggregate one of whose functions keeps the values it is given: two distinct counts, or one beside a mean (`count(distinct trace_id), avg(duration_ns)`); `median`, `array_agg`, `string_agg` | The asked reader's own. What a part hands on of a group is then a list as long as the group's rows, in one piece, and the asked reader would hold that of every part at once: asked in parts, such questions ended readers of 8 GiB that refuse them alone (507). |
 | a sort that keeps a few rows, by anything but the table's time: `order by duration_ns desc limit 20` | In parts. Each reader keeps the few of its part (`"cut": "sorted"`). |
 | the latest or the earliest few rows by the table's time; a few rows whichever come first (`limit` with no order) | The asked reader's own. It reads only the files that can hold them, or stops when it has them, where every part would find as many of its own. |
@@ -2198,51 +2199,191 @@ of those indexes it has to ask:
 A count of the last kind reads no row and no list of rows. Each file has one
 index, and each index says one number. The first time a reader asks, that is
 from one request to some three an index. Later it is one, or none where the
-reader holds what says the number: the index's directory for a word that many
-rows hold, and a block of its dictionary for another. A reader asks
-`--lookups` indexes at once, so of fewer files all are asked together, and
-more readers get the answers little sooner. Of more files some wait until
-others are answered, and that wait is what the peers take away. The default
-number comes from this alone, and where parts begin to gain was not
-measured: nothing was asked of eight readers that had between 46 and 585
-files to ask. What was asked, of readers with `--keep-no-data`:
+reader holds what says the number: the index's directory for a word that
+many rows hold, and a block of its dictionary for another. A reader asks
+`--lookups` indexes at once, so of fewer files none waits until another is
+answered. Of more files some do, and that wait is what the peers take away.
+The default number comes from this alone. It is not a number from which
+parts were found to be sooner: by what was measured, which follows, no
+number is right both for a count that is asked for the first time and for
+one that is asked again.
 
-| files to ask | where the numbers were | one reader | eight readers |
-|---:|---|---:|---:|
-| 46 | in the indexes' directories, which a reader keeps | 1.3 to 1.4 ms | 3.8 to 4.1 ms |
-| 46 | in the store, the first time | 86 to 88 ms | 82 to 94 ms |
-| 674 | in the store, each time | 92 to 100 ms | 67 to 70 ms |
+The figures that follow were measured before 1.0.6 was released, on 1.0.5's
+candidate (1.0.5-rc.1) with this rule put into it, before anything else of
+1.0.6 was. Two tables at rest, of a billion log records in 39 files and of
+ten billion in 585, were asked by one reader and by eight, each reader on a
+machine of 16 processors of its own. At rest, no file came or went between
+the askings, and the eight were asked through one and the same of them each
+time. A count asked again through another reader than before, and one asked
+again in parts of a table that is being written, is likely to be later than
+is said here ([why](#what-it-costs-and-what-is-not-known-of-it)); how much
+later was not measured.
 
-Eight readers without `--keep-no-data` took 71 to 79 ms for the 46 files
-the first time, and no reader alone was asked beside them. So a count of
-few files that is asked for the first time may be some milliseconds later
-for this rule, and is likely to be later by more the more files it has, up
-to the number: between 46 and 585 files that was not asked.
+The eight were asked in two ways: always in parts (`--parts-from-files 0`),
+and with the default number, 256, by which the asked reader keeps the counts
+of 11 to 39 files and asks those of 585 in parts. The figures are medians in
+milliseconds by the asker's clock, which says some 0.3 ms more than an
+answer's `elapsed_ms`: of 10 askings right after the readers' start and of
+50 later ones, and where the eight went by the default number of 15 and 75
+in the smaller table and of 12 and 60 in the larger. One question was asked
+at a time. Of the three words the least and the most of their three medians
+are given. Single askings lie further apart. Other work used the same store
+meanwhile, and what that cost the figures was not measured.
+
+A round is one start of the readers and the askings that follow it, and
+single rounds lie apart. So a count is called sooner or later here only
+where its two medians differ by more than either side's rounds do, the least
+of them from the most. Where they differ by less, it is said to have taken
+less or more, and in how many of the rounds.
+
+| log records | files to ask | the count | first: one reader | first: eight, in parts | first: eight, default | later: one reader | later: eight, in parts | later: eight, default |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| a billion | 39 | rows that hold a word, for three words | 85 to 89 | 80 to 106 | 85 to 91 | 1.00 to 1.02 | 3.45 to 3.50 | 1.24 to 1.27 |
+| a billion | 39 | a word that no row holds | 126 | 116 | 121 | 1.12 | 3.58 | 1.37 |
+| a billion | 11 | the rows of an hour | 81 | 83 | 85 | 1.09 | 3.69 | 1.35 |
+| ten billion | 585 | rows that hold a word, for three words | 211 to 225 | 158 to 171 | 163 to 168 | 3.00 to 3.09 | 4.17 to 4.28 | 4.12 to 4.17 |
+| ten billion | 585 | a word that no row holds | 172 | 141 | 151 | 2.17 | 4.04 | 3.97 |
+| ten billion | 14 | the rows of an hour | 113 | 115 | 125 | 1.15 | 3.78 | 1.45 |
+| ten billion | 19 | the rows of another hour | 123 | 136 | 127 | 1.17 | 3.76 | 1.46 |
+
+With `--keep-no-data` a reader keeps of what it has read of the indexes
+their directories and no more. So it asks the store each time for all of
+these counts but the words of the smaller table, whose numbers are in the
+directories. The same, asked again:
+
+| log records | files to ask | the count | one reader | eight, in parts | eight, default |
+|---|---:|---|---:|---:|---:|
+| a billion | 39 | rows that hold a word, for three words | 1.01 to 1.02 | 3.39 to 3.51 | 1.22 to 1.26 |
+| a billion | 39 | a word that no row holds | 32 | 34 | 32 |
+| a billion | 11 | the rows of an hour | 32 | 34 | 32 |
+| ten billion | 585 | rows that hold a word, for three words | 86 to 88 | 60 to 61 | 61 to 62 |
+| ten billion | 585 | a word that no row holds | 52 | 53 | 54 |
+| ten billion | 14 | the rows of an hour | 33 | 34 | 33 |
+| ten billion | 19 | the rows of another hour | 33 | 35 | 34 |
+
+- **Sooner by the default number: the counts that stay with the asked
+  reader, asked again.** The three words of 39 files took 1.24 to 1.27 ms,
+  where in parts they took 3.45 to 3.50. The two hours of the larger table
+  took 1.45 and 1.46 ms, where in parts they took 3.78 and 3.76. That is
+  still later than by a reader without peers, by 0.2 to 0.3 ms. A count of
+  all rows, which the list of files answers, is later by as much where the
+  reader has peers: 0.93 ms for 0.72 in the smaller table, and 0.98 for 0.76
+  in the larger.
+- **Later by it: such a count of many files, asked for the first time.** Of
+  39 files it was neither: the three words took 85 to 91 ms by the asked
+  reader alone and 80 to 106 in parts, which took less in five or six of ten
+  rounds, and single askings of either lay between 66 and 191. Of 250 files
+  of the larger table, asked as if they were a table of their own (below),
+  it was later: 219 ms, and 132 in parts.
+- **Later than by one reader: the counts that are asked in parts, asked
+  again, where the readers hold the numbers.** Of the 585 files the three
+  words took 4.12 to 4.17 ms, where one reader took 3.00 to 3.09, and the
+  word that no row holds 3.97, where one took 2.17. The first time all three
+  words took less in parts, 163 to 168 ms for 211 to 225, each in 8 to 10 of
+  ten rounds; but that is no more than the rounds lie apart, which is up to
+  110 ms.
+- **No sooner by the peers: a word that no row holds**, in the larger table,
+  with `--keep-no-data`. It took 54 ms by eight readers and 52 by one.
+  Another such word took the eight 44 ms and the one 34 (medians of 15 later
+  askings): more in each of three rounds, though by no more than the rounds
+  lie apart. Most of the indexes say from what is kept of them that they do
+  not have such a word, so there is little to wait for. A reader cannot tell
+  it from another before it asks.
+
+To see where parts begin to gain, 32 to 450 files of the larger table were
+asked as if they were a table of their own, chosen evenly over its time: the
+count of a word, by eight readers, as the asked reader's own
+(`--parts-from-files` above the number of files) and in parts. Medians of 5
+first askings and of 25 later ones, in milliseconds:
+
+| files to ask | first: one reader's own | first: in parts | later: one reader's own | later: in parts | later, `--keep-no-data`: one reader's own | later, `--keep-no-data`: in parts |
+|---:|---:|---:|---:|---:|---:|---:|
+| 32 | 78 | 92 | 1.40 | 3.58 | 32 | 33 |
+| 64 | 92 | 98 | 1.41 | 3.50 | 34 | 46 |
+| 128 | 149 | 95 | 1.48 | 3.54 | 34 | 41 |
+| 192 | 197 | 90 | 1.59 | 3.60 | 38 | 42 |
+| 250 | 219 | 132 | 1.70 | 3.58 | 45 | 52 |
+| 320 | 268 | 123 | 1.90 | 3.80 | 46 | 51 |
+| 450 | 175 | 161 | 2.79 | 4.04 | 72 | 58 |
+
+The first time, parts were sooner at 192, 250 and 320 files, for this word
+and for one that no row holds: by 81 to 146 ms, and with `--keep-no-data` by
+90 to 123, but for two of these twelve differences, both of the second word,
+which are no larger than the rounds lie apart and fell so in four rounds of
+five. At up to 128 files and at 450 no difference is larger than that. With
+the default settings parts took less at 128 files all the same, in four
+rounds of five for this word (149 ms, and 95 in parts) and in all five for
+the other (150, and 98). At 32 they took more, in all five for this word (78
+ms, and 92 in parts) and in four for the other (84, and 96). At 64 and at
+450 the rounds or the two words did not agree.
+
+Asked again, parts were later at every number, for both words, by 1.2 to 2.2
+ms. With `--keep-no-data`, asked again, they were sooner for the first word
+at 450 files (58 ms for 72) and later for the second at 64 (35 for 32). No
+other difference is larger than the rounds lie apart, though for the first
+word parts took more in every round at 64 and at 128 files.
+
+So the default number is not the best for every use, and neither is another
+of these. From 192 files at the latest, and perhaps from 128, up to 255 it
+keeps with one reader a count that parts answer sooner the first time, and
+spares it some 2 ms each time it is asked again and the reader holds the
+numbers. At 320 files, which it has asked in parts, it is the other way
+about. Why parts are sooner the first time of fewer files than the number
+was not looked into. This is one table at rest, two words, eight readers and
+one asker at a time: fewer readers, or many askers at once, were not tried.
+Your own readers tell you more, and how to ask them is said below.
 
 A count whose numbers the readers hold waits for no request, and gains by
-parts only from far more files than the default number. Of files of a
-hundred rows each, four readers that shared the processors of one machine
-took 3.1 ms for 700 and 8.0 ms for 6,000, where one of them alone took 2.3
-and 11.9 ms. Between the two it was not asked.
+parts only from far more files than the default number. With a build from
+before 1.0.6, of a table of files of a hundred rows each, four readers that
+shared the processors of one machine took 3.1 ms for 700 files and 8.0 ms
+for 6,000, where one of them alone took 2.3 and 11.9 ms. Between the two it
+was not asked.
 
 To see on which side of the number a count of yours lies, start two more
-readers with the deployment's secret and the serving readers as their
-`--peers`: one with `--parts-from-files 0`, one with a number above the
-count's `indexes_to_ask` (below). Ask both the same count some ten times
-while little else is asked, leave the first time out, and compare the
-medians of `elapsed_ms`. That compares something only where the `stats` of
-the first reader have `parts` and those of the second
-`"one_reader": "few_indexes"`: both say `reads_little` of a count whose
-files come to less than `--parts-from-mib`, and the first says `no_peer`
-until its peers are at hand. Where the first is sooner, the number is to be
-no higher than that `indexes_to_ask`; where the second is, above it.
+readers of the release that serves, on machines like those of the serving
+readers and with their settings, the deployment's secret among them: one
+with `--parts-from-files 0`, one with a number above the count's
+`indexes_to_ask` (below). Give both the address of each serving reader in
+`--peers`, in place of a `--peers-name`, beside which it is refused. An
+address that leads to several readers, as a Service's does, will not do. No
+name or address that askers or the serving readers use may lead to the two:
+on Kubernetes their pods are to have other labels than the readers', by
+which the Services choose. The serving readers are not started again for
+this. They answer a part of each asking of the first.
 
-This tells of one number of files: ask a count of fewer and one of more
-before you choose a number between them. And it does not tell of a first
-asking, since the peers run on and keep what they have read: that takes
-readers of its own, all started anew for each asking, and the median of
-several. The two may say different things. Go by the one your askers meet,
-and give every reader of the deployment the same number.
+Ask both the same count some ten times while little else is asked, leave the
+first time out, and compare the medians of `elapsed_ms`. Of a table that is
+being written, ask as far apart as your askers do, and not one right after
+another: a commit that adds files or takes some away can move others from
+one reader's part to another's, and a reader asks the store for those it has
+not had before.
+
+The comparison holds only where the `stats` of the first reader have `parts`
+with `"run_here": 0` and an `of` of one more than there are serving readers,
+and those of the second `"one_reader": "few_indexes"`. Both say
+`reads_little` of a count whose files come to less than `--parts-from-mib`.
+A peer that gives no part, as one of another release or another secret gives
+none, leaves it to the first reader, which counts it in `run_here`; the peer
+is then asked for none for some seconds, in which the first reader says a
+smaller `of`, or `no_peer` where no other is left. The first reader's log
+says which peer and why. Put that right, and ask again after some ten
+seconds.
+
+Where the first is sooner by more than its own askings lie apart, the number
+is to be no higher than that `indexes_to_ask`; where the second is, above
+it. Where neither is, leave the number as it is. This tells of one number of
+files: ask a count of fewer and one of more before you choose a number
+between them. For the count of a word that means another table of yours,
+since without a time beside it every file of its table is asked.
+
+And it does not tell of a first asking, since the peers run on and keep what
+they have read: that takes as many readers again as serve, none of them one
+that serves, all started anew for each asking and each asked
+`select count(*)` of the table first, which has it read the table's list of
+files; and the median of several. The two may say different things. Go by
+the one your askers meet, and give every reader of the deployment the same
+number.
 
 Most questions are none of these counts, and every other question is decided
 as if this rule were not there: two words, words that follow one another, a
@@ -2628,11 +2769,32 @@ release, a clock of another time, not reached).
   Those of all tables together hold `--parts-versions-mib` at the most
   (256), and `siglake_query_versions_for_parts_bytes` says what they hold
   now. A reader without peers keeps none.
-- Every reader keeps what it has read for itself. A part may read from
-  the store what the asked reader has in memory, and a question asked a
-  second time is fast only where each part is read by the reader that
-  read it before: the parts are dealt by the readers at hand, so they
-  stay where they were while the readers do.
+- Every reader keeps what it has read for itself. A part may read from the
+  store what the asked reader has in memory, and a question asked a second
+  time is fast only where each part is read by the reader that read it
+  before. The parts are dealt by the readers at hand and by the place of
+  each file among the names of the table's files. So they stay where they
+  were while the readers do, the question is asked of the same reader and no
+  file comes or goes. Asked of another reader, as a Service in front of them
+  may have it, the same question is dealt otherwise, since the asked
+  reader's own part is always the first; and of a count that the asked
+  reader keeps, another reader that is asked has all of those files' indexes
+  to read for itself once. And of a table that is being written, a commit
+  can move many files to another reader, those named after the one that came
+  or went. A reader asks the store for what it has not had of the files that
+  come to it. One that comes back to a reader that still keeps what it read
+  of it costs no request.
+
+  This was tried with small tables on a local disk and a count that had come
+  to ask the store for nothing. With three readers and a table of 16 files
+  at rest, asked of the second reader in place of the first, 11 of the files
+  were with another reader and the count made 17 requests; where the asked
+  reader keeps the count, the second made 24, as many as the first had when
+  it was new. Asked once more of either reader, none was made. With two
+  readers, after a commit that added one file to 16, 8 of the 16 were the
+  other reader's and the count made 10 requests; after a merge that made one
+  file of three, in another table of 13, the other ten had all changed
+  readers and it made 14. Those for the new file are among them each time.
 - **A question of nearly as many groups as rows is slower in parts.** Every
   group a part finds crosses to the asked reader, which puts them all
   together again. `count(distinct body)` over 125 million log records with
@@ -2654,15 +2816,29 @@ release, a clock of another time, not reached).
   questions go by `--parts-from-mib` alone, which is of the bytes of files
   they may read next to nothing of: the count of two words that seldom meet,
   or of a rare word where the time cuts through a file, is asked in parts
-  wherever the files in the question's time come to a gibibyte.
+  wherever the files in the question's time come to a gibibyte. A question
+  whose time cuts through few files may gain all the same. Two such
+  questions, each of one day, took, asked again of the two tables above with
+  the same build, these milliseconds (medians of 50 askings of one reader,
+  and of eight readers of 75 in the smaller table and of 60 in the larger):
+
+  | log records | files | of that day | the question | one reader | eight | one, `--keep-no-data` | eight, `--keep-no-data` |
+  |---|---:|---:|---|---:|---:|---:|---:|
+  | a billion | 39 | 5 | the rows of one scope | 31 | 17 | 107 | 94 |
+  | a billion | 39 | 5 | a phrase | 15 | 14 | 154 | 84 |
+  | ten billion | 585 | 27 | the rows of one scope | 51 | 31 | 268 | 219 |
+  | ten billion | 585 | 27 | a phrase | 22 | 12 | 275 | 190 |
+
 - Each reader paces its reads of a table by itself (`--store-mib-per-s`,
   1,200 MiB a second unless told), which suits one reader on a machine
   allowed 15 Gbit/s in bursts. Readers that share one machine share its
   network: give each its share of the rate.
-- It has been tried with up to five readers on one machine, which share
-  its processors and its network, and not yet on several machines. No
-  figure in [benchmarks.md](benchmarks.md) is of a question asked in
-  parts: every one of them is one reader's.
+- Most of what is said here was tried with up to five readers on one
+  machine, which share its processors and its network. What was asked of
+  eight readers on eight machines says so where it stands, here and under
+  [which questions](#which-questions). No figure in
+  [benchmarks.md](benchmarks.md) is of a question asked in parts: every one
+  of them is one reader's.
 
 ## What to watch
 

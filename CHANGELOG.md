@@ -44,6 +44,67 @@
   reader without that to `siglake_keepers`, which it asks for only as it
   connects, was ready and answered.
 
+- **A count of few files that dictionaries alone tell is answered by the reader
+  it is asked of** (`siglake query`, `--parts-from-files`). A reader that asks
+  its peers for parts of its questions went by the bytes of the files a question
+  may read. That says nothing of a count that reads none of them: how many rows
+  hold a word, or one value of a column, or lie in whole minutes. Such a count
+  is now asked of the peers only where it has as many indexes to ask as
+  `--parts-from-files` says, which is as many as `--lookups` (256) unless told.
+  One of fewer is the asked reader's own. `--parts-from-files 0` decides as
+  1.0.5 did. A reader told `--parts-from-mib 0` keeps such counts too, unless it
+  is told `--parts-from-files 0` as well. An answer's `stats` say why a reader
+  that has peers answered alone (`one_reader`), and how many indexes such a
+  count had to ask (`indexes_to_ask`). Every other question is decided as
+  before, and a reader without peers answers as before.
+
+  What it does was measured before the release, with 1.0.5's candidate and this
+  change, on two tables at rest, one of a billion log records in 39 files and
+  one of ten billion in 585: eight readers beside one, each on a machine of its
+  own. The figures are medians, with the default settings where no other is
+  named. Other work used the same store meanwhile, and what that cost the
+  figures was not measured. A count is called sooner or later only where the
+  difference is larger than what single starts of the readers lay apart.
+
+  - **Better: the counts that now stay with one reader, asked again.** Of the
+    ten billion the rows of an hour took 1.45 ms, and those of another hour
+    1.46, where in parts they took 3.78 and 3.76. Of the billion the rows that
+    hold a word, for three words, took 1.24 to 1.27 ms, where in parts they took
+    3.45 to 3.50. That is asked again of the same reader: another has to read
+    the indexes of those files for itself first.
+  - **Worse: such a count of many files, asked for the first time.** Of 250
+    files of the ten billion, asked as a table of their own, the rows that hold
+    a word took 219 ms for this, where in parts they took 132. Of the 39 files
+    of the billion it was neither sooner nor later (85 to 91 ms, and in parts 80
+    to 106).
+  - **Still worse than one reader without peers, and not changed by this.** A
+    count of as many files as the number or more is asked in parts as before,
+    and where the readers hold the numbers that is later: of the 585 files the
+    three words, asked again, took 4.12 to 4.17 ms where one reader took 3.00 to
+    3.09, and a word that no row holds 3.97 where one took 2.17. The tables were
+    at rest and were asked through one and the same reader each time. Of one
+    that is being written, or asked through another reader, it is likely to be
+    more, since a commit can move files from one reader's part to another's, and
+    another reader that is asked deals them otherwise; how much more was not
+    measured. (The first time the three words took 163 to 168 ms in parts, for
+    211 to 225: less after 8 to 10 of ten starts, but by no more than the starts
+    lay apart.) With `--keep-no-data` another word that no row holds, asked
+    again after three starts, took 44 ms for 34: more after each of them, but by
+    no more than they lay apart. And of these counts those that a reader with
+    peers answers alone are later, asked again, by 0.2 to 0.3 ms: a count of all
+    rows took 0.98 ms for 0.76 of the ten billion, and 0.93 for 0.72 of the
+    billion.
+  - **The default number, 256, comes from how many indexes a reader asks at
+    once, and is not the best for every use.** 32 to 450 files of the ten
+    billion were asked as tables of their own, for two words. The first time
+    parts were sooner at 192, 250 and 320 files, by 81 to 146 ms, but for one of
+    these six differences, which is no larger than what single starts lay apart.
+    At up to 128 files and at 450 no difference was larger than that (at 128
+    files 149 and 150 ms, and 95 and 98 in parts). Asked again, parts were later
+    at every number, by 1.2 to 2.2 ms. So no number is right for both. "Which
+    questions" in [docs/running.md](docs/running.md#which-questions) has the
+    figures, and how to find the number for your own counts.
+
 ### Fixed
 
 - **The start of a server of one table waits while a table of the catalog's is

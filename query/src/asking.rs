@@ -442,19 +442,19 @@ impl Asks {
     /// each file's index, or none where the reader holds its number, and next
     /// to no work besides ([`crate::provider::Forecast::indexes`]). A reader
     /// has so many of these requests under way at once (`--lookups`). Up to
-    /// that many are all sent together, and come back little sooner for being
-    /// sent by several readers, each of which has to be asked, to plan the
+    /// that many are all sent together, and a count that is asked again gains
+    /// nothing by several readers, each of which has to be asked, to plan the
     /// question and to answer first. Of more, some wait in the asked
     /// reader's line for others to come back: that wait is what the peers
     /// take away, and so the number is the reader's own lookups at once,
     /// unless it is told.
     ///
-    /// That is told from how the requests are sent. What was measured, eight
-    /// readers beside one of the same tables, is far from the number on
-    /// either side: of 674 files that the store was asked about each time, the
-    /// eight were sooner; of 46 whose numbers were in the indexes'
-    /// directories, which a reader keeps, they were later, and the first
-    /// time, when these were asked of the store, about as soon.
+    /// That is told from how the requests are sent, and it is not the best
+    /// number for every use: a count asked for the first time was sooner in
+    /// parts of fewer files than that, and one asked again later in parts of
+    /// more, where the readers hold the numbers. What was measured, eight
+    /// readers beside one of the same tables, is in `docs/running.md`, "Which
+    /// questions".
     pub fn counting_from(self, indexes: usize) -> Asks {
         Asks { counting_from: indexes, ..self }
     }

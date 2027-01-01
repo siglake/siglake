@@ -691,9 +691,9 @@ enum Command {
         /// of the peers in parts, where the dictionaries of those indexes
         /// alone tell it: how many rows hold one word or one value, or lie
         /// in whole minutes. One that has fewer to ask is answered by this
-        /// reader alone: up to as many as it asks at once, more readers get
-        /// the answers little sooner. As many as --lookups unless told. 0: such
-        /// a count goes by --parts-from-mib alone.
+        /// reader alone: asked again, it gains nothing by more readers, though
+        /// the first time it may. As many as --lookups unless told. 0: such a
+        /// count goes by --parts-from-mib alone.
         #[arg(long)]
         parts_from_files: Option<usize>,
     },
@@ -1044,8 +1044,7 @@ fn silent_told(seconds: f64) -> Result<Option<std::time::Duration>> {
 /// How many indexes a count has to ask, where their dictionaries alone tell
 /// it, for `serve` to ask its peers for parts of it: what it was told
 /// (`--parts-from-files`), and else as many as it asks at once (`--lookups`),
-/// since up to that many the answers come little sooner for being asked by
-/// more readers.
+/// since of fewer none waits until another is answered.
 fn counting_from(told: Option<usize>, lookups: usize) -> usize {
     told.unwrap_or(lookups.max(1))
 }
