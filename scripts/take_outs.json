@@ -3919,8 +3919,29 @@
     "name": "a-catalog-that-is-locked-is-made-anew",
     "file": "src/catalog.rs",
     "by": "core: whatever_is_asked_waits_for_a_lock_no_longer_than_it_may",
-    "old": "                if missing.is::<Away>() || waited_out(&missing) {",
+    "old": "                if code_of(&missing) != Some(&SqlState::UNDEFINED_TABLE) {",
     "new": "                if missing.is::<Away>() {"
+  },
+  {
+    "name": "a-denied-catalog-start-creates-tables",
+    "file": "src/catalog.rs",
+    "by": "core: a_start_against_a_locked_or_denied_catalog_is_tried_again_and_told",
+    "old": "                if code_of(&missing) != Some(&SqlState::UNDEFINED_TABLE) {",
+    "new": "                if missing.is::<Away>() || waited_out(&missing) {"
+  },
+  {
+    "name": "a-locked-start-is-told-as-away-within-the-pause",
+    "file": "src/catalog.rs",
+    "by": "core: a_start_against_a_locked_or_denied_catalog_is_tried_again_and_told",
+    "old": "                    let what = if waited_out(&err) { Silent::Locked } else { Silent::Away };",
+    "new": "                    let what = Silent::Away;"
+  },
+  {
+    "name": "a-lock-wait-while-making-catalog-tables-is-not-told",
+    "file": "src/catalog.rs",
+    "by": "core: a_start_against_a_locked_or_denied_catalog_is_tried_again_and_told",
+    "old": "                told(made(|| answered(within, client.batch_execute(&create))).await, lock_wait).context(\"make the catalog's tables\")?;",
+    "new": "                made(|| answered(within, client.batch_execute(&create))).await.context(\"make the catalog's tables\")?;"
   },
   {
     "name": "a-compactor-that-waited-for-a-lock-asks-twice",
@@ -4577,8 +4598,8 @@
     "name": "the-tables-of-a-catalog-are-made-by-one-try-alone",
     "file": "src/catalog.rs",
     "by": "core: a_table_that_is_said_to_be_there_and_is_not_found_is_asked_for_again",
-    "old": "made(|| answered(within, client.batch_execute(&create))).await.context",
-    "new": "answered(within, client.batch_execute(&create)).await.context"
+    "old": "told(made(|| answered(within, client.batch_execute(&create))).await, lock_wait).context",
+    "new": "told(answered(within, client.batch_execute(&create)).await, lock_wait).context"
   },
   {
     "name": "the-table-of-compactors-is-made-by-one-try-alone",
