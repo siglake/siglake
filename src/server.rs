@@ -316,7 +316,8 @@ pub struct ServeArgs {
     /// senders are its own.
     #[arg(long)]
     pub new_tables: bool,
-    /// Append a JSON snapshot of the counters to this file every second.
+    /// Append a JSON snapshot of the counters to this file every second. What
+    /// an earlier run wrote there is taken away when the server starts.
     #[arg(long)]
     pub stats_log: Option<PathBuf>,
     #[command(flatten)]
