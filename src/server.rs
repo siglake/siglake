@@ -3403,6 +3403,11 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
     crate::seen::WINDOW_SECS.store(args.remember_requests, Relaxed);
     let seed = crate::seen::seed(log.as_deref().unwrap_or("the server's own table"));
     let log = log.zip(args.wal()).map(|(name, dir)| Log { name, dir: dir.to_path_buf(), stop_at_another: args.wal_stop_at_another_record });
+    // Read before a table is opened, which is where a start goes on from an
+    // older version or makes one anew: where they cannot be read it ends
+    // with nothing changed. They are looked at again as they change.
+    let tokens = Tokens::named(args.tokens.as_deref())?;
+    let limited = crate::limits::Limits::named(args.limits.as_deref())?;
     let engine = Engine::start_shared(&args.engine, metrics.clone(), log, shared.as_ref(), None)?;
     let threads = args.ingest_threads.max(1);
     let (may_use, of_a_group) = crate::metrics::memory_and_whence();
@@ -3481,8 +3486,6 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
         _ => None,
     };
 
-    let tokens = Tokens::named(args.tokens.as_deref())?;
-    let limited = crate::limits::Limits::named(args.limits.as_deref())?;
     // The table's namespace in the catalog, when it is kept in one.
     let own_workspace = args.engine.catalog_table.as_deref().and_then(|name| name.split_once('.')).map_or(DEFAULT_WORKSPACE, |(namespace, _)| namespace).to_string();
     let mut shards = Vec::with_capacity(threads);
@@ -3584,6 +3587,13 @@ pub fn run_serve(mut args: ServeArgs) -> Result<()> {
     if let (Some(dir), Some(reserve)) = (args.wal(), reserve) {
         crate::merge::set_beside_log(dir, reserve, metrics.clone());
     }
+    // Opened before a table is, as the tokens are read ([`begin`]). What an
+    // earlier run wrote there is taken away once the tables are open: a
+    // start that is refused leaves it.
+    let stats_log = match &args.stats_log {
+        Some(path) => Some(std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path).with_context(|| format!("create {}", path.display()))?),
+        None => None,
+    };
     let (engine, tables, shards) = begin(&args, &metrics)?;
     let threads = shards.len();
     let mut conn_txs = Vec::with_capacity(threads);
@@ -3594,10 +3604,12 @@ pub fn run_serve(mut args: ServeArgs) -> Result<()> {
         handles.push(ingest_thread(id, shard, rx)?);
     }
 
-    let stats_log = match &args.stats_log {
-        Some(path) => Some(std::fs::File::create(path).with_context(|| format!("create {}", path.display()))?),
-        None => None,
-    };
+    // A pipe or a terminal has no length to take away.
+    if let Some(file) = &stats_log {
+        if file.metadata()?.is_file() {
+            file.set_len(0)?;
+        }
+    }
     let reporter = spawn_reporter(metrics.clone(), Duration::from_secs(1), stats_log);
     if let Some(dir) = args.wal() {
         watch_damaged(metrics.clone(), dir.clone(), reporter.clone(), Duration::from_secs(30))?;
@@ -8402,6 +8414,52 @@ mod tests {
             table.ends(next);
             table.over();
         }
+    }
+
+    /// A start that is to go on from the older version looks first at what
+    /// else it was given: where it cannot read the tokens or the limits, or
+    /// write its counters, it ends with the table, its lists and what is
+    /// remembered of requests as they were, and a start without the setting
+    /// is refused after it as before. That one leaves the counters of an
+    /// earlier run.
+    #[test]
+    fn a_start_that_lacks_a_file_ends_before_it_goes_on_from_an_older_version() {
+        use clap::Parser;
+        // The start of the program itself tells merges and folds of its log,
+        // and with them the whole process.
+        let _alone = crate::merge::BESIDE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let table = Restarts::new("lacks");
+        let server = table.start();
+        let at = || table.rt.block_on(table.catalog.current(&table.name)).unwrap();
+        let mut places = Vec::new();
+        for (rows, all) in [(7, 7), (5, 12)] {
+            table.send(&server, rows);
+            table.holds(all);
+            places.push(at().unwrap());
+        }
+        table.ends(server);
+        assert!(table.rt.block_on(table.catalog.swap(&table.name, Some(&places[1]), &places[0])).unwrap());
+        let (wal, kept, counters) = (table.dir.join("wal"), table.dir.join("wal/seen/0000000000000-9999999999.keys"), table.dir.join("counters"));
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, [7; 16]).unwrap();
+        std::fs::write(&counters, "an earlier run's").unwrap();
+        let started = |flags: &[&str]| {
+            let asked = Asked::parse_from(["serve", "--listen", "127.0.0.1:0", "--ingest-threads", "1", "--workers", "2", "--sink", &table.url, "--wal-dir", wal.to_str().unwrap()].iter().chain(flags));
+            let ended = run_serve(asked.serve);
+            crate::merge::no_log_beside();
+            format!("{:#}", ended.expect_err("it ends"))
+        };
+        let all = || (at(), crate::iceberg::tests::all_under(&table.dir.join("table")), kept.exists());
+        let (before, nowhere) = (all(), table.dir.join("nowhere/file"));
+        for (flag, why) in [("--tokens", "read the tokens at"), ("--limits", "read the limits at"), ("--stats-log", "create")] {
+            let said = started(&["--go-on-from-older-version", flag, nowhere.to_str().unwrap()]);
+            assert!(said.starts_with(&format!("{why} {}", nowhere.display())), "{said}");
+            assert!(all() == before, "a start that could not have its {flag} had changed something by then");
+            let said = started(&["--stats-log", counters.to_str().unwrap()]);
+            assert!(said.contains("and version 3 was made, with 12 rows: "), "{said}");
+            assert_eq!(std::fs::read_to_string(&counters).unwrap(), "an earlier run's");
+        }
+        table.over();
     }
 
     /// Nor does a server's upkeep go by the older version, by which the files

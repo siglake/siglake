@@ -5451,6 +5451,34 @@
     "new": ""
   },
   {
+    "name": "a-start-goes-on-from-an-older-version-and-then-reads-the-tokens",
+    "file": "src/server.rs",
+    "by": "core: a_start_that_lacks_a_file_ends_before_it_goes_on_from_an_older_version",
+    "old": "    let tokens = Tokens::named(args.tokens.as_deref())?;\n    let limited = crate::limits::Limits::named(args.limits.as_deref())?;\n    let engine = Engine::start_shared(&args.engine, metrics.clone(), log, shared.as_ref(), None)?;\n",
+    "new": "    let limited = crate::limits::Limits::named(args.limits.as_deref())?;\n    let engine = Engine::start_shared(&args.engine, metrics.clone(), log, shared.as_ref(), None)?;\n    let tokens = Tokens::named(args.tokens.as_deref())?;\n"
+  },
+  {
+    "name": "a-start-goes-on-from-an-older-version-and-then-reads-the-limits",
+    "file": "src/server.rs",
+    "by": "core: a_start_that_lacks_a_file_ends_before_it_goes_on_from_an_older_version",
+    "old": "    let limited = crate::limits::Limits::named(args.limits.as_deref())?;\n    let engine = Engine::start_shared(&args.engine, metrics.clone(), log, shared.as_ref(), None)?;\n",
+    "new": "    let engine = Engine::start_shared(&args.engine, metrics.clone(), log, shared.as_ref(), None)?;\n    let limited = crate::limits::Limits::named(args.limits.as_deref())?;\n"
+  },
+  {
+    "name": "a-start-goes-on-from-an-older-version-and-then-opens-its-counters",
+    "file": "src/server.rs",
+    "by": "core: a_start_that_lacks_a_file_ends_before_it_goes_on_from_an_older_version",
+    "old": "    let stats_log = match &args.stats_log {\n        Some(path) => Some(std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path).with_context(|| format!(\"create {}\", path.display()))?),\n        None => None,\n    };\n    let (engine, tables, shards) = begin(&args, &metrics)?;\n",
+    "new": "    let (engine, tables, shards) = begin(&args, &metrics)?;\n    let stats_log = match &args.stats_log {\n        Some(path) => Some(std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path).with_context(|| format!(\"create {}\", path.display()))?),\n        None => None,\n    };\n"
+  },
+  {
+    "name": "a-start-that-is-refused-takes-away-the-counters-of-an-earlier-run",
+    "file": "src/server.rs",
+    "by": "core: a_start_that_lacks_a_file_ends_before_it_goes_on_from_an_older_version",
+    "old": "write(true).create(true).truncate(false).open(path)",
+    "new": "write(true).create(true).truncate(true).open(path)"
+  },
+  {
     "name": "a-commit-is-made-on-the-version-before-one-that-its-program-has-not-had",
     "file": "src/iceberg.rs",
     "by": "core: nothing_is_committed_on_the_version_held_where_a_later_one_was_made",
