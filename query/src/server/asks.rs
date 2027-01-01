@@ -541,6 +541,32 @@ async fn how_many_indexes_a_count_asks_is_told_before_they_are_asked() {
     readers.gone();
 }
 
+/// A count of a grouping's rows is none of these counts, where the indexes
+/// count the grouping as well: what it asks of them is the grouping's work,
+/// which is not told beforehand, and of its groups there is no list. It is
+/// the asked reader's own by its kind, whatever the number.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_count_of_a_groupings_rows_says_nothing_of_the_indexes_it_asks() {
+    let readers = Readers::of("groupings", 2).await;
+    for grouping in [
+        "select distinct service_name from logs".to_string(),
+        "select service_name from logs where word_terms(body, 'answered') group by service_name".to_string(),
+        "select service_name, severity_text, count(*) as many from logs where word_terms(body, 'call answered') group by service_name, severity_text".to_string(),
+        "select date_trunc('hour', timestamp) as hour from logs where word_terms(body, 'answered') group by hour".to_string(),
+        format!("select date_trunc('minute', timestamp) as minute from logs where timestamp_ns >= {} group by minute", time(1_010)),
+    ] {
+        let sql = format!("select count(*) as n from ({grouping}) as groups");
+        let (whole, did) = answered(&readers.alone().await, &sql).await;
+        let count = |key: &str| did.get(key).and_then(Value::as_u64).unwrap_or(0);
+        assert!(count("files_asked") + count("files_by_minute") > 0, "{sql}: {did}");
+        for number in [usize::MAX, 0] {
+            let (rows, stats) = answered(&readers.asker_counting_from(0, number).await, &sql).await;
+            assert_eq!((&rows, left(&stats), to_ask(&stats)), (&whole, Some("kind"), None), "from {number}: {sql}");
+        }
+    }
+    readers.gone();
+}
+
 /// A count that dictionaries alone tell is asked of the peers from as many
 /// indexes as the reader was told, and of nobody below that; told 0, however
 /// few it asks. Every other question is asked as it was, whatever that number

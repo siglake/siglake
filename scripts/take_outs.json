@@ -5824,7 +5824,14 @@
     "name": "rows-whose-columns-are-wanted-are-counted-alone",
     "file": "query/src/shared.rs",
     "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked",
-    "old": "    one_row_of(arranged, true).is_some_and(|scan| scan.projection.as_ref().is_some_and(Vec::is_empty))",
-    "new": "    one_row_of(arranged, true).is_some()"
+    "old": "    scan.projection.as_ref().is_some_and(Vec::is_empty)",
+    "new": "    { let _ = scan; true }"
+  },
+  {
+    "name": "a-groupings-rows-are-counted-as-the-tables",
+    "file": "query/src/shared.rs",
+    "by": "reader: a_count_of_a_groupings_rows_says_nothing_of_the_indexes_it_asks",
+    "old": "one_row_of(arranged, true).filter(of_the_table)",
+    "new": "one_row_of(arranged, true).filter(|scan| of_the_table(scan) || true)"
   }
 ]

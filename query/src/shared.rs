@@ -133,6 +133,7 @@ use datafusion::common::{DFSchema, JoinType};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
 use datafusion::datasource::source::DataSourceExec;
+use datafusion::datasource::source_as_provider;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
@@ -1738,9 +1739,13 @@ fn one_row_of_a_whole_table(question: &LogicalPlan) -> bool {
 /// with no groups, straight over the table's own scan, which is to give no
 /// column. A count over anything else has something done for each row,
 /// though it takes no column of them either: rows chosen by chance, or each
-/// set against rows given in the question.
+/// set against rows given in the question. And a grouping that the indexes
+/// count is by then the scan of a table of its own ([`crate::counts`]): its
+/// rows are groups, and what was asked of the table's rows is not in it.
 pub(crate) fn counts_rows_alone(arranged: &LogicalPlan) -> bool {
-    one_row_of(arranged, true).is_some_and(|scan| scan.projection.as_ref().is_some_and(Vec::is_empty))
+    let of_the_table = |scan: &&TableScan| source_as_provider(&scan.source).is_ok_and(|provider| provider.downcast_ref::<crate::provider::LogsTable>().is_some());
+    let Some(scan) = one_row_of(arranged, true).filter(of_the_table) else { return false };
+    scan.projection.as_ref().is_some_and(Vec::is_empty)
 }
 
 /// The table's scan under a question of one row, which says how many rows
