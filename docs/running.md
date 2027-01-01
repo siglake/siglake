@@ -5008,15 +5008,22 @@ connections are more.)
   statements, ask of that one). End that session (`pg_terminate_backend`) once
   you have seen whose it is: what it has not committed is lost with it. The
   programs need no restart.
-- Where the whole of the catalog's tables is locked, as by `VACUUM FULL` or a
-  long migration, everything goes as with the catalog away: a server takes rows
-  into its log, a compactor waits, and a reader answers from the versions it
-  last saw. The start of a server of one table waits for the lock, and so does
-  a compactor. A server of several tables starts, and is not ready until the
-  tables with rows left in its log are open; one that has a table of its own
-  beside those that requests name (`--sink` and `--tables-root`) ends its start
-  with an error, as it does with the catalog away. A request for a table that
-  is not open yet is told to send again (503).
+- Where a whole table of the catalog's is locked, and not a row of it, as by
+  `VACUUM FULL` or a long migration, everything goes as with the catalog away:
+  a server takes rows into its log, a compactor waits, and a reader answers
+  from the versions it last saw. The start of a server of one table was meant
+  to wait for the lock, and in this release it ends after five and a half
+  seconds, with status 1 and `could not be reached a moment ago`, half a second
+  after a line that says `has it locked`: let what runs the server start it
+  again, and a start after the lock has gone goes on. (Kubernetes waits longer
+  before each new start of a container that has ended, up to five minutes by
+  default, so a pod can stand still for minutes after the lock has gone.) A
+  compactor waits (one of a single table, `--table`, whose `--look-secs` is
+  less than a second ends in the same way). A server of several tables starts,
+  and is not ready until the tables with rows left in its log are open; one
+  that has a table of its own beside those that requests name (`--sink` and
+  `--tables-root`) ends its start with an error, as it does with the catalog
+  away. A request for a table that is not open yet is told to send again (503).
 - `SIGLAKE_CATALOG_LOCK_SECS`, in the environment of each program, is that time:
   a number of seconds up to 3600, or 0 for no bound, as it was up to 1.0.4. With
   0 the rest is as it was too: the commits of the server's other tables wait
@@ -5759,8 +5766,9 @@ request the client has given up on.
 - **A start** opens the server's table, or makes it, before anything is
   taken, and ends where the store or the catalog fails just then: it says
   why, nothing was acknowledged, and what is in the log stays there. The next
-  start goes on, so let what runs the server start it again. (Where something
-  else has only locked the catalog, a server of one table waits for it: [When
+  start goes on, so let what runs the server start it again. (In this release
+  it ends so too where something else has only locked the catalog for longer
+  than five seconds, which a server of one table was meant to wait for: [When
   the catalog is away](#when-the-catalog-is-away). And a start that is refused
   since the catalog was put back is refused again until that is seen to: [When
   the catalog's database is put

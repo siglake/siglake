@@ -33,14 +33,15 @@
   no longer needed, and does no harm. What looks for the programs' statements
   in `pg_stat_activity` finds them by another beginning: `SELECT
   set_config('lock_timeout'`, with `UPDATE iceberg_tables SET
-  metadata_location` further on. And a server that has a table of its own and
-  others beside it (`--tables-root` with a `--sink` that is not `null`) ends
-  its start where the catalog is locked for longer than that. In 1.0.4 it
-  outlasted a lock of between five and ten seconds. A server or a compactor has
-  one connection to that database in ordinary work, as before, and up to four
-  while something holds a lock (more where `SIGLAKE_CATALOG_LOCK_SECS` is 0):
-  see that a limit of the role or of a pooler leaves room for them. See
-  "Changed".
+  metadata_location` further on. And a server that has a table of its own (a
+  `--sink` that is not `null`) ends its start where the catalog is locked for
+  longer than that: one with others beside it (`--tables-root`) as it is meant
+  to, and one that has no other tables by a fault (see "Not in it yet"). In
+  1.0.4 each outlasted a lock of between five and ten seconds. A server or a
+  compactor has one connection to that database in ordinary work, as before,
+  and up to four while something holds a lock (more where
+  `SIGLAKE_CATALOG_LOCK_SECS` is 0): see that a limit of the role or of a
+  pooler leaves room for them. See "Changed".
 - **Some starts are refused that went on before**: on a table that its catalog
   no longer has while its files are there, and on one of which a later version
   was made than the catalog names. On the second `siglake upkeep` is refused as
@@ -173,15 +174,16 @@
   when the lock went. Now the database ends the statement, and one that waits
   for several locks, one after another, after nine seconds. A commit that meets
   this was not made, and is tried again after half a second, with its rows in
-  the log meanwhile. A start of a server of one table waits while the catalog
-  is locked, and so does a compactor's. A server of several tables starts, and
-  is not ready until the tables with rows left in its log are open; a request
-  for a table that is not open is answered 503 meanwhile. A reader goes on
-  answering from the version it last saw. It costs something where a lock is
-  held for longer by right, as by `VACUUM FULL` or a long migration: commits
-  wait in the log then, as while the catalog is away. The bound was tried on
-  Postgres 17. By what is known of Postgres, and not tried: up to its version
-  10 the nine seconds do not hold.
+  the log meanwhile. A start of a server of one table was meant to wait while
+  the catalog is locked, and ends where that lasts longer than five seconds
+  (see "Not in it yet"); a compactor's waits. A server of several tables
+  starts, and is not ready until the tables with rows left in its log are open;
+  a request for a table that is not open is answered 503 meanwhile. A reader
+  goes on answering from the version it last saw. It costs something where a
+  lock is held for longer by right, as by `VACUUM FULL` or a long migration:
+  commits wait in the log then, as while the catalog is away. The bound was
+  tried on Postgres 17. By what is known of Postgres, and not tried: up to its
+  version 10 the nine seconds do not hold.
 - **A commit that waits for its table's row holds up no other table of the
   server.** All that a program asked of the catalog went over one connection,
   one thing behind the other. Now a commit that meets a lock waits on a
@@ -555,6 +557,23 @@
   or `*`; with `timestamp_ns` it still happened. A question in the order of its
   time (`order by timestamp_ns desc limit 7`) is not among them: none of 1,104
   put a peer out.
+- **A server of one table ends its start where a table of the catalog's is
+  locked for longer than five seconds**, as by `VACUUM FULL` or a long
+  migration. It was meant to wait. It says that `another session of the
+  catalog's database has it locked`, and half a second later it ends with
+  status 1 and `Error: the catalog at ... could not be reached a moment ago`,
+  though the catalog is there. **No row is lost by it**: the server has taken
+  no request yet, and what is in its log stays there. It takes nothing until it
+  runs: what is sent meanwhile has to be sent again. Let what runs the server
+  start it again: a start after the lock has gone goes on. 1.0.4 ended such a
+  start after ten seconds, so a lock of eight seconds, which a start of 1.0.4
+  waited for in a run, ends one of 1.0.5. A server that is running is not ended
+  by such a lock: it takes rows into its log, and commits them once the lock
+  has gone. `siglake compact` of one table waits, but where `--look-secs` is
+  less than a second it ends in the same way. The five seconds are the default
+  of `SIGLAKE_CATALOG_LOCK_SECS`. By the code, and not tried: with a higher
+  number the start ends half a second after that many seconds, and with 0
+  after ten, as in 1.0.4.
 
 ## 1.0.4, 30 December 2026
 
