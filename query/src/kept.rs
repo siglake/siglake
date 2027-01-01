@@ -1685,6 +1685,13 @@ pub(crate) mod tests {
             has(&engine).await;
         }
         drop(footers);
+        // The other table's footer is packed beside the question that read it, and that may end after the questions
+        // above have: its packed form is then held, and counted when the next question has ended.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while engine.registry.all()[0].table.footers.packed().0 == 0 {
+            assert!(std::time::Instant::now() < until, "no footer was packed");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
         engine.run("select 1").await.unwrap();
         has(&engine).await;
         assert_eq!((engine.registry.metadata_bytes(), engine.tables_kept_bytes().0), holds());
