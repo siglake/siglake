@@ -450,6 +450,16 @@
 
 ### Fixed
 
+- **A gzip body that does not decompress is answered 400, not 413.** The last
+  four bytes of a gzip body say how long it is decompressed, and a body was
+  refused as too large where they said more than a request may be, before
+  anything else of it was looked at. Plain JSON sent with
+  `Content-Encoding: gzip` ends in bytes that read as about 2 GiB, and a body
+  cut short ends in whatever it was cut at: both were told `request body too
+  large`, and now are told `request body does not decompress` (400,
+  `INVALID_ARGUMENT`). A body that does decompress to more than may be taken
+  is answered 413 as before, after it has been decompressed that far.
+
 - **A table that its catalog no longer has is not made anew over its old files,
   and those are not deleted.** A server, `siglake create-table` or `siglake
   create-workspace` that found no row for a table in the catalog made an empty

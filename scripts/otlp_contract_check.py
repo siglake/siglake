@@ -350,6 +350,7 @@ def contract(state_path, label, server, one):
     item("an encoding that is not gzip or zstd: 415", 415, http(server, "logs", logs(1), workspace, bearer, "content-encoding: br")[0])
     item("a body that is no export request: 400", 400, http(server, "logs", b"\xff" * 64, workspace, bearer)[0])
     item("a body that does not decompress: 400", 400, http(server, "logs", b"not gzip at all", workspace, bearer, "content-encoding: gzip")[0])
+    item("plain JSON marked as gzip: 400", 400, send(server, "/v1/logs", json_logs(1), (as_json, workspace, bearer, "content-encoding: gzip"))[0])
     item("a workspace's name that is not a name: 400", 400, http(server, "logs", logs(1), "siglake-workspace: Not-A-Name", every)[0])
     item("a table's name that is not a name: 400", 400, http(server, "logs", logs(1), "siglake-table: a.b.c", every)[0])
     item("spans for a table of log records: 400", 400, http(server, "traces", spans(1), f"siglake-table: {label}.audit", bearer)[0])
@@ -402,6 +403,7 @@ def contract(state_path, label, server, one):
     large = logs(2400, pad=300)
     item("the large request is between 1 and 2 MiB, and gzips to under 1 MiB", (True, True), (1 << 20 < len(large) < 2 << 20, len(gzip.compress(large)) < 1 << 20))
     item("a body over the most as it arrives: 413", 413, http(one, "logs", large)[0])
+    item("a gzip body cut short, whose full body fits the decompressed limit: 400", 400, http(one, "logs", gzip.compress(large)[:-1], "content-encoding: gzip")[0])
     if item("the same body compressed, under the most both ways, is taken", 200, http(one, "logs", gzip.compress(large), "content-encoding: gzip")[0]):
         took("one", 2400)
     larger = logs(4000, pad=300)

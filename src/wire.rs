@@ -91,8 +91,14 @@ pub fn inflate_asking(encoding: Encoding, body: Bytes, limit: usize, several: &m
                 return Err(InflateError::Corrupt);
             }
             let size = u32::from_le_bytes(body[body.len() - 4..].try_into().unwrap()) as usize;
+            // Where those bytes say more than `limit` nothing is allocated
+            // by them, and they may be no member's size at all: a body that
+            // is not gzip, or a member cut short, ends in whatever it ends
+            // in. What the body is, is known by decompressing it, which
+            // goes no further than `limit`.
             if size > limit {
-                return Err(InflateError::TooLarge);
+                *several = true;
+                return gunzip_members(&body, limit, Members::Every, &mut 0);
             }
             let mut out = vec![0u8; size];
             match INFLATE.with(|d| d.borrow_mut().member(&body, &mut out)) {
@@ -430,6 +436,30 @@ mod tests {
         let (sized, streamed) = (compress(Encoding::Zstd, &raw).unwrap(), streamed.finish().unwrap());
         for body in [[&sized[..], &streamed[..]].concat(), [&streamed[..], &sized[..]].concat()] {
             assert_eq!(both(Encoding::Zstd, &Bytes::from(body), 1 << 20).unwrap(), [&raw[..], &raw[..]].concat());
+        }
+    }
+
+    /// A gzip body is too large where what it decompresses to is, and not by
+    /// what its last four bytes say, which in a body that is no gzip or is
+    /// cut short are any bytes.
+    #[test]
+    fn what_does_not_decompress_is_not_said_to_be_too_large() {
+        let limit = 1 << 20;
+        // JSON sent as it is under `content-encoding: gzip`: its last four
+        // bytes, read as a size, are about 2 GiB.
+        let plain = Bytes::from_static(b"{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{}]}]}]}");
+        assert_eq!(inflate(Encoding::Gzip, plain, limit), Err(InflateError::Corrupt));
+        let raw: Vec<u8> = (0..50_000u32).flat_map(|i| (i % 251).to_le_bytes()).collect();
+        let member = compress(Encoding::Gzip, &raw).unwrap();
+        // Cut short, ending in bytes that say more than the limit.
+        let mut short = member[..member.len() - 8].to_vec();
+        short.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(inflate(Encoding::Gzip, Bytes::from(short), limit), Err(InflateError::Corrupt));
+        // A member that holds more than the limit is too large, whatever
+        // follows it.
+        for after in [&b""[..], b"}]}]"] {
+            let body = Bytes::from([&member[..], after].concat());
+            assert_eq!(inflate(Encoding::Gzip, body, raw.len() - 1), Err(InflateError::TooLarge));
         }
     }
 
