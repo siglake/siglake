@@ -55,8 +55,8 @@
   1.0.5 did. A reader told `--parts-from-mib 0` keeps such counts too, unless it
   is told `--parts-from-files 0` as well. An answer's `stats` say why a reader
   that has peers answered alone (`one_reader`), and how many indexes such a
-  count had to ask (`indexes_to_ask`). Every other question is decided as
-  before, and a reader without peers answers as before.
+  count had to ask (`indexes_to_ask`). No other question goes by
+  `--parts-from-files`, and a reader without peers answers as before.
 
   What it does was measured before the release, with 1.0.5's candidate and this
   change, on two tables at rest, one of a billion log records in 39 files and
@@ -117,24 +117,31 @@
   `scope_name`, `severity_text`, `span_name` or `metric_name`, of how many
   values such a column has or which, and of a count by minutes, hours or days,
   where it has no condition but a time. By `severity_number`, of the rows that
-  hold a word, by two columns: every other question is decided as before. An
+  hold a word, by two columns: every other question is weighed as before. An
   answer says `"one_reader": "reads_little"` in its `stats` where its reader
-  kept it so.
+  kept it, as of any other question kept for coming to less than the number.
+  Nothing at `/metrics` counts those yet.
 
-  **Some of these counts take longer for it, and the more so the more readers
-  there are**: over many files that no merge has touched yet, on one machine, up
+  **Over many files these counts take longer for it, and the more so the more
+  readers there are**: where no merge has touched them yet, on one machine, up
   to twice as long as in parts with four readers and up to nearly four times
-  with eight. Files are dealt evenly and a peer gives a part half its threads,
-  so over such files two readers asked again are hardly sooner than one, four
-  are up to twice and eight up to four times as fast. If you would rather have
-  that speed than the other readers' time, set `--parts-from-mib` lower: 0 asks
-  all such counts in parts as before, and every other question that can be but
-  those that `--parts-from-files` keeps.
+  with eight. With two readers that is so of the first asking alone, up to one
+  and a half times. Files are dealt evenly and a peer gives a part half its
+  threads, so over such files two readers asked again are hardly sooner than
+  one, four are up to twice and eight up to nearly four times as fast. If you
+  would rather have that speed than the other readers' time, set
+  `--parts-from-mib` lower than what such a count comes to, which may be far
+  less than the default: ten hours over 459 such files came to 299 MiB, and an
+  hour over 369 to 31. Every other question that comes to the number then goes
+  in parts as well, and at 0 every one that can, but those that
+  `--parts-from-files` keeps: no number brings back 1.0.5's way for these counts
+  alone.
 
   - **Worse: many files that no merge has touched.** Of 30 million made-up log
     records in 471 files, ten hours counted by the minute, asked again: 238 ms
     with one reader of two threads, 65 in parts of eight of them; with four
-    readers of four threads 123 for 65; with two of eight threads 65 for 63.
+    readers of four threads 123 for 65; with two of eight threads 65 for 63, and
+    the first time 139 for 93.
   - **Worse: many values in many large files.** By scope, of which there are
     2,000, over 16 files of 61 MB: 24.6 ms with one reader of two threads, 13.7
     in parts of eight of them.
@@ -143,20 +150,22 @@
     eight threads all 25 counts were later the first time, by 1.2 to 1.7 times
     (an hour by the minute: 82 ms for 48), and all sooner asked again (42 for
     59). With eight of two threads they were up to a third later both times, and
-    with four of four threads the first time alone. It goes by the table: on
-    another machine, of 30 million such records merged to 7 files, ten hours by
-    the minute took one reader of two threads 80 ms and eight of them in parts
-    107.
+    with four of four threads the first time, and hardly asked again. It goes by
+    the table: on another machine, of 30 million such records merged to 7 files,
+    ten hours by the minute took one reader of two threads 80 ms and eight of
+    them in parts 107.
   - **Better: small files one after another.** By service and by the minute over
     1 to 64 files of 5 MB, asked again: 1.3 to 3.6 ms with one reader of two
     threads, 3.1 to 4.9 in parts of eight of them.
   - **Better: a question over such a count that does not use its column**, as of
     how many services have more than a hundred rows. Every peer was asked for a
     part of it before it was found to be one that the asked reader answers
-    alone. Kept from the start, it made fewer requests the first time in 83 of
-    120 cases and more in none, 38,661 in all for 58,423, and was never the
-    later one by more than a tenth: ten hours in 459 files, asked again of two
-    readers of eight threads, took 94 ms for 145.
+    alone, and still is where it comes to `--parts-from-mib` or more. One that
+    comes to less is kept from the start: with two, four and eight readers it
+    made fewer requests the first time in 83 of 120 cases and more in none,
+    38,661 in all for 58,423, and was never the later one by more than a tenth:
+    ten hours in 459 files, asked again of two readers of eight threads, took 94
+    ms for 145.
   - **Eight askers at once, all at one of two readers of eight threads**, each
     asking one count after another for half a minute. Over large files it was
     worse: 1,355 counts answered for 1,657 in parts, one in a hundred took 441
@@ -164,15 +173,16 @@
     nothing to do. Over small files it was better: some 91,000 counts for
     60,000. With four askers at each of the two, as many were answered over
     large files (2,523 for 2,532), the slowest in 309 ms for 267, and over small
-    ones some 100,000 for 59,000. More readers than two were not tried so.
+    ones some 100,000 for 59,000. More readers than two were not tried so. A
+    program that keeps one connection has all its counts from one reader.
 
   Measured before the release with this change and without it, on one machine of
-  16 processors, never more threads than that among the readers, tables on its
-  own disk and at rest, one question at a time but for the askers. So the
-  figures do not say what a network adds to a part, what readers on machines of
-  their own give to a large one, nor how long a first asking waits for a store's
-  requests, which one reader then makes alone. The guide has more of them, and
-  [what else follows](docs/running.md#counts-by-one-column).
+  16 processors, readers of 16 threads in all by `--threads`, tables on its own
+  disk and at rest, one question at a time but for the askers. So the figures do
+  not say what a network adds to a part, what readers on machines of their own
+  give to a large one, nor how long a first asking waits for a store's requests,
+  which one reader then makes alone. The guide has more of them, and [what else
+  follows](docs/running.md#counts-by-one-column).
 
 ### Fixed
 

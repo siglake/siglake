@@ -1637,7 +1637,7 @@ For `siglake query`:
 | `--peers` | none | The other readers of the deployment by their addresses (`http://host:port`, with commas between them or the flag given again), not this reader's own: it asks them for parts of its questions. Needs the secret. Without this and `--peers-name` every question is the reader's own. |
 | `--peers-name` | none | In place of `--peers`, a name that answers the address of every reader (`http://name:port`), as a headless Service's does, for readers that are added and taken away. It is looked up every 5 seconds, and each address is asked which reader it is before it is asked for a part, so the name may answer this reader too. |
 | `--peers-silent-seconds` | 3 | How long a peer may give nothing of a part it was asked for before the part is lost and this reader runs it itself ([when a part does not come](#when-a-part-does-not-come)). A peer that is at work on a part says twice a second that it is there, however long the part takes. 1 at the least; 0: a peer is waited for as long as the question may take. |
-| `--parts-from-mib` | 1024 | Mebibytes a question is forecast to read, by the files of its table that its times do not leave out, from which it is asked of the peers in parts. Of a count by one column or by a stretch of time that the indexes group, and that has no condition but a time, it is the part of each of those files that lies in its time, so that one over a short time is this reader's own and leaves the others free. Over many files such a count takes longer for it, up to twice as long as in parts with four readers and up to nearly four times with eight (on one machine); a lower number here has it asked in parts ([what that costs and saves](#counts-by-one-column)). One that reads less is this reader's own and costs no asking. 0: every question that can be asked in parts is, but for the counts that `--parts-from-files` leaves to this reader. |
+| `--parts-from-mib` | 1024 | Mebibytes a question is forecast to read, by the files of its table that its times do not leave out, from which it is asked of the peers in parts. Of a count by one column or by a stretch of time that the indexes group, and that has no condition but a time, it is the part of each of those files that lies in its time, so that one over a short time is this reader's own and leaves the others free. Over hundreds of files that no merge has touched yet such a count takes longer for it, up to twice as long as in parts with four readers, up to nearly four times with eight, and with two up to one and a half times the first time it is asked; over a few large files with two up to 1.7 times the first time (all on one machine). A number lower than what it comes to has it asked in parts, and every other question that comes to as much ([what that costs and saves](#counts-by-one-column)). One that reads less is this reader's own and costs no asking. 0: every question that can be asked in parts is, but for the counts that `--parts-from-files` leaves to this reader. |
 | `--parts-from-files` | as many as `--lookups`, which is 256 unless told | Files whose indexes a count has to ask, from which it is asked of the peers in parts, where the dictionaries of those indexes alone tell it: how many rows hold one word or one value of a column, or lie in a stretch of whole minutes. One that has fewer to ask is this reader's own. A reader asks so many indexes at once (`--lookups`), so of fewer files none waits until another is answered, and a count that is asked again gains nothing by more readers, each of which has to be asked and to plan the question first. One that is asked for the first time may gain. A lower number asks the peers for such counts of fewer files, a higher one keeps such counts of more files on one reader; no other question goes by it. The default comes from how many indexes one reader asks at once. It is not the best for every use, and no number that was tried is ([which questions](#which-questions), with how to find your own). 0: such a count goes by `--parts-from-mib` alone, as every question did through 1.0.5. |
 
 ## Long questions beside short ones
@@ -2166,6 +2166,11 @@ other](#what-readers-say-to-each-other)), and is told the others: by their addre
 all of them (`--peers-name`), which is what a set of readers that grows
 and shrinks needs. On Kubernetes that is `deploy/k8s/components/peers`: a
 headless Service of the readers, the flag, and the Secret `siglake-peers`.
+Askers go to another Service than that, `siglake-query`, which hands each
+connection, and not each question, to one of the readers: at each reader's
+`/metrics`, `siglake_query_questions` less `siglake_query_parts_for_peers` says
+how many of the askers' questions ended there ([which reader has the
+work](#counts-by-one-column)).
 
 ```bash
 openssl rand -hex 32 > /etc/siglake/peer-secret && chmod 600 /etc/siglake/peer-secret
@@ -2183,12 +2188,12 @@ by values they hold (`service_name`, `scope_name`, `severity_text`,
 `span_name`, `metric_name`) or by a stretch of minutes, hours or days, is
 forecast otherwise:
 
-- By one of those columns or by a stretch of time, and with no condition but
-  a time (`select service_name, count(*) ... where timestamp >= ... group by
-  service_name`), or with none; and how many values such a column has, or
-  which: by the part of each file that lies in its time. Of a file whose
-  time it takes half of, that is half the bytes, as if the file's rows were
-  spread evenly over its time.
+- By one of those columns (`severity_number` is not one of them) or by a
+  stretch of time, and with no condition but a time (`select service_name,
+  count(*) ... where timestamp >= ... group by service_name`), or with none;
+  and how many values such a column has, or which: by the part of each file
+  that lies in its time. Of a file whose time it takes half of, that is half
+  the bytes, as if the file's rows were spread evenly over its time.
 - Any other of them, as one of the rows that hold a word, or one by two
   columns: by all the files of the table, whatever its times.
 
@@ -2760,7 +2765,7 @@ release, a clock of another time, not reached).
   its own part with all of its threads, and an answer is as late as its last
   part: a question that is bound by processors and not by the store gains
   little by few readers of few processors. Of 114 timed questions over a
-  billion rows, the 86 that are asked in parts took 11.8 s in all of one
+  billion rows, the 86 that were asked in parts then took 11.8 s in all of one
   reader of five processors, 11.6 s of three such with two threads for
   parts, which is the half, and 9.7 s with five: at the half, three small
   readers gain next to nothing by parts. What the peers' own askers
@@ -2860,21 +2865,30 @@ release, a clock of another time, not reached).
 
 ### Counts by one column
 
-A small count stays with the reader that was asked, so that it does not take
-every reader's time for a small gain. Through 1.0.5 a count by one column or
-by a stretch of time was asked in parts wherever its table came to
-`--parts-from-mib`, though its time took one small file. Now one that comes to
-less by its own time is the asked reader's own, and the others are left free
-for what else they are asked ([which those are](#which-questions)).
+A small count, one that comes to less than `--parts-from-mib` by its own time,
+stays with the reader that was asked, and the others are left free for what
+else they are asked. That is a choice and not a gain in speed: in parts many
+of these counts would be answered sooner, with eight readers some in about a
+quarter of the time, and each would take some of every reader's time for it.
+What the other readers' askers gain was not measured for these counts; what
+they pay beside the parts of a large question
+[was](#what-it-costs-and-what-is-not-known-of-it). Through 1.0.5 a count by
+one column or by a stretch of time was asked in parts wherever its table came
+to `--parts-from-mib`, though its time took one small file. Now one that comes
+to less by its own time is the asked reader's own ([which those
+are](#which-questions)).
 
-What it costs is that some of these counts take longer, and the more so the
-more readers there are. Over many files that no merge has touched yet it was
-up to twice as long as in parts with four readers and up to nearly four times
-with eight, on one machine. Files are dealt evenly among the parts and a peer
-gives a part half its threads (`--parts-threads`), so where the work lies in
-many files two readers asked again are hardly sooner than one, four are up to
-twice and eight up to four times as fast. That is what such a count does
-without by staying with one reader:
+What it costs is that some of these counts take longer: over many files, the
+more so the more readers there are. Over files that no merge has touched yet
+it was up to twice as long as in parts with four readers and up to nearly four
+times with eight, on one machine. With two readers it was hardly longer when
+asked again, and up to one and a half times as long the first time; over a few
+large files, as merges leave them, up to 1.7 times the first time. Files are
+dealt evenly among the parts and a peer gives a part half its threads
+(`--parts-threads`), so where the work lies in many files two readers asked
+again are hardly sooner than one, four are up to twice and eight up to nearly
+four times as fast. That is what such a count does without by staying with one
+reader:
 
 | a count of 30 million rows, by the files in its time | two readers of 8 threads, first | again | four of 4 threads, first | again | eight of 2 threads, first | again |
 |---|---:|---:|---:|---:|---:|---:|
@@ -2899,20 +2913,25 @@ readers shared one machine of 16 processors, with the table on its own disk,
 at rest, and one question was asked at a time. So the figures do not say what a
 network adds to a part, how much sooner a large part is on a machine of its
 own, nor how long a first asking waits for a store's requests, which one
-reader then makes alone: a first asking here waits for a local disk.
+reader then makes alone: a first asking here waits for a local disk. More than
+eight readers were not tried.
 
-How many threads each reader has matters less than how many readers there
-are. On another such machine, over 466 files that no merge had touched, a day
+What such a count loses goes by how many readers there are, and hardly by how
+many threads each has. What it takes goes by the threads of the reader that is
+asked. On another such machine, over 466 files that no merge had touched, a day
 by the minute took one reader of two threads 200 to 202 ms asked again; in
 parts it took 190 with two such readers, 100 with four and 73 with eight. Of
-four threads, one reader took 109 ms, two in parts 103 and four 55.
+four threads, one reader took 109 ms, two in parts 103 and four 55; of eight,
+one took 58 and two in parts 56.
 
 Of a few large files, as merges leave them, it goes by the table. In the one
 above, eight readers of two threads were sooner in parts from four hours on.
-On that other machine, of 30 million such records merged to 7 files, the one
-reader was the sooner there, by the minute 62 ms for 85 over four hours and
-80 for 107 over ten, asked again; and with four readers of four threads it
-was the later one, over four hours 37 ms for 25, and the first time 43 for 28.
+On that other machine, of 30 million such records merged to 7 files, one
+reader of two threads was sooner than eight in parts over four hours and ten,
+by the minute 62 ms for 85 and 80 for 107 asked again, and level over a day,
+183 for 175. With four readers of four threads the one was the later over four
+hours and ten, 37 ms for 25 and 47 for 38, and the sooner over a day, 101 for
+125, each asked again; the first time it took 43 ms for 28 over the four.
 
 Files of other kinds, by medians of seven starts on the first of those
 machines. A small file is one of 5 MB and 6,000 rows, a large one of 61 MB
@@ -2934,16 +2953,19 @@ cuts, rows are read, where of a whole one its index tells the count:
 **A question over such a count** that does not use the column it counts by is
 the asked reader's own in any case, as how many services have more than a
 hundred rows (`select count(*) from (select service_name, count(*) as n from
-acme.logs ... group by 1 having count(*) > 100) as g`). But through 1.0.5
-every peer was asked for a part of it before that was found, and had begun
-when it was let go. Of 120 cases, over the tables of both lists above and by
-two, four and eight readers, one that is kept from the start made fewer
-requests the first time in 83 and more in none: 38,661 in all where there
-were 58,423. None was later by more than a tenth and a millisecond, and 65
-were sooner by that, first and again. Over the ten hours in 459 files such a
-question by service took two readers of eight threads 94 ms asked again where
-it had taken 145, four of four threads 175 for 224, and eight of two threads
-340 for 381.
+acme.logs ... group by 1 having count(*) > 100) as g`). But every peer is
+asked for a part of it before that is found, and has begun when it is let go.
+Through 1.0.5 that was so wherever the table came to `--parts-from-mib`; now
+it is so only of one that comes to as much by its own time, and one that names
+no time comes to the whole table. One that comes to less is kept from the
+start, and says `"one_reader": "reads_little"` where the others say `"kind"`.
+Of 120 cases of that, over the tables of both lists above and by two, four and
+eight readers, it made fewer requests the first time in 83 and more in none:
+38,661 in all where there were 58,423. None was later by more than a tenth and
+a millisecond, and 65 were sooner by that, first and again. Over the ten hours
+in 459 files such a question by service took two readers of eight threads 94 ms
+asked again where it had taken 145, four of four threads 175 for 224, and eight
+of two threads 340 for 381.
 
 **Many askers at one reader.** Eight askers at once, each asking one such
 count after another for half a minute, were answered so many by two readers
@@ -2966,18 +2988,37 @@ one that is kept: so a program that keeps one connection to the readers has
 all its counts from one of them. Of two readers behind something that hands
 each new connection to the next, one answered all 180 counts that came over
 one kept connection in six minutes, and of twenty that came over a connection
-each, ten and ten. And each reader that is asked reads for itself, once, what
-the count needs: four readers asked in turn for the same ten hours of 466
-files made 3,672 requests to the store, and 2,298 in parts.
+each, ten and ten. At each reader's `/metrics`, `siglake_query_questions` less
+`siglake_query_parts_for_peers` is how many of the askers' questions ended
+there. And each reader that is asked reads for itself, once, what the count
+needs: four readers asked in turn for the same ten hours by service, of 466
+files on a local disk, made 3,672 requests for them, and 2,298 in parts. It
+then keeps all of that, where in parts it keeps its own files' share; how much
+that is was not measured.
 
-**To have the speed instead**, set `--parts-from-mib` lower. A count comes to
-the part of each file that lies in its time: the one by scope over 16 large
-files comes to 933 MiB, and at 900 it went in parts and took what it takes
-there. The number holds for every other question as well, and 0 asks all of
-them in parts that can be, as before, but for the counts that
-`--parts-from-files` leaves to this reader. An answer's `stats` say
-`"one_reader": "reads_little"` where a count was kept, and `parts` where it
-was asked in parts.
+**To have the speed instead**, set `--parts-from-mib` lower than what the count
+comes to, which is the part of each file that lies in its time. The counts
+that lose the most come to little: in the first table above an hour over 369
+files that no merge has touched comes to 31 MiB and ten hours over 459 to 299,
+where the one by scope over 16 large files comes to 933. An example, and not a
+number to set: on the other machine, at 200, ten hours by the minute over its
+466 files went in parts, and took eight readers of two threads 38 ms asked
+again, as it takes them in parts, where one of them had taken 89. At the same
+200 the same ten hours of its merged table stayed with one reader: the number
+is a table's own.
+
+The number holds for every other question as well: at 200 each that is
+forecast to read 200 MiB or more is asked of every reader, if it can be. So no
+number brings back what 1.0.5 did with these counts and leaves the rest as
+they are. 0 asks every question in parts that can be, however small, but for
+the counts that `--parts-from-files` leaves to this reader.
+
+**What cannot be seen yet.** No answer and nothing at `/metrics` says what a
+count comes to. An answer's `stats` say `"one_reader": "reads_little"` where a
+count was kept, as of any other question kept for coming to less than the
+number, and `parts` where it was asked in parts. `/metrics` counts those asked
+in parts (`siglake_query_questions_in_parts`), which are fewer than before this
+rule, and not those that were kept, or why.
 
 ## What to watch
 
