@@ -2217,7 +2217,8 @@ the askings, and the eight were asked through one and the same of them each
 time. A count asked again through another reader than before, and one asked
 again in parts of a table that is being written, is likely to be later than
 is said here ([why](#what-it-costs-and-what-is-not-known-of-it)); how much
-later was not measured.
+later was not measured. Of a table at rest it lasts until each reader has had
+the files that fall to it.
 
 The eight were asked in two ways: always in parts (`--parts-from-files 0`),
 and with the default number, 256, by which the asked reader keeps the counts
