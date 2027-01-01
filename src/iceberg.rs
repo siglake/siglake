@@ -2939,7 +2939,7 @@ impl Table {
                         lists_of_no_version(&store, &relative).await?;
                         eprintln!("the table {} is gone on with from version {}, as --go-on-from-older-version says, without what the versions after it had, up to {}: upkeep deletes the files that only they name", pointer.table, state.version, later.version);
                     } else if from_older {
-                        eprintln!("--go-on-from-older-version is given, and no later version of the table {} is known from its list of files: nothing is left out. A later version whose list is missing is not seen here. With that setting left in place the table is gone on with from an older version the next time that its catalog names one, without the rows committed since", pointer.table);
+                        eprintln!("--go-on-from-older-version is given, and no later version of the table {} is known from its list of files: this start leaves nothing out. A later version is not seen where that list is not there, as after an earlier start with this setting, or cannot be read. With that setting left in place the table is gone on with from an older version the next time that its catalog names one, without the rows committed since", pointer.table);
                     }
                 }
                 if over_old && store.pointer.is_some() {
